@@ -11,14 +11,7 @@
  */
 
 export type HandoffStatus =
-  | "offered"
-  | "accepted"
-  | "declined"
-  | "in_progress"
-  | "blocked"
-  | "completed"
-  | "failed"
-  | "cancelled";
+  "offered" | "accepted" | "declined" | "in_progress" | "blocked" | "completed" | "failed" | "cancelled";
 
 export interface PeerCapabilities {
   supports_idle_wake: boolean;

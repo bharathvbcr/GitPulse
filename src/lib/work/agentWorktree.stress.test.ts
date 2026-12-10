@@ -72,7 +72,22 @@ function rng(seed: number): () => number {
   };
 }
 
-const ALPHABET = ["a", "z", ".", "..", ".git", ".GIT", ".claude", "worktrees", "Worktrees", "", " ", "-", "\u00e9", "0"];
+const ALPHABET = [
+  "a",
+  "z",
+  ".",
+  "..",
+  ".git",
+  ".GIT",
+  ".claude",
+  "worktrees",
+  "Worktrees",
+  "",
+  " ",
+  "-",
+  "\u00e9",
+  "0",
+];
 
 function randomPath(next: () => number): string {
   const depth = 1 + Math.floor(next() * 12);
@@ -121,7 +136,16 @@ describe("agent worktree detector under adversarial paths", () => {
 });
 
 describe("agent worktree detector invariants", () => {
-  const CASES = [...ADVERSARIAL, ...Array.from({ length: 4_000 }, (() => { const next = rng(0x5eed); return () => randomPath(next); })())];
+  const CASES = [
+    ...ADVERSARIAL,
+    ...Array.from(
+      { length: 4_000 },
+      (() => {
+        const next = rng(0x5eed);
+        return () => randomPath(next);
+      })(),
+    ),
+  ];
 
   it("answers the same question consistently, whatever the input", () => {
     let matched = 0;

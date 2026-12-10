@@ -21,7 +21,13 @@ const MINUTE = 60_000;
 
 function memoryStorage(initial: Record<string, string> = {}): StorageLike & { data: Record<string, string> } {
   const data = { ...initial };
-  return { data, getItem: (key) => data[key] ?? null, setItem: (key, value) => { data[key] = value; } };
+  return {
+    data,
+    getItem: (key) => data[key] ?? null,
+    setItem: (key, value) => {
+      data[key] = value;
+    },
+  };
 }
 
 describe("auto-fetch preferences", () => {
@@ -44,7 +50,13 @@ describe("auto-fetch preferences", () => {
   });
 
   it("reads anything malformed as off rather than on", () => {
-    for (const raw of ["not json", "[]", "null", JSON.stringify({ "/a": { enabled: "yes" } }), JSON.stringify({ "/a": null })]) {
+    for (const raw of [
+      "not json",
+      "[]",
+      "null",
+      JSON.stringify({ "/a": { enabled: "yes" } }),
+      JSON.stringify({ "/a": null }),
+    ]) {
       expect(loadAutoFetchPrefs(memoryStorage({ [AUTO_FETCH_STORAGE_KEY]: raw }))).toEqual({});
     }
     expect(clampMinutes(Number.NaN)).toBe(10);
@@ -52,7 +64,8 @@ describe("auto-fetch preferences", () => {
 
   it("refuses to grow past its bound", () => {
     let prefs: AutoFetchPrefs = {};
-    for (let i = 0; i < MAX_AUTO_FETCH_REPOS; i += 1) prefs = withAutoFetchSetting(prefs, `/r${i}`, { enabled: true, minutes: 10 });
+    for (let i = 0; i < MAX_AUTO_FETCH_REPOS; i += 1)
+      prefs = withAutoFetchSetting(prefs, `/r${i}`, { enabled: true, minutes: 10 });
     expect(() => withAutoFetchSetting(prefs, "/one-more", { enabled: true, minutes: 10 })).toThrow(/at most/);
     expect(() => withAutoFetchSetting(prefs, "/r0", { enabled: true, minutes: 30 })).not.toThrow();
   });
@@ -71,20 +84,37 @@ describe("pickDueRepository", () => {
   });
 
   it("fetches the active tab every interval and background tabs less often", () => {
-    const last = new Map([["/front", 0], ["/back", 0]]);
+    const last = new Map([
+      ["/front", 0],
+      ["/back", 0],
+    ]);
     expect(pickDueRepository(tabs, prefs, last, 9 * MINUTE)).toBeNull();
     expect(pickDueRepository(tabs, prefs, last, 10 * MINUTE)).toBe("/front");
     const backgroundPeriod = 10 * MINUTE * BACKGROUND_MULTIPLIER;
-    const frontJustRan = new Map([["/front", backgroundPeriod - MINUTE], ["/back", 0]]);
+    const frontJustRan = new Map([
+      ["/front", backgroundPeriod - MINUTE],
+      ["/back", 0],
+    ]);
     expect(pickDueRepository(tabs, prefs, frontJustRan, backgroundPeriod - 1)).toBeNull();
     expect(pickDueRepository(tabs, prefs, frontJustRan, backgroundPeriod)).toBe("/back");
   });
 
   it("skips repositories that are off, parked or busy", () => {
-    const last = new Map([["/front", 0], ["/back", 0], ["/off", 0]]);
+    const last = new Map([
+      ["/front", 0],
+      ["/back", 0],
+      ["/off", 0],
+    ]);
     const parked = tabs.map((tab) => ({ ...tab, skip: tab.active ? "rebase in progress" : null }));
     expect(pickDueRepository(parked, prefs, last, 100 * MINUTE)).toBe("/back");
-    expect(pickDueRepository(tabs.filter((t) => t.path === "/off"), prefs, last, 1e9)).toBeNull();
+    expect(
+      pickDueRepository(
+        tabs.filter((t) => t.path === "/off"),
+        prefs,
+        last,
+        1e9,
+      ),
+    ).toBeNull();
   });
 });
 
@@ -126,7 +156,10 @@ describe("createAutoFetchScheduler", () => {
       now: () => 1e12,
       prefs: () => ({}),
       candidates: () => [{ path: "/a", active: true, skip: null }],
-      fetch: async () => { calls += 1; return { status: "fetched" }; },
+      fetch: async () => {
+        calls += 1;
+        return { status: "fetched" };
+      },
     });
     await scheduler.tick();
     await scheduler.tick();

@@ -55,12 +55,7 @@
   data-context-row
   class="shrink-0 px-3 pt-1 select-none min-w-0 {folded ? 'hidden' : 'h-10 flex items-center'}"
 >
-  <div
-    bind:this={content}
-    role="group"
-    aria-label={label}
-    class="flex min-w-0 flex-1 items-center gap-3"
-  >
+  <div bind:this={content} role="group" aria-label={label} class="flex min-w-0 flex-1 items-center gap-3">
     {@render children()}
   </div>
 </div>

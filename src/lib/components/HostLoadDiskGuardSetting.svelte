@@ -110,14 +110,17 @@
     <label class="text-textPrimary flex-1 min-w-0" for={`gp-host-load-guard-${guard}`}>{spec.label}</label>
     <select
       id={`gp-host-load-guard-${guard}`}
-      class="gp-select text-meta" data-size="sm"
+      class="gp-select text-meta"
+      data-size="sm"
       data-testid={`host-load-guard-${guard}-mode`}
       disabled={busy || !settings || !settings.enabled}
       value={stored?.mode ?? "off"}
       onchange={(event) => chooseMode(event.currentTarget)}
     >
       {#each ["off", "shed", "refuse"] as const as mode (mode)}
-        <option value={mode}>{guard === "coverage" && mode === "shed" ? "Say so, never refuse" : MODE_LABELS[mode]}</option>
+        <option value={mode}
+          >{guard === "coverage" && mode === "shed" ? "Say so, never refuse" : MODE_LABELS[mode]}</option
+        >
       {/each}
     </select>
   </div>
@@ -135,7 +138,8 @@
             inputmode="decimal"
             min="0"
             {step}
-            class="gp-field text-meta w-24 text-right" data-size="sm"
+            class="gp-field text-meta w-24 text-right"
+            data-size="sm"
             data-testid={`host-load-guard-${guard}-${field}`}
             disabled={busy || !settings?.enabled || (field === "severe_within_min" && stored.mode !== "refuse")}
             value={(stored as unknown as Record<Field, number>)[field]}

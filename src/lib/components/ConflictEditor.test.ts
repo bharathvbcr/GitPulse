@@ -2,11 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import type {
-  ConflictChunk,
-  ConflictDocument,
-  ConflictResolutionChoice,
-} from "../diff/conflict";
+import type { ConflictChunk, ConflictDocument, ConflictResolutionChoice } from "../diff/conflict";
 import { render } from "svelte/server";
 import ConflictEditor, {
   adoptResolutions,
@@ -17,10 +13,7 @@ import ConflictEditor, {
   type ConflictCustomDrafts,
 } from "./ConflictEditor.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "ConflictEditor.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "ConflictEditor.svelte"), "utf8");
 const appCss = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "app.css"), "utf8");
 
 function openingTagContaining(tagName: string, marker: string): string {
@@ -85,7 +78,11 @@ describe("adoptResolutions (stale-parse protection)", () => {
     expect(adoptResolutions(next, current).segments[0].Conflict?.resolution).toBe("Unresolved");
   });
   it("carries same-file resolutions onto a fresh parse by chunk index", () => {
-    const current = doc("a.txt", [chunk(0, "Unresolved"), chunk(1, "AcceptTheirs"), chunk(2, { Custom: "merged line" })]);
+    const current = doc("a.txt", [
+      chunk(0, "Unresolved"),
+      chunk(1, "AcceptTheirs"),
+      chunk(2, { Custom: "merged line" }),
+    ]);
     const next = doc("a.txt", [chunk(0, "Unresolved"), chunk(1, "Unresolved"), chunk(2, "Unresolved")]);
     const merged = adoptResolutions(next, current);
     expect(merged.segments.map((seg) => seg.Conflict?.resolution)).toEqual([
@@ -202,9 +199,7 @@ describe("ConflictEditor custom draft lifecycle", () => {
 
     expect(first.segments[0].Conflict?.resolution).toEqual({ Custom: "draft for a" });
     expect(second.segments[0].Conflict?.resolution).toEqual({ Custom: "draft for b" });
-    expect(conflictDraftKey("/repo", "a.txt", 0)).not.toBe(
-      conflictDraftKey("/repo", "b.txt", 0),
-    );
+    expect(conflictDraftKey("/repo", "a.txt", 0)).not.toBe(conflictDraftKey("/repo", "b.txt", 0));
     expect(source).toContain("const customTimers = new Map<string");
     expect(source).toContain("conflictDraftKey(next.repo, next.snapshot.file_path, Number(index))");
   });
@@ -291,20 +286,18 @@ describe("ConflictEditor custom draft lifecycle", () => {
   });
 
   it("locks every resolution mutator until writing and staging have both settled", () => {
-    expect(openingTagContaining("select", "bind:value={selectedFile}"))
-      .toContain("disabled={isSaving}");
-    for (const label of [
-      "Accept all current (ours)",
-      "Accept all incoming (theirs)",
-    ]) {
+    expect(openingTagContaining("select", "bind:value={selectedFile}")).toContain("disabled={isSaving}");
+    for (const label of ["Accept all current (ours)", "Accept all incoming (theirs)"]) {
       expect(openingTagContaining("button", label), label).toContain("disabled={isSaving}");
     }
-    expect(source).toContain("<ConflictComparison {chunk} disabled={isSaving}");
-    const comparison = readFileSync(new URL("./ConflictComparison.svelte", import.meta.url), "utf8");
+    expect(source.replace(/\s+/g, " ")).toContain("<ConflictComparison {chunk} disabled={isSaving}");
+    const comparison = readFileSync(new URL("./ConflictComparison.svelte", import.meta.url), "utf8").replace(
+      /\s+/g,
+      " ",
+    );
     expect(comparison).toContain("<button {disabled} aria-pressed={chunk.resolution === accept}");
     expect(comparison).toContain("<button {disabled} aria-pressed={chunk.resolution === both}");
-    expect(openingTagContaining("textarea", "Type the exact content this conflict"))
-      .toContain("disabled={isSaving}");
+    expect(openingTagContaining("textarea", "Type the exact content this conflict")).toContain("disabled={isSaving}");
 
     const save = source.slice(
       source.indexOf("async function saveResolved"),
@@ -313,9 +306,7 @@ describe("ConflictEditor custom draft lifecycle", () => {
     expect(save.indexOf("isSaving = true")).toBeLessThan(
       save.indexOf('invoke<Guarded<ConflictSaveOutcome>>("cmd_save_conflict"'),
     );
-    expect(save.indexOf("isSaving = false")).toBeGreaterThan(
-      save.indexOf("await editorFileSaveQueue.run("),
-    );
+    expect(save.indexOf("isSaving = false")).toBeGreaterThan(save.indexOf("await editorFileSaveQueue.run("));
   });
 
   it("updates the document synchronously on input and only debounces preview work", () => {
@@ -324,9 +315,7 @@ describe("ConflictEditor custom draft lifecycle", () => {
       source.indexOf("async function updatePreview"),
     );
     expect(input.indexOf("setDocumentChunkResolution(")).toBeGreaterThan(-1);
-    expect(input.indexOf("setDocumentChunkResolution(")).toBeLessThan(
-      input.indexOf("setTimeout("),
-    );
+    expect(input.indexOf("setDocumentChunkResolution(")).toBeLessThan(input.indexOf("setTimeout("));
   });
 });
 
@@ -334,9 +323,7 @@ describe("ConflictEditor materials", () => {
   it("lets the shared material system paint the page instead of covering it with an opaque local fill", () => {
     const rule = source.match(/\.resolve-page\s*\{([^}]*)\}/)?.[1];
     expect(rule, "missing .resolve-page rule").toBeDefined();
-    expect(rule, ".resolve-page covers the shared material").not.toMatch(
-      /(?:^|;)\s*background(?:-color)?:/,
-    );
+    expect(rule, ".resolve-page covers the shared material").not.toMatch(/(?:^|;)\s*background(?:-color)?:/);
     expect(source).toContain('class="resolve-page bg-background"');
   });
 
@@ -347,10 +334,12 @@ describe("ConflictEditor materials", () => {
     expect(menu).not.toMatch(/(?:^|;)\s*background(?:-color)?:\s*rgb\(\s*var\(--c-/);
     // The custom resolution box is the shared multi-line field; its macOS glass
     // fill comes from the same owner rule as the select below.
-    expect(source).toMatch(/<textarea class="gp-field-multi"/);
+    expect(source).toMatch(/<textarea\s+class="gp-field-multi"/);
     const box = source.match(/\btextarea \{([^}]*)\}/)?.[1] ?? "";
     expect(box).not.toMatch(/background(?:-color)?:|border(?:-radius)?:/);
-    expect(appCss).toMatch(/html\.macos :where\([^)]*\.gp-field-multi[^)]*\) \{\s*background-color: var\(--mac-fill-bg\);/);
+    expect(appCss).toMatch(
+      /html\.macos :where\([^)]*\.gp-field-multi[^)]*\) \{\s*background-color: var\(--mac-fill-bg\);/,
+    );
     // The mobile file picker is the shared select, which takes the macOS glass
     // fill from its owner in app.css rather than an opaque scoped background.
     expect(source).toContain('class="gp-select mobile-file-select"');

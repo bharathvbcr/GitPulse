@@ -26,16 +26,31 @@ import {
 
 function card(over: Partial<TaskCard> = {}): TaskCard {
   return {
-    id: "t1", revision: 1, updated_at: 1, title: "A", kind: "bug", status: "backlog",
-    priority: 1, severity: "high", owner: "Pat", due_at: 100, labels: ["ui", "drag", "extra"],
-    repository_ids: ["r1", "r2"], primary_repository_id: "r1", home_workspace_id: null, position: 1, archived: false, completed_at: null,
+    id: "t1",
+    revision: 1,
+    updated_at: 1,
+    title: "A",
+    kind: "bug",
+    status: "backlog",
+    priority: 1,
+    severity: "high",
+    owner: "Pat",
+    due_at: 100,
+    labels: ["ui", "drag", "extra"],
+    repository_ids: ["r1", "r2"],
+    primary_repository_id: "r1",
+    home_workspace_id: null,
+    position: 1,
+    archived: false,
+    completed_at: null,
     ...over,
   };
 }
 
 const task: Task = {
   ...card(),
-  checklist: [], links: [],
+  checklist: [],
+  links: [],
   description: "Keep the original error E42",
   acceptance_criteria: ["Reproduce", " "],
   locked_fields: ["title"],
@@ -110,14 +125,17 @@ describe("due and chrome", () => {
 
 describe("hidden details and enhance gate", () => {
   it("surfaces fields the board card hides, including empty ones", () => {
-    const details = hiddenTaskDetails(task, (id) => ({ r2: "Manvi" }[id]));
+    const details = hiddenTaskDetails(task, (id) => ({ r2: "Manvi" })[id]);
     const byKey = Object.fromEntries(details.map((row) => [row.key, row]));
     expect(byKey.description.value).toContain("E42");
     expect(byKey.criteria.value).toContain("Reproduce");
     expect(byKey.repos.value).toBe("Manvi");
     expect(byKey.locks.value).toBe("Title");
-    expect(hiddenTaskDetails({ ...task, description: "", acceptance_criteria: [] }, () => undefined)
-      .filter((row) => row.key === "description")[0].empty).toBe(true);
+    expect(
+      hiddenTaskDetails({ ...task, description: "", acceptance_criteria: [] }, () => undefined).filter(
+        (row) => row.key === "description",
+      )[0].empty,
+    ).toBe(true);
     const emptyish = hiddenTaskDetails({ ...task, owner: null, severity: null }, () => undefined);
     expect(visibleHiddenDetails(emptyish, false).every((row) => !row.empty)).toBe(true);
     expect(visibleHiddenDetails(emptyish, true).length).toBe(emptyish.length);
@@ -128,8 +146,9 @@ describe("hidden details and enhance gate", () => {
     expect(canQuickEnhance(task, null, null).ok).toBe(false);
     expect(canQuickEnhance(task, { provider: "", model: "m" }, null).ok).toBe(false);
     expect(canQuickEnhance(task, { provider: "local", model: "m" }, "Manvi down").ok).toBe(false);
-    expect(canQuickEnhance({ locked_fields: ["title", "description"] }, { provider: "local", model: "m" }, null))
-      .toMatchObject({ ok: false });
+    expect(
+      canQuickEnhance({ locked_fields: ["title", "description"] }, { provider: "local", model: "m" }, null),
+    ).toMatchObject({ ok: false });
     expect(canQuickEnhance(task, { provider: "local", model: "m" }, null)).toEqual({
       ok: true,
       fields: ["description"],
@@ -182,33 +201,67 @@ describe("partitionLanes", () => {
   const label = (status: string) => status.toUpperCase();
   const order = ["backlog", "ready", "in_progress", "review", "done"] as const;
   it("puts every card in exactly one lane, unassigned last, keeping card order", () => {
-    const cards = [card({ id: "a", owner: "Zoe" }), card({ id: "b", owner: null }), card({ id: "c", owner: " Ada " }), card({ id: "d", owner: "Zoe" })];
+    const cards = [
+      card({ id: "a", owner: "Zoe" }),
+      card({ id: "b", owner: null }),
+      card({ id: "c", owner: " Ada " }),
+      card({ id: "d", owner: "Zoe" }),
+    ];
     const lanes = partitionLanes(cards, "owner", label, order);
-    expect(lanes.map((lane) => [lane.label, lane.cards.map((item) => item.id)])).toEqual([["Ada", ["c"]], ["Zoe", ["a", "d"]], ["Unassigned", ["b"]]]);
+    expect(lanes.map((lane) => [lane.label, lane.cards.map((item) => item.id)])).toEqual([
+      ["Ada", ["c"]],
+      ["Zoe", ["a", "d"]],
+      ["Unassigned", ["b"]],
+    ]);
     expect(lanes.flatMap((lane) => lane.cards).length).toBe(cards.length);
   });
   it("lanes by first label, so a card with several labels is drawn once", () => {
-    const lanes = partitionLanes([card({ id: "a", labels: ["ui", "ci"] }), card({ id: "b", labels: [] }), card({ id: "c", labels: [" ", "ci"] })], "label", label, order);
-    expect(lanes.map((lane) => [lane.key, lane.cards.map((item) => item.id)])).toEqual([["label:ci", ["c"]], ["label:ui", ["a"]], ["label:", ["b"]]]);
+    const lanes = partitionLanes(
+      [card({ id: "a", labels: ["ui", "ci"] }), card({ id: "b", labels: [] }), card({ id: "c", labels: [" ", "ci"] })],
+      "label",
+      label,
+      order,
+    );
+    expect(lanes.map((lane) => [lane.key, lane.cards.map((item) => item.id)])).toEqual([
+      ["label:ci", ["c"]],
+      ["label:ui", ["a"]],
+      ["label:", ["b"]],
+    ]);
     expect(lanes.at(-1)?.label).toBe("No label");
   });
   it("orders status lanes by the board's status order, not by name", () => {
-    const lanes = partitionLanes([card({ id: "a", status: "review" }), card({ id: "b", status: "backlog" }), card({ id: "c", status: "ready" })], "status", label, order);
+    const lanes = partitionLanes(
+      [card({ id: "a", status: "review" }), card({ id: "b", status: "backlog" }), card({ id: "c", status: "ready" })],
+      "status",
+      label,
+      order,
+    );
     expect(lanes.map((lane) => lane.label)).toEqual(["BACKLOG", "READY", "REVIEW"]);
   });
 });
 
 describe("severity facet", () => {
-  it("matches case-insensitively, and \"\" means no severity", () => {
-    const high = card({ severity: "High" }), none = card({ id: "t2", severity: null }), blank = card({ id: "t3", severity: "  " });
+  it('matches case-insensitively, and "" means no severity', () => {
+    const high = card({ severity: "High" }),
+      none = card({ id: "t2", severity: null }),
+      blank = card({ id: "t3", severity: "  " });
     expect(cardMatchesFacet(high, { ...emptyFacet(), severity: "high" }, 0)).toBe(true);
     expect(cardMatchesFacet(none, { ...emptyFacet(), severity: "high" }, 0)).toBe(false);
-    expect([high, none, blank].filter((c) => cardMatchesFacet(c, { ...emptyFacet(), severity: "" }, 0)).map((c) => c.id)).toEqual(["t2", "t3"]);
+    expect(
+      [high, none, blank].filter((c) => cardMatchesFacet(c, { ...emptyFacet(), severity: "" }, 0)).map((c) => c.id),
+    ).toEqual(["t2", "t3"]);
   });
   it("counts as an active filter and offers each spelling once", () => {
     expect(facetActive({ ...emptyFacet(), severity: "high" })).toBe(true);
     expect(facetActive(emptyFacet())).toBe(false);
-    expect(collectFacetOptions([card({ severity: "High" }), card({ id: "b", severity: "high" }), card({ id: "c", severity: null }), card({ id: "d", severity: "critical" })]).severities).toEqual(["critical", "High"]);
+    expect(
+      collectFacetOptions([
+        card({ severity: "High" }),
+        card({ id: "b", severity: "high" }),
+        card({ id: "c", severity: null }),
+        card({ id: "d", severity: "critical" }),
+      ]).severities,
+    ).toEqual(["critical", "High"]);
   });
   it("combines with the other filters", () => {
     const facet = { ...emptyFacet(), severity: "high", priority: 1, kind: "bug" };
@@ -261,35 +314,63 @@ describe("applyOrganizedPriority", () => {
   });
   it("does not write when the priority moved, the id differs, or the priority is already the target", async () => {
     let writes = 0;
-    const write = async () => { writes += 1; return { priority: 0 }; };
-    expect(await applyOrganizedPriority(proposed, { id: "t1", revision: 4, priority: 1 }, write)).toEqual({ action: "refuse", reason: "priority_moved" });
-    expect(await applyOrganizedPriority(proposed, { id: "other", revision: 4, priority: 2 }, write)).toEqual({ action: "refuse", reason: "different_task" });
-    expect(await applyOrganizedPriority(proposed, { id: "t1", revision: 4, priority: 0 }, write)).toEqual({ action: "unchanged" });
+    const write = async () => {
+      writes += 1;
+      return { priority: 0 };
+    };
+    expect(await applyOrganizedPriority(proposed, { id: "t1", revision: 4, priority: 1 }, write)).toEqual({
+      action: "refuse",
+      reason: "priority_moved",
+    });
+    expect(await applyOrganizedPriority(proposed, { id: "other", revision: 4, priority: 2 }, write)).toEqual({
+      action: "refuse",
+      reason: "different_task",
+    });
+    expect(await applyOrganizedPriority(proposed, { id: "t1", revision: 4, priority: 0 }, write)).toEqual({
+      action: "unchanged",
+    });
     expect(writes).toBe(0);
   });
   it("writes only the proposed priority when the task is still the one that was read", async () => {
     const seen: number[] = [];
-    const decision = await applyOrganizedPriority(proposed, { id: "t1", revision: 4, priority: 2 }, async (priority) => {
-      seen.push(priority);
-      return { priority };
-    });
+    const decision = await applyOrganizedPriority(
+      proposed,
+      { id: "t1", revision: 4, priority: 2 },
+      async (priority) => {
+        seen.push(priority);
+        return { priority };
+      },
+    );
     expect(decision).toEqual({ action: "apply" });
     expect(seen).toEqual([0]);
   });
 });
 
 describe("listRows", () => {
-  const c = (id: string, status: TaskCard["status"], priority: number, due_at: number | null = null) => card({ id, status, priority, due_at });
+  const c = (id: string, status: TaskCard["status"], priority: number, due_at: number | null = null) =>
+    card({ id, status, priority, due_at });
   const columns = [
     [c("backlog-low", "backlog", 3), c("backlog-urgent", "backlog", 0)],
     [c("ready-high", "ready", 1), c("ready-normal", "ready", 2, 50)],
     [c("done-urgent", "done", 0, 10)],
   ];
   it("keeps the columns in order under board order", () => {
-    expect(listRows(columns, "board").map((x) => x.id)).toEqual(["backlog-low", "backlog-urgent", "ready-high", "ready-normal", "done-urgent"]);
+    expect(listRows(columns, "board").map((x) => x.id)).toEqual([
+      "backlog-low",
+      "backlog-urgent",
+      "ready-high",
+      "ready-normal",
+      "done-urgent",
+    ]);
   });
   it("puts the most urgent row first across every status under priority order", () => {
-    expect(listRows(columns, "priority").map((x) => x.id)).toEqual(["done-urgent", "backlog-urgent", "ready-high", "ready-normal", "backlog-low"]);
+    expect(listRows(columns, "priority").map((x) => x.id)).toEqual([
+      "done-urgent",
+      "backlog-urgent",
+      "ready-high",
+      "ready-normal",
+      "backlog-low",
+    ]);
   });
   it("draws nothing from no columns and leaves its input alone", () => {
     expect(listRows([], "priority")).toEqual([]);
@@ -298,11 +379,13 @@ describe("listRows", () => {
 });
 
 describe("dueInRange", () => {
-  const at = (y: number, m: number, d: number, h = 0, min = 0) => Math.floor(new Date(y, m - 1, d, h, min).getTime() / 1000);
+  const at = (y: number, m: number, d: number, h = 0, min = 0) =>
+    Math.floor(new Date(y, m - 1, d, h, min).getTime() / 1000);
 
   it("names a real local day and refuses one that does not exist", () => {
     expect(dayStartSec("2026-11-01")).toBe(at(2026, 11, 1));
-    for (const bad of ["2026-02-30", "2026-13-01", "2026-11-1", "20261101", "", "2026-11-01T00:00"]) expect(dayStartSec(bad), bad).toBeNull();
+    for (const bad of ["2026-02-30", "2026-13-01", "2026-11-1", "20261101", "", "2026-11-01T00:00"])
+      expect(dayStartSec(bad), bad).toBeNull();
   });
 
   it("holds both end days whole and nothing either side of them", () => {
@@ -312,7 +395,7 @@ describe("dueInRange", () => {
     expect(dueInRange(at(2026, 12, 1, 0, 0), "2026-11-01", "2026-11-30")).toBe(false);
   });
 
-  it("opens an end with \"\", and puts a task with no due time in no range", () => {
+  it('opens an end with "", and puts a task with no due time in no range', () => {
     expect(dueInRange(at(2026, 5, 5), "", "2026-11-30")).toBe(true);
     expect(dueInRange(at(2027, 5, 5), "2026-11-01", "")).toBe(true);
     expect(dueInRange(at(2027, 5, 5), "", "")).toBe(true);

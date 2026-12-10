@@ -13,10 +13,7 @@ let timer: ReturnType<typeof setTimeout> | null = null;
 let pending: { registryRoot: string; paths: string[] } | null = null;
 let generation = 0;
 
-export function scheduleWorkspaceSync(
-  registryRoot: string | null | undefined,
-  openPaths: readonly string[],
-): void {
+export function scheduleWorkspaceSync(registryRoot: string | null | undefined, openPaths: readonly string[]): void {
   if (!registryRoot) {
     pending = null;
     if (timer) {

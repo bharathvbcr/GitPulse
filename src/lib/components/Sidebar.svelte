@@ -22,9 +22,7 @@
     ];
     const total = parts.reduce((sum, part) => sum + part.count, 0);
     if (total <= 0) return [];
-    return parts
-      .filter((part) => part.count > 0)
-      .map((part) => ({ ...part, percent: (part.count / total) * 100 }));
+    return parts.filter((part) => part.count > 0).map((part) => ({ ...part, percent: (part.count / total) * 100 }));
   }
 
   /** Same hues as statusBadgeClass, solid so a 6px track stays readable. */
@@ -388,7 +386,11 @@
     const scroller = bodyScroller;
     const el = sectionBelow?.el;
     if (!scroller || !el) return;
-    const top = scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - cueReservePx(scroller);
+    const top =
+      scroller.scrollTop +
+      el.getBoundingClientRect().top -
+      scroller.getBoundingClientRect().top -
+      cueReservePx(scroller);
     scroller.scrollTo({ top: Math.max(0, top), behavior: prefersReducedMotion() ? "auto" : "smooth" });
   }
 
@@ -430,9 +432,7 @@
 
   // The pulse strip speaks only for the checked-out branch; a remote ref or a
   // missing match must never surface someone else's counts.
-  let currentBranchInfo = $derived(
-    $branchesStore.find((b) => b.is_current && !b.is_remote) ?? null,
-  );
+  let currentBranchInfo = $derived($branchesStore.find((b) => b.is_current && !b.is_remote) ?? null);
   let aheadCount = $derived(currentBranchInfo?.ahead_count ?? 0);
   let behindCount = $derived(currentBranchInfo?.behind_count ?? 0);
 
@@ -444,9 +444,7 @@
     isFiltering ? stagedFiles.filter((f) => f.path.toLowerCase().includes(query)) : stagedFiles,
   );
   let filteredUnstaged = $derived(
-    isFiltering
-      ? unstagedFiles.filter((f) => f.path.toLowerCase().includes(query))
-      : unstagedFiles,
+    isFiltering ? unstagedFiles.filter((f) => f.path.toLowerCase().includes(query)) : unstagedFiles,
   );
   // Row identity for VirtualList's keyed each, unique even if a status source
   // ever reports one path twice in a list (see uniqueRowKeys).
@@ -523,54 +521,56 @@
 </script>
 
 {#snippet expanded()}
-    <!-- Repository header. Opening another repository is the title bar's
+  <!-- Repository header. Opening another repository is the title bar's
          "Open" (decision D3, HEADER_SPEC §9): the sidebar no longer repeats it. -->
-    <div class="p-3 flex items-center justify-between gap-1">
-      <div class="flex items-center gap-2 truncate">
-        <FolderGit2 size={15} class="text-accent shrink-0" />
-        <span class="font-semibold text-textPrimary truncate" title={$repoStore.currentPath || "No repository"}>
-          {$repoStore.currentPath ? displayName($repoStore.currentPath) : "No repository"}
-        </span>
-      </div>
-      <div class="flex items-center shrink-0">
-        <button
-          type="button"
-          onclick={toggleMode}
-          title={overlay ? "Dock the sidebar beside the workspace" : "Float the sidebar over the workspace"}
-          aria-label="Float sidebar over the workspace"
-          aria-pressed={overlay}
-          data-sidebar-mode-toggle
-          class="gp-icon-btn hover:text-accent" data-size="sm"
-        >
-          {#if overlay}<PinOff size={14} />{:else}<Pin size={14} />{/if}
-        </button>
-        <button
-          type="button"
-          onclick={toggleCollapsed}
-          title="Collapse sidebar"
-          aria-label="Collapse sidebar"
-          class="gp-icon-btn hover:text-accent" data-size="sm"
-        >
-          <PanelLeftClose size={14} />
-        </button>
-      </div>
+  <div class="p-3 flex items-center justify-between gap-1">
+    <div class="flex items-center gap-2 truncate">
+      <FolderGit2 size={15} class="text-accent shrink-0" />
+      <span class="font-semibold text-textPrimary truncate" title={$repoStore.currentPath || "No repository"}>
+        {$repoStore.currentPath ? displayName($repoStore.currentPath) : "No repository"}
+      </span>
     </div>
+    <div class="flex items-center shrink-0">
+      <button
+        type="button"
+        onclick={toggleMode}
+        title={overlay ? "Dock the sidebar beside the workspace" : "Float the sidebar over the workspace"}
+        aria-label="Float sidebar over the workspace"
+        aria-pressed={overlay}
+        data-sidebar-mode-toggle
+        class="gp-icon-btn hover:text-accent"
+        data-size="sm"
+      >
+        {#if overlay}<PinOff size={14} />{:else}<Pin size={14} />{/if}
+      </button>
+      <button
+        type="button"
+        onclick={toggleCollapsed}
+        title="Collapse sidebar"
+        aria-label="Collapse sidebar"
+        class="gp-icon-btn hover:text-accent"
+        data-size="sm"
+      >
+        <PanelLeftClose size={14} />
+      </button>
+    </div>
+  </div>
 
-    {#if $repoStore.currentPath}
-      <div class="px-3 pb-1 shrink-0">
-        <SidebarViewSwitch view={sidebarView} onSelect={selectSidebarView} />
-      </div>
-    {/if}
+  {#if $repoStore.currentPath}
+    <div class="px-3 pb-1 shrink-0">
+      <SidebarViewSwitch view={sidebarView} onSelect={selectSidebarView} />
+    </div>
+  {/if}
 
-    <!-- With no repository there is no switch, so the Git column is plain
+  <!-- With no repository there is no switch, so the Git column is plain
          content rather than a tab's panel. -->
-    <div
-      class="flex-1 min-h-0 flex flex-col"
-      class:hidden={$repoStore.currentPath !== null && sidebarView !== "git"}
-      role={$repoStore.currentPath ? "tabpanel" : undefined}
-      id={panelId("sidebar-view", "git")}
-      aria-labelledby={$repoStore.currentPath ? tabId("sidebar-view", "git") : undefined}
-    >
+  <div
+    class="flex-1 min-h-0 flex flex-col"
+    class:hidden={$repoStore.currentPath !== null && sidebarView !== "git"}
+    role={$repoStore.currentPath ? "tabpanel" : undefined}
+    id={panelId("sidebar-view", "git")}
+    aria-labelledby={$repoStore.currentPath ? tabId("sidebar-view", "git") : undefined}
+  >
     {#if $repoStore.currentPath}
       <!-- At-a-glance repo pulse strip -->
       <div class="mx-3 mt-2 rounded-xl border border-edge bg-surface p-2.5 space-y-1.5">
@@ -620,15 +620,20 @@
             </div>
           {:else}
             <div class="flex items-center justify-between gap-1.5 min-w-0 w-full">
-              <button type="button" onclick={() => void repoStore.previewUncommitted()} class="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-accent" title="Preview uncommitted files and modifications">
-                <span
-                  class="font-mono text-meta shrink-0"
-                  title="Total added / deleted lines across all changed files"
-                >
+              <button
+                type="button"
+                onclick={() => void repoStore.previewUncommitted()}
+                class="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-accent"
+                title="Preview uncommitted files and modifications"
+              >
+                <span class="font-mono text-meta shrink-0" title="Total added / deleted lines across all changed files">
                   <span class="text-ok">+{totalAdditions}</span>
                   <span class="text-danger">−{totalDeletions}</span>
                 </span>
-                <span class="truncate" title={`${dirtyCount} file${dirtyCount === 1 ? "" : "s"} with uncommitted changes`}>
+                <span
+                  class="truncate"
+                  title={`${dirtyCount} file${dirtyCount === 1 ? "" : "s"} with uncommitted changes`}
+                >
                   {dirtyCount} changed file{dirtyCount === 1 ? "" : "s"}
                 </span>
                 {#if conflictedCount > 0}
@@ -667,7 +672,8 @@
         <div class="@container/actions flex w-full min-w-0 gap-1 overflow-x-hidden pt-1.5 mt-2">
           <button
             type="button"
-            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
+            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed"
+            data-size="sm"
             onclick={() => void repoStore.fetch()}
             disabled={$repoStore.isLoading}
             title="Fetch from remote"
@@ -678,7 +684,8 @@
           </button>
           <button
             type="button"
-            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
+            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed"
+            data-size="sm"
             onclick={() => void repoStore.pull()}
             disabled={$repoStore.isLoading}
             title="Pull from upstream"
@@ -689,7 +696,8 @@
           </button>
           <button
             type="button"
-            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
+            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed"
+            data-size="sm"
             onclick={() => void repoStore.push()}
             disabled={$repoStore.isLoading}
             title="Push to upstream"
@@ -700,7 +708,8 @@
           </button>
           <button
             type="button"
-            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
+            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed"
+            data-size="sm"
             onclick={() => void repoStore.stashSave()}
             disabled={$repoStore.isLoading}
             title="Stash changes"
@@ -715,382 +724,385 @@
 
     <!-- Main Scrollable Section -->
     <div class="relative flex-1 min-h-0 mt-2">
-    <div bind:this={bodyScroller} class="h-full overflow-y-auto p-3 space-y-5 scroll-py-12">
-      <!-- Above the branch list on purpose. This says why everything below it
+      <div bind:this={bodyScroller} class="h-full overflow-y-auto p-3 space-y-5 scroll-py-12">
+        <!-- Above the branch list on purpose. This says why everything below it
            may be incomplete, and the branch list has no height cap in this
            scroller — under it, on a repository with many branches, the notice
            sat below the fold. It renders nothing when there is nothing to
            extend, so it costs no space on a repository that is already fine. -->
-      <TrustExtensionBanner />
+        <TrustExtensionBanner />
 
-      <div class="gp-sidebar-branches">
-        <BranchList />
-      </div>
+        <div class="gp-sidebar-branches">
+          <BranchList />
+        </div>
 
-      <div bind:this={worktreesSection}>
-        <WorktreesPanel />
-      </div>
+        <div bind:this={worktreesSection}>
+          <WorktreesPanel />
+        </div>
 
-      <!-- Shared file filter -->
-      <div bind:this={changesSection} class="relative">
-        <Search
-          size={13}
-          class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none"
-        />
-        <input
-          bind:value={fileFilter}
-          type="text"
-          placeholder="Filter files…"
-          aria-label="Filter files"
-          title="Filter both change lists by path"
-          class="gp-field w-full pl-8 pr-2 py-1.5"
-        />
-      </div>
+        <!-- Shared file filter -->
+        <div bind:this={changesSection} class="relative">
+          <Search size={13} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
+          <input
+            bind:value={fileFilter}
+            type="text"
+            placeholder="Filter files…"
+            aria-label="Filter files"
+            title="Filter both change lists by path"
+            class="gp-field w-full pl-8 pr-2 py-1.5"
+          />
+        </div>
 
-      <!-- Staged Changes -->
-      <div>
-        <div class="flex items-center justify-between px-2 mb-1">
-          <button
-            type="button"
-            onclick={() => toggleSection("staged")}
-            aria-expanded={!sections.staged}
-            title={sections.staged ? "Expand staged changes" : "Collapse staged changes"}
-            class="flex items-center gap-1 gp-label hover:text-textPrimary transition-colors"
-          >
-            {#if sections.staged}
-              <ChevronRight size={12} />
-            {:else}
-              <ChevronDown size={12} />
-            {/if}
-            <span>
-              Staged Changes ({isFiltering
-                ? `${filteredStaged.length} of ${stagedFiles.length}`
-                : stagedFiles.length})
-            </span>
-          </button>
-          {#if !sections.staged && stagedFiles.length > 0}
+        <!-- Staged Changes -->
+        <div>
+          <div class="flex items-center justify-between px-2 mb-1">
             <button
               type="button"
-              onclick={unstageAll}
-              title="Unstage all files"
-              class="text-micro lowercase font-normal text-textMuted hover:text-danger transition-colors"
+              onclick={() => toggleSection("staged")}
+              aria-expanded={!sections.staged}
+              title={sections.staged ? "Expand staged changes" : "Collapse staged changes"}
+              class="flex items-center gap-1 gp-label hover:text-textPrimary transition-colors"
             >
-              unstage all
+              {#if sections.staged}
+                <ChevronRight size={12} />
+              {:else}
+                <ChevronDown size={12} />
+              {/if}
+              <span>
+                Staged Changes ({isFiltering
+                  ? `${filteredStaged.length} of ${stagedFiles.length}`
+                  : stagedFiles.length})
+              </span>
             </button>
+            {#if !sections.staged && stagedFiles.length > 0}
+              <button
+                type="button"
+                onclick={unstageAll}
+                title="Unstage all files"
+                class="text-micro lowercase font-normal text-textMuted hover:text-danger transition-colors"
+              >
+                unstage all
+              </button>
+            {/if}
+          </div>
+          {#if !sections.staged}
+            {#if filteredStaged.length === 0}
+              <div class="text-meta text-faint px-2 py-1.5 italic">
+                {isFiltering ? `No matches for '${fileFilter}'` : "No staged changes"}
+              </div>
+            {:else}
+              <div style="height: {listHeight(filteredStaged.length)}px">
+                <VirtualList
+                  items={filteredStaged}
+                  rowHeight={CHANGE_ROW_HEIGHT}
+                  bind:scrollTop={stagedScroll}
+                  key={(_, i) => stagedKeys[i]}
+                  class="h-full"
+                >
+                  {#snippet row(f)}
+                    {#if f}
+                      {@const parts = formatPathParts(f.path)}
+                      <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
+                        <div
+                          class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors"
+                        >
+                          <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                          <button
+                            type="button"
+                            draggable="true"
+                            ondragstart={(e) => startSidebarFileDrag(e, f.path)}
+                            ondragend={endSidebarFileDrag}
+                            class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
+                            onclick={() => repoStore.selectFileDiff(f.path, true)}
+                            title={f.path}
+                          >
+                            {#if parts.dir}
+                              <span class="text-faint text-micro">{parts.dir}</span>
+                            {/if}
+                            <span class="text-textPrimary font-medium">{parts.name}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void repoStore.unstageFile(f.path);
+                            }}
+                            title="Unstage file"
+                            aria-label="Unstage file"
+                            class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
+                          >
+                            <Minus size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
+                  {/snippet}
+                </VirtualList>
+              </div>
+            {/if}
           {/if}
         </div>
-        {#if !sections.staged}
-          {#if filteredStaged.length === 0}
-            <div class="text-meta text-faint px-2 py-1.5 italic">
-              {isFiltering ? `No matches for '${fileFilter}'` : "No staged changes"}
-            </div>
-          {:else}
-            <div style="height: {listHeight(filteredStaged.length)}px">
-              <VirtualList
-                items={filteredStaged}
-                rowHeight={CHANGE_ROW_HEIGHT}
-                bind:scrollTop={stagedScroll}
-                key={(_, i) => stagedKeys[i]}
-                class="h-full"
-              >
-                {#snippet row(f)}
-                  {#if f}
-                    {@const parts = formatPathParts(f.path)}
-                    <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
-                      <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
-                        <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
-                        <button
-                          type="button"
-                          draggable="true"
-                          ondragstart={(e) => startSidebarFileDrag(e, f.path)}
-                          ondragend={endSidebarFileDrag}
-                          class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
-                          onclick={() => repoStore.selectFileDiff(f.path, true)}
-                          title={f.path}
-                        >
-                          {#if parts.dir}
-                            <span class="text-faint text-micro">{parts.dir}</span>
-                          {/if}
-                          <span class="text-textPrimary font-medium">{parts.name}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            void repoStore.unstageFile(f.path);
-                          }}
-                          title="Unstage file"
-                          aria-label="Unstage file"
-                          class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-danger shrink-0"
-                        >
-                          <Minus size={12} />
-                        </button>
-                      </div>
-                    </div>
-                  {/if}
-                {/snippet}
-              </VirtualList>
-            </div>
-          {/if}
-        {/if}
-      </div>
 
-      <!-- Unstaged / Working Tree Changes -->
-      <div>
-        <div class="flex items-center justify-between px-2 mb-1">
-          <button
-            type="button"
-            onclick={() => toggleSection("unstaged")}
-            aria-expanded={!sections.unstaged}
-            title={sections.unstaged ? "Expand working tree changes" : "Collapse working tree changes"}
-            class="flex items-center gap-1 gp-label hover:text-textPrimary transition-colors"
-          >
-            {#if sections.unstaged}
-              <ChevronRight size={12} />
-            {:else}
-              <ChevronDown size={12} />
-            {/if}
-            <span>
-              Changes ({isFiltering
-                ? `${filteredUnstaged.length} of ${unstagedFiles.length}`
-                : unstagedFiles.length})
-            </span>
-          </button>
-          {#if !sections.unstaged && unstagedFiles.length > 0}
+        <!-- Unstaged / Working Tree Changes -->
+        <div>
+          <div class="flex items-center justify-between px-2 mb-1">
             <button
               type="button"
-              onclick={stageAll}
-              title="Stage all files"
-              class="text-micro lowercase font-normal text-textMuted hover:text-ok transition-colors"
+              onclick={() => toggleSection("unstaged")}
+              aria-expanded={!sections.unstaged}
+              title={sections.unstaged ? "Expand working tree changes" : "Collapse working tree changes"}
+              class="flex items-center gap-1 gp-label hover:text-textPrimary transition-colors"
             >
-              stage all
+              {#if sections.unstaged}
+                <ChevronRight size={12} />
+              {:else}
+                <ChevronDown size={12} />
+              {/if}
+              <span>
+                Changes ({isFiltering ? `${filteredUnstaged.length} of ${unstagedFiles.length}` : unstagedFiles.length})
+              </span>
             </button>
+            {#if !sections.unstaged && unstagedFiles.length > 0}
+              <button
+                type="button"
+                onclick={stageAll}
+                title="Stage all files"
+                class="text-micro lowercase font-normal text-textMuted hover:text-ok transition-colors"
+              >
+                stage all
+              </button>
+            {/if}
+          </div>
+          {#if !sections.unstaged}
+            {#if filteredUnstaged.length === 0}
+              <div class="text-meta text-faint px-2 py-1.5 italic">
+                {isFiltering ? `No matches for '${fileFilter}'` : "Working tree clean"}
+              </div>
+            {:else}
+              <div style="height: {listHeight(filteredUnstaged.length)}px">
+                <VirtualList
+                  items={filteredUnstaged}
+                  rowHeight={CHANGE_ROW_HEIGHT}
+                  bind:scrollTop={unstagedScroll}
+                  key={(_, i) => unstagedKeys[i]}
+                  class="h-full"
+                >
+                  {#snippet row(f)}
+                    {#if f}
+                      {@const parts = formatPathParts(f.path)}
+                      <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
+                        <div
+                          class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors"
+                        >
+                          <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                          <button
+                            type="button"
+                            draggable="true"
+                            ondragstart={(e) => startSidebarFileDrag(e, f.path)}
+                            ondragend={endSidebarFileDrag}
+                            class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
+                            onclick={() => repoStore.selectFileDiff(f.path, false)}
+                            title={f.path}
+                          >
+                            {#if parts.dir}
+                              <span class="text-faint text-micro">{parts.dir}</span>
+                            {/if}
+                            <span class="text-textPrimary font-medium">{parts.name}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onclick={(e) => {
+                              e.stopPropagation();
+                              void repoStore.stageFile(f.path);
+                            }}
+                            title="Stage file"
+                            aria-label="Stage file"
+                            class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-ok shrink-0"
+                          >
+                            <Plus size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
+                  {/snippet}
+                </VirtualList>
+              </div>
+            {/if}
           {/if}
         </div>
-        {#if !sections.unstaged}
-          {#if filteredUnstaged.length === 0}
-            <div class="text-meta text-faint px-2 py-1.5 italic">
-              {isFiltering ? `No matches for '${fileFilter}'` : "Working tree clean"}
-            </div>
-          {:else}
-            <div style="height: {listHeight(filteredUnstaged.length)}px">
-              <VirtualList
-                items={filteredUnstaged}
-                rowHeight={CHANGE_ROW_HEIGHT}
-                bind:scrollTop={unstagedScroll}
-                key={(_, i) => unstagedKeys[i]}
-                class="h-full"
-              >
-                {#snippet row(f)}
-                  {#if f}
-                    {@const parts = formatPathParts(f.path)}
-                    <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
-                      <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
-                        <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
-                        <button
-                          type="button"
-                          draggable="true"
-                          ondragstart={(e) => startSidebarFileDrag(e, f.path)}
-                          ondragend={endSidebarFileDrag}
-                          class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
-                          onclick={() => repoStore.selectFileDiff(f.path, false)}
-                          title={f.path}
-                        >
-                          {#if parts.dir}
-                            <span class="text-faint text-micro">{parts.dir}</span>
-                          {/if}
-                          <span class="text-textPrimary font-medium">{parts.name}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            void repoStore.stageFile(f.path);
-                          }}
-                          title="Stage file"
-                          aria-label="Stage file"
-                          class="p-0.5 rounded-full opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-background hover:text-ok shrink-0"
-                        >
-                          <Plus size={12} />
-                        </button>
-                      </div>
-                    </div>
-                  {/if}
-                {/snippet}
-              </VirtualList>
-            </div>
-          {/if}
-        {/if}
       </div>
-    </div>
-    <ScrollCue target={bodyScroller} axis="y" endLabel={sectionBelow?.label} onEnd={sectionBelow ? revealSectionBelow : undefined} />
+      <ScrollCue
+        target={bodyScroller}
+        axis="y"
+        endLabel={sectionBelow?.label}
+        onEnd={sectionBelow ? revealSectionBelow : undefined}
+      />
     </div>
 
     <CommitComposer />
-    </div>
+  </div>
 
-    {#if $repoStore.currentPath}
-      <!-- The panel exists as soon as its tab does, so the tab's
+  {#if $repoStore.currentPath}
+    <!-- The panel exists as soon as its tab does, so the tab's
            aria-controls always resolves; only the Explorer itself waits until
            it is first shown. -->
-      <div
-        class="flex-1 min-h-0 flex flex-col"
-        class:hidden={sidebarView !== "files"}
-        role="tabpanel"
-        id={panelId("sidebar-view", "files")}
-        aria-labelledby={tabId("sidebar-view", "files")}
-        data-testid="sidebar-explorer-container"
-      >
-        {#if explorerMounted}
-          <LazyView
-            load={loadSidebarExplorer}
-            name="the file explorer"
-            props={{ repoPath: $repoStore.currentPath }}
-          />
-        {/if}
-      </div>
+    <div
+      class="flex-1 min-h-0 flex flex-col"
+      class:hidden={sidebarView !== "files"}
+      role="tabpanel"
+      id={panelId("sidebar-view", "files")}
+      aria-labelledby={tabId("sidebar-view", "files")}
+      data-testid="sidebar-explorer-container"
+    >
+      {#if explorerMounted}
+        <LazyView load={loadSidebarExplorer} name="the file explorer" props={{ repoPath: $repoStore.currentPath }} />
+      {/if}
+    </div>
 
-      <!-- Mounted only while shown: the graph pages history in and reads
+    <!-- Mounted only while shown: the graph pages history in and reads
            provenance for the rows in view, work nobody asked for while the
            tab is hidden. Its rows come from the graph store, so showing it
            again draws at once. -->
-      <div
-        class="flex-1 min-h-0 flex flex-col"
-        class:hidden={sidebarView !== "graph"}
-        role="tabpanel"
-        id={panelId("sidebar-view", "graph")}
-        aria-labelledby={tabId("sidebar-view", "graph")}
-        data-testid="sidebar-graph-container"
-      >
-        {#if sidebarView === "graph"}
-          <LazyView load={loadSidebarGraph} name="the commit graph" />
-        {/if}
-      </div>
-    {/if}
+    <div
+      class="flex-1 min-h-0 flex flex-col"
+      class:hidden={sidebarView !== "graph"}
+      role="tabpanel"
+      id={panelId("sidebar-view", "graph")}
+      aria-labelledby={tabId("sidebar-view", "graph")}
+      data-testid="sidebar-graph-container"
+    >
+      {#if sidebarView === "graph"}
+        <LazyView load={loadSidebarGraph} name="the commit graph" />
+      {/if}
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet rail()}
-    <!-- Collapsed rail: a 44 px column of icons. Everything the open sidebar
+  <!-- Collapsed rail: a 44 px column of icons. Everything the open sidebar
          does at a glance stays one click away. -->
-    <div class="flex flex-col items-center gap-3 pt-3 pb-2 flex-1 overflow-hidden" data-sidebar-rail>
+  <div class="flex flex-col items-center gap-3 pt-3 pb-2 flex-1 overflow-hidden" data-sidebar-rail>
+    <button
+      type="button"
+      onclick={toggleCollapsed}
+      title="Expand sidebar"
+      aria-label="Expand sidebar"
+      class="gp-icon-btn hover:text-accent"
+    >
+      <PanelLeftOpen size={15} />
+    </button>
+    <button
+      type="button"
+      onclick={() => selectRailView("git")}
+      title="Show Git in sidebar"
+      aria-label="Show Git in sidebar"
+      aria-pressed={sidebarView === "git"}
+      data-testid="sidebar-rail-git"
+      class="gp-icon-btn {sidebarView === 'git' ? 'text-accent bg-accent/15' : 'hover:text-accent'}"
+    >
+      <FolderGit2 size={15} />
+    </button>
+    {#if $repoStore.currentPath}
       <button
         type="button"
-        onclick={toggleCollapsed}
-        title="Expand sidebar"
-        aria-label="Expand sidebar"
-        class="gp-icon-btn hover:text-accent"
+        onclick={() => selectRailView("graph")}
+        title="Show the commit graph in sidebar"
+        aria-label="Show the commit graph in sidebar"
+        aria-pressed={sidebarView === "graph"}
+        data-testid="sidebar-rail-graph"
+        class="gp-icon-btn {sidebarView === 'graph' ? 'text-accent bg-accent/15' : 'hover:text-accent'}"
       >
-        <PanelLeftOpen size={15} />
+        <GitGraph size={15} />
       </button>
       <button
         type="button"
-        onclick={() => selectRailView("git")}
-        title="Show Git in sidebar"
-        aria-label="Show Git in sidebar"
-        aria-pressed={sidebarView === "git"}
-        data-testid="sidebar-rail-git"
-        class="gp-icon-btn {sidebarView === 'git' ? 'text-accent bg-accent/15' : 'hover:text-accent'}"
+        onclick={() => selectRailView("files")}
+        title="Show Explorer in sidebar"
+        aria-label="Show Explorer in sidebar"
+        aria-pressed={sidebarView === "files"}
+        data-testid="sidebar-rail-files"
+        class="gp-icon-btn {sidebarView === 'files' ? 'text-accent bg-accent/15' : 'hover:text-accent'}"
       >
-        <FolderGit2 size={15} />
+        <FolderTree size={15} />
       </button>
-      {#if $repoStore.currentPath}
-        <button
-          type="button"
-          onclick={() => selectRailView("graph")}
-          title="Show the commit graph in sidebar"
-          aria-label="Show the commit graph in sidebar"
-          aria-pressed={sidebarView === "graph"}
-          data-testid="sidebar-rail-graph"
-          class="gp-icon-btn {sidebarView === 'graph' ? 'text-accent bg-accent/15' : 'hover:text-accent'}"
-        >
-          <GitGraph size={15} />
-        </button>
-        <button
-          type="button"
-          onclick={() => selectRailView("files")}
-          title="Show Explorer in sidebar"
-          aria-label="Show Explorer in sidebar"
-          aria-pressed={sidebarView === "files"}
-          data-testid="sidebar-rail-files"
-          class="gp-icon-btn {sidebarView === 'files' ? 'text-accent bg-accent/15' : 'hover:text-accent'}"
-        >
-          <FolderTree size={15} />
-        </button>
-        <button type="button" onclick={() => void repoStore.previewUncommitted()}
-          class="text-micro font-mono font-semibold px-1 py-0 rounded-full min-w-[18px] text-center {dirtyCount > 0
-            ? 'bg-warn/15 text-warn border border-warn/35'
-            : 'border border-edge bg-surface text-textMuted'}"
-          title={`${dirtyCount} changed file${dirtyCount === 1 ? "" : "s"}`}
-        >
-          {dirtyCount}
-        </button>
-        {#if dirtyCount > 0}
-          <AgentCommitMenu compact={true} iconOnly={true} align="left" />
-        {/if}
-        <button
-          type="button"
-          class="gp-icon-btn hover:text-accent"
-          onclick={() => void repoStore.fetch()}
-          disabled={$repoStore.isLoading}
-          title="Fetch from remote"
-          aria-label="Fetch from remote"
-        >
-          <DownloadCloud size={14} />
-        </button>
-        <button
-          type="button"
-          class="gp-icon-btn hover:text-accent"
-          onclick={() => void repoStore.pull()}
-          disabled={$repoStore.isLoading}
-          title="Pull from upstream"
-          aria-label="Pull from upstream"
-        >
-          <ArrowDownToLine size={14} />
-        </button>
-        <button
-          type="button"
-          class="gp-icon-btn hover:text-accent"
-          onclick={() => void repoStore.push()}
-          disabled={$repoStore.isLoading}
-          title="Push to upstream"
-          aria-label="Push to upstream"
-        >
-          <ArrowUpFromLine size={14} />
-        </button>
+      <button
+        type="button"
+        onclick={() => void repoStore.previewUncommitted()}
+        class="text-micro font-mono font-semibold px-1 py-0 rounded-full min-w-[18px] text-center {dirtyCount > 0
+          ? 'bg-warn/15 text-warn border border-warn/35'
+          : 'border border-edge bg-surface text-textMuted'}"
+        title={`${dirtyCount} changed file${dirtyCount === 1 ? "" : "s"}`}
+      >
+        {dirtyCount}
+      </button>
+      {#if dirtyCount > 0}
+        <AgentCommitMenu compact={true} iconOnly={true} align="left" />
       {/if}
-    </div>
+      <button
+        type="button"
+        class="gp-icon-btn hover:text-accent"
+        onclick={() => void repoStore.fetch()}
+        disabled={$repoStore.isLoading}
+        title="Fetch from remote"
+        aria-label="Fetch from remote"
+      >
+        <DownloadCloud size={14} />
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn hover:text-accent"
+        onclick={() => void repoStore.pull()}
+        disabled={$repoStore.isLoading}
+        title="Pull from upstream"
+        aria-label="Pull from upstream"
+      >
+        <ArrowDownToLine size={14} />
+      </button>
+      <button
+        type="button"
+        class="gp-icon-btn hover:text-accent"
+        onclick={() => void repoStore.push()}
+        disabled={$repoStore.isLoading}
+        title="Push to upstream"
+        aria-label="Push to upstream"
+      >
+        <ArrowUpFromLine size={14} />
+      </button>
+    {/if}
+  </div>
 {/snippet}
 
 {#snippet resizer()}
-    <!-- Resize handle: drag, double-click resets, arrow keys step.
+  <!-- Resize handle: drag, double-click resets, arrow keys step.
          WAI-ARIA adjustable separator: focusable + keyboard-operable by design,
          so the div-with-role warnings are intentional. -->
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: this is the WAI-ARIA window-splitter pattern — a focusable
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+  <!-- Justified: this is the WAI-ARIA window-splitter pattern — a focusable
          `separator` with aria-valuenow/min/max, which the spec defines as
          interactive precisely when it is focusable. The rule treats every
          `separator` as non-interactive. -->
-    <div
-      role="separator"
-      aria-orientation="vertical"
-      aria-label="Resize sidebar"
-      tabindex="0"
-      aria-valuemin={SIDEBAR_MIN_WIDTH}
-      aria-valuemax={SIDEBAR_MAX_WIDTH}
-      aria-valuenow={$layoutStore.width}
-      style:z-index={LAYERS.STICKY} class="absolute top-0 right-[-3px] h-full w-[6px] cursor-col-resize hover:bg-accent/40 transition-colors"
-      title="Drag to resize · double-click to reset · ←/→ to nudge"
-      onpointerdown={startResize}
-      onpointermove={moveResize}
-      onpointerup={endResize}
-      onpointercancel={endResize}
-      onkeydown={resizeKeydown}
-      ondblclick={() => {
-        if (Date.now() - lastDragEndAt > 250) layoutStore.setWidth(SIDEBAR_DEFAULT_WIDTH);
-      }}
-    >
-    </div>
+  <div
+    role="separator"
+    aria-orientation="vertical"
+    aria-label="Resize sidebar"
+    tabindex="0"
+    aria-valuemin={SIDEBAR_MIN_WIDTH}
+    aria-valuemax={SIDEBAR_MAX_WIDTH}
+    aria-valuenow={$layoutStore.width}
+    style:z-index={LAYERS.STICKY}
+    class="absolute top-0 right-[-3px] h-full w-[6px] cursor-col-resize hover:bg-accent/40 transition-colors"
+    title="Drag to resize · double-click to reset · ←/→ to nudge"
+    onpointerdown={startResize}
+    onpointermove={moveResize}
+    onpointerup={endResize}
+    onpointercancel={endResize}
+    onkeydown={resizeKeydown}
+    ondblclick={() => {
+      if (Date.now() - lastDragEndAt > 250) layoutStore.setWidth(SIDEBAR_DEFAULT_WIDTH);
+    }}
+  >
+  </div>
 {/snippet}
 
 <!-- The window's one sidebar, in one of two modes (panelMode.ts).
@@ -1101,7 +1113,7 @@
      over the workspace, sliding on transform and opacity. -->
 <svelte:window onkeydown={escapeCloses} />
 
-  {#if overlay}
+{#if overlay}
   <aside
     class="gp-glass gp-sidebar relative bg-surface flex flex-col font-sans select-none text-xs shrink-0 h-full gp-pane"
     style="width:{SIDEBAR_COLLAPSED_WIDTH}px"
@@ -1116,7 +1128,9 @@
   {#if !collapsed}
     <aside
       class="gp-glass gp-sidebar bg-surface flex flex-col font-sans select-none text-xs h-full gp-pane shadow-float"
-      style="position:absolute; top:0; bottom:0; {$interfaceStore.sidebarSide === 'right' ? 'right:0' : 'left:0'}; width:{$layoutStore.width}px; z-index:{LAYERS.STICKY}"
+      style="position:absolute; top:0; bottom:0; {$interfaceStore.sidebarSide === 'right'
+        ? 'right:0'
+        : 'left:0'}; width:{$layoutStore.width}px; z-index:{LAYERS.STICKY}"
       data-waylode-moddable="true"
       data-waylode-region="sidebar"
       data-sidebar-mode="overlay"

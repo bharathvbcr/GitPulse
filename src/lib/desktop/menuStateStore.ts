@@ -141,7 +141,22 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
 
   const publish = () => {
     if (!started || disposed) return;
-    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads, disabledFeatures, os));
+    set(
+      computeMenuState(
+        repo,
+        prefs,
+        theme,
+        activity,
+        pending,
+        checking,
+        sessions,
+        records,
+        board,
+        inboxThreads,
+        disabledFeatures,
+        os,
+      ),
+    );
   };
 
   const refreshInbox = async (force: boolean) => {
@@ -221,15 +236,42 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
       }
       publish();
     }),
-    interfaceStore.subscribe((value) => { prefs = value; publish(); }),
-    themeStore.preferenceState.subscribe((value) => { theme = value; publish(); }),
-    repoStore.mutationActivity.subscribe((value) => { activity = value; publish(); }),
-    menuActivity.subscribe((value) => { pending = value; publish(); }),
-    updateCheckInFlight.subscribe((value) => { checking = value; publish(); }),
-    sessionActivity.subscribeStructural((value) => { sessions = value; publish(); }),
-    terminalSessions.subscribe((value) => { records = value; publish(); }),
-    featureStore.subscribe(({ disabled }) => { disabledFeatures = disabled; publish(); }),
-    hostPlatform.subscribe((value) => { os = value.os; publish(); }),
+    interfaceStore.subscribe((value) => {
+      prefs = value;
+      publish();
+    }),
+    themeStore.preferenceState.subscribe((value) => {
+      theme = value;
+      publish();
+    }),
+    repoStore.mutationActivity.subscribe((value) => {
+      activity = value;
+      publish();
+    }),
+    menuActivity.subscribe((value) => {
+      pending = value;
+      publish();
+    }),
+    updateCheckInFlight.subscribe((value) => {
+      checking = value;
+      publish();
+    }),
+    sessionActivity.subscribeStructural((value) => {
+      sessions = value;
+      publish();
+    }),
+    terminalSessions.subscribe((value) => {
+      records = value;
+      publish();
+    }),
+    featureStore.subscribe(({ disabled }) => {
+      disabledFeatures = disabled;
+      publish();
+    }),
+    hostPlatform.subscribe((value) => {
+      os = value.os;
+      publish();
+    }),
     expandedStacks.subscribe(() => publish()),
     collapsedInactiveGroups.subscribe(() => publish()),
     explicitlyExpandedGroups.subscribe(() => publish()),
@@ -237,7 +279,12 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
 
   if (isTauri()) {
     const boardWatch = createBoardAgents();
-    stops.push(boardWatch.subscribe((value) => { board = value; publish(); }));
+    stops.push(
+      boardWatch.subscribe((value) => {
+        board = value;
+        publish();
+      }),
+    );
     boardWatch.start();
     stops.push(() => boardWatch.stop());
 

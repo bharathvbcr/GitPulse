@@ -69,9 +69,7 @@ describe("GraphNodeTooltip", () => {
     const { body } = render(GraphNodeTooltip, {
       props: { row, hitKind: "node", authorCommitCount: 7 },
     });
-    expect(body.replace(/\s+/g, " ")).toContain(
-      "7 commits by Ada Lovelace in the loaded history",
-    );
+    expect(body.replace(/\s+/g, " ")).toContain("7 commits by Ada Lovelace in the loaded history");
   });
 
   it("names the merge point when the hover is an in-flight connector", () => {
@@ -102,9 +100,7 @@ describe("GraphNodeTooltip", () => {
       props: { row, hitKind: "avatar", authorCommitCount: 42 },
     });
     // Svelte wraps template text across source lines; compare flattened.
-    expect(body.replace(/\s+/g, " ")).toContain(
-      "42 commits by Ada Lovelace in the loaded history",
-    );
+    expect(body.replace(/\s+/g, " ")).toContain("42 commits by Ada Lovelace in the loaded history");
   });
 
   it("labels a mainline row with the branch the straight rail belongs to", () => {
@@ -132,9 +128,7 @@ describe("GraphNodeTooltip", () => {
     const cut: VisualCommitRow = {
       ...row,
       parent_ids: ["973005e086777e99c9a79c52144ceba5a22c919e"],
-      connections: [
-        { from_lane: 1, to_lane: 1, to_row_offset: 1, is_merge: false, color_index: 3, is_dangling: true },
-      ],
+      connections: [{ from_lane: 1, to_lane: 1, to_row_offset: 1, is_merge: false, color_index: 3, is_dangling: true }],
     };
     const window = render(GraphNodeTooltip, { props: { row: cut, hasMore: true } });
     expect(window.body).toContain('data-testid="dangling-strip"');
@@ -178,10 +172,9 @@ describe("GraphNodeTooltip", () => {
       const { body } = render(GraphNodeTooltip, {
         props: { row, hitKind: "avatar", authorCommitCount: count },
       });
-      expect(
-        body.replace(/\s+/g, " "),
-        `count ${count} must not render a strip`,
-      ).not.toContain("in the loaded history");
+      expect(body.replace(/\s+/g, " "), `count ${count} must not render a strip`).not.toContain(
+        "in the loaded history",
+      );
     }
   });
 });
@@ -204,7 +197,10 @@ describe("GraphNodeTooltip id line layout", () => {
     // tooltip left it 6px wide and rendered the 40-character id one glyph
     // per line (an 800px-tall card). The line must wrap so the id keeps
     // its width and the chips flow onto the next line.
-    const idLine = source.slice(source.indexOf('<span class="select-all break-all">{row.id}</span>') - 400, source.indexOf('<span class="select-all break-all">{row.id}</span>'));
+    const idLine = source.slice(
+      source.indexOf('<span class="select-all break-all">{row.id}</span>') - 400,
+      source.indexOf('<span class="select-all break-all">{row.id}</span>'),
+    );
     const container = idLine.slice(idLine.lastIndexOf("<div class="));
     expect(container).toContain("flex-wrap");
     expect(container).toContain("gap-x-2");

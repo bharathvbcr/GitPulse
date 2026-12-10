@@ -26,12 +26,7 @@ export interface VirtualWindow {
  * anchor has no position worth preserving, and unmeasurable geometry has no
  * scrollable content — rather than leaking NaN out of `Math.min`.
  */
-export function clampScrollTop(
-  scrollTop: number,
-  total: number,
-  rowHeight: number,
-  viewportHeight: number
-): number {
+export function clampScrollTop(scrollTop: number, total: number, rowHeight: number, viewportHeight: number): number {
   if (!Number.isFinite(scrollTop)) return 0;
   const safeScrollTop = Math.max(0, scrollTop);
   if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(rowHeight) || rowHeight <= 0) {
@@ -49,7 +44,7 @@ export function computeWindow(
   viewportHeight: number,
   totalRows: number,
   rowHeight: number,
-  overscan: number
+  overscan: number,
 ): VirtualWindow {
   if (!Number.isFinite(totalRows) || totalRows <= 0 || !Number.isFinite(rowHeight) || rowHeight <= 0) {
     return { start: 0, end: 0 };
@@ -99,7 +94,7 @@ export function ensureNonEmptyWindow(
   win: VirtualWindow,
   totalRows: number,
   rowHeight: number,
-  viewportHeight: number
+  viewportHeight: number,
 ): VirtualWindow {
   if (
     win.end > win.start ||

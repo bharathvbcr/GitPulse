@@ -1,13 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  DEFAULT_SORT,
-  HIDEABLE_COLUMNS,
-  hiddenFailures,
-  nextSort,
-  searchRows,
-  sortRows,
-  type SortKey,
-} from "./sort";
+import { DEFAULT_SORT, HIDEABLE_COLUMNS, hiddenFailures, nextSort, searchRows, sortRows, type SortKey } from "./sort";
 import { UNSCANNED, failedCell, readCell, type FleetLanguageStat, type FleetRow } from "./types";
 
 function language(name: string): FleetLanguageStat {
@@ -84,10 +76,7 @@ describe("sortRows keeps absences out of the comparison", () => {
   it("orders never-scanned before could-not-read, in both directions", () => {
     const only = [broken, never];
     for (const direction of ["asc", "desc"] as const) {
-      expect(sortRows(only, { key: "loc", direction }).map((r) => r.label)).toEqual([
-        "never",
-        "broken",
-      ]);
+      expect(sortRows(only, { key: "loc", direction }).map((r) => r.label)).toEqual(["never", "broken"]);
     }
   });
 
@@ -105,11 +94,7 @@ describe("sortRows orders every column", () => {
       row({ path: "/bad", label: "bad", severity: "conflicts" }),
       row({ path: "/old", label: "old", presence: "recent", severity: "conflicts" }),
     ];
-    expect(sortRows(rows, { key: "severity", direction: "asc" }).map((r) => r.label)).toEqual([
-      "bad",
-      "old",
-      "clean",
-    ]);
+    expect(sortRows(rows, { key: "severity", direction: "asc" }).map((r) => r.label)).toEqual(["bad", "old", "clean"]);
   });
 
   it("reads one number out of the two-number columns", () => {
@@ -117,17 +102,11 @@ describe("sortRows orders every column", () => {
       row({ path: "/a", label: "a", sync: readCell({ ahead: 1, behind: 1, stash: 0 }, null) }),
       row({ path: "/b", label: "b", sync: readCell({ ahead: 9, behind: 0, stash: 0 }, null) }),
     ];
-    expect(sortRows(rows, { key: "sync", direction: "desc" }).map((r) => r.label)).toEqual([
-      "b",
-      "a",
-    ]);
+    expect(sortRows(rows, { key: "sync", direction: "desc" }).map((r) => r.label)).toEqual(["b", "a"]);
   });
 
   it("breaks every tie by label, so the order is total and stable", () => {
-    const rows = [
-      row({ path: "/z", label: "z", loc: loc(5) }),
-      row({ path: "/a", label: "a", loc: loc(5) }),
-    ];
+    const rows = [row({ path: "/z", label: "z", loc: loc(5) }), row({ path: "/a", label: "a", loc: loc(5) })];
     for (const key of ["loc", "changes", "commits"] as SortKey[]) {
       expect(sortRows(rows, { key, direction: "desc" }).map((r) => r.label)).toEqual(["a", "z"]);
     }
@@ -221,7 +200,17 @@ describe("hiddenFailures", () => {
     // whose they are.
     expect(HIDEABLE_COLUMNS).not.toContain("repository");
     expect(HIDEABLE_COLUMNS).not.toContain("severity");
-    for (const key of ["changes", "sync", "work", "commits", "activity", "loc", "storage", "health", "coverage"] as SortKey[]) {
+    for (const key of [
+      "changes",
+      "sync",
+      "work",
+      "commits",
+      "activity",
+      "loc",
+      "storage",
+      "health",
+      "coverage",
+    ] as SortKey[]) {
       expect(HIDEABLE_COLUMNS, key).toContain(key);
     }
   });

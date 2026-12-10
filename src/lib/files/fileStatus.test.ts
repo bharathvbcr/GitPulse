@@ -27,11 +27,9 @@ function status(over: Partial<StatusLike> & Pick<StatusLike, "path">): StatusLik
 
 describe("classifyFileChange", () => {
   it("prefers conflict over staged/untracked", () => {
-    expect(
-      classifyFileChange(
-        status({ path: "a.ts", is_conflicted: true, is_staged: true, status_code: "UU" }),
-      ),
-    ).toBe("conflict");
+    expect(classifyFileChange(status({ path: "a.ts", is_conflicted: true, is_staged: true, status_code: "UU" }))).toBe(
+      "conflict",
+    );
   });
 
   it("treats ?? and ? as untracked even when spaces pad porcelain", () => {
@@ -40,9 +38,7 @@ describe("classifyFileChange", () => {
     expect(isUntrackedStatusCode(" ?")).toBe(true);
     expect(isUntrackedStatusCode("M ")).toBe(false);
     expect(classifyFileChange(status({ path: "n.ts", status_code: "??" }))).toBe("untracked");
-    expect(classifyFileChange(status({ path: "m.ts", is_staged: true, status_code: "M " }))).toBe(
-      "staged",
-    );
+    expect(classifyFileChange(status({ path: "m.ts", is_staged: true, status_code: "M " }))).toBe("staged");
     expect(classifyFileChange(status({ path: "u.ts", status_code: " M" }))).toBe("unstaged");
     expect(classifyFileChange(null)).toBe("clean");
   });
@@ -81,12 +77,9 @@ describe("summarizeStatuses", () => {
 
 describe("statusPathKey and mergeListedAndStatusPaths", () => {
   it("keys listing membership on sorted paths, ignoring churn", () => {
-    expect(
-      statusPathKey([
-        status({ path: "b.ts", additions: 9 }),
-        status({ path: "a.ts", additions: 1 }),
-      ]),
-    ).toBe("a.ts\nb.ts");
+    expect(statusPathKey([status({ path: "b.ts", additions: 9 }), status({ path: "a.ts", additions: 1 })])).toBe(
+      "a.ts\nb.ts",
+    );
     expect(statusPathKey([])).toBe("");
   });
 
@@ -100,23 +93,14 @@ describe("statusPathKey and mergeListedAndStatusPaths", () => {
   });
 
   it("unions status-only paths (deleted/renamed) onto the listing", () => {
-    expect(mergeListedAndStatusPaths(["a.ts", "b.ts"], ["b.ts", "gone.ts"])).toEqual([
-      "a.ts",
-      "b.ts",
-      "gone.ts",
-    ]);
+    expect(mergeListedAndStatusPaths(["a.ts", "b.ts"], ["b.ts", "gone.ts"])).toEqual(["a.ts", "b.ts", "gone.ts"]);
     expect(mergeListedAndStatusPaths(["a.ts"], [])).toEqual(["a.ts"]);
   });
 });
 
 describe("dirtyAncestorCounts", () => {
   it("counts every dirty descendant, not just the nearest one", () => {
-    const counts = dirtyAncestorCounts([
-      "src/lib/a.ts",
-      "src/lib/b.ts",
-      "src/lib/deep/c.ts",
-      "docs/readme.md",
-    ]);
+    const counts = dirtyAncestorCounts(["src/lib/a.ts", "src/lib/b.ts", "src/lib/deep/c.ts", "docs/readme.md"]);
     expect(counts.get("src")).toBe(3);
     expect(counts.get("src/lib")).toBe(3);
     expect(counts.get("src/lib/deep")).toBe(1);
@@ -145,8 +129,6 @@ describe("statusBadgeClass and statusBadgeLabel", () => {
     expect(statusBadgeLabel("unstaged", true)).toBe("Modified");
   });
 });
-
-
 
 it("partial staging remains visible in both status scopes and counts the file once", () => {
   const mixed = status({ path: "mixed.txt", status_code: "MM", is_staged: true, additions: 3, deletions: 2 });

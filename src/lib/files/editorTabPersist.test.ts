@@ -41,16 +41,21 @@ describe("editor tab persistence", () => {
 
   it("drops hostile paths and keeps one preview", () => {
     const storage = memoryStorage();
-    savePersistedEditorTabs(repo, {
-      tabs: [
-        { path: "../secrets.env", preview: false },
-        { path: "/etc/passwd", preview: true },
-        { path: "src/ok.ts", preview: true },
-        { path: "src/also.ts", preview: true },
-        { path: "bad\u0000name.ts", preview: false },
-      ],
-      active: "src/ok.ts",
-    }, true, storage);
+    savePersistedEditorTabs(
+      repo,
+      {
+        tabs: [
+          { path: "../secrets.env", preview: false },
+          { path: "/etc/passwd", preview: true },
+          { path: "src/ok.ts", preview: true },
+          { path: "src/also.ts", preview: true },
+          { path: "bad\u0000name.ts", preview: false },
+        ],
+        active: "src/ok.ts",
+      },
+      true,
+      storage,
+    );
     const loaded = loadPersistedEditorTabs(repo, storage);
     expect(loaded?.tabs.map((tab) => tab.path)).toEqual(["src/ok.ts", "src/also.ts"]);
     expect(loaded?.tabs.filter((tab) => tab.preview)).toHaveLength(1);

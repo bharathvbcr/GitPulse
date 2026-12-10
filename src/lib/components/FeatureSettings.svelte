@@ -1,12 +1,7 @@
 <script lang="ts">
   import Checkbox from "./Checkbox.svelte";
   import { featureStore } from "../features/featureStore";
-  import {
-    FEATURE_CATALOG,
-    PINNED_FEATURES,
-    PINNED_SURFACES,
-    type FeatureKind,
-  } from "../features/catalog";
+  import { FEATURE_CATALOG, PINNED_FEATURES, PINNED_SURFACES, type FeatureKind } from "../features/catalog";
   import { isFeatureDisabled } from "../features/clamp";
 
   /**
@@ -77,8 +72,8 @@
 
 {#if features.unreadable}
   <p class="text-micro text-warning" role="alert">
-    The features block in tools.json couldn't be read, so everything is on and changes are
-    refused until it is fixed or removed.{features.error ? ` ${features.error}` : ""}
+    The features block in tools.json couldn't be read, so everything is on and changes are refused until it is fixed or
+    removed.{features.error ? ` ${features.error}` : ""}
   </p>
 {:else if features.error}
   <p class="text-micro text-warning" role="alert">{features.error}</p>

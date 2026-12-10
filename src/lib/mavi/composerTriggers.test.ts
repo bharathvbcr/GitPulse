@@ -206,12 +206,7 @@ describe("filterRepoFiles", () => {
 
   it("prioritizes touched files when query is empty and respects limit", () => {
     const result = filterRepoFiles(files, "", ["src/lib/mavi/scrollPin.ts", "src/app.css"], 4);
-    expect(result).toEqual([
-      "src/lib/mavi/scrollPin.ts",
-      "src/app.css",
-      "README.md",
-      "docs/mavi/guide.md",
-    ]);
+    expect(result).toEqual(["src/lib/mavi/scrollPin.ts", "src/app.css", "README.md", "docs/mavi/guide.md"]);
   });
 
   it("prioritizes priorityPaths, then filename prefix/substring, then path matches", () => {

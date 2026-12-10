@@ -165,18 +165,19 @@
   const effectiveFolderMode = $derived(
     Boolean(folderMode || ($explorerBrowseFolder !== null && isExplorerBrowseFolder(repoPath))),
   );
-  const isReadOnly = $derived(
-    effectiveFolderMode || Boolean(doc?.readOnly) || isDocumentReadOnly(repoPath, filePath),
-  );
+  const isReadOnly = $derived(effectiveFolderMode || Boolean(doc?.readOnly) || isDocumentReadOnly(repoPath, filePath));
   const isExternalRoot = $derived(
     Boolean(
-      repoPath &&
-        agentRepoPath &&
-        !sameRepo(repoPath, agentRepoPath, { caseInsensitive: isCaseInsensitiveFs() }),
+      repoPath && agentRepoPath && !sameRepo(repoPath, agentRepoPath, { caseInsensitive: isCaseInsensitiveFs() }),
     ),
   );
   const externalRootLabel = $derived(
-    repoPath ? repoPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || repoPath : "",
+    repoPath
+      ? repoPath
+          .replace(/[\\/]+$/, "")
+          .split(/[\\/]/)
+          .pop() || repoPath
+      : "",
   );
   const fullDisplayPath = $derived(
     filePath && repoPath ? `${repoPath.replace(/[\\/]+$/, "")}/${filePath}` : (filePath ?? ""),
@@ -185,9 +186,7 @@
   const currentDraft = $derived(doc?.draft ?? null);
   const isDirty = $derived(Boolean(currentDraft));
   const activeConflict = $derived(documentConflict(doc));
-  const revealTarget = $derived(
-    revealSeq > 0 ? { line: revealLine, column: revealColumn, seq: revealSeq } : null,
-  );
+  const revealTarget = $derived(revealSeq > 0 ? { line: revealLine, column: revealColumn, seq: revealSeq } : null);
   const diffLines = $derived<AnnotatedDiffLine[]>(
     diffPayload?.text ? parseUnifiedDiff(diffPayload.text).filter((r) => r.type !== "meta") : [],
   );
@@ -441,11 +440,7 @@
     editDocument(repoPath, filePath, newContent, sourceContent);
   }
 
-  async function saveFile(
-    newContent: string,
-    overrideBase?: string | null,
-    overwrite = false,
-  ): Promise<void> {
+  async function saveFile(newContent: string, overrideBase?: string | null, overwrite = false): Promise<void> {
     if (isReadOnly) throw new Error("This file is read-only");
     if (!repoPath || !filePath) throw new Error("No active file to save");
     await saveDocument(repoPath, filePath, newContent, { overrideBase, overwrite });
@@ -536,9 +531,7 @@
   }
 
   async function handleCopyPath() {
-    const toCopy = filePath
-      ? (isExternalRoot ? fullDisplayPath : filePath)
-      : snippet?.content;
+    const toCopy = filePath ? (isExternalRoot ? fullDisplayPath : filePath) : snippet?.content;
     if (!toCopy) return;
     if (await copyText(toCopy)) {
       copiedPath = true;
@@ -647,7 +640,7 @@
         </button>
       {/if}
       {#if filePath}
-        <LanguageLogo filePath={filePath} size={13} />
+        <LanguageLogo {filePath} size={13} />
         {#if isExternalRoot}
           <span
             class="px-1.5 py-0.5 rounded bg-surface border border-border/65 font-mono text-micro text-textMuted shrink-0 max-w-32 truncate"
@@ -657,7 +650,9 @@
             {externalRootLabel}
           </span>
         {/if}
-        <span class="font-mono text-meta text-textPrimary truncate" title={isExternalRoot ? fullDisplayPath : filePath}>{filePath}</span>
+        <span class="font-mono text-meta text-textPrimary truncate" title={isExternalRoot ? fullDisplayPath : filePath}
+          >{filePath}</span
+        >
         {#if effectiveFolderMode}
           <span
             class="px-1.5 py-0.5 rounded bg-surface border border-border/65 text-micro text-textMuted shrink-0"
@@ -714,7 +709,9 @@
         <button
           type="button"
           class="gp-btn py-0! px-1.5! text-micro! flex items-center gap-1"
-          title={isExternalRoot ? "Insert @full-path into the active agent terminal" : "Insert @path into the active agent terminal"}
+          title={isExternalRoot
+            ? "Insert @full-path into the active agent terminal"
+            : "Insert @path into the active agent terminal"}
           data-testid="terminal-file-send-path"
           onclick={() => {
             if (!filePath) return;
@@ -821,7 +818,12 @@
     >
       <AlertCircle size={12} class="shrink-0 mt-0.5" />
       <span class="flex-1 wrap-break-word">{loadError}</span>
-      <button type="button" class="text-xs hover:text-textPrimary" aria-label="Dismiss" onclick={() => (loadError = null)}>✕</button>
+      <button
+        type="button"
+        class="text-xs hover:text-textPrimary"
+        aria-label="Dismiss"
+        onclick={() => (loadError = null)}>✕</button
+      >
     </div>
   {/if}
 
@@ -890,13 +892,15 @@
               Loading diff for {filePath}…
             </div>
           {:else if diffLines.length === 0}
-            <div class="h-full flex flex-col items-center justify-center gap-1.5 p-4 text-center text-textMuted text-xs">
-              <span>No uncommitted working-tree or staged changes in <code class="font-mono text-textPrimary">{filePath}</code>.</span>
-              <button
-                type="button"
-                class="gp-btn py-0.5! px-2! text-micro!"
-                onclick={() => setViewMode("code")}
+            <div
+              class="h-full flex flex-col items-center justify-center gap-1.5 p-4 text-center text-textMuted text-xs"
+            >
+              <span
+                >No uncommitted working-tree or staged changes in <code class="font-mono text-textPrimary"
+                  >{filePath}</code
+                >.</span
               >
+              <button type="button" class="gp-btn py-0.5! px-2! text-micro!" onclick={() => setViewMode("code")}>
                 View full file
               </button>
             </div>
@@ -912,7 +916,8 @@
                 {:else if row.newNo}
                   <button
                     type="button"
-                    class="w-full text-left flex items-stretch select-text cursor-pointer hover:brightness-110 {row.type === 'add'
+                    class="w-full text-left flex items-stretch select-text cursor-pointer hover:brightness-110 {row.type ===
+                    'add'
                       ? 'bg-ok/12 text-ok'
                       : 'text-textPrimary/90'}"
                     title={`Jump to line ${row.newNo} in Code view`}
@@ -923,10 +928,14 @@
                       }
                     }}
                   >
-                    <span class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/30">
+                    <span
+                      class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/30"
+                    >
                       {row.oldNo ?? ""}
                     </span>
-                    <span class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/40">
+                    <span
+                      class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/40"
+                    >
                       {row.newNo ?? ""}
                     </span>
                     <span class="w-4 shrink-0 text-center select-none text-textMuted">
@@ -940,10 +949,14 @@
                       ? 'bg-danger/12 text-danger'
                       : 'text-textPrimary/90'}"
                   >
-                    <span class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/30">
+                    <span
+                      class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/30"
+                    >
                       {row.oldNo ?? ""}
                     </span>
-                    <span class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/40">
+                    <span
+                      class="w-10 shrink-0 px-1.5 text-right text-micro text-faint tabular-nums select-none bg-surface/40"
+                    >
                       {row.newNo ?? ""}
                     </span>
                     <span class="w-4 shrink-0 text-center select-none text-textMuted">

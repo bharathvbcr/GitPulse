@@ -20,9 +20,7 @@ type BranchFixtureConfig = {
   }>;
 };
 
-function makeBranch(
-  overrides: Partial<BranchInfo> & Pick<BranchInfo, "name" | "tip_commit_id">,
-): BranchInfo {
+function makeBranch(overrides: Partial<BranchInfo> & Pick<BranchInfo, "name" | "tip_commit_id">): BranchInfo {
   return {
     is_current: false,
     is_remote: false,
@@ -297,10 +295,7 @@ describe("repoStore branch ref mutations (faceted refresh & tip-matched churn in
 
     // 1. Creating a branch at an arbitrary historical SHA with no donor must trigger `cmd_branch_stats`.
     harness.resetCounts();
-    await store.createBranch(
-      "feat/arbitrary-sha",
-      "9999999999999999999999999999999999999999",
-    );
+    await store.createBranch("feat/arbitrary-sha", "9999999999999999999999999999999999999999");
     await new Promise((r) => setTimeout(r, 15));
     expect(harness.calls.cmd_branch_stats).toBe(1);
 
@@ -346,19 +341,14 @@ describe("repoStore branch ref mutations (faceted refresh & tip-matched churn in
       ],
     });
 
-    const customInvoke: InvokeFn = async <T>(
-      cmd: string,
-      args?: Record<string, unknown>,
-    ): Promise<T> => {
+    const customInvoke: InvokeFn = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
       if (cmd === "cmd_create_branch") {
         const res = await harness.invoke<T>(cmd, args);
         // Simulate `main` advancing concurrently before `cmd_list_branches` runs!
         harness.setBranches(
-          harness.getBranches().map((b) =>
-            b.name === "main"
-              ? { ...b, tip_commit_id: "cccccccccccccccccccccccccccccccccccccccc" }
-              : b,
-          ),
+          harness
+            .getBranches()
+            .map((b) => (b.name === "main" ? { ...b, tip_commit_id: "cccccccccccccccccccccccccccccccccccccccc" } : b)),
         );
         return res;
       }
@@ -384,9 +374,7 @@ describe("repoStore branch ref mutations (faceted refresh & tip-matched churn in
 
     await store.openRepo("/repo");
     await new Promise((r) => setTimeout(r, 15));
-    expect(
-      get(store).branches.find((b) => b.name === "feat/donor")?.additions,
-    ).toBe(19);
+    expect(get(store).branches.find((b) => b.name === "feat/donor")?.additions).toBe(19);
 
     await store.createBranch("feat/new-after-base-move", "feat/donor");
     const created = get(store).branches.find((b) => b.name === "feat/new-after-base-move");
@@ -453,10 +441,7 @@ describe("repoStore branch ref mutations (faceted refresh & tip-matched churn in
     });
 
     let initialStatsPending = true;
-    const customInvoke: InvokeFn = async <T>(
-      cmd: string,
-      args?: Record<string, unknown>,
-    ): Promise<T> => {
+    const customInvoke: InvokeFn = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
       if (cmd === "cmd_branch_stats") {
         if (initialStatsPending) {
           await initialStatsGate;
@@ -519,10 +504,7 @@ describe("repoStore branch ref mutations (faceted refresh & tip-matched churn in
       statsUpdates: [],
     });
 
-    const customInvoke: InvokeFn = async <T>(
-      cmd: string,
-      args?: Record<string, unknown>,
-    ): Promise<T> => {
+    const customInvoke: InvokeFn = async <T>(cmd: string, args?: Record<string, unknown>): Promise<T> => {
       if (cmd === "cmd_branch_stats" && (harness.calls.cmd_create_branch ?? 0) > 0) {
         await new Promise((r) => setTimeout(r, 80));
         return {

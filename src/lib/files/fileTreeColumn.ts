@@ -29,18 +29,12 @@ export const FILE_TREE_COLUMN_STORAGE_KEY = "gitpulse_file_tree_column";
 export function fileTreeMaxWidth(paneWidth: number, reserve = FILE_TREE_MIN_WIDTH): number {
   if (!Number.isFinite(paneWidth) || paneWidth <= 0) return FILE_TREE_ABSOLUTE_MAX;
   const half = Math.floor(paneWidth * FILE_TREE_MAX_FRACTION);
-  const room = Number.isFinite(reserve)
-    ? Math.floor(paneWidth - Math.max(0, reserve))
-    : half;
+  const room = Number.isFinite(reserve) ? Math.floor(paneWidth - Math.max(0, reserve)) : half;
   return Math.max(FILE_TREE_MIN_WIDTH, Math.min(half, room, FILE_TREE_ABSOLUTE_MAX));
 }
 
 /** Pixel width safe to store and to paint. Non-finite input is the default. */
-export function clampFileTreeWidth(
-  px: number,
-  paneWidth = 0,
-  reserve = FILE_TREE_MIN_WIDTH,
-): number {
+export function clampFileTreeWidth(px: number, paneWidth = 0, reserve = FILE_TREE_MIN_WIDTH): number {
   if (!Number.isFinite(px)) return FILE_TREE_DEFAULT_WIDTH;
   const cap = fileTreeMaxWidth(paneWidth, reserve);
   return Math.min(cap, Math.max(FILE_TREE_MIN_WIDTH, Math.round(px)));
@@ -75,16 +69,10 @@ function readStorage(): Storage | null {
   }
 }
 
-export function saveFileTreeWidth(
-  width: number,
-  storage: Pick<Storage, "setItem"> | null = readStorage(),
-): void {
+export function saveFileTreeWidth(width: number, storage: Pick<Storage, "setItem"> | null = readStorage()): void {
   if (!storage) return;
   try {
-    storage.setItem(
-      FILE_TREE_COLUMN_STORAGE_KEY,
-      JSON.stringify({ width: clampFileTreeWidth(width) }),
-    );
+    storage.setItem(FILE_TREE_COLUMN_STORAGE_KEY, JSON.stringify({ width: clampFileTreeWidth(width) }));
   } catch {
     /* quota / private mode — the in-memory width still stands */
   }

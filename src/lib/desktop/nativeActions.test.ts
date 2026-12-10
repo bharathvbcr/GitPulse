@@ -91,11 +91,20 @@ describe("dispatchNativeMenu", () => {
 
   it("rejects invalid section destinations instead of opening a fallback pane", () => {
     const h = handlers();
-    for (const id of ["section:", "section:work", "section:work:", "section:work:diff",
-      "section:unknown:graph", "section:history:diff:extra", "section:__proto__:graph",
-      "section:history:Diff", `section:history:${"x".repeat(10000)}`,
+    for (const id of [
+      "section:",
+      "section:work",
+      "section:work:",
+      "section:work:diff",
+      "section:unknown:graph",
+      "section:history:diff:extra",
+      "section:__proto__:graph",
+      "section:history:Diff",
+      `section:history:${"x".repeat(10000)}`,
       // Retired: Search and Blame are toggles inside Code's Explorer now.
-      "section:code:search", "section:code:blame"]) {
+      "section:code:search",
+      "section:code:blame",
+    ]) {
       expect(dispatchNativeMenu({ id }, h)).toBe(false);
     }
     expect(h.calls).toEqual([]);
@@ -103,12 +112,34 @@ describe("dispatchNativeMenu", () => {
 
   it("routes Help and zoom commands exactly once", () => {
     const h = handlers();
-    for (const id of ["shortcuts", "diagnostics", "documentation", "release-notes",
-      "report-issue", "setup-tools", "walkthrough", "permissions", "zoom-in", "zoom-out", "reset-zoom"]) {
+    for (const id of [
+      "shortcuts",
+      "diagnostics",
+      "documentation",
+      "release-notes",
+      "report-issue",
+      "setup-tools",
+      "walkthrough",
+      "permissions",
+      "zoom-in",
+      "zoom-out",
+      "reset-zoom",
+    ]) {
       expect(dispatchNativeMenu({ id }, h)).toBe(true);
     }
-    expect(h.calls).toEqual(["shortcuts", "diagnostics", "documentation", "releaseNotes",
-      "reportIssue", "setupTools", "openWalkthrough", "openPermissions", "zoomIn", "zoomOut", "resetZoom"]);
+    expect(h.calls).toEqual([
+      "shortcuts",
+      "diagnostics",
+      "documentation",
+      "releaseNotes",
+      "reportIssue",
+      "setupTools",
+      "openWalkthrough",
+      "openPermissions",
+      "zoomIn",
+      "zoomOut",
+      "resetZoom",
+    ]);
   });
 
   it("routes file and repository commands", () => {
@@ -133,13 +164,7 @@ describe("dispatchNativeMenu", () => {
     dispatchNativeMenu({ id: "tab-insights" }, h);
     dispatchNativeMenu({ id: "tab-code" }, h);
     dispatchNativeMenu({ id: "theme-system" }, h);
-    expect(h.calls).toEqual([
-      "tab:history",
-      "tab:work",
-      "tab:insights",
-      "tab:code",
-      "themeSystem",
-    ]);
+    expect(h.calls).toEqual(["tab:history", "tab:work", "tab:insights", "tab:code", "themeSystem"]);
   });
 
   it("routes every registered view tab", () => {
@@ -165,9 +190,7 @@ describe("dispatchNativeMenu", () => {
 
   it("opens a recent path and ignores empty recent", () => {
     const h = handlers();
-    expect(
-      dispatchNativeMenu({ id: "open-recent", path: "/tmp/repo" }, h),
-    ).toBe(true);
+    expect(dispatchNativeMenu({ id: "open-recent", path: "/tmp/repo" }, h)).toBe(true);
     expect(dispatchNativeMenu({ id: "open-recent" }, h)).toBe(false);
     expect(h.calls).toEqual(["recent:/tmp/repo"]);
   });
@@ -204,9 +227,7 @@ describe("dispatchNativeMenu", () => {
 describe("repoWindowTitle", () => {
   it("formats repo and branch for Mission Control / the Window menu", () => {
     expect(repoWindowTitle(null, null)).toBe("Waylode");
-    expect(repoWindowTitle("/Users/acme/gitpulse", "main")).toBe(
-      "gitpulse — main",
-    );
+    expect(repoWindowTitle("/Users/acme/gitpulse", "main")).toBe("gitpulse — main");
     expect(repoWindowTitle("/Users/acme/gitpulse", null)).toBe("gitpulse");
   });
 });
@@ -288,7 +309,16 @@ describe("dispatchNativeMenu — every id reaches its own handler", () => {
     // A handler added without a route here would otherwise go unnoticed; the
     // path-taking and error handlers are routed separately below.
     const routed = new Set(ROUTES.map(([, handler]) => handler));
-    const exempt = new Set(["setTab", "activateRepo", "focusAgent", "openRecent", "openRepo", "openError", "setDropActive", "jumpRepoTab"]);
+    const exempt = new Set([
+      "setTab",
+      "activateRepo",
+      "focusAgent",
+      "openRecent",
+      "openRepo",
+      "openError",
+      "setDropActive",
+      "jumpRepoTab",
+    ]);
     const declared = Object.keys(handlers()).filter((k) => k !== "calls");
     const unrouted = declared.filter((k) => !routed.has(k) && !exempt.has(k));
     expect(unrouted).toEqual([]);

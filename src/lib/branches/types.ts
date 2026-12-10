@@ -330,7 +330,15 @@ export interface WorktreeRemoval {
  */
 export type MergeTeardownError =
   /** The merge conflicted. `rolled_back` false means the main checkout is still mid-merge (`rollback_error` says what is left). */
-  | { code: "conflict"; message: string; paths: string[]; total: number; rolled_back: boolean; rollback_error: string | null; candidate?: string | null }
+  | {
+      code: "conflict";
+      message: string;
+      paths: string[];
+      total: number;
+      rolled_back: boolean;
+      rollback_error: string | null;
+      candidate?: string | null;
+    }
   /** The branch is not at the commit that was checked; nothing was merged. */
   | { code: "moved"; message: string; branch: string; expected: string; actual: string }
   /** The worktree was cut from a branch or base the target no longer is. */
@@ -434,19 +442,28 @@ export function worktreeSetupNotices(
   const notices: string[] = [];
   if (when !== "create" && done.cleanup_error) notices.push(done.cleanup_error);
   if (when !== "create" && done.sweep_problems?.length) {
-    notices.push(`Leftover files from an earlier worktree removal couldn't be cleared: ${done.sweep_problems.join("; ")}`);
+    notices.push(
+      `Leftover files from an earlier worktree removal couldn't be cleared: ${done.sweep_problems.join("; ")}`,
+    );
   }
   if (when === "merge" && done.worktree_removed === false) {
-    notices.push(`Merged, but the worktree was not removed: ${done.removal_error ?? "no reason was given"}. The merge stands; remove the worktree when it is free.`);
+    notices.push(
+      `Merged, but the worktree was not removed: ${done.removal_error ?? "no reason was given"}. The merge stands; remove the worktree when it is free.`,
+    );
   } else if (when === "merge" && done.branch_deleted === false) {
-    notices.push(`Merged and the worktree was removed, but the branch was kept: ${done.branch_error ?? "no reason was given"}`);
+    notices.push(
+      `Merged and the worktree was removed, but the branch was kept: ${done.branch_error ?? "no reason was given"}`,
+    );
   }
-  if (done.cache_error) notices.push(`The worktree was created, but its build caches were not copied: ${done.cache_error}`);
+  if (done.cache_error)
+    notices.push(`The worktree was created, but its build caches were not copied: ${done.cache_error}`);
   if (when === "create" && done.clone_budget) notices.push(done.clone_budget);
   if (done.hook_error) {
-    notices.push(when === "create"
-      ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
-      : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`);
+    notices.push(
+      when === "create"
+        ? `The worktree was created, but its post-create hook did not finish, so it may not be set up: ${done.hook_error}`
+        : `The merge and teardown finished, but the post-merge hook did not: ${done.hook_error}`,
+    );
   }
   if (done.hook_notice) notices.push(done.hook_notice);
   if (when === "merge" && done.checkout_note) notices.push(done.checkout_note);
@@ -461,4 +478,3 @@ export interface ReflinkResult {
   is_cow: boolean;
   duration_ms: number;
 }
-

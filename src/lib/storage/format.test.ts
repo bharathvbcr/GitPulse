@@ -1,12 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  deltaClass,
-  formatAge,
-  formatDelta,
-  formatSnapshotTime,
-  humanBytes,
-  pctOf,
-} from "./format";
+import { deltaClass, formatAge, formatDelta, formatSnapshotTime, humanBytes, pctOf } from "./format";
 
 describe("humanBytes", () => {
   it("renders exact small values", () => {

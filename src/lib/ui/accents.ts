@@ -123,13 +123,8 @@ export interface AccentTarget {
  * glass tint and the canvas graph's `--accent-color` are all declared in terms
  * of it, so they follow from this one assignment.
  */
-export function applyAccent(
-  id: string,
-  theme: Theme,
-  target?: AccentTarget | null,
-): void {
-  const root =
-    target ?? (typeof document !== "undefined" ? document.documentElement : null);
+export function applyAccent(id: string, theme: Theme, target?: AccentTarget | null): void {
+  const root = target ?? (typeof document !== "undefined" ? document.documentElement : null);
   if (!root) return;
   if (accentOverride !== null) {
     root.style.setProperty("--c-accent", accentOverride);

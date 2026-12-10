@@ -129,9 +129,18 @@ export function compare(expected, shards) {
   for (const shard of shards) for (const id of shard) seen.set(id, (seen.get(id) ?? 0) + 1);
   const readable = (/** @type {string} */ id) => id.replaceAll("\t", " ");
   return {
-    missing: [...expected].filter((id) => !seen.has(id)).map(readable).sort(),
-    unlisted: [...seen.keys()].filter((id) => !expected.has(id)).map(readable).sort(),
-    duplicated: [...seen].filter(([, count]) => count > 1).map(([id]) => readable(id)).sort(),
+    missing: [...expected]
+      .filter((id) => !seen.has(id))
+      .map(readable)
+      .sort(),
+    unlisted: [...seen.keys()]
+      .filter((id) => !expected.has(id))
+      .map(readable)
+      .sort(),
+    duplicated: [...seen]
+      .filter(([, count]) => count > 1)
+      .map(([id]) => readable(id))
+      .sort(),
   };
 }
 
@@ -165,7 +174,8 @@ export function main(argv = process.argv.slice(2)) {
     else reports.push(argv[i]);
   }
   try {
-    if (!list || !Number.isInteger(count) || count < 1) throw new CouldNotRun("--list and a positive --shards are required");
+    if (!list || !Number.isInteger(count) || count < 1)
+      throw new CouldNotRun("--list and a positive --shards are required");
     if (reports.length !== count) {
       throw new CouldNotRun(`expected ${count} shard reports, got ${reports.length}`);
     }
@@ -178,9 +188,16 @@ export function main(argv = process.argv.slice(2)) {
     const sizes = shards.map((shard) => shard.length).join(" + ");
     if (missing.length || unlisted.length || duplicated.length) {
       /** @type {[string, string[]][]} */
-      const groups = [["not run by any shard", missing], ["run but not listed", unlisted], ["run by more than one shard", duplicated]];
+      const groups = [
+        ["not run by any shard", missing],
+        ["run but not listed", unlisted],
+        ["run by more than one shard", duplicated],
+      ];
       for (const [label, ids] of groups) {
-        if (ids.length) console.error(`FAIL: ${ids.length} test(s) ${label}:\n  ${ids.slice(0, 20).join("\n  ")}${ids.length > 20 ? `\n  … and ${ids.length - 20} more` : ""}`);
+        if (ids.length)
+          console.error(
+            `FAIL: ${ids.length} test(s) ${label}:\n  ${ids.slice(0, 20).join("\n  ")}${ids.length > 20 ? `\n  … and ${ids.length - 20} more` : ""}`,
+          );
       }
       return 1;
     }

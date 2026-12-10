@@ -43,7 +43,13 @@ describe("saveExport in the app", () => {
     const { downloads, download } = recorder();
     const failure = new Error("The folder chosen for Dusk.json no longer exists.");
     await expect(
-      saveExport(theme, { native: true, saveNative: async () => { throw failure; }, download }),
+      saveExport(theme, {
+        native: true,
+        saveNative: async () => {
+          throw failure;
+        },
+        download,
+      }),
     ).rejects.toBe(failure);
     expect(downloads).toEqual([]);
   });
@@ -73,7 +79,10 @@ describe("saveExport without a native shell", () => {
   it("gives each kind its own media type", async () => {
     const { downloads, download } = recorder();
     await saveExport({ kind: "pulse_card", fileName: "r-pulse-card.svg", data: "<svg/>" }, { native: false, download });
-    await saveExport({ kind: "terminal_output", fileName: "terminal-output.txt", data: "$ ls" }, { native: false, download });
+    await saveExport(
+      { kind: "terminal_output", fileName: "terminal-output.txt", data: "$ ls" },
+      { native: false, download },
+    );
     expect(downloads.map((d) => d.blob.type)).toEqual(["image/svg+xml", "text/plain"]);
   });
 
@@ -98,8 +107,12 @@ describe("anchorDownload", () => {
     const link = {
       href: "",
       download: "",
-      click() { clicks.push({ href: this.href, download: this.download }); },
-      remove() { removed.push(this.download); },
+      click() {
+        clicks.push({ href: this.href, download: this.download });
+      },
+      remove() {
+        removed.push(this.download);
+      },
     };
     const doc = {
       createElement: () => link,

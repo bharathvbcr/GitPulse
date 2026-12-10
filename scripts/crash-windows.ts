@@ -323,7 +323,13 @@ function hookExists(sources: Record<string, string>, hook: Hook): "yes" | "no" |
   const source = sources[hook.file];
   if (source === undefined) return "unloaded";
   const src = prepare(source);
-  return hook.kind === "env" ? (envLiterals(src).includes(hook.name) ? "yes" : "no") : declarations(src, hook.name).length > 0 ? "yes" : "no";
+  return hook.kind === "env"
+    ? envLiterals(src).includes(hook.name)
+      ? "yes"
+      : "no"
+    : declarations(src, hook.name).length > 0
+      ? "yes"
+      : "no";
 }
 
 const hookKey = (hook: Hook) => `${hook.kind}:${hook.file}:${hook.name}`;
@@ -355,7 +361,8 @@ function checkTest(id: string, ref: TestRef, sources: Record<string, string>, er
   }
   const declared = ref.cfg ?? [];
   if (!sameSet(facts.cfgs, declared)) {
-    const shown = (list: string[]) => (list.length === 0 ? "none" : list.map((entry) => `cfg(${compact(entry)})`).join(", "));
+    const shown = (list: string[]) =>
+      list.length === 0 ? "none" : list.map((entry) => `cfg(${compact(entry)})`).join(", ");
     errors.push(
       `${id}: test '${ref.name}' in ${ref.file} is gated by ${shown(facts.cfgs)} but the row declares cfg ${shown(declared)}`,
     );
@@ -375,7 +382,8 @@ export function checkTable(table: Table, sources: Record<string, string>, scopeF
   const byEngine: Report["byEngine"] = {};
   let covered = 0;
   let uncovered = 0;
-  if (scopeFiles.length === 0) errors.push("the scope is empty: the guard scanned no file, so it can vouch for nothing");
+  if (scopeFiles.length === 0)
+    errors.push("the scope is empty: the guard scanned no file, so it can vouch for nothing");
 
   const ids = new Map<string, number>();
   for (const row of table.rows) ids.set(row.id, (ids.get(row.id) ?? 0) + 1);
@@ -398,7 +406,8 @@ export function checkTable(table: Table, sources: Record<string, string>, scopeF
       if (row.injection.kind === "none") {
         errors.push(`${id}: covered row has injection none; a window nothing can inject at is not covered`);
       }
-      if (row.reason !== undefined && row.reason.trim() !== "") errors.push(`${id}: covered row carries a reason for being uncovered`);
+      if (row.reason !== undefined && row.reason.trim() !== "")
+        errors.push(`${id}: covered row carries a reason for being uncovered`);
     } else if (row.status === "uncovered") {
       if (row.reason === undefined || row.reason.trim() === "") errors.push(`${id}: uncovered row has no reason`);
       if (tests.length > 0) errors.push(`${id}: uncovered row lists tests; cover it, or move them to nearestTests`);
@@ -411,7 +420,8 @@ export function checkTable(table: Table, sources: Record<string, string>, scopeF
       named.add(hookKey(hook));
       const where = hookExists(sources, hook);
       if (where === "unloaded") errors.push(`${id}: hook '${hook.name}' cites ${hook.file}, which was not loaded`);
-      else if (where === "no") errors.push(`${id}: hook '${hook.name}' (${hook.kind}) no longer exists in ${hook.file}`);
+      else if (where === "no")
+        errors.push(`${id}: hook '${hook.name}' (${hook.kind}) no longer exists in ${hook.file}`);
     }
 
     for (const ref of tests) checkTest(id, ref, sources, errors);

@@ -72,9 +72,9 @@ describe("fileGlance says what was found, not what the struct holds", () => {
   });
 
   it("prefers an explicit degraded reason, folded to one clause", () => {
-    expect(
-      glanceOf({ degraded_reason: "index older than the file; rebuild to compare bodies" }),
-    ).toBe("index older than the file");
+    expect(glanceOf({ degraded_reason: "index older than the file; rebuild to compare bodies" })).toBe(
+      "index older than the file",
+    );
   });
 
   it("an unavailable preview is never silent about being unavailable", () => {
@@ -139,25 +139,18 @@ describe("the five parse outcomes devmap actually emits", () => {
 
   it("treats clean as trustworthy and every other outcome as not", () => {
     for (const { status, degraded, delta } of OUTCOMES) {
-      const h = fileHonesty(
-        file({ parse_status: status, degraded_reason: degraded, delta_available: delta }),
-      );
+      const h = fileHonesty(file({ parse_status: status, degraded_reason: degraded, delta_available: delta }));
       const shouldTrust = status === "clean";
       expect(h.unreliable, `${status}: wrong reliability`).toBe(!shouldTrust);
       expect(h.claim_clean, `${status}: wrong claim_clean`).toBe(shouldTrust);
-      expect(
-        fileGlance(h) === "no callers break",
-        `${status}: glance disagrees with reliability`,
-      ).toBe(shouldTrust);
+      expect(fileGlance(h) === "no callers break", `${status}: glance disagrees with reliability`).toBe(shouldTrust);
     }
   });
 
   it("names a cause for every outcome that is not clean", () => {
     for (const { status, degraded, delta } of OUTCOMES.filter((o) => o.status !== "clean")) {
       const g = fileGlance(
-        fileHonesty(
-          file({ parse_status: status, degraded_reason: degraded, delta_available: delta }),
-        ),
+        fileHonesty(file({ parse_status: status, degraded_reason: degraded, delta_available: delta })),
       );
       expect(g.length, `${status}: empty glance`).toBeGreaterThan(0);
       expect(g, `${status}: read as clean`).not.toBe("no callers break");

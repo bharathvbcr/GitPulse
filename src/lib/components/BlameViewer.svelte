@@ -262,7 +262,12 @@
   }
 
   $effect(() => {
-    return () => { disposed = true; queued = null; inflight?.cancel(); detailScope.dispose(); };
+    return () => {
+      disposed = true;
+      queued = null;
+      inflight?.cancel();
+      detailScope.dispose();
+    };
   });
 
   // Selection- and freshness-driven blame load, memoized on a fingerprint of
@@ -273,14 +278,11 @@
   const blameFingerprint = $derived.by(() => {
     const selected = $repoStore.selectedFilePath;
     const repo = $currentRepoPath;
-    const fileStatus = selected
-      ? $repoStore.statuses.find((s) => s.path === selected)
-      : undefined;
+    const fileStatus = selected ? $repoStore.statuses.find((s) => s.path === selected) : undefined;
     const statusCode = fileStatus
       ? `${fileStatus.status_code}:${fileStatus.is_staged}:${fileStatus.additions}:${fileStatus.deletions}`
       : "";
-    const tip =
-      $repoStore.branches.find((b) => b.is_current)?.tip_commit_id ?? "";
+    const tip = $repoStore.branches.find((b) => b.is_current)?.tip_commit_id ?? "";
     const revision = repo ? ($contentRevisions[repo] ?? "") : "";
     return `${repo ?? ""}\u0000${selected ?? ""}\u0000${statusCode}\u0000${tip}\u0000${revision}`;
   });
@@ -422,7 +424,13 @@
     }
     const topRow = Math.max(
       0,
-      Math.floor(untrack(() => listScroll) / Math.max(1, untrack(() => ROW))),
+      Math.floor(
+        untrack(() => listScroll) /
+          Math.max(
+            1,
+            untrack(() => ROW),
+          ),
+      ),
     );
     const anchor = firstMatchFrom(blameMatches, topRow);
     const nextIdx = anchor < 0 ? 0 : anchor;
@@ -556,7 +564,10 @@
   }
 </script>
 
-<div bind:this={blameRootEl} class="flex-1 flex flex-col bg-background h-full text-xs font-mono select-none overflow-hidden">
+<div
+  bind:this={blameRootEl}
+  class="flex-1 flex flex-col bg-background h-full text-xs font-mono select-none overflow-hidden"
+>
   <!-- Toolbar -->
   <div class="px-4 py-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 font-sans shrink-0">
     <div class="flex flex-1 items-center gap-3 min-w-0 basis-56">
@@ -587,7 +598,9 @@
           data-blame-revision
           class="gp-chip shrink-0 font-sans"
           data-tone="accent"
-          title="Blaming {atRevision.path} as it stood at {atRevision.revision}, the parent of {shortHash(atRevision.from)}"
+          title="Blaming {atRevision.path} as it stood at {atRevision.revision}, the parent of {shortHash(
+            atRevision.from,
+          )}"
         >
           at {shortHash(atRevision.revision)}{atRevision.path !== filePath ? ` · ${atRevision.path}` : ""}
         </span>
@@ -692,10 +705,10 @@
                   class="flex-1 min-w-[2px] flex items-end transition-colors bg-background/60
                          focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent
                          {isSelected({ kind: 'bucket', key: period.key })
-                           ? 'ring-1 ring-inset ring-accent bg-accent/10'
-                           : period.lines > 0
-                             ? 'hover:bg-surfaceHover'
-                             : ''}"
+                    ? 'ring-1 ring-inset ring-accent bg-accent/10'
+                    : period.lines > 0
+                      ? 'hover:bg-surfaceHover'
+                      : ''}"
                   aria-pressed={isSelected({ kind: "bucket", key: period.key })}
                   aria-disabled={period.lines === 0}
                   aria-label={describePeriod(period)}
@@ -723,9 +736,7 @@
             </div>
           </div>
         {:else}
-          <p class="flex-1 min-w-0 text-meta text-textMuted leading-tight">
-            No dated lines to place on a timeline.
-          </p>
+          <p class="flex-1 min-w-0 text-meta text-textMuted leading-tight"> No dated lines to place on a timeline. </p>
         {/if}
 
         <!--
@@ -745,17 +756,20 @@
                 aria-pressed={isSelected({ kind: "band", id: share.band.id })}
                 aria-disabled={share.lines === 0}
                 aria-label="{share.band.label}: {formatShare(share.percent)} of the file, {plural(share.lines, 'line')}"
-                title="{formatShare(share.percent)} of the file is {share.band.label}{share.lines > 0 ? ' — click to show only those lines' : ''}"
+                title="{formatShare(share.percent)} of the file is {share.band.label}{share.lines > 0
+                  ? ' — click to show only those lines'
+                  : ''}"
                 onclick={() => selectBand(share)}
                 class="gp-chip cursor-pointer tabular-nums
                        {isSelected({ kind: 'band', id: share.band.id })
-                         ? ''
-                         : share.lines > 0
-                           ? 'hover:bg-surfaceHover'
-                           : 'opacity-45'}"
+                  ? ''
+                  : share.lines > 0
+                    ? 'hover:bg-surfaceHover'
+                    : 'opacity-45'}"
                 data-tone={isSelected({ kind: "band", id: share.band.id }) ? "accent" : undefined}
               >
-                <span class="w-2.5 h-2.5 rounded-full shrink-0" style:background-color={bandColor(share.band, "fill")}></span>
+                <span class="w-2.5 h-2.5 rounded-full shrink-0" style:background-color={bandColor(share.band, "fill")}
+                ></span>
                 <span>{share.band.label}</span>
                 <span class="text-faint">{formatShare(share.percent)}</span>
               </button>
@@ -773,7 +787,8 @@
                          {isSelected({ kind: 'bucket', key: extra.key }) ? '' : 'hover:bg-surfaceHover'}"
                   data-tone={isSelected({ kind: "bucket", key: extra.key }) ? "accent" : undefined}
                 >
-                  {extra.label} {formatShare(extra.percent)}
+                  {extra.label}
+                  {formatShare(extra.percent)}
                 </button>
               {/each}
             </div>
@@ -788,7 +803,10 @@
           </span>
           <button
             type="button"
-            onclick={() => { selection = null; listScroll = 0; }}
+            onclick={() => {
+              selection = null;
+              listScroll = 0;
+            }}
             class="gp-btn"
             data-variant="ghost"
             data-size="sm"
@@ -813,15 +831,18 @@
           <span class="sr-only">Loading blame for {filePath}…</span>
         </div>
       {:else if errorMsg}
-        <div class="h-full flex flex-col items-center justify-center gap-3 text-danger font-sans text-xs p-4 text-center">
-          <span class="max-w-md"><span class="font-medium">{describeFailure({ verb: "load", object: "blame" }, errorMsg).headline}</span> {errorMsg}</span>
-          <button type="button" onclick={retryBlame} class="gp-btn" data-size="sm">
-            Try again
-          </button>
+        <div
+          class="h-full flex flex-col items-center justify-center gap-3 text-danger font-sans text-xs p-4 text-center"
+        >
+          <span class="max-w-md"
+            ><span class="font-medium">{describeFailure({ verb: "load", object: "blame" }, errorMsg).headline}</span>
+            {errorMsg}</span
+          >
+          <button type="button" onclick={retryBlame} class="gp-btn" data-size="sm"> Try again </button>
         </div>
       {:else if blameLines.length > 0}
-      <div class="flex-1 min-h-0 flex">
-        <!-- contentWidth: blame rows are source, and a long line used to be
+        <div class="flex-1 min-h-0 flex">
+          <!-- contentWidth: blame rows are source, and a long line used to be
              clipped at the pane edge with no way to reach the rest of it. One
              shared horizontal scrollbar, with every row's age tint running the
              full width of it.
@@ -829,31 +850,32 @@
              No vertical padding: the rail beside it measures its own height and
              calls it the list's viewport, and padding inside the scroller would
              make the two disagree by exactly that much. -->
-        <VirtualList
-          items={visibleLines}
-          contentWidth
-          bind:scrollTop={listScroll}
-          rowHeight={ROW}
-          overscan={15}
-          class="flex-1 min-w-0 h-full px-1.5"
-        >
-          {#snippet row(line, index)}
-            {#if line}
-              {@const uncommitted = isUncommittedLine(line)}
-              <!-- Consecutive lines from one commit are one block: the hash and
+          <VirtualList
+            items={visibleLines}
+            contentWidth
+            bind:scrollTop={listScroll}
+            rowHeight={ROW}
+            overscan={15}
+            class="flex-1 min-w-0 h-full px-1.5"
+          >
+            {#snippet row(line, index)}
+              {#if line}
+                {@const uncommitted = isUncommittedLine(line)}
+                <!-- Consecutive lines from one commit are one block: the hash and
                    author are stated once at its head and the rest of the block
                    stays quiet, which is what lets the eye see the block at all.
                    The hash stays reachable on every line — hover or focus — so
                    grouping never costs a reader the way back to the commit. -->
-              {@const grouped = index > 0 && visibleLines[index - 1]?.commit_id === line.commit_id}
-              {@const inHoveredCommit = !uncommitted && hoverCommit === line.commit_id}
-              {@const isTargetLine = highlightedLineNo === line.line_no}
-              {@const rowMatches = blameMatchesByRow.get(index) ?? []}
-              {@const contentSpans = rowMatches.length > 0
-                ? sliceTokensWithMatches(line.content, [{ text: line.content }], rowMatches, (text) => ({ text }))
-                : null}
-              <!-- svelte-ignore a11y_no_static_element_interactions -->
-              <!-- Justified: the pointer handlers activate nothing. They tint
+                {@const grouped = index > 0 && visibleLines[index - 1]?.commit_id === line.commit_id}
+                {@const inHoveredCommit = !uncommitted && hoverCommit === line.commit_id}
+                {@const isTargetLine = highlightedLineNo === line.line_no}
+                {@const rowMatches = blameMatchesByRow.get(index) ?? []}
+                {@const contentSpans =
+                  rowMatches.length > 0
+                    ? sliceTokensWithMatches(line.content, [{ text: line.content }], rowMatches, (text) => ({ text }))
+                    : null}
+                <!-- svelte-ignore a11y_no_static_element_interactions -->
+                <!-- Justified: the pointer handlers activate nothing. They tint
                    the rest of the hovered commit's lines, which a reader who
                    is not pointing at a row cannot be missing. Every action in
                    the row is on a real button, and the same grouping is
@@ -864,60 +886,86 @@
                    row: a commit is one block, and fifteen boxes do not read as
                    one. A background class would be dead here anyway — the age
                    tint is inline and would win. -->
-              <div
-                data-blame-line={line.line_no}
-                data-blame-grouped={grouped ? "true" : undefined}
-                data-blame-block={inHoveredCommit ? "true" : undefined}
-                data-blame-target-line={isTargetLine ? "true" : undefined}
-                class="flex items-center w-full rounded-r-md pl-0.5 pr-1"
-                style:height={`${ROW}px`}
-                style:box-shadow={isTargetLine ? "inset 2px 0 0 rgb(var(--c-accent))" : inHoveredCommit ? "inset 2px 0 0 rgb(var(--c-accent) / 0.7)" : undefined}
-                style:background-color={isTargetLine ? "rgb(var(--c-accent) / 0.14)" : blameRowTint(line, timeline.nowMs)}
-                onmouseenter={() => (hoverCommit = line.commit_id)}
-                onmouseleave={() => (hoverCommit = null)}
-              >
-                {#if uncommitted}
-                  <span
-                    class="w-16 px-2 text-micro font-mono text-faint italic text-left shrink-0 truncate"
-                    title="Not committed yet"
-                  >{grouped ? "" : "uncommitted"}</span>
-                {:else}
-                  <button
-                    type="button"
-                    class="w-16 px-2 text-micro text-accent font-mono select-none cursor-pointer hover:underline text-left shrink-0 transition-opacity
+                <div
+                  data-blame-line={line.line_no}
+                  data-blame-grouped={grouped ? "true" : undefined}
+                  data-blame-block={inHoveredCommit ? "true" : undefined}
+                  data-blame-target-line={isTargetLine ? "true" : undefined}
+                  class="flex items-center w-full rounded-r-md pl-0.5 pr-1"
+                  style:height={`${ROW}px`}
+                  style:box-shadow={isTargetLine
+                    ? "inset 2px 0 0 rgb(var(--c-accent))"
+                    : inHoveredCommit
+                      ? "inset 2px 0 0 rgb(var(--c-accent) / 0.7)"
+                      : undefined}
+                  style:background-color={isTargetLine
+                    ? "rgb(var(--c-accent) / 0.14)"
+                    : blameRowTint(line, timeline.nowMs)}
+                  onmouseenter={() => (hoverCommit = line.commit_id)}
+                  onmouseleave={() => (hoverCommit = null)}
+                >
+                  {#if uncommitted}
+                    <span
+                      class="w-16 px-2 text-micro font-mono text-faint italic text-left shrink-0 truncate"
+                      title="Not committed yet">{grouped ? "" : "uncommitted"}</span
+                    >
+                  {:else}
+                    <button
+                      type="button"
+                      class="w-16 px-2 text-micro text-accent font-mono select-none cursor-pointer hover:underline text-left shrink-0 transition-opacity
                            {grouped ? 'opacity-0 hover:opacity-100 focus-visible:opacity-100' : ''}"
-                    title="{shortHash(line.commit_id)} — {line.author_name}, {$timestampFormat.title(line.timestamp)}"
-                    onclick={() => {
-                      repoStore.inspectCommitInHistory(line.commit_id);
-                    }}
-                  >{shortHash(line.commit_id)}</button>
-                {/if}
-                {#if line.previous_commit && !grouped}
-                  <button
-                    type="button"
-                    data-blame-parent
-                    class="w-4 shrink-0 flex items-center justify-center text-faint hover:text-accent focus-visible:text-accent"
-                    title="Blame the parent of {shortHash(line.commit_id)} ({shortHash(line.previous_commit)}{line.previous_path && line.previous_path !== (atRevision?.path ?? filePath) ? `, ${line.previous_path}` : ''})"
-                    aria-label="Blame the parent of commit {shortHash(line.commit_id)}"
-                    onclick={() => stepToParent(line)}
-                  ><CornerLeftUp size={11} /></button>
-                {:else}
-                  <span class="w-4 shrink-0"></span>
-                {/if}
-                <span class="w-24 px-2 text-micro text-textMuted truncate font-sans shrink-0">{grouped ? "" : line.author_name}</span>
-                <span
-                  class="w-[74px] px-1.5 text-micro text-faint truncate font-sans shrink-0 tabular-nums"
-                  title={$timestampFormat.title(line.timestamp) || undefined}
-                >{grouped ? "" : $timestampFormat.text(line.timestamp)}</span>
-                <span class="w-8 px-2 text-right text-faint text-micro select-none shrink-0">{line.line_no}</span>
-                <span class={hitBadgeClass(coverageHits.get(line.line_no))}>{coverageHits.get(line.line_no) ?? "·"}</span>
-                <span class="gp-diff-text px-3 whitespace-pre text-textPrimary {coverageHitClass(coverageHits.get(line.line_no))}">{#if contentSpans}{#each contentSpans as span}<span class={span.match === 'active' ? 'rounded-sm bg-warn text-onWarn' : span.match === 'match' ? 'rounded-sm bg-warn/30' : ''}>{span.text}</span>{/each}{:else}{line.content}{/if}</span>
-              </div>
-            {/if}
-          {/snippet}
-        </VirtualList>
+                      title="{shortHash(line.commit_id)} — {line.author_name}, {$timestampFormat.title(line.timestamp)}"
+                      onclick={() => {
+                        repoStore.inspectCommitInHistory(line.commit_id);
+                      }}>{shortHash(line.commit_id)}</button
+                    >
+                  {/if}
+                  {#if line.previous_commit && !grouped}
+                    <button
+                      type="button"
+                      data-blame-parent
+                      class="w-4 shrink-0 flex items-center justify-center text-faint hover:text-accent focus-visible:text-accent"
+                      title="Blame the parent of {shortHash(line.commit_id)} ({shortHash(
+                        line.previous_commit,
+                      )}{line.previous_path && line.previous_path !== (atRevision?.path ?? filePath)
+                        ? `, ${line.previous_path}`
+                        : ''})"
+                      aria-label="Blame the parent of commit {shortHash(line.commit_id)}"
+                      onclick={() => stepToParent(line)}><CornerLeftUp size={11} /></button
+                    >
+                  {:else}
+                    <span class="w-4 shrink-0"></span>
+                  {/if}
+                  <span class="w-24 px-2 text-micro text-textMuted truncate font-sans shrink-0"
+                    >{grouped ? "" : line.author_name}</span
+                  >
+                  <span
+                    class="w-[74px] px-1.5 text-micro text-faint truncate font-sans shrink-0 tabular-nums"
+                    title={$timestampFormat.title(line.timestamp) || undefined}
+                    >{grouped ? "" : $timestampFormat.text(line.timestamp)}</span
+                  >
+                  <span class="w-8 px-2 text-right text-faint text-micro select-none shrink-0">{line.line_no}</span>
+                  <span class={hitBadgeClass(coverageHits.get(line.line_no))}
+                    >{coverageHits.get(line.line_no) ?? "·"}</span
+                  >
+                  <span
+                    class="gp-diff-text px-3 whitespace-pre text-textPrimary {coverageHitClass(
+                      coverageHits.get(line.line_no),
+                    )}"
+                    >{#if contentSpans}{#each contentSpans as span}<span
+                          class={span.match === "active"
+                            ? "rounded-sm bg-warn text-onWarn"
+                            : span.match === "match"
+                              ? "rounded-sm bg-warn/30"
+                              : ""}>{span.text}</span
+                        >{/each}{:else}{line.content}{/if}</span
+                  >
+                </div>
+              {/if}
+            {/snippet}
+          </VirtualList>
 
-        <!--
+          <!--
           The age rail: the whole file's age, as one heat strip.
 
           The timeline says how much of this file is recent; only the rail says
@@ -927,49 +975,49 @@
           projected here, freshest tone winning each bucket and the intensity
           saying how much of the bucket that tone really is.
         -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <!-- Justified: pointer-only by design and marked presentation so
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <!-- Justified: pointer-only by design and marked presentation so
              assistive tech skips it, exactly as the diff map is. It activates
              nothing a keyboard cannot already do — the list scrolls, and every
              region it points at is reachable from the timeline's own buttons,
              which are focusable and say what they hold. -->
-        <div
-          data-blame-rail
-          bind:clientHeight={railHeight}
-          class="group/rail relative h-full w-3 shrink-0 cursor-pointer select-none overflow-hidden
+          <div
+            data-blame-rail
+            bind:clientHeight={railHeight}
+            class="group/rail relative h-full w-3 shrink-0 cursor-pointer select-none overflow-hidden
                  bg-surface/90 hover:w-4"
-          title="Code age map — click or drag to navigate"
-          role="presentation"
-          onpointerdown={(e) => {
-            (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-            onRailPointer(e);
-          }}
-          onpointermove={(e) => {
-            if (e.buttons === 1) onRailPointer(e);
-          }}
-        >
-          {#if scrollBand}
-            <div
-              data-blame-rail-band
-              class="pointer-events-none absolute inset-x-0 rounded-sm bg-accent/10 ring-1 ring-inset ring-accent/40"
-              style:top={`${scrollBand.topPct}%`}
-              style:height={`${scrollBand.heightPct}%`}
-            ></div>
-          {/if}
-          <!-- Square marks, unlike the diff map's sparse rounded ticks: these
+            title="Code age map — click or drag to navigate"
+            role="presentation"
+            onpointerdown={(e) => {
+              (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+              onRailPointer(e);
+            }}
+            onpointermove={(e) => {
+              if (e.buttons === 1) onRailPointer(e);
+            }}
+          >
+            {#if scrollBand}
+              <div
+                data-blame-rail-band
+                class="pointer-events-none absolute inset-x-0 rounded-sm bg-accent/10 ring-1 ring-inset ring-accent/40"
+                style:top={`${scrollBand.topPct}%`}
+                style:height={`${scrollBand.heightPct}%`}
+              ></div>
+            {/if}
+            <!-- Square marks, unlike the diff map's sparse rounded ticks: these
                tile the whole rail, and rounding every 6px mark notches a run
                of forty same-age lines into a dotted line. -->
-          {#each ageTicks as tick (tick.key)}
-            <div
-              data-blame-tick={tick.tone}
-              class="pointer-events-none absolute left-0.5 right-0.5"
-              style:top={`${tick.topPct}%`}
-              style:height={`${tick.heightPct}%`}
-              style:background-color={toneColor(tick.tone, tick.weight)}
-            ></div>
-          {/each}
+            {#each ageTicks as tick (tick.key)}
+              <div
+                data-blame-tick={tick.tone}
+                class="pointer-events-none absolute left-0.5 right-0.5"
+                style:top={`${tick.topPct}%`}
+                style:height={`${tick.heightPct}%`}
+                style:background-color={toneColor(tick.tone, tick.weight)}
+              ></div>
+            {/each}
+          </div>
         </div>
-      </div>
       {:else}
         <EmptyState
           icon={Search}

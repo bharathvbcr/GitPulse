@@ -39,7 +39,12 @@ import { DETACHED_STATUS, ENDING_STATUS } from "./sessionStatus";
 export { DETACHED_STATUS, ENDING_STATUS };
 
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
-type Confirm = (options: { title: string; message: string; confirmLabel: string; destructive: boolean }) => Promise<boolean>;
+type Confirm = (options: {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  destructive: boolean;
+}) => Promise<boolean>;
 
 const KEY_PREFIX = "detached:";
 const adoptionSettledStore = writable(false);
@@ -76,10 +81,7 @@ export function reclaimAdoptedSession(
 ): { sessionId: string; repoPath: string; launcher: LauncherKind; title?: string } | null {
   const adopted = get(registry).find(
     (record) =>
-      isAdoptedSession(record) &&
-      record.sessionId === sessionId &&
-      Boolean(record.reveal) &&
-      !record.taskRunId,
+      isAdoptedSession(record) && record.sessionId === sessionId && Boolean(record.reveal) && !record.taskRunId,
   );
   if (!adopted || !adopted.sessionId) return null;
   const drop = adoptedDrops.get(adopted.sessionId);
@@ -106,7 +108,10 @@ export function isAdoptedSession(record: Pick<TerminalSessionRecord, "key">): bo
  * The question before stopping an adopted session. Always asked: it is
  * running by definition, and nothing on this page has seen what it is doing.
  */
-export function stopQuestion(listing: Pick<TerminalListing, "run_id">, label: string): { title: string; message: string } {
+export function stopQuestion(
+  listing: Pick<TerminalListing, "run_id">,
+  label: string,
+): { title: string; message: string } {
   return {
     title: `Stop ${label}?`,
     message: listing.run_id
@@ -134,19 +139,25 @@ export function handOverDetachedRun(
 export function parseListing(raw: unknown): TerminalListing | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const row = raw as Record<string, unknown>;
-  const text = (value: unknown, max = 4096) => typeof value === "string" && value.length > 0 && value.length <= max && !value.includes("\0");
+  const text = (value: unknown, max = 4096) =>
+    typeof value === "string" && value.length > 0 && value.length <= max && !value.includes("\0");
   const optional = (value: unknown) => value === null || text(value, 128);
   if (!text(row.id, 128) || !text(row.shell) || !text(row.cwd) || !text(row.repo)) return null;
   if (!optional(row.launcher) || !optional(row.run_id) || typeof row.detached !== "boolean") return null;
-  if (row.parent_session_id !== undefined && row.parent_session_id !== null && !text(row.parent_session_id, 128)) return null;
+  if (row.parent_session_id !== undefined && row.parent_session_id !== null && !text(row.parent_session_id, 128))
+    return null;
   if (row.title !== undefined && row.title !== null && !text(row.title, 512)) return null;
   if (row.name !== undefined && row.name !== null && !text(row.name, 128)) return null;
   if (row.isolation !== undefined && row.isolation !== null && !isIsolation(row.isolation, text)) return null;
   const parsedTitle = typeof row.title === "string" ? row.title.trim() : "";
   const parsedName = typeof row.name === "string" ? row.name.trim() : "";
   return {
-    id: row.id as string, shell: row.shell as string, cwd: row.cwd as string, repo: row.repo as string,
-    launcher: (row.launcher as string | null) ?? null, run_id: (row.run_id as string | null) ?? null,
+    id: row.id as string,
+    shell: row.shell as string,
+    cwd: row.cwd as string,
+    repo: row.repo as string,
+    launcher: (row.launcher as string | null) ?? null,
+    run_id: (row.run_id as string | null) ?? null,
     detached: row.detached,
     ...(row.ending === true ? { ending: true } : {}),
     ...(typeof row.parent_session_id === "string" ? { parent_session_id: row.parent_session_id } : {}),
@@ -222,7 +233,13 @@ function listDetached(
     sessionId: listing.id,
     async close(origin) {
       // Stop in the Sessions list unless a tab's close (a restored tab not yet shown) says otherwise.
-      settleKill(listing.id, await invoke<KillOutcome>("cmd_terminal_kill", { sessionId: listing.id, origin: origin ?? "sessions_list_stop" }));
+      settleKill(
+        listing.id,
+        await invoke<KillOutcome>("cmd_terminal_kill", {
+          sessionId: listing.id,
+          origin: origin ?? "sessions_list_stop",
+        }),
+      );
       settle("closed");
       drop();
     },
@@ -248,8 +265,10 @@ function listDetached(
   }
   function drop() {
     adoptedDrops.delete(listing.id);
-    unsubscribe?.(); unsubscribe = null;
-    slot?.release(); slot = null;
+    unsubscribe?.();
+    unsubscribe = null;
+    slot?.release();
+    slot = null;
   }
   slot.identify(listing.id);
   adoptedDrops.set(listing.id, drop);
@@ -271,7 +290,13 @@ function listDetached(
 export function keepDetached(
   listing: TerminalListing,
   slot: Slot,
-  deps: { invoke?: Invoke; confirm?: Confirm; bus?: PtyBus; family?: string | null; conversations?: Conversations } = {},
+  deps: {
+    invoke?: Invoke;
+    confirm?: Confirm;
+    bus?: PtyBus;
+    family?: string | null;
+    conversations?: Conversations;
+  } = {},
 ): void {
   const current = slot.current?.();
   const liveTitle = current?.title?.trim() || undefined;
@@ -319,18 +344,20 @@ function launcherOf(listing: TerminalListing): LauncherKind {
  * Returns how many were adopted; a listing that fails adopts none and says
  * so by throwing, because "none" and "could not look" are not the same.
  */
-export async function adoptDetachedSessions(deps: {
-  invoke?: Invoke;
-  confirm?: Confirm;
-  bus?: PtyBus;
-  registry?: ReturnType<typeof createSessionRegistry>;
-  /**
-   * A checkout's repository family (`repoStore.familyOf`), so an attempt's
-   * session in a worktree with no tab is shown in an open checkout of the
-   * same repository (`taskLaunches.hostTabFor`). Absent: none is looked up.
-   */
-  familyOf?: (path: string) => Promise<string | null>;
-} = {}): Promise<number> {
+export async function adoptDetachedSessions(
+  deps: {
+    invoke?: Invoke;
+    confirm?: Confirm;
+    bus?: PtyBus;
+    registry?: ReturnType<typeof createSessionRegistry>;
+    /**
+     * A checkout's repository family (`repoStore.familyOf`), so an attempt's
+     * session in a worktree with no tab is shown in an open checkout of the
+     * same repository (`taskLaunches.hostTabFor`). Absent: none is looked up.
+     */
+    familyOf?: (path: string) => Promise<string | null>;
+  } = {},
+): Promise<number> {
   const invoke = deps.invoke ?? (tauriInvoke as Invoke);
   const bus = deps.bus ?? tauriBus;
   const confirm = deps.confirm ?? askConfirm;

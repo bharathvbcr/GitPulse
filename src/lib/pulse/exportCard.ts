@@ -102,10 +102,7 @@ const COLOR = {
 
 const EM_DASH = "—";
 const EN_DASH = "–";
-const MONTHS = [
-  "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-  "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-] as const;
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"] as const;
 
 interface Chip {
   readonly text: string;
@@ -178,8 +175,7 @@ function fitLines(text: string, maxChars = MEANING_CHARS, maxLines = MEANING_MAX
 
   if (overflow && lines.length > 0) {
     const last = lines[lines.length - 1];
-    lines[lines.length - 1] =
-      last.length >= maxChars ? `${last.slice(0, maxChars - 1)}…` : `${last}…`;
+    lines[lines.length - 1] = last.length >= maxChars ? `${last.slice(0, maxChars - 1)}…` : `${last}…`;
   }
   return lines;
 }
@@ -258,11 +254,7 @@ function locTile(options: ExportCardOptions): Tile {
 
 function halfLifeTile(options: ExportCardOptions): Tile {
   if (options.halfLifeDays === null || options.halfLifeDays === undefined) {
-    return unmeasured(
-      "CODE HALF-LIFE",
-      "The blame scan has not completed. This is not an age of zero.",
-      NOT_MEASURED,
-    );
+    return unmeasured("CODE HALF-LIFE", "The blame scan has not completed. This is not an age of zero.", NOT_MEASURED);
   }
   const days = Math.max(0, Math.round(options.halfLifeDays));
   return {
@@ -345,10 +337,7 @@ function renderTile(tile: Tile, x: number, y: number): string {
     ? `<tspan class="gp-unit" dx="${tile.unit === "%" ? 2 : 6}" fill="${COLOR.body}">${xmlText(tile.unit)}</tspan>`
     : "";
   const meaning = fitLines(tile.meaning)
-    .map(
-      (line, index) =>
-        `    <text x="${TILE_PAD}" y="${92 + index * 16}" class="gp-mean">${xmlText(line)}</text>`,
-    )
+    .map((line, index) => `    <text x="${TILE_PAD}" y="${92 + index * 16}" class="gp-mean">${xmlText(line)}</text>`)
     .join("\n");
 
   return `  <g transform="translate(${x}, ${y})">
@@ -360,9 +349,7 @@ ${meaning}
 }
 
 function renderRow(tiles: readonly Tile[], y: number): string {
-  return tiles
-    .map((tile, index) => renderTile(tile, PAD + index * (TILE_W + TILE_GAP), y))
-    .join("\n");
+  return tiles.map((tile, index) => renderTile(tile, PAD + index * (TILE_W + TILE_GAP), y)).join("\n");
 }
 
 function renderGroupLabel(text: string, y: number): string {
@@ -381,11 +368,7 @@ export function generatePulseSvgCard(options: ExportCardOptions): string {
       options.conventionalPct,
       "Share of subjects in Conventional Commits form: feat:, fix:, docs:.",
     ),
-    percentTile(
-      "SIGNED COMMITS",
-      options.signedPct,
-      "Share of commits that carry a signature. Not verified.",
-    ),
+    percentTile("SIGNED COMMITS", options.signedPct, "Share of commits that carry a signature. Not verified."),
   ];
   const codeRow: Tile[] = [locTile(options), halfLifeTile(options), busFactorTile(options)];
 

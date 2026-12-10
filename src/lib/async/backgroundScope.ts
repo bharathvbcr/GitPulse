@@ -24,18 +24,27 @@ export function installBackgroundScope(options: {
       retainedKeys: workspace.openTabs.map((tab) => tab.path),
       visible: !isBackgroundDocument(options.target),
     };
-    if (previous && previous.activeKey === next.activeKey && previous.visible === next.visible &&
+    if (
+      previous &&
+      previous.activeKey === next.activeKey &&
+      previous.visible === next.visible &&
       previous.retainedKeys.length === next.retainedKeys.length &&
-      previous.retainedKeys.every((key, i) => key === next.retainedKeys[i])) return;
+      previous.retainedKeys.every((key, i) => key === next.retainedKeys[i])
+    )
+      return;
     previous = next;
     options.apply(next);
   }
-  const frame = options.frame !== undefined
-    ? options.frame
-    : options.target === (typeof document === "undefined" ? null : document) && typeof window !== "undefined"
-      ? window
-      : null;
-  const unsubscribe = options.subscribe((next) => { workspace = next; update(); });
+  const frame =
+    options.frame !== undefined
+      ? options.frame
+      : options.target === (typeof document === "undefined" ? null : document) && typeof window !== "undefined"
+        ? window
+        : null;
+  const unsubscribe = options.subscribe((next) => {
+    workspace = next;
+    update();
+  });
   const unbind = bindForegroundChanges(options.target, frame, update);
   update();
   return () => {

@@ -57,8 +57,13 @@ export async function runHarnessPage({ engine, page, query, deadlineSeconds, xte
       server.middlewares.use(reportPath, (request, response) => {
         let html = "";
         request.setEncoding("utf8");
-        request.on("data", (chunk) => { html += chunk; });
-        request.on("end", () => { response.end("ok"); deliver(html); });
+        request.on("data", (chunk) => {
+          html += chunk;
+        });
+        request.on("end", () => {
+          response.end("ok");
+          deliver(html);
+        });
       });
     },
   };
@@ -82,10 +87,17 @@ export async function runHarnessPage({ engine, page, query, deadlineSeconds, xte
       const patched = allowWebkitPage(readFileSync(source, "utf8"), page);
       const copy = path.join(profile, "webkit-measure.swift");
       writeFileSync(copy, patched);
-      browser = execFile("xcrun", ["swift", copy, url, String(deadlineSeconds + 5)], { timeout: (deadlineSeconds + 5) * 1000, maxBuffer: 1 << 20, killSignal: "SIGKILL" });
+      browser = execFile("xcrun", ["swift", copy, url, String(deadlineSeconds + 5)], {
+        timeout: (deadlineSeconds + 5) * 1000,
+        maxBuffer: 1 << 20,
+        killSignal: "SIGKILL",
+      });
     } else {
       const launch = chromeLaunch(chromeBinary(), profile, url);
-      browser = spawn(launch.file, [...launch.args.slice(0, -1), ...chromeArgs, url], { stdio: "ignore", detached: true });
+      browser = spawn(launch.file, [...launch.args.slice(0, -1), ...chromeArgs, url], {
+        stdio: "ignore",
+        detached: true,
+      });
     }
     const html = await verdict;
     const encoded = /data-gp-result="([^"]*)"/.exec(html)?.[1];
@@ -99,7 +111,11 @@ export async function runHarnessPage({ engine, page, query, deadlineSeconds, xte
       // Chrome was started as its own process group; its helpers go with it.
       // The pid is the one this script spawned a moment ago, never a name match.
       if (engine === "chrome" && browser.pid) {
-        try { process.kill(-browser.pid, "SIGKILL"); } catch { browser.kill("SIGKILL"); }
+        try {
+          process.kill(-browser.pid, "SIGKILL");
+        } catch {
+          browser.kill("SIGKILL");
+        }
       } else {
         browser.kill("SIGKILL");
       }

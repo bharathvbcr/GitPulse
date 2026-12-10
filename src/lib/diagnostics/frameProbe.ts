@@ -76,11 +76,13 @@ export interface FrameProbe {
   running(): boolean;
 }
 
-export function createFrameProbe(deps: {
-  raf?: (callback: (time: number) => void) => number;
-  cancel?: (handle: number) => void;
-  maxMs?: number;
-} = {}): FrameProbe {
+export function createFrameProbe(
+  deps: {
+    raf?: (callback: (time: number) => void) => number;
+    cancel?: (handle: number) => void;
+    maxMs?: number;
+  } = {},
+): FrameProbe {
   const raf = deps.raf ?? ((callback) => requestAnimationFrame(callback));
   const cancel = deps.cancel ?? ((handle) => cancelAnimationFrame(handle));
   const maxMs = deps.maxMs ?? MAX_PROBE_MS;
@@ -141,14 +143,14 @@ export function handleFrameProbeCommand(probe: FrameProbe, payload: string): str
   const stats = probe.stop();
   const body = stats
     ? [
-      `n=${stats.intervals}`,
-      `dropped=${stats.dropped}`,
-      `fraction=${round(stats.fraction, 4)}`,
-      `period=${round(stats.periodMs, 2)}`,
-      `p50=${round(stats.p50Ms, 2)}`,
-      `p95=${round(stats.p95Ms, 2)}`,
-      `ms=${round(stats.recordedMs, 0)}`,
-    ].join(";")
+        `n=${stats.intervals}`,
+        `dropped=${stats.dropped}`,
+        `fraction=${round(stats.fraction, 4)}`,
+        `period=${round(stats.periodMs, 2)}`,
+        `p50=${round(stats.p50Ms, 2)}`,
+        `p95=${round(stats.p95Ms, 2)}`,
+        `ms=${round(stats.recordedMs, 0)}`,
+      ].join(";")
     : "n=0";
   return `\u001b]${FRAME_PROBE_OSC};frames;${body}\u0007`;
 }

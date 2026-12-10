@@ -59,7 +59,13 @@ describe("buildFilePatchFromLines", () => {
 
   it("carries noNewline flags through as no_newline on payload rows", () => {
     const lines = parseUnifiedDiff(
-      ["@@ -1,2 +1,2 @@", "-old tail", "\\ No newline at end of file", "+new tail", "\\ No newline at end of file"].join("\n")
+      [
+        "@@ -1,2 +1,2 @@",
+        "-old tail",
+        "\\ No newline at end of file",
+        "+new tail",
+        "\\ No newline at end of file",
+      ].join("\n"),
     );
     const patch = buildFilePatchFromLines(lines, "f.txt", new Set([1, 3]));
     expect(patch).not.toBeNull();
@@ -96,14 +102,9 @@ describe("authoritative header paths", () => {
     // header carries a/a/real.rs and one strip must yield a/real.rs — not
     // the old caller-side ^[ab]/ rewrite that collapsed to real.rs.
     const lines = parseUnifiedDiff(
-      [
-        "diff --git a/a/real.rs b/a/real.rs",
-        "--- a/a/real.rs",
-        "+++ b/a/real.rs",
-        "@@ -1 +1 @@",
-        "-old",
-        "+new",
-      ].join("\n")
+      ["diff --git a/a/real.rs b/a/real.rs", "--- a/a/real.rs", "+++ b/a/real.rs", "@@ -1 +1 @@", "-old", "+new"].join(
+        "\n",
+      ),
     );
     const add = lines.findIndex((l) => l.type === "add");
     const patch = buildFilePatchFromLines(lines, "a/real.rs", new Set([add]));
@@ -143,7 +144,7 @@ describe("authoritative header paths", () => {
 
   it("drops timestamps riding after a tab on header lines", () => {
     const lines = parseUnifiedDiff(
-      "--- a/t.txt\t2026-01-01 00:00:00.000000000 +0000\n+++ b/t.txt\t2026-08-24 00:00:00.000000000 +0000\n@@ -1 +1 @@\n-x\n+y\n"
+      "--- a/t.txt\t2026-01-01 00:00:00.000000000 +0000\n+++ b/t.txt\t2026-08-24 00:00:00.000000000 +0000\n@@ -1 +1 @@\n-x\n+y\n",
     );
     const add = lines.findIndex((l) => l.type === "add");
     const patch = buildFilePatchFromLines(lines, "t.txt", new Set([add]));
@@ -164,7 +165,7 @@ describe("whole-file creation and deletion via /dev/null", () => {
         "@@ -1,2 +0,0 @@",
         "-bye",
         "-cruel world",
-      ].join("\n")
+      ].join("\n"),
     );
     const header = lines.findIndex((l) => l.type === "hdr" && l.content.startsWith("@@"));
     const patch = buildFilePatchForHunk(lines, "gone.txt", header);
@@ -185,9 +186,7 @@ describe("whole-file creation and deletion via /dev/null", () => {
   it("does NOT flag /dev/null when only some deletions are selected of a modified file", () => {
     // A partial-stage of an ordinary modification selecting only the del
     // line must keep both paths pointing at the file.
-    const lines = parseUnifiedDiff(
-      "--- a/live.txt\n+++ b/live.txt\n@@ -1,2 +1,2 @@\n keep\n-drop me\n+keep me too\n"
-    );
+    const lines = parseUnifiedDiff("--- a/live.txt\n+++ b/live.txt\n@@ -1,2 +1,2 @@\n keep\n-drop me\n+keep me too\n");
     const delIdx = lines.findIndex((l) => l.type === "del");
     const patch = buildFilePatchFromLines(lines, "live.txt", new Set([delIdx]));
     expect(patch?.old_path).toBe("live.txt");
@@ -205,7 +204,7 @@ describe("whole-file creation and deletion via /dev/null", () => {
         "@@ -0,0 +1,2 @@",
         "+hello",
         "+world",
-      ].join("\n")
+      ].join("\n"),
     );
     const header = lines.findIndex((l) => l.type === "hdr" && l.content.startsWith("@@"));
     const patch = buildFilePatchForHunk(lines, "fresh.txt", header);
@@ -220,15 +219,14 @@ describe("whole-file creation and deletion via /dev/null", () => {
 describe("serializeSelectivePatch (wire-format twin)", () => {
   function stagedPatch(raw: string, selectedTypes: string[]): string {
     const lines = parseUnifiedDiff(raw);
-    const indices = new Set(
-      lines.map((l, i) => (selectedTypes.includes(l.type) ? i : -1)).filter((i) => i >= 0)
-    );
+    const indices = new Set(lines.map((l, i) => (selectedTypes.includes(l.type) ? i : -1)).filter((i) => i >= 0));
     const patch = buildFilePatchFromLines(lines, "f.txt", indices)!;
     return serializeSelectivePatch(patch, true);
   }
 
   it("appends the marker after each flagged side in a both-sides EOF hunk", () => {
-    const raw = "--- a/eof.txt\n+++ b/eof.txt\n@@ -1,2 +1,2 @@\n shared\n-old tail\n\\ No newline at end of file\n+new tail\n\\ No newline at end of file\n";
+    const raw =
+      "--- a/eof.txt\n+++ b/eof.txt\n@@ -1,2 +1,2 @@\n shared\n-old tail\n\\ No newline at end of file\n+new tail\n\\ No newline at end of file\n";
     const text = stagedPatch(raw, ["del", "add"]);
     expect(text).toBe(
       [
@@ -240,22 +238,18 @@ describe("serializeSelectivePatch (wire-format twin)", () => {
         "\\ No newline at end of file",
         "+new tail",
         "\\ No newline at end of file",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
   });
 
   it("marks only the old side when staging a deletion-only EOF hunk", () => {
-    const raw = "--- a/eof.txt\n+++ b/eof.txt\n@@ -1,2 +1,2 @@\n keep\n-gone tail\n\\ No newline at end of file\n+kept tail\n";
+    const raw =
+      "--- a/eof.txt\n+++ b/eof.txt\n@@ -1,2 +1,2 @@\n keep\n-gone tail\n\\ No newline at end of file\n+kept tail\n";
     const text = stagedPatch(raw, ["del"]);
     expect(text).toBe(
-      [
-        "--- a/eof.txt",
-        "+++ b/eof.txt",
-        "@@ -1,2 +1,1 @@",
-        " keep",
-        "-gone tail",
-        "\\ No newline at end of file",
-      ].join("\n") + "\n"
+      ["--- a/eof.txt", "+++ b/eof.txt", "@@ -1,2 +1,1 @@", " keep", "-gone tail", "\\ No newline at end of file"].join(
+        "\n",
+      ) + "\n",
     );
     // Skipped addition stays out entirely.
     expect(text).not.toContain("+kept tail");
@@ -273,7 +267,7 @@ describe("serializeSelectivePatch (wire-format twin)", () => {
         "+new",
         " tail",
         "\\ No newline at end of file",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
   });
 
@@ -289,19 +283,21 @@ describe("serializeSelectivePatch (wire-format twin)", () => {
         "+new",
         " tail",
         "\\ No newline at end of file",
-      ].join("\n") + "\n"
+      ].join("\n") + "\n",
     );
   });
 
   it("flags only the hunk that ends the file when several hunks are present", () => {
-    const raw = "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+b\n same\n@@ -9,2 +9,2 @@\n-x\n+y\n tail\n\\ No newline at end of file\n";
+    const raw =
+      "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-a\n+b\n same\n@@ -9,2 +9,2 @@\n-x\n+y\n tail\n\\ No newline at end of file\n";
     const text = stagedPatch(raw, ["del", "add"]);
     expect(text.match(/No newline/g)).toHaveLength(1);
     expect(text.endsWith(" tail\n\\ No newline at end of file\n")).toBe(true);
   });
 
   it("counts marker lines toward neither side's totals", () => {
-    const raw = "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,1 @@\n-solo\n\\ No newline at end of file\n+solo too\n\\ No newline at end of file\n";
+    const raw =
+      "--- a/x.txt\n+++ b/x.txt\n@@ -1,1 +1,1 @@\n-solo\n\\ No newline at end of file\n+solo too\n\\ No newline at end of file\n";
     const text = stagedPatch(raw, ["del", "add"]);
     expect(text).toContain("@@ -1,1 +1,1 @@");
     expect(text.endsWith("-solo\n\\ No newline at end of file\n+solo too\n\\ No newline at end of file\n")).toBe(true);
@@ -313,7 +309,7 @@ describe("serializeSelectivePatch (wire-format twin)", () => {
     const header = lines.findIndex((l) => l.type === "hdr" && l.content.startsWith("@@"));
     const patch = buildFilePatchForHunk(lines, "gone.txt", header)!;
     expect(serializeSelectivePatch(patch, true)).toBe(
-      ["--- a/gone.txt", "+++ /dev/null", "@@ -1,2 +0,0 @@", "-bye", "-cruel world"].join("\n") + "\n"
+      ["--- a/gone.txt", "+++ /dev/null", "@@ -1,2 +0,0 @@", "-bye", "-cruel world"].join("\n") + "\n",
     );
   });
 
@@ -321,7 +317,7 @@ describe("serializeSelectivePatch (wire-format twin)", () => {
     const raw = "--- a/crlf.txt\n+++ b/crlf.txt\n@@ -1,2 +1,2 @@\n-alpha\r\n+omega\r\n keep\r\n";
     const text = stagedPatch(raw, ["del", "add"]);
     expect(text).toBe(
-      ["--- a/crlf.txt", "+++ b/crlf.txt", "@@ -1,2 +1,2 @@", "-alpha\r", "+omega\r", " keep\r"].join("\n") + "\n"
+      ["--- a/crlf.txt", "+++ b/crlf.txt", "@@ -1,2 +1,2 @@", "-alpha\r", "+omega\r", " keep\r"].join("\n") + "\n",
     );
   });
 
@@ -330,8 +326,6 @@ describe("serializeSelectivePatch (wire-format twin)", () => {
     const addIdx = lines.findIndex((l) => l.type === "add");
     const patch = buildFilePatchFromLines(lines, "u.txt", new Set([addIdx]))!;
     const reverse = serializeSelectivePatch(patch, false);
-    expect(reverse).toBe(
-      ["--- a/u.txt", "+++ b/u.txt", "@@ -1,2 +1,1 @@", " base", "-added by me"].join("\n") + "\n"
-    );
+    expect(reverse).toBe(["--- a/u.txt", "+++ b/u.txt", "@@ -1,2 +1,1 @@", " base", "-added by me"].join("\n") + "\n");
   });
 });

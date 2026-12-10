@@ -108,7 +108,6 @@ describe("roomy is what shipped before there was a profile", () => {
     expect(roomy.gpu_hide_grace_ms).toBe(GPU_HIDE_GRACE_MS);
     expect(roomy.graph_cache_repositories).toBe(GRAPH_CACHE_LIMIT);
   });
-
 });
 
 /**

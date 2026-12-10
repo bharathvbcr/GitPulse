@@ -14,7 +14,14 @@ const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 vi.mock("../platform", () => ({ isTauri: () => true }));
 
-const { MAX_CATALOG_MODELS, adoptCatalog, agentModelCatalogs, listedModel, loadAgentModels, resetAgentModelCatalogsForTests } = await import("./agentModelCatalog");
+const {
+  MAX_CATALOG_MODELS,
+  adoptCatalog,
+  agentModelCatalogs,
+  listedModel,
+  loadAgentModels,
+  resetAgentModelCatalogsForTests,
+} = await import("./agentModelCatalog");
 
 const rust = readFileSync(new URL("../../../src-tauri/src/workbench/agent_models.rs", import.meta.url), "utf8");
 
@@ -44,7 +51,17 @@ describe("adoptCatalog", () => {
 
   it("drops and counts an entry a save would refuse, so no suggestion can be refused", () => {
     const out = adoptCatalog(
-      listing([{ id: "ok-1", label: null, source: "cli" }, { id: "-x" }, { id: "a b" }, null, 7, { id: "ok-1", label: "dup", source: "cli" }], { skipped: 2 }),
+      listing(
+        [
+          { id: "ok-1", label: null, source: "cli" },
+          { id: "-x" },
+          { id: "a b" },
+          null,
+          7,
+          { id: "ok-1", label: "dup", source: "cli" },
+        ],
+        { skipped: 2 },
+      ),
       "agy",
     );
     expect(out?.models.map((m) => m.id)).toEqual(["ok-1"]);
@@ -52,21 +69,35 @@ describe("adoptCatalog", () => {
   });
 
   it("never shows a failed or empty listing as an empty list", () => {
-    expect(adoptCatalog(listing([], { error: "agy models exited with status 1: not signed in" }), "agy")?.error).toContain("not signed in");
+    expect(
+      adoptCatalog(listing([], { error: "agy models exited with status 1: not signed in" }), "agy")?.error,
+    ).toContain("not signed in");
     // Exit 0 with nothing usable is still not "this account has no models".
     expect(adoptCatalog(listing([]), "agy")?.error).toBeTruthy();
     expect(adoptCatalog(listing([{ id: "--x" }]), "agy")?.error).toBeTruthy();
   });
 
   it("refuses an answer of the wrong shape or for another launcher", () => {
-    for (const raw of [null, undefined, "agy", [], { launcher: "agy" }, { launcher: "agy", models: "x" }, listing([], { launcher: "claude" })]) {
+    for (const raw of [
+      null,
+      undefined,
+      "agy",
+      [],
+      { launcher: "agy" },
+      { launcher: "agy", models: "x" },
+      listing([], { launcher: "claude" }),
+    ]) {
       expect(adoptCatalog(raw, "agy"), JSON.stringify(raw)).toBeNull();
     }
   });
 
   it("bounds the list at the backend's own cap", () => {
     expect(rust).toContain(`pub(crate) const MAX_CATALOG_MODELS: usize = ${MAX_CATALOG_MODELS};`);
-    const flood = Array.from({ length: MAX_CATALOG_MODELS + 10 }, (_, i) => ({ id: `m-${i}`, label: null, source: "cli" }));
+    const flood = Array.from({ length: MAX_CATALOG_MODELS + 10 }, (_, i) => ({
+      id: `m-${i}`,
+      label: null,
+      source: "cli",
+    }));
     const out = adoptCatalog(listing(flood), "agy");
     expect(out?.models).toHaveLength(MAX_CATALOG_MODELS);
     expect(out?.truncated).toBe(true);
@@ -91,7 +122,9 @@ describe("loadAgentModels", () => {
     invoke.mockResolvedValueOnce(listing([{ id: "kept", label: null, source: "cli" }]));
     await loadAgentModels("agy");
     let release: (value: unknown) => void = () => {};
-    invoke.mockReturnValueOnce(new Promise((resolve) => (release = resolve)).then(() => Promise.reject(new Error("timed out"))));
+    invoke.mockReturnValueOnce(
+      new Promise((resolve) => (release = resolve)).then(() => Promise.reject(new Error("timed out"))),
+    );
     const refresh = loadAgentModels("agy", true);
     const loading = get(agentModelCatalogs).agy;
     expect(loading?.status).toBe("loading");
@@ -99,7 +132,10 @@ describe("loadAgentModels", () => {
     release(null);
     const failed = await refresh;
     expect(failed.status).toBe("failed");
-    expect(failed.status === "failed" ? [failed.message, failed.previous?.models[0].id] : null).toEqual(["timed out", "kept"]);
+    expect(failed.status === "failed" ? [failed.message, failed.previous?.models[0].id] : null).toEqual([
+      "timed out",
+      "kept",
+    ]);
   });
 
   it("keeps the last good list when a refresh answers with an error instead of throwing", async () => {
@@ -107,7 +143,11 @@ describe("loadAgentModels", () => {
     await loadAgentModels("agy");
     invoke.mockResolvedValueOnce(listing([], { error: "agy models exited with status 1: not signed in" }));
     const state = await loadAgentModels("agy", true);
-    expect(state).toEqual({ status: "failed", message: "agy models exited with status 1: not signed in", previous: expect.objectContaining({ models: [{ id: "kept", label: null, source: "cli" }] }) });
+    expect(state).toEqual({
+      status: "failed",
+      message: "agy models exited with status 1: not signed in",
+      previous: expect.objectContaining({ models: [{ id: "kept", label: null, source: "cli" }] }),
+    });
     // And a first ask that fails has nothing to keep.
     resetAgentModelCatalogsForTests();
     invoke.mockResolvedValueOnce(listing([], { error: "boom" }));

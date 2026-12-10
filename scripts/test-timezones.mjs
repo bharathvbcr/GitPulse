@@ -20,11 +20,7 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-export const TIMEZONES = Object.freeze([
-  "America/New_York",
-  "Pacific/Auckland",
-  "Asia/Kolkata",
-]);
+export const TIMEZONES = Object.freeze(["America/New_York", "Pacific/Auckland", "Asia/Kolkata"]);
 
 /**
  * Known CLDR/ICU canonical aliases where a host OS returns the legacy IANA
@@ -69,9 +65,7 @@ export const PROBE_TIMEOUT_MS = 15_000;
 const USAGE = {
   name: "test-timezones",
   summary: "Run local-time Vitest suites under DST and half-hour offset timezones.",
-  flags: [
-    { flag: "--help, -h", description: "Print usage and exit 0." },
-  ],
+  flags: [{ flag: "--help, -h", description: "Print usage and exit 0." }],
   exits: "0 all zones passed · 1 at least one zone failed · 2 could not run",
 };
 
@@ -140,8 +134,7 @@ export function resolvePatternFiles(repoRoot = REPO_ROOT, patterns = PATTERNS) {
 export function verifyZoneSupport(tz, options = {}) {
   const nodePath = options.nodePath ?? process.execPath;
   const spawn = options.spawn ?? spawnSync;
-  const probeScript =
-    "console.log(Intl.DateTimeFormat().resolvedOptions().timeZone);";
+  const probeScript = "console.log(Intl.DateTimeFormat().resolvedOptions().timeZone);";
 
   const result = spawn(nodePath, ["-e", probeScript], {
     env: { ...process.env, TZ: tz },
@@ -258,15 +251,11 @@ export function main(argv = process.argv.slice(2), deps = {}) {
   }
 
   if (anyUnrunnable) {
-    error(
-      `Summary: could not verify all timezones (${outcomes.map((o) => `${o.tz}:${o.status}`).join(", ")})`,
-    );
+    error(`Summary: could not verify all timezones (${outcomes.map((o) => `${o.tz}:${o.status}`).join(", ")})`);
     return 2;
   }
   if (anyFailed) {
-    error(
-      `Summary: timezone tests failed (${outcomes.map((o) => `${o.tz}:${o.status}`).join(", ")})`,
-    );
+    error(`Summary: timezone tests failed (${outcomes.map((o) => `${o.tz}:${o.status}`).join(", ")})`);
     return 1;
   }
 

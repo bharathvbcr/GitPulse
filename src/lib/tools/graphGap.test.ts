@@ -62,9 +62,7 @@ describe("buildGraphIndex", () => {
   });
 
   it("returns the CLI's own failure reason", async () => {
-    const result = await buildGraphIndex("/r", async () =>
-      outcome({ ok: false, stderr: "schema too new" }),
-    );
+    const result = await buildGraphIndex("/r", async () => outcome({ ok: false, stderr: "schema too new" }));
     expect(result).toEqual({ ok: false, error: "schema too new" });
   });
 

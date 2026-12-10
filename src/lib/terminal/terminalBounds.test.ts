@@ -2,7 +2,15 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { CONTEXT_READ_MS, CONTROL_QUICK_MS, FAMILY_LOOKUP_MS, KEEP_MS, KILL_HARD_MS, KILL_SOFT_MS, RENDERER_DRAIN_MS } from "./inputQueue";
+import {
+  CONTEXT_READ_MS,
+  CONTROL_QUICK_MS,
+  FAMILY_LOOKUP_MS,
+  KEEP_MS,
+  KILL_HARD_MS,
+  KILL_SOFT_MS,
+  RENDERER_DRAIN_MS,
+} from "./inputQueue";
 
 /**
  * The arithmetic written above `KILL_HARD_MS` (inputQueue.ts) is about the
@@ -59,13 +67,17 @@ function deadlineArguments(source: string): string[][] {
   const calls: string[][] = [];
   for (const start of source.matchAll(/terminalDeadline\(/g)) {
     const args: string[] = [];
-    let depth = 1, current = "";
+    let depth = 1,
+      current = "";
     for (let i = start.index + start[0].length; i < source.length && depth > 0; i++) {
       const ch = source[i];
       if ("([{".includes(ch)) depth++;
       else if (")]}".includes(ch)) depth--;
       if (depth === 0) break;
-      if (ch === "," && depth === 1) { args.push(current); current = ""; } else current += ch;
+      if (ch === "," && depth === 1) {
+        args.push(current);
+        current = "";
+      } else current += ch;
     }
     args.push(current);
     calls.push(args);
@@ -100,13 +112,17 @@ describe("the terminal command bounds against the backend they wait for", () => 
       join(root, "src", "lib", "components", "TerminalSession.svelte"),
     ];
     for (const file of files) {
-      const found = deadlineArguments(readFileSync(file, "utf8")).filter((args) => /^\s*\d[\d_]*\s*$/.test(args[1] ?? ""));
+      const found = deadlineArguments(readFileSync(file, "utf8")).filter((args) =>
+        /^\s*\d[\d_]*\s*$/.test(args[1] ?? ""),
+      );
       expect(found, `${file} has a numeric terminal deadline`).toEqual([]);
     }
   });
 
   it("the scan sees the calls it is looking at, including one with nested parentheses", () => {
-    const calls = deadlineArguments('await terminalDeadline(Promise.resolve(hooks.reset()), 5000, "Draining", { a: 1 });');
+    const calls = deadlineArguments(
+      'await terminalDeadline(Promise.resolve(hooks.reset()), 5000, "Draining", { a: 1 });',
+    );
     expect(calls).toHaveLength(1);
     expect(calls[0][1].trim()).toBe("5000");
   });

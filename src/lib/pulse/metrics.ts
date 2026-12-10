@@ -108,10 +108,7 @@ export function computeHeatmap(
   const endMs = endSaturday.getTime();
 
   // Aggregate commits by local day key
-  const dayAggregates = new Map<
-    string,
-    { count: number; additions: number; deletions: number; churn: number }
-  >();
+  const dayAggregates = new Map<string, { count: number; additions: number; deletions: number; churn: number }>();
 
   for (const commit of commits) {
     const commitMs = commit.timestamp * 1000;
@@ -326,8 +323,7 @@ export function computePunchCard(commits: readonly PulseCommitSummary[]): PunchC
     }
   }
 
-  const afterHoursPercentage =
-    totalUsable > 0 ? Math.round((afterHoursCommits / totalUsable) * 100) : 0;
+  const afterHoursPercentage = totalUsable > 0 ? Math.round((afterHoursCommits / totalUsable) * 100) : 0;
 
   return {
     cells,
@@ -523,8 +519,7 @@ export function computeHygiene(commits: readonly PulseCommitSummary[]): HygieneS
   let medianChurn = 0;
   if (churns.length > 0) {
     const mid = Math.floor(churns.length / 2);
-    medianChurn =
-      churns.length % 2 !== 0 ? churns[mid] : Math.round((churns[mid - 1] + churns[mid]) / 2);
+    medianChurn = churns.length % 2 !== 0 ? churns[mid] : Math.round((churns[mid - 1] + churns[mid]) / 2);
   }
 
   const total = commits.length;
@@ -578,9 +573,7 @@ export function computeHotspotRisks(
     let coveragePercentage: number | null = null;
     let linesFound: number | null = null;
     let uncoveredLines: number | null = null;
-    let coverageStatus: HotspotRiskItem["coverageStatus"] = coverageLoaded
-      ? "missing-file"
-      : "unscanned";
+    let coverageStatus: HotspotRiskItem["coverageStatus"] = coverageLoaded ? "missing-file" : "unscanned";
     let uncoveredFactor = coverageLoaded ? 0.85 : 0;
 
     if (cov) {
@@ -701,7 +694,6 @@ export function computePeriodCompare(
     priorWindowCovered,
   };
 }
-
 
 /**
  * Describes the commit population a summary covers: how many commits, on how

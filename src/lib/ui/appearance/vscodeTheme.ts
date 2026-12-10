@@ -196,20 +196,14 @@ export function clearHueFromAccent(
   if (!Number.isFinite(accent.c) || accent.c < ACHROMATIC_ACCENT_CHROMA) return normalized;
   const delta = signedHueDistance(accent.h, normalized);
   if (Math.abs(delta) >= minSeparation) return normalized;
-  return delta >= 0
-    ? normalizeHue(accent.h + minSeparation)
-    : normalizeHue(accent.h - minSeparation);
+  return delta >= 0 ? normalizeHue(accent.h + minSeparation) : normalizeHue(accent.h - minSeparation);
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function pickColor(
-  colors: Record<string, unknown>,
-  keys: readonly string[],
-  backdrop: Rgb,
-): Rgb | undefined {
+function pickColor(colors: Record<string, unknown>, keys: readonly string[], backdrop: Rgb): Rgb | undefined {
   for (const key of keys) {
     if (!Object.hasOwn(colors, key)) continue;
     const parsed = parseHexWithAlpha(colors[key], backdrop);
@@ -266,10 +260,7 @@ function clearAndFitStatusColor(
         c: appearance === "dark" ? 0.15 : 0.14,
         h: defaultHue,
       };
-  const safeHue = clearHueFromAccent(
-    sourceLch.c >= ACHROMATIC_ACCENT_CHROMA ? sourceLch.h : defaultHue,
-    accent,
-  );
+  const safeHue = clearHueFromAccent(sourceLch.c >= ACHROMATIC_ACCENT_CHROMA ? sourceLch.h : defaultHue, accent);
   const clearedRgb = oklchToRgb(
     clampToGamut({
       l: sourceLch.l,
@@ -298,16 +289,17 @@ function clearAndFitStatusColor(
 function extractThemeNameFromFileName(fileName?: string): string | undefined {
   if (!fileName) return undefined;
   const leaf = fileName.split(/[\\/]/).pop() ?? "";
-  return leaf.replace(/\.(?:vsix|jsonc|json)$/i, "").replace(/[-_]+/g, " ").trim() || undefined;
+  return (
+    leaf
+      .replace(/\.(?:vsix|jsonc|json)$/i, "")
+      .replace(/[-_]+/g, " ")
+      .trim() || undefined
+  );
 }
 
 /** Returns true when parsed JSON looks like a VS Code color theme (not `gitpulse-theme/1`). */
 export function isVsCodeThemeObject(parsed: unknown): parsed is Record<string, unknown> {
-  return (
-    isPlainRecord(parsed) &&
-    !Object.hasOwn(parsed, "schema") &&
-    isPlainRecord(parsed.colors)
-  );
+  return isPlainRecord(parsed) && !Object.hasOwn(parsed, "schema") && isPlainRecord(parsed.colors);
 }
 
 /**
@@ -338,10 +330,7 @@ export function importVsCodeThemeText(text: string, hints: VsCodeThemeHints = {}
  * Converts an already-parsed VS Code theme object into a validated
  * `gitpulse-theme/1` palette with OKLCH accent-status hue clearance (`>= 30 deg`).
  */
-export function importVsCodeThemeObject(
-  parsed: Record<string, unknown>,
-  hints: VsCodeThemeHints = {},
-): ThemeImport {
+export function importVsCodeThemeObject(parsed: Record<string, unknown>, hints: VsCodeThemeHints = {}): ThemeImport {
   if (!isPlainRecord(parsed.colors)) {
     return { ok: false, reason: "The theme file has no VS Code `colors` object.", errors: [] };
   }
@@ -417,8 +406,22 @@ export function importVsCodeThemeObject(
 
   const ansiEntries: Partial<Record<string, string>> = {};
   for (const ansiKey of [
-    "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
-    "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite",
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "white",
+    "brightBlack",
+    "brightRed",
+    "brightGreen",
+    "brightYellow",
+    "brightBlue",
+    "brightMagenta",
+    "brightCyan",
+    "brightWhite",
   ] as const) {
     const cap = ansiKey[0].toUpperCase() + ansiKey.slice(1);
     const rgb = pickColor(parsed.colors, [`terminal.ansi${cap}`], baseRgb);
@@ -550,11 +553,7 @@ function readZipCentralDirectory(bytes: Uint8Array): ZipEntry[] {
     const extraLen = view.getUint16(cursor + 30, true);
     const commentLen = view.getUint16(cursor + 32, true);
     const localHeaderOffset = view.getUint32(cursor + 42, true);
-    if (
-      compressedSize === 0xffffffff ||
-      uncompressedSize === 0xffffffff ||
-      localHeaderOffset === 0xffffffff
-    ) {
+    if (compressedSize === 0xffffffff || uncompressedSize === 0xffffffff || localHeaderOffset === 0xffffffff) {
       throw new Error("ZIP64 .vsix archives are not supported.");
     }
     if (compressedSize > MAX_VSIX_BYTES) {
@@ -579,9 +578,7 @@ async function inflateBounded(compressed: Uint8Array, maxBytes: number): Promise
   if (typeof Decompress !== "function") {
     throw new Error("Deflate decompression is unavailable in this runtime.");
   }
-  const stream = new Blob([Uint8Array.from(compressed)])
-    .stream()
-    .pipeThrough(new Decompress("deflate-raw"));
+  const stream = new Blob([Uint8Array.from(compressed)]).stream().pipeThrough(new Decompress("deflate-raw"));
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -760,13 +757,7 @@ export async function importVsixBytes(
       if (!isPlainRecord(item) || typeof item.path !== "string") continue;
       const targetPath = resolveArchiveRelativePath(manifestEntry.name, item.path);
       if (!lookupZipEntry(byName, byLowerName, targetPath)) continue;
-      const themeObj = await loadVsixThemeWithIncludes(
-        bytes,
-        byName,
-        byLowerName,
-        targetPath,
-        new Set<string>(),
-      );
+      const themeObj = await loadVsixThemeWithIncludes(bytes, byName, byLowerName, targetPath, new Set<string>());
       const label = typeof item.label === "string" ? item.label : manifestDisplayName;
       const result = importVsCodeThemeObject(themeObj, {
         fallbackName: label,

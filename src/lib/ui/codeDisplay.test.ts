@@ -1,12 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  DEFAULT_TAB_WIDTH,
-  DIFF_LAYOUTS,
-  TAB_WIDTHS,
-  applyTabWidth,
-  isDiffLayout,
-  isTabWidth,
-} from "./codeDisplay";
+import { DEFAULT_TAB_WIDTH, DIFF_LAYOUTS, TAB_WIDTHS, applyTabWidth, isDiffLayout, isTabWidth } from "./codeDisplay";
 
 class FakeStyle {
   readonly values = new Map<string, string>();
@@ -21,12 +14,9 @@ describe("diff layout", () => {
     expect(DIFF_LAYOUTS).toEqual(["unified", "split"]);
   });
 
-  it.each([["side-by-side"], [""], [null], [undefined], [0], [{}]])(
-    "rejects %p",
-    (value) => {
-      expect(isDiffLayout(value)).toBe(false);
-    },
-  );
+  it.each([["side-by-side"], [""], [null], [undefined], [0], [{}]])("rejects %p", (value) => {
+    expect(isDiffLayout(value)).toBe(false);
+  });
 });
 
 describe("tab width", () => {

@@ -11,10 +11,19 @@ import { WorkbenchError, request } from "./client";
 export const VERDICT_STATES = ["none", "running", "passed", "failed", "degraded", "could_not_run"] as const;
 export type VerdictState = (typeof VERDICT_STATES)[number];
 
-export interface CriterionResult { index: number; text: string; status: string; findings: string[] }
+export interface CriterionResult {
+  index: number;
+  text: string;
+  status: string;
+  findings: string[];
+}
 export interface VerificationRecord {
-  request_id: string; head: string; worktree: string;
-  criteria: CriterionResult[]; degraded: string[]; critic_summary: string;
+  request_id: string;
+  head: string;
+  worktree: string;
+  criteria: CriterionResult[];
+  degraded: string[];
+  critic_summary: string;
 }
 export interface Verification {
   state: VerdictState;
@@ -42,7 +51,8 @@ export const VERDICT_HINTS: Readonly<Record<VerdictState, string>> = Object.free
   could_not_run: "Verification did not run, so there is no verdict. This is not a failure.",
 });
 
-const MAX_CRITERIA = 200, MAX_TEXT = 8192;
+const MAX_CRITERIA = 200,
+  MAX_TEXT = 8192;
 
 function bounded(value: unknown): string {
   return typeof value === "string" ? value.slice(0, MAX_TEXT) : "";
@@ -63,13 +73,18 @@ function criterion(value: unknown): CriterionResult | null {
 export function decodeVerification(response: unknown): Verification {
   const raw = typeof response === "object" && response !== null ? (response as Record<string, unknown>) : null;
   const state = VERDICT_STATES.find((s) => s === raw?.state);
-  if (!raw || raw.ok !== true || !state) throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
+  if (!raw || raw.ok !== true || !state)
+    throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
   let record: VerificationRecord | null = null;
   if (typeof raw.record === "object" && raw.record !== null) {
     const r = raw.record as Record<string, unknown>;
     record = {
-      request_id: bounded(r.request_id), head: bounded(r.head), worktree: bounded(r.worktree),
-      criteria: (Array.isArray(r.criteria) ? r.criteria.slice(0, MAX_CRITERIA) : []).map(criterion).filter((c): c is CriterionResult => c !== null),
+      request_id: bounded(r.request_id),
+      head: bounded(r.head),
+      worktree: bounded(r.worktree),
+      criteria: (Array.isArray(r.criteria) ? r.criteria.slice(0, MAX_CRITERIA) : [])
+        .map(criterion)
+        .filter((c): c is CriterionResult => c !== null),
       degraded: Array.isArray(r.degraded) ? r.degraded.slice(0, 50).map(bounded) : [],
       critic_summary: bounded(r.critic_summary),
     };
@@ -84,11 +99,15 @@ export async function getVerification(id: string): Promise<Verification> {
 /** Starts a verification of the task's current work. The verdict arrives through {@link getVerification}. */
 export async function runVerification(id: string): Promise<void> {
   const raw = await request("verifications.run", { id });
-  if (typeof raw !== "object" || raw === null) throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
+  if (typeof raw !== "object" || raw === null)
+    throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
 }
 
 /** What a board card shows: the state, and whether it is for an earlier commit. */
-export interface CardVerdict { state: Exclude<VerdictState, "none">; stale: boolean }
+export interface CardVerdict {
+  state: Exclude<VerdictState, "none">;
+  stale: boolean;
+}
 
 /** Whether two verdict reads say the same about every card; a board keeps the one it shows when they do. */
 export function sameVerdicts(a: ReadonlyMap<string, CardVerdict>, b: ReadonlyMap<string, CardVerdict>): boolean {
@@ -112,10 +131,15 @@ export async function getVerdicts(ids: readonly string[]): Promise<Map<string, C
   const unique = [...new Set(ids)];
   const verdicts = new Map<string, CardVerdict>();
   if (!unique.length) return verdicts;
-  if (unique.length > MAX_VERDICT_BATCH) throw new WorkbenchError("invalid_input", "Too many tasks for one verdict read.");
+  if (unique.length > MAX_VERDICT_BATCH)
+    throw new WorkbenchError("invalid_input", "Too many tasks for one verdict read.");
   const raw = await request("verifications.board", { ids: unique });
-  const items = typeof raw === "object" && raw !== null && (raw as Record<string, unknown>).ok === true ? (raw as Record<string, unknown>).items : undefined;
-  if (typeof items !== "object" || items === null) throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
+  const items =
+    typeof raw === "object" && raw !== null && (raw as Record<string, unknown>).ok === true
+      ? (raw as Record<string, unknown>).items
+      : undefined;
+  if (typeof items !== "object" || items === null)
+    throw new WorkbenchError("protocol_error", "Task storage returned an invalid verification.");
   for (const [id, value] of Object.entries(items)) {
     const one = decodeVerification(value);
     if (one.state !== "none" && unique.includes(id)) verdicts.set(id, { state: one.state, stale: one.stale });
@@ -133,10 +157,12 @@ export const MAX_VERDICT_READS = 16;
  */
 export async function getBoardVerdicts(ids: readonly string[]): Promise<Map<string, CardVerdict>> {
   const unique = [...new Set(ids)];
-  if (unique.length > MAX_VERDICT_BATCH * MAX_VERDICT_READS) throw new WorkbenchError("invalid_input", "Too many tasks on the board to read their verifications.");
+  if (unique.length > MAX_VERDICT_BATCH * MAX_VERDICT_READS)
+    throw new WorkbenchError("invalid_input", "Too many tasks on the board to read their verifications.");
   const verdicts = new Map<string, CardVerdict>();
   for (let start = 0; start < unique.length; start += MAX_VERDICT_BATCH) {
-    for (const [id, verdict] of await getVerdicts(unique.slice(start, start + MAX_VERDICT_BATCH))) verdicts.set(id, verdict);
+    for (const [id, verdict] of await getVerdicts(unique.slice(start, start + MAX_VERDICT_BATCH)))
+      verdicts.set(id, verdict);
   }
   return verdicts;
 }

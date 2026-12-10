@@ -29,9 +29,7 @@ export interface TaskReadiness {
   total_subtask_count: number;
 }
 
-export type ReadinessCheck =
-  | { ok: true; readiness: TaskReadiness }
-  | { ok: false; error: string };
+export type ReadinessCheck = { ok: true; readiness: TaskReadiness } | { ok: false; error: string };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -81,9 +79,7 @@ export async function getTaskReadiness(id: string): Promise<TaskReadiness> {
   return parsed;
 }
 
-export async function checkTasksReadiness(
-  ids: readonly string[],
-): Promise<ReadonlyMap<string, ReadinessCheck>> {
+export async function checkTasksReadiness(ids: readonly string[]): Promise<ReadonlyMap<string, ReadinessCheck>> {
   const uniqueIds = [...new Set(ids.filter((id) => typeof id === "string" && id.length > 0))];
   const results = new Map<string, ReadinessCheck>();
   if (uniqueIds.length === 0) return results;
@@ -107,9 +103,7 @@ export async function checkTasksReadiness(
       } else {
         results.set(id, {
           ok: false,
-          error: truncated
-            ? "readiness batch response was truncated"
-            : "task readiness was not returned by the store",
+          error: truncated ? "readiness batch response was truncated" : "task readiness was not returned by the store",
         });
       }
     }

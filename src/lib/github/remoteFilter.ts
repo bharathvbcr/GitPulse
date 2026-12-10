@@ -18,12 +18,7 @@ import { isAwaitingFirstReview } from "./prVelocity";
 /** Which subset of the open pull requests is on screen. */
 export type PrFacet = "all" | "awaitingReview" | "failing" | "drafts";
 
-export const PR_FACETS: readonly PrFacet[] = [
-  "all",
-  "awaitingReview",
-  "failing",
-  "drafts",
-] as const;
+export const PR_FACETS: readonly PrFacet[] = ["all", "awaitingReview", "failing", "drafts"] as const;
 
 export const PR_FACET_LABELS: Readonly<Record<PrFacet, string>> = {
   all: "All",
@@ -60,9 +55,7 @@ export function prInFacet(pr: PullRequestInfo, facet: PrFacet): boolean {
 }
 
 /** How many open pull requests each facet would show. */
-export function prFacetCounts(
-  pullRequests: readonly PullRequestInfo[],
-): Record<PrFacet, number> {
+export function prFacetCounts(pullRequests: readonly PullRequestInfo[]): Record<PrFacet, number> {
   const counts = { all: 0, awaitingReview: 0, failing: 0, drafts: 0 } as Record<PrFacet, number>;
   for (const facet of PR_FACETS) {
     counts[facet] = pullRequests.filter((pr) => prInFacet(pr, facet)).length;
@@ -82,9 +75,7 @@ export function filterPullRequests(
   query: string,
 ): PullRequestInfo[] {
   const needle = query.trim().toLowerCase();
-  return pullRequests.filter(
-    (pr) => prInFacet(pr, facet) && (needle === "" || prSearchText(pr).includes(needle)),
-  );
+  return pullRequests.filter((pr) => prInFacet(pr, facet) && (needle === "" || prSearchText(pr).includes(needle)));
 }
 
 /** Text an issue query is matched against: number, title, author and labels. */
@@ -110,10 +101,7 @@ export function filterReleases(releases: readonly ReleaseInfo[], latestOnly: boo
  * repository whose runs all carry a head branch would otherwise go blank the
  * moment HEAD is detached.
  */
-export function runsOnBranch(
-  runs: readonly WorkflowRunInfo[],
-  branch: string,
-): WorkflowRunInfo[] {
+export function runsOnBranch(runs: readonly WorkflowRunInfo[], branch: string): WorkflowRunInfo[] {
   if (branch.trim() === "") return [...runs];
   return runs.filter((run) => run.head_branch === branch);
 }

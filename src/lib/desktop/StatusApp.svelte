@@ -15,7 +15,8 @@
   let host: HTMLDivElement;
   let disposed = false;
   function apply(next: MenuState) {
-    snapshot = next; error = null;
+    snapshot = next;
+    error = null;
     document.documentElement.classList.toggle("dark", next.checked.includes("theme-dark"));
     document.documentElement.classList.toggle("light", next.checked.includes("theme-light"));
   }
@@ -23,18 +24,31 @@
     read: () => invoke<MenuState>("cmd_get_status_state"),
     subscribe: (receive) => listen<MenuState>("gitpulse-status-state", ({ payload }) => receive(payload)),
     apply,
-    failed: (cause) => { error = formatError(cause); },
+    failed: (cause) => {
+      error = formatError(cause);
+    },
   });
   async function action(id: string) {
-    if (id === "retry") { await connection.connect(); return; }
+    if (id === "retry") {
+      await connection.connect();
+      return;
+    }
     if (pending && id !== "dismiss") return;
-    pending = true; error = null;
-    try { await invoke("cmd_status_action", { id, repoPath: snapshot?.activePath ?? null }); }
-    catch (cause) { if (!disposed) error = formatError(cause); }
-    finally { pending = false; }
+    pending = true;
+    error = null;
+    try {
+      await invoke("cmd_status_action", { id, repoPath: snapshot?.activePath ?? null });
+    } catch (cause) {
+      if (!disposed) error = formatError(cause);
+    } finally {
+      pending = false;
+    }
   }
   onMount(() => {
-    if (!isTauri()) { error = "Open this panel from the Waylode menu bar icon."; return; }
+    if (!isTauri()) {
+      error = "Open this panel from the Waylode menu bar icon.";
+      return;
+    }
     void connection.connect();
     // WKWebView lacks `prefers-reduced-transparency`; the native bridge stamps
     // `data-transparency` on <html> for StatusPopover to key off.
@@ -45,7 +59,9 @@
     });
     const stopResize = mountStatusResize(host, {
       send: (height) => invoke("cmd_resize_status", { height }),
-      failed: (cause) => { if (!disposed) error = formatError(cause); },
+      failed: (cause) => {
+        if (!disposed) error = formatError(cause);
+      },
       isDisposed: () => disposed,
     });
     return () => {
@@ -57,5 +73,13 @@
     };
   });
 </script>
-<div bind:this={host}><StatusPopover {snapshot} {error} {pending}
-  material={isTauri() && isMacOS() ? "native" : "opaque"} onaction={(id) => void action(id)} /></div>
+
+<div bind:this={host}
+  ><StatusPopover
+    {snapshot}
+    {error}
+    {pending}
+    material={isTauri() && isMacOS() ? "native" : "opaque"}
+    onaction={(id) => void action(id)}
+  /></div
+>

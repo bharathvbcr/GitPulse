@@ -43,12 +43,7 @@ export interface HibernationSnapshot {
   saved_at_ms: number;
 }
 
-export type MainWindowLifecycle =
-  | "visible"
-  | "hidden"
-  | "hibernating"
-  | "hibernated"
-  | "waking";
+export type MainWindowLifecycle = "visible" | "hidden" | "hibernating" | "hibernated" | "waking";
 
 export type PendingMainEvent =
   | { kind: "open_repo"; payload: string }
@@ -138,12 +133,7 @@ export interface IdleShedderWiringDeps {
   invalidateListing?: (repoPath?: string) => void;
   evictHarness?: () => number;
   publishStage?: (stage: IdleStage) => void;
-  writeWakeHint?: (hint: {
-    surface: string;
-    sidebarWidth: number;
-    hasTerminalDock: boolean;
-    savedAt: number;
-  }) => void;
+  writeWakeHint?: (hint: { surface: string; sidebarWidth: number; hasTerminalDock: boolean; savedAt: number }) => void;
   now?: () => number;
 }
 
@@ -243,12 +233,9 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
   const writeWakeHint = deps.writeWakeHint ?? writeWakeSkeletonHint;
   const now = deps.now ?? (deps.timers ? () => deps.timers!.now() : () => Date.now());
 
-  const activeRepo =
-    deps.activeRepo ?? (() => get(repoStore).currentPath ?? null);
-  const openRepoPaths =
-    deps.openRepoPaths ?? (() => get(repoStore).openTabs.map((tab) => tab.path));
-  const repoTrustRequired =
-    deps.repoTrustRequired ?? (() => get(repoStore).trustRequired);
+  const activeRepo = deps.activeRepo ?? (() => get(repoStore).currentPath ?? null);
+  const openRepoPaths = deps.openRepoPaths ?? (() => get(repoStore).openTabs.map((tab) => tab.path));
+  const repoTrustRequired = deps.repoTrustRequired ?? (() => get(repoStore).trustRequired);
   const graphFilter =
     deps.graphFilter ??
     (() => {
@@ -327,14 +314,10 @@ export function startIdleShedder(deps: IdleShedderWiringDeps = {}): IdleShedder 
           : gitActionCount(get(repoStore.mutationActivity));
         if (gitCount > 0) return "Git action in progress";
 
-        const pendingSaves = deps.pendingFileSaves
-          ? deps.pendingFileSaves()
-          : editorFileSaveQueue.pending;
+        const pendingSaves = deps.pendingFileSaves ? deps.pendingFileSaves() : editorFileSaveQueue.pending;
         if (pendingSaves > 0) return "Editor file save in progress";
 
-        const unsaved = deps.hasUnsavedDrafts
-          ? deps.hasUnsavedDrafts()
-          : hasUnsavedEditorDrafts();
+        const unsaved = deps.hasUnsavedDrafts ? deps.hasUnsavedDrafts() : hasUnsavedEditorDrafts();
         if (unsaved) return "Unsaved editor drafts";
 
         if (isPromptOpen() || deps.hasOpenModal?.()) {

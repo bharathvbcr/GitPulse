@@ -140,10 +140,7 @@ describe("decode-uri-component advisory (GHSA-qr28-fpjm-wq7f)", () => {
 
   it("expo-router no longer pulls in query-string", () => {
     const router = JSON.parse(
-      readFileSync(
-        require.resolve("expo-router/package.json", { paths: [mobileRoot] }),
-        "utf8",
-      ),
+      readFileSync(require.resolve("expo-router/package.json", { paths: [mobileRoot] }), "utf8"),
     ) as { dependencies?: Record<string, string> };
     expect(Object.keys(router.dependencies ?? {})).not.toContain("query-string");
     expect(locked.get("query-string") ?? []).toEqual([]);
@@ -153,9 +150,7 @@ describe("decode-uri-component advisory (GHSA-qr28-fpjm-wq7f)", () => {
     const pkg = JSON.parse(readFileSync(path.join(mobileRoot, "package.json"), "utf8")) as {
       patchedDependencies?: Record<string, string>;
     };
-    const patched = Object.keys(pkg.patchedDependencies ?? {}).filter((k) =>
-      k.startsWith("decode-uri-component@"),
-    );
+    const patched = Object.keys(pkg.patchedDependencies ?? {}).filter((k) => k.startsWith("decode-uri-component@"));
     // A patch is only legitimate while the patched version is what the lockfile resolves.
     for (const key of patched) {
       expect(locked.get("decode-uri-component") ?? [], key).toContain(key.split("@").pop());

@@ -5,11 +5,7 @@ import path from "node:path";
 import { get } from "svelte/store";
 import { render } from "svelte/server";
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import {
-  applyAgentTree,
-  flattenAgentTree,
-  projectAgentPlane,
-} from "../../src/lib/agents/plane";
+import { applyAgentTree, flattenAgentTree, projectAgentPlane } from "../../src/lib/agents/plane";
 import AgentsView from "../../src/lib/components/AgentsView.svelte";
 import {
   MENU_LIMITS,
@@ -146,16 +142,12 @@ describe("[Tier 2] [R4] F7 — Claude Code Notification Boundaries", () => {
   });
 
   it("post-HOOK_SHADOW (>10s) bare terminal BEL and informational OSC do NOT overwrite standing blocking hook or OSC detail", async () => {
-    const res = await execCargoSuite(
-      ["--lib", "alerts::tests::post_hook_shadow_bare_bell"],
-      { timeoutMs: 300_000 },
-    );
+    const res = await execCargoSuite(["--lib", "alerts::tests::post_hook_shadow_bare_bell"], { timeoutMs: 300_000 });
     assertCargoPassed(res, "post_hook_shadow_bare_bell");
 
-    const bellRes = await execCargoSuite(
-      ["--lib", "alerts::tests::bare_bell_does_not_erase_standing_osc_detail"],
-      { timeoutMs: 300_000 },
-    );
+    const bellRes = await execCargoSuite(["--lib", "alerts::tests::bare_bell_does_not_erase_standing_osc_detail"], {
+      timeoutMs: 300_000,
+    });
     assertCargoPassed(bellRes, "bare_bell_does_not_erase_standing_osc_detail");
   }, 300_000);
 
@@ -329,10 +321,7 @@ describe("[Tier 2] [R4] F7 — Claude Code Notification Boundaries", () => {
       })?.state,
     ).toBe("error");
 
-    const idleParsed = parseAttention(
-      { session: "term-t2-idle", channel: "hook", event: "idle_prompt" },
-      1_000,
-    );
+    const idleParsed = parseAttention({ session: "term-t2-idle", channel: "hook", event: "idle_prompt" }, 1_000);
     expect(idleParsed?.attention).toBeTruthy();
     expect((idleParsed!.attention as unknown as Record<string, unknown>).urgency).toBe("informational");
     expect(asksForReader(idleParsed!.attention!.kind)).toBe(false);
@@ -524,10 +513,9 @@ describe("[Tier 2] [R4] F8 — Antigravity (agy) Hook Boundaries", () => {
     expect(req.receivedJson[0].subject).toBeTruthy();
     expect(otherTool.receivedJson[0].event).toBe("tool_finished");
 
-    const rustCheck = await execCargoSuite(
-      ["--lib", "alerts::tests::a_permission_ends_only_on_its_own_tool_call"],
-      { timeoutMs: 300_000 },
-    );
+    const rustCheck = await execCargoSuite(["--lib", "alerts::tests::a_permission_ends_only_on_its_own_tool_call"], {
+      timeoutMs: 300_000,
+    });
     assertCargoPassed(rustCheck, "a_permission_ends_only_on_its_own_tool_call");
   }, 300_000);
 
@@ -884,20 +872,10 @@ describe("[Tier 2] [R2] F10 — Menu Bar Overhaul Boundaries", () => {
     const state = makeMenuStateWithRequests([], { conflicts: 1 });
     const repo = loadedRepo("/Projects/GitPulse");
     expect(
-      canDispatchMenuEvent(
-        { id: "section:work:overview", repo_path: "/Projects/StaleRepo" },
-        state,
-        repo,
-        PATHS,
-      ),
+      canDispatchMenuEvent({ id: "section:work:overview", repo_path: "/Projects/StaleRepo" }, state, repo, PATHS),
     ).toBe(false);
     expect(
-      canDispatchMenuEvent(
-        { id: "section:work:overview", repo_path: "/Projects/GitPulse" },
-        state,
-        repo,
-        PATHS,
-      ),
+      canDispatchMenuEvent({ id: "section:work:overview", repo_path: "/Projects/GitPulse" }, state, repo, PATHS),
     ).toBe(true);
   }, 90_000);
 
@@ -979,22 +957,13 @@ describe("[Tier 2] [R2] F10 — Menu Bar Overhaul Boundaries", () => {
 
     const stateSrc = readRepoFile("src-tauri/src/desktop/state.rs");
     const stateTestIdx = stateSrc.indexOf("#[cfg(test)]");
-    const stateCode = stripRustCommentsAndStrings(
-      stateTestIdx > -1 ? stateSrc.slice(0, stateTestIdx) : stateSrc,
-    );
-    for (const field of [
-      "agent_requests",
-      "agent_requests_hidden",
-      "agents_running",
-      "agents_informational",
-    ]) {
+    const stateCode = stripRustCommentsAndStrings(stateTestIdx > -1 ? stateSrc.slice(0, stateTestIdx) : stateSrc);
+    for (const field of ["agent_requests", "agent_requests_hidden", "agents_running", "agents_informational"]) {
       const idx = stateCode.indexOf(`pub ${field}:`);
       expect(idx, `state.rs missing field ${field}`).toBeGreaterThan(-1);
       const boundary = Math.max(stateCode.lastIndexOf(",", idx), stateCode.lastIndexOf("{", idx));
       const prefix = stateCode.slice(boundary + 1, idx);
-      expect(prefix, `state.rs field ${field} missing #[serde(default)]`).toContain(
-        "#[serde(default)]",
-      );
+      expect(prefix, `state.rs field ${field} missing #[serde(default)]`).toContain("#[serde(default)]");
     }
   }, 300_000);
 });
@@ -1184,7 +1153,11 @@ describe("[Tier 2] [R4] gitpulse-hook adversarial stdin, flag order, oversized S
         const res = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve, reject) => {
           const child = spawn(
             "sh",
-            [path.join(process.cwd(), "plugins/gitpulse/hooks/gitpulse-worktree.sh"), "/nonexistent/gitpulse-hook", "worktree-create"],
+            [
+              path.join(process.cwd(), "plugins/gitpulse/hooks/gitpulse-worktree.sh"),
+              "/nonexistent/gitpulse-hook",
+              "worktree-create",
+            ],
             { cwd: repoDir, stdio: ["pipe", "pipe", "pipe"] },
           );
           const out: Buffer[] = [];

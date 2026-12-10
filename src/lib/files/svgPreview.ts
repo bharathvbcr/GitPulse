@@ -63,10 +63,8 @@ export function resolveSvgPreviewLayout(width: number): SvgPreviewLayout {
       toolbar: "inline",
     };
   }
-  const splitDirection: SvgSplitDirection =
-    width >= SVG_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
-  const toolbar: SvgToolbarLayout =
-    width >= SVG_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
+  const splitDirection: SvgSplitDirection = width >= SVG_SPLIT_HORIZONTAL_MIN_WIDTH ? "horizontal" : "vertical";
+  const toolbar: SvgToolbarLayout = width >= SVG_TOOLBAR_INLINE_MIN_WIDTH ? "inline" : "stacked";
   return {
     mode: splitDirection === "horizontal" && toolbar === "inline" ? "wide" : "compact",
     splitDirection,
@@ -128,12 +126,10 @@ export function computeSvgDisplaySize(params: {
   /** Space reserved inside `stageWidth` / `stageHeight` for surface chrome (padding + border). */
   readonly inset?: number;
 }): SvgDisplaySize {
-  const baseW = Number.isFinite(params.intrinsicWidth) && params.intrinsicWidth > 0
-    ? params.intrinsicWidth
-    : DEFAULT_SVG_WIDTH;
-  const baseH = Number.isFinite(params.intrinsicHeight) && params.intrinsicHeight > 0
-    ? params.intrinsicHeight
-    : DEFAULT_SVG_HEIGHT;
+  const baseW =
+    Number.isFinite(params.intrinsicWidth) && params.intrinsicWidth > 0 ? params.intrinsicWidth : DEFAULT_SVG_WIDTH;
+  const baseH =
+    Number.isFinite(params.intrinsicHeight) && params.intrinsicHeight > 0 ? params.intrinsicHeight : DEFAULT_SVG_HEIGHT;
 
   if (params.fit) {
     if (
@@ -148,10 +144,7 @@ export function computeSvgDisplaySize(params: {
         effectivePercent: 100,
       };
     }
-    const inset =
-      params.inset !== undefined && Number.isFinite(params.inset) && params.inset >= 0
-        ? params.inset
-        : 48;
+    const inset = params.inset !== undefined && Number.isFinite(params.inset) && params.inset >= 0 ? params.inset : 48;
     const availW = Math.max(1, params.stageWidth - inset);
     const availH = Math.max(1, params.stageHeight - inset);
     const rawScale = Math.min(availW / baseW, availH / baseH);
@@ -163,9 +156,7 @@ export function computeSvgDisplaySize(params: {
     };
   }
 
-  const clampedZoom = Number.isFinite(params.zoom)
-    ? Math.max(SVG_ZOOM_MIN, Math.min(SVG_ZOOM_MAX, params.zoom))
-    : 100;
+  const clampedZoom = Number.isFinite(params.zoom) ? Math.max(SVG_ZOOM_MIN, Math.min(SVG_ZOOM_MAX, params.zoom)) : 100;
   const scale = clampedZoom / 100;
   return {
     width: Math.max(1, Math.round(baseW * scale)),
@@ -253,9 +244,7 @@ export function loadSvgPreviewPreferences(): SvgPreviewPreferences {
     if (!parsed || typeof parsed !== "object") return { ...DEFAULT_SVG_PREFS };
     const obj = parsed as Record<string, unknown>;
     return {
-      canvasSurface: isValidCanvasSurface(obj.canvasSurface)
-        ? obj.canvasSurface
-        : DEFAULT_SVG_PREFS.canvasSurface,
+      canvasSurface: isValidCanvasSurface(obj.canvasSurface) ? obj.canvasSurface : DEFAULT_SVG_PREFS.canvasSurface,
       showBounds: typeof obj.showBounds === "boolean" ? obj.showBounds : DEFAULT_SVG_PREFS.showBounds,
       preferredSplitDirection: isValidSplitDirection(obj.preferredSplitDirection)
         ? obj.preferredSplitDirection
@@ -272,9 +261,7 @@ export function saveSvgPreviewPreferences(patch: Partial<SvgPreviewPreferences>)
   try {
     const current = loadSvgPreviewPreferences();
     const next: SvgPreviewPreferences = {
-      canvasSurface: isValidCanvasSurface(patch.canvasSurface)
-        ? patch.canvasSurface
-        : current.canvasSurface,
+      canvasSurface: isValidCanvasSurface(patch.canvasSurface) ? patch.canvasSurface : current.canvasSurface,
       showBounds: typeof patch.showBounds === "boolean" ? patch.showBounds : current.showBounds,
       preferredSplitDirection: isValidSplitDirection(patch.preferredSplitDirection)
         ? patch.preferredSplitDirection
@@ -424,11 +411,7 @@ function rememberedModeKey(repo: string | null | undefined, path: string): strin
 }
 
 /** Remembers the user's chosen view mode for `(repo, path)` within this session. */
-export function rememberSvgViewMode(
-  repo: string | null | undefined,
-  path: string,
-  mode: SvgViewMode,
-): void {
+export function rememberSvgViewMode(repo: string | null | undefined, path: string, mode: SvgViewMode): void {
   if (!path) return;
   const key = rememberedModeKey(repo, path);
   if (rememberedModes.has(key)) rememberedModes.delete(key);
@@ -440,10 +423,7 @@ export function rememberSvgViewMode(
 }
 
 /** Returns the last remembered view mode for `(repo, path)`, if any. */
-export function recalledSvgViewMode(
-  repo: string | null | undefined,
-  path: string,
-): SvgViewMode | null {
+export function recalledSvgViewMode(repo: string | null | undefined, path: string): SvgViewMode | null {
   if (!path) return null;
   return rememberedModes.get(rememberedModeKey(repo, path)) ?? null;
 }
@@ -611,9 +591,7 @@ function isAsciiSpace(code: number): boolean {
 
 function isTagNameStart(code: number): boolean {
   return (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 // _
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 // _
   );
 }
 
@@ -645,56 +623,49 @@ function splitTagName(name: string): { readonly prefix: string | null; readonly 
 }
 
 function decodeXmlEntities(text: string): string {
-  return text.replace(
-    /&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos|nbsp);/gi,
-    (full, entity: string) => {
-      const lower = entity.toLowerCase();
-      switch (lower) {
-        case "amp":
-          return "&";
-        case "lt":
-          return "<";
-        case "gt":
-          return ">";
-        case "quot":
-          return '"';
-        case "apos":
-          return "'";
-        case "nbsp":
-          return " ";
-        default: {
-          if (lower.startsWith("#x")) {
-            const code = Number.parseInt(lower.slice(2), 16);
-            if (Number.isInteger(code) && code > 0 && code <= 0x10ffff) {
-              try {
-                return String.fromCodePoint(code);
-              } catch {
-                return full;
-              }
-            }
-          } else if (lower.startsWith("#")) {
-            const code = Number.parseInt(lower.slice(1), 10);
-            if (Number.isInteger(code) && code > 0 && code <= 0x10ffff) {
-              try {
-                return String.fromCodePoint(code);
-              } catch {
-                return full;
-              }
+  return text.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos|nbsp);/gi, (full, entity: string) => {
+    const lower = entity.toLowerCase();
+    switch (lower) {
+      case "amp":
+        return "&";
+      case "lt":
+        return "<";
+      case "gt":
+        return ">";
+      case "quot":
+        return '"';
+      case "apos":
+        return "'";
+      case "nbsp":
+        return " ";
+      default: {
+        if (lower.startsWith("#x")) {
+          const code = Number.parseInt(lower.slice(2), 16);
+          if (Number.isInteger(code) && code > 0 && code <= 0x10ffff) {
+            try {
+              return String.fromCodePoint(code);
+            } catch {
+              return full;
             }
           }
-          return full;
+        } else if (lower.startsWith("#")) {
+          const code = Number.parseInt(lower.slice(1), 10);
+          if (Number.isInteger(code) && code > 0 && code <= 0x10ffff) {
+            try {
+              return String.fromCodePoint(code);
+            } catch {
+              return full;
+            }
+          }
         }
+        return full;
       }
-    },
-  );
+    }
+  });
 }
 
 function escapeXmlAttrValue(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/"/g, "&quot;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+  return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 function isLocalRef(raw: string): boolean {
@@ -772,11 +743,7 @@ function isCssIdentChar(code: number): boolean {
 }
 
 function isHexDigit(code: number): boolean {
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 70) ||
-    (code >= 97 && code <= 102)
-  );
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
 }
 
 /**
@@ -808,10 +775,7 @@ function decodeStyleXmlText(raw: string): string {
 }
 
 /** Consumes a CSS Syntax Level 3 escape sequence starting at `\` (`backslashIdx`). */
-function readCssEscape(
-  css: string,
-  backslashIdx: number,
-): { readonly char: string; readonly end: number } {
+function readCssEscape(css: string, backslashIdx: number): { readonly char: string; readonly end: number } {
   const len = css.length;
   let i = backslashIdx + 1;
   if (i >= len) return { char: "\uFFFD", end: len };
@@ -1027,10 +991,7 @@ function findTagEnd(xml: string, from: number): number {
   return -1;
 }
 
-function findDoctypeEnd(
-  xml: string,
-  from: number,
-): { readonly end: number; readonly hasInternalSubset: boolean } {
+function findDoctypeEnd(xml: string, from: number): { readonly end: number; readonly hasInternalSubset: boolean } {
   let quote = 0;
   let bracketDepth = 0;
   let hasInternalSubset = false;
@@ -1227,12 +1188,7 @@ function scanXmlTokens(xml: string): XmlToken[] {
 
     if (lower.startsWith("<!doctype", lt)) {
       const next = lower[lt + 9];
-      if (
-        next === undefined ||
-        isAsciiSpace(next.charCodeAt(0)) ||
-        next === ">" ||
-        next === "["
-      ) {
+      if (next === undefined || isAsciiSpace(next.charCodeAt(0)) || next === ">" || next === "[") {
         const { end, hasInternalSubset } = findDoctypeEnd(xml, lt + 9);
         tokens.push({ kind: "doctype", start: lt, end, hasInternalSubset });
         i = end;
@@ -1296,12 +1252,7 @@ function scanXmlTokens(xml: string): XmlToken[] {
       const { prefix: rawPrefix, localName: rawLocalName } = splitTagName(rawName);
       const { prefix, localName } = splitTagName(name);
       const afterName = xml.charCodeAt(nameEnd);
-      if (
-        nameEnd < len &&
-        !isAsciiSpace(afterName) &&
-        afterName !== 62 &&
-        afterName !== 47
-      ) {
+      if (nameEnd < len && !isAsciiSpace(afterName) && afterName !== 62 && afterName !== 47) {
         i = nameEnd;
         continue;
       }
@@ -1485,12 +1436,7 @@ export interface InlinedSvgAssetResult {
 }
 
 const SHAPE_TAGS = new Set(["rect", "circle", "ellipse", "line", "polyline", "polygon"]);
-const ANIMATION_TAGS = new Set([
-  "animate",
-  "animatetransform",
-  "animatemotion",
-  "set",
-]);
+const ANIMATION_TAGS = new Set(["animate", "animatetransform", "animatemotion", "set"]);
 const DEFS_TAGS = new Set([
   "defs",
   "lineargradient",
@@ -1795,11 +1741,7 @@ function inspectSvgTokens(
           // file:/ftp:/// remote refs are stripped by the allow-list yet still reported as external.
           if (EXTERNAL_URL_RE.test(val)) {
             externalRefCount += 1;
-          } else if (
-            !unsafe &&
-            (tagLocal === "image" || tagLocal === "feimage") &&
-            isLocalRef(val)
-          ) {
+          } else if (!unsafe && (tagLocal === "image" || tagLocal === "feimage") && isLocalRef(val)) {
             localImages.add(val);
           }
         }
@@ -1899,7 +1841,11 @@ function inspectSvgTokens(
     }
     if (tok.kind === "tag") {
       if (tok.isClosing) {
-        if (tok.rawLocalName === "svg" && svgOpenStack.length > 0 && svgOpenStack[svgOpenStack.length - 1] === tok.rawName) {
+        if (
+          tok.rawLocalName === "svg" &&
+          svgOpenStack.length > 0 &&
+          svgOpenStack[svgOpenStack.length - 1] === tok.rawName
+        ) {
           svgOpenStack.pop();
         }
         continue;
@@ -2042,10 +1988,7 @@ function attrRemovalRange(source: string, attr: ParsedAttr): { readonly start: n
  * normalizing missing `xmlns` / `xmlns:xlink` / `viewBox` / intrinsic dimensions /
  * `currentColor` fallback, and substituting pre-inlined local `<image>`/`<feImage>` assets.
  */
-export function prepareSvgPreviewDocument(
-  rawSvg: string,
-  options: PrepareSvgOptions = {},
-): PreparedSvgDocument {
+export function prepareSvgPreviewDocument(rawSvg: string, options: PrepareSvgOptions = {}): PreparedSvgDocument {
   const byteCount = utf8ByteLength(rawSvg);
   const lineCount = rawSvg ? rawSvg.split(/\r?\n/).length : 0;
 
@@ -2081,8 +2024,7 @@ export function prepareSvgPreviewDocument(
 
   const tokens = scanXmlTokens(rawSvg);
   const inspected = inspectSvgTokens(rawSvg, tokens, byteCount, lineCount);
-  const { stats, rootSvg, nonSvgRootName, wrongRootNamespace, unclosedRootTag, unclosedSvgTree } =
-    inspected;
+  const { stats, rootSvg, nonSvgRootName, wrongRootNamespace, unclosedRootTag, unclosedSvgTree } = inspected;
 
   if (unclosedRootTag) {
     return {
@@ -2387,14 +2329,16 @@ export function validateSvgXmlInDom(svgXml: string): string | null {
   if (!svgXml || typeof DOMParser === "undefined") return null;
   try {
     const doc = new DOMParser().parseFromString(svgXml, "image/svg+xml");
-    const parserErr =
-      doc.querySelector("parsererror") ?? doc.getElementsByTagName("parsererror")[0] ?? null;
+    const parserErr = doc.querySelector("parsererror") ?? doc.getElementsByTagName("parsererror")[0] ?? null;
     if (parserErr) {
       const raw = (parserErr.textContent ?? "")
         .replace(/This page contains the following errors:\s*/i, "")
         .replace(/Below is a rendering of the page up to the first error\.?\s*/i, "")
         .trim();
-      const firstLine = raw.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim();
+      const firstLine = raw
+        .split(/\r?\n/)
+        .find((line) => line.trim().length > 0)
+        ?.trim();
       return firstLine ? firstLine.slice(0, 240) : "Invalid SVG XML syntax.";
     }
     const root = doc.documentElement;
@@ -2408,9 +2352,7 @@ export function validateSvgXmlInDom(svgXml: string): string | null {
 }
 
 type ImageReadOutcome =
-  | { readonly kind: "ok"; readonly dataUri: string }
-  | { readonly kind: "cap" }
-  | { readonly kind: "missing" };
+  { readonly kind: "ok"; readonly dataUri: string } | { readonly kind: "cap" } | { readonly kind: "missing" };
 
 async function readSvgChildImageDataUri(
   repoPath: string,
@@ -2442,10 +2384,7 @@ async function readSvgChildImageDataUri(
       if (blob.base64) {
         const approxBytes = Math.floor((blob.base64.length * 3) / 4);
         if (approxBytes > MAX_SVG_INLINED_IMAGE_BYTES) return { kind: "cap" };
-        const mime =
-          blob.mime && blob.mime.startsWith("image/")
-            ? blob.mime
-            : "application/octet-stream";
+        const mime = blob.mime && blob.mime.startsWith("image/") ? blob.mime : "application/octet-stream";
         if (!mime.startsWith("image/")) return { kind: "missing" };
         return { kind: "ok", dataUri: `data:${mime};base64,${blob.base64}` };
       }
@@ -2495,13 +2434,7 @@ export async function inlineLocalSvgAssets(
         missingAssets.push(rawRef);
         return;
       }
-      const outcome = await readSvgChildImageDataUri(
-        location.repoPath,
-        resolved,
-        readBlob,
-        cache,
-        canvas,
-      );
+      const outcome = await readSvgChildImageDataUri(location.repoPath, resolved, readBlob, cache, canvas);
       if (outcome.kind === "ok") {
         images[rawRef] = outcome.dataUri;
       } else if (outcome.kind === "cap") {

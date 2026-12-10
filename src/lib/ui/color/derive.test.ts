@@ -164,7 +164,9 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
   it("also clears the 3:1 non-text bar for the same roles", () => {
     const { tokens } = derive(appearance);
     for (const key of ["--c-accent", "--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"] as const) {
-      expect(contrastRatio(triplet(tokens[key]), triplet(tokens["--c-surface-hover"]))).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      expect(contrastRatio(triplet(tokens[key]), triplet(tokens["--c-surface-hover"]))).toBeGreaterThanOrEqual(
+        NON_TEXT_MIN,
+      );
     }
   });
 
@@ -196,7 +198,9 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
 
   it("separates the four status colors from each other", () => {
     const { tokens } = derive(appearance);
-    const seen = new Set(["--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"].map((key) => tokens[key as TokenKey]));
+    const seen = new Set(
+      ["--c-ok", "--c-warn", "--c-danger", "--c-info", "--c-unknown"].map((key) => tokens[key as TokenKey]),
+    );
     expect(seen.size).toBe(5);
   });
 
@@ -219,7 +223,9 @@ describe("derive: accent and overrides", () => {
     const result = derive("light", { accent: "#ffe08a" });
     const entry = result.report.find((e) => e.key === "--c-accent");
     expect(entry?.adjusted).toBe(true);
-    expect(contrastRatio(triplet(result.tokens["--c-accent"]), triplet(result.tokens["--c-surface-hover"]))).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(
+      contrastRatio(triplet(result.tokens["--c-accent"]), triplet(result.tokens["--c-surface-hover"])),
+    ).toBeGreaterThanOrEqual(TEXT_MIN);
   });
 
   it("names the key and ratio when the guard refuses", () => {
@@ -235,7 +241,9 @@ describe("derive: accent and overrides", () => {
 
   it("honours a status override and still guards it", () => {
     const result = derive("dark", { ok: "#1a3d24" });
-    expect(contrastRatio(triplet(result.tokens["--c-ok"]), triplet(result.tokens["--c-surface-hover"]))).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(
+      contrastRatio(triplet(result.tokens["--c-ok"]), triplet(result.tokens["--c-surface-hover"])),
+    ).toBeGreaterThanOrEqual(TEXT_MIN);
     expect(result.report.find((e) => e.key === "--c-ok")?.adjusted).toBe(true);
   });
 

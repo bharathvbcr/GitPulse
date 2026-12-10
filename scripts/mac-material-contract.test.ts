@@ -32,9 +32,7 @@ const componentsDir = fileURLToPath(new URL("../src/lib/components/", import.met
 const css = readFileSync(new URL("../src/app.css", import.meta.url), "utf8");
 const cargoToml = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
 const baseConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
-const macConf = JSON.parse(
-  readFileSync(new URL("../src-tauri/tauri.macos.conf.json", import.meta.url), "utf8"),
-);
+const macConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.macos.conf.json", import.meta.url), "utf8"));
 
 function svelteFiles(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -65,7 +63,9 @@ const scrims = svelteFiles(componentsDir).flatMap((file) => {
 describe("macOS material", () => {
   it("restores opaque tokens in light mode as well as dark mode for accessibility preferences", () => {
     const fallback = css.slice(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
-    expect(fallback).toMatch(/html\.macos,\s*html\.macos\.light\s*\{[^}]*--mac-fill-surface: rgb\(var\(--c-surface\)\)/);
+    expect(fallback).toMatch(
+      /html\.macos,\s*html\.macos\.light\s*\{[^}]*--mac-fill-surface: rgb\(var\(--c-surface\)\)/,
+    );
   });
 
   it("finds the dialog scrims it is meant to be checking", () => {
@@ -120,9 +120,7 @@ describe("macOS material", () => {
     }
     expect(shadows.size).toBeGreaterThan(0);
     for (const shadow of shadows) {
-      expect(filtered[0], `a ${shadow} surface floats over content with no blur`).toContain(
-        `[class~="${shadow}"]`,
-      );
+      expect(filtered[0], `a ${shadow} surface floats over content with no blur`).toContain(`[class~="${shadow}"]`);
     }
   });
 
@@ -203,7 +201,9 @@ describe("macOS material", () => {
     }
 
     const mediaRules = rulesOf(blockAfter(css.indexOf(MEDIA)));
-    const attributeRules = rulesOf(css).filter((rule) => rule.selectors.some((selector) => selector.includes(ATTRIBUTE)));
+    const attributeRules = rulesOf(css).filter((rule) =>
+      rule.selectors.some((selector) => selector.includes(ATTRIBUTE)),
+    );
 
     /** `html.macos …` / `html.macos.light …` gain the attribute on their html compound. */
     function mirror(selector: string): string {
@@ -253,7 +253,9 @@ describe("macOS material", () => {
     // The glass ladder is an unlayered rule, which beats the layered utility
     // regardless of specificity: a primary, danger, success or ghost button
     // listed there would lose its own fill (ghost would become a grey pill).
-    const ladder = css.match(/html\.macos :where\(([^{]*\.gp-keycap)\) \{\s*background-color: var\(--mac-fill-surface\);/)?.[1];
+    const ladder = css.match(
+      /html\.macos :where\(([^{]*\.gp-keycap)\) \{\s*background-color: var\(--mac-fill-surface\);/,
+    )?.[1];
     expect(ladder, "the glass ladder rule is missing from app.css").toBeDefined();
     expect(ladder).toContain(".gp-btn:not([data-variant])");
     expect(ladder).toContain('.gp-btn[data-variant="secondary"]');
@@ -290,13 +292,13 @@ describe("macOS material", () => {
   it("restates the base window exactly, adding only the macOS-only keys", () => {
     const base = baseConf.app.windows[0];
     const mac = macConf.app.windows[0];
-    expect(Object.keys(mac).filter((key) => !(key in base)).sort()).toEqual(
-      [...MAC_ONLY_WINDOW_KEYS].sort(),
-    );
+    expect(
+      Object.keys(mac)
+        .filter((key) => !(key in base))
+        .sort(),
+    ).toEqual([...MAC_ONLY_WINDOW_KEYS].sort());
     for (const [key, value] of Object.entries(base)) {
-      expect(mac[key], `tauri.macos.conf.json drifted from the base window at "${key}"`).toEqual(
-        value,
-      );
+      expect(mac[key], `tauri.macos.conf.json drifted from the base window at "${key}"`).toEqual(value);
     }
   });
 
@@ -312,17 +314,17 @@ describe("macOS material", () => {
    * does: the merge replaces arrays.
    */
   const WINDOWS_ONLY_WINDOW_KEYS = ["additionalBrowserArgs"];
-  const winConf = JSON.parse(
-    readFileSync(new URL("../src-tauri/tauri.windows.conf.json", import.meta.url), "utf8"),
-  );
+  const winConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.windows.conf.json", import.meta.url), "utf8"));
 
   it("keeps WebView2-only window keys out of the base and macOS configs", () => {
     for (const key of WINDOWS_ONLY_WINDOW_KEYS) {
-      for (const [name, conf] of [["tauri.conf.json", baseConf], ["tauri.macos.conf.json", macConf]] as const) {
-        expect(
-          key in conf.app.windows[0],
-          `${name} sets "${key}", which only the Windows WebView2 builder reads`,
-        ).toBe(false);
+      for (const [name, conf] of [
+        ["tauri.conf.json", baseConf],
+        ["tauri.macos.conf.json", macConf],
+      ] as const) {
+        expect(key in conf.app.windows[0], `${name} sets "${key}", which only the Windows WebView2 builder reads`).toBe(
+          false,
+        );
       }
     }
   });
@@ -331,13 +333,13 @@ describe("macOS material", () => {
     const base = baseConf.app.windows[0];
     const win = winConf.app.windows[0];
     expect(winConf.app.windows).toHaveLength(1);
-    expect(Object.keys(win).filter((key) => !(key in base)).sort()).toEqual(
-      [...WINDOWS_ONLY_WINDOW_KEYS].sort(),
-    );
+    expect(
+      Object.keys(win)
+        .filter((key) => !(key in base))
+        .sort(),
+    ).toEqual([...WINDOWS_ONLY_WINDOW_KEYS].sort());
     for (const [key, value] of Object.entries(base)) {
-      expect(win[key], `tauri.windows.conf.json drifted from the base window at "${key}"`).toEqual(
-        value,
-      );
+      expect(win[key], `tauri.windows.conf.json drifted from the base window at "${key}"`).toEqual(value);
     }
     for (const key of WINDOWS_ONLY_WINDOW_KEYS) expect(win[key]).toBeTruthy();
     // What a Windows build sees, after the merge replaces the array.
@@ -405,13 +407,9 @@ describe("macOS material", () => {
 
   it("declares the tauri features that EVERY platform's config implies", () => {
     for (const { crate, table, managed } of ALLOWLISTED_DEPENDENCIES) {
-      const entry = cargoToml.match(
-        new RegExp(String.raw`^\[${table}\][\s\S]*?^${crate} = \{([^}]*)\}`, "m"),
-      )?.[1];
+      const entry = cargoToml.match(new RegExp(String.raw`^\[${table}\][\s\S]*?^${crate} = \{([^}]*)\}`, "m"))?.[1];
       expect(entry, `no \`${crate}\` entry in [${table}]`).toBeTruthy();
-      const declared = [
-        ...(entry?.match(/features\s*=\s*\[([^\]]*)\]/)?.[1] ?? "").matchAll(/"([^"]+)"/g),
-      ]
+      const declared = [...(entry?.match(/features\s*=\s*\[([^\]]*)\]/)?.[1] ?? "").matchAll(/"([^"]+)"/g)]
         .map((match) => match[1])
         .filter((feature) => (managed as readonly string[]).includes(feature))
         .sort();
@@ -422,8 +420,7 @@ describe("macOS material", () => {
           .filter(([feature, enabled]) => (managed as readonly string[]).includes(feature) && enabled(app))
           .map(([feature]) => feature)
           .sort();
-        const source =
-          platform === "macos" ? "tauri.conf.json ⊕ tauri.macos.conf.json" : "tauri.conf.json";
+        const source = platform === "macos" ? "tauri.conf.json ⊕ tauri.macos.conf.json" : "tauri.conf.json";
         expect(
           declared,
           `on ${platform === "macos" ? "macOS" : "Linux/Windows"} the config (${source}) implies ` +
@@ -478,7 +475,18 @@ describe("macOS material", () => {
     expect(isFullyClear("#0000")).toBe(true);
     expect(isFullyClear([0, 0, 0, 0])).toBe(true);
     expect(isFullyClear({ red: 0, green: 0, blue: 0, alpha: 0 })).toBe(true);
-    for (const opaque of [undefined, null, "", "#000000", "#000", "#00000001", "#000000ff", [0, 0, 0], [0, 0, 0, 1], { alpha: 255 }]) {
+    for (const opaque of [
+      undefined,
+      null,
+      "",
+      "#000000",
+      "#000",
+      "#00000001",
+      "#000000ff",
+      [0, 0, 0],
+      [0, 0, 0, 1],
+      { alpha: 255 },
+    ]) {
       expect(isFullyClear(opaque), JSON.stringify(opaque)).toBe(false);
     }
   });
@@ -550,8 +558,9 @@ describe("macOS material", () => {
     // sticky gutter means at least one occluder exists today.
     expect(used.size).toBeGreaterThan(0);
     for (const keyword of used) {
-      expect(nestedRule?.[1], `an occluder uses "${keyword}" but the rule does not exempt it`)
-        .toContain(`[class~="${keyword}"]`);
+      expect(nestedRule?.[1], `an occluder uses "${keyword}" but the rule does not exempt it`).toContain(
+        `[class~="${keyword}"]`,
+      );
     }
   });
 
@@ -575,12 +584,8 @@ describe("macOS material", () => {
     }
     expect(alphas.size).toBeGreaterThan(0);
 
-    const rule = css.match(
-      /html\.macos\s+:where\(([^)]*bg-background\/[^)]*)\):not\([^)]*\)\s*\{([^}]*)\}/,
-    );
-    expect(rule?.[2], "the recess rule is missing or paints something else").toContain(
-      "var(--mac-recess)",
-    );
+    const rule = css.match(/html\.macos\s+:where\(([^)]*bg-background\/[^)]*)\):not\([^)]*\)\s*\{([^}]*)\}/);
+    expect(rule?.[2], "the recess rule is missing or paints something else").toContain("var(--mac-recess)");
     for (const alpha of [...alphas].filter((a) => a <= RECESS_CEILING)) {
       expect(rule?.[1], `bg-background/${alpha} is a recess with no shade rule`).toContain(
         `[class~="bg-background/${alpha}"]`,
@@ -608,9 +613,13 @@ describe("macOS material", () => {
       }
     }
     expect(strays).toEqual([]);
-    expect(css).toMatch(/\[data-gp-fade\] \{[^}]*-webkit-mask-image: var\(--gp-fade-mask\)[^}]*\bmask-image: var\(--gp-fade-mask\)/);
+    expect(css).toMatch(
+      /\[data-gp-fade\] \{[^}]*-webkit-mask-image: var\(--gp-fade-mask\)[^}]*\bmask-image: var\(--gp-fade-mask\)/,
+    );
     for (const token of ["x-start", "x-end", "x-both", "y-start", "y-end", "y-both"]) {
-      expect(css).toMatch(new RegExp(`\\[data-gp-fade="${token}"\\] \\{[^}]*--gp-fade-mask: linear-gradient\\([^;]*transparent`));
+      expect(css).toMatch(
+        new RegExp(`\\[data-gp-fade="${token}"\\] \\{[^}]*--gp-fade-mask: linear-gradient\\([^;]*transparent`),
+      );
     }
     // No overflow cue paints a colour, on any platform.
     expect(css).not.toMatch(/gp-edge-fade|--mac-edge-shade/);
@@ -644,9 +653,7 @@ describe("macOS material", () => {
       for (const [, selector, body] of source.matchAll(/([^{}]+)\{([^}]*)\}/g)) {
         if (!/height:\s*100%/.test(body)) continue;
         if (!/(?:^|;)\s*background(?:-color)?:\s*rgb\(\s*var\(--c-bg\)\s*\)\s*;/.test(body)) continue;
-        strays.push(
-          `${relative(componentsDir, file).split(sep).join("/")}: ${selector.trim()}`,
-        );
+        strays.push(`${relative(componentsDir, file).split(sep).join("/")}: ${selector.trim()}`);
       }
     }
     expect(strays).toEqual([]);
@@ -687,8 +694,7 @@ describe("macOS material", () => {
      * A flex-1 or h-full root is the pane; 3- and 6-digit hex is opaque.
      * 4- and 8-digit hex already carry alpha, and chips are not panes.
      */
-    const opaqueHex =
-      /(?:^|;)\s*background(?:-color)?:\s*#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b/;
+    const opaqueHex = /(?:^|;)\s*background(?:-color)?:\s*#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})\b/;
     const skip = new Set([
       "flex",
       "flex-col",
@@ -768,10 +774,7 @@ describe("macOS material", () => {
     // so macOS clears the fill in a rule of its own (not `gp-repo-tabs`, which
     // the harnesses and tests match as the top rows) and other platforms wear
     // `bg-background`.
-    const source = readFileSync(
-      new URL("../src/lib/components/StatusBar.svelte", import.meta.url),
-      "utf8",
-    );
+    const source = readFileSync(new URL("../src/lib/components/StatusBar.svelte", import.meta.url), "utf8");
     const footer = source.match(/<footer[\s\S]*?class="([^"]+)"/)?.[1];
     const tokens = footer?.split(/\s+/) ?? [];
     expect(tokens).toContain("gp-glass");
@@ -814,9 +817,7 @@ describe("macOS material", () => {
     const dark = css.slice(css.indexOf("--mac-shell-veil: 0.55") - 2000, css.indexOf("--mac-shell-veil: 0.55") + 2000);
     expect(veil(dark)).toBeGreaterThan(plate(dark));
     const reduced = css.slice(css.indexOf("@media (prefers-reduced-transparency: reduce)"));
-    expect(reduced).toMatch(
-      /html\.macos \.gp-glass\.gp-repo-tabs \{[^}]*background-color:\s*rgb\(var\(--c-bg\)\)/,
-    );
+    expect(reduced).toMatch(/html\.macos \.gp-glass\.gp-repo-tabs \{[^}]*background-color:\s*rgb\(var\(--c-bg\)\)/);
     // No sheen, edge or shadow on either row: nothing marks where the chrome ends.
     const joined = [...css.matchAll(/html\.macos \.gp-glass\.gp-repo-tabs \{([^}]+)\}/g)].map((m) => m[1]);
     expect(joined.some((body) => /background-image:\s*none/.test(body) && /box-shadow:\s*none/.test(body))).toBe(true);
@@ -848,7 +849,10 @@ describe("macOS material", () => {
     // end. Blur is for floating chrome only, so the strips paint none.
     const from = css.indexOf("/* Header lane I: diffuse scroll edge */");
     const block = css.slice(from, css.indexOf(".gp-scroll-cue-btn[data-hover-only]", from));
-    const strip = block.slice(block.indexOf(".gp-scroll-diffuse-strip {"), block.indexOf("}", block.indexOf(".gp-scroll-diffuse-strip {")));
+    const strip = block.slice(
+      block.indexOf(".gp-scroll-diffuse-strip {"),
+      block.indexOf("}", block.indexOf(".gp-scroll-diffuse-strip {")),
+    );
     expect(strip).not.toMatch(/backdrop-filter/);
     expect(block).not.toMatch(/backdrop-filter/);
     expect(block).toMatch(/html\[data-float-blur="off"\][^{]*\{[^}]*display:\s*none/);
@@ -856,6 +860,8 @@ describe("macOS material", () => {
     // The media query sits at the end of app.css (contract tests that find the
     // first block of a query by prefix must not land on it), so it is read
     // from the whole sheet rather than from the block above.
-    expect(css).toMatch(/@media[^{]*prefers-reduced-transparency: reduce[^{]*\{\s*\.gp-scroll-diffuse \{\s*display:\s*none/);
+    expect(css).toMatch(
+      /@media[^{]*prefers-reduced-transparency: reduce[^{]*\{\s*\.gp-scroll-diffuse \{\s*display:\s*none/,
+    );
   });
 });

@@ -15,7 +15,16 @@ import { isSessionId } from "./tabs";
 export type AgentProvider = "claude" | "agy";
 
 /** Flags that already say which conversation a launch is. */
-const SESSION_FLAGS = new Set(["--resume", "-r", "--session-id", "--continue", "-c", "--conversation", "--fork", "--fork-session"]);
+const SESSION_FLAGS = new Set([
+  "--resume",
+  "-r",
+  "--session-id",
+  "--continue",
+  "-c",
+  "--conversation",
+  "--fork",
+  "--fork-session",
+]);
 
 /** Where the prompt starts: after `--` every argument is text, whatever it looks like. */
 function flagEnd(args: readonly string[]): number {
@@ -258,7 +267,12 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
 
   return {
     /** Records a launch before its process exists. */
-    begin(record: Omit<HostedAgent, "terminalId" | "endedSignal" | "provider"> & { provider?: AgentProvider; sessionId: string }) {
+    begin(
+      record: Omit<HostedAgent, "terminalId" | "endedSignal" | "provider"> & {
+        provider?: AgentProvider;
+        sessionId: string;
+      },
+    ) {
       records.set(record.sessionId, {
         ...record,
         provider: record.provider ?? "claude",
@@ -309,7 +323,9 @@ export function createHostedAgentStore(storage: HostedStorage | null) {
         repoPath,
         startDir: text(meta.startDir, 4096),
         mode: isPermissionMode(meta.mode) ? meta.mode : (existing?.mode ?? null),
-        startedAt: existing?.startedAt ?? (typeof meta.startedAt === "number" && Number.isFinite(meta.startedAt) ? meta.startedAt : Date.now()),
+        startedAt:
+          existing?.startedAt ??
+          (typeof meta.startedAt === "number" && Number.isFinite(meta.startedAt) ? meta.startedAt : Date.now()),
         endedSignal: null,
         artifactDir: text(meta.artifactDir, 4096) ?? existing?.artifactDir ?? null,
         forkedFrom: existing?.forkedFrom ?? null,

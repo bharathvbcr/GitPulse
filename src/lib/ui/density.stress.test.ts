@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  CODE_ZOOM_MAX,
-  CODE_ZOOM_MIN,
-  rowHeight,
-  scaledRowHeight,
-} from "./density";
+import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, rowHeight, scaledRowHeight } from "./density";
 
 /**
  * The code viewer used to size the virtual slot from zoom and paint the glyph

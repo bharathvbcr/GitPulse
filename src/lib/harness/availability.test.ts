@@ -1,15 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import type { HarnessStatus } from "../stores/harnessStore";
-import {
-  harnessPermissionMode,
-  harnessPermissionSummary,
-  harnessPostureLabel,
-} from "./availability";
+import { harnessPermissionMode, harnessPermissionSummary, harnessPostureLabel } from "./availability";
 
-function status(
-  overrides: Partial<HarnessStatus>,
-): HarnessStatus {
+function status(overrides: Partial<HarnessStatus>): HarnessStatus {
   return {
     available: false,
     binary: "",
@@ -24,17 +18,9 @@ function status(
 
 describe("harness permission availability", () => {
   it("permits unchecked mutations only when MANVI is not installed", () => {
-    expect(
-      harnessPermissionMode(status({ error_code: "not_installed" })),
-    ).toBe("unguarded");
+    expect(harnessPermissionMode(status({ error_code: "not_installed" }))).toBe("unguarded");
 
-    for (const error_code of [
-      "unavailable",
-      "timeout",
-      "protocol",
-      "busy",
-      "refused",
-    ]) {
+    for (const error_code of ["unavailable", "timeout", "protocol", "busy", "refused"]) {
       expect(harnessPermissionMode(status({ error_code }))).toBe("blocked");
     }
   });
@@ -45,9 +31,7 @@ describe("harness permission availability", () => {
   });
 
   it("never tells users a failing policy gate is unchecked mode", () => {
-    const summary = harnessPermissionSummary(
-      status({ error_code: "timeout", error: "handshake timed out" }),
-    );
+    const summary = harnessPermissionSummary(status({ error_code: "timeout", error: "handshake timed out" }));
     expect(summary).toContain("blocked");
     expect(summary).not.toContain("still work");
     expect(summary).not.toContain("unchecked mode");
@@ -61,7 +45,9 @@ describe("harness permission availability", () => {
     expect(harnessPostureLabel("")).toBeNull();
     expect(harnessPostureLabel("   ")).toBeNull();
     expect(harnessPostureLabel(undefined)).toBeNull();
-    expect(readFileSync(new URL("../components/ManviConnection.svelte", import.meta.url), "utf8")).not.toContain("harness.posture}");
+    expect(readFileSync(new URL("../components/ManviConnection.svelte", import.meta.url), "utf8")).not.toContain(
+      "harness.posture}",
+    );
   });
 
   it("routes every MANVI status surface through the same permission truth", () => {

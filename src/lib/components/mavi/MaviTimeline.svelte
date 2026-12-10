@@ -125,10 +125,13 @@
 
   function scheduleJumpTimer(delayMs: number) {
     clearJumpTimer();
-    jumpTimer = setTimeout(() => {
-      jumpTimer = undefined;
-      pin = onJumpTimeout(pin, scroller ? readMetrics(scroller) : null, performance.now(), autoScroll);
-    }, Math.max(16, delayMs));
+    jumpTimer = setTimeout(
+      () => {
+        jumpTimer = undefined;
+        pin = onJumpTimeout(pin, scroller ? readMetrics(scroller) : null, performance.now(), autoScroll);
+      },
+      Math.max(16, delayMs),
+    );
   }
 
   onDestroy(clearJumpTimer);
@@ -253,7 +256,8 @@
    * which the visible activity lines show.
    */
   let announcement = $derived.by(() => {
-    if (thread.items.some((i) => i.kind === "tool" && i.approval?.state === "open")) return "The agent is waiting for your answer.";
+    if (thread.items.some((i) => i.kind === "tool" && i.approval?.state === "open"))
+      return "The agent is waiting for your answer.";
     if (working) return "The agent is working.";
     if (thread.ended) return "The agent ended.";
     return thread.turn > 0 ? "The agent finished the turn." : "";
@@ -269,7 +273,12 @@
   }
 
   function firstThoughtLine(text: string): string {
-    return text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+    return (
+      text
+        .split("\n")
+        .map((line) => line.trim())
+        .find(Boolean) ?? ""
+    );
   }
 
   function formatDuration(ms: number | null): string {
@@ -284,7 +293,11 @@
     // From the transcript: it finished, but when and at what cost is not recorded per turn.
     if (end.history) return "Earlier turn";
     if (!end.ok) return end.subtype === "error_max_turns" ? "Hit the turn limit" : "Ended with an error";
-    return end.summary?.category === "review_ready" ? "Ready for review" : end.summary?.category === "blocked" ? "Blocked" : "Done";
+    return end.summary?.category === "review_ready"
+      ? "Ready for review"
+      : end.summary?.category === "blocked"
+        ? "Blocked"
+        : "Done";
   }
 </script>
 
@@ -351,7 +364,9 @@
           {#snippet sharedFrom()}
             {#each parts.contexts as context, i (i)}
               <details class="mavi-user-shared text-meta">
-                <summary class="cursor-pointer text-textMuted">Shared {sharedContextLabel(context.kind)} from “{context.fromTitle}”</summary>
+                <summary class="cursor-pointer text-textMuted"
+                  >Shared {sharedContextLabel(context.kind)} from “{context.fromTitle}”</summary
+                >
                 <pre class="whitespace-pre-wrap select-text text-micro text-textMuted">{context.text}</pre>
               </details>
             {/each}
@@ -359,7 +374,12 @@
           {#if messageStyle === "editorial"}
             <div class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary">
               {#if row.item.attachments?.length}
-                <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
+                <MaviAttachmentBar
+                  attachments={row.item.attachments}
+                  readonly
+                  {root}
+                  onOpenFile={onOpenAttachment ?? onOpenFile}
+                />
               {/if}
               {@render sharedFrom()}
               {#if parts.body}
@@ -370,7 +390,12 @@
             <div class="mavi-row mavi-user-row">
               <div class="mavi-user flex flex-col gap-2 {textClass} text-textPrimary">
                 {#if row.item.attachments?.length}
-                  <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
+                  <MaviAttachmentBar
+                    attachments={row.item.attachments}
+                    readonly
+                    {root}
+                    onOpenFile={onOpenAttachment ?? onOpenFile}
+                  />
                 {/if}
                 {@render sharedFrom()}
                 {#if parts.body}
@@ -384,7 +409,9 @@
             {#if row.item.final && !row.item.streaming}
               <MarkdownBody source={row.item.text} class="{textClass} text-textPrimary select-text" />
             {:else}
-              <div class="whitespace-pre-wrap select-text">{row.item.text}<span class="mavi-caret animate-pulse" aria-hidden="true"></span></div>
+              <div class="whitespace-pre-wrap select-text"
+                >{row.item.text}<span class="mavi-caret animate-pulse" aria-hidden="true"></span></div
+              >
             {/if}
           </div>
         {:else if row.item.kind === "thinking" && showThinking}
@@ -402,7 +429,11 @@
                 aria-expanded={thoughtOpen}
                 onclick={() => (openThinking[row.item.id] = !thoughtOpen)}
               >
-                <ChevronRight size={12} class="mavi-chevron shrink-0 {thoughtOpen ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
+                <ChevronRight
+                  size={12}
+                  class="mavi-chevron shrink-0 {thoughtOpen ? 'mavi-chevron-open' : ''}"
+                  aria-hidden="true"
+                />
                 <Brain size={12} class="shrink-0" aria-hidden="true" />
                 <span class="truncate">{firstThoughtLine(row.item.text)}</span>
               </button>
@@ -420,7 +451,11 @@
             role={row.item.tone === "error" ? "alert" : "status"}
           >
             <span class="inline-flex items-start gap-1.5">
-              {#if row.item.tone === "info"}<Info size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{:else}<TriangleAlert size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{/if}
+              {#if row.item.tone === "info"}<Info
+                  size={12}
+                  class="mt-0.5 shrink-0"
+                  aria-hidden="true"
+                />{:else}<TriangleAlert size={12} class="mt-0.5 shrink-0" aria-hidden="true" />{/if}
               <span>{row.item.text}</span>
             </span>
           </div>
@@ -440,8 +475,14 @@
             {#if showTurnMeta && end.durationMs !== null}<span>· {formatDuration(end.durationMs)}</span>{/if}
             {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· ${end.costUsd.toFixed(2)}</span>{/if}
             {#if turnTotal && turnTotal.files > 0}
-              <button class="gp-chip" data-tone="accent" onclick={() => onShowTurn(end.turn)} title="Review what this turn changed">
-                {turnTotal.files} {turnTotal.files === 1 ? "file" : "files"}
+              <button
+                class="gp-chip"
+                data-tone="accent"
+                onclick={() => onShowTurn(end.turn)}
+                title="Review what this turn changed"
+              >
+                {turnTotal.files}
+                {turnTotal.files === 1 ? "file" : "files"}
                 {#if turnTotal.added > 0}<span class="text-ok">+{turnTotal.added}</span>{/if}
                 {#if turnTotal.removed > 0}<span class="text-danger">−{turnTotal.removed}</span>{/if}
               </button>
@@ -451,7 +492,9 @@
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">
                 <ArrowRight size={12} class="text-accent shrink-0 mt-0.5" aria-hidden="true" />
-                <span class="text-textPrimary"><span class="font-medium text-accent">Next:</span> {end.summary.needsAction}</span>
+                <span class="text-textPrimary"
+                  ><span class="font-medium text-accent">Next:</span> {end.summary.needsAction}</span
+                >
               </div>
             {/if}
           </div>
@@ -527,7 +570,9 @@
     padding: 2px 6px;
     margin-left: -6px;
     border-radius: var(--gp-r-sm);
-    transition: color var(--gp-dur-fast) var(--gp-ease-effect), background-color var(--gp-dur-fast) var(--gp-ease-effect);
+    transition:
+      color var(--gp-dur-fast) var(--gp-ease-effect),
+      background-color var(--gp-dur-fast) var(--gp-ease-effect);
   }
   .mavi-thinking-head:hover {
     color: rgb(var(--c-text));

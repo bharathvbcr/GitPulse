@@ -45,11 +45,7 @@
 </script>
 
 {#if current.phase !== "idle" || offered}
-  <div
-    class="gp-card space-y-2 p-3"
-    data-testid="commit-graph-write"
-    data-phase={current.phase}
-  >
+  <div class="gp-card space-y-2 p-3" data-testid="commit-graph-write" data-phase={current.phase}>
     {#if current.phase === "idle" || current.phase === "previewing"}
       <button
         type="button"
@@ -68,14 +64,13 @@
       </p>
       <p class="text-meta text-textMuted" data-testid="commit-graph-write-lasting">
         Lasting effect: the graph keeps changed-path filters. Git's documentation says that once
-        <code class="font-mono">--changed-paths</code> is given, "future commit-graph writes will
-        automatically assume that this option was intended", so later writes, including git's own
-        maintenance, keep the filters until someone runs
+        <code class="font-mono">--changed-paths</code> is given, "future commit-graph writes will automatically assume
+        that this option was intended", so later writes, including git's own maintenance, keep the filters until someone
+        runs
         <code class="font-mono">git commit-graph write --no-changed-paths</code>.
       </p>
-      <code
-        class="block select-all font-mono text-meta text-textPrimary"
-        data-testid="commit-graph-write-argv">{current.plan.argv.join(" ")}</code
+      <code class="block select-all font-mono text-meta text-textPrimary" data-testid="commit-graph-write-argv"
+        >{current.plan.argv.join(" ")}</code
       >
       <p class="text-meta text-textMuted">
         Writes under
@@ -130,16 +125,12 @@
           {current.outcome.note}
         {/if}
       </p>
-      <button type="button" class="gp-btn" data-size="sm" onclick={() => flow.dismiss()}>
-        Dismiss
-      </button>
+      <button type="button" class="gp-btn" data-size="sm" onclick={() => flow.dismiss()}> Dismiss </button>
     {:else}
       <div class="gp-notice" data-tone="danger" role="alert" data-testid="commit-graph-write-error">
         <span class="min-w-0 flex-1 text-meta">{current.message}</span>
       </div>
-      <button type="button" class="gp-btn" data-size="sm" onclick={() => flow.dismiss()}>
-        Dismiss
-      </button>
+      <button type="button" class="gp-btn" data-size="sm" onclick={() => flow.dismiss()}> Dismiss </button>
     {/if}
   </div>
 {/if}

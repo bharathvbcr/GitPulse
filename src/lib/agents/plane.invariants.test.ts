@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { WorktreeSummary } from "../insights/types";
-import { applyAgentFilter, liveAgentCount, projectAgentPlane, type PlaneProbe, type PlaneTask, type PlaneTerminal } from "./plane";
+import {
+  applyAgentFilter,
+  liveAgentCount,
+  projectAgentPlane,
+  type PlaneProbe,
+  type PlaneTask,
+  type PlaneTerminal,
+} from "./plane";
 import { listing, PATHS, snapshot } from "./__tests__/fixtures";
 import { mulberry32 } from "../__tests__/prng";
 
@@ -22,7 +29,7 @@ describe("projectAgentPlane attribution invariants", () => {
     let liveRows = 0;
     for (let seed = 1; seed <= 500; seed += 1) {
       const random = mulberry32(seed);
-      const pick = <T,>(items: readonly T[]): T => items[Math.floor(random() * items.length)];
+      const pick = <T>(items: readonly T[]): T => items[Math.floor(random() * items.length)];
       const repoCount = 1 + Math.floor(random() * 3);
       const probes: PlaneProbe[] = [];
       const checkouts: string[] = [];
@@ -32,12 +39,31 @@ describe("projectAgentPlane attribution invariants", () => {
         const agents = Array.from({ length: count }, (_, index) => `${main}/.claude/worktrees/s${index}`);
         checkouts.push(...agents);
         const items: WorktreeSummary[] = [
-          { path: main, name: `r${repo}`, branch: "main", is_detached: false, is_main: true, is_bare: false,
-            dirty_files: 0, agent_kind: "", session_slug: "", operation_kind: "", operation_ok: true },
+          {
+            path: main,
+            name: `r${repo}`,
+            branch: "main",
+            is_detached: false,
+            is_main: true,
+            is_bare: false,
+            dirty_files: 0,
+            agent_kind: "",
+            session_slug: "",
+            operation_kind: "",
+            operation_ok: true,
+          },
           ...agents.map((path, index) => ({
-            path, name: `s${index}`, branch: `b${index}`, is_detached: false, is_main: false, is_bare: false,
-            dirty_files: random() < 0.2 ? null : 0, agent_kind: "claude", session_slug: `s${index}`,
-            operation_kind: "", operation_ok: random() > 0.1,
+            path,
+            name: `s${index}`,
+            branch: `b${index}`,
+            is_detached: false,
+            is_main: false,
+            is_bare: false,
+            dirty_files: random() < 0.2 ? null : 0,
+            agent_kind: "claude",
+            session_slug: `s${index}`,
+            operation_kind: "",
+            operation_ok: random() > 0.1,
           })),
         ];
         const read = snapshot({ worktrees: listing(items) });
@@ -52,13 +78,16 @@ describe("projectAgentPlane attribution invariants", () => {
       const runIds = Array.from({ length: 4 }, (_, index) => `run-${index}`);
       const terminals: PlaneTerminal[] = Array.from({ length: Math.floor(random() * 6) }, (_, index) => {
         const where = random();
-        const cwd = where < 0.25
-          ? pick(checkouts)
-          : where < 0.45
-            ? `${pick(checkouts)}/src/deep`
-            : where < 0.55
-              ? `${pick(checkouts)}x`
-              : where < 0.7 ? `/elsewhere/${index}` : null;
+        const cwd =
+          where < 0.25
+            ? pick(checkouts)
+            : where < 0.45
+              ? `${pick(checkouts)}/src/deep`
+              : where < 0.55
+                ? `${pick(checkouts)}x`
+                : where < 0.7
+                  ? `/elsewhere/${index}`
+                  : null;
         return {
           key: random() < 0.1 ? "dup" : `term-${index}`,
           repoPath: random() < 0.5 ? `/r${Math.floor(random() * repoCount)}` : pick(checkouts),
@@ -73,18 +102,20 @@ describe("projectAgentPlane attribution invariants", () => {
         };
       });
 
-      const tasks: PlaneTask[] = runIds.filter(() => random() < 0.7).map((runId) => ({
-        runId,
-        title: `task ${runId}`,
-        repoPath: random() < 0.8 ? `/r${Math.floor(random() * repoCount)}` : "",
-        cwd: random() < 0.6 ? `${pick(checkouts)}${random() < 0.3 ? "/sub" : ""}` : `/scratch/${runId}`,
-        provider: pick(["claude", "codex"]),
-        tone: pick(TONES),
-        disconnected: random() < 0.5,
-        unstarted: random() < 0.2,
-        pendingCount: random() < 0.3 ? 1 : 0,
-        pendingMore: false,
-      }));
+      const tasks: PlaneTask[] = runIds
+        .filter(() => random() < 0.7)
+        .map((runId) => ({
+          runId,
+          title: `task ${runId}`,
+          repoPath: random() < 0.8 ? `/r${Math.floor(random() * repoCount)}` : "",
+          cwd: random() < 0.6 ? `${pick(checkouts)}${random() < 0.3 ? "/sub" : ""}` : `/scratch/${runId}`,
+          provider: pick(["claude", "codex"]),
+          tone: pick(TONES),
+          disconnected: random() < 0.5,
+          unstarted: random() < 0.2,
+          pendingCount: random() < 0.3 ? 1 : 0,
+          pendingMore: false,
+        }));
 
       const plane = projectAgentPlane({
         probes,
@@ -113,7 +144,9 @@ describe("projectAgentPlane attribution invariants", () => {
       // Counts agree with the rows they describe.
       expect(plane.rows.filter((row) => row.presence === "live")).toHaveLength(plane.live);
       const records = terminals.map((item) => ({ ...item }));
-      expect(plane.live).toBe(liveAgentCount(records, new Map(terminals.flatMap((item) => item.cwd ? [[item.sessionId, item.cwd]] : []))));
+      expect(plane.live).toBe(
+        liveAgentCount(records, new Map(terminals.flatMap((item) => (item.cwd ? [[item.sessionId, item.cwd]] : [])))),
+      );
       expect(applyAgentFilter(plane.rows, "attention")).toHaveLength(plane.attention.needing + plane.attention.unread);
       expect(new Set(plane.rows.map((row) => row.id)).size).toBe(plane.rows.length);
     }

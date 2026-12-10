@@ -90,9 +90,7 @@ describe("latest incident only", () => {
     const summary = summarizeInterrupted(offers);
     expect(summary.resumable).toHaveLength(15);
     expect(summary.earlier).toHaveLength(17);
-    expect(interruptedNoticeText(summary)).toBe(
-      "15 agent sessions were interrupted. 17 from earlier are in Review.",
-    );
+    expect(interruptedNoticeText(summary)).toBe("15 agent sessions were interrupted. 17 from earlier are in Review.");
   });
 
   it("keeps a lone older incident whole when nothing newer exists", () => {

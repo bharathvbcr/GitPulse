@@ -65,7 +65,8 @@
 
   {#if working}
     <div class="gp-notice text-meta mx-0" data-tone="warn" role="status">
-      A turn is running. Ending the agent stops it and closes its process; the conversation is kept and can be resumed. To stop only this turn, use Stop beside the message box.
+      A turn is running. Ending the agent stops it and closes its process; the conversation is kept and can be resumed.
+      To stop only this turn, use Stop beside the message box.
     </div>
   {:else}
     <p class="text-xs text-textMuted leading-relaxed">
@@ -137,13 +138,7 @@
 
   {#snippet footer()}
     <button type="button" class="gp-btn" data-variant="ghost" onclick={cancel}>Cancel</button>
-    <button
-      type="button"
-      class="gp-btn"
-      data-variant="primary"
-      data-testid="mavi-end-confirm"
-      onclick={confirm}
-    >
+    <button type="button" class="gp-btn" data-variant="primary" data-testid="mavi-end-confirm" onclick={confirm}>
       {#if summarize && hasActivity}
         <Sparkles size={12} aria-hidden="true" />
         <span>End &amp; summarize</span>

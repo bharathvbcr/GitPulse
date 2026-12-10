@@ -95,8 +95,7 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
       {
         id: "remote",
         label: "Remote",
-        summary:
-          "Pull requests, issues, Actions runs and releases from GitHub, and the commits about to be pushed.",
+        summary: "Pull requests, issues, Actions runs and releases from GitHub, and the commits about to be pushed.",
         paletteCommand: "Open GitHub — pull requests, issues, runs and releases",
       },
       {
@@ -119,8 +118,7 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
   code: {
     id: "code",
     label: "Code",
-    summary:
-      "The working tree. Open, search and blame files in Explorer, or navigate the code map.",
+    summary: "The working tree. Open, search and blame files in Explorer, or navigate the code map.",
     paletteCommand: "Open Code — the file explorer, editor, search, blame and map",
     // Two readings of one repository. Explorer is the file: its rail toggles
     // between the tree and content search, and the open file between the
@@ -178,8 +176,7 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
       {
         id: "diff",
         label: "Diff",
-        summary:
-          "The changes in the selected commit — or the working tree, if none is selected.",
+        summary: "The changes in the selected commit — or the working tree, if none is selected.",
         paletteCommand: "Open Diff — changes in the selected commit",
       },
     ],
@@ -197,8 +194,7 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
       {
         id: "pulse",
         label: "Pulse",
-        summary:
-          "Rhythm and churn: heatmap, hotspots, who knows which files, and DORA-style movement.",
+        summary: "Rhythm and churn: heatmap, hotspots, who knows which files, and DORA-style movement.",
         paletteCommand: "Open Pulse — repository rhythm, churn and metrics",
       },
       {
@@ -276,10 +272,7 @@ export function defaultSectionFor(id: ViewTab): string | null {
  * Falls through `resolveSection`, so an unset or unknown entry reads as the
  * view's default rather than as "no section".
  */
-export function activeSectionFor(
-  id: ViewTab,
-  sections: Readonly<Record<string, string>>,
-): string | null {
+export function activeSectionFor(id: ViewTab, sections: Readonly<Record<string, string>>): string | null {
   return resolveSection(id, sections[id]);
 }
 

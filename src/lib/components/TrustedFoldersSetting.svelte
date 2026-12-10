@@ -79,7 +79,10 @@
       }
       // false is the person (or an undrawable dialog) not confirming: nothing
       // was granted, which is an answer rather than a fault.
-      const granted = await invoke<boolean>("cmd_grant_trusted_folder", { path: preview.path, expectedIdentity: preview.identity });
+      const granted = await invoke<boolean>("cmd_grant_trusted_folder", {
+        path: preview.path,
+        expectedIdentity: preview.identity,
+      });
       message = granted ? `Trusted ${preview.path}.` : FOLDER_NOT_CONFIRMED;
     } catch (cause) {
       failed = true;
@@ -112,7 +115,8 @@
   <h3 class="gp-label">Trusted folders</h3>
   <p class="text-textMuted text-micro">{TRUSTED_FOLDER_TRADE}</p>
   {#if loadState === "loading"}
-    <p class="text-textMuted text-micro" role="status" data-testid="trusted-folders-loading">Loading trusted folders…</p>
+    <p class="text-textMuted text-micro" role="status" data-testid="trusted-folders-loading">Loading trusted folders…</p
+    >
   {:else if loadState === "failed"}
     <p class="text-danger text-micro" role="alert" data-testid="trusted-folders-load-error">
       Couldn't read the trusted folders: {listError}

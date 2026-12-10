@@ -29,9 +29,12 @@ describe("a Mavi banner click", () => {
 describe("moveMaviAttendance", () => {
   it("puts only the shown thread on screen, and forgets it (never off screen) when it leaves", async () => {
     const pushed: [string[], string[]][] = [];
-    const attendance = createAttendance(async (visible, background) => {
-      pushed.push([visible, background]);
-    }, (run) => run());
+    const attendance = createAttendance(
+      async (visible, background) => {
+        pushed.push([visible, background]);
+      },
+      (run) => run(),
+    );
     attendance.report("term-1-a", true);
     let attended = moveMaviAttendance(attendance, [], ["mavi-1-0"]);
     expect(attendance.visible()).toEqual(["term-1-a", "mavi-1-0"]);
@@ -55,9 +58,12 @@ describe("moveMaviAttendance", () => {
 
   it("keeps every thread a pane shows on screen, and moves only the ones that changed", async () => {
     const pushed: [string[], string[]][] = [];
-    const attendance = createAttendance(async (visible, background) => {
-      pushed.push([visible, background]);
-    }, (run) => run());
+    const attendance = createAttendance(
+      async (visible, background) => {
+        pushed.push([visible, background]);
+      },
+      (run) => run(),
+    );
     let attended = moveMaviAttendance(attendance, [], ["mavi-1-0", "mavi-2-1"]);
     expect(attendance.visible()).toEqual(["mavi-1-0", "mavi-2-1"]);
 
@@ -115,10 +121,12 @@ describe("the approval card in a Bypass thread", () => {
   });
 
   it("says nothing of Bypass outside it, or on a question", () => {
-    expect(render(MaviApproval, { props: { tool: rm, root: "/repo", onAnswer } }).body).not.toContain("data-bypass-note");
-    const question = request("AskUserQuestion", { questions: [] });
-    expect(render(MaviApproval, { props: { tool: question, root: "/repo", onAnswer, bypass: true } }).body).not.toContain(
+    expect(render(MaviApproval, { props: { tool: rm, root: "/repo", onAnswer } }).body).not.toContain(
       "data-bypass-note",
     );
+    const question = request("AskUserQuestion", { questions: [] });
+    expect(
+      render(MaviApproval, { props: { tool: question, root: "/repo", onAnswer, bypass: true } }).body,
+    ).not.toContain("data-bypass-note");
   });
 });

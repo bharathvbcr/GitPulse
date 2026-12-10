@@ -21,13 +21,7 @@ import { launcherLabel } from "./tabs";
 import { enqueueTaskTerminal, type TaskTerminalRequest } from "./taskLaunches";
 
 /** Lifecycle end state of a recorded terminal tab row. */
-export type SessionEndState =
-  | "running"
-  | "exited_clean"
-  | "exited_signal"
-  | "app_quit"
-  | "lost"
-  | "unreadable";
+export type SessionEndState = "running" | "exited_clean" | "exited_signal" | "app_quit" | "lost" | "unreadable";
 
 /** Typed resume (or fork-resume) request sent to `cmd_terminal_spawn` (S2-07). */
 export interface TerminalResume {
@@ -111,9 +105,7 @@ function mergeOfferInStore(updated: SessionLedgerOffer): void {
   ledgerStore.update((current) => {
     const idx = current.offers.findIndex((item) => item.row_id === updated.row_id);
     const nextOffers =
-      idx === -1
-        ? [updated, ...current.offers]
-        : current.offers.map((item, i) => (i === idx ? updated : item));
+      idx === -1 ? [updated, ...current.offers] : current.offers.map((item, i) => (i === idx ? updated : item));
     return recomputeCounts(nextOffers, current.reconcile_pending === true);
   });
 }
@@ -250,7 +242,10 @@ export function reopenableOffers(offers: readonly SessionLedgerOffer[]): Session
 }
 
 /** The offered ancestor a row hangs under, or null when it is itself top-level. */
-function offeredRoot(offer: SessionLedgerOffer, byId: ReadonlyMap<string, SessionLedgerOffer>): SessionLedgerOffer | null {
+function offeredRoot(
+  offer: SessionLedgerOffer,
+  byId: ReadonlyMap<string, SessionLedgerOffer>,
+): SessionLedgerOffer | null {
   const seen = new Set<string>([offer.row_id]);
   let root: SessionLedgerOffer | null = null;
   let cursor = offer;
@@ -524,9 +519,6 @@ export function interruptedNoticeText(summary: InterruptedSummary): string {
  * so reopening or dismissing rows never re-raises a notice the user closed,
  * while a genuinely new interrupted row does.
  */
-export function hasUndismissedInterrupted(
-  summary: InterruptedSummary,
-  dismissed: ReadonlySet<string>,
-): boolean {
+export function hasUndismissedInterrupted(summary: InterruptedSummary, dismissed: ReadonlySet<string>): boolean {
   return summary.agents.some((offer) => !dismissed.has(offer.row_id));
 }

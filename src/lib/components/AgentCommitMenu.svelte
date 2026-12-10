@@ -9,17 +9,7 @@
 
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
-  import {
-    AlertTriangle,
-    Bot,
-    Check,
-    ChevronDown,
-    Code,
-    Copy,
-    Sparkles,
-    Terminal,
-    X,
-  } from "@lucide/svelte";
+  import { AlertTriangle, Bot, Check, ChevronDown, Code, Copy, Sparkles, Terminal, X } from "@lucide/svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { copyText } from "../desktop/clipboard";
   import { portal } from "../dom/portal";
@@ -118,9 +108,7 @@
   const scopeSelectable = $derived(stagedCount > 0 && stagedCount < dirtyCount);
   const scope = $derived<"staged" | "all">(scopeSelectable ? (scopeChoice ?? "staged") : "all");
 
-  const activeFiles = $derived(
-    scope === "staged" ? statuses.filter((s) => s.is_staged) : statuses,
-  );
+  const activeFiles = $derived(scope === "staged" ? statuses.filter((s) => s.is_staged) : statuses);
 
   const disabledReason = $derived(
     !repoPath
@@ -157,15 +145,9 @@
     }
   });
 
-  const cliCommand = $derived(
-    prompt.text && repoPath ? getAgentCommitCliCommand(launcher, prompt.text, repoPath) : "",
-  );
-  const sdkSnippet = $derived(
-    prompt.text && repoPath ? getAgentCommitSdkSnippet(launcher, prompt.text, repoPath) : "",
-  );
-  const previewText = $derived(
-    previewTab === "prompt" ? prompt.text : previewTab === "cli" ? cliCommand : sdkSnippet,
-  );
+  const cliCommand = $derived(prompt.text && repoPath ? getAgentCommitCliCommand(launcher, prompt.text, repoPath) : "");
+  const sdkSnippet = $derived(prompt.text && repoPath ? getAgentCommitSdkSnippet(launcher, prompt.text, repoPath) : "");
+  const previewText = $derived(previewTab === "prompt" ? prompt.text : previewTab === "cli" ? cliCommand : sdkSnippet);
 
   /** Something stopping a launch right now, in the order the user must fix it. */
   const blockedReason = $derived(disabledReason ?? prompt.error);
@@ -191,15 +173,7 @@
     },
     estimate: { width: 320, height: 280 },
     inset: 8,
-    revision: [
-      detailsOpen,
-      previewTab,
-      scopeSelectable,
-      launching,
-      notice,
-      error,
-      blockedReason,
-    ].join("|"),
+    revision: [detailsOpen, previewTab, scopeSelectable, launching, notice, error, blockedReason].join("|"),
     dismiss: {
       inside: `[data-agent-commit-menu="${uid}"], [data-agent-commit-panel="${uid}"]`,
       pointer: "pointerdown",
@@ -401,7 +375,8 @@
        after it has left the clipping pane, not while it is still inside it. -->
   <div
     use:portal={"body"}
-    use:popover={dismissal} out:popoverExit
+    use:popover={dismissal}
+    out:popoverExit
     id={panelId}
     data-agent-commit-panel={uid}
     class="fixed gp-menu gp-pop gp-scroll p-3 w-80 max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain flex flex-col gap-2.5 font-sans"
@@ -445,9 +420,7 @@
 
     <!-- Custom note / instruction -->
     <div class="flex flex-col gap-1">
-      <label for={noteId} class="gp-label">
-        Note (optional)
-      </label>
+      <label for={noteId} class="gp-label"> Note (optional) </label>
       <input
         bind:this={noteEl}
         id={noteId}
@@ -561,7 +534,10 @@
           </div>
 
           <!-- Content preview -->
-          <pre class="w-full max-h-36 overflow-y-auto overscroll-contain p-2 rounded-lg bg-background font-mono text-micro text-textSecondary leading-relaxed whitespace-pre-wrap break-all select-all gp-scroll">{previewText}</pre>
+          <pre
+            class="w-full max-h-36 overflow-y-auto overscroll-contain p-2 rounded-lg bg-background font-mono text-micro text-textSecondary leading-relaxed whitespace-pre-wrap break-all select-all gp-scroll"
+            >{previewText}</pre
+          >
         </div>
       {/if}
     </div>

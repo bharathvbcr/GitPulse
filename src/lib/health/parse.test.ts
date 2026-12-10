@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  parseCodeScanningReport,
-  parseDependabotReport,
-  parseDepsHealthReport,
-} from "./types";
+import { parseCodeScanningReport, parseDependabotReport, parseDepsHealthReport } from "./types";
 
 describe("parseDepsHealthReport", () => {
   it("throws on null rather than looking like a repo with no packages", () => {
@@ -108,10 +104,7 @@ describe("parseDependabotReport / parseCodeScanningReport", () => {
 
   it("carries the severity tiers a partial result could not read", () => {
     const base = { available: true, alerts: [], truncated: true };
-    expect(parseDependabotReport({ ...base, partial_tiers: ["high", "low"] }).partial_tiers).toEqual([
-      "high",
-      "low",
-    ]);
+    expect(parseDependabotReport({ ...base, partial_tiers: ["high", "low"] }).partial_tiers).toEqual(["high", "low"]);
     expect(parseCodeScanningReport({ ...base, partial_tiers: ["error"] }).partial_tiers).toEqual(["error"]);
   });
 

@@ -52,9 +52,7 @@ export function ciLocalVerdict(report: {
   test_scope?: { mode: string; fail_closed: boolean } | null;
 }): string {
   const scopeLabel =
-    report.test_scope?.mode === "affected" && !report.test_scope.fail_closed
-      ? "affected tests"
-      : "full suite";
+    report.test_scope?.mode === "affected" && !report.test_scope.fail_closed ? "affected tests" : "full suite";
   if (report.failed > 0) {
     return `${scopeLabel} failed (${report.failed} step${report.failed === 1 ? "" : "s"})`;
   }
@@ -94,12 +92,7 @@ export function ciStepClass(status: string): string {
    `previewList` — a copy per section is how two lists end up disagreeing
    about what "show all" means. */
 
-export {
-  expandLabel,
-  overflowsPreview,
-  previewCap,
-  previewSlice,
-} from "../ui/previewList";
+export { expandLabel, overflowsPreview, previewCap, previewSlice } from "../ui/previewList";
 
 /**
  * Workflow rows and run cards rendered before the reader asks for the rest.

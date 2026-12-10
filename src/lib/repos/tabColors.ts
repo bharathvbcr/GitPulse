@@ -8,16 +8,7 @@
  * prototype.
  */
 
-export const TAB_COLORS = [
-  "red",
-  "orange",
-  "amber",
-  "green",
-  "teal",
-  "blue",
-  "violet",
-  "pink",
-] as const;
+export const TAB_COLORS = ["red", "orange", "amber", "green", "teal", "blue", "violet", "pink"] as const;
 
 export type TabColor = (typeof TAB_COLORS)[number];
 

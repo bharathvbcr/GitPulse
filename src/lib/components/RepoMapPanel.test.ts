@@ -137,10 +137,7 @@ describe("RepoMapPanel bounds process output before the status strip", () => {
       .map((m) => m[0])
       .filter((expr) => !/^\{[#:/]/.test(expr))
       .filter((expr) => !expr.includes("boundStrip") && !/\breason:/.test(expr));
-    expect(
-      unbounded,
-      `these render a reason without clipping it: ${unbounded.join(" | ")}`,
-    ).toEqual([]);
+    expect(unbounded, `these render a reason without clipping it: ${unbounded.join(" | ")}`).toEqual([]);
   });
 
   it("says the index is too slow while automatic indexing is paused, over a loaded map too", () => {
@@ -182,7 +179,10 @@ describe("RepoMapPanel template honesty", () => {
   });
 
   it("keeps the indexed-note count when only the links read fails", () => {
-    const reload = source.slice(source.indexOf("async function reloadDocs"), source.indexOf("async function runDocsSearch"));
+    const reload = source.slice(
+      source.indexOf("async function reloadDocs"),
+      source.indexOf("async function runDocsSearch"),
+    );
     expect(reload.indexOf("docsStatus = status;")).toBeGreaterThan(-1);
     expect(reload.indexOf("docsStatus = status;")).toBeLessThan(reload.indexOf("await docsBrokenLinks"));
     // ...but a refresh that itself failed clears the previous run's count.
@@ -283,7 +283,10 @@ describe("RepoMapPanel docs search", () => {
   });
 
   it("keeps the earlier hits when a search fails and shows the failure", () => {
-    const run = source.slice(source.indexOf("async function runDocsSearch"), source.indexOf("function rememberDocsSearch"));
+    const run = source.slice(
+      source.indexOf("async function runDocsSearch"),
+      source.indexOf("function rememberDocsSearch"),
+    );
     const failed = run.slice(run.indexOf("} catch (err) {"), run.indexOf("} finally {"));
     expect(failed).toContain('docsError = reportMapFailure("search"');
     expect(failed).not.toContain("docsHits = []");
@@ -298,7 +301,10 @@ describe("RepoMapPanel docs search", () => {
   });
 
   it("keeps earlier results (dimmed) while the query is edited", () => {
-    const effect = source.slice(source.indexOf("const query = docsQuery.trim();"), source.indexOf("function reloadView"));
+    const effect = source.slice(
+      source.indexOf("const query = docsQuery.trim();"),
+      source.indexOf("function reloadView"),
+    );
     expect(effect).toContain('if (query === "")');
     expect(effect).toContain("docsError = null;");
     // The unconditional wipe is gone: docsHits is only cleared inside the empty-query branch.
@@ -325,8 +331,9 @@ describe("RepoMapPanel map view tablist", () => {
     // own (aria-selected on a treeitem), pinned in "navigator tree" below.
     expect(template.replace(TREEITEM_SELECTED, "")).not.toMatch(/aria-selected=/);
     expect(source).toContain("const MAP_VIEWS");
+    const compactSource = source.replace(/\s+/g, " ");
     for (const id of ["navigator", "files", "symbols", "subsystems", "docgraph", "docs", "links"]) {
-      expect(source).toContain(`{ id: "${id}"`);
+      expect(compactSource).toContain(`{ id: "${id}"`);
     }
   });
 
@@ -340,9 +347,8 @@ describe("RepoMapPanel map view tablist", () => {
     const marker = template.indexOf('aria-label="Map views"');
     const open = template.lastIndexOf("<div", marker);
     const tablistTag = template.slice(open, template.indexOf(">", marker) + 1);
-    const classSource = tablistTag.match(/class=\{(\[[\s\S]*?\])\}/)?.[1]
-      ?? tablistTag.match(/class="([^"]*)"/)?.[1]
-      ?? "";
+    const classSource =
+      tablistTag.match(/class=\{(\[[\s\S]*?\])\}/)?.[1] ?? tablistTag.match(/class="([^"]*)"/)?.[1] ?? "";
     const tokens = classSource.split(/[\s'"]+/).filter(Boolean);
     // The old row was `flex flex-wrap ... text-[11px]`. `flex-nowrap` is a
     // different token and must not be mistaken for the wrapping class.
@@ -620,7 +626,7 @@ describe("RepoMapPanel navigator tree", () => {
     expect(template).toContain("neighborRowKey(areaRows, neighbor)");
     expect(template).toContain("onclick={() => selectKey(neighborKey)}");
     // A neighbor outside the map stays text.
-    expect(template).toMatch(/\{:else\}\s*<span class="gp-chip font-mono text-textMuted"/);
+    expect(template).toMatch(/\{:else\}\s*<span\s+class="gp-chip font-mono text-textMuted"/);
     expect(template).not.toContain("selected.neighbors.join");
   });
 
@@ -778,7 +784,9 @@ describe("RepoMapPanel states say plainly what happened", () => {
     expect(source).toContain("map.liveness_meta?.unavailable");
     expect(template).toContain('data-testid="map-unavailable"');
     // In words, never the producer's snake_case key (design-lint cannot see a dynamic string).
-    expect(template).toContain("Couldn't check {unavailableAnalyses.map(([name]) => unavailableAnalysisLabel(name)).join(\", \")}.");
+    expect(template).toMatch(
+      /Couldn't check \{unavailableAnalyses\s*\.map\(\(\[name\]\) => unavailableAnalysisLabel\(name\)\)\s*\.join\(", "\)\}\./,
+    );
     expect(template).toContain("{unavailableAnalysisLabel(name)}: {boundStrip(reason)}");
     expect(template).not.toMatch(/\{name\}:/);
     // The unreachable list already says it is hidden; the notice does not repeat it.
@@ -797,7 +805,10 @@ describe("RepoMapPanel states say plainly what happened", () => {
     // per-list cap meta, so their headings carry no number: the toggle already
     // names the rows it reveals.
     for (const id of ["map-entry-points", "map-critical", "map-neighbors"]) {
-      const heading = template.slice(template.indexOf(`id="${id}"`), template.indexOf("</h3>", template.indexOf(`id="${id}"`)));
+      const heading = template.slice(
+        template.indexOf(`id="${id}"`),
+        template.indexOf("</h3>", template.indexOf(`id="${id}"`)),
+      );
       expect(heading, id).not.toContain("{");
     }
     expect(template).not.toContain("{deadLists.unreachable.length}");

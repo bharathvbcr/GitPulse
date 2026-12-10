@@ -20,9 +20,7 @@ describe("MediaViewer", () => {
     // startup chunk, so the delegation goes through LazyMount. The loader must
     // stay at module scope: LazyMount keys its cache on loader identity, and
     // an inline arrow would remount the reader on every parent update.
-    expect(source).toMatch(
-      /const loadMarkDevViewer = \(\) => import\("\.\/MarkDevViewer\.svelte"\)/,
-    );
+    expect(source).toMatch(/const loadMarkDevViewer = \(\) => import\("\.\/MarkDevViewer\.svelte"\)/);
     expect(source).toContain("load={loadMarkDevViewer}");
   });
 
@@ -31,15 +29,7 @@ describe("MediaViewer", () => {
     // way through the prop bag.
     const bag = source.slice(source.indexOf("load={loadMarkDevViewer}"));
     const props = bag.slice(0, bag.indexOf("/>"));
-    for (const prop of [
-      "filePath",
-      "blob",
-      "draftContent",
-      "dirty",
-      "onSave",
-      "onDraftChange",
-      "onRequestDiscard",
-    ]) {
+    for (const prop of ["filePath", "blob", "draftContent", "dirty", "onSave", "onDraftChange", "onRequestDiscard"]) {
       expect(props).toContain(prop);
     }
   });
@@ -62,9 +52,7 @@ describe("MediaViewer", () => {
 
   it("delegates HTML files to lazy HtmlPreviewViewer with full draft and reveal props", () => {
     expect(source).toContain("isHtmlFile");
-    expect(source).toMatch(
-      /const loadHtmlPreviewViewer = \(\) => import\("\.\/HtmlPreviewViewer\.svelte"\)/,
-    );
+    expect(source).toMatch(/const loadHtmlPreviewViewer = \(\) => import\("\.\/HtmlPreviewViewer\.svelte"\)/);
     expect(source).toContain("load={loadHtmlPreviewViewer}");
     const bag = source.slice(source.indexOf("load={loadHtmlPreviewViewer}"));
     const props = bag.slice(0, bag.indexOf("/>"));
@@ -86,9 +74,7 @@ describe("MediaViewer", () => {
 
   it("delegates SVG files to lazy SvgPreviewViewer before generic raster images with full draft and reveal props", () => {
     expect(source).toContain("isSvgFile");
-    expect(source).toMatch(
-      /const loadSvgPreviewViewer = \(\) => import\("\.\/SvgPreviewViewer\.svelte"\)/,
-    );
+    expect(source).toMatch(/const loadSvgPreviewViewer = \(\) => import\("\.\/SvgPreviewViewer\.svelte"\)/);
     expect(source).toContain("load={loadSvgPreviewViewer}");
     const svgIdx = source.indexOf("{#if isSvg}");
     const imageIdx = source.indexOf("{:else if blob.is_image}");

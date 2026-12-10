@@ -113,9 +113,7 @@ export function tauriHotUpdateDecision(
  * throw; Vite then skips later plugins — which is how a failed PromptModal
  * reload used to leave App.svelte referencing an undeclared binding.
  */
-export function gitpulseTauriFullReload(
-  env: NodeJS.ProcessEnv = process.env,
-): Plugin {
+export function gitpulseTauriFullReload(env: NodeJS.ProcessEnv = process.env): Plugin {
   return {
     name: "gitpulse-tauri-full-reload",
     hotUpdate: {

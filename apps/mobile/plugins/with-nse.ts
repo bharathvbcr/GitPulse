@@ -101,14 +101,11 @@ export interface ConfigPluginManifestResult {
   notificationCategories: readonly NotificationCategorySpec[];
 }
 
-export function describePushExtensionsPlan(
-  options: WithNsePluginOptions = {},
-): ConfigPluginManifestResult {
+export function describePushExtensionsPlan(options: WithNsePluginOptions = {}): ConfigPluginManifestResult {
   assertNoLockScreenApproveActions(NOTIFICATION_CATEGORIES);
   return {
     iosExtensionName: "WaylodeNotificationService",
-    iosBundleIdentifier:
-      options.nseBundleIdentifier ?? "com.gitpulse.mobile.NotificationService",
+    iosBundleIdentifier: options.nseBundleIdentifier ?? "com.gitpulse.mobile.NotificationService",
     iosAppGroup: options.appGroup ?? "group.com.gitpulse.mobile",
     iosUsesHermes: false,
     iosMemoryBudgetMb: 24,
@@ -126,10 +123,7 @@ export function describePushExtensionsPlan(
  * 2. Android FirebaseMessagingService (Kotlin -> libwaylode_protocol.so, 10s budget, always visible).
  * 3. Lock-screen Deny / Deny & Stop ONLY categories (Opus M1).
  */
-export function withWaylodePushExtensions<T extends ExpoConfig>(
-  config: T,
-  options: WithNsePluginOptions = {},
-): T {
+export function withWaylodePushExtensions<T extends ExpoConfig>(config: T, options: WithNsePluginOptions = {}): T {
   const plan = describePushExtensionsPlan(options);
 
   // Ensure iOS App Group entitlements are set on main target
@@ -157,7 +151,10 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
     const configPlugins = require("expo/config-plugins") as {
       withDangerousMod?: (
         cfg: ExpoConfig,
-        params: [string, (c: { modRequest: { projectRoot: string; platformProjectRoot: string } }) => Promise<unknown> | unknown],
+        params: [
+          string,
+          (c: { modRequest: { projectRoot: string; platformProjectRoot: string } }) => Promise<unknown> | unknown,
+        ],
       ) => ExpoConfig;
       withAndroidManifest?: (
         cfg: ExpoConfig,
@@ -171,10 +168,7 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
         "ios",
         async (modConfig) => {
           const templateDir = path.resolve(__dirname, "templates/ios");
-          const targetDir = path.join(
-            modConfig.modRequest.platformProjectRoot,
-            plan.iosExtensionName,
-          );
+          const targetDir = path.join(modConfig.modRequest.platformProjectRoot, plan.iosExtensionName);
           fs.mkdirSync(targetDir, { recursive: true });
           for (const filename of [
             "NotificationService.swift",
@@ -200,17 +194,9 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
         async (modConfig) => {
           const templateDir = path.resolve(__dirname, "templates/android");
           const pkgPath = (options.androidPackage ?? "com.gitpulse.mobile").replaceAll(".", "/");
-          const targetDir = path.join(
-            modConfig.modRequest.platformProjectRoot,
-            "app/src/main/java",
-            pkgPath,
-            "push",
-          );
+          const targetDir = path.join(modConfig.modRequest.platformProjectRoot, "app/src/main/java", pkgPath, "push");
           fs.mkdirSync(targetDir, { recursive: true });
-          for (const filename of [
-            "WaylodeMessagingService.kt",
-            "WaylodeNotificationActionReceiver.kt",
-          ]) {
+          for (const filename of ["WaylodeMessagingService.kt", "WaylodeNotificationActionReceiver.kt"]) {
             const src = path.join(templateDir, filename);
             if (fs.existsSync(src)) {
               fs.copyFileSync(src, path.join(targetDir, filename));
@@ -227,9 +213,7 @@ export function withWaylodePushExtensions<T extends ExpoConfig>(
         if (app) {
           const services = (app.service as Array<Record<string, unknown>> | undefined) ?? [];
           const hasService = services.some(
-            (s) =>
-              (s.$ as Record<string, string> | undefined)?.["android:name"] ===
-              ".push.WaylodeMessagingService",
+            (s) => (s.$ as Record<string, string> | undefined)?.["android:name"] === ".push.WaylodeMessagingService",
           );
           if (!hasService) {
             services.push({

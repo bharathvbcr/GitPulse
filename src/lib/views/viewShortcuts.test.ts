@@ -13,14 +13,8 @@ import {
   viewShortcutRows,
 } from "./viewShortcuts";
 
-const menuRs = readFileSync(
-  new URL("../../../src-tauri/src/desktop/menu.rs", import.meta.url),
-  "utf8",
-);
-const sheet = readFileSync(
-  new URL("../components/ShortcutsModal.svelte", import.meta.url),
-  "utf8",
-);
+const menuRs = readFileSync(new URL("../../../src-tauri/src/desktop/menu.rs", import.meta.url), "utf8");
+const sheet = readFileSync(new URL("../components/ShortcutsModal.svelte", import.meta.url), "utf8");
 
 const chord = (code: string, over: Partial<Parameters<typeof sectionForChord>[1]> = {}) => ({
   alt: true,
@@ -73,16 +67,19 @@ describe("the digit table matches the native menu", () => {
       ["VIEW_TAB_BINDINGS_OTHER", "windows"],
     ] as const) {
       const bound = menuTable(table);
-      expect(bound.map((b) => b.id.replace("TAB_", "").toLowerCase()), table).toEqual([
-        ...VIEW_DIGIT_ORDER,
-      ]);
-      expect(bound.map((b) => b.digit), table).toEqual(bound.map((_, i) => i + 1));
+      expect(
+        bound.map((b) => b.id.replace("TAB_", "").toLowerCase()),
+        table,
+      ).toEqual([...VIEW_DIGIT_ORDER]);
+      expect(
+        bound.map((b) => b.digit),
+        table,
+      ).toEqual(bound.map((_, i) => i + 1));
       // The chord's modifiers are the structured table's, not a second copy.
       for (const row of bound) {
-        expect(
-          row.modifiers.map((token) => resolveModifier(token, os)).sort(),
-          `${table} ${row.id}`,
-        ).toEqual([...viewChordModifiers(os)].sort());
+        expect(row.modifiers.map((token) => resolveModifier(token, os)).sort(), `${table} ${row.id}`).toEqual(
+          [...viewChordModifiers(os)].sort(),
+        );
       }
     }
   });
@@ -92,9 +89,7 @@ describe("the digit table matches the native menu", () => {
     expect(bound.map((b) => b.digit)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     for (const os of ["macos", "windows"] as const) {
       for (const row of bound) {
-        expect(row.modifiers.map((token) => resolveModifier(token, os))).toEqual([
-          ...repoTabChordModifiers(os),
-        ]);
+        expect(row.modifiers.map((token) => resolveModifier(token, os))).toEqual([...repoTabChordModifiers(os)]);
       }
     }
   });
@@ -103,12 +98,8 @@ describe("the digit table matches the native menu", () => {
     // menu.rs owns the chord as WORK_ACCEL; the item is built from, and a
     // cleared override falls back to, default_accelerator (not a literal).
     expect(menuRs).toContain('const WORK_ACCEL: &str = "F10";');
-    expect(menuRs).toMatch(
-      /if id == actions::TAB_WORK \{\s*return Some\(WORK_ACCEL\);/,
-    );
-    expect(menuRs).toMatch(
-      /actions::TAB_WORK,\s*"Work",\s*default_accelerator\(actions::TAB_WORK\),/,
-    );
+    expect(menuRs).toMatch(/if id == actions::TAB_WORK \{\s*return Some\(WORK_ACCEL\);/);
+    expect(menuRs).toMatch(/actions::TAB_WORK,\s*"Work",\s*default_accelerator\(actions::TAB_WORK\),/);
     expect(viewAccelerator("work")).toBe("F10");
   });
 
@@ -121,16 +112,8 @@ describe("the digit table matches the native menu", () => {
       expect(viewAccelerator("insights", os)).toBe("Ctrl+Shift+3");
     }
     // The cheat-sheet chips follow the same table: modifiers, then the digit.
-    expect(viewShortcutRows("macos").find((row) => row.description === "Open Code")?.keys).toEqual([
-      "⌥",
-      "⌘",
-      "1",
-    ]);
-    expect(viewShortcutRows("windows").find((row) => row.description === "Open Code")?.keys).toEqual([
-      "⌃",
-      "⇧",
-      "1",
-    ]);
+    expect(viewShortcutRows("macos").find((row) => row.description === "Open Code")?.keys).toEqual(["⌥", "⌘", "1"]);
+    expect(viewShortcutRows("windows").find((row) => row.description === "Open Code")?.keys).toEqual(["⌃", "⇧", "1"]);
   });
 
   it("keeps every view chord off the screenshot shortcuts and off AltGr", () => {
@@ -154,10 +137,7 @@ describe("the cheat sheet is derived, not restated", () => {
   it("no longer names views that were retired by the consolidation", () => {
     // Scoped to the shortcut DATA: the surrounding comment quotes the old
     // string on purpose, to say what went wrong.
-    const table = sheet.slice(
-      sheet.indexOf("function shortcutCategories"),
-      sheet.indexOf("</script>"),
-    );
+    const table = sheet.slice(sheet.indexOf("function shortcutCategories"), sheet.indexOf("</script>"));
     const descriptions = [...table.matchAll(/description: "([^"]+)"/g)].map(([, d]) => d);
     for (const description of descriptions) {
       expect(description).not.toContain("Files, Graph, Diff, Resolve");

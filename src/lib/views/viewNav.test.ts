@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { VIEW_TABS } from "../repos/persist";
-import {
-  VIEW_NAV,
-  formatViewTabLabel,
-  viewNavCoversAllTabs,
-  viewNavItemFor,
-  viewNavTabs,
-} from "./viewNav";
+import { VIEW_NAV, formatViewTabLabel, viewNavCoversAllTabs, viewNavItemFor, viewNavTabs } from "./viewNav";
 
 describe("viewNav", () => {
   it("lists every persisted view tab exactly once", () => {

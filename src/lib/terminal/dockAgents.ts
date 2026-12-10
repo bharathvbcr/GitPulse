@@ -78,7 +78,8 @@ export function filterDockAgents(rows: readonly DockAgentRow[], query: string): 
   const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return [...rows];
   return rows.filter((row) => {
-    const kindLabel = row.launcher !== "file" && row.launcher !== "browser" ? launcherLabel(row.launcher) : row.launcher;
+    const kindLabel =
+      row.launcher !== "file" && row.launcher !== "browser" ? launcherLabel(row.launcher) : row.launcher;
     const haystack = [
       row.title,
       row.detail,

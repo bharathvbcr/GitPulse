@@ -1,12 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 import type { RefDecoration } from "../stores/graphStore";
-import {
-  authorCountFor,
-  buildCloseTargets,
-  buildRefsByCommit,
-  countCommitsByAuthor,
-} from "./graphDecorations";
+import { authorCountFor, buildCloseTargets, buildRefsByCommit, countCommitsByAuthor } from "./graphDecorations";
 
 const ref = (name: string, kind: RefDecoration["kind"], commit_id: string, is_head = false): RefDecoration => ({
   name,
@@ -79,7 +74,10 @@ describe("buildRefsByCommit", () => {
 describe("buildCloseTargets", () => {
   it("names the commit a branch's closing line descends to", () => {
     const rows = [
-      row("tip", { lane: 1, connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 2, is_merge: false, color_index: 1 }] }),
+      row("tip", {
+        lane: 1,
+        connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 2, is_merge: false, color_index: 1 }],
+      }),
       row("main1"),
       row("base"),
     ];
@@ -88,9 +86,15 @@ describe("buildCloseTargets", () => {
 
   it("ignores straight lines, merges, dangling edges and offsets outside the rows", () => {
     const rows = [
-      row("straight", { connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }] }),
+      row("straight", {
+        connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }],
+      }),
       row("merge", { connections: [{ from_lane: 0, to_lane: 1, to_row_offset: 1, is_merge: true, color_index: 0 }] }),
-      row("dangling", { connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0, is_dangling: true }] }),
+      row("dangling", {
+        connections: [
+          { from_lane: 1, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0, is_dangling: true },
+        ],
+      }),
       row("past", { connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 99, is_merge: false, color_index: 0 }] }),
       row("last"),
     ];

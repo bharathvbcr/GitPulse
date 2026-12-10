@@ -32,13 +32,17 @@ export interface LegacySession {
 
 /** One earlier host: its sessions when it was listed, or why it could not be. */
 export type LegacyHost =
-  | { readonly state: "listed"; readonly protocol: number; readonly build: string; readonly sessions: readonly LegacySession[] }
+  | {
+      readonly state: "listed";
+      readonly protocol: number;
+      readonly build: string;
+      readonly sessions: readonly LegacySession[];
+    }
   | { readonly state: "unlisted"; readonly protocol: number; readonly reason: string };
 
 /** The host list's answer. A failed question is `failed`, never an empty list. */
 export type LegacyHostsRead =
-  | { readonly kind: "ok"; readonly hosts: readonly LegacyHost[] }
-  | { readonly kind: "failed"; readonly reason: string };
+  { readonly kind: "ok"; readonly hosts: readonly LegacyHost[] } | { readonly kind: "failed"; readonly reason: string };
 
 const MAX_HOSTS = 16;
 const MAX_SESSIONS = 256;
@@ -95,7 +99,10 @@ export function parseLegacyHosts(raw: unknown): LegacyHost[] | null {
         sessions: sessions as LegacySession[],
       });
     } else if (typeof body.state === "string") {
-      const reason = typeof body.reason === "string" && body.reason ? body.reason : (UNLISTED_REASONS[body.state] ?? body.state.replaceAll("_", " "));
+      const reason =
+        typeof body.reason === "string" && body.reason
+          ? body.reason
+          : (UNLISTED_REASONS[body.state] ?? body.state.replaceAll("_", " "));
       hosts.push({ state: "unlisted", protocol, reason });
     } else {
       return null;
@@ -107,7 +114,11 @@ export function parseLegacyHosts(raw: unknown): LegacyHost[] | null {
 /** Asks for the earlier hosts. Never throws. */
 export async function readLegacyHosts(invoke: Invoke = tauriInvoke as Invoke): Promise<LegacyHostsRead> {
   try {
-    const raw = await terminalDeadline(invoke<unknown>("cmd_terminal_legacy_hosts"), LIST_MS, "Listing earlier terminal hosts");
+    const raw = await terminalDeadline(
+      invoke<unknown>("cmd_terminal_legacy_hosts"),
+      LIST_MS,
+      "Listing earlier terminal hosts",
+    );
     const hosts = parseLegacyHosts(raw);
     if (!hosts) return { kind: "failed", reason: "The terminal host's list of earlier hosts was malformed." };
     return { kind: "ok", hosts };
@@ -122,15 +133,22 @@ export function legacyView(read: LegacyHostsRead | null): {
   problems: string[];
 } {
   if (!read) return { rows: [], problems: [] };
-  if (read.kind === "failed") return { rows: [], problems: [`Sessions in a previous version's terminal host couldn't be listed: ${read.reason}`] };
+  if (read.kind === "failed")
+    return {
+      rows: [],
+      problems: [`Sessions in a previous version's terminal host couldn't be listed: ${read.reason}`],
+    };
   const rows: { key: string; protocol: number; session: LegacySession }[] = [];
   const problems: string[] = [];
   for (const host of read.hosts) {
     if (host.state === "unlisted") {
-      problems.push(`A previous version's terminal host (protocol ${host.protocol}) is running sessions that couldn't be listed: ${host.reason}.`);
+      problems.push(
+        `A previous version's terminal host (protocol ${host.protocol}) is running sessions that couldn't be listed: ${host.reason}.`,
+      );
       continue;
     }
-    for (const session of host.sessions) rows.push({ key: `legacy:${host.protocol}:${session.id}`, protocol: host.protocol, session });
+    for (const session of host.sessions)
+      rows.push({ key: `legacy:${host.protocol}:${session.id}`, protocol: host.protocol, session });
   }
   return { rows, problems };
 }
@@ -159,12 +177,21 @@ export async function stopLegacySession(
   session: LegacySession,
   deps: {
     invoke?: Invoke;
-    confirm: (options: { title: string; message: string; confirmLabel: string; destructive: boolean }) => Promise<boolean>;
+    confirm: (options: {
+      title: string;
+      message: string;
+      confirmLabel: string;
+      destructive: boolean;
+    }) => Promise<boolean>;
   },
 ): Promise<boolean> {
   if (!(await deps.confirm({ ...legacyStopQuestion(session), confirmLabel: "Stop", destructive: true }))) return false;
   const invoke = deps.invoke ?? (tauriInvoke as Invoke);
-  await terminalDeadline(invoke("cmd_terminal_legacy_kill", { protocol, sessionId: session.id }), KILL_MS, "Stopping a session on the earlier terminal host");
+  await terminalDeadline(
+    invoke("cmd_terminal_legacy_kill", { protocol, sessionId: session.id }),
+    KILL_MS,
+    "Stopping a session on the earlier terminal host",
+  );
   return true;
 }
 
@@ -179,7 +206,13 @@ export function readLegacyTranscript(
   invoke: Invoke = tauriInvoke as Invoke,
 ): Promise<SavedTranscript> {
   const deps: TranscriptDeps = {
-    read: (args) => invoke<unknown>("cmd_terminal_legacy_transcript", { protocol, sessionId: args.sessionId, maxBytes: args.maxBytes, redact: args.redact }),
+    read: (args) =>
+      invoke<unknown>("cmd_terminal_legacy_transcript", {
+        protocol,
+        sessionId: args.sessionId,
+        maxBytes: args.maxBytes,
+        redact: args.redact,
+      }),
     deadlineMs: TRANSCRIPT_READ_MS,
   };
   return readSavedTranscript(sessionId, { redact: true }, deps);

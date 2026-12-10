@@ -11,10 +11,7 @@ import type {
 /**
  * Scans a repository for stale branches, ancestry merges, and squash/rebase merges via `git merge-tree`.
  */
-export async function deadbranchScan(
-  repoPath: string,
-  config?: DeadbranchConfig,
-): Promise<DeadbranchScanResult> {
+export async function deadbranchScan(repoPath: string, config?: DeadbranchConfig): Promise<DeadbranchScanResult> {
   return invoke<DeadbranchScanResult>("cmd_deadbranch_scan", {
     repoPath,
     config: config ?? null,
@@ -24,9 +21,7 @@ export async function deadbranchScan(
 /**
  * Lists available branch backup files for the repository.
  */
-export async function deadbranchListBackups(
-  repoPath: string,
-): Promise<DeadbranchBackupInfo[]> {
+export async function deadbranchListBackups(repoPath: string): Promise<DeadbranchBackupInfo[]> {
   return invoke<DeadbranchBackupInfo[]>("cmd_deadbranch_list_backups", {
     repoPath,
   });

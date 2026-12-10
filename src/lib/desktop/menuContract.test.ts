@@ -229,7 +229,6 @@ describe("degraded workspaces still project a sendable payload", () => {
       expect(problem(repo)).toBeNull();
     });
   }
-
 });
 
 /**
@@ -360,8 +359,14 @@ describe("every flag combination the builder branches on", () => {
                 for (const error of [null, "Status unavailable"]) {
                   for (const parked of [null, operation()]) {
                     for (const currentPath of [null, "/r/a"]) {
-                      for (const statuses of [[], [file(), file({ path: "b", is_conflicted: true, is_staged: true })]]) {
-                        for (const busy of [{}, { "/r/a": ["fetch"] }, { "/r/z": ["push", "unstash"] }] as Record<string, string[]>[]) {
+                      for (const statuses of [
+                        [],
+                        [file(), file({ path: "b", is_conflicted: true, is_staged: true })],
+                      ]) {
+                        for (const busy of [{}, { "/r/a": ["fetch"] }, { "/r/z": ["push", "unstash"] }] as Record<
+                          string,
+                          string[]
+                        >[]) {
                           const repo: RepoState = {
                             ...base(),
                             currentPath,
@@ -436,7 +441,7 @@ describe("generated hostile workspaces", () => {
   it("projects a sendable payload for 4000 of them", { timeout: 30_000 }, () => {
     for (let seed = 1; seed <= 4000; seed += 1) {
       const next = random(seed);
-      const pick = <T,>(list: readonly T[]): T => list[Math.floor(next() * list.length)] as T;
+      const pick = <T>(list: readonly T[]): T => list[Math.floor(next() * list.length)] as T;
       // Past the switcher's limit, so the overflow branch is exercised; the
       // full tab bound would only make each seed slower, not different.
       const count = Math.floor(next() * (MENU_LIMITS.repositories + 40));
@@ -574,7 +579,9 @@ describe("a Windows workspace, on whatever host runs this", () => {
     // `refresh` is withheld while work is running, which is the point of the
     // lookup above; `copy-repo-path` stays available, so it is what shows the
     // dispatch guard accepting the two spellings as one repository.
-    expect(canDispatchMenuEvent({ id: "copy-repo-path", repo_path: state.activePath }, state, repo, WINDOWS)).toBe(true);
+    expect(canDispatchMenuEvent({ id: "copy-repo-path", repo_path: state.activePath }, state, repo, WINDOWS)).toBe(
+      true,
+    );
   });
 
   it("keeps two genuinely different repositories apart on a case-sensitive host", () => {
@@ -583,10 +590,7 @@ describe("a Windows workspace, on whatever host runs this", () => {
       ...base(),
       currentPath: "/r/Alpha",
       currentBranch: "main",
-      openTabs: [
-        tab({ id: "/r/Alpha", path: "/r/Alpha", isActive: true }),
-        tab({ id: "/r/alpha", path: "/r/alpha" }),
-      ],
+      openTabs: [tab({ id: "/r/Alpha", path: "/r/Alpha", isActive: true }), tab({ id: "/r/alpha", path: "/r/alpha" })],
     };
     const busy = { "/r/alpha": ["push"] };
     const state = buildMenuState(repo, prefs(), "system", busy, false, busy, LINUX);
@@ -688,94 +692,214 @@ describe("an unsendable payload is repaired rather than dropped", () => {
   };
 
   const breakages: [string, (draft: MenuState) => void][] = [
-    ["a switcher row that disagrees with the pointer", (d) => { row(d).active = false; }],
-    ["a pointer at no listed repository", (d) => { d.activePath = "/r/missing"; d.repositories = []; }],
+    [
+      "a switcher row that disagrees with the pointer",
+      (d) => {
+        row(d).active = false;
+      },
+    ],
+    [
+      "a pointer at no listed repository",
+      (d) => {
+        d.activePath = "/r/missing";
+        d.repositories = [];
+      },
+    ],
     ["a duplicate switcher row", (d) => d.repositories.push({ ...row(d), active: false })],
-    ["an empty switcher path", (d) => { d.repositories = [{ ...row(d), path: "", active: false }]; d.activePath = null; }],
-    ["a count past the ceiling", (d) => { row(d).changed = MENU_LIMITS.count + 1; }],
-    ["a count serde would refuse", (d) => { d.status.changed = -1; }],
-    ["a fractional count", (d) => { d.status.stashes = 2.5; }],
+    [
+      "an empty switcher path",
+      (d) => {
+        d.repositories = [{ ...row(d), path: "", active: false }];
+        d.activePath = null;
+      },
+    ],
+    [
+      "a count past the ceiling",
+      (d) => {
+        row(d).changed = MENU_LIMITS.count + 1;
+      },
+    ],
+    [
+      "a count serde would refuse",
+      (d) => {
+        d.status.changed = -1;
+      },
+    ],
+    [
+      "a fractional count",
+      (d) => {
+        d.status.stashes = 2.5;
+      },
+    ],
     ["an unknown enabled action", (d) => d.enabled.push("not-an-action")],
     ["an uncheckable checked action", (d) => d.checked.push("fetch")],
-    ["a tray summary pointing somewhere else", (d) => { d.traySummary.id = "quick-commit"; }],
+    [
+      "a tray summary pointing somewhere else",
+      (d) => {
+        d.traySummary.id = "quick-commit";
+      },
+    ],
     ["a duplicate label", (d) => d.labels.push({ id: "fetch", text: "a" }, { id: "fetch", text: "b" })],
     ["an unknown label", (d) => d.labels.push({ id: "nope", text: "a" })],
-    ["a tone nobody defined", (d) => { d.status.tone = "excited"; }],
-    ["a watch status nobody defined", (d) => { d.status.watchStatus = "wedged"; }],
-    ["an oversized headline", (d) => { d.status.headline = "\u{1f600}".repeat(MENU_LIMITS.text); }],
-    ["an oversized branch", (d) => { d.status.branch = "b".repeat(MENU_LIMITS.text + 1); }],
+    [
+      "a tone nobody defined",
+      (d) => {
+        d.status.tone = "excited";
+      },
+    ],
+    [
+      "a watch status nobody defined",
+      (d) => {
+        d.status.watchStatus = "wedged";
+      },
+    ],
+    [
+      "an oversized headline",
+      (d) => {
+        d.status.headline = "\u{1f600}".repeat(MENU_LIMITS.text);
+      },
+    ],
+    [
+      "an oversized branch",
+      (d) => {
+        d.status.branch = "b".repeat(MENU_LIMITS.text + 1);
+      },
+    ],
     ["an oversized tray detail", (d) => d.trayDetails.push("x".repeat(MENU_LIMITS.text + 1))],
-    ["too many tray details", (d) => { d.trayDetails = Array(MENU_LIMITS.trayDetails + 4).fill("row"); }],
-    ["an oversized tray title", (d) => { d.trayTitle = "9".repeat(MENU_LIMITS.trayTitleChars + 9); }],
-    ["an oversized tray summary", (d) => { d.traySummary.text = "t".repeat(MENU_LIMITS.text + 1); }],
-    ["an oversized switcher label", (d) => { row(d).label = "l".repeat(MENU_LIMITS.text + 1); }],
-    ["too many rows to send", (d) => {
-      const seed = row(d);
-      d.repositories = Array.from({ length: MENU_LIMITS.repositories + 5 }, (_, i) => ({
-        ...seed, path: `/r/${i}`, active: false,
-      }));
-      d.activePath = null;
-    }],
-    ["a fetch time outside i64", (d) => { d.status.fetchedAt = Number.MAX_VALUE; }],
-    ["too many agent requests", (d) => {
-      d.agentRequests = Array.from({ length: MENU_LIMITS.agentRequests + 1 }, (_, i) => ({
-        id: `term:${i}`,
-        source: "terminal",
-        provider: "claude",
-        agentLabel: "Claude",
-        repoLabel: "a",
-        repoPath: "/r/a",
-        urgency: "blocking",
-        reason: "Needs your permission",
-        detail: null,
-        atMs: 1,
-      }));
-    }],
-    ["an agent request with an invalid urgency", (d) => {
-      d.agentRequests = [{
-        id: "term:1",
-        source: "terminal",
-        provider: "claude",
-        agentLabel: "Claude",
-        repoLabel: "a",
-        repoPath: "/r/a",
-        urgency: "action_needed" as never,
-        reason: "Needs your permission",
-        detail: null,
-        atMs: 1,
-      }];
-    }],
-    ["an agent request with an oversized detail", (d) => {
-      d.agentRequests = [{
-        id: "term:1",
-        source: "terminal",
-        provider: "claude",
-        agentLabel: "Claude",
-        repoLabel: "a",
-        repoPath: "/r/a",
-        urgency: "error",
-        reason: "Stopped on an error",
-        detail: "d".repeat(MENU_LIMITS.text + 1),
-        atMs: 1,
-      }];
-    }],
-    ["an agent request timestamp outside i64", (d) => {
-      d.agentRequests = [{
-        id: "term:1",
-        source: "terminal",
-        provider: "claude",
-        agentLabel: "Claude",
-        repoLabel: "a",
-        repoPath: "/r/a",
-        urgency: "blocking",
-        reason: "Needs your permission",
-        detail: null,
-        atMs: Number.MAX_VALUE,
-      }];
-    }],
-    ["a hidden agent request count when list is not full", (d) => { d.agentRequestsHidden = 2; }],
-    ["an oversized running agent count", (d) => { d.agentsRunning = MENU_LIMITS.agentsWaiting + 1; }],
-    ["an oversized informational agent count", (d) => { d.agentsInformational = MENU_LIMITS.agentsWaiting + 1; }],
+    [
+      "too many tray details",
+      (d) => {
+        d.trayDetails = Array(MENU_LIMITS.trayDetails + 4).fill("row");
+      },
+    ],
+    [
+      "an oversized tray title",
+      (d) => {
+        d.trayTitle = "9".repeat(MENU_LIMITS.trayTitleChars + 9);
+      },
+    ],
+    [
+      "an oversized tray summary",
+      (d) => {
+        d.traySummary.text = "t".repeat(MENU_LIMITS.text + 1);
+      },
+    ],
+    [
+      "an oversized switcher label",
+      (d) => {
+        row(d).label = "l".repeat(MENU_LIMITS.text + 1);
+      },
+    ],
+    [
+      "too many rows to send",
+      (d) => {
+        const seed = row(d);
+        d.repositories = Array.from({ length: MENU_LIMITS.repositories + 5 }, (_, i) => ({
+          ...seed,
+          path: `/r/${i}`,
+          active: false,
+        }));
+        d.activePath = null;
+      },
+    ],
+    [
+      "a fetch time outside i64",
+      (d) => {
+        d.status.fetchedAt = Number.MAX_VALUE;
+      },
+    ],
+    [
+      "too many agent requests",
+      (d) => {
+        d.agentRequests = Array.from({ length: MENU_LIMITS.agentRequests + 1 }, (_, i) => ({
+          id: `term:${i}`,
+          source: "terminal",
+          provider: "claude",
+          agentLabel: "Claude",
+          repoLabel: "a",
+          repoPath: "/r/a",
+          urgency: "blocking",
+          reason: "Needs your permission",
+          detail: null,
+          atMs: 1,
+        }));
+      },
+    ],
+    [
+      "an agent request with an invalid urgency",
+      (d) => {
+        d.agentRequests = [
+          {
+            id: "term:1",
+            source: "terminal",
+            provider: "claude",
+            agentLabel: "Claude",
+            repoLabel: "a",
+            repoPath: "/r/a",
+            urgency: "action_needed" as never,
+            reason: "Needs your permission",
+            detail: null,
+            atMs: 1,
+          },
+        ];
+      },
+    ],
+    [
+      "an agent request with an oversized detail",
+      (d) => {
+        d.agentRequests = [
+          {
+            id: "term:1",
+            source: "terminal",
+            provider: "claude",
+            agentLabel: "Claude",
+            repoLabel: "a",
+            repoPath: "/r/a",
+            urgency: "error",
+            reason: "Stopped on an error",
+            detail: "d".repeat(MENU_LIMITS.text + 1),
+            atMs: 1,
+          },
+        ];
+      },
+    ],
+    [
+      "an agent request timestamp outside i64",
+      (d) => {
+        d.agentRequests = [
+          {
+            id: "term:1",
+            source: "terminal",
+            provider: "claude",
+            agentLabel: "Claude",
+            repoLabel: "a",
+            repoPath: "/r/a",
+            urgency: "blocking",
+            reason: "Needs your permission",
+            detail: null,
+            atMs: Number.MAX_VALUE,
+          },
+        ];
+      },
+    ],
+    [
+      "a hidden agent request count when list is not full",
+      (d) => {
+        d.agentRequestsHidden = 2;
+      },
+    ],
+    [
+      "an oversized running agent count",
+      (d) => {
+        d.agentsRunning = MENU_LIMITS.agentsWaiting + 1;
+      },
+    ],
+    [
+      "an oversized informational agent count",
+      (d) => {
+        d.agentsInformational = MENU_LIMITS.agentsWaiting + 1;
+      },
+    ],
   ];
 
   for (const [name, breach] of breakages) {
@@ -809,14 +933,19 @@ describe("an unsendable payload is repaired rather than dropped", () => {
     for (let seed = 1; seed <= 600; seed += 1) {
       let value = seed >>> 0;
       const next = () => {
-        value ^= value << 13; value ^= value >>> 17; value ^= value << 5;
+        value ^= value << 13;
+        value ^= value >>> 17;
+        value ^= value << 5;
         value >>>= 0;
         return value / 0x1_0000_0000;
       };
       const broken = structuredClone(valid());
       const applied: string[] = [];
       for (const [name, breach] of breakages) {
-        if (next() < 0.3) { breach(broken); applied.push(name); }
+        if (next() < 0.3) {
+          breach(broken);
+          applied.push(name);
+        }
       }
       const { state } = sendableMenuState(broken);
       const found = menuStateWireProblem(state) ?? menuStateProblem(state);

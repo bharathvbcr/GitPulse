@@ -25,12 +25,7 @@ import { assertSecureRelayUrl } from "./noiseRelayTransport";
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
 
-export type ConnectionState =
-  | "disconnected"
-  | "connecting"
-  | "handshaking"
-  | "connected"
-  | "revoked";
+export type ConnectionState = "disconnected" | "connecting" | "handshaking" | "connected" | "revoked";
 
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
@@ -82,10 +77,7 @@ export interface ControlPlaneClientOptions {
  * Bounded exponential jittered reconnect delay (`250ms..15s`, Opus Relay spec),
  * delegated to `@waylode/core/client`.
  */
-export function computeReconnectDelayMs(
-  attempt: number,
-  randomFn: () => number = Math.random,
-): number {
+export function computeReconnectDelayMs(attempt: number, randomFn: () => number = Math.random): number {
   return coreComputeReconnectDelayMs(attempt, randomFn());
 }
 
@@ -358,11 +350,7 @@ export class ControlPlaneClient {
    * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
    * are both valid. Fails closed otherwise.
    */
-  sendPtyInput(
-    sessionKey: string,
-    dataB64: string,
-    biometricAttestedAtMs: number | null,
-  ): void {
+  sendPtyInput(sessionKey: string, dataB64: string, biometricAttestedAtMs: number | null): void {
     const grant = this.state.ptyGrants[sessionKey];
     const unlocked = isPtyInputUnlocked({
       grant,
@@ -376,8 +364,7 @@ export class ControlPlaneClient {
         severity: "warning",
         kind: "pty_locked",
         title: "PTY Input Blocked (Read-Only)",
-        message:
-          "pty_input requires an active Desktop-granted time-boxed consent and biometric step-up.",
+        message: "pty_input requires an active Desktop-granted time-boxed consent and biometric step-up.",
         session_key: sessionKey,
       });
       throw new Error(
@@ -402,9 +389,7 @@ export class ControlPlaneClient {
       });
     }
     this.setState({
-      pairedDevices: this.state.pairedDevices.map((d) =>
-        d.device_id === deviceId ? { ...d, revoked: true } : d,
-      ),
+      pairedDevices: this.state.pairedDevices.map((d) => (d.device_id === deviceId ? { ...d, revoked: true } : d)),
     });
   }
 
@@ -428,17 +413,13 @@ export class ControlPlaneClient {
           ptyGrants: event.pty_grants
             ? Object.fromEntries(event.pty_grants.map((g) => [g.session_key, g]))
             : this.state.ptyGrants,
-          pairedDevices: event.paired_devices
-            ? [...event.paired_devices]
-            : this.state.pairedDevices,
+          pairedDevices: event.paired_devices ? [...event.paired_devices] : this.state.pairedDevices,
         });
         break;
       }
 
       case "session_delta": {
-        const existingIdx = this.state.sessions.findIndex(
-          (s) => s.session_key === event.session.session_key,
-        );
+        const existingIdx = this.state.sessions.findIndex((s) => s.session_key === event.session.session_key);
         const nextSessions = [...this.state.sessions];
         if (existingIdx >= 0) {
           nextSessions[existingIdx] = event.session;
@@ -454,9 +435,7 @@ export class ControlPlaneClient {
       }
 
       case "approval_created": {
-        const filtered = this.state.openTickets.filter(
-          (t) => t.ticket_id !== event.ticket.ticket_id,
-        );
+        const filtered = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket.ticket_id);
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),

@@ -6,18 +6,9 @@
 import { writable, derived, get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { cancelCodeintelQuery, newCodeintelCancelToken, previewDevmapEdits } from "./client";
-import {
-  CODEINTEL_FANOUT_CAP,
-  capFanout,
-  omittedPreviewFile,
-} from "./fanout";
+import { CODEINTEL_FANOUT_CAP, capFanout, omittedPreviewFile } from "./fanout";
 import { normalizePreviewFileResult } from "./previewNormalize";
-import {
-  markersByPath,
-  summarizePreview,
-  type PreviewCommitSummary,
-  type PreviewMarker,
-} from "./previewSummary";
+import { markersByPath, summarizePreview, type PreviewCommitSummary, type PreviewMarker } from "./previewSummary";
 import type { DevmapPreviewFileResult, DevmapPreviewOutcome } from "./types";
 import { beginGeneration } from "../async/guard";
 
@@ -78,11 +69,7 @@ export async function readWorkingTreeContent(
     return { ok: true, content };
   } catch (err: unknown) {
     const reason =
-      typeof err === "string"
-        ? err
-        : err instanceof Error
-          ? err.message
-          : "couldn't read working-tree content";
+      typeof err === "string" ? err : err instanceof Error ? err.message : "couldn't read working-tree content";
     return { ok: false, reason };
   }
 }
@@ -204,11 +191,7 @@ export const previewStore = {
         };
       }
 
-      const files = [
-        ...fromPreview,
-        ...unread,
-        ...omitted.map(omittedPreviewFile),
-      ];
+      const files = [...fromPreview, ...unread, ...omitted.map(omittedPreviewFile)];
       update(() => ({
         repoPath,
         pathsKey: key,
@@ -228,12 +211,7 @@ export const previewStore = {
       }));
     } catch (err: unknown) {
       if (!generation.isCurrent(token)) return;
-      const message =
-        typeof err === "string"
-          ? err
-          : err instanceof Error
-            ? err.message
-            : "preview failed";
+      const message = typeof err === "string" ? err : err instanceof Error ? err.message : "preview failed";
       update((s) => ({
         ...s,
         loading: false,
@@ -266,7 +244,4 @@ export const previewSummary = derived(previewStore, ($s): PreviewCommitSummary |
   });
 });
 
-export const previewMarkers = derived(
-  previewStore,
-  ($s): Map<string, PreviewMarker> => markersByPath($s.files),
-);
+export const previewMarkers = derived(previewStore, ($s): Map<string, PreviewMarker> => markersByPath($s.files));

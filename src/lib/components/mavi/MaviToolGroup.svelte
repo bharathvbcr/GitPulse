@@ -93,7 +93,8 @@
     <span class="truncate">{summary}</span>
     {#if failed > 0}
       <span class="gp-chip shrink-0" data-tone="danger" data-kind="count" title="{failed} failed or denied">
-        <TriangleAlert size={10} aria-hidden="true" /> {failed}
+        <TriangleAlert size={10} aria-hidden="true" />
+        {failed}
       </span>
     {/if}
   </button>
@@ -123,7 +124,11 @@
             aria-expanded={openCall === tool.id}
             onclick={() => (openCall = openCall === tool.id ? null : tool.id)}
           >
-            <ChevronRight size={11} class="mavi-chevron shrink-0 text-faint {openCall === tool.id ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
+            <ChevronRight
+              size={11}
+              class="mavi-chevron shrink-0 text-faint {openCall === tool.id ? 'mavi-chevron-open' : ''}"
+              aria-hidden="true"
+            />
             <span class="mavi-tool-name font-medium text-textPrimary shrink-0">{tool.name}</span>
             <span class="truncate font-mono text-textMuted flex-1 min-w-0">{describeTool(tool, root)}</span>
             {#if statusText}
@@ -144,7 +149,9 @@
               {#if isEditTool(tool.name) && tool.patch}
                 <MaviHunks hunks={tool.patch} maxLines={200} />
                 {#if path}
-                  <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => onOpenFile(shortPath(path, root))}>Show in changes</button>
+                  <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => onOpenFile(shortPath(path, root))}
+                    >Show in changes</button
+                  >
                 {/if}
               {:else}
                 {@const outputText = tool.result || JSON.stringify(tool.input, null, 2).slice(0, 3000)}
@@ -181,7 +188,9 @@
     padding: 4px 8px;
     margin-left: -8px;
     border-radius: var(--gp-r-sm);
-    transition: color var(--gp-dur-fast) var(--gp-ease-effect), background-color var(--gp-dur-fast) var(--gp-ease-effect);
+    transition:
+      color var(--gp-dur-fast) var(--gp-ease-effect),
+      background-color var(--gp-dur-fast) var(--gp-ease-effect);
   }
   .mavi-group-head:hover {
     color: rgb(var(--c-text));

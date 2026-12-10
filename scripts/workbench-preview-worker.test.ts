@@ -33,60 +33,91 @@ describe("disposable Manvi preview lifecycle", () => {
     expect(source).toContain("process.exit(0)");
     expect(source).toContain('process.on("SIGTERM", stop)');
   });
-  it.skipIf(process.platform === "win32")("owns SIGTERM cleanup after Vite begins listening", async () => {
-    const fixture = await mkdtemp(join(tmpdir(), "gitpulse-preview-signal-"));
-    const store = join(fixture, "dcstore");
-    const host = join(fixture, "manvi");
-    // This test exercises server disposal only; real-store workflows use the
-    // browser integration harness and explicit native integration test.
-    await writeFile(store, '#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true}));\n', { mode: 0o700 });
-    await writeFile(host, `#!/usr/bin/env node
+  it.skipIf(process.platform === "win32")(
+    "owns SIGTERM cleanup after Vite begins listening",
+    async () => {
+      const fixture = await mkdtemp(join(tmpdir(), "gitpulse-preview-signal-"));
+      const store = join(fixture, "dcstore");
+      const host = join(fixture, "manvi");
+      // This test exercises server disposal only; real-store workflows use the
+      // browser integration harness and explicit native integration test.
+      await writeFile(store, "#!/usr/bin/env node\nconsole.log(JSON.stringify({ok:true}));\n", { mode: 0o700 });
+      await writeFile(
+        host,
+        `#!/usr/bin/env node
 const { createInterface } = require('node:readline');
 const lines = createInterface({input:process.stdin});
 lines.on('line', line => { const request = JSON.parse(line); console.log(JSON.stringify({id:request.id,ok:true,result:{ops:['work.enhancements.generate']}})); });
 lines.on('close', () => setTimeout(() => process.exit(0), 250));
-`, { mode: 0o700 });
-    const script = fileURLToPath(new URL("./workbench-preview.mjs", import.meta.url));
-    const child = spawn(process.execPath, [script, store, host], { stdio: ["ignore", "pipe", "pipe"] });
-    let output = "", diagnostics = "", root = "";
-    child.stderr.on("data", (chunk: Buffer) => { diagnostics = (diagnostics + chunk.toString()).slice(-4096); });
-    const done = new Promise<number | null>((resolve) => child.once("exit", resolve));
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error(`Preview did not listen: ${diagnostics}\nstdout: ${output}`)), STARTUP_DEADLINE_MS);
-        child.once("error", (error) => { clearTimeout(timeout); reject(error); });
-        child.stdout.on("data", (chunk: Buffer) => {
-          output += chunk.toString();
-          if (output.includes("Preview: http://")) { clearTimeout(timeout); resolve(); }
-        });
+`,
+        { mode: 0o700 },
+      );
+      const script = fileURLToPath(new URL("./workbench-preview.mjs", import.meta.url));
+      const child = spawn(process.execPath, [script, store, host], { stdio: ["ignore", "pipe", "pipe"] });
+      let output = "",
+        diagnostics = "",
+        root = "";
+      child.stderr.on("data", (chunk: Buffer) => {
+        diagnostics = (diagnostics + chunk.toString()).slice(-4096);
       });
-      root = output.split("Disposable fixture directory: ")[1]?.split("\n")[0] ?? "";
-      expect(root).not.toBe("");
-      child.kill("SIGTERM");
-      const timeout = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_DEADLINE_MS);
-      const code = await done;
-      clearTimeout(timeout);
-      expect(code, `${diagnostics}\nsignal=${child.signalCode}`).toBe(0);
-      await expect(stat(root)).rejects.toMatchObject({ code: "ENOENT" });
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) {
+      const done = new Promise<number | null>((resolve) => child.once("exit", resolve));
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const timeout = setTimeout(
+            () => reject(new Error(`Preview did not listen: ${diagnostics}\nstdout: ${output}`)),
+            STARTUP_DEADLINE_MS,
+          );
+          child.once("error", (error) => {
+            clearTimeout(timeout);
+            reject(error);
+          });
+          child.stdout.on("data", (chunk: Buffer) => {
+            output += chunk.toString();
+            if (output.includes("Preview: http://")) {
+              clearTimeout(timeout);
+              resolve();
+            }
+          });
+        });
+        root = output.split("Disposable fixture directory: ")[1]?.split("\n")[0] ?? "";
+        expect(root).not.toBe("");
         child.kill("SIGTERM");
-        const kill = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_DEADLINE_MS);
-        await done;
-        clearTimeout(kill);
+        const timeout = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_DEADLINE_MS);
+        const code = await done;
+        clearTimeout(timeout);
+        expect(code, `${diagnostics}\nsignal=${child.signalCode}`).toBe(0);
+        await expect(stat(root)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGTERM");
+          const kill = setTimeout(() => child.kill("SIGKILL"), SHUTDOWN_DEADLINE_MS);
+          await done;
+          clearTimeout(kill);
+        }
+        if (root) await rm(root, { recursive: true, force: true });
+        await rm(fixture, { recursive: true, force: true });
       }
-      if (root) await rm(root, { recursive: true, force: true });
-      await rm(fixture, { recursive: true, force: true });
-    }
-  }, STARTUP_DEADLINE_MS + SHUTDOWN_DEADLINE_MS + 30_000);
+    },
+    STARTUP_DEADLINE_MS + SHUTDOWN_DEADLINE_MS + 30_000,
+  );
   it("removes the disposable profile when the host cannot start", async () => {
     const script = fileURLToPath(new URL("./workbench-preview.mjs", import.meta.url));
     let output = "";
     try {
-      await promisify(execFile)(process.execPath, [script, process.execPath, process.execPath], { timeout: 3000, maxBuffer: 32768 });
+      await promisify(execFile)(process.execPath, [script, process.execPath, process.execPath], {
+        timeout: 3000,
+        maxBuffer: 32768,
+      });
       throw new Error("Unexpected successful startup");
     } catch (error) {
-      if (!(error instanceof Error) || !("stdout" in error) || typeof error.stdout !== "string" || !("code" in error) || error.code !== 1) throw error;
+      if (
+        !(error instanceof Error) ||
+        !("stdout" in error) ||
+        typeof error.stdout !== "string" ||
+        !("code" in error) ||
+        error.code !== 1
+      )
+        throw error;
       output = error.stdout;
     }
     const root = output.split("Disposable fixture directory: ")[1]?.split("\n")[0];
@@ -110,9 +141,14 @@ lines.on('close', () => setTimeout(() => process.exit(0), 250));
         }
       `;
       // Do not force exit: an abandoned model listener makes this time out.
-      const result = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], { timeout: 3000, maxBuffer: 4096 });
+      const result = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
+        timeout: 3000,
+        maxBuffer: 4096,
+      });
       expect(result.stdout.trim()).toBe("Startup failed and all handles closed");
       expect(result.stderr).toBe("");
-    } finally { await rm(root, { recursive: true, force: true }); }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

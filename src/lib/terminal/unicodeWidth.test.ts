@@ -4,7 +4,9 @@ import type { Terminal as XTerm } from "@xterm/xterm";
 import type { Unicode11Addon as Unicode11AddonType } from "@xterm/addon-unicode11";
 
 const require = createRequire(import.meta.url);
-const { Terminal } = require("@xterm/xterm") as { Terminal: new (options: { cols: number; rows: number; allowProposedApi: boolean }) => XTerm };
+const { Terminal } = require("@xterm/xterm") as {
+  Terminal: new (options: { cols: number; rows: number; allowProposedApi: boolean }) => XTerm;
+};
 const { Unicode11Addon } = require("@xterm/addon-unicode11") as { Unicode11Addon: new () => Unicode11AddonType };
 
 /**
@@ -42,7 +44,10 @@ describe("terminal cell widths", () => {
 
   it("leaves CJK at two cells and plain text at one", async () => {
     for (const unicode11 of [false, true]) {
-      expect(await cellsAfter("世界", unicode11), `unicode11=${unicode11}`).toEqual({ cursorX: 4, widths: [2, 0, 2, 0] });
+      expect(await cellsAfter("世界", unicode11), `unicode11=${unicode11}`).toEqual({
+        cursorX: 4,
+        widths: [2, 0, 2, 0],
+      });
       expect((await cellsAfter("𠀀", unicode11)).cursorX, `astral CJK, unicode11=${unicode11}`).toBe(2);
       expect((await cellsAfter("café", unicode11)).cursorX).toBe(4);
     }

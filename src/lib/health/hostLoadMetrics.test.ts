@@ -1,11 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
 import { pulseOf, type HostLoadPulse } from "../stores/hostLoadStore";
-import {
-  bottomBarMetrics,
-  popoverDetailModel,
-  sparklineGeometry,
-} from "./hostLoadMetrics";
+import { bottomBarMetrics, popoverDetailModel, sparklineGeometry } from "./hostLoadMetrics";
 
 function calmPulse(overrides: Partial<HostLoadPulse> = {}): HostLoadPulse {
   return {
@@ -56,20 +52,8 @@ describe("bottomBarMetrics", () => {
     expect(model.visible).toBe(true);
     expect(model.alertChip).toBeNull();
     expect(model.severity).toBe("normal");
-    expect(model.items.map((item) => item.kind)).toEqual([
-      "cpu",
-      "gpu",
-      "memory",
-      "thermal",
-      "storage",
-    ]);
-    expect(model.items.map((item) => item.label)).toEqual([
-      "25%",
-      "12%",
-      "18G",
-      "54°",
-      "180G",
-    ]);
+    expect(model.items.map((item) => item.kind)).toEqual(["cpu", "gpu", "memory", "thermal", "storage"]);
+    expect(model.items.map((item) => item.label)).toEqual(["25%", "12%", "18G", "54°", "180G"]);
   });
 
   it("omits unavailable metrics without inventing zeros on Linux/partial hosts", () => {
@@ -122,10 +106,7 @@ describe("bottomBarMetrics", () => {
     const storageItem = full.items.find((i) => i.kind === "storage");
     expect(storageItem?.title).toContain("immediate unallocated space, excluding purgeable");
 
-    for (const nonLive of [
-      calmPulse({ state: "dead" }),
-      calmPulse({ state: "stale_old" }),
-    ]) {
+    for (const nonLive of [calmPulse({ state: "dead" }), calmPulse({ state: "stale_old" })]) {
       const m = bottomBarMetrics(nonLive, "full");
       expect(m.visible).toBe(true);
       expect(m.alertChip?.text).toBe("Load sensor: no sampler");
@@ -182,12 +163,7 @@ describe("popoverDetailModel", () => {
     expect(model.cpu.series).toEqual([24.5, 48.0]);
     expect(model.gpu.available).toBe(true);
     expect(model.gpu.stats.map((s) => s.label)).toEqual(["Memory in use", "Allocated"]);
-    expect(model.memory.segments.map((seg) => seg.key)).toEqual([
-      "app",
-      "wired",
-      "compressed",
-      "cached",
-    ]);
+    expect(model.memory.segments.map((seg) => seg.key)).toEqual(["app", "wired", "compressed", "cached"]);
     expect(model.thermal.primaryText).toBe("61.5 °C");
     expect(model.thermal.stepIndex).toBe(0);
     expect(model.storage.available).toBe(true);
@@ -225,21 +201,17 @@ describe("popoverDetailModel", () => {
     expect(linuxModel.memory.usedPct).toBeCloseTo(33.3, 1);
     expect(linuxModel.memory.subtext).toContain("Cached");
 
-    const staleModel = popoverDetailModel(
-      calmPulse({ state: "stale_old", age_ms: 90_000 }),
-      linuxStatus,
-      [
-        linuxPulse,
-        calmPulse({
-          state: "dead",
-          cpu_pct: 91.2,
-          gpu_pct: 84.0,
-          mem_used_bytes: 28 * 2 ** 30,
-          mem_total_bytes: 36 * 2 ** 30,
-          thermal_temp_c: 93.0,
-        }),
-      ],
-    );
+    const staleModel = popoverDetailModel(calmPulse({ state: "stale_old", age_ms: 90_000 }), linuxStatus, [
+      linuxPulse,
+      calmPulse({
+        state: "dead",
+        cpu_pct: 91.2,
+        gpu_pct: 84.0,
+        mem_used_bytes: 28 * 2 ** 30,
+        mem_total_bytes: 36 * 2 ** 30,
+        thermal_temp_c: 93.0,
+      }),
+    ]);
     expect(staleModel.cpu.available).toBe(false);
     expect(staleModel.gpu.available).toBe(false);
     expect(staleModel.memory.available).toBe(false);
@@ -270,11 +242,7 @@ describe("popoverDetailModel", () => {
     expect(zeroCachedModel.memory.segments).toEqual([]);
     expect(zeroCachedModel.memory.subtext).toContain("Cached 0 B");
 
-    const disabledModel = popoverDetailModel(
-      calmPulse({ enabled: false, state: "fresh" }),
-      linuxStatus,
-      [],
-    );
+    const disabledModel = popoverDetailModel(calmPulse({ enabled: false, state: "fresh" }), linuxStatus, []);
     expect(disabledModel.governorLine).toBe("Launches admitted (sensor off)");
   });
 });

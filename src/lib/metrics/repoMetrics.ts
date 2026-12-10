@@ -173,8 +173,5 @@ repoMetrics.register(storageMetric as never);
  */
 export function totalCodeLines(report: LanguageStatsReport | null): number | null {
   if (!report || !Array.isArray(report.stats)) return null;
-  return report.stats.reduce(
-    (sum, stat) => (isMarkdownOrNote(stat) ? sum : sum + (stat.code_lines ?? 0)),
-    0,
-  );
+  return report.stats.reduce((sum, stat) => (isMarkdownOrNote(stat) ? sum : sum + (stat.code_lines ?? 0)), 0);
 }

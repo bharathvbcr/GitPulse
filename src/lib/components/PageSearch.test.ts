@@ -8,12 +8,7 @@ import PageSearch from "./PageSearch.svelte";
 import { repoStore } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { activeSectionFor } from "../views/viewRegistry";
-import {
-  pageScope,
-  registerPageSearch,
-  registerStandingFilter,
-  type FindProvider,
-} from "../search/pageSearch.svelte";
+import { pageScope, registerPageSearch, registerStandingFilter, type FindProvider } from "../search/pageSearch.svelte";
 
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PageSearch.svelte"), "utf8");
 
@@ -112,7 +107,11 @@ describe("PageSearch", () => {
     const view = get(repoStore).activeTab;
     const disposers = [
       registerPageSearch(currentScope(), findProvider("")),
-      registerStandingFilter(view, () => ({ label: "Commits: “fix”", title: "The commit filter applied in Graph. Clear it", clear: () => {} })),
+      registerStandingFilter(view, () => ({
+        label: "Commits: “fix”",
+        title: "The commit filter applied in Graph. Clear it",
+        clear: () => {},
+      })),
     ];
     try {
       const { body } = render(PageSearch);

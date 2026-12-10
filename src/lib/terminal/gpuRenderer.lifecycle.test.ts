@@ -94,7 +94,8 @@ function fakePage(engine: Engine, cap = 16) {
       };
       const gl: FakeGl = {
         isContextLost: () => ctx.lost,
-        getExtension: (name) => (name === "WEBGL_lose_context" ? { loseContext: () => markLost(ctx, "explicit") } : null),
+        getExtension: (name) =>
+          name === "WEBGL_lose_context" ? { loseContext: () => markLost(ctx, "explicit") } : null,
       };
       ctx.canvas = { id, attached: true, onLostEvent: null, getContext: (kind) => (kind === "webgl2" ? gl : null) };
       active.push(ctx);
@@ -690,11 +691,13 @@ describe("seeded fuzz of show / hide / loss / setting / close", () => {
             expect(item.renderer.state() === "webgl", `${label}: session ${index} state vs holding`).toBe(holds);
             if (closed[index]) expect(holds, `${label}: closed session ${index} holds a context`).toBe(false);
             if (holds && !wants[index] && !closed[index]) {
-              expect(clock - hiddenAt[index], `${label}: session ${index} kept its context past the grace`).toBeLessThan(
-                GPU_HIDE_GRACE_MS,
-              );
+              expect(
+                clock - hiddenAt[index],
+                `${label}: session ${index} kept its context past the grace`,
+              ).toBeLessThan(GPU_HIDE_GRACE_MS);
             }
-            if (holds && !enabled[index]) throw new Error(`${label}: session ${index} holds a context with the setting off`);
+            if (holds && !enabled[index])
+              throw new Error(`${label}: session ${index} holds a context with the setting off`);
           });
         };
 

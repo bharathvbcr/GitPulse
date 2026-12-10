@@ -133,10 +133,7 @@ export function resolveLimits(limits: PollLimits = DEFAULT_POLL_LIMITS): PollLim
     baseIntervalMs,
     // A ceiling below the base would invert the backoff into a *faster* poll
     // on failure, which is the opposite of backing off.
-    maxIntervalMs: Math.max(
-      baseIntervalMs,
-      resolveLimit(limits.maxIntervalMs, DEFAULT_POLL_LIMITS.maxIntervalMs),
-    ),
+    maxIntervalMs: Math.max(baseIntervalMs, resolveLimit(limits.maxIntervalMs, DEFAULT_POLL_LIMITS.maxIntervalMs)),
     maxDurationMs: resolveLimit(limits.maxDurationMs, DEFAULT_POLL_LIMITS.maxDurationMs),
     maxPolls: resolveLimit(limits.maxPolls, DEFAULT_POLL_LIMITS.maxPolls),
     maxFailures: resolveLimit(limits.maxFailures, DEFAULT_POLL_LIMITS.maxFailures),
@@ -219,10 +216,7 @@ export function decidePoll(input: {
   return {
     kind: "poll",
     delayMs,
-    reason:
-      state.failures > 0
-        ? `retrying after ${state.failures} failure(s)`
-        : "watching work in flight",
+    reason: state.failures > 0 ? `retrying after ${state.failures} failure(s)` : "watching work in flight",
   };
 }
 

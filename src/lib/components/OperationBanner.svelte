@@ -142,29 +142,20 @@
     The probe itself failed. Saying nothing here would render exactly like a
     clean repository, so the unknown state is stated outright.
   -->
-  <div
-    class="gp-notice px-3.5 py-2.5"
-    data-tone="unknown"
-    role="status"
-  >
+  <div class="gp-notice px-3.5 py-2.5" data-tone="unknown" role="status">
     <HelpCircle size={15} class="mt-0.5 shrink-0 text-unknown" />
     <div class="min-w-0">
-      <p class="text-xs font-semibold text-textPrimary">
-        Repository state unknown
-      </p>
+      <p class="text-xs font-semibold text-textPrimary"> Repository state unknown </p>
       <p class="mt-0.5 text-meta leading-relaxed text-textMuted">
-        Waylode couldn't check whether a merge, rebase or cherry-pick is in
-        progress here. Run <code class="rounded bg-surfaceHover px-1">git status</code>
+        Waylode couldn't check whether a merge, rebase or cherry-pick is in progress here. Run <code
+          class="rounded bg-surfaceHover px-1">git status</code
+        >
         in the Terminal view before making changes.
       </p>
     </div>
   </div>
 {:else if operation}
-  <div
-    class="gp-card gp-pop rounded-xl bg-accent/6 px-3.5 py-3"
-    role="status"
-    aria-live="polite"
-  >
+  <div class="gp-card gp-pop rounded-xl bg-accent/6 px-3.5 py-3" role="status" aria-live="polite">
     <div class="flex items-start gap-2.5">
       <GitMerge size={15} class="mt-0.5 shrink-0 text-accent" />
       <div class="min-w-0 flex-1">
@@ -198,7 +189,10 @@
         {/if}
 
         {#if bisectMessage}
-          <pre class="mt-1.5 max-h-24 overflow-auto rounded border border-edge bg-background/70 px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap" data-testid="bisect-output">{bisectMessage}</pre>
+          <pre
+            class="mt-1.5 max-h-24 overflow-auto rounded border border-edge bg-background/70 px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap"
+            data-testid="bisect-output">{bisectMessage}</pre
+          >
         {/if}
 
         {#if failure}
@@ -257,7 +251,7 @@
               aria-label={armedLabel(label, isArmed)}
               class="gp-btn"
               data-size="sm"
-              data-variant={action === 'continue' ? 'primary' : isArmed ? 'danger' : undefined}
+              data-variant={action === "continue" ? "primary" : isArmed ? "danger" : undefined}
             >
               {#if busy === action}
                 <Loader2 size={11} class="animate-spin" />
@@ -267,14 +261,7 @@
           {/each}
 
           {#if armed}
-            <button
-              type="button"
-              onclick={() => (armed = null)}
-              class="gp-btn"
-              data-size="sm"
-            >
-              Cancel
-            </button>
+            <button type="button" onclick={() => (armed = null)} class="gp-btn" data-size="sm"> Cancel </button>
           {/if}
         </div>
 

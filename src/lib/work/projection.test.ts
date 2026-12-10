@@ -220,9 +220,7 @@ describe("projectWork joins", () => {
       }),
     );
     expect(p.rows.find((r) => r.taskId === "TASK-1")!.pullRequests).toEqual([]);
-    expect(
-      p.rows.find((r) => r.taskId === UNBOUND_ROW_ID)!.pullRequests.map((x) => x.number),
-    ).toEqual([11]);
+    expect(p.rows.find((r) => r.taskId === UNBOUND_ROW_ID)!.pullRequests.map((x) => x.number)).toEqual([11]);
   });
 
   it("does not guess a task for a pull request no worktree matches", () => {
@@ -235,9 +233,7 @@ describe("projectWork joins", () => {
       }),
     );
     expect(p.rows.find((r) => r.taskId === "TASK-1")!.pullRequests).toEqual([]);
-    expect(
-      p.rows.find((r) => r.taskId === UNBOUND_ROW_ID)!.pullRequests.map((x) => x.number),
-    ).toEqual([9]);
+    expect(p.rows.find((r) => r.taskId === UNBOUND_ROW_ID)!.pullRequests.map((x) => x.number)).toEqual([9]);
   });
 
   it("does not count a run's token and lifecycle rows as recent events", () => {
@@ -306,9 +302,7 @@ describe("projectWork joins", () => {
   });
 
   it("names a task from its scope when the lease does not", () => {
-    const p = projectWork(
-      inputs({ leases: [lease("TASK-1")], titles: { "TASK-1": "Close the gate bypass" } }),
-    );
+    const p = projectWork(inputs({ leases: [lease("TASK-1")], titles: { "TASK-1": "Close the gate bypass" } }));
     expect(p.rows[0].title).toBe("Close the gate bypass");
   });
 });
@@ -464,9 +458,7 @@ describe("worktree rows, when there is no task store", () => {
   });
 
   it("titles each row with its branch", () => {
-    const p = projectWork(
-      inputs({ leases: null, worktrees: [worktree("/wt/alpha", "claude/alpha")] }),
-    );
+    const p = projectWork(inputs({ leases: null, worktrees: [worktree("/wt/alpha", "claude/alpha")] }));
     expect(p.rows[0].title).toBe("claude/alpha");
     // A worktree row carries no task id — claiming one would be a fiction.
     expect(p.rows[0].taskId).toBe("");
@@ -654,9 +646,7 @@ describe("dirtyCount", () => {
   it("reports -1 rather than 0 when nothing was scanned", () => {
     // 0 means "clean"; -1 means "not counted". Collapsing them would render a
     // worktree past the scan cap as verified clean.
-    const p = projectWork(
-      inputs({ leases: null, worktrees: [{ ...worktree("/wt/a", "a"), dirty_files: null }] }),
-    );
+    const p = projectWork(inputs({ leases: null, worktrees: [{ ...worktree("/wt/a", "a"), dirty_files: null }] }));
     expect(dirtyCount(p.rows[0])).toBe(-1);
   });
 });
@@ -694,13 +684,15 @@ describe("insightSummary", () => {
   });
 });
 
-
 describe("Overview adversarial joins", () => {
   it("does not call a partly scanned task clean", () => {
-    const p = projectWork(inputs({
-      leases: [lease("T")], bindings: { "/a": "T", "/b": "T" },
-      worktrees: [worktree("/a", "a"), { ...worktree("/b", "b"), dirty_files: null }],
-    }));
+    const p = projectWork(
+      inputs({
+        leases: [lease("T")],
+        bindings: { "/a": "T", "/b": "T" },
+        worktrees: [worktree("/a", "a"), { ...worktree("/b", "b"), dirty_files: null }],
+      }),
+    );
     expect(dirtyCount(p.rows[0])).toBe(-1);
     expect(insightSummary(p).unscannedDirty).toBe(1);
   });
@@ -712,14 +704,18 @@ describe("Overview adversarial joins", () => {
   });
 
   it("counts unique PRs even when two worktrees share a branch", () => {
-    const p = projectWork(inputs({ worktrees: [worktree("/a", "shared"), worktree("/b", "shared")], pullRequests: [pr(1, "shared")] }));
-    expect(p.rows.every(row => row.pullRequests.length === 1)).toBe(true);
+    const p = projectWork(
+      inputs({ worktrees: [worktree("/a", "shared"), worktree("/b", "shared")], pullRequests: [pr(1, "shared")] }),
+    );
+    expect(p.rows.every((row) => row.pullRequests.length === 1)).toBe(true);
     expect(insightSummary(p).pullRequests).toBe(1);
   });
 
   it("deduplicates repeated worktree, PR and run identities", () => {
     const wt = worktree("/a", "a");
-    const p = projectWork(inputs({ worktrees: [wt, wt], pullRequests: [pr(1, "a"), pr(1, "a")], runs: [run(1, "a"), run(1, "a")] }));
+    const p = projectWork(
+      inputs({ worktrees: [wt, wt], pullRequests: [pr(1, "a"), pr(1, "a")], runs: [run(1, "a"), run(1, "a")] }),
+    );
     expect(p.rows[0].worktrees).toHaveLength(1);
     expect(p.rows[0].pullRequests).toHaveLength(1);
     expect(p.rows[0].runs).toHaveLength(1);
@@ -734,8 +730,17 @@ describe("Overview adversarial joins", () => {
 
 it("keeps the latest observed workflow state regardless of response order", () => {
   const passed = { ...run(3, "a"), created_at: "2026-09-07T12:00:00Z" };
-  const failed = { ...run(2, "a"), created_at: "2026-09-06T12:00:00Z", conclusion: "failure", outcome: "failed" as const };
-  for (const runs of [[failed, passed], [passed, failed], [failed, passed, passed]]) {
+  const failed = {
+    ...run(2, "a"),
+    created_at: "2026-09-06T12:00:00Z",
+    conclusion: "failure",
+    outcome: "failed" as const,
+  };
+  for (const runs of [
+    [failed, passed],
+    [passed, failed],
+    [failed, passed, passed],
+  ]) {
     const p = projectWork(inputs({ worktrees: [worktree("/a", "a")], operations: { "/a": null }, runs }));
     expect(latestRuns(p.rows[0])).toEqual([passed]);
     expect(rowNeedsAttention(p.rows[0])).toBe(false);
@@ -749,7 +754,8 @@ it("attention includes failed CI, requested changes and unmeasured operations", 
     { pullRequests: [{ ...pr(1, "a"), review_decision: "CHANGES_REQUESTED" }] },
     { runs: [{ ...run(2, "a"), conclusion: "timed_out", outcome: "failed" as const }] },
     { operations: {} },
-  ]) expect(rowNeedsAttention(projectWork(inputs({ ...base, ...extra })).rows[0])).toBe(true);
+  ])
+    expect(rowNeedsAttention(projectWork(inputs({ ...base, ...extra })).rows[0])).toBe(true);
 });
 
 /**
@@ -781,10 +787,16 @@ describe("a run on an older commit than the worktree HEAD is stale", () => {
   const HEAD = "a".repeat(40);
   const OLD = "b".repeat(40);
   const failedOn = (id: number, sha: string, created_at: string): WorkflowRunInfo => ({
-    ...run(id, "a"), head_sha: sha, created_at, conclusion: "failure", outcome: "failed" as const,
+    ...run(id, "a"),
+    head_sha: sha,
+    created_at,
+    conclusion: "failure",
+    outcome: "failed" as const,
   });
   const passedOn = (id: number, sha: string, created_at: string): WorkflowRunInfo => ({
-    ...run(id, "a"), head_sha: sha, created_at,
+    ...run(id, "a"),
+    head_sha: sha,
+    created_at,
   });
   const rowWith = (runs: WorkflowRunInfo[], wt = worktree("/a", "a")) =>
     projectWork(inputs({ worktrees: [wt], operations: { "/a": null }, runs })).rows[0];
@@ -846,10 +858,13 @@ describe("a run on an older commit than the worktree HEAD is stale", () => {
   });
 
   it("with an unreadable GitHub source there are no runs, and the row is degraded not stale", () => {
-    const p = projectWork(inputs({
-      worktrees: [worktree("/a", "a")], operations: { "/a": null },
-      sources: sources({ github: source({ ok: false, detail: "gh not signed in" }) }),
-    }));
+    const p = projectWork(
+      inputs({
+        worktrees: [worktree("/a", "a")],
+        operations: { "/a": null },
+        sources: sources({ github: source({ ok: false, detail: "gh not signed in" }) }),
+      }),
+    );
     expect(p.degraded).toBe(true);
     expect(p.rows[0].runs).toEqual([]);
     expect(latestRuns(p.rows[0])).toEqual([]);

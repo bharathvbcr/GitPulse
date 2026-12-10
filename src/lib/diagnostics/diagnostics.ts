@@ -23,8 +23,7 @@ export type DiagnosticSeverity = "error" | "warning";
  * "unknown" rather than throwing at module load — the diagnostics ring is the
  * last thing that should fail when something else already has.
  */
-export const APP_VERSION: string =
-  typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "unknown";
+export const APP_VERSION: string = typeof __APP_VERSION__ === "string" && __APP_VERSION__ ? __APP_VERSION__ : "unknown";
 export const APP_BUILD_ID: string =
   typeof __APP_BUILD_ID__ === "string" && __APP_BUILD_ID__ ? __APP_BUILD_ID__ : "unknown";
 
@@ -127,7 +126,7 @@ const DIAGNOSTIC_SECRET_PREFIXES: readonly {
 // A URL-safe body is read the way dc-redact reads it: the run of key characters
 // (letters, digits, `-_./+=`) less any trailing periods must be URL-safe, so
 // the token ends where that run ends and nothing but periods may follow it.
-const DIAGNOSTIC_SECRET_MATCHERS = DIAGNOSTIC_SECRET_PREFIXES.map(spec => ({
+const DIAGNOSTIC_SECRET_MATCHERS = DIAGNOSTIC_SECRET_PREFIXES.map((spec) => ({
   ...spec,
   matcher: new RegExp(
     spec.urlSafeBody
@@ -217,8 +216,7 @@ export function normalizeFieldName(key: string): string {
       prevWasLowerOrDigit = false;
     } else {
       out += character.toLowerCase();
-      prevWasLowerOrDigit =
-        (character >= "a" && character <= "z") || (character >= "0" && character <= "9");
+      prevWasLowerOrDigit = (character >= "a" && character <= "z") || (character >= "0" && character <= "9");
     }
   }
   return out.replace(/^_+/, "").replace(/_+$/, "");
@@ -237,34 +235,26 @@ export function isSecretFieldName(key: string): boolean {
 }
 
 function redactAssignedValue(_match: string, prefix: string, raw: string): string {
-  const quoted = raw.startsWith('"') && raw.endsWith('"')
-    ? '"<redacted>"'
-    : raw.startsWith("'") && raw.endsWith("'")
-      ? "'<redacted>'"
-      : "<redacted>";
+  const quoted =
+    raw.startsWith('"') && raw.endsWith('"')
+      ? '"<redacted>"'
+      : raw.startsWith("'") && raw.endsWith("'")
+        ? "'<redacted>'"
+        : "<redacted>";
   return `${prefix}${quoted}`;
 }
 
-function redactAuthorizationValue(
-  _match: string,
-  prefix: string,
-  scheme: string | undefined,
-  raw: string,
-): string {
-  const quoted = raw.startsWith('"') && raw.endsWith('"')
-    ? '"<redacted>"'
-    : raw.startsWith("'") && raw.endsWith("'")
-      ? "'<redacted>'"
-      : "<redacted>";
+function redactAuthorizationValue(_match: string, prefix: string, scheme: string | undefined, raw: string): string {
+  const quoted =
+    raw.startsWith('"') && raw.endsWith('"')
+      ? '"<redacted>"'
+      : raw.startsWith("'") && raw.endsWith("'")
+        ? "'<redacted>'"
+        : "<redacted>";
   return `${prefix}${scheme ? `${scheme} ` : ""}${quoted}`;
 }
 
-function redactEmbeddedAssignment(
-  _match: string,
-  prefix: string,
-  _raw: string,
-  suffix: string,
-): string {
+function redactEmbeddedAssignment(_match: string, prefix: string, _raw: string, suffix: string): string {
   return `${prefix}<redacted>${suffix}`;
 }
 
@@ -404,9 +394,7 @@ function redactCliJsonValue(value: unknown, depth = 0): RedactedCliJsonValue {
     // Reaching the work bound means the remaining subtree was not inspected.
     // Replace it rather than treating "not checked" as "safe". Keeping the
     // replacement inside the parsed value preserves every enclosing JSON layer.
-    return value === "<redacted>"
-      ? { value, changed: false }
-      : { value: "<redacted>", changed: true };
+    return value === "<redacted>" ? { value, changed: false } : { value: "<redacted>", changed: true };
   }
   if (Array.isArray(value)) {
     let changed = redactCliArray(value);
@@ -529,18 +517,21 @@ function redactValueAtDepth(value: string, depth: number): string {
 const SECRET_ASSIGNMENT_NAMES = SECRET_FIELD_NAMES
   // Header-specific stages above preserve auth schemes and consume cookies
   // through end-of-line. Reprocessing them as scalar fields loses that shape.
-  .filter(name => !["authorization", "cookie", "set_cookie"].includes(name))
-  .map(name => escapeRegExp(name).replaceAll("_", "[_-]?"))
+  .filter((name) => !["authorization", "cookie", "set_cookie"].includes(name))
+  .map((name) => escapeRegExp(name).replaceAll("_", "[_-]?"))
   .join("|");
 
 const SECRET_EMBEDDED_DOUBLE_ASSIGNMENT = new RegExp(
-  String.raw`((?:${SECRET_ASSIGNMENT_NAMES})\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")`, "gi",
+  String.raw`((?:${SECRET_ASSIGNMENT_NAMES})\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")`,
+  "gi",
 );
 const SECRET_EMBEDDED_ASSIGNMENT = new RegExp(
-  String.raw`((?:${SECRET_ASSIGNMENT_NAMES})\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])`, "gi",
+  String.raw`((?:${SECRET_ASSIGNMENT_NAMES})\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])`,
+  "gi",
 );
 const SECRET_SCALAR_ASSIGNMENT = new RegExp(
-  String.raw`(["']?(?:${SECRET_ASSIGNMENT_NAMES})["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&\\"'\]]+)`, "gi",
+  String.raw`(["']?(?:${SECRET_ASSIGNMENT_NAMES})["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&\\"'\]]+)`,
+  "gi",
 );
 
 function redactContextualDiagnosticText(value: string): string {
@@ -553,33 +544,21 @@ function redactContextualDiagnosticText(value: string): string {
     )
     // Quoted JSON/log fields have an explicit boundary. Handle them before
     // line-oriented headers so a following `}` is not swallowed.
-    .replace(
-      /(["']?authorization["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*')/gi,
-      (_match, prefix: string, raw: string) =>
-        redactAuthorizationValue(_match, prefix, undefined, raw),
+    .replace(/(["']?authorization["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*')/gi, (_match, prefix: string, raw: string) =>
+      redactAuthorizationValue(_match, prefix, undefined, raw),
     )
     // Serialized argv and nested diagnostic fields put the header inside a
     // quoted string. Consume escaped characters until the real closing quote
     // so `\\n` or `\\"` cannot terminate redaction early.
     .replace(
       /(authorization\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?((?:\\.|[^"\\\r\n])+?)(")/gi,
-      (
-        match: string,
-        prefix: string,
-        scheme: string | undefined,
-        raw: string,
-        suffix: string,
-      ) => `${redactAuthorizationValue(match, prefix, scheme, raw)}${suffix}`,
+      (match: string, prefix: string, scheme: string | undefined, raw: string, suffix: string) =>
+        `${redactAuthorizationValue(match, prefix, scheme, raw)}${suffix}`,
     )
     .replace(
       /(authorization\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?([^"'\\\r\n]+?)(\\?["'])/gi,
-      (
-        match: string,
-        prefix: string,
-        scheme: string | undefined,
-        raw: string,
-        suffix: string,
-      ) => `${redactAuthorizationValue(match, prefix, scheme, raw)}${suffix}`,
+      (match: string, prefix: string, scheme: string | undefined, raw: string, suffix: string) =>
+        `${redactAuthorizationValue(match, prefix, scheme, raw)}${suffix}`,
     )
     // Header values normally run to end-of-line. Diagnostic prose sometimes
     // appends a URL on that same line; retain that separately so its password
@@ -587,48 +566,22 @@ function redactContextualDiagnosticText(value: string): string {
     // value. Everything else on the header line remains fail-closed.
     .replace(
       /(["']?authorization["']?\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?([^"'\r\n]*?)(\s+[a-z][a-z0-9+.-]*:\/\/[^\r\n]*)?$/gim,
-      (
-        match: string,
-        prefix: string,
-        scheme: string | undefined,
-        raw: string,
-        suffix: string | undefined,
-      ) => `${redactAuthorizationValue(match, prefix, scheme, raw)}${suffix ?? ""}`,
+      (match: string, prefix: string, scheme: string | undefined, raw: string, suffix: string | undefined) =>
+        `${redactAuthorizationValue(match, prefix, scheme, raw)}${suffix ?? ""}`,
     )
-    .replace(
-      /(["']?(?:set-)?cookie["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*')/gi,
-      redactAssignedValue,
-    )
-    .replace(
-      /((?:set-)?cookie\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")/gi,
-      redactEmbeddedAssignment,
-    )
-    .replace(
-      /((?:set-)?cookie\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])/gi,
-      redactEmbeddedAssignment,
-    )
-    .replace(
-      /(["']?(?:set-)?cookie["']?\s*[:=]\s*)([^"'\\\r\n]+)$/gim,
-      redactAssignedValue,
-    )
+    .replace(/(["']?(?:set-)?cookie["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*')/gi, redactAssignedValue)
+    .replace(/((?:set-)?cookie\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")/gi, redactEmbeddedAssignment)
+    .replace(/((?:set-)?cookie\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])/gi, redactEmbeddedAssignment)
+    .replace(/(["']?(?:set-)?cookie["']?\s*[:=]\s*)([^"'\\\r\n]+)$/gim, redactAssignedValue)
     .replace(
       // Start once per scheme-shaped run, not once per character in a long
       // log line. Preserve even malformed numeric prefixes before the scheme.
       /(?<![a-z0-9+.-])([0-9+.-]*[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)[^@\s/?#]+@/gi,
       "$1<redacted>@",
     )
-    .replace(
-      SECRET_EMBEDDED_DOUBLE_ASSIGNMENT,
-      redactEmbeddedAssignment,
-    )
-    .replace(
-      SECRET_EMBEDDED_ASSIGNMENT,
-      redactEmbeddedAssignment,
-    )
-    .replace(
-      SECRET_SCALAR_ASSIGNMENT,
-      redactAssignedValue,
-    )
+    .replace(SECRET_EMBEDDED_DOUBLE_ASSIGNMENT, redactEmbeddedAssignment)
+    .replace(SECRET_EMBEDDED_ASSIGNMENT, redactEmbeddedAssignment)
+    .replace(SECRET_SCALAR_ASSIGNMENT, redactAssignedValue)
     .replace(
       /((?:--password|--passwd|--api-key|--apikey|--access-token|--refresh-token|--client-secret|--secret|--token|--auth-token|--oauth-token|--oauth2-bearer|--aws-secret-access-key|--aws-session-token|--aws-access-key-id)\s+)("[^"\r\n]*"|'[^'\r\n]*'|[^\s"'\\]+)/gi,
       redactAssignedValue,
@@ -669,8 +622,7 @@ export function formatDiagnosticFailure(detail: unknown): string {
  * so the next report looks like a link, not a diagnosis.
  */
 export function isSvelteEffectLoopMessage(message: string): boolean {
-  return /effect_update_depth_exceeded/i.test(message)
-    || /svelte\.dev\/e\/effect_update_depth_exceeded/i.test(message);
+  return /effect_update_depth_exceeded/i.test(message) || /svelte\.dev\/e\/effect_update_depth_exceeded/i.test(message);
 }
 
 function enrichSvelteRuntimeMessage(message: string): string {
@@ -750,11 +702,7 @@ function clampMessage(message: string): string {
   const body = MAX_MESSAGE_CHARS - marker(message.length).length;
   const headChars = Math.floor(body * CLAMP_HEAD_SHARE);
   const tailChars = body - headChars;
-  return (
-    message.slice(0, headChars) +
-    marker(message.length - body) +
-    message.slice(message.length - tailChars)
-  );
+  return message.slice(0, headChars) + marker(message.length - body) + message.slice(message.length - tailChars);
 }
 
 /**
@@ -777,10 +725,7 @@ const VOLATILE_SPANS: readonly (readonly [RegExp, string])[] = [
   // two clamped copies of one failure disagree on it.
   [/… \d+ characters elided …/g, "… ⟨n⟩ characters elided …"],
   [/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?/g, "⟨timestamp⟩"],
-  [
-    /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g,
-    "⟨uuid⟩",
-  ],
+  [/\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g, "⟨uuid⟩"],
   [/\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b/g, "⟨time⟩"],
   // Elapsed times. The unit is required, so bare numbers — exit codes, line
   // numbers, counts — are never touched.
@@ -817,11 +762,13 @@ function entryFirstAt(entry: DiagnosticEntry): number {
 }
 
 function sameOccurrence(a: DiagnosticEntry, b: DiagnosticEntry): boolean {
-  return a.severity === b.severity
-    && a.source === b.source
-    && a.version === b.version
-    && a.buildId === b.buildId
-    && diagnosticFingerprint(a.message) === diagnosticFingerprint(b.message);
+  return (
+    a.severity === b.severity &&
+    a.source === b.source &&
+    a.version === b.version &&
+    a.buildId === b.buildId &&
+    diagnosticFingerprint(a.message) === diagnosticFingerprint(b.message)
+  );
 }
 
 /**
@@ -867,11 +814,7 @@ export function isHostRuntimeNoise(message: string, development = import.meta.en
   if (!development) return false;
   const text = message.trim();
   if (text.startsWith("[TAURI] Couldn't find callback id ")) return true;
-  if (
-    text.includes(
-      "IPC custom protocol failed, Tauri will now use the postMessage interface instead",
-    )
-  ) {
+  if (text.includes("IPC custom protocol failed, Tauri will now use the postMessage interface instead")) {
     return true;
   }
   if (text.startsWith("[hmr] Failed to reload ")) return true;
@@ -954,16 +897,13 @@ function observerNoiseFromValue(value: unknown): string | null {
 function browserObserverDeliveryText(event: DiagnosticEventLike): string | null {
   if (isScriptLocatedDiagnosticEvent(event)) return null;
   if (event.error == null) {
-    return typeof event.message === "string" && isBrowserObserverNoise(event.message)
-      ? event.message.trim()
-      : null;
+    return typeof event.message === "string" && isBrowserObserverNoise(event.message) ? event.message.trim() : null;
   }
   return observerNoiseFromValue(event.error);
 }
 
 function scriptLocationLabel(event: DiagnosticEventLike): string {
-  const file =
-    typeof event.filename === "string" && event.filename.trim() ? event.filename.trim() : "?";
+  const file = typeof event.filename === "string" && event.filename.trim() ? event.filename.trim() : "?";
   const line = typeof event.lineno === "number" ? event.lineno : 0;
   const column = typeof event.colno === "number" ? event.colno : 0;
   return `${file}:${line}:${column}`;
@@ -982,10 +922,7 @@ function uncaughtEventDetail(event: DiagnosticEventLike): unknown {
     }
   }
   const base = event.error ?? event.message;
-  if (
-    isScriptLocatedDiagnosticEvent(event) &&
-    isBrowserObserverNoise(formatDiagnosticFailure(base))
-  ) {
+  if (isScriptLocatedDiagnosticEvent(event) && isBrowserObserverNoise(formatDiagnosticFailure(base))) {
     return `${formatDiagnosticFailure(base)} (${scriptLocationLabel(event)})`;
   }
   return base;
@@ -1023,9 +960,7 @@ function isRestoredObserverDump(entry: DiagnosticEntry): boolean {
  */
 function isRestoredGithubAlertsProductDisabled(entry: DiagnosticEntry): boolean {
   return (
-    entry.severity === "warning"
-    && entry.source === "github-alerts:check"
-    && isProductDisabledMessage(entry.message)
+    entry.severity === "warning" && entry.source === "github-alerts:check" && isProductDisabledMessage(entry.message)
   );
 }
 
@@ -1042,11 +977,7 @@ function isRestoredXtermNullConsoleError(entry: DiagnosticEntry, runningBuildId:
   if (runningBuildId !== "unknown" && entry.buildId === runningBuildId) {
     return false;
   }
-  return (
-    entry.severity === "error"
-    && entry.source === "console"
-    && entry.message.trim() === "xterm.js: null"
-  );
+  return entry.severity === "error" && entry.source === "console" && entry.message.trim() === "xterm.js: null";
 }
 
 function sanitizeEntry(raw: unknown): DiagnosticEntry | null {
@@ -1054,9 +985,11 @@ function sanitizeEntry(raw: unknown): DiagnosticEntry | null {
   const record = raw as Record<string, unknown>;
   if (
     typeof record.id !== "number" ||
-    !Number.isSafeInteger(record.id) || record.id < 1 ||
+    !Number.isSafeInteger(record.id) ||
+    record.id < 1 ||
     typeof record.at !== "number" ||
-    !Number.isFinite(record.at) || !Number.isFinite(new Date(record.at).getTime()) ||
+    !Number.isFinite(record.at) ||
+    !Number.isFinite(new Date(record.at).getTime()) ||
     typeof record.source !== "string" ||
     typeof record.message !== "string" ||
     !record.message
@@ -1083,17 +1016,23 @@ function sanitizeEntry(raw: unknown): DiagnosticEntry | null {
     message: clampMessage(redactDiagnosticText(record.message)),
     count,
     ...(typeof record.firstAt === "number" && Number.isFinite(record.firstAt) && record.firstAt <= record.at
-      ? { firstAt: record.firstAt } : {}),
+      ? { firstAt: record.firstAt }
+      : {}),
     ...(version ? { version } : {}),
     ...(typeof record.buildId === "string" && record.buildId.trim()
-      ? { buildId: redactDiagnosticText(record.buildId).slice(0, 96) } : {}),
+      ? { buildId: redactDiagnosticText(record.buildId).slice(0, 96) }
+      : {}),
     // Strictly `true`; a truthy string from a hostile blob must not become a
     // disclosure the app never made.
     ...(record.varied === true ? { varied: true } : {}),
   };
 }
 
-function loadPersisted(storage: StorageLike | null, development: boolean, runningBuildId: string): {
+function loadPersisted(
+  storage: StorageLike | null,
+  development: boolean,
+  runningBuildId: string,
+): {
   entries: DiagnosticEntry[];
   nextId: number;
   rewritten: boolean;
@@ -1113,9 +1052,7 @@ function loadPersisted(storage: StorageLike | null, development: boolean, runnin
   }
   if (parsed === null) return empty;
   if (!Array.isArray(parsed)) return { ...empty, restorationError: "Saved diagnostics are not a log array." };
-  const sanitized = parsed
-    .map(sanitizeEntry)
-    .filter((entry): entry is DiagnosticEntry => entry !== null);
+  const sanitized = parsed.map(sanitizeEntry).filter((entry): entry is DiagnosticEntry => entry !== null);
   let entries = sanitized
     .filter((entry) => !isHostRuntimeNoise(entry.message, development))
     .filter((entry) => !isRestoredObserverDump(entry))
@@ -1126,7 +1063,8 @@ function loadPersisted(storage: StorageLike | null, development: boolean, runnin
     .slice(0, MAX_DIAGNOSTIC_ENTRIES);
   // Persisted IDs are untrusted. Keep every valid event, repairing duplicate
   // or exhausted IDs before they can crash Diagnostics' keyed list.
-  const repairIds = new Set(entries.map(entry => entry.id)).size !== entries.length ||
+  const repairIds =
+    new Set(entries.map((entry) => entry.id)).size !== entries.length ||
     (entries[0]?.id ?? 0) >= Number.MAX_SAFE_INTEGER - MAX_DIAGNOSTIC_ENTRIES;
   if (repairIds) entries = entries.map((entry, index) => ({ ...entry, id: entries.length - index }));
   // Live coalescing only folds the head, and only after fingerprint masking
@@ -1137,14 +1075,20 @@ function loadPersisted(storage: StorageLike | null, development: boolean, runnin
   const coalescedChanged = coalesced.length !== entries.length;
   entries = coalesced;
   const nextId = entries[0]?.id ?? 0;
-  const sanitizedChanged = sanitized.some(
-    (entry, index) => JSON.stringify(entry) !== JSON.stringify(parsed[index]),
-  );
+  const sanitizedChanged = sanitized.some((entry, index) => JSON.stringify(entry) !== JSON.stringify(parsed[index]));
   const rewritten =
-    repairIds || sanitized.length !== parsed.length || entries.length !== sanitized.length || sanitizedChanged
-    || coalescedChanged;
+    repairIds ||
+    sanitized.length !== parsed.length ||
+    entries.length !== sanitized.length ||
+    sanitizedChanged ||
+    coalescedChanged;
   const invalid = parsed.length - sanitized.length;
-  return { entries, nextId, rewritten, restorationError: invalid > 0 ? `${invalid} invalid saved diagnostic entries couldn't be restored.` : null };
+  return {
+    entries,
+    nextId,
+    rewritten,
+    restorationError: invalid > 0 ? `${invalid} invalid saved diagnostic entries couldn't be restored.` : null,
+  };
 }
 
 /**
@@ -1158,7 +1102,15 @@ function loadPersisted(storage: StorageLike | null, development: boolean, runnin
  */
 export const DIAGNOSTIC_PERSIST_DELAY_MS = 500;
 
-export function createDiagnostics(deps: { storage?: StorageLike | null; now?: () => number; development?: boolean; buildId?: string; timers?: DeferredWriteTimers } = {}): DiagnosticsStore {
+export function createDiagnostics(
+  deps: {
+    storage?: StorageLike | null;
+    now?: () => number;
+    development?: boolean;
+    buildId?: string;
+    timers?: DeferredWriteTimers;
+  } = {},
+): DiagnosticsStore {
   const buildId = redactDiagnosticText(deps.buildId ?? APP_BUILD_ID).slice(0, 96);
   // `undefined` means "pick the browser storage"; explicit null disables it.
   const storage = deps.storage !== undefined ? deps.storage : browserStorage();
@@ -1170,8 +1122,7 @@ export function createDiagnostics(deps: { storage?: StorageLike | null; now?: ()
   let nextId = restored.nextId;
   // Only the newest entry can absorb a repeat, so one cached key is enough —
   // and it keeps an error storm from re-normalizing the head on every event.
-  let headKey: string | null =
-    entries.length > 0 ? diagnosticFingerprint(entries[0].message) : null;
+  let headKey: string | null = entries.length > 0 ? diagnosticFingerprint(entries[0].message) : null;
   const store = writable<readonly DiagnosticEntry[]>(entries);
   const health = writable<DiagnosticsHealth>({
     persistence: storage && !restored.restorationError ? "ready" : "memory-only",
@@ -1186,10 +1137,14 @@ export function createDiagnostics(deps: { storage?: StorageLike | null; now?: ()
     try {
       storage.setItem(DIAGNOSTIC_STORAGE_KEY, JSON.stringify(entries));
       persistenceBlocked = false;
-      health.update(state => ({ ...state, persistence: "saved", persistenceError: null }));
+      health.update((state) => ({ ...state, persistence: "saved", persistenceError: null }));
     } catch (error) {
       persistenceBlocked = true;
-      health.update(state => ({ ...state, persistence: "memory-only", persistenceError: clampMessage(formatDiagnosticFailure(error)) }));
+      health.update((state) => ({
+        ...state,
+        persistence: "memory-only",
+        persistenceError: clampMessage(formatDiagnosticFailure(error)),
+      }));
     }
   }
 
@@ -1214,13 +1169,12 @@ export function createDiagnostics(deps: { storage?: StorageLike | null; now?: ()
     // Every surface reports backend failures through here. A deferral under
     // load is the spawn gate declining to start git: nothing failed, so it
     // is a warning whichever severity the caller reached for.
-    const severity: DiagnosticSeverity =
-      requested === "error" && isDeferredUnderLoad(message) ? "warning" : requested;
-    if (
-      isHostRuntimeNoise(message, development) ||
-      isSuppressedObserverRecord(severity, safeSource, message, detail)
-    ) {
-      health.update(state => ({ ...state, suppressedRuntimeEvents: Math.min(Number.MAX_SAFE_INTEGER, state.suppressedRuntimeEvents + 1) }));
+    const severity: DiagnosticSeverity = requested === "error" && isDeferredUnderLoad(message) ? "warning" : requested;
+    if (isHostRuntimeNoise(message, development) || isSuppressedObserverRecord(severity, safeSource, message, detail)) {
+      health.update((state) => ({
+        ...state,
+        suppressedRuntimeEvents: Math.min(Number.MAX_SAFE_INTEGER, state.suppressedRuntimeEvents + 1),
+      }));
       return;
     }
     announce({ severity, source: safeSource, message, at: now() });
@@ -1234,7 +1188,8 @@ export function createDiagnostics(deps: { storage?: StorageLike | null; now?: ()
       // Never fold a new occurrence into an entry recorded by a different
       // build: coalescing rewrites the timestamp, so the merged entry would
       // claim the older build produced something it never saw.
-      newest.version === APP_VERSION && newest.buildId === buildId
+      newest.version === APP_VERSION &&
+      newest.buildId === buildId
     ) {
       // Coalesce repeats (error storms) into one entry with a counter. The
       // retained text is the newest occurrence's, because `at` moves to the
@@ -1262,7 +1217,17 @@ export function createDiagnostics(deps: { storage?: StorageLike | null; now?: ()
     nextId += 1;
     const occurredAt = now();
     entries = [
-      { id: nextId, at: occurredAt, firstAt: occurredAt, severity, source: safeSource, message, count: 1, version: APP_VERSION, buildId },
+      {
+        id: nextId,
+        at: occurredAt,
+        firstAt: occurredAt,
+        severity,
+        source: safeSource,
+        message,
+        count: 1,
+        version: APP_VERSION,
+        buildId,
+      },
       ...entries,
     ];
     headKey = key;
@@ -1296,15 +1261,19 @@ export function createDiagnostics(deps: { storage?: StorageLike | null; now?: ()
       nextId = 0;
       headKey = null;
       store.set(entries);
-      health.update(state => ({ ...state, restorationError: null, suppressedRuntimeEvents: 0 }));
+      health.update((state) => ({ ...state, restorationError: null, suppressedRuntimeEvents: 0 }));
       if (storage) {
         try {
           storage.removeItem(DIAGNOSTIC_STORAGE_KEY);
           persistenceBlocked = false;
-          health.update(state => ({ ...state, persistence: "saved", persistenceError: null }));
+          health.update((state) => ({ ...state, persistence: "saved", persistenceError: null }));
         } catch (error) {
           persistenceBlocked = true;
-          health.update(state => ({ ...state, persistence: "memory-only", persistenceError: clampMessage(formatDiagnosticFailure(error)) }));
+          health.update((state) => ({
+            ...state,
+            persistence: "memory-only",
+            persistenceError: clampMessage(formatDiagnosticFailure(error)),
+          }));
         }
       }
     },
@@ -1330,10 +1299,7 @@ setProgrammingErrorSink((source, err) => diagnostics.error(source, err));
  * the common case stays uncluttered and the annotation means something when
  * it appears.
  */
-export function staleBuildNote(
-  entryVersion: string | undefined,
-  runningVersion: string,
-): string {
+export function staleBuildNote(entryVersion: string | undefined, runningVersion: string): string {
   if (entryVersion === runningVersion) return "";
   return entryVersion
     ? ` [recorded by ${entryVersion}, now running ${runningVersion}]`
@@ -1346,12 +1312,18 @@ export function formatDiagnosticReport(
   runningVersion: string = APP_VERSION,
   health?: DiagnosticsHealth,
 ): string {
-  const storageNotes = health ? [
-    diagnosticPersistenceLabel(health),
-    ...(health.persistenceError ? [`Saving unavailable: ${formatDiagnosticFailure(health.persistenceError)}`] : []),
-    ...(health.restorationError ? [`Saved history incomplete: ${formatDiagnosticFailure(health.restorationError)}`] : []),
-    ...(health.suppressedRuntimeEvents ? [`Runtime messages suppressed this session: ${health.suppressedRuntimeEvents}`] : []),
-  ] : [];
+  const storageNotes = health
+    ? [
+        diagnosticPersistenceLabel(health),
+        ...(health.persistenceError ? [`Saving unavailable: ${formatDiagnosticFailure(health.persistenceError)}`] : []),
+        ...(health.restorationError
+          ? [`Saved history incomplete: ${formatDiagnosticFailure(health.restorationError)}`]
+          : []),
+        ...(health.suppressedRuntimeEvents
+          ? [`Runtime messages suppressed this session: ${health.suppressedRuntimeEvents}`]
+          : []),
+      ]
+    : [];
   const occurrences = (severity: DiagnosticSeverity) =>
     entries.reduce((total, entry) => (entry.severity === severity ? total + entry.count : total), 0);
   if (entries.length === 0) {
@@ -1360,8 +1332,7 @@ export function formatDiagnosticReport(
   const blocks = entries.map((entry) => {
     const repeats = entry.count > 1 ? ` x${entry.count}` : "";
     // `x3` on its own would read as three verbatim repeats.
-    const spread =
-      entry.count > 1 && entry.varied ? " [occurrences differed; showing the most recent]" : "";
+    const spread = entry.count > 1 && entry.varied ? " [occurrences differed; showing the most recent]" : "";
     const header = `[${new Date(entry.at).toISOString()}] ${entry.severity.toUpperCase()}${repeats} (${redactDiagnosticText(entry.source)})${spread}${staleBuildNote(entry.version, runningVersion)} [build ${redactDiagnosticText(entry.buildId ?? "unknown")}]`;
     const body = redactDiagnosticText(entry.message)
       .split("\n")
@@ -1381,9 +1352,12 @@ export function formatDiagnosticReport(
 
 export function diagnosticPersistenceLabel(health: DiagnosticsHealth): string {
   switch (health.persistence) {
-    case "saved": return "App diagnostics saved locally";
-    case "ready": return "App diagnostics storage ready";
-    case "memory-only": return "App diagnostics are memory only — may be lost on restart";
+    case "saved":
+      return "App diagnostics saved locally";
+    case "ready":
+      return "App diagnostics storage ready";
+    case "memory-only":
+      return "App diagnostics are memory only — may be lost on restart";
   }
 }
 
@@ -1392,9 +1366,7 @@ export function formatDiagnosticTime(at: number, now: number = Date.now()): stri
   const date = new Date(at);
   const reference = new Date(now);
   const time = date.toLocaleTimeString([], { hour12: false });
-  return date.toDateString() === reference.toDateString()
-    ? time
-    : `${date.toLocaleDateString()} ${time}`;
+  return date.toDateString() === reference.toDateString() ? time : `${date.toLocaleDateString()} ${time}`;
 }
 
 /** "22:01:12 – 22:08:37", or one time when the span is a single instant. */
@@ -1525,8 +1497,7 @@ export function installGlobalDiagnostics(
   sink: Pick<DiagnosticsStore, "error" | "warn">,
   deps: { target?: DiagnosticEventTarget | null; console?: ConsoleLike } = {},
 ): () => void {
-  const target =
-    deps.target !== undefined ? deps.target : typeof window !== "undefined" ? window : null;
+  const target = deps.target !== undefined ? deps.target : typeof window !== "undefined" ? window : null;
   const con = deps.console ?? console;
   const originalError = con.error.bind(con);
   const originalWarn = con.warn.bind(con);

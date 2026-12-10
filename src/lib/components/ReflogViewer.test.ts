@@ -6,10 +6,7 @@ const source = readFileSync(new URL("./ReflogViewer.svelte", import.meta.url), "
 
 describe("ReflogViewer interaction contract", () => {
   it("keeps the entry table inside a scrollable body", () => {
-    const tableBranch = source.slice(
-      source.indexOf("{:else if entries.length === 0}"),
-      source.indexOf("</table>"),
-    );
+    const tableBranch = source.slice(source.indexOf("{:else if entries.length === 0}"), source.indexOf("</table>"));
 
     expect(tableBranch).toContain('class="flex-1 min-h-0 overflow-auto"');
     expect(tableBranch).toContain('<thead class="sticky top-0');
@@ -21,13 +18,13 @@ describe("ReflogViewer interaction contract", () => {
       source.indexOf("{/each}", source.indexOf("{#each shown as entry (entry.selector)}")),
     );
 
-    expect(row).toContain('<button\n                    type="button"');
+    expect(row).toMatch(/<button\s+type="button"/);
     expect(row).toContain("aria-label={`Inspect ${entry.selector}");
     expect(row).toContain("onclick={() => inspectEntry(entry)}");
     expect(row).toContain("focus-visible:ring-accent");
     expect(row).not.toContain('tabindex="0"');
     expect(row).not.toContain("onkeydown=");
-    expect(row).not.toContain('<tr\n                aria-label=');
+    expect(row).not.toContain("<tr\n                aria-label=");
   });
 
   it("leaves branch-here and reset-here to the details pane below", () => {
@@ -75,6 +72,6 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("confirm_dirty: confirmDirty");
     expect(source).toContain("<Checkbox");
     expect(source).toContain("checked={confirmDirty}");
-    expect(source).toContain('onclick={confirmUndo}');
+    expect(source).toContain("onclick={confirmUndo}");
   });
 });

@@ -102,7 +102,9 @@ describe("Settings → Agents", () => {
   it("mounts both panels beside the managed-tool installer", () => {
     // The installer reconnects Manvi after a Manvi install, as the retired
     // Policy pane's compact copy of it did.
-    expect(settings).toMatch(/<ExternalToolsPanel onInstalled=\{\(tool\) => \{ if \(tool === "manvi"\) void harnessStore\.reconnect\(\); \}\} \/>/);
+    expect(settings).toMatch(
+      /<ExternalToolsPanel\s+onInstalled=\{\(tool\) => \{\s*if \(tool === "manvi"\) void harnessStore\.reconnect\(\);\s*\}\}\s*\/>/,
+    );
     expect(settings).toContain("<DevcouncilSuitePanel");
     expect(settings).toContain("<AgentIntegrationPanel");
   });

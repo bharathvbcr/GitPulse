@@ -41,8 +41,10 @@
 </script>
 
 <div data-cue-host="x" class="relative bg-surface" style="width: 400px; height: 120px;">
-  <div bind:this={strip} data-scroller="strip" class="gp-header-scroll flex items-center gap-1" style="height: 40px;"></div>
-  <div bind:this={other} data-scroller="other" class="gp-header-scroll flex items-center gap-1" style="height: 40px;"></div>
+  <div bind:this={strip} data-scroller="strip" class="gp-header-scroll flex items-center gap-1" style="height: 40px;"
+  ></div>
+  <div bind:this={other} data-scroller="other" class="gp-header-scroll flex items-center gap-1" style="height: 40px;"
+  ></div>
   <div bind:this={toolbar} data-scroller="toolbar" class="gp-header-scroll" style="height: 40px;">
     <div data-row class="flex items-center justify-between gap-2 px-3 py-1.5 min-w-max w-full"></div>
   </div>

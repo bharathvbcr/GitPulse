@@ -11,7 +11,10 @@ function withLive(sessions: LiveSession[], items = [worktree()]): InsightsSnapsh
   const base = snapshot({ worktrees: listing(items) });
   return {
     ...base,
-    agents: { ...base.agents, live: { ok: true, sessions: sessions.length, kinds: [], worktrees: [{ path: ALPHA, sessions }] } },
+    agents: {
+      ...base.agents,
+      live: { ok: true, sessions: sessions.length, kinds: [], worktrees: [{ path: ALPHA, sessions }] },
+    },
   };
 }
 
@@ -45,7 +48,13 @@ describe("an agent checkout with nothing of this window in it", () => {
 
   it("starts the dock's default launcher when its layout names no agent GitPulse can launch", () => {
     const plane = project({
-      probes: [probe({ snapshot: snapshot({ worktrees: listing([worktree({ path: LANE, agent_kind: "gitpulse", session_slug: "lane", name: "lane" })]) }) })],
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: listing([worktree({ path: LANE, agent_kind: "gitpulse", session_slug: "lane", name: "lane" })]),
+          }),
+        }),
+      ],
       tasks: null,
     });
     const row = only(plane.rows, (item) => item.origin === "checkout");
@@ -57,12 +66,18 @@ describe("an agent checkout with nothing of this window in it", () => {
   });
 
   it("offers to review uncommitted work, and only when it was counted", () => {
-    const dirty = project({ probes: [probe({ snapshot: snapshot({ worktrees: listing([worktree({ dirty_files: 3 })]) }) })], tasks: null });
+    const dirty = project({
+      probes: [probe({ snapshot: snapshot({ worktrees: listing([worktree({ dirty_files: 3 })]) }) })],
+      tasks: null,
+    });
     const row = only(dirty.rows, (item) => item.origin === "checkout");
     expect(kinds(row)).toEqual(["start", "review", "checkout"]);
     expect(agentRowActions(row, null, "shell")[1].label).toBe("Review 3 changes");
 
-    const unread = project({ probes: [probe({ snapshot: snapshot({ worktrees: listing([worktree({ dirty_files: null })]) }) })], tasks: null });
+    const unread = project({
+      probes: [probe({ snapshot: snapshot({ worktrees: listing([worktree({ dirty_files: null })]) }) })],
+      tasks: null,
+    });
     expect(kinds(only(unread.rows, (item) => item.origin === "checkout"))).toEqual(["start", "checkout"]);
   });
 
@@ -81,7 +96,11 @@ describe("an agent checkout with nothing of this window in it", () => {
 
   it("does not count a process a GitPulse launch accounts for, or a child process", () => {
     const plane = project({
-      probes: [probe({ snapshot: withLive([live(100, { tree: "session:other" }), live(200), live(201, { parent_pid: 200 })]) })],
+      probes: [
+        probe({
+          snapshot: withLive([live(100, { tree: "session:other" }), live(200), live(201, { parent_pid: 200 })]),
+        }),
+      ],
       tasks: null,
     });
     expect(only(plane.rows, (item) => item.origin === "checkout").outsideSessions).toBe(1);
@@ -115,7 +134,11 @@ describe("rows with a terminal or a run keep their moves", () => {
 describe("a child agent process", () => {
   it("offers its parent's terminal and task, named as the parent's", () => {
     const plane = project({
-      probes: [probe({ snapshot: withLive([live(100, { tree: "session:s1" }), live(101, { tree: "session:s1", parent_pid: 100 })]) })],
+      probes: [
+        probe({
+          snapshot: withLive([live(100, { tree: "session:s1" }), live(101, { tree: "session:s1", parent_pid: 100 })]),
+        }),
+      ],
       terminals: [terminal({ key: "t1", sessionId: "s1", cwd: ALPHA, taskRunId: "run-1" })],
       tasks: tasks({ tasks: [task()] }),
     });
@@ -132,7 +155,10 @@ describe("a child agent process", () => {
   });
 
   it("offers nothing of the parent's when the parent has neither terminal nor run", () => {
-    const plane = project({ probes: [probe({ snapshot: withLive([live(100), live(101, { parent_pid: 100 })]) })], tasks: null });
+    const plane = project({
+      probes: [probe({ snapshot: withLive([live(100), live(101, { parent_pid: 100 })]) })],
+      tasks: null,
+    });
     const parent = only(plane.rows, (item) => item.origin === "checkout");
     const child = parent.children[0];
     expect(kinds(child, parent)).toEqual(["checkout"]);

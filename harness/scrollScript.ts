@@ -31,14 +31,19 @@ export const STREAM_LINES = 2;
 export function rng(seed: number): () => number {
   let state = (seed * 2654435761) >>> 0 || 1;
   return () => {
-    state ^= state << 13; state >>>= 0;
+    state ^= state << 13;
+    state >>>= 0;
     state ^= state >>> 17;
-    state ^= state << 5; state >>>= 0;
+    state ^= state << 5;
+    state >>>= 0;
     return state / 0x100000000;
   };
 }
 
-const WORDS = "the terminal keeps scrolling through history while an agent prints diffs and test output and the viewport moves a row at a time".split(" ");
+const WORDS =
+  "the terminal keeps scrolling through history while an agent prints diffs and test output and the viewport moves a row at a time".split(
+    " ",
+  );
 
 /** One row of agent-CLI-shaped output: a few colour runs, some box drawing, an occasional emoji. */
 export function line(next: () => number, index: number): string {
@@ -46,7 +51,10 @@ export function line(next: () => number, index: number): string {
   let width = 0;
   while (width < COLS - 14) {
     const word = WORDS[Math.floor(next() * WORDS.length)];
-    const colour = next() < 0.5 ? `\x1b[38;5;${16 + Math.floor(next() * 216)}m` : `\x1b[38;2;${Math.floor(next() * 255)};${Math.floor(next() * 255)};${Math.floor(next() * 255)}m`;
+    const colour =
+      next() < 0.5
+        ? `\x1b[38;5;${16 + Math.floor(next() * 216)}m`
+        : `\x1b[38;2;${Math.floor(next() * 255)};${Math.floor(next() * 255)};${Math.floor(next() * 255)}m`;
     runs.push(`${colour}${word}\x1b[0m `);
     width += word.length + 1;
   }
@@ -68,12 +76,19 @@ export function gesture(input: Input): Array<[number, number]> {
   let at = 0;
   for (let i = 0; i < finger; i += 1, at += period) events.push([at, -(8 + 40 * Math.sin((Math.PI * i) / finger))]);
   let momentum = 24;
-  while (momentum > 0.5) { events.push([at, -momentum]); momentum *= 0.96; at += period; }
-  return input === "pixel-int" ? events.map(([t, dy]) => [t, Math.round(dy)]) : events.map(([t, dy]) => [t, Math.round(dy * 100) / 100]);
+  while (momentum > 0.5) {
+    events.push([at, -momentum]);
+    momentum *= 0.96;
+    at += period;
+  }
+  return input === "pixel-int"
+    ? events.map(([t, dy]) => [t, Math.round(dy)])
+    : events.map(([t, dy]) => [t, Math.round(dy * 100) / 100]);
 }
 
 /** The stream an agent produces while the person reads history. */
-export const STREAM_CHUNK = (next: () => number, from: number) => Array.from({ length: STREAM_LINES }, (_, i) => line(next, from + i)).join("");
+export const STREAM_CHUNK = (next: () => number, from: number) =>
+  Array.from({ length: STREAM_LINES }, (_, i) => line(next, from + i)).join("");
 
 /** `arms` in the order round `round` runs them: rotated, so each arm leads, and trails, in turn. */
 export function roundOrder<T>(arms: readonly T[], round: number): T[] {
@@ -87,10 +102,21 @@ export function roundOrder<T>(arms: readonly T[], round: number): T[] {
  * renderer, input and output, not four. That also keeps a WebKit page to
  * `3 * rounds` WebGL contexts, under the 16 it allows live (`gpuRenderer.ts`).
  */
-export function armsFor(options: { renderers: Renderer[]; inputs: Input[]; streams: boolean[]; smooths: number[]; sens: number[]; guards: boolean[] }): Arm[] {
+export function armsFor(options: {
+  renderers: Renderer[];
+  inputs: Input[];
+  streams: boolean[];
+  smooths: number[];
+  sens: number[];
+  guards: boolean[];
+}): Arm[] {
   const arms: Arm[] = [];
-  for (const renderer of options.renderers) for (const input of options.inputs) for (const stream of options.streams)
-    for (const smooth of options.smooths) for (const sens of options.sens) for (const guard of options.guards) if (smooth !== 0 || !guard) arms.push({ renderer, input, stream, smooth, sens, guard });
+  for (const renderer of options.renderers)
+    for (const input of options.inputs)
+      for (const stream of options.streams)
+        for (const smooth of options.smooths)
+          for (const sens of options.sens)
+            for (const guard of options.guards)
+              if (smooth !== 0 || !guard) arms.push({ renderer, input, stream, smooth, sens, guard });
   return arms;
 }
-

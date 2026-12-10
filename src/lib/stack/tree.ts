@@ -59,9 +59,7 @@ export interface RestackStep {
 }
 
 /** Index of nodes by branch name, for the walks below. */
-function indexNodes(
-  nodes: readonly StackedBranchNode[],
-): Map<string, StackedBranchNode> {
+function indexNodes(nodes: readonly StackedBranchNode[]): Map<string, StackedBranchNode> {
   return new Map(nodes.map((node) => [node.branch_name, node]));
 }
 
@@ -74,9 +72,7 @@ function indexNodes(
  * one on the strength of this answer. Deriving from the pointer alone means
  * there is nothing to disagree with.
  */
-function childrenByParent(
-  nodes: readonly StackedBranchNode[],
-): Map<string, StackedBranchNode[]> {
+function childrenByParent(nodes: readonly StackedBranchNode[]): Map<string, StackedBranchNode[]> {
   const byName = indexNodes(nodes);
   const children = new Map<string, StackedBranchNode[]>();
   for (const node of nodes) {
@@ -104,9 +100,7 @@ function childrenByParent(
  * backend's own breadcrumb walk guards against separately) terminates here
  * too, and every node is emitted exactly once whatever the edges say.
  */
-export function stackTreeRows(
-  nodes: readonly StackedBranchNode[],
-): StackTreeRow[] {
+export function stackTreeRows(nodes: readonly StackedBranchNode[]): StackTreeRow[] {
   const byName = indexNodes(nodes);
   const children = childrenByParent(nodes);
   const emitted = new Set<string>();
@@ -115,16 +109,12 @@ export function stackTreeRows(
   // A parent named by a child but absent from the payload cannot anchor a
   // subtree, so its children are roots here rather than being dropped.
   const isRoot = (node: StackedBranchNode) =>
-    !node.parent_branch_name ||
-    !byName.has(node.parent_branch_name) ||
-    node.parent_branch_name === node.branch_name;
+    !node.parent_branch_name || !byName.has(node.parent_branch_name) || node.parent_branch_name === node.branch_name;
 
   const walk = (node: StackedBranchNode, depth: number, isLast: boolean) => {
     if (emitted.has(node.branch_name)) return;
     emitted.add(node.branch_name);
-    const kids = (children.get(node.branch_name) ?? []).filter(
-      (child) => !emitted.has(child.branch_name),
-    );
+    const kids = (children.get(node.branch_name) ?? []).filter((child) => !emitted.has(child.branch_name));
     rows.push({ node, depth, isLast, hasChildren: kids.length > 0 });
     kids.forEach((child, i) => walk(child, depth + 1, i === kids.length - 1));
   };
@@ -144,10 +134,7 @@ export function stackTreeRows(
 }
 
 /** Every branch stacked above `branch`, nearest first. */
-export function descendantsOf(
-  nodes: readonly StackedBranchNode[],
-  branch: string,
-): StackedBranchNode[] {
+export function descendantsOf(nodes: readonly StackedBranchNode[], branch: string): StackedBranchNode[] {
   const children = childrenByParent(nodes);
   const seen = new Set<string>([branch]);
   const out: StackedBranchNode[] = [];
@@ -180,21 +167,14 @@ export function descendantsOf(
  * recover it: the fork point has to be read before the first rewrite, which
  * is exactly what the reader was looking at when they pressed the button.
  */
-export function cascadePlan(
-  nodes: readonly StackedBranchNode[],
-  branch: string,
-): RestackStep[] {
+export function cascadePlan(nodes: readonly StackedBranchNode[], branch: string): RestackStep[] {
   const byName = indexNodes(nodes);
   const start = byName.get(branch);
   if (!start?.parent_branch_name) return [];
 
-  const steps: RestackStep[] = [
-    { branch, onto: start.parent_branch_name, forkPoint: null },
-  ];
+  const steps: RestackStep[] = [{ branch, onto: start.parent_branch_name, forkPoint: null }];
   for (const node of descendantsOf(nodes, branch)) {
-    const parent = node.parent_branch_name
-      ? byName.get(node.parent_branch_name)
-      : undefined;
+    const parent = node.parent_branch_name ? byName.get(node.parent_branch_name) : undefined;
     if (!parent) continue;
     steps.push({
       branch: node.branch_name,
@@ -227,10 +207,7 @@ export interface StackBranchFacts {
  * measured it is the same defect as a check that could not run reading as one
  * that passed.
  */
-export function stackBranchFacts(
-  branchName: string,
-  branches: readonly BranchInfo[],
-): StackBranchFacts | null {
+export function stackBranchFacts(branchName: string, branches: readonly BranchInfo[]): StackBranchFacts | null {
   const info = branches.find((b) => !b.is_remote && b.name === branchName);
   if (!info) return null;
   return {

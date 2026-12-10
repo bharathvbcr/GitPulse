@@ -4,7 +4,19 @@ import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import TaskBoard from "../src/lib/components/TaskBoard.svelte";
 
-const panels = ["TaskEditor", "WorkspaceEditor", "AutomaticEnhancements", "AttentionInbox", "TaskManviAssist", "TaskAgentPanel", "TaskHandoffForm", "TaskHandoffSheet", "AgentDecisions", "NativeNotificationSettings", "NativeNotificationBridgeView"];
+const panels = [
+  "TaskEditor",
+  "WorkspaceEditor",
+  "AutomaticEnhancements",
+  "AttentionInbox",
+  "TaskManviAssist",
+  "TaskAgentPanel",
+  "TaskHandoffForm",
+  "TaskHandoffSheet",
+  "AgentDecisions",
+  "NativeNotificationSettings",
+  "NativeNotificationBridgeView",
+];
 const read = (name: string) => readFileSync(new URL(`../src/lib/components/${name}.svelte`, import.meta.url), "utf8");
 
 describe("Tasks material coverage", () => {
@@ -16,7 +28,7 @@ describe("Tasks material coverage", () => {
   });
 
   it("blurs the actual automation popover and sheet headers", () => {
-    expect(read("AutomaticEnhancements")).toContain('class:shadow-float={compact}');
+    expect(read("AutomaticEnhancements")).toContain("class:shadow-float={compact}");
     for (const name of ["TaskEditor", "WorkspaceEditor"]) {
       expect(read(name)).toContain('class="gp-glass shadow-float"');
     }
@@ -24,15 +36,15 @@ describe("Tasks material coverage", () => {
 
   it("keeps the workspace save bar in sheet chrome instead of a sticky overlay", () => {
     const source = read("WorkspaceEditor");
-    const header = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*header\{([^}]*)\}/)?.[1];
-    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\{([^}]*)\}/)?.[1];
+    const header = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*header\s*\{([^}]*)\}/)?.[1];
+    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\s*\{([^}]*)\}/)?.[1];
     expect(header).toBeDefined();
     expect(footer).toBeDefined();
-    expect(header).not.toContain("position:sticky");
-    expect(footer).not.toContain("position:sticky");
+    expect(header).not.toMatch(/position:\s*sticky/);
+    expect(footer).not.toMatch(/position:\s*sticky/);
     expect(footer).not.toMatch(/background(?:-color)?:/);
     expect(source).toContain('class="sheet-body"');
-    expect(source).toMatch(/<\/div>\s*<footer>/);
+    expect(source).toMatch(/<\/div>\s*<footer\b/);
   });
 
   it("opens native notification review on the shared glass card, not an opaque plate", () => {
@@ -44,9 +56,9 @@ describe("Tasks material coverage", () => {
 
   it("keeps the task save bar in sheet chrome instead of an opaque sticky overlay", () => {
     const source = read("TaskEditor");
-    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\{([^}]*)\}/)?.[1];
+    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\s*\{([^}]*)\}/)?.[1];
     expect(footer).toBeDefined();
-    expect(footer).not.toContain("position:sticky");
+    expect(footer).not.toMatch(/position:\s*sticky/);
     expect(footer).not.toMatch(/background(?:-color)?:/);
     expect(source).toContain('form="task-editor-form-{id}"');
     expect(source).toMatch(/<TaskAgentPanel[\s\S]*?<\/div>\s*\{\/if\}\s*<\/div>\s*<footer>/);
@@ -60,6 +72,8 @@ describe("Tasks material coverage", () => {
       expect(body).toContain('aria-pressed="true"');
       expect(body).toContain('aria-hidden="true"');
       expect(read("TaskBoard")).toContain("crossfade(liquidSelection())");
-    } finally { vi.unstubAllGlobals(); }
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

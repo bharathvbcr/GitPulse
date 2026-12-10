@@ -11,11 +11,7 @@
   import Checkbox from "./Checkbox.svelte";
   import { invoke } from "../ipc/invoke";
   import type { TuningAdvice, TuningChange, TuningScope } from "../storage/types";
-  import {
-    createTuningApplyFlow,
-    offersTuning,
-    type TuningApplyStep,
-  } from "../health/tuningApply";
+  import { createTuningApplyFlow, offersTuning, type TuningApplyStep } from "../health/tuningApply";
 
   let {
     advice,
@@ -40,9 +36,7 @@
 
   // Everything offered is selected until the person unticks it.
   let unticked = $state<TuningChange[]>([]);
-  let selected = $derived(
-    (advice?.offers ?? []).map((o) => o.change).filter((change) => !unticked.includes(change)),
-  );
+  let selected = $derived((advice?.offers ?? []).map((o) => o.change).filter((change) => !unticked.includes(change)));
   let offered = $derived(offersTuning(advice));
   let warnings = $derived(advice?.warnings ?? []);
 
@@ -53,9 +47,7 @@
   };
 
   function toggle(change: TuningChange) {
-    unticked = unticked.includes(change)
-      ? unticked.filter((c) => c !== change)
-      : [...unticked, change];
+    unticked = unticked.includes(change) ? unticked.filter((c) => c !== change) : [...unticked, change];
   }
 
   // A panel mounted while an apply is running shows it and can stop it; this
@@ -105,8 +97,8 @@
       {/if}
     {:else if current.phase === "confirming"}
       <p class="text-meta text-textMuted">
-        These commands run in this repository. Nothing else is written, and each can be undone
-        with the command shown under it. Stops after {current.plan.timeout_secs} s.
+        These commands run in this repository. Nothing else is written, and each can be undone with the command shown
+        under it. Stops after {current.plan.timeout_secs} s.
       </p>
       <ol class="space-y-2">
         {#each current.plan.steps as step (step.change)}
@@ -116,9 +108,8 @@
                 Skipped: {step.skipped}.
               </p>
             {:else}
-              <code
-                class="block select-all font-mono text-meta text-textPrimary"
-                data-testid="tuning-step-argv">{step.argv.join(" ")}</code
+              <code class="block select-all font-mono text-meta text-textPrimary" data-testid="tuning-step-argv"
+                >{step.argv.join(" ")}</code
               >
               <ul class="text-meta text-textMuted">
                 {#each step.writes as write}
@@ -132,9 +123,8 @@
               {/each}
               <p class="text-meta text-textMuted">Undo:</p>
               {#each step.undo as undo}
-                <code
-                  class="block select-all font-mono text-meta text-textPrimary"
-                  data-testid="tuning-step-undo">{undo.join(" ")}</code
+                <code class="block select-all font-mono text-meta text-textPrimary" data-testid="tuning-step-undo"
+                  >{undo.join(" ")}</code
                 >
               {/each}
               {#if step.undo_note}
@@ -183,36 +173,24 @@
       </button>
     {:else if current.phase === "done"}
       <p class="text-meta text-textSecondary" role="status" data-testid="tuning-apply-result">
-        {#if current.outcome.cancelled}Stopped.{:else if current.outcome.joined}Joined an apply
-          already running here.{:else}Finished in {current.outcome.elapsed_ms} ms.{/if}
+        {#if current.outcome.cancelled}Stopped.{:else if current.outcome.joined}Joined an apply already running here.{:else}Finished
+          in {current.outcome.elapsed_ms} ms.{/if}
       </p>
       <ul class="text-meta text-textMuted">
         {#each current.outcome.results as result}
           <li data-testid="tuning-result" data-status={result.status}>
-            {result.status.replace("_", " ")}: {result.argv.length > 0 ? result.argv.join(" ") : result.change}{result.detail ? ` (${result.detail})` : ""}
+            {result.status.replace("_", " ")}: {result.argv.length > 0
+              ? result.argv.join(" ")
+              : result.change}{result.detail ? ` (${result.detail})` : ""}
           </li>
         {/each}
       </ul>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => flow.dismiss()}
-      >
-        Dismiss
-      </button>
+      <button type="button" class="gp-btn" data-size="sm" onclick={() => flow.dismiss()}> Dismiss </button>
     {:else}
       <p class="text-meta text-danger" role="alert" data-testid="tuning-apply-error">
         {current.message}
       </p>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => flow.dismiss()}
-      >
-        Dismiss
-      </button>
+      <button type="button" class="gp-btn" data-size="sm" onclick={() => flow.dismiss()}> Dismiss </button>
     {/if}
   </div>
 {/if}

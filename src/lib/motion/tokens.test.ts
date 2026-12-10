@@ -1,11 +1,6 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  BACKDROP_IN_MS,
-  BACKDROP_OUT_MS,
-  CARD_IN_MS,
-  CARD_OUT_MS,
-} from "../ui/transitions";
+import { BACKDROP_IN_MS, BACKDROP_OUT_MS, CARD_IN_MS, CARD_OUT_MS } from "../ui/transitions";
 import { setReduceMotionOverride, type MediaMatch } from "./easing";
 import { BAKED_SPRINGS } from "./springs.generated";
 import {
@@ -135,10 +130,7 @@ describe("cssVariables", () => {
   const names = declarations.map((line) => /^(--[a-z-]+):/.exec(line)?.[1]);
 
   it("defines every token name exactly once", () => {
-    const expected = [
-      ...DURATION_TOKENS.map(durationVariable),
-      ...EASING_TOKENS.map(easingVariable),
-    ];
+    const expected = [...DURATION_TOKENS.map(durationVariable), ...EASING_TOKENS.map(easingVariable)];
     expect(names.every((name) => name !== undefined)).toBe(true);
     expect([...names].sort()).toEqual([...expected].sort());
     expect(new Set(names).size).toBe(names.length);
@@ -162,9 +154,12 @@ describe("cssVariables", () => {
     const overrides = cssSpringOverrides();
     expect(overrides.startsWith("@supports (transition-timing-function: linear(0, 1)) {")).toBe(true);
     const defined = [...overrides.matchAll(/^\s+(--gp-[a-z-]+):\s*(.+);$/gm)];
-    expect(defined.map((m) => m[1]).sort()).toEqual(
-      ["--gp-ease-effect", "--gp-ease-spatial", "--gp-ease-spatial-fast", "--gp-ease-spatial-slow"],
-    );
+    expect(defined.map((m) => m[1]).sort()).toEqual([
+      "--gp-ease-effect",
+      "--gp-ease-spatial",
+      "--gp-ease-spatial-fast",
+      "--gp-ease-spatial-slow",
+    ]);
     for (const m of defined) expect(m[2]).toMatch(/^linear\(/);
     expect(overrides).not.toContain("--gp-dur-");
     expect(overrides).not.toContain("--gp-ease-exit");

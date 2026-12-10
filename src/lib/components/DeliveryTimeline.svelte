@@ -216,7 +216,8 @@
         {@const width = barWidthPct(ms, longest)}
         {@const name = glanceName(row)}
         {@const tip = glanceTitle(row)}
-        {@const tileClass = "flex flex-col gap-1 min-w-0 p-1.5 rounded-lg border border-edgeSoft bg-surfaceHover/40 text-left"}
+        {@const tileClass =
+          "flex flex-col gap-1 min-w-0 p-1.5 rounded-lg border border-edgeSoft bg-surfaceHover/40 text-left"}
         {#snippet glanceBody()}
           <div class="flex items-center gap-1 min-w-0">
             <span class="size-1.5 rounded-full shrink-0 {barClass(row.phase)}" aria-hidden="true"></span>
@@ -231,10 +232,7 @@
           </div>
           <span class="h-1 rounded-full bg-border/40 overflow-hidden min-w-0">
             {#if width !== null}
-              <span
-                class="block h-full {barClass(row.phase)}"
-                style="width: {width}%"
-                data-delivery-bar={row.phase}
+              <span class="block h-full {barClass(row.phase)}" style="width: {width}%" data-delivery-bar={row.phase}
               ></span>
             {/if}
           </span>

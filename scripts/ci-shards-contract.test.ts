@@ -35,7 +35,8 @@ export function shardProblems(ci: string, nextest: string): string[] {
   const problems: string[] = [];
   const complete = jobText(ci, "rust-test-complete");
   if (!complete) problems.push("ci.yml has no `rust-test-complete` job");
-  if (jobText(ci, "rust-test")) problems.push("ci.yml still defines an unsharded `rust-test` job alongside the sharded OS jobs");
+  if (jobText(ci, "rust-test"))
+    problems.push("ci.yml still defines an unsharded `rust-test` job alongside the sharded OS jobs");
 
   const allRuns = ci.split("\n").filter((line) => /\bcargo nextest run\b/.test(line));
   if (allRuns.length !== SHARDED_OSES.length) {
@@ -51,41 +52,72 @@ export function shardProblems(ci: string, nextest: string): string[] {
     if (!extras) problems.push(`ci.yml has no \`${extrasId}\` job`);
 
     const runs = shards.split("\n").filter((line) => /\bcargo nextest run\b/.test(line));
-    if (runs.length !== 1) problems.push(`${shardsId}: expected exactly one \`cargo nextest run\` line, found ${runs.length}`);
+    if (runs.length !== 1)
+      problems.push(`${shardsId}: expected exactly one \`cargo nextest run\` line, found ${runs.length}`);
     const run = runs[0] ?? "";
     const denominator = /--partition hash:\$\{\{ matrix\.shard \}\}\/(\d+)/.exec(run)?.[1];
-    if (!denominator) problems.push(`${shardsId}: the nextest run is not \`--partition hash:\${{ matrix.shard }}/N\`, so one job would run the whole suite`);
-    if (!/--profile ci\b/.test(run)) problems.push(`${shardsId}: the nextest run does not use \`--profile ci\`, which is what keeps a shard serial`);
+    if (!denominator)
+      problems.push(
+        `${shardsId}: the nextest run is not \`--partition hash:\${{ matrix.shard }}/N\`, so one job would run the whole suite`,
+      );
+    if (!/--profile ci\b/.test(run))
+      problems.push(`${shardsId}: the nextest run does not use \`--profile ci\`, which is what keeps a shard serial`);
     if (!run.includes("--no-fail-fast")) problems.push(`${shardsId}: the nextest run can stop at its first failure`);
 
     // The matrix axis: a plain list, so the release-gate rule can read it.
     const axis = /\n\s+shard: \[([^\]]*)\]/.exec(shards)?.[1];
-    const listed = (axis ?? "").split(",").map((v) => Number(v.trim())).filter((n) => Number.isInteger(n)).sort((a, b) => a - b);
+    const listed = (axis ?? "")
+      .split(",")
+      .map((v) => Number(v.trim()))
+      .filter((n) => Number.isInteger(n))
+      .sort((a, b) => a - b);
     const count = Number(denominator);
-    if (axis === undefined || !denominator || listed.join(",") !== Array.from({ length: count }, (_, i) => i + 1).join(",")) {
+    if (
+      axis === undefined ||
+      !denominator ||
+      listed.join(",") !== Array.from({ length: count }, (_, i) => i + 1).join(",")
+    ) {
       problems.push(`${shardsId}: the shard axis [${listed}] is not exactly 1..${denominator ?? "N"}`);
     }
 
     // Every other spelling of the count.
-    const named = new RegExp(`name: Rust Tests \\(${label}, shard \\$\\{\\{ matrix\\.shard \\}\\}\\/(\\d+)\\)`).exec(shards)?.[1];
+    const named = new RegExp(`name: Rust Tests \\(${label}, shard \\$\\{\\{ matrix\\.shard \\}\\}\\/(\\d+)\\)`).exec(
+      shards,
+    )?.[1];
     if (named !== denominator) problems.push(`${shardsId}: the job name says /${named}, the partition /${denominator}`);
-    const check = complete.split("\n").find((line) => line.includes("scripts/check-shard-coverage.mjs") && line.includes(`list-${key}/nextest-list.json`)) ?? "";
+    const check =
+      complete
+        .split("\n")
+        .find(
+          (line) => line.includes("scripts/check-shard-coverage.mjs") && line.includes(`list-${key}/nextest-list.json`),
+        ) ?? "";
     if (!check) problems.push(`rust-test-complete: no step runs scripts/check-shard-coverage.mjs for ${key}`);
     const checked = /--shards (\d+)/.exec(check)?.[1];
-    if (checked !== denominator) problems.push(`${shardsId}: the completeness check expects ${checked} shards, the partition has ${denominator}`);
+    if (checked !== denominator)
+      problems.push(`${shardsId}: the completeness check expects ${checked} shards, the partition has ${denominator}`);
     const reportRe = new RegExp(`junit-${key}-shard-(\\d+)\\/junit\\.xml`, "g");
     const reports = [...check.matchAll(reportRe)].map((m) => Number(m[1])).sort((a, b) => a - b);
-    if (reports.join(",") !== listed.join(",")) problems.push(`${shardsId}: the completeness check reads reports [${reports}], the matrix runs shards [${listed}]`);
+    if (reports.join(",") !== listed.join(","))
+      problems.push(
+        `${shardsId}: the completeness check reads reports [${reports}], the matrix runs shards [${listed}]`,
+      );
     const uploadRe = new RegExp(`name: junit-${key}-shard-\\$\\{\\{ matrix\\.shard \\}\\}`, "g");
-    if ((shards.match(uploadRe) ?? []).length !== 1) problems.push(`${shardsId}: the shards do not each upload a \`junit-${key}-shard-<n>\` report`);
+    if ((shards.match(uploadRe) ?? []).length !== 1)
+      problems.push(`${shardsId}: the shards do not each upload a \`junit-${key}-shard-<n>\` report`);
 
     // The completeness job waits for every job that feeds it.
-    if (!new RegExp(`needs: \\[[^\\]]*\\b${shardsId}\\b[^\\]]*\\]`).test(complete) || !new RegExp(`needs: \\[[^\\]]*\\b${extrasId}\\b[^\\]]*\\]`).test(complete)) {
+    if (
+      !new RegExp(`needs: \\[[^\\]]*\\b${shardsId}\\b[^\\]]*\\]`).test(complete) ||
+      !new RegExp(`needs: \\[[^\\]]*\\b${extrasId}\\b[^\\]]*\\]`).test(complete)
+    ) {
       problems.push(`rust-test-complete does not need both ${shardsId} and ${extrasId}`);
     }
-    if (!extras.includes(`name: nextest-list-${key}`)) problems.push(`${extrasId} does not upload the suite list \`nextest-list-${key}\``);
-    if (!complete.includes(`name: nextest-list-${key}`)) problems.push(`rust-test-complete does not download \`nextest-list-${key}\``);
-    if (!/shell: bash\n\s+run: cargo nextest list /.test(extras)) problems.push(`${extrasId} does not write nextest-list.json through bash (UTF-8)`);
+    if (!extras.includes(`name: nextest-list-${key}`))
+      problems.push(`${extrasId} does not upload the suite list \`nextest-list-${key}\``);
+    if (!complete.includes(`name: nextest-list-${key}`))
+      problems.push(`rust-test-complete does not download \`nextest-list-${key}\``);
+    if (!/shell: bash\n\s+run: cargo nextest list /.test(extras))
+      problems.push(`${extrasId} does not write nextest-list.json through bash (UTF-8)`);
 
     // nextest pinned in both jobs for this OS.
     if (!/tool: cargo-nextest@\d+\.\d+\.\d+/.test(shards) || !/tool: cargo-nextest@\d+\.\d+\.\d+/.test(extras)) {
@@ -94,10 +126,13 @@ export function shardProblems(ci: string, nextest: string): string[] {
   }
 
   // The completeness job never skips on its own: a skipped job reads as a pass to release-state.mjs.
-  if (/^    if:/m.test(complete)) problems.push("rust-test-complete has a job-level `if`, which can skip it and leave the run green");
+  if (/^    if:/m.test(complete))
+    problems.push("rust-test-complete has a job-level `if`, which can skip it and leave the run green");
 
   // A `--no-run` line only builds, so it has no test threads to bound.
-  for (const line of ci.split("\n").filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l) && !/--no-run\b/.test(l))) {
+  for (const line of ci
+    .split("\n")
+    .filter((l) => /\bcargo test --manifest-path src-tauri\/Cargo\.toml --locked/.test(l) && !/--no-run\b/.test(l))) {
     if (!line.includes("--test-threads=1")) problems.push("a `cargo test` gate line lost `--test-threads=1`");
   }
 
@@ -106,28 +141,45 @@ export function shardProblems(ci: string, nextest: string): string[] {
   const macBuild = jobText(ci, "rust-build-macos");
   const macShards = jobText(ci, "rust-test-macos");
   if (!macBuild) problems.push("ci.yml has no `rust-build-macos` job to build the macOS suite once");
-  const preBuild = macBuild.search(/\n\s+run: cargo test --manifest-path src-tauri\/Cargo\.toml --locked --lib --no-run\n/);
-  const archive = macBuild.search(/\n\s+run: cargo nextest archive --manifest-path src-tauri\/Cargo\.toml --locked --archive-file nextest-archive-macos\.tar\.zst\n/);
+  const preBuild = macBuild.search(
+    /\n\s+run: cargo test --manifest-path src-tauri\/Cargo\.toml --locked --lib --no-run\n/,
+  );
+  const archive = macBuild.search(
+    /\n\s+run: cargo nextest archive --manifest-path src-tauri\/Cargo\.toml --locked --archive-file nextest-archive-macos\.tar\.zst\n/,
+  );
   if (archive < 0) problems.push("rust-build-macos: no step packs the suite into nextest-archive-macos.tar.zst");
   if (preBuild < 0 || (archive >= 0 && preBuild > archive)) {
-    problems.push("rust-build-macos: no step builds the library's unit tests before the archive, which then builds the lib and its test harness side by side");
+    problems.push(
+      "rust-build-macos: no step builds the library's unit tests before the archive, which then builds the lib and its test harness side by side",
+    );
   }
-  if (!/name: nextest-archive-macos\n\s+path: nextest-archive-macos\.tar\.zst\n\s+if-no-files-found: error/.test(macBuild)) {
+  if (
+    !/name: nextest-archive-macos\n\s+path: nextest-archive-macos\.tar\.zst\n\s+if-no-files-found: error/.test(macBuild)
+  ) {
     problems.push("rust-build-macos: does not upload nextest-archive-macos, failing when there is nothing to upload");
   }
-  if (!/\n    needs: rust-build-macos\n/.test(macShards)) problems.push("rust-test-macos: does not need rust-build-macos, so a shard can start before the suite is built");
-  if (!/name: nextest-archive-macos\n/.test(macShards)) problems.push("rust-test-macos: does not download nextest-archive-macos");
+  if (!/\n    needs: rust-build-macos\n/.test(macShards))
+    problems.push("rust-test-macos: does not need rust-build-macos, so a shard can start before the suite is built");
+  if (!/name: nextest-archive-macos\n/.test(macShards))
+    problems.push("rust-test-macos: does not download nextest-archive-macos");
   const macRunLine = macShards.split("\n").find((line) => /\bcargo nextest run\b/.test(line)) ?? "";
   if (!/--archive-file nextest-archive-macos\.tar\.zst --extract-to src-tauri\b/.test(macRunLine)) {
-    problems.push("rust-test-macos: the nextest run does not run the archive extracted at src-tauri/target, where its compile-time binary paths point");
+    problems.push(
+      "rust-test-macos: the nextest run does not run the archive extracted at src-tauri/target, where its compile-time binary paths point",
+    );
   }
-  if (/Swatinem\/rust-cache|\bcargo (test|build)\b/.test(macShards)) problems.push("rust-test-macos: a shard builds or restores a Rust cache, though it runs a prebuilt suite");
+  if (/Swatinem\/rust-cache|\bcargo (test|build)\b/.test(macShards))
+    problems.push("rust-test-macos: a shard builds or restores a Rust cache, though it runs a prebuilt suite");
   // The build job is the one macOS job still building the whole suite; it keeps room past
   // the shards' 120 minutes in case a slow runner slows the stepwise build too.
   const buildLimit = Number(/\n    timeout-minutes: (\d+)\n/.exec(macBuild)?.[1]);
-  if (!(buildLimit > 120)) problems.push(`rust-build-macos: timeout-minutes is ${buildLimit}, no more than the 120 the one-shot shard builds ran out of`);
+  if (!(buildLimit > 120))
+    problems.push(
+      `rust-build-macos: timeout-minutes is ${buildLimit}, no more than the 120 the one-shot shard builds ran out of`,
+    );
   const pin = (text: string) => /tool: cargo-nextest@(\d+\.\d+\.\d+)/.exec(text)?.[1];
-  if (!pin(macBuild) || pin(macBuild) !== pin(macShards)) problems.push("rust-build-macos and rust-test-macos pin different cargo-nextest versions");
+  if (!pin(macBuild) || pin(macBuild) !== pin(macShards))
+    problems.push("rust-build-macos and rust-test-macos pin different cargo-nextest versions");
 
   // An archive carries test binaries and OUT_DIRs, never the source tree. What
   // tauri-build writes into src-tauri/gen (the ACL manifest tests/acl_contract.rs
@@ -136,26 +188,36 @@ export function shardProblems(ci: string, nextest: string): string[] {
   // in 0.2.0-beta.2's first run, and one that skipped them would be worse.
   const guard = macBuild.search(/\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json\b/);
   const pack = macBuild.search(/\n\s+tar -cf tauri-gen-macos\.tar -C src-tauri gen\n/);
-  if (guard < 0) problems.push("rust-build-macos: nothing fails the build when src-tauri/gen/schemas/acl-manifests.json was not generated");
+  if (guard < 0)
+    problems.push(
+      "rust-build-macos: nothing fails the build when src-tauri/gen/schemas/acl-manifests.json was not generated",
+    );
   if (pack < 0) problems.push("rust-build-macos: does not pack src-tauri/gen into tauri-gen-macos.tar for the shards");
   if (guard >= 0 && pack >= 0 && (guard > pack || (archive >= 0 && guard < archive))) {
-    problems.push("rust-build-macos: the generated-manifest check must run after the archive build and before the pack");
+    problems.push(
+      "rust-build-macos: the generated-manifest check must run after the archive build and before the pack",
+    );
   }
   if (!/name: tauri-gen-macos\n\s+path: tauri-gen-macos\.tar\n\s+if-no-files-found: error/.test(macBuild)) {
     problems.push("rust-build-macos: does not upload tauri-gen-macos, failing when there is nothing to upload");
   }
-  const restore = macShards.search(/\n\s+tar -xf tauri-gen-macos\.tar -C src-tauri\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json\b/);
+  const restore = macShards.search(
+    /\n\s+tar -xf tauri-gen-macos\.tar -C src-tauri\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json\b/,
+  );
   const fetchGen = macShards.search(/name: tauri-gen-macos\n/);
   const runAt = macShards.search(/\n\s+run: cargo nextest run /);
   if (fetchGen < 0) problems.push("rust-test-macos: does not download tauri-gen-macos");
   if (restore < 0 || restore < fetchGen || (runAt >= 0 && restore > runAt)) {
-    problems.push("rust-test-macos: does not restore src-tauri/gen from tauri-gen-macos and check the ACL manifest before the tests run");
+    problems.push(
+      "rust-test-macos: does not restore src-tauri/gen from tauri-gen-macos and check the ACL manifest before the tests run",
+    );
   }
 
   const profile = /\n\[profile\.ci\]\n([^[]*)/.exec(nextest)?.[1] ?? "";
   if (!/^test-threads\s*=\s*1\s*$/m.test(profile)) problems.push("[profile.ci] is not `test-threads = 1`");
   if (!/^fail-fast\s*=\s*false\s*$/m.test(profile)) problems.push("[profile.ci] does not run past a failure");
-  if (!/\[profile\.ci\.junit\]\s*\npath = "junit\.xml"/.test(nextest)) problems.push("[profile.ci.junit] does not write junit.xml, which the shards upload");
+  if (!/\[profile\.ci\.junit\]\s*\npath = "junit\.xml"/.test(nextest))
+    problems.push("[profile.ci.junit] does not write junit.xml, which the shards upload");
   return problems;
 }
 
@@ -194,17 +256,25 @@ export function archiveRuntimeProblems(
   for (const { path, text } of sources) {
     if (/Command::new\(\s*(?:"cargo"|env!\("CARGO"\)|std::env::var(?:_os)?\("CARGO"\))/.test(text)) {
       if (path in cargoAllowed) allowedUsed.add(path);
-      else problems.push(`${path}: a test starts cargo, which compiles on an archive shard; take the binary from env!("CARGO_BIN_EXE_<name>") in an integration test`);
+      else
+        problems.push(
+          `${path}: a test starts cargo, which compiles on an archive shard; take the binary from env!("CARGO_BIN_EXE_<name>") in an integration test`,
+        );
     }
-    const reads = text.matchAll(/concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*"\/?([^"]*)"|env!\("CARGO_MANIFEST_DIR"\)\)?\s*\.join\(\s*"([^"]*)"\)/g);
+    const reads = text.matchAll(
+      /concat!\(\s*env!\("CARGO_MANIFEST_DIR"\)\s*,\s*"\/?([^"]*)"|env!\("CARGO_MANIFEST_DIR"\)\)?\s*\.join\(\s*"([^"]*)"\)/g,
+    );
     for (const read of reads) {
       const first = (read[1] ?? read[2] ?? "").split("/")[0];
       if (first === "" || first === ".." || isTracked(first) || packed.includes(first)) continue;
-      problems.push(`${path}: reads src-tauri/${first}, which git does not track and rust-build-macos does not pack for the shards`);
+      problems.push(
+        `${path}: reads src-tauri/${first}, which git does not track and rust-build-macos does not pack for the shards`,
+      );
     }
   }
   for (const path of Object.keys(cargoAllowed)) {
-    if (!allowedUsed.has(path)) problems.push(`stale ARCHIVE_CARGO_ALLOWED entry: ${path} no longer starts cargo; remove it`);
+    if (!allowedUsed.has(path))
+      problems.push(`stale ARCHIVE_CARGO_ALLOWED entry: ${path} no longer starts cargo; remove it`);
   }
   return problems;
 }
@@ -225,13 +295,20 @@ function expectedPushJobNames(yamlText: string): string[] {
   for (const [jobId, job] of jobs) {
     if (!(job instanceof Map)) continue;
     const jobIf = job.get("if");
-    if (jobIf && !Array.isArray(jobIf) && !(jobIf instanceof Map) && jobIf.kind === "scalar" && jobIf.value.includes("workflow_dispatch")) {
+    if (
+      jobIf &&
+      !Array.isArray(jobIf) &&
+      !(jobIf instanceof Map) &&
+      jobIf.kind === "scalar" &&
+      jobIf.value.includes("workflow_dispatch")
+    ) {
       continue;
     }
     const nameNode = job.get("name");
-    const template = nameNode && !Array.isArray(nameNode) && !(nameNode instanceof Map) && nameNode.kind === "scalar"
-      ? nameNode.value
-      : jobId;
+    const template =
+      nameNode && !Array.isArray(nameNode) && !(nameNode instanceof Map) && nameNode.kind === "scalar"
+        ? nameNode.value
+        : jobId;
     const strategy = job.get("strategy");
     const matrix = strategy instanceof Map ? strategy.get("matrix") : undefined;
     let combos: Record<string, string>[] = [{}];
@@ -239,7 +316,9 @@ function expectedPushJobNames(yamlText: string): string[] {
       for (const [axis, axisNode] of matrix) {
         let values: string[] = [];
         if (Array.isArray(axisNode)) {
-          values = axisNode.flatMap((item) => (!Array.isArray(item) && !(item instanceof Map) && item.kind === "scalar" ? [item.value] : []));
+          values = axisNode.flatMap((item) =>
+            !Array.isArray(item) && !(item instanceof Map) && item.kind === "scalar" ? [item.value] : [],
+          );
         } else if (!(axisNode instanceof Map) && axisNode.kind === "flow" && axisNode.items) {
           values = axisNode.items;
         }
@@ -267,12 +346,18 @@ describe("ci shards contract", () => {
 
   it("runs nothing in the macOS archive that compiles or reads an unpacked build output on a shard", () => {
     const root = new URL("../", import.meta.url);
-    const tracked = execFileSync("git", ["ls-files", "src-tauri"], { cwd: root, encoding: "utf8" }).split("\n").filter(Boolean);
+    const tracked = execFileSync("git", ["ls-files", "src-tauri"], { cwd: root, encoding: "utf8" })
+      .split("\n")
+      .filter(Boolean);
     const sources = tracked
       .filter((path) => /^src-tauri\/(src|tests)\/.*\.rs$/.test(path))
       .map((path) => ({ path, text: read(path) }));
     expect(sources.length, "the scan found the src-tauri sources").toBeGreaterThan(500);
-    const packed = /\n\s+tar -cf tauri-gen-macos\.tar -C src-tauri ([^\n]+)/.exec(jobText(ci, "rust-build-macos"))?.[1]?.trim().split(/\s+/) ?? [];
+    const packed =
+      /\n\s+tar -cf tauri-gen-macos\.tar -C src-tauri ([^\n]+)/
+        .exec(jobText(ci, "rust-build-macos"))?.[1]
+        ?.trim()
+        .split(/\s+/) ?? [];
     expect(archiveRuntimeProblems(sources, new Set(tracked), packed)).toEqual([]);
   });
 
@@ -287,7 +372,8 @@ describe("ci shards contract", () => {
       expect(mutated, `the mutation ${String(from)} matched nothing`).not.toBe(ci);
       return shardProblems(mutated, nextest);
     };
-    const has = (problems: string[], text: string) => expect(problems).toEqual(expect.arrayContaining([expect.stringContaining(text)]));
+    const has = (problems: string[], text: string) =>
+      expect(problems).toEqual(expect.arrayContaining([expect.stringContaining(text)]));
 
     it("an axis shorter than the denominator", () => {
       has(broken("shard: [1, 2, 3]", "shard: [1, 2]"), "not exactly 1..3");
@@ -306,13 +392,22 @@ describe("ci shards contract", () => {
       has(broken(/ --partition hash:\$\{\{ matrix\.shard \}\}\/4/, ""), "whole suite");
     });
     it("a completeness job that can skip itself", () => {
-      has(broken("  rust-test-complete:\n    name:", "  rust-test-complete:\n    if: ${{ !cancelled() }}\n    name:"), "job-level `if`");
+      has(
+        broken("  rust-test-complete:\n    name:", "  rust-test-complete:\n    if: ${{ !cancelled() }}\n    name:"),
+        "job-level `if`",
+      );
     });
     it("a completeness job that no longer waits for one OS's extras", () => {
-      has(broken(", rust-test-windows-extras", ""), "does not need both rust-test-windows and rust-test-windows-extras");
+      has(
+        broken(", rust-test-windows-extras", ""),
+        "does not need both rust-test-windows and rust-test-windows-extras",
+      );
     });
     it("a macOS build that builds the lib and its test harness together", () => {
-      has(broken(/\n      - name: Build the library's unit tests first\n        run: [^\n]*\n/, "\n"), "no step builds the library's unit tests");
+      has(
+        broken(/\n      - name: Build the library's unit tests first\n        run: [^\n]*\n/, "\n"),
+        "no step builds the library's unit tests",
+      );
     });
     it("a pre-build that runs tests instead of only building", () => {
       has(broken("--locked --lib --no-run", "--locked --lib"), "lost `--test-threads=1`");
@@ -321,7 +416,13 @@ describe("ci shards contract", () => {
       has(broken("    needs: rust-build-macos\n", ""), "does not need rust-build-macos");
     });
     it("a macOS shard that builds its own suite again", () => {
-      has(broken("--archive-file nextest-archive-macos.tar.zst --extract-to src-tauri --extract-overwrite ", "--manifest-path src-tauri/Cargo.toml --locked "), "does not run the archive");
+      has(
+        broken(
+          "--archive-file nextest-archive-macos.tar.zst --extract-to src-tauri --extract-overwrite ",
+          "--manifest-path src-tauri/Cargo.toml --locked ",
+        ),
+        "does not run the archive",
+      );
     });
     it("a macOS archive extracted away from where its binary paths point", () => {
       has(broken("--extract-to src-tauri ", ""), "extracted at src-tauri/target");
@@ -330,26 +431,46 @@ describe("ci shards contract", () => {
       has(broken("    timeout-minutes: 180\n", "    timeout-minutes: 120\n"), "no more than the 120");
     });
     it("a macOS build whose archive is never uploaded", () => {
-      has(broken("          name: nextest-archive-macos\n          path:", "          name: nextest-archive\n          path:"), "does not upload nextest-archive-macos");
+      has(
+        broken(
+          "          name: nextest-archive-macos\n          path:",
+          "          name: nextest-archive\n          path:",
+        ),
+        "does not upload nextest-archive-macos",
+      );
     });
     it("a macOS build that packs no generated manifest, or packs one it never checked", () => {
       has(broken(/\n\s+test -s src-tauri\/gen\/schemas\/acl-manifests\.json[^\n]*/, ""), "nothing fails the build");
       has(broken("tar -cf tauri-gen-macos.tar -C src-tauri gen\n", "true\n"), "does not pack src-tauri/gen");
-      has(broken("          name: tauri-gen-macos\n          path:", "          name: tauri-gen\n          path:"), "does not upload tauri-gen-macos");
+      has(
+        broken("          name: tauri-gen-macos\n          path:", "          name: tauri-gen\n          path:"),
+        "does not upload tauri-gen-macos",
+      );
     });
     it("a macOS shard that runs without the generated manifest", () => {
       has(broken("tar -xf tauri-gen-macos.tar -C src-tauri\n", ""), "does not restore src-tauri/gen");
     });
     it("a test that starts cargo, or reads a build output nobody packs", () => {
       const tracked = new Set(["src-tauri/src/lib.rs", "src-tauri/capabilities/default.json"]);
-      const cargo = { path: "src-tauri/src/x.rs", text: 'let out = std::process::Command::new("cargo").args(["build"]);' };
+      const cargo = {
+        path: "src-tauri/src/x.rs",
+        text: 'let out = std::process::Command::new("cargo").args(["build"]);',
+      };
       expect(archiveRuntimeProblems([cargo], tracked, ["gen"], {})).toEqual([expect.stringContaining("starts cargo")]);
-      const gen = { path: "src-tauri/tests/y.rs", text: 'Path::new(env!("CARGO_MANIFEST_DIR")).join("gen/schemas/acl-manifests.json")' };
+      const gen = {
+        path: "src-tauri/tests/y.rs",
+        text: 'Path::new(env!("CARGO_MANIFEST_DIR")).join("gen/schemas/acl-manifests.json")',
+      };
       expect(archiveRuntimeProblems([gen], tracked, [], {})).toEqual([expect.stringContaining("reads src-tauri/gen")]);
       expect(archiveRuntimeProblems([gen], tracked, ["gen"], {})).toEqual([]);
-      const own = { path: "src-tauri/tests/z.rs", text: 'concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities/default.json")' };
+      const own = {
+        path: "src-tauri/tests/z.rs",
+        text: 'concat!(env!("CARGO_MANIFEST_DIR"), "/capabilities/default.json")',
+      };
       expect(archiveRuntimeProblems([own], tracked, [], {})).toEqual([]);
-      expect(archiveRuntimeProblems([], tracked, [], { "src-tauri/tests/old.rs": "why" })).toEqual([expect.stringContaining("stale")]);
+      expect(archiveRuntimeProblems([], tracked, [], { "src-tauri/tests/old.rs": "why" })).toEqual([
+        expect.stringContaining("stale"),
+      ]);
     });
     it("a profile that is no longer serial", () => {
       has(shardProblems(ci, nextest.replace(/(\[profile\.ci\]\ntest-threads = )1/, "$14")), "test-threads = 1");

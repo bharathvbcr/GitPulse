@@ -139,9 +139,7 @@ describe("generatePulseSvgCard honesty", () => {
 
   it("dims an unmeasured value so it does not read as a measurement", () => {
     const measuredFill = /class="gp-value"[^>]*fill="([^"]+)"/.exec(card())?.[1];
-    const unmeasuredFill = /class="gp-value"[^>]*fill="([^"]+)"[^>]*>&#8212;/.exec(
-      card({ totalLoc: null }),
-    )?.[1];
+    const unmeasuredFill = /class="gp-value"[^>]*fill="([^"]+)"[^>]*>&#8212;/.exec(card({ totalLoc: null }))?.[1];
     expect(unmeasuredFill).toBeDefined();
     expect(unmeasuredFill).not.toBe(measuredFill);
   });
@@ -224,9 +222,7 @@ describe("generatePulseSvgCard readability", () => {
 
   it("shrinks the headline so long counts stay inside their tile", () => {
     const small = /class="gp-value" font-size="(\d+)"/.exec(card({ totalCommits: 42 }))?.[1];
-    const large = /class="gp-value" font-size="(\d+)"/.exec(
-      card({ totalCommits: 123_456_789 }),
-    )?.[1];
+    const large = /class="gp-value" font-size="(\d+)"/.exec(card({ totalCommits: 123_456_789 }))?.[1];
     expect(Number(small)).toBe(28);
     expect(Number(large)).toBeLessThan(28);
   });
@@ -268,9 +264,7 @@ describe("generatePulseSvgCard scope line", () => {
   });
 
   it("names the author when the window was narrowed to one", () => {
-    expect(textOf(card({ authorScope: "Ada Lovelace" }), "gp-scope")[0]).toContain(
-      "Author: Ada Lovelace",
-    );
+    expect(textOf(card({ authorScope: "Ada Lovelace" }), "gp-scope")[0]).toContain("Author: Ada Lovelace");
   });
 
   it("collapses a single-day window to one date", () => {

@@ -35,9 +35,13 @@ function branch(name: string, tip: string, extra: Partial<BranchInfo> = {}): Bra
   } as BranchInfo;
 }
 
-function harness(options: { statusMs?: number | ((path: string) => number); tips?: () => Record<string, string> } = {}) {
+function harness(
+  options: { statusMs?: number | ((path: string) => number); tips?: () => Record<string, string> } = {},
+) {
   const counters: Counters = { calls: {}, statusInFlight: 0, statusPeak: 0, statusStarts: [] };
-  const statuses = [{ path: "README.md", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }];
+  const statuses = [
+    { path: "README.md", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+  ];
   const tips = options.tips ?? (() => ({ main: "aaa", topic: "bbb" }));
   const invoke: InvokeFn = async (cmd, args) => {
     counters.calls[cmd] = (counters.calls[cmd] ?? 0) + 1;
@@ -56,11 +60,16 @@ function harness(options: { statusMs?: number | ((path: string) => number); tips
       }
       case "cmd_list_branches":
         return Object.entries(tips()).map(([name, tip]) => branch(name, tip)) as never;
-      case "cmd_list_tags": return { tags: [], truncated: false } as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
-      case "cmd_repo_operation": return null as never;
-      case "cmd_last_fetch_at": return null as never;
-      case "cmd_watch_repo": return path as never;
+      case "cmd_list_tags":
+        return { tags: [], truncated: false } as never;
+      case "cmd_stash_list":
+        return { entries: [], truncated: false } as never;
+      case "cmd_repo_operation":
+        return null as never;
+      case "cmd_last_fetch_at":
+        return null as never;
+      case "cmd_watch_repo":
+        return path as never;
       case "cmd_branch_stats":
         return {
           compared_to: "main",
@@ -82,7 +91,8 @@ function harness(options: { statusMs?: number | ((path: string) => number); tips
           capped: false,
           compute_failures: 0,
         } as never;
-      default: return undefined as never;
+      default:
+        return undefined as never;
     }
   };
   const store = createRepoStore({
@@ -90,7 +100,12 @@ function harness(options: { statusMs?: number | ((path: string) => number); tips
     storage: memoryStorage(),
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
     terminals: { countFor: () => 0, hostedFor: () => 0 },
   });
   return { store, counters };
@@ -156,9 +171,14 @@ describe("activating a tab that was just read", () => {
     const { store, counters, aId } = await twoTabs();
     await vi.advanceTimersByTimeAsync(1_000);
     const reads = () =>
-      ["cmd_get_status", "cmd_list_branches", "cmd_list_tags", "cmd_repo_operation", "cmd_stash_list", "cmd_last_fetch_at"].map(
-        (cmd) => counters.calls[cmd] ?? 0,
-      );
+      [
+        "cmd_get_status",
+        "cmd_list_branches",
+        "cmd_list_tags",
+        "cmd_repo_operation",
+        "cmd_stash_list",
+        "cmd_last_fetch_at",
+      ].map((cmd) => counters.calls[cmd] ?? 0);
     const before = reads();
 
     await store.activateTab(aId);
@@ -246,7 +266,9 @@ describe("the poll's rest follows the tab on screen", () => {
     await vi.advanceTimersByTimeAsync(7_000);
 
     // The activation's own snapshot is the first status read; the poll is the second.
-    expect(counters.statusStarts.filter((at) => at >= switchedAt && at - switchedAt <= 7_000).length).toBeGreaterThanOrEqual(2);
+    expect(
+      counters.statusStarts.filter((at) => at >= switchedAt && at - switchedAt <= 7_000).length,
+    ).toBeGreaterThanOrEqual(2);
   });
 });
 

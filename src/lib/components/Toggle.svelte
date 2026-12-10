@@ -48,15 +48,7 @@
     onchange?: (next: boolean) => void;
   };
 
-  let {
-    label,
-    description = "",
-    checked = false,
-    disabled = false,
-    ariaLabel = "",
-    id,
-    onchange,
-  }: Props = $props();
+  let { label, description = "", checked = false, disabled = false, ariaLabel = "", id, onchange }: Props = $props();
 
   const uid = $props.id();
   const generatedId = `toggle-${uid}`;

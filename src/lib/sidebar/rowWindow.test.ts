@@ -283,12 +283,8 @@ describe("scrollOffsetToCenter", () => {
 describe("sidebarRowHeight", () => {
   it("only grows branch rows, and only under the multi-line layouts", () => {
     const header = BRANCH_ROW_HEIGHT.spacious;
-    expect(sidebarRowHeight("branch", "spacious", "two-line")).toBe(
-      BRANCH_ROW_HEIGHT_TWO_LINE.spacious,
-    );
-    expect(sidebarRowHeight("branch", "spacious", "three-line")).toBe(
-      BRANCH_ROW_HEIGHT_THREE_LINE.spacious,
-    );
+    expect(sidebarRowHeight("branch", "spacious", "two-line")).toBe(BRANCH_ROW_HEIGHT_TWO_LINE.spacious);
+    expect(sidebarRowHeight("branch", "spacious", "three-line")).toBe(BRANCH_ROW_HEIGHT_THREE_LINE.spacious);
     expect(sidebarRowHeight("branch", "spacious", "one-line")).toBe(header);
     for (const kind of ["section-header", "folder-header", "tag"] as const) {
       for (const layout of BRANCH_ROW_LAYOUTS) {
@@ -323,9 +319,7 @@ describe("sidebarRowHeight", () => {
 
   it("gives three lines at least the per-line room of two", () => {
     for (const density of ["spacious", "compact"] as const) {
-      expect(BRANCH_ROW_HEIGHT_THREE_LINE[density] / 3).toBeGreaterThanOrEqual(
-        BRANCH_ROW_HEIGHT_TWO_LINE[density] / 2,
-      );
+      expect(BRANCH_ROW_HEIGHT_THREE_LINE[density] / 3).toBeGreaterThanOrEqual(BRANCH_ROW_HEIGHT_TWO_LINE[density] / 2);
     }
   });
 
@@ -347,12 +341,10 @@ describe("sidebarRowHeight", () => {
   });
 
   it("fails closed to the roomier height on an unknown density or layout", () => {
-    expect(sidebarRowHeight("branch", "nonsense" as "spacious", "two-line")).toBe(
+    expect(sidebarRowHeight("branch", "nonsense" as "spacious", "two-line")).toBe(BRANCH_ROW_HEIGHT_TWO_LINE.spacious);
+    expect(sidebarRowHeight("branch", undefined as unknown as "spacious", "two-line")).toBe(
       BRANCH_ROW_HEIGHT_TWO_LINE.spacious,
     );
-    expect(
-      sidebarRowHeight("branch", undefined as unknown as "spacious", "two-line"),
-    ).toBe(BRANCH_ROW_HEIGHT_TWO_LINE.spacious);
     // An unknown layout is not "one-line": it must not silently shrink rows
     // whose markup is still several lines tall. It is the default's three.
     expect(sidebarRowHeight("branch", "spacious", "nonsense" as BranchRowLayout)).toBe(
@@ -361,9 +353,9 @@ describe("sidebarRowHeight", () => {
     expect(sidebarRowHeight("branch", "compact", "nonsense" as BranchRowLayout)).toBe(
       BRANCH_ROW_HEIGHT_THREE_LINE.compact,
     );
-    expect(
-      sidebarRowHeight("branch", "nonsense" as SidebarDensity, "three-line"),
-    ).toBe(BRANCH_ROW_HEIGHT_THREE_LINE.spacious);
+    expect(sidebarRowHeight("branch", "nonsense" as SidebarDensity, "three-line")).toBe(
+      BRANCH_ROW_HEIGHT_THREE_LINE.spacious,
+    );
   });
 });
 
@@ -444,9 +436,7 @@ describe("window math over mixed three-line rows", () => {
   });
 
   it("is not what two-line heights would say about the same list", () => {
-    const twoLine = buildRowOffsets(
-      kinds.map((kind) => sidebarRowHeight(kind, "spacious", "two-line")),
-    );
+    const twoLine = buildRowOffsets(kinds.map((kind) => sidebarRowHeight(kind, "spacious", "two-line")));
     expect(totalRowHeight(offsets)).toBeGreaterThan(totalRowHeight(twoLine));
     expect(rowTop(offsets, 5)).not.toBe(rowTop(twoLine, 5));
   });

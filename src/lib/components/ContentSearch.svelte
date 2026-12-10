@@ -42,12 +42,7 @@
   import { describeSearchReport, groupByFile } from "../search/contentSearch";
   import { requestReveal } from "../files/revealRequests";
   import { setEditorLens } from "../files/explorerLens";
-  import {
-    buildMatcher,
-    matchesInLine,
-    sliceTokensWithMatches,
-    type LineMatch,
-  } from "../text/lineSearch";
+  import { buildMatcher, matchesInLine, sliceTokensWithMatches, type LineMatch } from "../text/lineSearch";
   import type { ContentMatch, ContentSearchOptions, ContentSearchReport } from "../search/types";
   import EmptyState from "./EmptyState.svelte";
 
@@ -239,19 +234,38 @@
 <div class="flex-1 flex flex-col min-h-0 min-w-0 text-xs" data-content-search>
   <form
     class="px-2 pt-2 pb-1.5 gp-section-edge flex flex-col gap-1.5 shrink-0"
-    onsubmit={(event) => { event.preventDefault(); void run(); }}
+    onsubmit={(event) => {
+      event.preventDefault();
+      void run();
+    }}
   >
     <div class="flex items-center gap-1.5 min-w-0">
-      <input class="gp-field flex-1 min-w-0 font-mono" placeholder="Revision (optional)" aria-label="Revision to search" bind:value={revision} />
+      <input
+        class="gp-field flex-1 min-w-0 font-mono"
+        placeholder="Revision (optional)"
+        aria-label="Revision to search"
+        bind:value={revision}
+      />
       {#if running}
-        <button type="button" class="gp-btn shrink-0 px-2.5! text-meta! flex items-center gap-1" data-size="sm" onclick={cancel}><X size={12} /> Cancel</button>
+        <button
+          type="button"
+          class="gp-btn shrink-0 px-2.5! text-meta! flex items-center gap-1"
+          data-size="sm"
+          onclick={cancel}><X size={12} /> Cancel</button
+        >
       {:else}
-        <button type="submit" class="gp-btn shrink-0 px-2.5! text-meta!" data-size="sm" disabled={!pattern}>Search</button>
+        <button type="submit" class="gp-btn shrink-0 px-2.5! text-meta!" data-size="sm" disabled={!pattern}
+          >Search</button
+        >
       {/if}
     </div>
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-0.5">
-      <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Regex" checked={!fixedStrings} onchange={(next) => (fixedStrings = !next)} /> regex</label>
-      <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Match case" checked={!ignoreCase} onchange={(next) => (ignoreCase = !next)} /> match case</label>
+      <label class="flex items-center gap-1 text-meta text-textMuted"
+        ><Checkbox ariaLabel="Regex" checked={!fixedStrings} onchange={(next) => (fixedStrings = !next)} /> regex</label
+      >
+      <label class="flex items-center gap-1 text-meta text-textMuted"
+        ><Checkbox ariaLabel="Match case" checked={!ignoreCase} onchange={(next) => (ignoreCase = !next)} /> match case</label
+      >
     </div>
   </form>
 
@@ -259,7 +273,9 @@
     <div
       data-search-summary
       role="status"
-      class="px-2.5 py-1.5 text-meta shrink-0 {running ? 'opacity-60' : ''} {report.truncated ? 'bg-warn/10 text-warn' : 'text-textMuted'}"
+      class="px-2.5 py-1.5 text-meta shrink-0 {running ? 'opacity-60' : ''} {report.truncated
+        ? 'bg-warn/10 text-warn'
+        : 'text-textMuted'}"
     >
       {describeSearchReport(report)}
     </div>
@@ -281,20 +297,42 @@
     {:else if running && !report}
       <div class="p-3 text-textMuted">Searching…</div>
     {:else if !report}
-      <EmptyState icon={Search} title="Search this repository" hint="Searches tracked and untracked files (never ignored ones), or a revision's tree." />
+      <EmptyState
+        icon={Search}
+        title="Search this repository"
+        hint="Searches tracked and untracked files (never ignored ones), or a revision's tree."
+      />
     {:else if report.matches.length === 0}
-      <EmptyState icon={Search} title={report.truncated ? "No matches before the search stopped" : "No matches"} hint={describeSearchReport(report)} />
+      <EmptyState
+        icon={Search}
+        title={report.truncated ? "No matches before the search stopped" : "No matches"}
+        hint={describeSearchReport(report)}
+      />
     {:else}
       {#each groups as group (group.path)}
         <section class="mb-2">
-          <button type="button" class="w-full text-left px-2 py-1 font-mono text-meta text-accent hover:underline truncate" title="Open {group.path}" onclick={() => open(group.path)}>
+          <button
+            type="button"
+            class="w-full text-left px-2 py-1 font-mono text-meta text-accent hover:underline truncate"
+            title="Open {group.path}"
+            onclick={() => open(group.path)}
+          >
             {group.path} <span class="text-textMuted">({group.matches.length})</span>
           </button>
           {#each group.matches as match (`${match.line}:${match.column}`)}
             {@const lineSpans = highlightResultLine(match.text)}
-            <button type="button" data-search-match class="w-full text-left flex gap-2 px-2 py-0.5 rounded hover:bg-surfaceHover font-mono text-meta" onclick={() => open(match.path, match)}>
+            <button
+              type="button"
+              data-search-match
+              class="w-full text-left flex gap-2 px-2 py-0.5 rounded hover:bg-surfaceHover font-mono text-meta"
+              onclick={() => open(match.path, match)}
+            >
               <span class="w-9 shrink-0 text-right text-faint tabular-nums">{match.line}</span>
-              <span class="whitespace-pre truncate text-textPrimary">{#if lineSpans}{#each lineSpans as span}<span class={span.match === 'match' ? 'rounded-sm bg-warn/30' : ''}>{span.text}</span>{/each}{:else}{match.text}{/if}{match.text_clipped ? " …" : ""}</span>
+              <span class="whitespace-pre truncate text-textPrimary"
+                >{#if lineSpans}{#each lineSpans as span}<span
+                      class={span.match === "match" ? "rounded-sm bg-warn/30" : ""}>{span.text}</span
+                    >{/each}{:else}{match.text}{/if}{match.text_clipped ? " …" : ""}</span
+              >
             </button>
           {/each}
         </section>

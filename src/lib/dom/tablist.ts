@@ -65,11 +65,7 @@ export interface TablistMove {
  * for tablists whose panels are cheap to show — every panel here is already
  * mounted or lazily cached, so there is no reason to make the user press Enter.
  */
-export function handleTablistKeydown(
-  key: string,
-  currentIndex: number,
-  count: number,
-): TablistMove | null {
+export function handleTablistKeydown(key: string, currentIndex: number, count: number): TablistMove | null {
   if (!isTablistKey(key)) return null;
   const index = nextRovingIndex(currentIndex, count, key, "horizontal");
   return index === null ? null : { index };

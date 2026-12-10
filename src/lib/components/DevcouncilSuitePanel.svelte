@@ -22,13 +22,7 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import { getDevcouncilSuite } from "../codeintel/client";
-  import {
-    healthSummary,
-    missingSummary,
-    needLabel,
-    presetSummary,
-    versionText,
-  } from "../tools/devcouncilSuite";
+  import { healthSummary, missingSummary, needLabel, presetSummary, versionText } from "../tools/devcouncilSuite";
   import { openSetupWizard, setWizardPreset } from "../tools/onboardingStore";
   import type { SuiteReport } from "../codeintel/types";
 
@@ -91,12 +85,7 @@
           Set up missing
         </button>
       {/if}
-      <button
-        type="button"
-        class="gp-btn" data-size="sm"
-        disabled={loading}
-        onclick={() => void refresh()}
-      >
+      <button type="button" class="gp-btn" data-size="sm" disabled={loading} onclick={() => void refresh()}>
         <RefreshCw size={10} class={loading ? "animate-spin" : undefined} />
         Rescan
       </button>
@@ -109,9 +98,7 @@
     <Skeleton variant="text" count={3} />
   {:else}
     <p
-      class="text-micro leading-snug {report.suite.complete
-        ? 'text-textMuted'
-        : 'text-warn'}"
+      class="text-micro leading-snug {report.suite.complete ? 'text-textMuted' : 'text-warn'}"
       data-testid="suite-missing-summary"
     >
       {missingSummary(report.suite.components)}
@@ -132,9 +119,7 @@
             </span>
             <div class="min-w-0 flex-1">
               <div class="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <span class="text-textPrimary text-meta font-mono font-medium"
-                  >{component.id}</span
-                >
+                <span class="text-textPrimary text-meta font-mono font-medium">{component.id}</span>
                 <span class="text-textMuted text-micro">{needLabel(component.need)}</span>
               </div>
               <p class="text-textMuted text-micro leading-snug">{component.purpose}</p>
@@ -174,15 +159,11 @@
           Couldn't check installation health. {health.reason}
         </div>
       {:else if health?.kind === "clean"}
-        <p class="text-textMuted text-micro leading-snug">
-          The installation check found nothing to report.
-        </p>
+        <p class="text-textMuted text-micro leading-snug"> The installation check found nothing to report. </p>
       {:else if health}
         <ul class="space-y-1">
           {#each health.warnings as warning, i (`${i}:${warning.slice(0, 40)}`)}
-            <li
-              class="text-warn text-micro leading-snug break-words"
-            >
+            <li class="text-warn text-micro leading-snug break-words">
               {warning}
             </li>
           {/each}

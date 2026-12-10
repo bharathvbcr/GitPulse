@@ -83,8 +83,7 @@ export async function copyText(
   } = {},
 ): Promise<boolean> {
   if (!text) return false;
-  const clipboard =
-    deps.clipboard ?? (typeof navigator !== "undefined" ? navigator.clipboard : null);
+  const clipboard = deps.clipboard ?? (typeof navigator !== "undefined" ? navigator.clipboard : null);
   if (clipboard) {
     try {
       await clipboard.writeText(text);
@@ -94,9 +93,7 @@ export async function copyText(
     }
   }
 
-  const doc =
-    deps.document ??
-    (typeof document !== "undefined" ? (document as unknown as ClipboardDocument) : null);
+  const doc = deps.document ?? (typeof document !== "undefined" ? (document as unknown as ClipboardDocument) : null);
   if (!doc?.body || typeof doc.createElement !== "function") return false;
   try {
     const textarea = doc.createElement("textarea");
@@ -114,9 +111,7 @@ export async function copyText(
   }
 }
 
-export type ClipboardRead =
-  | { ok: true; text: string }
-  | { ok: false; reason: "unavailable" | "failed" };
+export type ClipboardRead = { ok: true; text: string } | { ok: false; reason: "unavailable" | "failed" };
 
 /**
  * Reads text from the OS clipboard through the webview. There is no fallback

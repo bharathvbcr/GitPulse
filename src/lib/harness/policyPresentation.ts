@@ -68,10 +68,7 @@ export function createRepositoryRefreshTimer(
   };
 }
 
-const STATUS_CLASSES: Record<
-  StatusTone,
-  Pick<StatusPresentation, "cardClass" | "badgeClass">
-> = {
+const STATUS_CLASSES: Record<StatusTone, Pick<StatusPresentation, "cardClass" | "badgeClass">> = {
   ready: {
     cardClass: "border-ok/35 bg-ok/5",
     badgeClass: "text-ok",
@@ -98,11 +95,7 @@ export const NOTICE_TONE: Record<StatusTone, "ok" | "warn" | "danger" | "unknown
   neutral: "unknown",
 };
 
-function presentation(
-  label: string,
-  detail: string,
-  tone: StatusTone,
-): StatusPresentation {
+function presentation(label: string, detail: string, tone: StatusTone): StatusPresentation {
   return { label, detail, tone, ...STATUS_CLASSES[tone] };
 }
 
@@ -157,10 +150,7 @@ export const ADOPT_LEDGER_LABEL = "Adopt this ledger";
  * history error costs a refused request; hiding it behind text matching costs
  * a person the only way out.
  */
-export function adoptionOffered(
-  ledger: LedgerStatus | null,
-  catchUp: Pick<CatchUp, "error"> | null,
-): boolean {
+export function adoptionOffered(ledger: LedgerStatus | null, catchUp: Pick<CatchUp, "error"> | null): boolean {
   return Boolean(ledger?.error) || Boolean(catchUp?.error);
 }
 
@@ -195,12 +185,8 @@ export function activityHistoryPresentations(
     );
   } else if (!ledger.recording || ledger.error) {
     const details = [
-      ledger.error
-        ? redactDiagnosticText(ledger.error)
-        : "Durable activity recording is unavailable.",
-      ledger.dropped > 0
-        ? `${ledger.dropped} ${ledger.dropped === 1 ? "event was" : "events were"} not recorded.`
-        : "",
+      ledger.error ? redactDiagnosticText(ledger.error) : "Durable activity recording is unavailable.",
+      ledger.dropped > 0 ? `${ledger.dropped} ${ledger.dropped === 1 ? "event was" : "events were"} not recorded.` : "",
     ].filter(Boolean);
     statuses.push(presentation("Activity history incomplete", details.join(" "), "error"));
   } else if (ledger.dropped > 0) {

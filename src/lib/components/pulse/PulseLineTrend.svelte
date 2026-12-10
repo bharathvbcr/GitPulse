@@ -19,17 +19,13 @@
   } = $props();
 
   const weeks = $derived(computeLineChanges(commits, 26, now));
-  const locTrend = $derived(
-    locStatus === "ok" || locStatus === "partial" ? computeLocTrend(totalLoc, commits) : [],
-  );
+  const locTrend = $derived(locStatus === "ok" || locStatus === "partial" ? computeLocTrend(totalLoc, commits) : []);
   const locMax = $derived(locTrend.reduce((m, p) => Math.max(m, p.totalLoc), 0));
 
   let hoveredBucket = $state<WeeklyLineBucket | null>(null);
 
   // Maximum value for scaling the stacked bars
-  const maxWeeklyDelta = $derived(
-    weeks.reduce((max, w) => Math.max(max, w.additions, w.deletions), 10),
-  );
+  const maxWeeklyDelta = $derived(weeks.reduce((max, w) => Math.max(max, w.additions, w.deletions), 10));
 
   // The headline totals sum the same 26 weekly buckets the chart draws, so the
   // numbers beside "(past 26 weeks)" are what the bars show. Summing every
@@ -67,7 +63,9 @@
         </div>
       </div>
       <span class="text-micro text-textMuted font-mono">
-        {scoped ? "Selected author's" : "All"} {commits.length.toLocaleString()} scanned commit{commits.length === 1 ? "" : "s"}: +{scannedAdditions.toLocaleString()} / −{scannedDeletions.toLocaleString()}
+        {scoped ? "Selected author's" : "All"}
+        {commits.length.toLocaleString()} scanned commit{commits.length === 1 ? "" : "s"}: +{scannedAdditions.toLocaleString()}
+        / −{scannedDeletions.toLocaleString()}
       </span>
     </div>
   </div>
@@ -106,9 +104,9 @@
 
     <!-- Weeks Axis Labels -->
     <div class="flex justify-between text-micro text-textMuted px-1">
-      <span>{weeks[0]?.weekStart ?? ''}</span>
+      <span>{weeks[0]?.weekStart ?? ""}</span>
       <span>Weekly additions (green) and deletions (red)</span>
-      <span>{weeks[weeks.length - 1]?.weekStart ?? ''}</span>
+      <span>{weeks[weeks.length - 1]?.weekStart ?? ""}</span>
     </div>
   </div>
 

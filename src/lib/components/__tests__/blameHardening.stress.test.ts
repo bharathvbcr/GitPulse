@@ -15,9 +15,7 @@ export function computeBlameFingerprint(
   currentBranchTip: string | null,
   contentRevisions: Record<string, string> = {},
 ): string {
-  const fileStatus = selected
-    ? statuses.find((s) => s.path === selected)
-    : undefined;
+  const fileStatus = selected ? statuses.find((s) => s.path === selected) : undefined;
   const statusCode = fileStatus
     ? `${fileStatus.status_code}:${fileStatus.is_staged}:${fileStatus.additions}:${fileStatus.deletions}`
     : "";
@@ -142,14 +140,16 @@ describe("BlameViewer SWR Hardening & Concurrency Stress Tests", () => {
       const baseKey = computeBlameFingerprint(repo, file, [], tip, revisions);
 
       // File modified
-      const modStatus: FileStatus[] = [{
-        path: file,
-        status_code: " M",
-        is_staged: false,
-        is_conflicted: false,
-        additions: 5,
-        deletions: 2,
-      }];
+      const modStatus: FileStatus[] = [
+        {
+          path: file,
+          status_code: " M",
+          is_staged: false,
+          is_conflicted: false,
+          additions: 5,
+          deletions: 2,
+        },
+      ];
       expect(computeBlameFingerprint(repo, file, modStatus, tip, revisions)).not.toBe(baseKey);
 
       // Branch tip updated (git commit/rebase/checkout)
@@ -159,14 +159,16 @@ describe("BlameViewer SWR Hardening & Concurrency Stress Tests", () => {
       expect(computeBlameFingerprint(repo, file, [], tip, { [repo]: "1:2" })).not.toBe(baseKey);
 
       // Unrelated file modified (should have same status code part for file)
-      const otherFileStatus: FileStatus[] = [{
-        path: "unrelated.txt",
-        status_code: " M",
-        is_staged: false,
-        is_conflicted: false,
-        additions: 10,
-        deletions: 0,
-      }];
+      const otherFileStatus: FileStatus[] = [
+        {
+          path: "unrelated.txt",
+          status_code: " M",
+          is_staged: false,
+          is_conflicted: false,
+          additions: 10,
+          deletions: 0,
+        },
+      ];
       expect(computeBlameFingerprint(repo, file, otherFileStatus, tip, revisions)).toBe(baseKey);
     });
   });
@@ -201,7 +203,9 @@ describe("BlameViewer SWR Hardening & Concurrency Stress Tests", () => {
       expect(areBlameLinesEqual(base, [mockLine(1), { ...mockLine(2), timestamp: 99999 }, mockLine(3)])).toBe(false);
 
       // Author
-      expect(areBlameLinesEqual(base, [mockLine(1), { ...mockLine(2), author_name: "Linus" }, mockLine(3)])).toBe(false);
+      expect(areBlameLinesEqual(base, [mockLine(1), { ...mockLine(2), author_name: "Linus" }, mockLine(3)])).toBe(
+        false,
+      );
 
       // Line number
       expect(areBlameLinesEqual(base, [mockLine(1), { ...mockLine(2), line_no: 42 }, mockLine(3)])).toBe(false);

@@ -84,7 +84,14 @@ describe("terminal repository boundary", () => {
     expect(app).toContain("gp-view");
     expect(keyCount(app)).toBe(0);
     // A stateful component that survives the switch must say how it resets.
-    for (const name of ["Sidebar", "BranchList", "CommitComposer", "AgentCommitMenu", "WorktreesPanel", "LanguageSegment"]) {
+    for (const name of [
+      "Sidebar",
+      "BranchList",
+      "CommitComposer",
+      "AgentCommitMenu",
+      "WorktreesPanel",
+      "LanguageSegment",
+    ]) {
       expect(read(`${name}.svelte`), `${name} outlives a tab switch without a repoScope reset`).toContain("repoScope(");
     }
   });
@@ -97,7 +104,9 @@ describe("terminal repository boundary", () => {
     expect(keyCount(panel)).toBe(1);
     expect(panel).toMatch(/\{#key \$repoStore\.currentPath\}\s*\{@render children\(\)\}\s*\{\/key\}/);
     for (const view of VIEWS) {
-      expect(read(`${view}.svelte`), `${view} does not render its content in a ViewSectionPanel`).toContain("<ViewSectionPanel");
+      expect(read(`${view}.svelte`), `${view} does not render its content in a ViewSectionPanel`).toContain(
+        "<ViewSectionPanel",
+      );
       expect(keyCount(read(`${view}.svelte`)), `${view} keys on its own`).toBe(0);
     }
   });

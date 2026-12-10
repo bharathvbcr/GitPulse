@@ -111,7 +111,12 @@ export function explainEnhancementFailure(text: string): EnhancementFailureAdvic
       action: "change_model",
     };
   }
-  if (lower.includes("stopmaxtokens") || lower.includes("max tokens") || lower.includes("token limit") || /\bstop[_\s-]?reason\b.*\blength\b/.test(lower)) {
+  if (
+    lower.includes("stopmaxtokens") ||
+    lower.includes("max tokens") ||
+    lower.includes("token limit") ||
+    /\bstop[_\s-]?reason\b.*\blength\b/.test(lower)
+  ) {
     return {
       guidance: "The model hit its output limit before finishing. Shorten the notes or try again.",
       action: "retry",

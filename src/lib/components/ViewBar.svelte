@@ -81,11 +81,10 @@
     });
   });
   const agentsLabel = $derived.by(() => {
-    if (agents.state === "unknown") return `Agents, ${agents.phrase.toLowerCase()}. ${agents.why} Open Agents for this repository`;
+    if (agents.state === "unknown")
+      return `Agents, ${agents.phrase.toLowerCase()}. ${agents.why} Open Agents for this repository`;
     const live = agents.live > 0 ? `, ${plural(agents.live, "agent running", "agents running")}` : "";
-    return agents.state === "attention"
-      ? `Agents, ${agents.phrase.toLowerCase()}${live}`
-      : `Agents${live}`;
+    return agents.state === "attention" ? `Agents, ${agents.phrase.toLowerCase()}${live}` : `Agents${live}`;
   });
 
   // The repository-only controls (switcher, context slot, glance, pills,
@@ -178,8 +177,8 @@
       class="absolute left-3 top-1/2 -translate-y-1/2 text-sm font-medium text-textPrimary"
       data-viewbar-surface={surface}
       in:fade={backdropFade()}
-      out:fade={backdropFadeOut()}
-    >{surfaceLabel}</span>
+      out:fade={backdropFadeOut()}>{surfaceLabel}</span
+    >
   {/if}
 
   <!-- Under a global surface the repository-only groups below leave the
@@ -190,7 +189,13 @@
     style:padding-left={concealed ? "6rem" : undefined}
     data-viewbar-controls
   >
-    <div bind:this={switcher} class="relative h-full min-w-0 shrink" hidden={concealed} inert={!onRepository} data-viewbar-repo-only>
+    <div
+      bind:this={switcher}
+      class="relative h-full min-w-0 shrink"
+      hidden={concealed}
+      inert={!onRepository}
+      data-viewbar-repo-only
+    >
       <div bind:this={scroller} class="gp-header-scroll h-full min-w-0">
         <!-- Everything in this row is measured as overflow, so nothing may sit
              after the last control: the drag spacer is outside the scroller,
@@ -228,81 +233,87 @@
          whole; it takes no box of its own (`contents`), so its children stay
          flex items of the row. -->
     <div bind:this={trailing} class="contents" hidden={concealed} inert={!onRepository} data-viewbar-repo-only>
-    <!-- The glance: overlap with other worktrees, the branch's pull request,
+      <!-- The glance: overlap with other worktrees, the branch's pull request,
          the last fetch, the stash. Absent when there is nothing to say. -->
-    {#if Glance}<Glance onOpenAgents={openAgents} />{/if}
+      {#if Glance}<Glance onOpenAgents={openAgents} />{/if}
 
-    {#if agents.state !== "none"}
+      {#if agents.state !== "none"}
+        <button
+          type="button"
+          class="gp-chip shrink-0 cursor-pointer"
+          data-tone={agents.tone ?? (agents.state === "unknown" ? "unknown" : "accent")}
+          data-testid="viewbar-agents"
+          data-agents-state={agents.state}
+          aria-label={agentsLabel}
+          title={agentsLabel}
+          onclick={openAgents}
+        >
+          <Bot size={12} aria-hidden="true" />
+          <span class="hidden @min-[1100px]:inline"
+            >{agents.state === "attention" || agents.state === "unknown" ? agents.phrase : "Agents"}</span
+          >
+          {#if agents.state === "unknown"}
+            <!-- Narrow rows keep the icon: the "?" stands for the word, and the
+               tooltip carries the cause. -->
+            <span class="@min-[1100px]:hidden" aria-hidden="true">?</span>
+          {:else if agents.live > 0}
+            <span class="font-mono tabular-nums" aria-hidden="true">{agents.live}</span>
+          {/if}
+        </button>
+      {/if}
+
       <button
         type="button"
         class="gp-chip shrink-0 cursor-pointer"
-        data-tone={agents.tone ?? (agents.state === "unknown" ? "unknown" : "accent")}
-        data-testid="viewbar-agents"
-        data-agents-state={agents.state}
-        aria-label={agentsLabel}
-        title={agentsLabel}
-        onclick={openAgents}
+        data-tone={$focusModeStore.active ? "accent" : "neutral"}
+        data-testid="agent-focus-toggle"
+        aria-label={$focusModeStore.active ? "Exit Agent Focus" : "Agent Focus"}
+        aria-pressed={$focusModeStore.active}
+        title={$focusModeStore.active
+          ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
+          : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
+        onclick={() => focusModeStore.toggle()}
       >
-        <Bot size={12} aria-hidden="true" />
-        <span class="hidden @min-[1100px]:inline">{agents.state === "attention" || agents.state === "unknown" ? agents.phrase : "Agents"}</span>
-        {#if agents.state === "unknown"}
-          <!-- Narrow rows keep the icon: the "?" stands for the word, and the
-               tooltip carries the cause. -->
-          <span class="@min-[1100px]:hidden" aria-hidden="true">?</span>
-        {:else if agents.live > 0}
-          <span class="font-mono tabular-nums" aria-hidden="true">{agents.live}</span>
-        {/if}
-      </button>
-    {/if}
-
-    <button
-      type="button"
-      class="gp-chip shrink-0 cursor-pointer"
-      data-tone={$focusModeStore.active ? "accent" : "neutral"}
-      data-testid="agent-focus-toggle"
-      aria-label={$focusModeStore.active ? "Exit Agent Focus" : "Agent Focus"}
-      aria-pressed={$focusModeStore.active}
-      title={$focusModeStore.active
-        ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
-        : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
-      onclick={() => focusModeStore.toggle()}
-    >
-      <Focus size={12} aria-hidden="true" />
-      <!-- Worded only from 1600px, with the view's own toolbar: below that the
+        <Focus size={12} aria-hidden="true" />
+        <!-- Worded only from 1600px, with the view's own toolbar: below that the
            search field needs the width (its copy degrades to "Search" at
            1400px once a worded chip takes it), and the icon, aria-label and
            tooltip still name the toggle. -->
-      <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
-    </button>
+        <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
+      </button>
 
-    <TerminalPill />
+      <TerminalPill />
 
-    {#if dirty > 0}
+      {#if dirty > 0}
+        <button
+          type="button"
+          class="gp-chip shrink-0 cursor-pointer"
+          data-tone="warn"
+          data-testid="viewbar-uncommitted"
+          title="Preview uncommitted files and modifications"
+          aria-label="Preview {dirty} uncommitted changes"
+          onclick={() => void repoStore.previewUncommitted()}
+        >
+          <FileDiff size={12} aria-hidden="true" />
+          <span class="font-mono tabular-nums" aria-hidden="true">{dirty}</span>
+          <span class="hidden @min-[1100px]:inline" aria-hidden="true">uncommitted</span>
+        </button>
+      {/if}
+
       <button
         type="button"
-        class="gp-chip shrink-0 cursor-pointer"
-        data-tone="warn"
-        data-testid="viewbar-uncommitted"
-        title="Preview uncommitted files and modifications"
-        aria-label="Preview {dirty} uncommitted changes"
-        onclick={() => void repoStore.previewUncommitted()}
+        class="gp-icon-btn shrink-0"
+        data-testid="viewbar-refresh"
+        title="Refresh status"
+        aria-label="Refresh status"
+        onclick={() => repoStore.refresh()}
       >
-        <FileDiff size={12} aria-hidden="true" />
-        <span class="font-mono tabular-nums" aria-hidden="true">{dirty}</span>
-        <span class="hidden @min-[1100px]:inline" aria-hidden="true">uncommitted</span>
+        <RefreshCw
+          size={14}
+          class={$repoStore.isLoading ? "animate-spin motion-reduce:animate-none" : ""}
+          aria-hidden="true"
+        />
       </button>
-    {/if}
-
-    <button
-      type="button"
-      class="gp-icon-btn shrink-0"
-      data-testid="viewbar-refresh"
-      title="Refresh status"
-      aria-label="Refresh status"
-      onclick={() => repoStore.refresh()}
-    >
-      <RefreshCw size={14} class={$repoStore.isLoading ? "animate-spin motion-reduce:animate-none" : ""} aria-hidden="true" />
-    </button>
     </div>
   </div>
 </nav>

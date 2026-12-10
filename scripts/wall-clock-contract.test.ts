@@ -52,8 +52,12 @@ describe("wall-clock limits in tests", () => {
   });
 
   it("recognises an unscaled limit when one is written", () => {
-    expect(UNSCALED.some((pattern) => pattern.test("expect(performance.now() - started).toBeLessThan(120);"))).toBe(true);
+    expect(UNSCALED.some((pattern) => pattern.test("expect(performance.now() - started).toBeLessThan(120);"))).toBe(
+      true,
+    );
     expect(UNSCALED.some((pattern) => pattern.test("expect(elapsed).toBeLessThan(1_000);"))).toBe(true);
-    expect(UNSCALED.some((pattern) => pattern.test("expect(elapsed).toBeLessThan(wallClockBudget(1_000));"))).toBe(false);
+    expect(UNSCALED.some((pattern) => pattern.test("expect(elapsed).toBeLessThan(wallClockBudget(1_000));"))).toBe(
+      false,
+    );
   });
 });

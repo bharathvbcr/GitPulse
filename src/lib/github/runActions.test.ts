@@ -27,14 +27,7 @@ describe("canRerunRun", () => {
 
 describe("canCancelRun", () => {
   it("allows every in-flight state and refuses finished ones", () => {
-    for (const status of [
-      "in_progress",
-      "queued",
-      "pending",
-      "waiting",
-      "requested",
-      "QUEUED",
-    ]) {
+    for (const status of ["in_progress", "queued", "pending", "waiting", "requested", "QUEUED"]) {
       expect(canCancelRun({ status }), status).toBe(true);
     }
     for (const status of ["completed", "cancelled", "failure", ""]) {
@@ -70,18 +63,10 @@ describe("isWorkflowDispatchable", () => {
 
 describe("ciLocalVerdict", () => {
   it("fails loudly first, then reports skips, then plain passes", () => {
-    expect(ciLocalVerdict({ passed: 2, failed: 1, skipped: 3 })).toBe(
-      "full suite failed (1 step)",
-    );
-    expect(ciLocalVerdict({ passed: 1, failed: 2, skipped: 0 })).toBe(
-      "full suite failed (2 steps)",
-    );
-    expect(ciLocalVerdict({ passed: 5, failed: 0, skipped: 1 })).toBe(
-      "full suite passed with 1 skipped",
-    );
-    expect(ciLocalVerdict({ passed: 6, failed: 0, skipped: 0 })).toBe(
-      "full suite passed (6 steps)",
-    );
+    expect(ciLocalVerdict({ passed: 2, failed: 1, skipped: 3 })).toBe("full suite failed (1 step)");
+    expect(ciLocalVerdict({ passed: 1, failed: 2, skipped: 0 })).toBe("full suite failed (2 steps)");
+    expect(ciLocalVerdict({ passed: 5, failed: 0, skipped: 1 })).toBe("full suite passed with 1 skipped");
+    expect(ciLocalVerdict({ passed: 6, failed: 0, skipped: 0 })).toBe("full suite passed (6 steps)");
   });
 
   it("never badges affected tests from a fail-closed full suite", () => {
@@ -128,13 +113,9 @@ describe("previewSlice", () => {
   const list = (n: number) => Array.from({ length: n }, (_, i) => `row-${i}`);
 
   it("caps the collapsed list at the preview count and expands to all", () => {
-    expect(previewSlice(list(50), false, WORKFLOW_PREVIEW_COUNT)).toHaveLength(
-      WORKFLOW_PREVIEW_COUNT,
-    );
+    expect(previewSlice(list(50), false, WORKFLOW_PREVIEW_COUNT)).toHaveLength(WORKFLOW_PREVIEW_COUNT);
     expect(previewSlice(list(50), true, WORKFLOW_PREVIEW_COUNT)).toHaveLength(50);
-    expect(previewSlice(list(20), false, RUN_PREVIEW_COUNT)).toHaveLength(
-      RUN_PREVIEW_COUNT,
-    );
+    expect(previewSlice(list(20), false, RUN_PREVIEW_COUNT)).toHaveLength(RUN_PREVIEW_COUNT);
   });
 
   it("keeps the first rows, so expanding only ever appends", () => {
@@ -143,9 +124,7 @@ describe("previewSlice", () => {
     const all = list(12);
     const collapsed = previewSlice(all, false, WORKFLOW_PREVIEW_COUNT);
     expect(collapsed).toEqual(all.slice(0, collapsed.length));
-    expect(previewSlice(all, true, WORKFLOW_PREVIEW_COUNT).slice(0, collapsed.length)).toEqual(
-      collapsed,
-    );
+    expect(previewSlice(all, true, WORKFLOW_PREVIEW_COUNT).slice(0, collapsed.length)).toEqual(collapsed);
   });
 
   it("never renders an empty list for a repository that has rows", () => {

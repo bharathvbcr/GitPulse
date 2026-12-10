@@ -13,11 +13,7 @@ export function looksLikeMacOS(platform: string, ua: string, maxTouchPoints: num
 
 export function isMacOS(): boolean {
   if (typeof navigator === "undefined") return false;
-  return looksLikeMacOS(
-    navigator.platform || "",
-    navigator.userAgent || "",
-    navigator.maxTouchPoints,
-  );
+  return looksLikeMacOS(navigator.platform || "", navigator.userAgent || "", navigator.maxTouchPoints);
 }
 
 export function isTauri(): boolean {

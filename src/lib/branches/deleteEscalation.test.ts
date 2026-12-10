@@ -34,11 +34,7 @@ describe("classifyDeleteFailure", () => {
       "error: the branch 'feat/x' is not fully merged.\nIf you are sure you want to delete it, run 'git branch -D feat/x'.",
       "unmerged",
     ],
-    [
-      "legacy capitalised unmerged wording",
-      "error: The branch 'feat/x' is not fully merged.",
-      "unmerged",
-    ],
+    ["legacy capitalised unmerged wording", "error: The branch 'feat/x' is not fully merged.", "unmerged"],
     [
       "default-branch guard refusal (Rust)",
       "refusing to force-delete 'main': it resolves to the repository's default branch",
@@ -80,11 +76,7 @@ describe("escalateDeleteDecision", () => {
       "refusing to force-delete 'feat/x': it is checked out in a linked worktree",
       { kind: "worktree-checked-out", canRetryForce: false },
     ],
-    [
-      "unknown refusal does not escalate",
-      "fatal: something else entirely",
-      { kind: "other", canRetryForce: false },
-    ],
+    ["unknown refusal does not escalate", "fatal: something else entirely", { kind: "other", canRetryForce: false }],
   ] as const)("%s", (_label, errorText, expected) => {
     const decision = escalateDeleteDecision(errorText, branch);
     expect(decision.kind).toBe(expected.kind);
@@ -93,10 +85,8 @@ describe("escalateDeleteDecision", () => {
 
   it("offers no confirm copy for protected refusals and unknown failures", () => {
     expect(
-      escalateDeleteDecision(
-        "refusing to force-delete 'feat/x': it is checked out in a linked worktree",
-        branch,
-      ).message,
+      escalateDeleteDecision("refusing to force-delete 'feat/x': it is checked out in a linked worktree", branch)
+        .message,
     ).toBeNull();
     expect(
       escalateDeleteDecision("refusing to force-delete 'main': it resolves to the repository's default branch", branch)
@@ -112,18 +102,18 @@ describe("escalateDeleteDecision", () => {
 
   it("singularises one commit", () => {
     const message =
-      escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branchInfo({ commits_ahead_of_base: 1 }))
-        .message ?? "";
+      escalateDeleteDecision(
+        "error: the branch 'feat/x' is not fully merged.",
+        branchInfo({ commits_ahead_of_base: 1 }),
+      ).message ?? "";
     expect(message).toContain("1 commit not on main");
     expect(message).not.toContain("1 commits");
   });
 
   it("includes gone-upstream wording when the upstream is gone", () => {
     const message =
-      escalateDeleteDecision(
-        "error: the branch 'feat/x' is not fully merged.",
-        branchInfo({ is_gone: true }),
-      ).message ?? "";
+      escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branchInfo({ is_gone: true }))
+        .message ?? "";
     expect(message).toContain("upstream is gone");
     expect(message).toContain("exist nowhere else");
   });
@@ -135,10 +125,8 @@ describe("escalateDeleteDecision", () => {
 
   it("falls back to a generic base label when compared_to is missing", () => {
     const message =
-      escalateDeleteDecision(
-        "error: the branch 'feat/x' is not fully merged.",
-        branchInfo({ compared_to: null }),
-      ).message ?? "";
+      escalateDeleteDecision("error: the branch 'feat/x' is not fully merged.", branchInfo({ compared_to: null }))
+        .message ?? "";
     expect(message).toContain("not on the base branch");
   });
 

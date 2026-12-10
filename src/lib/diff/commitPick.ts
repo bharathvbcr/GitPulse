@@ -7,8 +7,7 @@ import { formatError } from "../ui/formatError";
  * commit that touched one file" and which was then cached for good.
  */
 export type CommitFilesRead =
-  | { commitId: string; files: CommitFileChange[]; error: null }
-  | { commitId: string; files: null; error: string };
+  { commitId: string; files: CommitFileChange[]; error: null } | { commitId: string; files: null; error: string };
 
 export type CommitPickDeps = {
   /** The repository on screen now; a pick that started under another one is dropped. */

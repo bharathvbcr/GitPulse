@@ -179,9 +179,7 @@
   const activeViewMeta = $derived(VIEW_REGISTRY[activeView]);
   // Only what is turned on: the tour must not walk the reader into a view
   // that Settings → Features closed.
-  const tourViews = $derived(
-    enabledViews($featureStore.disabled).map((id) => VIEW_REGISTRY[id]),
-  );
+  const tourViews = $derived(enabledViews($featureStore.disabled).map((id) => VIEW_REGISTRY[id]));
   const tourViewCount = $derived(
     ["no", "one", "two", "three", "four", "five"][tourViews.length] ?? String(tourViews.length),
   );
@@ -192,9 +190,7 @@
   const surfaces = $derived(workspaceSurfaces($hostPlatform.os));
   const privacyCards = $derived(privacyLayers($hostPlatform.os));
   const tipCards = $derived(powerTips($hostPlatform.os));
-  const notifEntry = $derived(
-    permissionsSnapshot?.permissions.find((entry) => entry.id === "notifications") ?? null,
-  );
+  const notifEntry = $derived(permissionsSnapshot?.permissions.find((entry) => entry.id === "notifications") ?? null);
   const isTranslocated = $derived(permissionsSnapshot?.bundle.translocated === true);
   const showAllowNotifications = $derived(
     $hostPlatform.os === "macos" && isTauri() && notifEntry?.can_request_in_app === true,
@@ -203,9 +199,7 @@
     $hostPlatform.os === "macos" &&
       isTauri() &&
       notifEntry !== null &&
-      (notifEntry.status === "denied" ||
-        notifEntry.status === "stale" ||
-        notifEntry.status === "not_granted"),
+      (notifEntry.status === "denied" || notifEntry.status === "stale" || notifEntry.status === "not_granted"),
   );
   const targetSystemPane = $derived<SystemSettingsPane>("notifications");
   const checklist = $derived([
@@ -284,8 +278,7 @@
       await nativeNotificationStatus(true);
       await loadPermissionsSnapshot(true);
     } catch (error) {
-      actionError =
-        error instanceof Error ? error.message : "Couldn't request notification access.";
+      actionError = error instanceof Error ? error.message : "Couldn't request notification access.";
     } finally {
       requestingNotifications = false;
     }
@@ -297,8 +290,7 @@
       const mod = await import("../../desktop/permissions");
       await mod.openSystemSettingsPane(targetSystemPane);
     } catch (error) {
-      actionError =
-        error instanceof Error ? error.message : "Couldn't open System Settings.";
+      actionError = error instanceof Error ? error.message : "Couldn't open System Settings.";
     }
   }
 
@@ -306,7 +298,11 @@
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     heading?.focus();
     $effect(() => {
-      if (live) return observeTourTarget(selector, node, (rect, next) => { target = rect; position = next; });
+      if (live)
+        return observeTourTarget(selector, node, (rect, next) => {
+          target = rect;
+          position = next;
+        });
       target = null;
       const trap = trapFocus(node, { autofocus: false });
       return () => trap.destroy();
@@ -464,20 +460,29 @@
         {/each}
       </nav>
 
-      <div class="space-y-3 text-sm text-textMuted leading-relaxed min-h-0 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
+      <div
+        class="space-y-3 text-sm text-textMuted leading-relaxed min-h-0 overflow-y-auto scroll-py-8"
+        data-dialog-body
+        use:scrollEdgeFade
+      >
         <div class="flex items-center gap-2.5">
           {#if step === "welcome"}
             <Logo size={28} variant="badge" />
           {/if}
-          <h1 id="product-tour-title" bind:this={heading} tabindex="-1" class="text-lg font-semibold text-textPrimary outline-none">
+          <h1
+            id="product-tour-title"
+            bind:this={heading}
+            tabindex="-1"
+            class="text-lg font-semibold text-textPrimary outline-none"
+          >
             {chapter.title}
           </h1>
         </div>
 
         {#if step === "welcome"}
           <p>
-            Take a guided tour of Waylode. Open a repository, switch across its {tourViewCount} views, explore
-            Fleet and Agents, and review local-first permissions.
+            Take a guided tour of Waylode. Open a repository, switch across its {tourViewCount} views, explore Fleet and Agents,
+            and review local-first permissions.
           </p>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {#each WELCOME_PILLARS as pillar (pillar.id)}
@@ -494,7 +499,8 @@
           <p>
             {target
               ? "Try the highlighted Open button to choose a repository, or clone one from the menu beside it. You can also drop a folder onto the window or use the button below."
-              : "Use the button below to choose a repository, or drop a folder onto the window."} If a repository could run its own code, review
+              : "Use the button below to choose a repository, or drop a folder onto the window."} If a repository could run
+            its own code, review
             <strong>Trust and Open</strong> when asked.
           </p>
           <button type="button" class="gp-btn" disabled={busy} onclick={() => openRepository()}>
@@ -552,8 +558,8 @@
           </p>
         {:else if step === "workspace"}
           <p>
-            Manage every repository at once, coordinate parallel coding agents, and keep persistent shells
-            underneath any view.
+            Manage every repository at once, coordinate parallel coding agents, and keep persistent shells underneath
+            any view.
           </p>
           <div class="space-y-2">
             {#each surfaces as surface (surface.id)}
@@ -588,19 +594,15 @@
           {#if fleetOpen || agentsOpen || terminalOpen}
             <p role="status" class="tour-success">
               <Check size={15} />
-              {agentsOpen
-                ? "Agents is open."
-                : fleetOpen
-                  ? "Fleet is open."
-                  : "Terminal Dock is open."}
+              {agentsOpen ? "Agents is open." : fleetOpen ? "Fleet is open." : "Terminal Dock is open."}
             </p>
           {:else if !repositoryPath && onToggleTerminal}
             <p class="text-xs">Terminal Dock attaches to an open repository; Fleet and Agents work anytime.</p>
           {/if}
         {:else if step === "tasks"}
           <p>
-            Organize work across a 5-column Kanban board ({TASKS_BOARD_COLUMNS.join(" · ")}) and hand tasks
-            directly to an agent worktree with <strong>Send to agent</strong>.
+            Organize work across a 5-column Kanban board ({TASKS_BOARD_COLUMNS.join(" · ")}) and hand tasks directly to
+            an agent worktree with <strong>Send to agent</strong>.
           </p>
           <div class="tour-tile">
             <div class="text-xs font-medium text-textPrimary flex items-center gap-1.5">
@@ -621,12 +623,13 @@
             </p>
           {/if}
           <p class="text-xs">
-            The code map adds code intelligence; Manvi provides policy and agent workflows. Configure either when you need it.
+            The code map adds code intelligence; Manvi provides policy and agent workflows. Configure either when you
+            need it.
           </p>
         {:else if step === "agents-setup"}
           <p>
-            Waylode works out of the box and pairs with bundled MCP tools plus optional native CLIs when you want
-            deeper automation.
+            Waylode works out of the box and pairs with bundled MCP tools plus optional native CLIs when you want deeper
+            automation.
           </p>
           <div class="tour-tile space-y-2" data-testid="tour-tools-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -702,7 +705,10 @@
                     <span>{tool.name}</span>
                   </span>
                   <div class="flex items-center gap-1.5">
-                    <span class="gp-chip" data-tone={(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "ok" : "warn") : undefined}>
+                    <span
+                      class="gp-chip"
+                      data-tone={(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "ok" : "warn") : undefined}
+                    >
                       {(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "Ready" : "Not installed") : tool.badge}
                     </span>
                     {#if (isDevcouncil || isManvi) && !isReady}
@@ -711,7 +717,8 @@
                         class="gp-btn"
                         data-size="sm"
                         disabled={$installingTool !== null || !canInstallSingle}
-                        onclick={() => void (isDevcouncil ? runInstall("devmap", null, "analysis") : runInstall("manvi"))}
+                        onclick={() =>
+                          void (isDevcouncil ? runInstall("devmap", null, "analysis") : runInstall("manvi"))}
                       >
                         Install
                       </button>
@@ -721,7 +728,9 @@
                 <p class="text-xs text-textMuted mt-0.5 leading-snug">{tool.summary}</p>
                 {#if blockedSingle}
                   <p class="text-meta text-warn mt-1">
-                    {isDevcouncil ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites." : "Needs Go — open Set up optional tools to review prerequisites."}
+                    {isDevcouncil
+                      ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites."
+                      : "Needs Go — open Set up optional tools to review prerequisites."}
                   </p>
                 {/if}
               </div>
@@ -742,14 +751,22 @@
               <div class="flex items-center justify-between gap-2">
                 <span class="text-xs font-semibold text-textPrimary">App signing &amp; location</span>
                 {#if signingSummary}
-                  <span class="gp-chip" data-tone={isTranslocated ? "warn" : signingSummary.tone === "muted" ? undefined : signingSummary.tone}>
+                  <span
+                    class="gp-chip"
+                    data-tone={isTranslocated
+                      ? "warn"
+                      : signingSummary.tone === "muted"
+                        ? undefined
+                        : signingSummary.tone}
+                  >
                     {isTranslocated ? "Translocated" : signingSummary.label}
                   </span>
                 {/if}
               </div>
               {#if isTranslocated}
                 <p class="text-xs text-warn leading-snug">
-                  Running from a translocated DMG path — move Waylode.app to /Applications so system permissions persist.
+                  Running from a translocated DMG path — move Waylode.app to /Applications so system permissions
+                  persist.
                 </p>
               {:else if permissionsSnapshot.bundle.signing_kind === "adhoc" || permissionsSnapshot.bundle.signing_kind === "unsigned"}
                 <p class="text-xs text-textMuted leading-snug">{signingSummary?.persistenceNote}</p>
@@ -762,7 +779,10 @@
                 <div class="flex items-center justify-between gap-2 pt-1">
                   <span class="text-xs font-semibold text-textPrimary">Notifications</span>
                   {#if notificationBadge}
-                    <span class="gp-chip" data-tone={notificationBadge.tone === "muted" ? undefined : notificationBadge.tone}>
+                    <span
+                      class="gp-chip"
+                      data-tone={notificationBadge.tone === "muted" ? undefined : notificationBadge.tone}
+                    >
                       {notificationBadge.label}
                     </span>
                   {/if}
@@ -782,18 +802,27 @@
             {/each}
           </div>
           <p class="text-xs">
-            Repository trust is a separate Waylode decision; it does not override denied folder access. Opening Waylode at login is optional in Settings.
+            Repository trust is a separate Waylode decision; it does not override denied folder access. Opening Waylode
+            at login is optional in Settings.
           </p>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="gp-btn" onclick={onSettings}>Open Settings</button>
             <button type="button" class="gp-btn" onclick={openPermissionsPanel}>Open Privacy &amp; Permissions</button>
             {#if showAllowNotifications}
-              <button type="button" class="gp-btn" disabled={requestingNotifications} onclick={() => void allowNotificationsAction()}>
-                <Bell size={14} /> {requestingNotifications ? "Requesting…" : "Allow Notifications"}
+              <button
+                type="button"
+                class="gp-btn"
+                disabled={requestingNotifications}
+                onclick={() => void allowNotificationsAction()}
+              >
+                <Bell size={14} />
+                {requestingNotifications ? "Requesting…" : "Allow Notifications"}
               </button>
             {/if}
             {#if showOpenSystemSettings}
-              <button type="button" class="gp-btn" onclick={() => void openSystemSettingsAction()}>Open System Settings</button>
+              <button type="button" class="gp-btn" onclick={() => void openSystemSettingsAction()}
+                >Open System Settings</button
+              >
             {/if}
           </div>
           {#if settingsVisited}
@@ -802,7 +831,8 @@
             </p>
           {:else}
             <p class="text-xs">
-              Explore Settings, then close it to return to this step. The tour does not change permissions or credentials.
+              Explore Settings, then close it to return to this step. The tour does not change permissions or
+              credentials.
             </p>
           {/if}
         {:else if step === "tips"}
@@ -855,7 +885,8 @@
             </ul>
           </div>
           <p class="text-xs">
-            Skipped steps stay optional. Finishing records the tour as complete; it does not grant access or confirm a repository operation.
+            Skipped steps stay optional. Finishing records the tour as complete; it does not grant access or confirm a
+            repository operation.
           </p>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="gp-btn" onclick={() => openRepository(true)}>
@@ -890,7 +921,8 @@
             <button type="button" class="gp-btn-primary" onclick={() => tour.finish()}>Finish</button>
           {:else}
             <button type="button" class="gp-btn-primary" onclick={() => move(true)}>
-              {step === "welcome" ? "Start tour" : achieved ? "Continue" : "Skip step"} <ArrowRight size={14} />
+              {step === "welcome" ? "Start tour" : achieved ? "Continue" : "Skip step"}
+              <ArrowRight size={14} />
             </button>
           {/if}
         </div>
@@ -900,15 +932,78 @@
 {/if}
 
 <style>
-  .tour-modal { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; padding: 16px; background: color-mix(in srgb, black 40%, transparent); }
-  .tour-live { position: fixed; inset: 0; pointer-events: none; }
-  .tour-card { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: hidden; padding: 24px; display: flex; flex-direction: column; gap: 14px; pointer-events: auto; }
-  .tour-coach { position: absolute; width: min(400px, calc(100vw - 32px)); padding: 20px; }
-  .tour-spotlight { position: fixed; border: 2px solid var(--color-accent); border-radius: var(--gp-r-md); box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-accent) 15%, transparent); pointer-events: none; }
-  .tour-tile { border: 1px solid var(--color-edge); background: color-mix(in srgb, var(--color-surfaceHover) 45%, transparent); border-radius: var(--gp-r-md); padding: 10px 12px; }
-  .tour-success { display: flex; align-items: flex-start; gap: 8px; color: var(--color-textPrimary); }
-  .tour-success :global(svg) { flex-shrink: 0; margin-top: 3px; color: var(--color-accent); }
-  .tour-focus { font-size: var(--text-xs); color: var(--color-accent); text-decoration: underline; text-underline-offset: 3px; }
-  @media (prefers-reduced-motion: no-preference) { .tour-card { animation: tour-enter var(--gp-dur-fast) var(--gp-ease-effect); } }
-  @keyframes tour-enter { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+  .tour-modal {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: color-mix(in srgb, black 40%, transparent);
+  }
+  .tour-live {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+  }
+  .tour-card {
+    width: min(560px, calc(100vw - 32px));
+    max-height: calc(100dvh - 32px);
+    overflow: hidden;
+    padding: 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    pointer-events: auto;
+  }
+  .tour-coach {
+    position: absolute;
+    width: min(400px, calc(100vw - 32px));
+    padding: 20px;
+  }
+  .tour-spotlight {
+    position: fixed;
+    border: 2px solid var(--color-accent);
+    border-radius: var(--gp-r-md);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-accent) 15%, transparent);
+    pointer-events: none;
+  }
+  .tour-tile {
+    border: 1px solid var(--color-edge);
+    background: color-mix(in srgb, var(--color-surfaceHover) 45%, transparent);
+    border-radius: var(--gp-r-md);
+    padding: 10px 12px;
+  }
+  .tour-success {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    color: var(--color-textPrimary);
+  }
+  .tour-success :global(svg) {
+    flex-shrink: 0;
+    margin-top: 3px;
+    color: var(--color-accent);
+  }
+  .tour-focus {
+    font-size: var(--text-xs);
+    color: var(--color-accent);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .tour-card {
+      animation: tour-enter var(--gp-dur-fast) var(--gp-ease-effect);
+    }
+  }
+  @keyframes tour-enter {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
 </style>

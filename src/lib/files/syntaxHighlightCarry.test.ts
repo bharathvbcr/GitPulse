@@ -22,10 +22,7 @@ function tokenizeFile(source: string, language: SupportedLanguage): SyntaxToken[
 
 describe("a block comment stays a comment on every line it covers", () => {
   it("colours the body of a C-style block, not just its opening line", () => {
-    const rows = tokenizeFile(
-      ["/*", " * const answer = 42;", " */", "const real = 1;"].join("\n"),
-      "typescript",
-    );
+    const rows = tokenizeFile(["/*", " * const answer = 42;", " */", "const real = 1;"].join("\n"), "typescript");
     expect(typesOf(rows[0])).toEqual(["comment"]);
     // The regression: this line was re-read as live code, so `const` came back
     // as a keyword inside a comment.

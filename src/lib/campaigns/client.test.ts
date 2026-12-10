@@ -23,16 +23,52 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
 
   it("computes topological DAG layers and catches cycles/missing deps", () => {
     const clean = computeCampaignDagLayers([
-      { id: "a", title: "A", task_id: null, depends_on: [], launcher: "claude", role: "author", status: "passed", error: null },
-      { id: "b", title: "B", task_id: null, depends_on: ["a"], launcher: "codex", role: "verifier", status: "running", error: null },
+      {
+        id: "a",
+        title: "A",
+        task_id: null,
+        depends_on: [],
+        launcher: "claude",
+        role: "author",
+        status: "passed",
+        error: null,
+      },
+      {
+        id: "b",
+        title: "B",
+        task_id: null,
+        depends_on: ["a"],
+        launcher: "codex",
+        role: "verifier",
+        status: "running",
+        error: null,
+      },
     ]);
     expect(clean.hasCycle).toBe(false);
     expect(clean.missingDeps).toEqual([]);
     expect(clean.layers.map((l) => l.map((n) => n.id))).toEqual([["a"], ["b"]]);
 
     const cyclic = computeCampaignDagLayers([
-      { id: "x", title: "X", task_id: null, depends_on: ["y", "missing"], launcher: "claude", role: "author", status: "failed", error: null },
-      { id: "y", title: "Y", task_id: null, depends_on: ["x"], launcher: "claude", role: "verifier", status: "pending", error: null },
+      {
+        id: "x",
+        title: "X",
+        task_id: null,
+        depends_on: ["y", "missing"],
+        launcher: "claude",
+        role: "author",
+        status: "failed",
+        error: null,
+      },
+      {
+        id: "y",
+        title: "Y",
+        task_id: null,
+        depends_on: ["x"],
+        launcher: "claude",
+        role: "verifier",
+        status: "pending",
+        error: null,
+      },
     ]);
     expect(cyclic.hasCycle).toBe(true);
     expect(cyclic.missingDeps).toEqual(["x->missing"]);

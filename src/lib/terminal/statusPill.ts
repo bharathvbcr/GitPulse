@@ -109,15 +109,7 @@ function stripLeadingStatusIcon(title: string): string {
   return title.replace(/^[✳✦★•]+\s+/u, "").trim();
 }
 
-const AGENT_PROCESS_BINARIES = new Set([
-  "claude",
-  "claude-code",
-  "codex",
-  "manvi",
-  "grok",
-  "agy",
-  "antigravity",
-]);
+const AGENT_PROCESS_BINARIES = new Set(["claude", "claude-code", "codex", "manvi", "grok", "agy", "antigravity"]);
 
 function processBaseName(process: string | null | undefined): string {
   const cleaned = cleanTabName(process ?? "", 64).toLowerCase();
@@ -152,11 +144,7 @@ export function sessionName(session: Pick<PillSession, "title" | "label" | "laun
  * Unix shell job-control labels (`"Idle"` / `"Background job"`) never apply
  * to them.
  */
-export function activityPhrase(
-  status: string,
-  context: TerminalContext | null,
-  launcherKind?: TabKind,
-): string | null {
+export function activityPhrase(status: string, context: TerminalContext | null, launcherKind?: TabKind): string | null {
   const procBase = processBaseName(context?.process);
   const isAgentRoot =
     (launcherKind !== undefined && isHandoffCapableLauncher(launcherKind)) ||
@@ -231,8 +219,7 @@ export function terminalPillView(
     if (first) checkoutPathByGroupKey.set(grp.key, first);
   }
   for (const grp of repoGroups) {
-    const parentTabPath =
-      checkoutPathByGroupKey.get(grp.key) ?? (grp.here && input.repoPath ? input.repoPath : null);
+    const parentTabPath = checkoutPathByGroupKey.get(grp.key) ?? (grp.here && input.repoPath ? input.repoPath : null);
     for (const session of grp.sessions) {
       if (grp.here) hereKeys.add(session.key);
       if (parentTabPath) groupPrimaryPathBySessionKey.set(session.key, parentTabPath);
@@ -253,18 +240,12 @@ export function terminalPillView(
     const agentLabel = launcherLabel(launcherKind);
     const rawTitle = cleanSessionTitle(session.title, 120);
     const meaningfulTitle =
-      rawTitle && !isGenericLauncherTitle(rawTitle, launcherKind)
-        ? stripLeadingStatusIcon(rawTitle)
-        : "";
+      rawTitle && !isGenericLauncherTitle(rawTitle, launcherKind) ? stripLeadingStatusIcon(rawTitle) : "";
     const displayTitle = meaningfulTitle ? clip(meaningfulTitle, 56) : null;
     const checkoutDesc = describeCheckout(session.checkout ?? session.repoPath, checkouts, identity);
     let repository = checkoutDesc.repository || displayName(session.repoPath).trim() || "Repository";
     let rawCheckoutName = checkoutDesc.checkout;
-    if (
-      !rawCheckoutName &&
-      session.checkout &&
-      !sameRepo(session.checkout, session.repoPath, identity)
-    ) {
+    if (!rawCheckoutName && session.checkout && !sameRepo(session.checkout, session.repoPath, identity)) {
       const hostDesc = describeCheckout(session.repoPath, checkouts, identity);
       const hostRepo = hostDesc.repository || displayName(session.repoPath).trim();
       if (hostRepo) repository = hostRepo;
@@ -276,8 +257,7 @@ export function terminalPillView(
           : leafName || null;
     }
     const isCurrentRepo =
-      hereKeys.has(session.key) ||
-      Boolean(input.repoPath && sameRepo(session.repoPath, input.repoPath, identity));
+      hereKeys.has(session.key) || Boolean(input.repoPath && sameRepo(session.repoPath, input.repoPath, identity));
     const hasExactTab = checkouts.some((tab) => sameRepo(tab.path, session.repoPath, identity));
     const logoPath = hasExactTab
       ? session.repoPath
@@ -334,13 +314,9 @@ export function terminalPillView(
     };
   }
   const urgent = views.find((view) => Boolean(view.attention));
-  const activeHere = input.repoPath
-    ? views.find((view) => Boolean(view.isActive) && view.isCurrentRepo)
-    : undefined;
+  const activeHere = input.repoPath ? views.find((view) => Boolean(view.isActive) && view.isCurrentRepo) : undefined;
   const highlighted = urgent ?? activeHere ?? null;
-  const summary = highlighted
-    ? line(highlighted.name, highlighted.attention || highlighted.phrase)
-    : null;
+  const summary = highlighted ? line(highlighted.name, highlighted.attention || highlighted.phrase) : null;
   const detail = urgent
     ? `${views.length} sessions · ${line(urgent.name, urgent.attention || null)}`
     : `${views.length} sessions`;

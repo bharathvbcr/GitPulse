@@ -61,7 +61,9 @@
   // the repository palette there, whatever section the last active tab was on,
   // so a hidden History's commit filter or a hidden diff's find never takes it.
   const onRepository = $derived($interfaceStore.globalSurface === "repository");
-  const scope = $derived(pageScope($repoStore.activeTab, activeSectionFor($repoStore.activeTab, $repoStore.viewSections)));
+  const scope = $derived(
+    pageScope($repoStore.activeTab, activeSectionFor($repoStore.activeTab, $repoStore.viewSections)),
+  );
   const provider = $derived(onRepository ? pageSearchFor(scope) : undefined);
   const inPalette = $derived(!provider);
   const value = $derived(inPalette ? paletteText : (provider?.query() ?? ""));
@@ -205,18 +207,54 @@
   {/if}
   {#if find && value.trim()}
     {@const status = find.status()}
-    <span class="shrink-0 px-1 tabular-nums text-micro {status.invalid ? 'text-danger' : 'text-textMuted'}" aria-live="polite" data-find-status>{status.text}</span>
+    <span
+      class="shrink-0 px-1 tabular-nums text-micro {status.invalid ? 'text-danger' : 'text-textMuted'}"
+      aria-live="polite"
+      data-find-status>{status.text}</span
+    >
   {/if}
   {#if find}
-    <button type="button" class="gp-seg-btn shrink-0 px-1.5! text-micro" data-active={find.caseSensitive()} aria-pressed={find.caseSensitive()} onclick={() => find.setCaseSensitive(!find.caseSensitive())} title="Match case">Aa</button>
-    <button type="button" class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro" data-active={find.regex()} aria-pressed={find.regex()} onclick={() => find.setRegex(!find.regex())} title="Regular expression">.*</button>
-    <button type="button" class="gp-icon-btn shrink-0" disabled={!find.status().hasMatches} onclick={() => find.step(-1)} title="Previous match (Shift+Enter)" aria-label="Previous match"><ChevronUp size={13} /></button>
-    <button type="button" class="gp-icon-btn shrink-0" disabled={!find.status().hasMatches} onclick={() => find.step(1)} title="Next match (Enter)" aria-label="Next match"><ChevronDown size={13} /></button>
+    <button
+      type="button"
+      class="gp-seg-btn shrink-0 px-1.5! text-micro"
+      data-active={find.caseSensitive()}
+      aria-pressed={find.caseSensitive()}
+      onclick={() => find.setCaseSensitive(!find.caseSensitive())}
+      title="Match case">Aa</button
+    >
+    <button
+      type="button"
+      class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro"
+      data-active={find.regex()}
+      aria-pressed={find.regex()}
+      onclick={() => find.setRegex(!find.regex())}
+      title="Regular expression">.*</button
+    >
+    <button
+      type="button"
+      class="gp-icon-btn shrink-0"
+      disabled={!find.status().hasMatches}
+      onclick={() => find.step(-1)}
+      title="Previous match (Shift+Enter)"
+      aria-label="Previous match"><ChevronUp size={13} /></button
+    >
+    <button
+      type="button"
+      class="gp-icon-btn shrink-0"
+      disabled={!find.status().hasMatches}
+      onclick={() => find.step(1)}
+      title="Next match (Enter)"
+      aria-label="Next match"><ChevronDown size={13} /></button
+    >
   {/if}
   {#if value}
-    <button type="button" class="gp-icon-btn shrink-0" onclick={clear} title="Clear" aria-label="Clear search"><X size={13} /></button>
+    <button type="button" class="gp-icon-btn shrink-0" onclick={clear} title="Clear" aria-label="Clear search"
+      ><X size={13} /></button
+    >
   {:else if !focused && copy.showKeycap}
-    <span class="gp-keycap mr-1.5 shrink-0 text-micro!" aria-hidden="true">{shortcutTextLabel("⌘F", $hostPlatform.os)}</span>
+    <span class="gp-keycap mr-1.5 shrink-0 text-micro!" aria-hidden="true"
+      >{shortcutTextLabel("⌘F", $hostPlatform.os)}</span
+    >
   {/if}
 </div>
 

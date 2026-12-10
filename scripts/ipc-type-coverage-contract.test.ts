@@ -46,27 +46,45 @@ const NOT_PAYLOADS = new Set(["Result", "Vec", "Option", "String", "HashMap", "B
 const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   [
     "TranscriptRead",
-    { reason: "internally tagged enum, not a struct; parseSavedTranscript in src/lib/terminal/savedTranscript.ts refuses any shape but the known states (found, missing, unreadable, reused, unavailable), pinned by savedTranscript.test.ts and the Rust proto round-trip test" },
+    {
+      reason:
+        "internally tagged enum, not a struct; parseSavedTranscript in src/lib/terminal/savedTranscript.ts refuses any shape but the known states (found, missing, unreadable, reused, unavailable), pinned by savedTranscript.test.ts and the Rust proto round-trip test",
+    },
   ],
   [
     "ToolConfig",
-    { reason: "returned by cmd_config_import, whose only caller (importToolsConfig in src/lib/mods/modStore.ts) discards it: the Profiles pane reports success or the thrown message, and re-reads settings through their own typed commands" },
+    {
+      reason:
+        "returned by cmd_config_import, whose only caller (importToolsConfig in src/lib/mods/modStore.ts) discards it: the Profiles pane reports success or the thrown message, and re-reads settings through their own typed commands",
+    },
   ],
   [
     "Value",
-    { reason: "serde_json::Value, the portable config export document of cmd_config_export: free-form JSON by design (schema waylode-tools-export/1), read as Record<string, unknown> and re-validated field by field by cmd_config_import before anything is stored" },
+    {
+      reason:
+        "serde_json::Value, the portable config export document of cmd_config_export: free-form JSON by design (schema waylode-tools-export/1), read as Record<string, unknown> and re-validated field by field by cmd_config_import before anything is stored",
+    },
   ],
   [
     "ApprovalView",
-    { reason: "its tier field is the Rust runner::approval::Tier (src-tauri/src/runner/approval.rs), mirrored in src/lib/runners/client.ts as ApprovalTier; the struct checker compares type names, and the TS name Tier is already taken by the host-load union in src/lib/stores/hostLoadStore.ts, which enum-variant-contract resolves by name, so a CONTRACTS row would report the rename as drift" },
+    {
+      reason:
+        "its tier field is the Rust runner::approval::Tier (src-tauri/src/runner/approval.rs), mirrored in src/lib/runners/client.ts as ApprovalTier; the struct checker compares type names, and the TS name Tier is already taken by the host-load union in src/lib/stores/hostLoadStore.ts, which enum-variant-contract resolves by name, so a CONTRACTS row would report the rename as drift",
+    },
   ],
   [
     "AutoFetchOutcome",
-    { reason: "internally tagged enum, not a struct; parseAutoFetchOutcome in src/lib/repos/autoFetch.ts refuses any shape but the two variants, pinned by autoFetch.test.ts and the Rust auto_fetch test" },
+    {
+      reason:
+        "internally tagged enum, not a struct; parseAutoFetchOutcome in src/lib/repos/autoFetch.ts refuses any shape but the two variants, pinned by autoFetch.test.ts and the Rust auto_fetch test",
+    },
   ],
   [
     "ClaudeCredentialStatus",
-    { reason: "the TS interface is the camelCase result of claudeCredentialStatus in src/lib/workbench/claudeKey.ts, not the wire shape: it reads each snake_case key (key_saved, account, account_error) and throws on a malformed answer, pinned by claudeKey.test.ts. A CONTRACTS row would report the renaming as drift." },
+    {
+      reason:
+        "the TS interface is the camelCase result of claudeCredentialStatus in src/lib/workbench/claudeKey.ts, not the wire shape: it reads each snake_case key (key_saved, account, account_error) and throws on a malformed answer, pinned by claudeKey.test.ts. A CONTRACTS row would report the renaming as drift.",
+    },
   ],
   [
     "GraphVizLoad",
@@ -86,27 +104,93 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["CodeintelNeighbors", { reason: "mirrored in src/lib/codeintel/types.ts — expand codeintel CONTRACTS" }],
   ["ConnectOutcome", { reason: "mirrored in src/lib/tools/agentConnect.ts; covered by agentConnect.test.ts" }],
   ["ConnectPlan", { reason: "mirrored in src/lib/tools/agentConnect.ts; covered by agentConnect.test.ts" }],
-  ["ConsoleContext", { reason: "Dock Console context read, mirrored in src/lib/terminal/consoleContext.ts; ConsoleScriptSuggestion.kind is a Rust string the TS side narrows to the ConsoleScriptKind union, which a field-for-field row reports as drift" }],
+  [
+    "ConsoleContext",
+    {
+      reason:
+        "Dock Console context read, mirrored in src/lib/terminal/consoleContext.ts; ConsoleScriptSuggestion.kind is a Rust string the TS side narrows to the ConsoleScriptKind union, which a field-for-field row reports as drift",
+    },
+  ],
   ["DeadbranchBackupInfo", { reason: "deadbranch backup list; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchCleanResult", { reason: "deadbranch prune outcome; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchRestoreResult", { reason: "deadbranch restore outcome; mirrored in src/lib/branches/types.ts" }],
   ["DeadbranchScanResult", { reason: "deadbranch scan result; mirrored in src/lib/branches/types.ts" }],
   ["Graph", { reason: "MarkDev vault graph JSON; pending CONTRACTS row" }],
   ["InstallOutcome", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
-  ["IpcError", { reason: "the command error payload; TypeScript reads it as the IpcError class in src/lib/ipc/invoke.ts, pinned per kind by src-tauri/src/ipc_error/wire_cases.json (Rust ipc_error tests and ipcError.test.ts) and by enum-variant-contract" }],
-  ["LegacyHostReport", { reason: "carries the internally tagged enum LegacyStatus (`state`), which the struct checker does not model; read at the boundary by parseLegacyHosts in src/lib/terminal/legacySessions.ts, which validates every field and turns any state but `listed` into an unlisted host, pinned by legacySessions.test.ts and the Rust legacy tests" }],
-  ["FileWriteError", { reason: "internally tagged enum (`code`) the struct checker does not model; mirrored in src/lib/files/types.ts and read by src/lib/files/fileWrite.ts, pinned by the Rust contract test file_write_error_serializes_to_the_contract_shape" }],
-  ["KillOutcome", { reason: "unit enum (`killed` / `skipped_protected`), not a struct; the TypeScript union of the same name in src/lib/terminal/killOrigin.ts is held to its variants by enum-variant-contract.test.ts, and settleKill reads it by value, pinned by killOrigin.test.ts" }],
+  [
+    "IpcError",
+    {
+      reason:
+        "the command error payload; TypeScript reads it as the IpcError class in src/lib/ipc/invoke.ts, pinned per kind by src-tauri/src/ipc_error/wire_cases.json (Rust ipc_error tests and ipcError.test.ts) and by enum-variant-contract",
+    },
+  ],
+  [
+    "LegacyHostReport",
+    {
+      reason:
+        "carries the internally tagged enum LegacyStatus (`state`), which the struct checker does not model; read at the boundary by parseLegacyHosts in src/lib/terminal/legacySessions.ts, which validates every field and turns any state but `listed` into an unlisted host, pinned by legacySessions.test.ts and the Rust legacy tests",
+    },
+  ],
+  [
+    "FileWriteError",
+    {
+      reason:
+        "internally tagged enum (`code`) the struct checker does not model; mirrored in src/lib/files/types.ts and read by src/lib/files/fileWrite.ts, pinned by the Rust contract test file_write_error_serializes_to_the_contract_shape",
+    },
+  ],
+  [
+    "KillOutcome",
+    {
+      reason:
+        "unit enum (`killed` / `skipped_protected`), not a struct; the TypeScript union of the same name in src/lib/terminal/killOrigin.ts is held to its variants by enum-variant-contract.test.ts, and settleKill reads it by value, pinned by killOrigin.test.ts",
+    },
+  ],
   ["LadderAssessment", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["LiveRefreshOutcome", { reason: "devmap live refresh; pending CONTRACTS row" }],
-  ["MaviAttachmentInfo", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/mavi/types.ts and built field by field in src-tauri/src/mavi/wire.rs" }],
-  ["FeaturesView", { reason: "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/features/featureStore.ts and read field by field in adopt(), pinned by featureStore.test.ts and the Rust tool_config features_* tests" }],
-  ["ManviStatus", { reason: "`manvi use --json` read-out; carries a serde(skip) typed selection and a nested selection union a field-for-field row cannot express" }],
-  ["MergeTeardownError", { reason: "internally tagged enum (`code`) the struct checker does not model; mirrored in src/lib/branches/types.ts and read by src/lib/branches/mergeTeardown.ts, pinned by the Rust contract test the_result_and_every_error_serialize_to_the_contract_shape" }],
-  ["PeerInboxPending", { reason: "the TS PeerInboxPending in src/lib/terminal/peerInbox.ts is the camelCase result of parsePeerInboxPending, which reads each snake_case key (wakes, auto_wake) and drops any wake that names no message, pinned by peerInbox.test.ts and the Rust desktop::peer_wake tests. A CONTRACTS row would report the renaming as drift." }],
+  [
+    "MaviAttachmentInfo",
+    {
+      reason:
+        "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/mavi/types.ts and built field by field in src-tauri/src/mavi/wire.rs",
+    },
+  ],
+  [
+    "FeaturesView",
+    {
+      reason:
+        "camelCase wire struct (`rename_all`), which the struct checker refuses by design; mirrored in src/lib/features/featureStore.ts and read field by field in adopt(), pinned by featureStore.test.ts and the Rust tool_config features_* tests",
+    },
+  ],
+  [
+    "ManviStatus",
+    {
+      reason:
+        "`manvi use --json` read-out; carries a serde(skip) typed selection and a nested selection union a field-for-field row cannot express",
+    },
+  ],
+  [
+    "MergeTeardownError",
+    {
+      reason:
+        "internally tagged enum (`code`) the struct checker does not model; mirrored in src/lib/branches/types.ts and read by src/lib/branches/mergeTeardown.ts, pinned by the Rust contract test the_result_and_every_error_serialize_to_the_contract_shape",
+    },
+  ],
+  [
+    "PeerInboxPending",
+    {
+      reason:
+        "the TS PeerInboxPending in src/lib/terminal/peerInbox.ts is the camelCase result of parsePeerInboxPending, which reads each snake_case key (wakes, auto_wake) and drops any wake that names no message, pinned by peerInbox.test.ts and the Rust desktop::peer_wake tests. A CONTRACTS row would report the renaming as drift.",
+    },
+  ],
   ["PreflightReport", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["PreviewOutcome", { reason: "devmap preview batch; pending CONTRACTS row" }],
-  ["ReliefOutcome", { reason: "internally tagged enum (`state`) the struct checker does not model; mirrored as ReliefOutcome in src/lib/health/hostRelief.ts and held to its variants by enum-variant-contract.test.ts, read by hostRelief.test.ts and the Rust wire-name test the_wire_names_are_the_contract" }],
+  [
+    "ReliefOutcome",
+    {
+      reason:
+        "internally tagged enum (`state`) the struct checker does not model; mirrored as ReliefOutcome in src/lib/health/hostRelief.ts and held to its variants by enum-variant-contract.test.ts, read by hostRelief.test.ts and the Rust wire-name test the_wire_names_are_the_contract",
+    },
+  ],
   ["RepoMapLoad", { reason: "repo map panel load; pending CONTRACTS row" }],
   ["SearchHit", { reason: "MarkDev / vault search hit; pending CONTRACTS row" }],
   ["ReflinkResult", { reason: "worktree CoW clone result; mirrored in src/lib/branches/types.ts" }],
@@ -207,9 +291,7 @@ pub async fn cmd_real(repo: String) -> Result<RealPayload, String> {
   it("keeps the exemption list honest: nothing listed is secretly covered", () => {
     // An exemption that no longer applies should be deleted, not left to imply
     // the gap is bigger than it is.
-    const stale = [...UNCHECKED.keys()].filter(
-      (name) => covered.has(name) || !returned.has(name),
-    );
+    const stale = [...UNCHECKED.keys()].filter((name) => covered.has(name) || !returned.has(name));
     expect(stale, "these are no longer unchecked IPC types").toEqual([]);
   });
 

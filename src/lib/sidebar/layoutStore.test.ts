@@ -1,5 +1,19 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { SIDEBAR_VIEWS, sidebarViewForKey, dockExplorerMove, isFreshExplorerRequest, requestDockExplorer, requestSidebarExplorerFocus, setSidebarExplorerDocked, sidebarExplorerDocked, sidebarExplorerFocusRequest, sidebarExplorerRepo, EXPLORER_REQUEST_FRESH_MS, dockExplorerRepos, setDockExplorerShown } from "./layoutStore";
+import {
+  SIDEBAR_VIEWS,
+  sidebarViewForKey,
+  dockExplorerMove,
+  isFreshExplorerRequest,
+  requestDockExplorer,
+  requestSidebarExplorerFocus,
+  setSidebarExplorerDocked,
+  sidebarExplorerDocked,
+  sidebarExplorerFocusRequest,
+  sidebarExplorerRepo,
+  EXPLORER_REQUEST_FRESH_MS,
+  dockExplorerRepos,
+  setDockExplorerShown,
+} from "./layoutStore";
 import { STRESS_TIMEOUT_MS, expectWithinBudget } from "../__tests__/perfBudget";
 import { get } from "svelte/store";
 import {
@@ -17,11 +31,7 @@ import {
   saveSections,
   saveSidebarNav,
 } from "./layoutStore";
-import {
-  SIDEBAR_DEFAULT_WIDTH,
-  SIDEBAR_MAX_WIDTH,
-  SIDEBAR_MIN_WIDTH,
-} from "./metrics";
+import { SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "./metrics";
 
 /**
  * Installs a fake window.localStorage backed by a plain record (node env has
@@ -103,7 +113,7 @@ describe("loadLayout", () => {
   });
 
   it("treats array blobs and scalar JSON as garbage", () => {
-    expect(loadLayout('[400,true]')).toEqual({ width: SIDEBAR_DEFAULT_WIDTH, collapsed: false });
+    expect(loadLayout("[400,true]")).toEqual({ width: SIDEBAR_DEFAULT_WIDTH, collapsed: false });
     expect(loadLayout("400")).toEqual({ width: SIDEBAR_DEFAULT_WIDTH, collapsed: false });
   });
 });
@@ -203,11 +213,14 @@ describe("loadSections / saveSections", () => {
 
   it("round-trips through saveSections with an explicit storage", () => {
     const backing: Record<string, string> = {};
-    saveSections({ staged: true, unstaged: true }, {
-      setItem: (key, value) => {
-        backing[key] = value;
+    saveSections(
+      { staged: true, unstaged: true },
+      {
+        setItem: (key, value) => {
+          backing[key] = value;
+        },
       },
-    });
+    );
     expect(backing[SECTION_STORAGE_KEY]).toBe('{"staged":true,"unstaged":true}');
     expect(loadSections(backing[SECTION_STORAGE_KEY])).toEqual({ staged: true, unstaged: true });
   });
@@ -218,11 +231,14 @@ describe("loadSections / saveSections", () => {
 
   it("swallows quota failures instead of throwing", () => {
     expect(() =>
-      saveSections({ staged: false, unstaged: false }, {
-        setItem: () => {
-          throw new Error("QuotaExceededError");
+      saveSections(
+        { staged: false, unstaged: false },
+        {
+          setItem: () => {
+            throw new Error("QuotaExceededError");
+          },
         },
-      }),
+      ),
     ).not.toThrow();
   });
 });
@@ -239,9 +255,32 @@ function makeRng(seed: number): () => number {
 }
 
 const GARBAGE_ATOMS = [
-  "{", "}", "[", "]", ",", ":", '"', "'", "\\", "width", "collapsed",
-  "null", "true", "false", "0", "-1", "1e999", "NaN", "__proto__",
-  "constructor", "prototype", "\\u0000", " ", "\n\t", "é", "🙂",
+  "{",
+  "}",
+  "[",
+  "]",
+  ",",
+  ":",
+  '"',
+  "'",
+  "\\",
+  "width",
+  "collapsed",
+  "null",
+  "true",
+  "false",
+  "0",
+  "-1",
+  "1e999",
+  "NaN",
+  "__proto__",
+  "constructor",
+  "prototype",
+  "\\u0000",
+  " ",
+  "\n\t",
+  "é",
+  "🙂",
 ];
 
 function randomGarbage(rng: () => number): string {
@@ -256,8 +295,14 @@ function randomGarbage(rng: () => number): string {
 /** Semi-structured payloads: right shape, wrong field types. */
 function randomHostileObject(rng: () => number): string {
   const widthPool: unknown[] = [
-    rng() * 2000 - 500, Math.round(rng() * 10000), "400", null, true,
-    { nested: rng() }, [rng()], Number.MAX_SAFE_INTEGER + 0.5,
+    rng() * 2000 - 500,
+    Math.round(rng() * 10000),
+    "400",
+    null,
+    true,
+    { nested: rng() },
+    [rng()],
+    Number.MAX_SAFE_INTEGER + 0.5,
   ];
   const collapsedPool: unknown[] = [rng() > 0.5, 0, 1, "true", null, {}, [], undefined];
   return JSON.stringify({
@@ -277,47 +322,50 @@ function isSchemaValid(layout: ReturnType<typeof loadLayout>): boolean {
 }
 
 describe("loadLayout fuzz/stress", () => {
-  it("survives 10k random garbage strings without throwing, always schema-valid, under 100ms", () => {
-    const rng = makeRng(0x5eed_2026);
-    const inputs: string[] = [];
-    for (let i = 0; i < 10_000; i += 1) {
-      // Mix raw noise with structured-but-hostile JSON objects.
-      inputs.push(i % 3 === 0 ? randomHostileObject(rng) : randomGarbage(rng));
-    }
-    inputs.push('{"__proto__":{"polluted":1}}');
-    inputs.push('{"constructor":{"prototype":{"polluted":1}}}');
+  it(
+    "survives 10k random garbage strings without throwing, always schema-valid, under 100ms",
+    () => {
+      const rng = makeRng(0x5eed_2026);
+      const inputs: string[] = [];
+      for (let i = 0; i < 10_000; i += 1) {
+        // Mix raw noise with structured-but-hostile JSON objects.
+        inputs.push(i % 3 === 0 ? randomHostileObject(rng) : randomGarbage(rng));
+      }
+      inputs.push('{"__proto__":{"polluted":1}}');
+      inputs.push('{"constructor":{"prototype":{"polluted":1}}}');
 
-    // Timed pass measures the parser alone; the correctness sweep below runs
-    // untimed because per-iteration expect() costs dwarf the parse itself.
-    const start = performance.now();
-    for (const raw of inputs) loadLayout(raw);
-    const elapsedMs = performance.now() - start;
+      // Timed pass measures the parser alone; the correctness sweep below runs
+      // untimed because per-iteration expect() costs dwarf the parse itself.
+      const start = performance.now();
+      for (const raw of inputs) loadLayout(raw);
+      const elapsedMs = performance.now() - start;
 
-    for (const raw of inputs) {
-      let result: ReturnType<typeof loadLayout> | undefined;
-      expect(() => {
-        result = loadLayout(raw);
-      }).not.toThrow();
-      expect(isSchemaValid(result!)).toBe(true);
-    }
+      for (const raw of inputs) {
+        let result: ReturnType<typeof loadLayout> | undefined;
+        expect(() => {
+          result = loadLayout(raw);
+        }).not.toThrow();
+        expect(isSchemaValid(result!)).toBe(true);
+      }
 
-    expect(inputs.length).toBeGreaterThanOrEqual(10_000);
-    expectWithinBudget(elapsedMs, 300, "loadLayout over 10k garbage strings");
-    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+      expect(inputs.length).toBeGreaterThanOrEqual(10_000);
+      expectWithinBudget(elapsedMs, 300, "loadLayout over 10k garbage strings");
+      expect(({} as Record<string, unknown>).polluted).toBeUndefined();
 
-    // Every accepted width must round-trip through JSON.stringify unchanged.
-    for (let i = 0; i < 500; i += 1) {
-      const layout = loadLayout(inputs[i]);
-      expect(loadLayout(JSON.stringify(layout))).toEqual(layout);
-    }
-  }, STRESS_TIMEOUT_MS);
+      // Every accepted width must round-trip through JSON.stringify unchanged.
+      for (let i = 0; i < 500; i += 1) {
+        const layout = loadLayout(inputs[i]);
+        expect(loadLayout(JSON.stringify(layout))).toEqual(layout);
+      }
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("fuzzed sections parser also never throws", () => {
     const rng = makeRng(0xbeef_cafe);
     for (let i = 0; i < 2_000; i += 1) {
-      const raw = i % 2 === 0
-        ? JSON.stringify({ staged: randomGarbage(rng), unstaged: rng() > 0.5 })
-        : randomGarbage(rng);
+      const raw =
+        i % 2 === 0 ? JSON.stringify({ staged: randomGarbage(rng), unstaged: rng() > 0.5 }) : randomGarbage(rng);
       const sections = loadSections(raw.slice(0, 300));
       expect(typeof sections.staged).toBe("boolean");
       expect(typeof sections.unstaged).toBe("boolean");
@@ -379,15 +427,25 @@ describe("resolveFileOpen: a double-click follows its own clicks", () => {
   });
 
   it("re-resolves when the last click was another file, too old, or in the future", () => {
-    expect(resolveFileOpen({ ...base, pin: true, lastOpen: { path: "b.ts", action: "split", at: 9_900 } })).toBe("code");
+    expect(resolveFileOpen({ ...base, pin: true, lastOpen: { path: "b.ts", action: "split", at: 9_900 } })).toBe(
+      "code",
+    );
     expect(
-      resolveFileOpen({ ...base, pin: true, lastOpen: { path: "a.ts", action: "split", at: base.now - SIDEBAR_DOUBLE_CLICK_WINDOW_MS - 1 } }),
+      resolveFileOpen({
+        ...base,
+        pin: true,
+        lastOpen: { path: "a.ts", action: "split", at: base.now - SIDEBAR_DOUBLE_CLICK_WINDOW_MS - 1 },
+      }),
     ).toBe("code");
-    expect(resolveFileOpen({ ...base, pin: true, lastOpen: { path: "a.ts", action: "split", at: base.now + 1 } })).toBe("code");
+    expect(resolveFileOpen({ ...base, pin: true, lastOpen: { path: "a.ts", action: "split", at: base.now + 1 } })).toBe(
+      "code",
+    );
   });
 
   it("never lets a single click reuse the last action", () => {
-    expect(resolveFileOpen({ ...base, pin: false, lastOpen: { path: "a.ts", action: "split", at: 9_900 } })).toBe("code");
+    expect(resolveFileOpen({ ...base, pin: false, lastOpen: { path: "a.ts", action: "split", at: 9_900 } })).toBe(
+      "code",
+    );
   });
 });
 
@@ -476,7 +534,15 @@ describe("resolveFileOpen: the one decision table", () => {
     const lastOpen = { path: "a.ts", action: "split" as const, at: 5_000 };
     for (const defaultTarget of ["auto", "code", "tab", "split"] as const) {
       expect(
-        resolveFileOpen({ path: "a.ts", pin: true, lastOpen, now: 5_100, defaultTarget, terminalActive: false, metaOrCtrlKey: true }),
+        resolveFileOpen({
+          path: "a.ts",
+          pin: true,
+          lastOpen,
+          now: 5_100,
+          defaultTarget,
+          terminalActive: false,
+          metaOrCtrlKey: true,
+        }),
       ).toBe("split");
     }
   });
@@ -504,7 +570,10 @@ describe("loadSidebarNav: the versioned open target", () => {
 
   it("keeps every choice, code included, in a version-2 blob; an unknown one is auto", () => {
     for (const openTarget of ["auto", "code", "tab", "split"]) {
-      expect(loadSidebarNav(JSON.stringify({ v: 2, view: "files", openTarget }))).toEqual({ view: "files", openTarget });
+      expect(loadSidebarNav(JSON.stringify({ v: 2, view: "files", openTarget }))).toEqual({
+        view: "files",
+        openTarget,
+      });
     }
     expect(loadSidebarNav('{"v":2,"view":"git","openTarget":"nope"}')).toEqual({ view: "git", openTarget: "auto" });
     expect(loadSidebarNav('{"v":3,"view":"git","openTarget":"code"}')).toEqual({ view: "git", openTarget: "auto" });

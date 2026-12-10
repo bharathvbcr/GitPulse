@@ -11,14 +11,8 @@ import { describe, expect, it } from "vitest";
  * disable `~/.curlrc` and confine every hop to HTTPS.
  */
 const updates = readFileSync(new URL("../src-tauri/src/updates/mod.rs", import.meta.url), "utf8");
-const processEnv = readFileSync(
-  new URL("../src-tauri/src/engine/process/env.rs", import.meta.url),
-  "utf8",
-);
-const release = readFileSync(
-  new URL("../src-tauri/src/tool_install/release.rs", import.meta.url),
-  "utf8",
-);
+const processEnv = readFileSync(new URL("../src-tauri/src/engine/process/env.rs", import.meta.url), "utf8");
+const release = readFileSync(new URL("../src-tauri/src/tool_install/release.rs", import.meta.url), "utf8");
 
 function bodyOf(source: string, signaturePrefix: string): string {
   const start = source.indexOf(signaturePrefix);

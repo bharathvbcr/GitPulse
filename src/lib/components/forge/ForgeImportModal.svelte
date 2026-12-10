@@ -1,6 +1,15 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import {
+    Check,
+    ExternalLink,
+    GitPullRequest,
+    Import,
+    LoaderCircle,
+    MessageSquarePlus,
+    RefreshCw,
+    X,
+  } from "@lucide/svelte";
   import {
     discoverForgeRemote,
     forgeKindLabel,
@@ -293,8 +302,20 @@
                 <option value="bitbucket">Bitbucket</option>
                 <option value="git_hub">GitHub</option>
               </select>
-              <input type="text" class="gp-field" placeholder="Host (gitlab.com)" bind:value={manualHost} aria-label="Forge host" />
-              <input type="text" class="gp-field" placeholder="owner/repo" bind:value={manualFullPath} aria-label="Forge repository path" />
+              <input
+                type="text"
+                class="gp-field"
+                placeholder="Host (gitlab.com)"
+                bind:value={manualHost}
+                aria-label="Forge host"
+              />
+              <input
+                type="text"
+                class="gp-field"
+                placeholder="owner/repo"
+                bind:value={manualFullPath}
+                aria-label="Forge repository path"
+              />
             </div>
             <div class="flex justify-end">
               <button
@@ -314,7 +335,8 @@
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
               <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext
+                  .issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
               </div>
 
               {#if forgeContext.pull_requests.length > 0}
@@ -327,14 +349,21 @@
                         onclick={() => (selectedPrNumber = pr.number)}
                       >
                         <div class="text-xs font-medium text-textPrimary truncate">
-                          !{pr.number} {pr.title}
+                          !{pr.number}
+                          {pr.title}
                         </div>
                         <div class="text-micro text-textMuted font-mono truncate">
                           {pr.head_ref} → {pr.base_ref} · {pr.state} · CI: {pr.ci_status || "unknown"}
                         </div>
                       </button>
                       {#if pr.url}
-                        <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open MR in browser" onclick={() => void openExternal(pr.url)}>
+                        <button
+                          type="button"
+                          class="gp-icon-btn"
+                          data-size="sm"
+                          aria-label="Open MR in browser"
+                          onclick={() => void openExternal(pr.url)}
+                        >
                           <ExternalLink size={12} />
                         </button>
                       {/if}
@@ -344,13 +373,15 @@
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
-                <div class="gp-label">Post review note on {forgePrNoun(manualKind)} {selectedPrNumber !== null ? `!${selectedPrNumber}` : "(select one above)"}</div>
+                <div class="gp-label"
+                  >Post review note on {forgePrNoun(manualKind)}
+                  {selectedPrNumber !== null ? `!${selectedPrNumber}` : "(select one above)"}</div
+                >
                 <textarea
                   class="gp-field-multi min-h-20"
                   placeholder="Write a review note…"
                   bind:value={noteBody}
-                  aria-label="Review note body"
-                ></textarea>
+                  aria-label="Review note body"></textarea>
                 <div class="flex items-center justify-between gap-2">
                   {#if lastReceipt}
                     <span class="text-micro text-textMuted">Last note #{lastReceipt.id} posted.</span>
@@ -412,9 +443,27 @@
               />
             {:else}
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <input type="url" class="gp-field" placeholder="https://org.atlassian.net" bind:value={jiraBaseUrl} aria-label="Jira site URL" />
-                <input type="text" class="gp-field" placeholder="JQL query" bind:value={jiraJql} aria-label="Jira JQL" />
-                <input type="email" class="gp-field" placeholder="Atlassian email (optional)" bind:value={jiraEmail} aria-label="Jira email" />
+                <input
+                  type="url"
+                  class="gp-field"
+                  placeholder="https://org.atlassian.net"
+                  bind:value={jiraBaseUrl}
+                  aria-label="Jira site URL"
+                />
+                <input
+                  type="text"
+                  class="gp-field"
+                  placeholder="JQL query"
+                  bind:value={jiraJql}
+                  aria-label="Jira JQL"
+                />
+                <input
+                  type="email"
+                  class="gp-field"
+                  placeholder="Atlassian email (optional)"
+                  bind:value={jiraEmail}
+                  aria-label="Jira email"
+                />
               </div>
             {/if}
 
@@ -464,7 +513,9 @@
                       <div class="text-micro text-textMuted flex flex-wrap items-center gap-1.5 mt-0.5">
                         <span class="gp-chip" data-tone="neutral">{item.status}</span>
                         <span class="gp-chip" data-tone="neutral">{item.priority}</span>
-                        <span class="font-mono">outbox: {item.outbox_seed.state} (confirmed={String(item.outbox_seed.confirmed)})</span>
+                        <span class="font-mono"
+                          >outbox: {item.outbox_seed.state} (confirmed={String(item.outbox_seed.confirmed)})</span
+                        >
                       </div>
                     </div>
                   </li>

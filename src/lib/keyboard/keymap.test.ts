@@ -142,11 +142,22 @@ describe("rebinding is judged in one place", () => {
 });
 
 describe("only real keys can be bound", () => {
-  const judge = (action: string, chord: string) =>
-    validateKeybinding(action, chord, {}, "macos");
+  const judge = (action: string, chord: string) => validateKeybinding(action, chord, {}, "macos");
 
   it("refuses names no keyboard sends, so a recovery action can never be bound to a chord that never fires", () => {
-    for (const chord of ["⌘Banana", "⌘Foo", "Ctrl+Bar", "⌘Hyper", "Ctrl+Alt+Zork", "⌘F25", "⌘F0", "⌘Dead", "⌘Unidentified", "⌘ä", "⌘€"]) {
+    for (const chord of [
+      "⌘Banana",
+      "⌘Foo",
+      "Ctrl+Bar",
+      "⌘Hyper",
+      "Ctrl+Alt+Zork",
+      "⌘F25",
+      "⌘F0",
+      "⌘Dead",
+      "⌘Unidentified",
+      "⌘ä",
+      "⌘€",
+    ]) {
       for (const action of ["settings.open", "palette.open"]) {
         const verdict = judge(action, chord);
         expect(verdict.ok, action + " " + chord).toBe(false);
@@ -155,7 +166,31 @@ describe("only real keys can be bound", () => {
   });
 
   it("accepts the supported keys with a modifier", () => {
-    for (const chord of ["⌘J", "⌘7", "⌘F1", "⌘F24", "⌘ArrowUp", "Ctrl+ArrowLeft", "⌘Enter", "⌘Tab", "⌘Space", "⌘Backspace", "⌘Delete", "⌘Home", "⌘End", "⌘PageUp", "⌘PageDown", "⌘.", "⌘[", "⌘]", "⌘;", "⌘'", "⌘\\", "⌥-", "⌥="]) {
+    for (const chord of [
+      "⌘J",
+      "⌘7",
+      "⌘F1",
+      "⌘F24",
+      "⌘ArrowUp",
+      "Ctrl+ArrowLeft",
+      "⌘Enter",
+      "⌘Tab",
+      "⌘Space",
+      "⌘Backspace",
+      "⌘Delete",
+      "⌘Home",
+      "⌘End",
+      "⌘PageUp",
+      "⌘PageDown",
+      "⌘.",
+      "⌘[",
+      "⌘]",
+      "⌘;",
+      "⌘'",
+      "⌘\\",
+      "⌥-",
+      "⌥=",
+    ]) {
       const verdict = judge("zen.toggle", chord);
       expect(verdict.ok, chord).toBe(true);
     }

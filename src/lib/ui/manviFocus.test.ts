@@ -90,9 +90,7 @@ describe("Manvi focus catalog", () => {
     // Two copies of one card is the drift this split exists to prevent.
     for (const target of MANVI_FOCUS_LIST) {
       const anchor = `manviSectionId("${target.id}")`;
-      const holders = Object.values(CARD_OWNER).filter((name) =>
-        componentSource(name).includes(`id={${anchor}}`),
-      );
+      const holders = Object.values(CARD_OWNER).filter((name) => componentSource(name).includes(`id={${anchor}}`));
       expect(holders, target.id).toEqual([CARD_OWNER[target.id]]);
     }
   });

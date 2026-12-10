@@ -17,7 +17,10 @@ function rustConst(name: string): string {
 
 function evaluate(expression: string): number {
   if (!/^[0-9_ *]+$/.test(expression)) throw new Error(`unexpected constant expression: ${expression}`);
-  return expression.replace(/_/g, "").split("*").reduce((product, factor) => product * Number(factor.trim()), 1);
+  return expression
+    .replace(/_/g, "")
+    .split("*")
+    .reduce((product, factor) => product * Number(factor.trim()), 1);
 }
 
 describe("agent composer constants match the orchestrator", () => {

@@ -53,10 +53,7 @@
   <rect x="10" y="10" width="80" height="80" rx="22" fill="url(#mdGlow)" />
 
   <!-- Extruded 3D Chevron Side / Shadow -->
-  <path
-    d="M 28 42 L 53 67 L 78 42 L 81 46 L 55 72 L 25 46 Z"
-    fill="url(#mdSideGrad)"
-  />
+  <path d="M 28 42 L 53 67 L 78 42 L 81 46 L 55 72 L 25 46 Z" fill="url(#mdSideGrad)" />
 
   <!-- Front Chevron Stroke -->
   <path

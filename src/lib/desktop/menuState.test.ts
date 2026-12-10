@@ -2,7 +2,21 @@ import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { createRepoStore, type RepoState } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
-import { blockedWhilePrompting, blockedWhilePromptingCommand, buildMenuState, canDispatchMenuEvent, countAgentsWaiting, createMenuPickGuard, sameMenuContext, menuActionEnabled, statusDetailRows, statusInsights, statusKeepsPopover, statusKeyAction, statusShortcuts } from "./menuState";
+import {
+  blockedWhilePrompting,
+  blockedWhilePromptingCommand,
+  buildMenuState,
+  canDispatchMenuEvent,
+  countAgentsWaiting,
+  createMenuPickGuard,
+  sameMenuContext,
+  menuActionEnabled,
+  statusDetailRows,
+  statusInsights,
+  statusKeepsPopover,
+  statusKeyAction,
+  statusShortcuts,
+} from "./menuState";
 import { MENU_LIMITS } from "./menuContract";
 import { LAZY_MENU_COMMAND_NAMES } from "./menuCommandsLazy";
 import { projectMenuAgentState } from "./menuState";
@@ -18,37 +32,56 @@ const model = (repo = empty(), activity: Record<string, string[]> = {}) =>
   buildMenuState(repo, prefs(), "system", activity, false);
 
 describe("native menu projection", () => {
-  it.each(["fleet", "tasks", "agents", "repository"] as const)("projects selection for the %s surface", (globalSurface) => {
-    const repo = { ...loaded(), activeTab: "history" as const, viewSections: { history: "diff" } };
-    const state = buildMenuState(repo, { ...prefs(), globalSurface }, "system", {}, false);
-    expect(state.checked.includes("fleet")).toBe(globalSurface === "fleet");
-    expect(state.checked.includes("agents")).toBe(globalSurface === "agents");
-    expect(state.checked.includes("tab-history")).toBe(globalSurface === "repository");
-    expect(state.checked.includes("section:history:diff")).toBe(globalSurface === "repository");
-    expect(menuActionEnabled(state, "tab-history")).toBe(true);
-  });
+  it.each(["fleet", "tasks", "agents", "repository"] as const)(
+    "projects selection for the %s surface",
+    (globalSurface) => {
+      const repo = { ...loaded(), activeTab: "history" as const, viewSections: { history: "diff" } };
+      const state = buildMenuState(repo, { ...prefs(), globalSurface }, "system", {}, false);
+      expect(state.checked.includes("fleet")).toBe(globalSurface === "fleet");
+      expect(state.checked.includes("agents")).toBe(globalSurface === "agents");
+      expect(state.checked.includes("tab-history")).toBe(globalSurface === "repository");
+      expect(state.checked.includes("section:history:diff")).toBe(globalSurface === "repository");
+      expect(menuActionEnabled(state, "tab-history")).toBe(true);
+    },
+  );
   it("keeps the first status menu compact even for long repository names and branches", () => {
-    const state = model({ ...loaded(), currentPath: `/r/${"long-path".repeat(40)}`,
-      currentBranch: "feature/".repeat(40) }, { "/r/a": ["fetch"] });
+    const state = model(
+      { ...loaded(), currentPath: `/r/${"long-path".repeat(40)}`, currentBranch: "feature/".repeat(40) },
+      { "/r/a": ["fetch"] },
+    );
     expect(Array.from(state.trayDetail).length).toBeLessThanOrEqual(72);
     expect(state.traySummary.text).toBe("Clean · 1 running elsewhere");
   });
   it("omits tray title counts unless the preference is on", () => {
     const repo = {
       ...loaded(),
-      statuses: [{
-        path: "a",
-        status_code: " M",
-        is_staged: false,
-        is_conflicted: false,
-        additions: 0,
-        deletions: 0,
-      }],
-      openTabs: [{
-        id: "1", path: "/r/a", name: "a", label: "a", pinned: false, isActive: true,
-        isBare: false, isDirty: true, isLoading: false, error: null, currentBranch: "main",
-        conflictedCount: 0, changedCount: 1,
-      }],
+      statuses: [
+        {
+          path: "a",
+          status_code: " M",
+          is_staged: false,
+          is_conflicted: false,
+          additions: 0,
+          deletions: 0,
+        },
+      ],
+      openTabs: [
+        {
+          id: "1",
+          path: "/r/a",
+          name: "a",
+          label: "a",
+          pinned: false,
+          isActive: true,
+          isBare: false,
+          isDirty: true,
+          isLoading: false,
+          error: null,
+          currentBranch: "main",
+          conflictedCount: 0,
+          changedCount: 1,
+        },
+      ],
       fetchedAt: Date.now() - 120_000,
     };
     expect(buildMenuState(repo, { ...prefs(), statusIconCounts: false }, "system", {}, false).trayTitle).toBeNull();
@@ -67,7 +100,15 @@ describe("native menu projection", () => {
   });
   it("disables repository work at startup while Help and Open remain available", () => {
     const state = model();
-    for (const id of ["fetch", "stage-all", "stash-pop", "terminal-dock", "tab-work", "section:history:graph", "copy-repo-path"]) {
+    for (const id of [
+      "fetch",
+      "stage-all",
+      "stash-pop",
+      "terminal-dock",
+      "tab-work",
+      "section:history:graph",
+      "copy-repo-path",
+    ]) {
       expect(menuActionEnabled(state, id), id).toBe(false);
     }
     expect(menuActionEnabled(state, "open")).toBe(true);
@@ -76,8 +117,12 @@ describe("native menu projection", () => {
   it("distinguishes empty, failed, bare, and busy states", () => {
     const repo = loaded();
     expect(menuActionEnabled(model(repo), "stash-pop")).toBe(false);
-    for (const patch of [{ error: "unreadable" }, { isLoading: true }, { isBare: true },
-      { operation: { operation: null, probeFailed: true } }]) {
+    for (const patch of [
+      { error: "unreadable" },
+      { isLoading: true },
+      { isBare: true },
+      { operation: { operation: null, probeFailed: true } },
+    ]) {
       expect(menuActionEnabled(model({ ...repo, ...patch }), "quick-commit")).toBe(false);
     }
     const state = model(repo, { "/r/a": ["fetch"] });
@@ -90,15 +135,30 @@ describe("native menu projection", () => {
     // not from a workspace preference.
     const repo = { ...loaded(), activeTab: "history" as const, viewSections: { history: "diff" }, terminalOpen: true };
     const state = buildMenuState(repo, prefs(), "light", {}, false);
-    expect(state.checked).toEqual(expect.arrayContaining(["theme-light", "tab-history", "section:history:diff", "terminal-dock"]));
+    expect(state.checked).toEqual(
+      expect.arrayContaining(["theme-light", "tab-history", "section:history:diff", "terminal-dock"]),
+    );
     expect(state.checked).not.toContain("theme-system");
     expect(state.labels).toContainEqual({ id: "terminal-dock", text: "Hide Dock" });
   });
   it("only exposes supported operation actions and permits staging resolutions", () => {
-    const repo: RepoState = { ...loaded(), statuses: [{ path: "a", is_staged: false, is_conflicted: true,
-      status_code: "UU", additions: 0, deletions: 0 }], operation: { probeFailed: false,
-      operation: { kind: "Merge", current_step: null, total_steps: null, head_ref: null, incoming_ref: null,
-        conflicted_paths: ["a"], conflicted_total: 1, available: ["abort", "continue"] } } };
+    const repo: RepoState = {
+      ...loaded(),
+      statuses: [{ path: "a", is_staged: false, is_conflicted: true, status_code: "UU", additions: 0, deletions: 0 }],
+      operation: {
+        probeFailed: false,
+        operation: {
+          kind: "Merge",
+          current_step: null,
+          total_steps: null,
+          head_ref: null,
+          incoming_ref: null,
+          conflicted_paths: ["a"],
+          conflicted_total: 1,
+          available: ["abort", "continue"],
+        },
+      },
+    };
     const state = model(repo);
     expect(menuActionEnabled(state, "stage-all")).toBe(true);
     expect(menuActionEnabled(state, "operation-abort")).toBe(true);
@@ -110,7 +170,13 @@ describe("native menu projection", () => {
   it("never calls an unreadable repository clean and counts files uniquely", () => {
     expect(model({ ...loaded(), error: "denied" }).traySummary.text).toContain("unavailable");
     const file = { path: "same", is_conflicted: false, status_code: "M", additions: 0, deletions: 0 };
-    const state = model({ ...loaded(), statuses: [{ ...file, is_staged: true }, { ...file, is_staged: false }] });
+    const state = model({
+      ...loaded(),
+      statuses: [
+        { ...file, is_staged: true },
+        { ...file, is_staged: false },
+      ],
+    });
     expect(state.traySummary.text).toBe("1 changed · 1 staged");
     expect(state.trayDetails).toContain("1 changed · 1 staged · 0 conflicts");
   });
@@ -126,10 +192,31 @@ describe("native menu projection", () => {
     expect(degraded.trayDetails).toContain("Polling · live updates unavailable");
   });
   it("labels upstream counts as the last fetch and never infers remote freshness", () => {
-    const repo = { ...loaded(), fetchedAt: Date.now() - 4 * 60_000, branches: [{ name: "main", is_current: true, is_remote: false,
-      tip_commit_id: "a".repeat(40), ahead_count: 2, behind_count: 3, upstream: "origin/main",
-      is_default: true, is_gone: false, last_commit_timestamp: 0, last_author: "", last_summary: "",
-      commits_ahead_of_base: 0, commits_behind_base: 0, additions: 0, deletions: 0, files_changed: 0 }] };
+    const repo = {
+      ...loaded(),
+      fetchedAt: Date.now() - 4 * 60_000,
+      branches: [
+        {
+          name: "main",
+          is_current: true,
+          is_remote: false,
+          tip_commit_id: "a".repeat(40),
+          ahead_count: 2,
+          behind_count: 3,
+          upstream: "origin/main",
+          is_default: true,
+          is_gone: false,
+          last_commit_timestamp: 0,
+          last_author: "",
+          last_summary: "",
+          commits_ahead_of_base: 0,
+          commits_behind_base: 0,
+          additions: 0,
+          deletions: 0,
+          files_changed: 0,
+        },
+      ],
+    };
     expect(model(repo).traySummary.text).toContain("↑2 ↓3");
     expect(model(repo).trayDetails).toContain("2 ahead · 3 behind origin/main (fetched 4 min ago)");
     const never = { ...repo, fetchedAt: null };
@@ -146,39 +233,81 @@ describe("native menu projection", () => {
     expect(model(loaded(), { "/r/a": ["unstash"] }).traySummary.text).toBe("Popping Stash…");
   });
   it("projects stash, parked-operation and other-repo activity onto the status card", () => {
-    const parked: RepoState = { ...loaded(), stashEntries: [
-      { index: 0, selector: "stash@{0}", oid: "a".repeat(40), subject: "wip", message: "wip", branch: "main", timestamp: 0 },
-      { index: 1, selector: "stash@{1}", oid: "b".repeat(40), subject: "old", message: "old", branch: null, timestamp: 0 },
-    ], operation: { probeFailed: false, operation: { kind: "Merge", current_step: null, total_steps: null,
-      head_ref: "main", incoming_ref: null, conflicted_paths: [], conflicted_total: 0, available: ["abort"] } } };
+    const parked: RepoState = {
+      ...loaded(),
+      stashEntries: [
+        {
+          index: 0,
+          selector: "stash@{0}",
+          oid: "a".repeat(40),
+          subject: "wip",
+          message: "wip",
+          branch: "main",
+          timestamp: 0,
+        },
+        {
+          index: 1,
+          selector: "stash@{1}",
+          oid: "b".repeat(40),
+          subject: "old",
+          message: "old",
+          branch: null,
+          timestamp: 0,
+        },
+      ],
+      operation: {
+        probeFailed: false,
+        operation: {
+          kind: "Merge",
+          current_step: null,
+          total_steps: null,
+          head_ref: "main",
+          incoming_ref: null,
+          conflicted_paths: [],
+          conflicted_total: 0,
+          available: ["abort"],
+        },
+      },
+    };
     const state = model(parked, { "/r/b": ["fetch"] });
     expect(state.status.stashes).toBe(2);
     expect(state.status.operation).toContain("Merge in progress");
     expect(state.status.activity).toBeNull();
     expect(state.status.elsewhere).toBe(1);
     expect(statusInsights(state.status).map((item) => item.id)).toEqual(["section:work:overview", "fleet"]);
-    expect(statusShortcuts(state).map((item) => item.id)).toEqual(expect.arrayContaining([
-      "section:history:graph", "section:insights:pulse", "fleet", "terminal-dock",
-    ]));
+    expect(statusShortcuts(state).map((item) => item.id)).toEqual(
+      expect.arrayContaining(["section:history:graph", "section:insights:pulse", "fleet", "terminal-dock"]),
+    );
     expect(statusShortcuts(state).some((item) => item.id === "copy-branch")).toBe(true);
     expect(model({ ...loaded(), stashFailed: true }).status.stashes).toBeNull();
   });
   it("routes compact status keys without mutating Git", () => {
-    const snapshot = model({ ...loaded(), statuses: [{ path: "a", is_staged: true, is_conflicted: false,
-      status_code: "M", additions: 0, deletions: 0 }] });
+    const snapshot = model({
+      ...loaded(),
+      statuses: [{ path: "a", is_staged: true, is_conflicted: false, status_code: "M", additions: 0, deletions: 0 }],
+    });
     const idle = { choosing: false, expanded: false };
-    expect(statusKeyAction({ key: "Escape", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle))
-      .toEqual({ dismiss: true });
-    expect(statusKeyAction({ key: "Escape", metaKey: false, ctrlKey: false, altKey: false }, snapshot,
-      { choosing: true, expanded: true })).toEqual({ collapse: "chooser" });
-    expect(statusKeyAction({ key: "r", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle))
-      .toEqual({ id: "refresh" });
-    expect(statusKeyAction({ key: "a", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle))
-      .toEqual({ id: "agents" });
-    expect(statusKeyAction({ key: "A", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle))
-      .toEqual({ id: "agents" });
-    expect(statusKeyAction({ key: "1", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle))
-      .toEqual({ id: "section:work:overview" });
+    expect(statusKeyAction({ key: "Escape", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle)).toEqual({
+      dismiss: true,
+    });
+    expect(
+      statusKeyAction({ key: "Escape", metaKey: false, ctrlKey: false, altKey: false }, snapshot, {
+        choosing: true,
+        expanded: true,
+      }),
+    ).toEqual({ collapse: "chooser" });
+    expect(statusKeyAction({ key: "r", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle)).toEqual({
+      id: "refresh",
+    });
+    expect(statusKeyAction({ key: "a", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle)).toEqual({
+      id: "agents",
+    });
+    expect(statusKeyAction({ key: "A", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle)).toEqual({
+      id: "agents",
+    });
+    expect(statusKeyAction({ key: "1", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle)).toEqual({
+      id: "section:work:overview",
+    });
     expect(statusKeyAction({ key: "3", metaKey: false, ctrlKey: false, altKey: false }, snapshot, idle)).toBeNull();
     expect(statusKeyAction({ key: "r", metaKey: true, ctrlKey: false, altKey: false }, snapshot, idle)).toBeNull();
   });
@@ -194,9 +323,11 @@ describe("native menu projection", () => {
   });
 });
 
-
 it("keeps stage-all available for the remaining edits of a partially staged file", () => {
-  const state = model({ ...loaded(), statuses: [{ path: "mixed", status_code: "MM", is_staged: true, is_conflicted: false, additions: 3, deletions: 2 }] });
+  const state = model({
+    ...loaded(),
+    statuses: [{ path: "mixed", status_code: "MM", is_staged: true, is_conflicted: false, additions: 3, deletions: 2 }],
+  });
   expect(menuActionEnabled(state, "stage-all")).toBe(true);
 });
 
@@ -225,7 +356,14 @@ describe("agents waiting on the reader", () => {
     ]);
     expect(countAgentsWaiting(activity)).toBe(2);
     expect(countAgentsWaiting(new Map())).toBe(0);
-    expect(countAgentsWaiting(new Map([["done", session("finished")], ["quiet", session(null)]]))).toBe(0);
+    expect(
+      countAgentsWaiting(
+        new Map([
+          ["done", session("finished")],
+          ["quiet", session(null)],
+        ]),
+      ),
+    ).toBe(0);
   });
 
   it("counts a signalled-only session only when the bell opt-in is on", () => {
@@ -233,7 +371,15 @@ describe("agents waiting on the reader", () => {
     interfaceStore.setBellAsksForReader(true);
     try {
       expect(countAgentsWaiting(new Map([["bell", session("signalled")]]))).toBe(1);
-      expect(countAgentsWaiting(new Map([["bell", session("signalled")], ["needs", session("needs-you")], ["broke", session("error")]]))).toBe(3);
+      expect(
+        countAgentsWaiting(
+          new Map([
+            ["bell", session("signalled")],
+            ["needs", session("needs-you")],
+            ["broke", session("error")],
+          ]),
+        ),
+      ).toBe(3);
     } finally {
       interfaceStore.reset();
     }
@@ -281,9 +427,33 @@ describe("agents waiting on the reader", () => {
     expect(countAgentsWaiting(activity, false)).toBe(2);
 
     const records: TerminalSessionRecord[] = [
-      { key: "k1", repoPath: "/r/a", label: "Claude", launcher: "claude", status: "running", sessionId: "s-perm", close: async () => {} },
-      { key: "k2", repoPath: "/r/b", label: "Antigravity", launcher: "agy", status: "running", sessionId: "s-err", close: async () => {} },
-      { key: "k3", repoPath: "/r/a", label: "Shell", launcher: "shell", status: "running", sessionId: "s-bell", close: async () => {} },
+      {
+        key: "k1",
+        repoPath: "/r/a",
+        label: "Claude",
+        launcher: "claude",
+        status: "running",
+        sessionId: "s-perm",
+        close: async () => {},
+      },
+      {
+        key: "k2",
+        repoPath: "/r/b",
+        label: "Antigravity",
+        launcher: "agy",
+        status: "running",
+        sessionId: "s-err",
+        close: async () => {},
+      },
+      {
+        key: "k3",
+        repoPath: "/r/a",
+        label: "Shell",
+        launcher: "shell",
+        status: "running",
+        sessionId: "s-bell",
+        close: async () => {},
+      },
     ];
     const runs = [
       {
@@ -352,7 +522,26 @@ describe("agents waiting on the reader", () => {
     ]);
 
     const menu = buildMenuState(
-      { ...loaded(), openTabs: [{ id: "1", path: "/r/a", name: "a", label: "GitPulse", pinned: false, isActive: true, isBare: false, isDirty: false, isLoading: false, error: null, currentBranch: "main", conflictedCount: 0, changedCount: 0 }] },
+      {
+        ...loaded(),
+        openTabs: [
+          {
+            id: "1",
+            path: "/r/a",
+            name: "a",
+            label: "GitPulse",
+            pinned: false,
+            isActive: true,
+            isBare: false,
+            isDirty: false,
+            isLoading: false,
+            error: null,
+            currentBranch: "main",
+            conflictedCount: 0,
+            changedCount: 0,
+          },
+        ],
+      },
       { ...prefs(), statusIconCounts: true },
       "system",
       {},
@@ -364,7 +553,9 @@ describe("agents waiting on the reader", () => {
       projection,
     );
     expect(menu.trayTitle).toBe("4 waiting · 0");
-    expect(canDispatchMenuEvent({ id: "focus-agent", path: "term:s-err", repo_path: "/elsewhere" }, menu, loaded())).toBe(true);
+    expect(
+      canDispatchMenuEvent({ id: "focus-agent", path: "term:s-err", repo_path: "/elsewhere" }, menu, loaded()),
+    ).toBe(true);
     expect(blockedWhilePrompting("focus-agent")).toBe(true);
   });
 
@@ -517,11 +708,7 @@ describe("agents waiting on the reader", () => {
       "/r/a",
     );
     expect(projection.agentsInformational).toBe(0);
-    expect(projection.agentRequests.map((r) => r.id)).toEqual([
-      "inbox:th-bidi",
-      "run:run-bidi",
-      "term:s-frac",
-    ]);
+    expect(projection.agentRequests.map((r) => r.id)).toEqual(["inbox:th-bidi", "run:run-bidi", "term:s-frac"]);
     const termReq = projection.agentRequests.find((r) => r.id === "term:s-frac")!;
     expect(termReq.atMs).toBe(1_700_000_000_123);
     expect(termReq.agentLabel).toBe("ClaudeCode");
@@ -549,12 +736,60 @@ describe("agents waiting on the reader", () => {
 
   it("excludes exited, error, and non-agent (browser/file/shell) terminal records from agentsRunning", () => {
     const records: TerminalSessionRecord[] = [
-      { key: "k1", repoPath: "/r/a", label: "Claude", launcher: "claude", status: "running", sessionId: "s1", close: async () => {} },
-      { key: "k2", repoPath: "/r/a", label: "Claude", launcher: "claude", status: "exited", sessionId: "s2", close: async () => {} },
-      { key: "k3", repoPath: "/r/a", label: "Codex", launcher: "codex", status: "error", sessionId: "s3", close: async () => {} },
-      { key: "k4", repoPath: "/r/a", label: "Browser", launcher: "browser" as never, status: "running", sessionId: "s4", close: async () => {} },
-      { key: "k5", repoPath: "/r/a", label: "File", launcher: "file" as never, status: "running", sessionId: "s5", close: async () => {} },
-      { key: "k6", repoPath: "/r/a", label: "Shell", launcher: "shell", status: "running", sessionId: "s6", close: async () => {} },
+      {
+        key: "k1",
+        repoPath: "/r/a",
+        label: "Claude",
+        launcher: "claude",
+        status: "running",
+        sessionId: "s1",
+        close: async () => {},
+      },
+      {
+        key: "k2",
+        repoPath: "/r/a",
+        label: "Claude",
+        launcher: "claude",
+        status: "exited",
+        sessionId: "s2",
+        close: async () => {},
+      },
+      {
+        key: "k3",
+        repoPath: "/r/a",
+        label: "Codex",
+        launcher: "codex",
+        status: "error",
+        sessionId: "s3",
+        close: async () => {},
+      },
+      {
+        key: "k4",
+        repoPath: "/r/a",
+        label: "Browser",
+        launcher: "browser" as never,
+        status: "running",
+        sessionId: "s4",
+        close: async () => {},
+      },
+      {
+        key: "k5",
+        repoPath: "/r/a",
+        label: "File",
+        launcher: "file" as never,
+        status: "running",
+        sessionId: "s5",
+        close: async () => {},
+      },
+      {
+        key: "k6",
+        repoPath: "/r/a",
+        label: "Shell",
+        launcher: "shell",
+        status: "running",
+        sessionId: "s6",
+        close: async () => {},
+      },
     ];
     const projection = projectMenuAgentState(
       new Map(),
@@ -602,9 +837,19 @@ describe("agents waiting on the reader", () => {
 
 describe("repository-tab digit items", () => {
   const tab = (n: number) => ({
-    id: String(n), path: `/r/${n}`, name: `r${n}`, label: `r${n}`, pinned: false, isActive: n === 1,
-    isBare: false, isDirty: false, isLoading: false, error: null, currentBranch: "main",
-    conflictedCount: 0, changedCount: 0,
+    id: String(n),
+    path: `/r/${n}`,
+    name: `r${n}`,
+    label: `r${n}`,
+    pinned: false,
+    isActive: n === 1,
+    isBare: false,
+    isDirty: false,
+    isLoading: false,
+    error: null,
+    currentBranch: "main",
+    conflictedCount: 0,
+    changedCount: 0,
   });
   const withTabs = (count: number) => ({
     ...loaded(),
@@ -616,8 +861,10 @@ describe("repository-tab digit items", () => {
 
   it("enables digit n only when an nth stop is drawn, and the ninth for any stop", () => {
     const three = withStops(3, 3);
-    for (let digit = 1; digit <= 3; digit += 1) expect(menuActionEnabled(three, `repo-tab-${digit}`), `digit ${digit}`).toBe(true);
-    for (let digit = 4; digit <= 8; digit += 1) expect(menuActionEnabled(three, `repo-tab-${digit}`), `digit ${digit}`).toBe(false);
+    for (let digit = 1; digit <= 3; digit += 1)
+      expect(menuActionEnabled(three, `repo-tab-${digit}`), `digit ${digit}`).toBe(true);
+    for (let digit = 4; digit <= 8; digit += 1)
+      expect(menuActionEnabled(three, `repo-tab-${digit}`), `digit ${digit}`).toBe(false);
     // Nine selects the LAST stop, so it needs one stop, not nine.
     expect(menuActionEnabled(three, "repo-tab-9")).toBe(true);
     const none = withStops(0, 0);
@@ -652,20 +899,40 @@ describe("repository-tab digit items", () => {
 });
 
 describe("blockedWhilePrompting", () => {
-  it.each(["activate-repo", "open", "open-recent", "open-repo", "close-tab", "next-repo-tab", "prev-repo-tab", "reopen-repo-tab", "clone", "create-branch", "rename-branch", "quick-commit", "stash"])(
-    "blocks %s while a prompt is open",
-    (id) => expect(blockedWhilePrompting(id)).toBe(true),
-  );
+  it.each([
+    "activate-repo",
+    "open",
+    "open-recent",
+    "open-repo",
+    "close-tab",
+    "next-repo-tab",
+    "prev-repo-tab",
+    "reopen-repo-tab",
+    "clone",
+    "create-branch",
+    "rename-branch",
+    "quick-commit",
+    "stash",
+  ])("blocks %s while a prompt is open", (id) => expect(blockedWhilePrompting(id)).toBe(true));
 
-  it.each(["stage-all", "zoom-in", "check-updates", "fleet"])(
-    "leaves %s alone",
-    (id) => expect(blockedWhilePrompting(id)).toBe(false),
+  it.each(["stage-all", "zoom-in", "check-updates", "fleet"])("leaves %s alone", (id) =>
+    expect(blockedWhilePrompting(id)).toBe(false),
   );
 });
 
 describe("blockedWhilePromptingCommand", () => {
   it("holds the commands whose menu item the dispatcher holds while a prompt is open, and no others", () => {
-    for (const name of ["createBranch", "renameBranch", "quickCommit", "stash", "stashPop", "operationContinue", "operationAbort", "operationSkip", "activateRepo"]) {
+    for (const name of [
+      "createBranch",
+      "renameBranch",
+      "quickCommit",
+      "stash",
+      "stashPop",
+      "operationContinue",
+      "operationAbort",
+      "operationSkip",
+      "activateRepo",
+    ]) {
       expect(blockedWhilePromptingCommand(name), name).toBe(true);
     }
     for (const name of ["fetch", "pull", "push", "copyBranch", "revealRepo", "checkUpdates", "clearRecents"]) {
@@ -770,7 +1037,9 @@ describe("createMenuPickGuard", () => {
     expect(held.length).toBeLessThan(LAZY_MENU_COMMAND_NAMES.length);
     for (const name of LAZY_MENU_COMMAND_NAMES) {
       state.prompt = true;
-      expect(blockedWhilePromptingCommand(name), `${name} helper agrees with the dispatcher set`).toBe(heldByDispatcher(name));
+      expect(blockedWhilePromptingCommand(name), `${name} helper agrees with the dispatcher set`).toBe(
+        heldByDispatcher(name),
+      );
       expect(guard(name)(), `${name} with a prompt open`).toBe(!heldByDispatcher(name));
       state.prompt = false;
       expect(guard(name)(), `${name} with no prompt`).toBe(true);

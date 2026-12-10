@@ -54,7 +54,7 @@ describe("LanguageSegment", () => {
     expect(source).toContain("[data-language-panel], [data-language-trigger]");
     expect(source).toContain('escape: "bubble"');
     expect(source).toContain("resize: true");
-    expect(source).toContain('aria-expanded={open}');
+    expect(source).toContain("aria-expanded={open}");
   });
 
   it("opens upward from the status bar, by its own measured height", () => {
@@ -72,7 +72,7 @@ describe("LanguageSegment", () => {
     // The popover must let the user trigger an explicit language rescan.
     // Force bypasses the cost floor: an explicit click must always do something.
     expect(source).toContain("data-language-rescan");
-    expect(source).toContain('locMetric.refresh(repoPath, { force: true })');
+    expect(source).toContain("locMetric.refresh(repoPath, { force: true })");
     expect(source).toContain("RefreshCw");
   });
 

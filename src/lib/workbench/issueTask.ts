@@ -71,23 +71,15 @@ export function sanitizeIssueTitle(rawTitle: unknown, issueNumber: number): stri
 /** Infer Task kind ("bug" | "feature" | "task") from issue labels. */
 export function inferTaskKind(labels: readonly unknown[]): "bug" | "feature" | "task" {
   if (!Array.isArray(labels)) return "bug";
-  const normalized = labels
-    .filter((l): l is string => typeof l === "string")
-    .map((l) => l.toLowerCase().trim());
+  const normalized = labels.filter((l): l is string => typeof l === "string").map((l) => l.toLowerCase().trim());
 
-  if (
-    normalized.some((l) =>
-      ["feature", "enhancement", "proposal", "feat", "request"].some((k) => l.includes(k)),
-    )
-  ) {
+  if (normalized.some((l) => ["feature", "enhancement", "proposal", "feat", "request"].some((k) => l.includes(k)))) {
     return "feature";
   }
 
   if (
     normalized.some((l) =>
-      ["doc", "docs", "documentation", "chore", "task", "refactor", "maintenance"].some((k) =>
-        l.includes(k),
-      ),
+      ["doc", "docs", "documentation", "chore", "task", "refactor", "maintenance"].some((k) => l.includes(k)),
     )
   ) {
     return "task";
@@ -99,10 +91,20 @@ export function inferTaskKind(labels: readonly unknown[]): "bug" | "feature" | "
 
 /** Label words that name a priority on the board's scale (0 Urgent … 3 Low). */
 const LABEL_PRIORITIES: Readonly<Record<string, Priority>> = Object.assign(Object.create(null), {
-  p0: 0, critical: 0, blocker: 0, urgent: 0,
-  p1: 1, high: 1, important: 1,
-  p2: 2, medium: 2, normal: 2,
-  p3: 3, low: 3, minor: 3, trivial: 3,
+  p0: 0,
+  critical: 0,
+  blocker: 0,
+  urgent: 0,
+  p1: 1,
+  high: 1,
+  important: 1,
+  p2: 2,
+  medium: 2,
+  normal: 2,
+  p3: 3,
+  low: 3,
+  minor: 3,
+  trivial: 3,
 });
 
 /** Namespaces a tracker puts before the word: `priority:high`, `prio/critical`. */
@@ -137,9 +139,7 @@ export function inferTaskPriority(labels: readonly unknown[]): Priority {
 /** Infer severity string ("critical" | "high" | null) from labels. */
 export function inferTaskSeverity(labels: readonly unknown[]): string | null {
   if (!Array.isArray(labels)) return null;
-  const normalized = labels
-    .filter((l): l is string => typeof l === "string")
-    .map((l) => l.toLowerCase().trim());
+  const normalized = labels.filter((l): l is string => typeof l === "string").map((l) => l.toLowerCase().trim());
 
   if (normalized.some((l) => ["critical", "sev0", "sev1", "blocker"].includes(l))) {
     return "critical";
@@ -248,23 +248,14 @@ export function formatAcceptanceCriteria(issue: Partial<IssueInfo>): string[] {
   const criteria1 = cleanTitle
     ? `Resolve GitHub issue #${num}: ${cleanTitle}`.slice(0, 300).trim()
     : `Resolve GitHub issue #${num}`;
-  return [
-    criteria1,
-    "Verify fix with automated test suite ensuring no regressions",
-  ];
+  return [criteria1, "Verify fix with automated test suite ensuring no regressions"];
 }
 
 /** Check if a TaskCard matches a GitHub issue number by title or label. */
-export function isIssueInTask(
-  card: Pick<TaskCard, "title" | "labels">,
-  issueNumber: number,
-): boolean {
+export function isIssueInTask(card: Pick<TaskCard, "title" | "labels">, issueNumber: number): boolean {
   if (!card || issueNumber <= 0) return false;
   if (card.labels && Array.isArray(card.labels)) {
-    if (
-      card.labels.includes(`issue-${issueNumber}`) ||
-      card.labels.includes(`#${issueNumber}`)
-    ) {
+    if (card.labels.includes(`issue-${issueNumber}`) || card.labels.includes(`#${issueNumber}`)) {
       return true;
     }
   }
@@ -316,28 +307,18 @@ export function linkedIssueNumber(card: Pick<TaskCard, "title" | "labels">): num
 }
 
 /** Find existing task matching issue number. */
-export function findTaskForIssue(
-  tasks: readonly TaskCard[] | null,
-  issueNumber: number,
-): TaskCard | undefined {
+export function findTaskForIssue(tasks: readonly TaskCard[] | null, issueNumber: number): TaskCard | undefined {
   if (!Array.isArray(tasks) || issueNumber <= 0) return undefined;
   return tasks.find((t) => isIssueInTask(t, issueNumber));
 }
 
 /** Check if issue number exists in task list. */
-export function isIssueInTasks(
-  tasks: readonly TaskCard[],
-  issueNumber: number,
-): boolean {
+export function isIssueInTasks(tasks: readonly TaskCard[], issueNumber: number): boolean {
   return findTaskForIssue(tasks, issueNumber) !== undefined;
 }
 
 /** Transform an IssueInfo record into a valid TaskDraft. */
-export function issueToTaskDraft(
-  issue: IssueInfo,
-  repositoryId: string,
-  options: IssueTaskOptions = {},
-): TaskDraft {
+export function issueToTaskDraft(issue: IssueInfo, repositoryId: string, options: IssueTaskOptions = {}): TaskDraft {
   const num = typeof issue?.number === "number" && !Number.isNaN(issue.number) ? issue.number : 0;
   const title = sanitizeIssueTitle(issue?.title, num);
   const labels = sanitizeIssueLabels(issue?.labels ?? [], num, options.extraLabels);
@@ -480,22 +461,13 @@ export async function batchCreateTasksFromIssues(
  * (backlog, ready, in_progress, review, done), paginating until all
  * tasks are retrieved or maxTasks is reached.
  */
-export async function listAllRepositoryTasks(
-  repositoryId: string,
-  maxTasks = 1000,
-): Promise<TaskCard[]> {
+export async function listAllRepositoryTasks(repositoryId: string, maxTasks = 1000): Promise<TaskCard[]> {
   if (!repositoryId) return [];
   const all: TaskCard[] = [];
   let cursor: string | undefined = undefined;
 
   while (all.length < maxTasks) {
-    const page = await listTasks(
-      { kind: "repository", id: repositoryId },
-      undefined,
-      "",
-      cursor,
-      200,
-    );
+    const page = await listTasks({ kind: "repository", id: repositoryId }, undefined, "", cursor, 200);
     all.push(...page.items);
     if (!page.has_more || !page.next_cursor || page.items.length === 0) {
       break;

@@ -62,7 +62,6 @@
     </ViewContextBar>
   {/if}
   <ViewSectionPanel {view} {section}>
-
     {#if section === "tasks"}
       <LazyView load={loadTasks} name="repository tasks" props={{ active: section === "tasks" }} />
     {:else if section === "remote"}

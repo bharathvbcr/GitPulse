@@ -128,7 +128,9 @@ export function checkoutsPersistingCredentials(yaml) {
  * @returns {number[]}
  */
 export function installActionsWithoutTool(yaml) {
-  const steps = yaml.split(/\n(?=[ \t]*- )/).filter((step) => /^\s*(?:- )?uses:\s+taiki-e\/install-action@/m.test(step));
+  const steps = yaml
+    .split(/\n(?=[ \t]*- )/)
+    .filter((step) => /^\s*(?:- )?uses:\s+taiki-e\/install-action@/m.test(step));
   return steps.flatMap((step, index) => (/^\s+tool:\s*\S/m.test(step) ? [] : [index]));
 }
 
@@ -180,9 +182,20 @@ function shellCommands(text) {
   let words = [];
   /** @type {ShellWord | null} */
   let word = null;
-  const endWord = () => { if (word) words.push(word); word = null; };
-  const endStage = () => { endWord(); if (words.length > 0) stages.push(words); words = []; };
-  const endCommand = () => { endStage(); if (stages.length > 0) commands.push(stages); stages = []; };
+  const endWord = () => {
+    if (word) words.push(word);
+    word = null;
+  };
+  const endStage = () => {
+    endWord();
+    if (words.length > 0) stages.push(words);
+    words = [];
+  };
+  const endCommand = () => {
+    endStage();
+    if (stages.length > 0) commands.push(stages);
+    stages = [];
+  };
   const current = () => (word ??= { text: "", subs: [] });
   let index = 0;
   while (index < text.length) {
@@ -192,10 +205,16 @@ function shellCommands(text) {
     else if (ch === "#" && word === null) break;
     else if (ch === "\n" || ch === ";") endCommand();
     else if (ch === "&" && (text[index - 1] === ">" || text[index - 1] === "<" || next === ">")) current().text += ch;
-    else if (ch === "&") { endCommand(); if (next === "&") index += 1; }
-    else if (ch === "|" && next === "|") { endCommand(); index += 1; }
-    else if (ch === "|") { endStage(); if (next === "&") index += 1; }
-    else if (ch === "'") {
+    else if (ch === "&") {
+      endCommand();
+      if (next === "&") index += 1;
+    } else if (ch === "|" && next === "|") {
+      endCommand();
+      index += 1;
+    } else if (ch === "|") {
+      endStage();
+      if (next === "&") index += 1;
+    } else if (ch === "'") {
       const close = text.indexOf("'", index + 1);
       const end = close === -1 ? text.length : close;
       current().text += text.slice(index + 1, end);
@@ -204,7 +223,11 @@ function shellCommands(text) {
       const target = current();
       index += 1;
       while (index < text.length && text[index] !== '"') {
-        if (text[index] === "\\") { target.text += text[index + 1] ?? ""; index += 2; continue; }
+        if (text[index] === "\\") {
+          target.text += text[index + 1] ?? "";
+          index += 2;
+          continue;
+        }
         if (text[index] === "$" && text[index + 1] === "(") {
           const end = closingParen(text, index + 2);
           target.subs.push(text.slice(index + 2, end - 1));
@@ -241,7 +264,25 @@ function shellCommands(text) {
 }
 
 const SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "ash"]);
-const SHELL_KEYWORDS = new Set(["if", "then", "else", "elif", "do", "while", "until", "!", "{", "(", "time", "exec", "command", "nohup", "env", "sudo", "doas"]);
+const SHELL_KEYWORDS = new Set([
+  "if",
+  "then",
+  "else",
+  "elif",
+  "do",
+  "while",
+  "until",
+  "!",
+  "{",
+  "(",
+  "time",
+  "exec",
+  "command",
+  "nohup",
+  "env",
+  "sudo",
+  "doas",
+]);
 /** Wrappers whose next word is an option's argument, not the command. */
 const WRAPPER_OPTION_ARGUMENT = new Set(["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-S"]);
 
@@ -256,11 +297,15 @@ function stageCommand(stage) {
   let index = 0;
   while (index < stage.length) {
     const { text } = stage[index];
-    if (/^[A-Za-z_]\w*=/.test(text)) { index += 1; continue; }
+    if (/^[A-Za-z_]\w*=/.test(text)) {
+      index += 1;
+      continue;
+    }
     if (SHELL_KEYWORDS.has(text)) {
       index += 1;
       if (text === "sudo" || text === "doas" || text === "env") {
-        while (index < stage.length && stage[index].text.startsWith("-")) index += WRAPPER_OPTION_ARGUMENT.has(stage[index].text) && text !== "env" ? 2 : 1;
+        while (index < stage.length && stage[index].text.startsWith("-"))
+          index += WRAPPER_OPTION_ARGUMENT.has(stage[index].text) && text !== "env" ? 2 : 1;
       }
       continue;
     }
@@ -283,7 +328,9 @@ function isDownloadStage(stage) {
  * @returns {boolean}
  */
 function containsDownload(source) {
-  return shellCommands(source).some((stages) => stages.some((stage) => isDownloadStage(stage) || stage.some((word) => word.subs.some(containsDownload))));
+  return shellCommands(source).some((stages) =>
+    stages.some((stage) => isDownloadStage(stage) || stage.some((word) => word.subs.some(containsDownload))),
+  );
 }
 
 /**
@@ -297,7 +344,8 @@ function stageExecutes(stage) {
   const command = stageCommand(stage);
   if (!command) return null;
   if (command.name === "eval") return { kind: "eval", runsOwnText: true, args: command.args };
-  if (command.name === "source" || command.name === ".") return { kind: "shell", runsOwnText: false, args: command.args };
+  if (command.name === "source" || command.name === ".")
+    return { kind: "shell", runsOwnText: false, args: command.args };
   if (!SHELLS.has(command.name)) return null;
   const dashC = command.args.some((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg.text));
   return { kind: "shell", runsOwnText: dashC, args: command.args };
@@ -335,10 +383,16 @@ function logicalLines(yaml) {
   for (const raw of yaml.split(/\r?\n/)) {
     if (pending === "" && /^\s*#/.test(raw)) continue;
     const line = raw.replace(/\s+$/, "");
-    if (/\\$/.test(line)) { pending += `${line.slice(0, -1)} `; continue; }
+    if (/\\$/.test(line)) {
+      pending += `${line.slice(0, -1)} `;
+      continue;
+    }
     const joined = pending + line;
     const blockHeader = /:\s*[|>][+-]?$/.test(joined);
-    if (!blockHeader && /(?:\||&&)$/.test(joined)) { pending = `${joined} `; continue; }
+    if (!blockHeader && /(?:\||&&)$/.test(joined)) {
+      pending = `${joined} `;
+      continue;
+    }
     pending = "";
     logical.push(joined);
   }
@@ -437,20 +491,40 @@ function readQuoted(text, from) {
   for (let i = from + 1; i < text.length; i += 1) {
     const ch = text[i];
     if (quote === "'") {
-      if (ch !== "'") { out += ch; continue; }
-      if (text[i + 1] === "'") { out += "'"; i += 1; continue; }
+      if (ch !== "'") {
+        out += ch;
+        continue;
+      }
+      if (text[i + 1] === "'") {
+        out += "'";
+        i += 1;
+        continue;
+      }
       return { value: out, end: i + 1 };
     }
     if (ch === '"') return { value: out, end: i + 1 };
-    if (ch !== "\\") { out += ch; continue; }
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
     const next = text[i + 1] ?? "";
     i += 1;
-    const simple = /** @type {Record<string, string>} */ ({ n: "\n", t: "\t", r: "\r", 0: "\0", '"': '"', "\\": "\\", "/": "/", " ": " " });
+    const simple = /** @type {Record<string, string>} */ ({
+      n: "\n",
+      t: "\t",
+      r: "\r",
+      0: "\0",
+      '"': '"',
+      "\\": "\\",
+      "/": "/",
+      " ": " ",
+    });
     if (next in simple) out += simple[next];
     else if (next === "x" || next === "u") {
       const width = next === "x" ? 2 : 4;
       const hex = text.slice(i + 1, i + 1 + width);
-      if (!new RegExp(`^[0-9a-fA-F]{${width}}$`).test(hex)) throw new YamlError("invalid escape in a double-quoted string");
+      if (!new RegExp(`^[0-9a-fA-F]{${width}}$`).test(hex))
+        throw new YamlError("invalid escape in a double-quoted string");
       out += String.fromCharCode(Number.parseInt(hex, 16));
       i += width;
     } else out += `\\${next}`;
@@ -523,7 +597,14 @@ function flatFlowItems(text) {
  * @returns {{ key: string, rest: string } | null}
  */
 function splitKey(body) {
-  if (body.startsWith("[") || body.startsWith("{") || body.startsWith("#") || body.startsWith("|") || body.startsWith(">")) return null;
+  if (
+    body.startsWith("[") ||
+    body.startsWith("{") ||
+    body.startsWith("#") ||
+    body.startsWith("|") ||
+    body.startsWith(">")
+  )
+    return null;
   if (body.startsWith('"') || body.startsWith("'")) {
     const quoted = readQuoted(body, 0);
     if (!quoted) return null;
@@ -610,7 +691,15 @@ export function parseWorkflowYaml(text) {
       }
       return scalar(content.join("\n"), true);
     }
-    if (rest.startsWith("&") || rest.startsWith("*") || rest.startsWith("!!") || rest.startsWith("!<") || rest.startsWith("%") || rest.startsWith("@") || rest.startsWith("`")) {
+    if (
+      rest.startsWith("&") ||
+      rest.startsWith("*") ||
+      rest.startsWith("!!") ||
+      rest.startsWith("!<") ||
+      rest.startsWith("%") ||
+      rest.startsWith("@") ||
+      rest.startsWith("`")
+    ) {
       throw fail(line, `unsupported YAML construct "${rest.slice(0, 12)}" (anchor, alias, tag or reserved indicator)`);
     }
     if (rest.startsWith("[") || rest.startsWith("{")) {
@@ -759,7 +848,8 @@ export const RELEASE_GATE_ALLOWLIST = [
 ];
 
 const ALLOW_KEYS = new Set(["if", "continue-on-error", "needs", "matrix.exclude", "uses"]);
-const SKIP_HINT = "remove the condition or add an allowlist entry with a reason (RELEASE_GATE_ALLOWLIST in scripts/check-workflows.mjs)";
+const SKIP_HINT =
+  "remove the condition or add an allowlist entry with a reason (RELEASE_GATE_ALLOWLIST in scripts/check-workflows.mjs)";
 
 /**
  * Workflow files the release gate reads, taken from the call sites of
@@ -785,19 +875,27 @@ export function trustedWorkflowNames(source) {
     if (!/^[A-Za-z0-9_.-]+\.ya?ml$/.test(name)) throw new Error(`"${name}" is not a plain workflow file name`);
     return name;
   };
-  for (const match of code.matchAll(/for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s+\[([^\]]*)\]\s*\)\s*requireSuccessfulPushRun\(\s*\1\s*\)/g)) {
+  for (const match of code.matchAll(
+    /for\s*\(\s*const\s+([A-Za-z_$][\w$]*)\s+of\s+\[([^\]]*)\]\s*\)\s*requireSuccessfulPushRun\(\s*\1\s*\)/g,
+  )) {
     sites.push(
       match[2].split(",").map((item) => {
         const literal = /^\s*(["'])([^"']+)\1\s*$/.exec(item);
-        if (!literal) throw new Error(`a requireSuccessfulPushRun call site lists something other than string literals (${item.trim()})`);
+        if (!literal)
+          throw new Error(
+            `a requireSuccessfulPushRun call site lists something other than string literals (${item.trim()})`,
+          );
         return checked(literal[2]);
       }),
     );
   }
-  for (const match of code.matchAll(/(?<!function\s)\brequireSuccessfulPushRun\(\s*(["'])([^"']+)\1\s*\)/g)) sites.push([checked(match[2])]);
+  for (const match of code.matchAll(/(?<!function\s)\brequireSuccessfulPushRun\(\s*(["'])([^"']+)\1\s*\)/g))
+    sites.push([checked(match[2])]);
   if (mentions - definitions === 0) throw new Error("no call site of requireSuccessfulPushRun was found");
   if (sites.length !== mentions - definitions) {
-    throw new Error("a requireSuccessfulPushRun call site could not be read: it must be a literal call or a `for (const w of [\"a.yml\", ...])` loop");
+    throw new Error(
+      'a requireSuccessfulPushRun call site could not be read: it must be a literal call or a `for (const w of ["a.yml", ...])` loop',
+    );
   }
   return { workflows: [...new Set(sites.flat())].sort(), sites };
 }
@@ -810,7 +908,13 @@ export function trustedWorkflowNames(source) {
 const isMap = (node) => node instanceof Map;
 
 /** @param {YamlNode | undefined} node @returns {boolean} */
-const isLiteralFalse = (node) => node !== undefined && !Array.isArray(node) && !(node instanceof Map) && node.kind === "scalar" && !node.quoted && node.value === "false";
+const isLiteralFalse = (node) =>
+  node !== undefined &&
+  !Array.isArray(node) &&
+  !(node instanceof Map) &&
+  node.kind === "scalar" &&
+  !node.quoted &&
+  node.value === "false";
 
 /** Condition text of an `if:` node, whitespace-folded, with one `${{ }}` wrapper removed. */
 function conditionText(/** @type {YamlNode} */ node) {
@@ -836,7 +940,9 @@ function matrixAxes(job) {
   if (!isMap(matrix)) return axes;
   for (const [axis, node] of matrix) {
     if (Array.isArray(node)) {
-      const values = node.flatMap((item) => (!Array.isArray(item) && !isMap(item) && item.kind === "scalar" ? [item.value] : []));
+      const values = node.flatMap((item) =>
+        !Array.isArray(item) && !isMap(item) && item.kind === "scalar" ? [item.value] : [],
+      );
       if (values.length === node.length) axes.set(axis, values);
     } else if (!isMap(node) && node.kind === "flow" && node.items) axes.set(axis, node.items);
   }
@@ -878,7 +984,10 @@ function matrixLegs(job) {
     combinations = combinations.flatMap((combination) => values.map((value) => ({ ...combination, [axis]: value })));
   }
   const runsOn = job.get("runs-on");
-  const label = runsOn !== undefined && !Array.isArray(runsOn) && !isMap(runsOn) && runsOn.kind === "scalar" ? runsOn.value.trim() : null;
+  const label =
+    runsOn !== undefined && !Array.isArray(runsOn) && !isMap(runsOn) && runsOn.kind === "scalar"
+      ? runsOn.value.trim()
+      : null;
   const viaAxis = label === null ? null : /^\$\{\{\s*matrix\.([A-Za-z_][\w-]*)\s*\}\}$/.exec(label);
   return combinations.map((axes) => {
     const image = label === null ? null : viaAxis ? (axes[viaAxis[1]] ?? null) : label;
@@ -906,7 +1015,8 @@ function stepConditionProblem(text, legs, axes) {
   for (const term of text.split("&&").map((part) => part.trim())) {
     if (term === "!cancelled()") continue;
     const platform = PLATFORM_TERM.exec(term);
-    if (!platform) return `\`${term}\` is not \`!cancelled()\` or a platform selector (matrix.os / matrix.platform / runner.os ==|!= 'literal')`;
+    if (!platform)
+      return `\`${term}\` is not \`!cancelled()\` or a platform selector (matrix.os / matrix.platform / runner.os ==|!= 'literal')`;
     selectors.push({ term, subject: platform[1], operator: platform[2], wanted: platform[3].toLowerCase() });
   }
   if (selectors.length === 0) return null;
@@ -914,18 +1024,23 @@ function stepConditionProblem(text, legs, axes) {
   for (const { term, subject, wanted } of selectors) {
     if (subject === "runner.os") {
       if (!RUNNER_OS.includes(wanted)) return `\`${term}\` compares runner.os with a value no runner reports`;
-      if (legs.some((leg) => leg.runnerOs === null)) return `\`${term}\` selects on runner.os, but the job's \`runs-on\` is not a literal image name or \`\${{ matrix.<axis> }}\` naming one, so its operating system is unknown`;
+      if (legs.some((leg) => leg.runnerOs === null))
+        return `\`${term}\` selects on runner.os, but the job's \`runs-on\` is not a literal image name or \`\${{ matrix.<axis> }}\` naming one, so its operating system is unknown`;
     } else if (!axes.has(subject.slice("matrix.".length))) {
       return `\`${term}\` names ${subject}, which this job's matrix does not define as a list`;
     }
   }
   const runs = legs.some((leg) =>
     selectors.every(({ subject, operator, wanted }) => {
-      const actual = (subject === "runner.os" ? leg.runnerOs : leg.axes[subject.slice("matrix.".length)])?.toLowerCase();
+      const actual = (
+        subject === "runner.os" ? leg.runnerOs : leg.axes[subject.slice("matrix.".length)]
+      )?.toLowerCase();
       return operator === "==" ? actual === wanted : actual !== wanted;
     }),
   );
-  return runs ? null : `no leg of the job (${legs.map((leg) => leg.runnerOs ?? JSON.stringify(leg.axes)).join(", ")}) satisfies \`${text}\`, so the step never runs`;
+  return runs
+    ? null
+    : `no leg of the job (${legs.map((leg) => leg.runnerOs ?? JSON.stringify(leg.axes)).join(", ")}) satisfies \`${text}\`, so the step never runs`;
 }
 
 /**
@@ -957,10 +1072,22 @@ function skipViolations(workflow, jobs) {
     }
     if (job.has("if")) {
       ownSkips.add(jobId);
-      add(jobId, null, [], "if", "job-level `if` can skip the job, and a skipped job leaves the run concluding success");
+      add(
+        jobId,
+        null,
+        [],
+        "if",
+        "job-level `if` can skip the job, and a skipped job leaves the run concluding success",
+      );
     }
     if (job.has("continue-on-error") && !isLiteralFalse(job.get("continue-on-error"))) {
-      add(jobId, null, [], "continue-on-error", "job-level `continue-on-error` lets the job fail while the run concludes success");
+      add(
+        jobId,
+        null,
+        [],
+        "continue-on-error",
+        "job-level `continue-on-error` lets the job fail while the run concludes success",
+      );
     }
     const needs = job.get("needs");
     if (needs !== undefined) {
@@ -971,21 +1098,39 @@ function skipViolations(workflow, jobs) {
           : !isMap(needs) && needs.kind === "flow" && needs.items
             ? needs.items
             : [null];
-      needsOf.set(jobId, names.filter((name) => name !== null));
+      needsOf.set(
+        jobId,
+        names.filter((name) => name !== null),
+      );
       if (names.includes(null)) add(jobId, null, [], "needs", "`needs` could not be read");
     }
     const strategy = job.get("strategy");
     if (isMap(strategy) && strategy.has("matrix")) {
       const matrix = strategy.get("matrix");
-      if (!isMap(matrix)) add(jobId, null, [], "matrix.exclude", "`strategy.matrix` is not a mapping, so its legs cannot be checked");
-      else if (matrix.has("exclude")) add(jobId, null, [], "matrix.exclude", "`matrix.exclude` removes legs from the matrix without a trace");
+      if (!isMap(matrix))
+        add(jobId, null, [], "matrix.exclude", "`strategy.matrix` is not a mapping, so its legs cannot be checked");
+      else if (matrix.has("exclude"))
+        add(jobId, null, [], "matrix.exclude", "`matrix.exclude` removes legs from the matrix without a trace");
     }
     const steps = job.get("steps");
     if (job.has("uses")) {
-      add(jobId, null, [], "uses", "job-level `uses` calls a reusable workflow whose jobs and steps this rule cannot read, and they may skip or carry `continue-on-error`");
+      add(
+        jobId,
+        null,
+        [],
+        "uses",
+        "job-level `uses` calls a reusable workflow whose jobs and steps this rule cannot read, and they may skip or carry `continue-on-error`",
+      );
     }
     if (steps === undefined) {
-      if (!job.has("uses")) add(jobId, null, [], "unreadable", "the job has neither `steps` nor `uses`, so there is nothing to check; a job must define `steps`");
+      if (!job.has("uses"))
+        add(
+          jobId,
+          null,
+          [],
+          "unreadable",
+          "the job has neither `steps` nor `uses`, so there is nothing to check; a job must define `steps`",
+        );
       continue;
     }
     if (!Array.isArray(steps)) {
@@ -996,7 +1141,9 @@ function skipViolations(workflow, jobs) {
     const legs = matrixLegs(job);
     const names = steps.map((step) => {
       const name = isMap(step) ? step.get("name") : undefined;
-      return name && !isMap(name) && !Array.isArray(name) && name.kind === "scalar" && name.value !== "" ? name.value : null;
+      return name && !isMap(name) && !Array.isArray(name) && name.kind === "scalar" && name.value !== ""
+        ? name.value
+        : null;
     });
     steps.forEach((step, index) => {
       const unique = names[index] !== null && names.filter((name) => name === names[index]).length === 1;
@@ -1007,11 +1154,18 @@ function skipViolations(workflow, jobs) {
         return;
       }
       if (step.has("continue-on-error") && !isLiteralFalse(step.get("continue-on-error"))) {
-        add(jobId, label, keys, "continue-on-error", "step-level `continue-on-error` lets the step fail without failing the job");
+        add(
+          jobId,
+          label,
+          keys,
+          "continue-on-error",
+          "step-level `continue-on-error` lets the step fail without failing the job",
+        );
       }
       if (step.has("if")) {
         const problem = stepConditionProblem(conditionText(/** @type {YamlNode} */ (step.get("if"))), legs, axes);
-        if (problem) add(jobId, label, keys, "if", `step-level \`if\` can skip the step on every platform at once: ${problem}`);
+        if (problem)
+          add(jobId, label, keys, "if", `step-level \`if\` can skip the step on every platform at once: ${problem}`);
       }
     });
   }
@@ -1030,8 +1184,16 @@ function skipViolations(workflow, jobs) {
   }
   for (const [jobId, needed] of needsOf) {
     for (const name of needed) {
-      if (!jobs.has(name)) add(jobId, null, [], "needs", `\`needs\` names "${name}", which is not a job in this workflow`);
-      else if (skippable.has(name)) add(jobId, null, [], "needs", `\`needs\` includes "${name}", which can be skipped, and a job whose dependency was skipped is skipped too`);
+      if (!jobs.has(name))
+        add(jobId, null, [], "needs", `\`needs\` names "${name}", which is not a job in this workflow`);
+      else if (skippable.has(name))
+        add(
+          jobId,
+          null,
+          [],
+          "needs",
+          `\`needs\` includes "${name}", which can be skipped, and a job whose dependency was skipped is skipped too`,
+        );
     }
   }
   return violations;
@@ -1056,7 +1218,9 @@ export function gateFindings(texts, allowlist = RELEASE_GATE_ALLOWLIST) {
   const violations = [];
   for (const [workflow, text] of Object.entries(texts)) {
     if (text === null) {
-      findings.push(`${workflow}: trusted by the release gate but the file cannot be read; the rule could not run on it`);
+      findings.push(
+        `${workflow}: trusted by the release gate but the file cannot be read; the rule could not run on it`,
+      );
       unjudged.add(workflow);
       continue;
     }
@@ -1067,7 +1231,9 @@ export function gateFindings(texts, allowlist = RELEASE_GATE_ALLOWLIST) {
       violations.push(...skipViolations(workflow, jobs));
     } catch (error) {
       if (!(error instanceof YamlError)) throw error;
-      findings.push(`${workflow}: trusted by the release gate but cannot be parsed (${error.message}); the rule could not run on it`);
+      findings.push(
+        `${workflow}: trusted by the release gate but cannot be parsed (${error.message}); the rule could not run on it`,
+      );
       unjudged.add(workflow);
     }
   }
@@ -1077,12 +1243,17 @@ export function gateFindings(texts, allowlist = RELEASE_GATE_ALLOWLIST) {
   const usable = allowlist.map((entry, index) => {
     const label = `allowlist entry #${index} (${JSON.stringify(entry)})`;
     const shapeOk =
-      typeof entry?.workflow === "string" && entry.workflow !== "" &&
-      typeof entry.job === "string" && entry.job !== "" &&
-      typeof entry.key === "string" && ALLOW_KEYS.has(entry.key) &&
+      typeof entry?.workflow === "string" &&
+      entry.workflow !== "" &&
+      typeof entry.job === "string" &&
+      entry.job !== "" &&
+      typeof entry.key === "string" &&
+      ALLOW_KEYS.has(entry.key) &&
       (entry.step === undefined || (typeof entry.step === "string" && entry.step !== ""));
     if (!shapeOk) {
-      findings.push(`${label} is malformed: it needs a workflow, a job, a key of ${[...ALLOW_KEYS].join(" | ")} and, optionally, a step`);
+      findings.push(
+        `${label} is malformed: it needs a workflow, a job, a key of ${[...ALLOW_KEYS].join(" | ")} and, optionally, a step`,
+      );
       return false;
     }
     if (typeof entry.reason !== "string" || entry.reason.trim() === "") {
@@ -1129,7 +1300,9 @@ export function releaseGateFindings(dir, releaseStatePath, allowlist = RELEASE_G
     trusted = trustedWorkflowNames(readFileSync(releaseStatePath, "utf8")).workflows;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    return [`could not determine the trusted workflows from ${path.basename(releaseStatePath)} (${message}); the release-gate rule did not run`];
+    return [
+      `could not determine the trusted workflows from ${path.basename(releaseStatePath)} (${message}); the release-gate rule did not run`,
+    ];
   }
   /** @type {Record<string, string | null>} */
   const texts = {};
@@ -1165,10 +1338,7 @@ export function main() {
   }
   // Read before actionlint and reported whatever it says: these rules need no
   // binary, so a missing actionlint must not hide them.
-  const findings = [
-    ...workflowPolicyFindings(WORKFLOW_DIR),
-    ...releaseGateFindings(WORKFLOW_DIR, RELEASE_STATE_PATH),
-  ];
+  const findings = [...workflowPolicyFindings(WORKFLOW_DIR), ...releaseGateFindings(WORKFLOW_DIR, RELEASE_STATE_PATH)];
   for (const finding of findings) console.error(`FAIL: ${finding}`);
   const result = spawnSync("actionlint", ["-color"], {
     cwd: REPO_ROOT,
@@ -1182,7 +1352,9 @@ export function main() {
   if (findings.length) return 1;
   if (code === 0) {
     const trusted = trustedWorkflowNames(readFileSync(RELEASE_STATE_PATH, "utf8")).workflows;
-    console.log(`OK: ${files.length} workflow files lint clean, every action pinned to a commit, no checkout keeps its token, no download is piped into a shell (${files.join(", ")}); release-gate skip rule held on ${trusted.join(", ")} with ${RELEASE_GATE_ALLOWLIST.length} allowlisted exemptions`);
+    console.log(
+      `OK: ${files.length} workflow files lint clean, every action pinned to a commit, no checkout keeps its token, no download is piped into a shell (${files.join(", ")}); release-gate skip rule held on ${trusted.join(", ")} with ${RELEASE_GATE_ALLOWLIST.length} allowlisted exemptions`,
+    );
   }
   return code;
 }

@@ -5,10 +5,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CoverageViewer from "./CoverageViewer.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CoverageViewer.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "CoverageViewer.svelte"), "utf8");
 
 describe("CoverageViewer", () => {
   it("renders empty state when no repo is open", () => {
@@ -74,10 +71,18 @@ describe("CoverageViewer source contracts", () => {
     // leave no trace a page can show; the countdown itself is createCopyFlash's
     // (desktop/clipboard.test.ts).
     const required = [
-      "reportFlash.reset();", "reportFlash.dispose();", "aiFlash.reset();", "aiFlash.dispose();",
-      "scanErrorFlash.reset();", "scanErrorFlash.dispose();",
-      "window.clearTimeout(copiedScriptTimer);", "window.clearTimeout(copiedAllTimer);", "window.clearTimeout(copiedStepTimer);",
-      "generationInflight?.cancel();", "opsInflight?.cancel();", "scanInflight?.cancel();",
+      "reportFlash.reset();",
+      "reportFlash.dispose();",
+      "aiFlash.reset();",
+      "aiFlash.dispose();",
+      "scanErrorFlash.reset();",
+      "scanErrorFlash.dispose();",
+      "window.clearTimeout(copiedScriptTimer);",
+      "window.clearTimeout(copiedAllTimer);",
+      "window.clearTimeout(copiedStepTimer);",
+      "generationInflight?.cancel();",
+      "opsInflight?.cancel();",
+      "scanInflight?.cancel();",
     ];
     expect(required.filter((line) => !source.includes(line))).toEqual([]);
   });

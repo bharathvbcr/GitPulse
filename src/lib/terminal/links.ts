@@ -97,7 +97,24 @@ const CHAR_DOT = 46;
  * yields the path rather than the flag.
  */
 const TOKEN_DELIMITERS = new Set([
-  '"', "'", "`", "<", ">", "|", "(", ")", "[", "]", "{", "}", ",", ";", "*", "?", "=", "&",
+  '"',
+  "'",
+  "`",
+  "<",
+  ">",
+  "|",
+  "(",
+  ")",
+  "[",
+  "]",
+  "{",
+  "}",
+  ",",
+  ";",
+  "*",
+  "?",
+  "=",
+  "&",
 ]);
 
 /** Common TUI chrome bullets/prompts (e.g. Claude Code) that often abut paths. */
@@ -122,12 +139,7 @@ function isBlankOrControl(code: number): boolean {
 
 function isTokenChar(ch: string): boolean {
   const code = ch.charCodeAt(0);
-  return (
-    !isBlankOrControl(code) &&
-    !isBoxDrawing(code) &&
-    !TUI_DELIMITER_CODES.has(code) &&
-    !TOKEN_DELIMITERS.has(ch)
-  );
+  return !isBlankOrControl(code) && !isBoxDrawing(code) && !TUI_DELIMITER_CODES.has(code) && !TOKEN_DELIMITERS.has(ch);
 }
 
 /**
@@ -195,7 +207,12 @@ function trimUrlTail(url: string): string {
   // and the URL length comes from terminal output — a line of 2048 `)` would
   // buy four million character comparisons on a mousemove.
   const counts = new Map<string, number>([
-    ["(", 0], [")", 0], ["[", 0], ["]", 0], ["{", 0], ["}", 0],
+    ["(", 0],
+    [")", 0],
+    ["[", 0],
+    ["]", 0],
+    ["{", 0],
+    ["}", 0],
   ]);
   for (let i = 0; i < url.length; i++) {
     const existing = counts.get(url[i]);
@@ -374,7 +391,10 @@ export function parseFileTarget(token: string): FileTarget | null {
       // the value already held into `column` and keeps the newer, leftward one
       // as the line. One group alone is always a line.
       if (line === null) line = value;
-      else { column = line; line = value; }
+      else {
+        column = line;
+        line = value;
+      }
       path = path.slice(0, colon);
     }
   }
@@ -421,7 +441,10 @@ export function parseFileTarget(token: string): FileTarget | null {
   let hasName = false;
   for (let i = 0; i < path.length; i++) {
     const code = path.charCodeAt(i);
-    if (code !== CHAR_SLASH && code !== CHAR_BACKSLASH && code !== CHAR_DOT) { hasName = true; break; }
+    if (code !== CHAR_SLASH && code !== CHAR_BACKSLASH && code !== CHAR_DOT) {
+      hasName = true;
+      break;
+    }
   }
   if (!hasName) return null;
   // A protocol-relative reference is a URL missing its scheme, not a path.
@@ -452,8 +475,9 @@ function normalizeSegments(path: string): string[] | null {
 function isAbsolute(path: string): boolean {
   if (path.startsWith("/") || path.startsWith("\\")) return true;
   // `C:/x` and `C:\x`.
-  return path.length >= 3 && path[1] === ":" && isAsciiLetter(path.charCodeAt(0)) &&
-    (path[2] === "/" || path[2] === "\\");
+  return (
+    path.length >= 3 && path[1] === ":" && isAsciiLetter(path.charCodeAt(0)) && (path[2] === "/" || path[2] === "\\")
+  );
 }
 
 function isHomePath(path: string): boolean {
@@ -484,8 +508,7 @@ function normalizeAbsPath(raw: string): NormalizedAbsPath | null {
 function joinAbsAndRelative(baseAbs: string, relPath: string): NormalizedAbsPath | null {
   const base = normalizeAbsPath(baseAbs);
   if (!base) return null;
-  const combinedBody =
-    base.segments.length > 0 ? `${base.segments.join("/")}/${relPath}` : relPath;
+  const combinedBody = base.segments.length > 0 ? `${base.segments.join("/")}/${relPath}` : relPath;
   const segments = normalizeSegments(combinedBody);
   if (!segments) return null;
   const prefix = base.drive !== null ? `${baseAbs[0].toUpperCase()}:/` : "/";
@@ -525,11 +548,7 @@ export function isBlockedSystemPath(rawPath: string): boolean {
  * different Windows drive, or a `~/...` home path, is refused for the same
  * reason.
  */
-export function resolveRepoFile(
-  repoPath: string,
-  target: FileTarget,
-  cwdSubdir?: string | null,
-): ResolvedFile | null {
+export function resolveRepoFile(repoPath: string, target: FileTarget, cwdSubdir?: string | null): ResolvedFile | null {
   if (!repoPath) return null;
   if (isHomePath(target.path)) return null;
   const rootSegments = normalizeSegments(repoPath);
@@ -551,8 +570,7 @@ export function resolveRepoFile(
     if (isAbsolute(cwdSubdir) || isHomePath(cwdSubdir)) return null;
     const subSegments = normalizeSegments(cwdSubdir);
     if (!subSegments) return null;
-    const combined =
-      subSegments.length > 0 ? `${subSegments.join("/")}/${target.path}` : target.path;
+    const combined = subSegments.length > 0 ? `${subSegments.join("/")}/${target.path}` : target.path;
     segments = normalizeSegments(combined);
     if (!segments || segments.length === 0) return null;
   } else {
@@ -613,7 +631,10 @@ export function detectTerminalLinks(text: string): DetectedLink[] {
   for (const [from, to] of gaps) {
     let i = from;
     while (i < to && links.length + files.length < MAX_LINKS_PER_LINE) {
-      if (!isTokenChar(text[i])) { i += 1; continue; }
+      if (!isTokenChar(text[i])) {
+        i += 1;
+        continue;
+      }
       let end = i;
       while (end < to && isTokenChar(text[end])) end += 1;
       // Sentence punctuation clings to paths exactly as it does to URLs, but
@@ -622,7 +643,10 @@ export function detectTerminalLinks(text: string): DetectedLink[] {
       let stop = end;
       while (stop > i) {
         const ch = text[stop - 1];
-        if (ch === "." || ch === ":" || ch === "!") { stop -= 1; continue; }
+        if (ch === "." || ch === ":" || ch === "!") {
+          stop -= 1;
+          continue;
+        }
         break;
       }
       const token = text.slice(i, stop);
@@ -708,7 +732,10 @@ export function logicalLineAt(buffer: LinkBuffer, row: number): LogicalLine {
   for (;;) {
     const current = buffer.row(start);
     if (!current?.isWrapped) break;
-    if (climbed >= MAX_WRAP_ROWS) { truncated = true; break; }
+    if (climbed >= MAX_WRAP_ROWS) {
+      truncated = true;
+      break;
+    }
     const above = buffer.row(start - 1);
     if (!above) break;
     start -= 1;
@@ -723,12 +750,18 @@ export function logicalLineAt(buffer: LinkBuffer, row: number): LogicalLine {
     // belong to it while they are continuations.
     if (offset > 0 && !current.isWrapped) break;
     for (let i = 0; i < current.text.length; i++) {
-      if (length >= MAX_SCAN_LENGTH) { truncated = true; break; }
+      if (length >= MAX_SCAN_LENGTH) {
+        truncated = true;
+        break;
+      }
       text.push(current.text[i]);
       cells.push({ x: current.columns[i] ?? i + 1, y: start + offset });
       length += 1;
     }
-    if (length >= MAX_SCAN_LENGTH) { truncated = true; break; }
+    if (length >= MAX_SCAN_LENGTH) {
+      truncated = true;
+      break;
+    }
     if (offset === MAX_WRAP_ROWS) {
       // Only a truncation if the run actually continues past the cap.
       if (buffer.row(start + offset + 1)?.isWrapped) truncated = true;
@@ -809,10 +842,7 @@ export type LinkAction =
 
 function isExplicitCwdRelativePath(rawPath: string): boolean {
   return (
-    rawPath.startsWith("./") ||
-    rawPath.startsWith(".\\") ||
-    rawPath.startsWith("../") ||
-    rawPath.startsWith("..\\")
+    rawPath.startsWith("./") || rawPath.startsWith(".\\") || rawPath.startsWith("../") || rawPath.startsWith("..\\")
   );
 }
 
@@ -835,11 +865,7 @@ interface RepoRootMatch {
   rootDepth: number;
 }
 
-function matchRepoRoot(
-  abs: NormalizedAbsPath,
-  candidateRoot: string,
-  caseInsensitive: boolean,
-): RepoRootMatch | null {
+function matchRepoRoot(abs: NormalizedAbsPath, candidateRoot: string, caseInsensitive: boolean): RepoRootMatch | null {
   if (!candidateRoot) return null;
   const root = normalizeAbsPath(candidateRoot);
   if (!root || root.segments.length === 0) return null;
@@ -1026,8 +1052,7 @@ export function resolveLinkAction(
   // If OSC 7 reports a live `cwdPath` OUTSIDE `repoPath`, resolve relative to
   // `cwdPath` first so `cd /other/repo && cat src/foo.rs` lands in `/other/repo`.
   const normCwd = options?.cwdPath ? normalizeAbsPath(options.cwdPath) : null;
-  const cwdInCurrentRepo =
-    normCwd && repoPath ? matchRepoRoot(normCwd, repoPath, caseInsensitive) : null;
+  const cwdInCurrentRepo = normCwd && repoPath ? matchRepoRoot(normCwd, repoPath, caseInsensitive) : null;
 
   if (normCwd && !cwdInCurrentRepo) {
     const joined = joinAbsAndRelative(normCwd.canonical, target.path);
@@ -1037,20 +1062,12 @@ export function resolveLinkAction(
         reason: `${target.path} resolves to a protected system path.`,
       };
     }
-    return resolveAbsAgainstRepos(
-      joined,
-      target,
-      repoPath,
-      options?.openRepoPaths,
-      caseInsensitive,
-      normCwd,
-    );
+    return resolveAbsAgainstRepos(joined, target, repoPath, options?.openRepoPaths, caseInsensitive, normCwd);
   }
 
   const effectiveCwdSubdir =
-    cwdSubdir || (cwdInCurrentRepo && cwdInCurrentRepo.relSegments.length > 0
-      ? cwdInCurrentRepo.relSegments.join("/")
-      : null);
+    cwdSubdir ||
+    (cwdInCurrentRepo && cwdInCurrentRepo.relSegments.length > 0 ? cwdInCurrentRepo.relSegments.join("/") : null);
 
   const resolved = resolveRepoFile(repoPath, target, effectiveCwdSubdir);
   if (resolved) {

@@ -118,17 +118,14 @@ describe("parseUnifiedDiff", () => {
         "\\ No newline at end of file",
         "+new tail",
         "\\ No newline at end of file",
-      ].join("\n")
+      ].join("\n"),
     );
     const del = both.find((l) => l.type === "del");
     const add = both.find((l) => l.type === "add");
     expect(del?.noNewline).toBe(true);
     expect(add?.noNewline).toBe(true);
     // The markers themselves stay displayable hdr rows.
-    expect(both.filter((l) => l.content.startsWith("\\")).map((l) => l.type)).toEqual([
-      "hdr",
-      "hdr",
-    ]);
+    expect(both.filter((l) => l.content.startsWith("\\")).map((l) => l.type)).toEqual(["hdr", "hdr"]);
     // Context rows are never flagged.
     expect(both[1].noNewline).toBeUndefined();
   });
@@ -150,11 +147,7 @@ describe("parseUnifiedDiff", () => {
         .map((l) => `${l.type}:${l.noNewline ? "nn" : "-"}`);
 
     it("flags a context row the marker follows at the end of a hunk", () => {
-      expect(flags(["@@ -1,2 +1,2 @@", "-a", "+b", " tail", MARK].join("\n"))).toEqual([
-        "del:-",
-        "add:-",
-        "ctx:nn",
-      ]);
+      expect(flags(["@@ -1,2 +1,2 @@", "-a", "+b", " tail", MARK].join("\n"))).toEqual(["del:-", "add:-", "ctx:nn"]);
     });
 
     it("flags a context row mid-file and leaves the others alone", () => {
@@ -180,20 +173,12 @@ describe("parseUnifiedDiff", () => {
 
     it("flags nothing for a marker first in a hunk or right after a hunk header", () => {
       expect(flags(["@@ -1 +1 @@", MARK, " a"].join("\n"))).toEqual(["ctx:-"]);
-      expect(flags(["@@ -1 +1 @@", " a", "@@ -5 +5 @@", MARK, "+b"].join("\n"))).toEqual([
-        "ctx:-",
-        "add:-",
-      ]);
+      expect(flags(["@@ -1 +1 @@", " a", "@@ -5 +5 @@", MARK, "+b"].join("\n"))).toEqual(["ctx:-", "add:-"]);
     });
 
     it("a second marker in a row does not flag anything twice", () => {
       const rows = parseUnifiedDiff(["@@ -1 +1 @@", " a", MARK, MARK].join("\n"));
-      expect(rows.map((r) => `${r.type}:${r.noNewline ? "nn" : "-"}`)).toEqual([
-        "hdr:-",
-        "ctx:nn",
-        "hdr:-",
-        "hdr:-",
-      ]);
+      expect(rows.map((r) => `${r.type}:${r.noNewline ? "nn" : "-"}`)).toEqual(["hdr:-", "ctx:nn", "hdr:-", "hdr:-"]);
     });
 
     it("keeps a CRLF row's carriage return as content while flagging it", () => {
@@ -203,9 +188,7 @@ describe("parseUnifiedDiff", () => {
 
     it("flags only the last hunk when the marker is in it", () => {
       expect(
-        flags(
-          ["@@ -1,2 +1,2 @@", " a", "-b", "+c", "@@ -9,2 +9,2 @@", "-x", "+y", " z", MARK].join("\n")
-        )
+        flags(["@@ -1,2 +1,2 @@", " a", "-b", "+c", "@@ -9,2 +9,2 @@", "-x", "+y", " z", MARK].join("\n")),
       ).toEqual(["ctx:-", "del:-", "add:-", "del:-", "add:-", "ctx:nn"]);
     });
 
@@ -247,7 +230,7 @@ describe("parseUnifiedDiff", () => {
       "literal 987",
       "ZcmZo&Np^1WdXe@#YvU2rS3tM4nB5cD6f00000",
       "",
-      ].join("\n");
+    ].join("\n");
     const rows = parseUnifiedDiff(binaryPatch);
     expect(rows[0].type).toBe("meta");
     expect(rows.find((l) => l.content === "GIT binary patch")?.type).toBe("binary");
@@ -269,9 +252,7 @@ describe("parseUnifiedDiff", () => {
       "diff --git a/a.bin b/a.bin\nGIT binary patch\nliteral 10\n+payload\n" +
       "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-x\n+y";
     const rows = parseUnifiedDiff(twoFiles);
-    const secondFileStart = rows.findIndex(
-      (l) => l.content === "diff --git a/b.txt b/b.txt"
-    );
+    const secondFileStart = rows.findIndex((l) => l.content === "diff --git a/b.txt b/b.txt");
     expect(rows[secondFileStart].type).toBe("meta");
     expect(rows[secondFileStart + 4]).toMatchObject({ type: "del", oldNo: 1 });
     expect(rows[secondFileStart + 5]).toMatchObject({ type: "add", newNo: 1 });
@@ -415,8 +396,8 @@ describe("annotateRange", () => {
   it("pairs a multi-line replacement block, not only the first adjacent pair", () => {
     const parsed = parseUnifiedDiff(
       ["@@ -1,3 +1,3 @@", "-alpha one", "-beta two", "-gamma three", "+ALPHA one", "+BETA two", "+GAMMA three"].join(
-        "\n"
-      )
+        "\n",
+      ),
     );
     annotateRange(parsed, 0, parsed.length);
     const dels = parsed.filter((l) => l.type === "del");
@@ -485,12 +466,7 @@ describe("parseUnifiedDiff meta classification", () => {
   it("never counts meta or binary rows toward content stats", () => {
     const lines = parseUnifiedDiff(gitShowPayload);
     const contentRows = lines.filter((l) => l.type === "add" || l.type === "del" || l.type === "ctx");
-    expect(contentRows.map((l) => l.content)).toEqual([
-      " fn main() {",
-      "+    parser::run();",
-      " }",
-      "-legacy",
-    ]);
+    expect(contentRows.map((l) => l.content)).toEqual([" fn main() {", "+    parser::run();", " }", "-legacy"]);
   });
 
   it("surfaces a distinct binary notice row for Binary files lines", () => {

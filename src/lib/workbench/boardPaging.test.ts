@@ -1,9 +1,21 @@
 import { describe, expect, it } from "vitest";
-import { MAX_COLUMN_PAGES, MAX_RELOAD_PAGES, fillColumns, pagesLoaded, readOn, readToEnd, reloadPaged, reloadSize, samePage, sameRecords } from "./boardPaging";
+import {
+  MAX_COLUMN_PAGES,
+  MAX_RELOAD_PAGES,
+  fillColumns,
+  pagesLoaded,
+  readOn,
+  readToEnd,
+  reloadPaged,
+  reloadSize,
+  samePage,
+  sameRecords,
+} from "./boardPaging";
 import type { Page } from "./client";
 
 type Row = { id: string };
-const rows = (count: number): Row[] => Array.from({ length: count }, (_, i) => ({ id: `t${String(i).padStart(4, "0")}` }));
+const rows = (count: number): Row[] =>
+  Array.from({ length: count }, (_, i) => ({ id: `t${String(i).padStart(4, "0")}` }));
 
 /** A store whose cursor is the id of the last row read, as the real one's is a key and not an offset. */
 function store(all: Row[], size: number) {
@@ -13,7 +25,13 @@ function store(all: Row[], size: number) {
     const start = cursor === undefined ? 0 : all.findIndex((row) => row.id === cursor) + 1;
     const items = all.slice(start, start + size);
     const more = start + size < all.length;
-    return { items, total: all.length, shown: items.length, has_more: more, next_cursor: more ? items[items.length - 1].id : null };
+    return {
+      items,
+      total: all.length,
+      shown: items.length,
+      has_more: more,
+      next_cursor: more ? items[items.length - 1].id : null,
+    };
   };
   return { read, reads };
 }
@@ -60,7 +78,13 @@ describe("reloadPaged", () => {
   });
   it("reads an empty list as empty", async () => {
     const { read } = store([], 30);
-    expect(await reloadPaged(read, 60, 30)).toEqual({ items: [], total: 0, shown: 0, has_more: false, next_cursor: null });
+    expect(await reloadPaged(read, 60, 30)).toEqual({
+      items: [],
+      total: 0,
+      shown: 0,
+      has_more: false,
+      next_cursor: null,
+    });
   });
   it("never reads more pages than the reload bound", async () => {
     const { read, reads } = store(rows(30 * (MAX_RELOAD_PAGES + 5)), 30);
@@ -114,7 +138,12 @@ describe("readOn", () => {
     const first = await store(all, 30).read(undefined);
     const { read, reads } = store(all, 200);
     const seen: number[] = [];
-    const { page, ended } = await readOn(read, first, MAX_COLUMN_PAGES, { onPage: (next) => { seen.push(next.items.length); return true; } });
+    const { page, ended } = await readOn(read, first, MAX_COLUMN_PAGES, {
+      onPage: (next) => {
+        seen.push(next.items.length);
+        return true;
+      },
+    });
     expect(ended).toBe(true);
     expect(page.items.map((row) => row.id)).toEqual(all.map((row) => row.id));
     expect(page).toMatchObject({ total: 450, shown: 450, has_more: false, next_cursor: null });
@@ -138,8 +167,15 @@ describe("readOn", () => {
 
   it("ends when a store hands back the cursor it was given", async () => {
     let reads = 0;
-    const stuck = async (): Promise<Page<Row>> => { reads++; return { items: [{ id: `s${reads}` }], total: 9_999, shown: 1, has_more: true, next_cursor: "same" }; };
-    const { ended } = await readOn(stuck, { items: [], total: 9_999, shown: 0, has_more: true, next_cursor: "same" }, MAX_COLUMN_PAGES);
+    const stuck = async (): Promise<Page<Row>> => {
+      reads++;
+      return { items: [{ id: `s${reads}` }], total: 9_999, shown: 1, has_more: true, next_cursor: "same" };
+    };
+    const { ended } = await readOn(
+      stuck,
+      { items: [], total: 9_999, shown: 0, has_more: true, next_cursor: "same" },
+      MAX_COLUMN_PAGES,
+    );
     expect(ended).toBe(false);
     expect(reads).toBe(1);
   });
@@ -171,8 +207,10 @@ describe("reloadSize", () => {
 
 describe("samePage", () => {
   const card = (id: string, revision = 1) => ({ id, revision });
-  const page = (items: { id: string; revision: number }[], extra: Partial<Page<{ id: string; revision: number }>> = {}) =>
-    ({ items, total: items.length, shown: items.length, has_more: false, next_cursor: null, ...extra });
+  const page = (
+    items: { id: string; revision: number }[],
+    extra: Partial<Page<{ id: string; revision: number }>> = {},
+  ) => ({ items, total: items.length, shown: items.length, has_more: false, next_cursor: null, ...extra });
 
   it("is the same answer when every record, revision, total and cursor match", () => {
     expect(samePage(page([card("a"), card("b")]), page([card("a"), card("b")]))).toBe(true);
@@ -205,22 +243,48 @@ describe("fillColumns", () => {
   type Key = "a" | "b";
   /** Two columns, each a store of its own, shown as the board would hold them after page one. */
   async function board(sizes: Record<Key, number>, first = 30, size = 200) {
-    const stores = { a: store(rows(sizes.a).map((r) => ({ id: `a${r.id}` })), size), b: store(rows(sizes.b).map((r) => ({ id: `b${r.id}` })), size) };
+    const stores = {
+      a: store(
+        rows(sizes.a).map((r) => ({ id: `a${r.id}` })),
+        size,
+      ),
+      b: store(
+        rows(sizes.b).map((r) => ({ id: `b${r.id}` })),
+        size,
+      ),
+    };
     const firstPage = async (key: Key) => {
-      const page = await store(rows(sizes[key]).map((r) => ({ id: `${key}${r.id}` })), first).read(undefined);
+      const page = await store(
+        rows(sizes[key]).map((r) => ({ id: `${key}${r.id}` })),
+        first,
+      ).read(undefined);
       return page;
     };
     const columns: Record<Key, Page<Row>> = { a: await firstPage("a"), b: await firstPage("b") };
     const order: Key[] = [];
-    return { stores, columns, order, read: (key: Key, cursor: string) => { order.push(key); return stores[key].read(cursor); } };
+    return {
+      stores,
+      columns,
+      order,
+      read: (key: Key, cursor: string) => {
+        order.push(key);
+        return stores[key].read(cursor);
+      },
+    };
   }
 
   it("reads every column to its end without being asked, page by page", async () => {
     const b = await board({ a: 450, b: 31 });
     const outcome = await fillColumns<Key, Row>({
-      keys: ["a", "b"], budget: 2000, live: () => true,
-      current: (key) => b.columns[key], read: b.read,
-      apply: (key, page) => { b.columns[key] = page; return true; },
+      keys: ["a", "b"],
+      budget: 2000,
+      live: () => true,
+      current: (key) => b.columns[key],
+      read: b.read,
+      apply: (key, page) => {
+        b.columns[key] = page;
+        return true;
+      },
     });
     expect(outcome).toBe("complete");
     expect(b.columns.a.items).toHaveLength(450);
@@ -233,9 +297,15 @@ describe("fillColumns", () => {
   it("takes a page from each column in turn, so one long column cannot take the whole budget", async () => {
     const b = await board({ a: 5000, b: 5000 });
     const outcome = await fillColumns<Key, Row>({
-      keys: ["a", "b"], budget: 1000, live: () => true,
-      current: (key) => b.columns[key], read: b.read,
-      apply: (key, page) => { b.columns[key] = page; return true; },
+      keys: ["a", "b"],
+      budget: 1000,
+      live: () => true,
+      current: (key) => b.columns[key],
+      read: b.read,
+      apply: (key, page) => {
+        b.columns[key] = page;
+        return true;
+      },
     });
     expect(outcome, "the cap is reported, never drawn as the end").toBe("budget");
     expect(b.order.slice(0, 4)).toEqual(["a", "b", "a", "b"]);
@@ -247,10 +317,19 @@ describe("fillColumns", () => {
     const b = await board({ a: 300, b: 0 });
     const moved = { ...b.columns.a, items: b.columns.a.items.slice(1), next_cursor: "elsewhere" };
     const outcome = await fillColumns<Key, Row>({
-      keys: ["a", "b"], budget: 2000, live: () => true,
+      keys: ["a", "b"],
+      budget: 2000,
+      live: () => true,
       current: (key) => b.columns[key],
-      read: async (key, cursor) => { const page = await b.read(key, cursor); b.columns.a = moved; return page; },
-      apply: (key, page) => { b.columns[key] = page; return true; },
+      read: async (key, cursor) => {
+        const page = await b.read(key, cursor);
+        b.columns.a = moved;
+        return page;
+      },
+      apply: (key, page) => {
+        b.columns[key] = page;
+        return true;
+      },
     });
     expect(outcome).toBe("stopped");
     expect(b.columns.a, "the reload's column stands; the stale page is dropped").toBe(moved);
@@ -260,9 +339,15 @@ describe("fillColumns", () => {
     const b = await board({ a: 300, b: 300 });
     let live = false;
     const options = {
-      keys: ["a", "b"] as const, budget: 2000, live: () => live,
-      current: (key: Key) => b.columns[key], read: b.read,
-      apply: (key: Key, page: Page<Row>) => { b.columns[key] = page; return false; },
+      keys: ["a", "b"] as const,
+      budget: 2000,
+      live: () => live,
+      current: (key: Key) => b.columns[key],
+      read: b.read,
+      apply: (key: Key, page: Page<Row>) => {
+        b.columns[key] = page;
+        return false;
+      },
     };
     expect(await fillColumns<Key, Row>(options)).toBe("stopped");
     expect(b.order).toEqual([]);
@@ -276,22 +361,48 @@ describe("fillColumns", () => {
     let live = true;
     const before = b.columns.a;
     const outcome = await fillColumns<Key, Row>({
-      keys: ["a", "b"], budget: 2000, live: () => live,
+      keys: ["a", "b"],
+      budget: 2000,
+      live: () => live,
       current: (key) => b.columns[key],
-      read: async (key, cursor) => { const page = await b.read(key, cursor); live = false; return page; },
-      apply: (key, page) => { b.columns[key] = page; return true; },
+      read: async (key, cursor) => {
+        const page = await b.read(key, cursor);
+        live = false;
+        return page;
+      },
+      apply: (key, page) => {
+        b.columns[key] = page;
+        return true;
+      },
     });
     expect(outcome).toBe("stopped");
     expect(b.columns.a, "nothing read for a board that is gone is shown").toBe(before);
   });
 
   it("shows a card a page repeats once, at its first place", async () => {
-    let column: Page<Row> = { items: [{ id: "x1" }, { id: "x2" }], total: 4, shown: 2, has_more: true, next_cursor: "x2" };
+    let column: Page<Row> = {
+      items: [{ id: "x1" }, { id: "x2" }],
+      total: 4,
+      shown: 2,
+      has_more: true,
+      next_cursor: "x2",
+    };
     const outcome = await fillColumns<"a", Row>({
-      keys: ["a"], budget: 2000, live: () => true,
+      keys: ["a"],
+      budget: 2000,
+      live: () => true,
       current: () => column,
-      read: async () => ({ items: [{ id: "x2" }, { id: "x3" }, { id: "x4" }], total: 4, shown: 3, has_more: false, next_cursor: null }),
-      apply: (_key, page) => { column = page; return true; },
+      read: async () => ({
+        items: [{ id: "x2" }, { id: "x3" }, { id: "x4" }],
+        total: 4,
+        shown: 3,
+        has_more: false,
+        next_cursor: null,
+      }),
+      apply: (_key, page) => {
+        column = page;
+        return true;
+      },
     });
     expect(outcome).toBe("complete");
     expect(column.items.map((row) => row.id)).toEqual(["x1", "x2", "x3", "x4"]);
@@ -302,10 +413,18 @@ describe("fillColumns", () => {
     const b = await board({ a: 300, b: 0 });
     let reads = 0;
     const outcome = await fillColumns<Key, Row>({
-      keys: ["a", "b"], budget: 2000, live: () => true,
+      keys: ["a", "b"],
+      budget: 2000,
+      live: () => true,
       current: (key) => b.columns[key],
-      read: async (_key, cursor) => { reads++; return { items: [{ id: "x" }], total: 300, shown: 1, has_more: true, next_cursor: cursor }; },
-      apply: (key, page) => { b.columns[key] = page; return true; },
+      read: async (_key, cursor) => {
+        reads++;
+        return { items: [{ id: "x" }], total: 300, shown: 1, has_more: true, next_cursor: cursor };
+      },
+      apply: (key, page) => {
+        b.columns[key] = page;
+        return true;
+      },
     });
     expect(outcome).toBe("stopped");
     expect(reads).toBe(1);
@@ -315,10 +434,18 @@ describe("fillColumns", () => {
     let n = 0;
     let column: Page<Row> = { items: [], total: 1e9, shown: 0, has_more: true, next_cursor: "c0" };
     const outcome = await fillColumns<"a", Row>({
-      keys: ["a"], budget: Number.POSITIVE_INFINITY, live: () => true,
+      keys: ["a"],
+      budget: Number.POSITIVE_INFINITY,
+      live: () => true,
       current: () => column,
-      read: async () => { n++; return { items: [], total: 1e9, shown: 0, has_more: true, next_cursor: `c${n}` }; },
-      apply: (_key, page) => { column = page; return true; },
+      read: async () => {
+        n++;
+        return { items: [], total: 1e9, shown: 0, has_more: true, next_cursor: `c${n}` };
+      },
+      apply: (_key, page) => {
+        column = page;
+        return true;
+      },
     });
     expect(outcome).toBe("stopped");
     expect(n).toBe(MAX_COLUMN_PAGES);

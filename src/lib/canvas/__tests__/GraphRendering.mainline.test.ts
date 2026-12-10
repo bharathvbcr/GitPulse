@@ -46,8 +46,7 @@ function pathRecordingContext(height: number) {
     },
     moveTo: (x: number, y: number) => push(x, y, "move"),
     lineTo: (x: number, y: number) => push(x, y, "line"),
-    bezierCurveTo: (_a: number, _b: number, _c: number, _d: number, x: number, y: number) =>
-      push(x, y, "bezier"),
+    bezierCurveTo: (_a: number, _b: number, _c: number, _d: number, x: number, y: number) => push(x, y, "bezier"),
     arc: () => {},
     fill: () => {},
     fillRect: () => {},
@@ -124,8 +123,7 @@ describe("pinned mainline on real history (DevPrism, 240 rows)", () => {
   const tipRow = mainlineIdx[0];
   const lastRow = mainlineIdx[mainlineIdx.length - 1];
   const isRowCentre = (y: number) =>
-    near(((y - rowHeight / 2) / rowHeight) % 1, 0, 1e-6) ||
-    near(((y - rowHeight / 2) / rowHeight) % 1, 1, 1e-6);
+    near(((y - rowHeight / 2) / rowHeight) % 1, 0, 1e-6) || near(((y - rowHeight / 2) / rowHeight) % 1, 1, 1e-6);
 
   /** Every stroked segment that touches column 0 is a rail: vertical on the
    * column, or horizontal along a row centreline (a merge peel leaving it or
@@ -136,10 +134,9 @@ describe("pinned mainline on real history (DevPrism, 240 rows)", () => {
       if (!touches || s.op !== "line") continue;
       const vertical = near(s.x1, x0) && near(s.x2, x0);
       const horizontal = near(s.y1, s.y2) && isRowCentre(s.y1);
-      expect(
-        vertical || horizontal,
-        `diagonal stroke touching column 0: (${s.x1},${s.y1})→(${s.x2},${s.y2})`,
-      ).toBe(true);
+      expect(vertical || horizontal, `diagonal stroke touching column 0: (${s.x1},${s.y1})→(${s.x2},${s.y2})`).toBe(
+        true,
+      );
     }
   }
 

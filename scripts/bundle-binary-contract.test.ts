@@ -26,9 +26,10 @@ const TAURI_CONF = JSON.parse(readFileSync(path.join(REPO, "src-tauri", "tauri.c
 
 /** Every `[[bin]]` block's name and path. */
 function declaredBinaries(): { name: string; path: string }[] {
-  return [...CARGO.matchAll(/\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"\s*\npath\s*=\s*"([^"]+)"/g)].map(
-    (m) => ({ name: m[1], path: m[2] }),
-  );
+  return [...CARGO.matchAll(/\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"\s*\npath\s*=\s*"([^"]+)"/g)].map((m) => ({
+    name: m[1],
+    path: m[2],
+  }));
 }
 
 /** The binary Cargo selects for a bare `cargo run`. */
@@ -43,10 +44,9 @@ describe("the bundled binary is chosen, not inherited from cargo's ordering", ()
   });
 
   it("selects the GUI when Tauri dev invokes cargo run without --bin", () => {
-    expect(
-      packageDefaultRun(),
-      "[package].default-run must name the GUI or bare cargo run is ambiguous",
-    ).toBe(TAURI_CONF.mainBinaryName);
+    expect(packageDefaultRun(), "[package].default-run must name the GUI or bare cargo run is ambiguous").toBe(
+      TAURI_CONF.mainBinaryName,
+    );
   });
 
   it("declares that binary explicitly, and it is the GUI entry point", () => {

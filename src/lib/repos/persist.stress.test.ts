@@ -13,7 +13,11 @@ import { emptyWorkspace, openTab, setTabGroup } from "./tabModel";
 
 const opts = { caseInsensitive: true };
 
-function workspace(paths: string[], epoch: number, groupFor: (path: string) => string | null = () => null): PersistedWorkspace {
+function workspace(
+  paths: string[],
+  epoch: number,
+  groupFor: (path: string) => string | null = () => null,
+): PersistedWorkspace {
   let ws = emptyWorkspace();
   for (const path of paths) {
     const opened = openTab(ws, path, opts, { group: groupFor(path), activate: false });
@@ -25,10 +29,8 @@ function workspace(paths: string[], epoch: number, groupFor: (path: string) => s
 
 describe("workspace persistence under hostile snapshots", () => {
   it("refuses a same-epoch snapshot that drops half the tabs and their groups", () => {
-    const full = workspace(
-      ["/r/a", "/r/b", "/r/c", "/r/d"],
-      4,
-      (path) => (path.endsWith("a") || path.endsWith("b") ? "devtools" : "web"),
+    const full = workspace(["/r/a", "/r/b", "/r/c", "/r/d"], 4, (path) =>
+      path.endsWith("a") || path.endsWith("b") ? "devtools" : "web",
     );
     full.collapsedGroups = ["web"];
     const storage = memoryStorage();
@@ -54,7 +56,9 @@ describe("workspace persistence under hostile snapshots", () => {
   it("clears groups only when the epoch advanced", () => {
     const grouped = workspace(["/r/a", "/r/b"], 1, () => "devtools");
     const stripped = workspace(["/r/a", "/r/b"], 1, () => null);
-    expect(coalescePersistedWorkspace(grouped, stripped, opts).tabs.every((tab) => tab.group === "devtools")).toBe(true);
+    expect(coalescePersistedWorkspace(grouped, stripped, opts).tabs.every((tab) => tab.group === "devtools")).toBe(
+      true,
+    );
 
     const ungrouped = workspace(["/r/a", "/r/b"], 2, () => null);
     expect(coalescePersistedWorkspace(grouped, ungrouped, opts).tabs.every((tab) => tab.group == null)).toBe(true);
@@ -87,11 +91,7 @@ describe("workspace persistence under hostile snapshots", () => {
     for (let round = 0; round < 40; round += 1) {
       const keep = Math.max(1, Math.floor(rand() * paths.length));
       const subset = paths.filter(() => rand() > 0.5).slice(0, keep);
-      const attack = workspace(
-        subset.length > 0 ? subset : [paths[0]],
-        1,
-        () => (rand() > 0.5 ? null : "nope"),
-      );
+      const attack = workspace(subset.length > 0 ? subset : [paths[0]], 1, () => (rand() > 0.5 ? null : "nope"));
       attack.tabs.push({ ...attack.tabs[0], path: attack.tabs[0].path.toUpperCase() });
       savePersistedWorkspace(storage, attack, [paths[Math.floor(rand() * paths.length)]], opts);
       current = loadPersistedWorkspace(storage, opts);

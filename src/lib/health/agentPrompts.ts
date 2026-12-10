@@ -56,9 +56,13 @@ export function healthAgentPrompt(
   secrets: SecretsReport | null = null,
 ): string {
   switch (action) {
-    case "deps": return formatDependencyAgentPrompt(report, repoPath);
-    case "coverage": return formatCoverageAgentPrompt(null, repoPath);
-    case "secrets": return formatSecretsAgentPrompt(repoPath, secrets);
-    case "storage": return formatStorageAgentPrompt(repoPath);
+    case "deps":
+      return formatDependencyAgentPrompt(report, repoPath);
+    case "coverage":
+      return formatCoverageAgentPrompt(null, repoPath);
+    case "secrets":
+      return formatSecretsAgentPrompt(repoPath, secrets);
+    case "storage":
+      return formatStorageAgentPrompt(repoPath);
   }
 }

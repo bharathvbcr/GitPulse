@@ -136,11 +136,7 @@ export function releaseTagSuggestion(tags: string[]): string {
   for (const tag of tags) {
     const match = STABLE_RELEASE.exec(tag);
     if (match) {
-      const candidate: [number, number, number] = [
-        Number(match[1]),
-        Number(match[2]),
-        Number(match[3]),
-      ];
+      const candidate: [number, number, number] = [Number(match[1]), Number(match[2]), Number(match[3])];
       if (
         !best ||
         candidate[0] > best[0] ||

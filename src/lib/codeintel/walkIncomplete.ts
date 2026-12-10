@@ -81,10 +81,7 @@ export const MAX_GLANCE_CLAUSE_CHARS = 96;
  * know. Splits on the same joiners the folder above uses, so the two cannot
  * disagree about where a clause ends.
  */
-export function firstClause(
-  prose: string | null | undefined,
-  maxChars = MAX_GLANCE_CLAUSE_CHARS,
-): string | null {
+export function firstClause(prose: string | null | undefined, maxChars = MAX_GLANCE_CLAUSE_CHARS): string | null {
   if (!prose) return null;
   // Same quadratic-rescan guard as collectClauses; see collapseWhitespace.
   const trimmed = collapseWhitespace(prose).trim();
@@ -99,10 +96,7 @@ export function firstClause(
 }
 
 /** Clip assembled title text (not a walk essay) to the tooltip budget. */
-export function boundText(
-  text: string,
-  maxChars = WALK_INCOMPLETE_TOOLTIP_CHARS,
-): string {
+export function boundText(text: string, maxChars = WALK_INCOMPLETE_TOOLTIP_CHARS): string {
   return clipText(text, Math.max(1, maxChars));
 }
 
@@ -110,20 +104,13 @@ export function boundText(
  * Join a list for a title attribute without dumping hundreds of paths.
  * Carries both the shown sample and the real total.
  */
-export function boundedJoin(
-  items: readonly string[],
-  maxItems = 8,
-  maxChars = WALK_INCOMPLETE_TOOLTIP_CHARS,
-): string {
+export function boundedJoin(items: readonly string[], maxItems = 8, maxChars = WALK_INCOMPLETE_TOOLTIP_CHARS): string {
   const cleaned = items.map((item) => item.trim()).filter((item) => item.length > 0);
   if (cleaned.length === 0) return "";
   const shown = cleaned.slice(0, Math.max(1, maxItems));
   const omitted = cleaned.length - shown.length;
   // Put the real total first so a tight clip cannot drop it.
-  const out =
-    omitted > 0
-      ? `${cleaned.length} total: ${shown.join(", ")}, …`
-      : shown.join(", ");
+  const out = omitted > 0 ? `${cleaned.length} total: ${shown.join(", ")}, …` : shown.join(", ");
   return clipText(out, Math.max(1, maxChars));
 }
 
@@ -286,10 +273,7 @@ function boundJoined(parts: string[], maxChars: number): string {
       const room = Math.max(1, maxChars - codePointCount(suffix));
       return clipText(clipText(parts[i]!, room) + suffix, maxChars);
     }
-    return clipText(
-      `${kept.join("; ")}; ${parts.length - i} more distinct qualification(s) omitted`,
-      maxChars,
-    );
+    return clipText(`${kept.join("; ")}; ${parts.length - i} more distinct qualification(s) omitted`, maxChars);
   }
   return clipText(kept.join("; "), maxChars);
 }

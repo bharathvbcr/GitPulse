@@ -32,7 +32,9 @@ describe("SessionNotificationBridge placement", () => {
   const app = read("src", "App.svelte");
 
   it("is mounted directly by the app, not through LazyMount", () => {
-    expect(app).toMatch(/import SessionNotificationBridge from "\.\/lib\/components\/SessionNotificationBridge\.svelte";/);
+    expect(app).toMatch(
+      /import SessionNotificationBridge from "\.\/lib\/components\/SessionNotificationBridge\.svelte";/,
+    );
     expect(app).toContain("<SessionNotificationBridge />");
     expect(app).not.toMatch(/load[A-Za-z]*SessionNotificationBridge/);
   });
@@ -71,6 +73,8 @@ describe("SessionNotificationBridge branding and compilation", () => {
     expect(body).toContain("That terminal session has ended.");
     expect(body).toContain("M23.8 9.0A10.5 10.5 0 1 0 26.5 16.0H21.0L16.2 11.6L11.4 18.8");
     expect(body).toMatch(/id="wl-[a-z0-9]+-badge"/);
-    expect(body).toMatch(/<span class="session-activation-logo[^"]*" aria-hidden="true">[\s\S]*?<svg[^>]*aria-label="Waylode"/);
+    expect(body).toMatch(
+      /<span class="session-activation-logo[^"]*" aria-hidden="true">[\s\S]*?<svg[^>]*aria-label="Waylode"/,
+    );
   });
 });

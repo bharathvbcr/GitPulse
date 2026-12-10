@@ -18,16 +18,14 @@ const mockRepo = vi.hoisted(() => ({
 
 vi.mock("../stores/repoStore", async (importOriginal) => {
   const real = await importOriginal<typeof import("../stores/repoStore")>();
-  const fieldStore = <T,>(read: () => T) => ({
+  const fieldStore = <T>(read: () => T) => ({
     subscribe: (run: (value: T) => void) => {
       run(read());
       return () => {};
     },
   });
   const statuses = () =>
-    mockRepo.conflicted
-      ? [{ ...({} as RepoState["statuses"][number]), path: "a.txt", is_conflicted: true }]
-      : [];
+    mockRepo.conflicted ? [{ ...({} as RepoState["statuses"][number]), path: "a.txt", is_conflicted: true }] : [];
   return {
     ...real,
     currentRepoPath: fieldStore(() => mockRepo.currentPath),
@@ -58,10 +56,7 @@ afterEach(() => {
   Object.assign(mockRepo, { currentPath: null, isBare: false, probeFailed: false, conflicted: false });
 });
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"), "utf8");
 
 describe("WorkView", () => {
   it("renders its header without a repository open", () => {
@@ -106,10 +101,11 @@ describe("WorkView", () => {
   });
 
   it("gives both could-not-check banners a Rescan that is the header's own refresh", () => {
-    const banner = (needle: string) => source.slice(source.indexOf(needle), source.indexOf("</div>", source.indexOf(needle)));
+    const banner = (needle: string) =>
+      source.slice(source.indexOf(needle), source.indexOf("</div>", source.indexOf(needle)));
     for (const needle of ["Couldn't check overlapping files", "<span>{degraded}</span>"]) {
       const body = banner(needle);
-      expect(body).toContain(">Rescan</button>");
+      expect(body).toMatch(/>Rescan<\/button\s*>/);
       expect(body).toContain("void refresh($repoStore.currentPath)");
     }
   });
@@ -163,16 +159,19 @@ describe("WorkView", () => {
     // never seen, for a reason that scrolled off screen with the old repo.
     // Keyed on the repository path store, which notifies only on a switch.
     expect(source).toMatch(/facet = "all";\s+query = "";/);
-    const start = source.indexOf("$effect(() => {\n    void $currentRepoPath;\n    untrack(() => {\n      facet = \"all\";");
+    const start = source.indexOf(
+      '$effect(() => {\n    void $currentRepoPath;\n    untrack(() => {\n      facet = "all";',
+    );
     expect(start).toBeGreaterThan(-1);
     const effect = source.slice(start, start + 200);
     expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf('facet = "all"'));
   });
 
   it("resets the row page without tracking the limit write", () => {
-    const start = source.indexOf("void facet; void query; void $currentRepoPath");
+    const compact = source.replace(/\s+/g, " ");
+    const start = compact.indexOf("void facet; void query; void $currentRepoPath");
     expect(start).toBeGreaterThan(-1);
-    const effect = source.slice(start, start + 160);
+    const effect = compact.slice(start, start + 160);
     expect(effect).toContain("untrack(() => {");
     expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("rowLimit = 100"));
   });
@@ -270,7 +269,10 @@ describe("WorkView", () => {
     const headerActionStart = source.indexOf('data-testid="overview-conflicts-btn"');
     expect(headerActionStart).toBeGreaterThan(-1);
     expect(source.indexOf("{#if $repoStore.currentPath}")).toBeGreaterThan(headerActionStart);
-    const headerButtonTag = source.slice(source.lastIndexOf("<button", headerActionStart), source.indexOf(">", headerActionStart) + 1);
+    const headerButtonTag = source.slice(
+      source.lastIndexOf("<button", headerActionStart),
+      source.indexOf(">", headerActionStart) + 1,
+    );
     expect(headerButtonTag).toContain("aria-expanded=");
     expect(headerButtonTag).toContain("aria-controls=");
     expect(headerButtonTag).toContain("aria-label=");
@@ -278,8 +280,8 @@ describe("WorkView", () => {
 
     const repoButtons = source.match(/data-testid="overview-repo-conflicts-btn"/g);
     expect(repoButtons).toHaveLength(2);
-    expect(source).toContain("data-testid=\"overview-probe-failed-conflicts-btn\"");
-    expect(source).toContain("data-testid=\"work-row-resolve-current\"");
+    expect(source).toContain('data-testid="overview-probe-failed-conflicts-btn"');
+    expect(source).toContain('data-testid="work-row-resolve-current"');
     expect(source).toContain("const { conflictedCount, statuses } = repoStore;");
     expect(source).toContain("conflictsPanelOpen");
   });

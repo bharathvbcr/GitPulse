@@ -40,9 +40,7 @@ const worktreeFile = (path: string, is_staged = false, over = {}) => ({
 
 describe("buildFileRail", () => {
   it("lists a commit's files so a second file is one click away", () => {
-    const rail = buildFileRail(
-      input({ commitFiles: [commitFile("src/a.ts"), commitFile("src/b.ts")] }),
-    );
+    const rail = buildFileRail(input({ commitFiles: [commitFile("src/a.ts"), commitFile("src/b.ts")] }));
     expect(rail.source).toBe("commit");
     expect(rail.entries.map((e) => e.path)).toEqual(["src/a.ts", "src/b.ts"]);
   });
@@ -134,9 +132,7 @@ describe("entryKey", () => {
   it("separates the staged and unstaged sides of one path", () => {
     // Staging part of a file leaves the same path on both sides with
     // different content; keying on path alone highlights the wrong row.
-    expect(entryKey({ path: "a.ts", isStaged: true })).not.toBe(
-      entryKey({ path: "a.ts", isStaged: false }),
-    );
+    expect(entryKey({ path: "a.ts", isStaged: true })).not.toBe(entryKey({ path: "a.ts", isStaged: false }));
   });
 });
 
@@ -158,9 +154,7 @@ describe("isCurrent", () => {
 });
 
 describe("stepFile", () => {
-  const rail = buildFileRail(
-    input({ commitFiles: [commitFile("a"), commitFile("b"), commitFile("c")] }),
-  );
+  const rail = buildFileRail(input({ commitFiles: [commitFile("a"), commitFile("b"), commitFile("c")] }));
 
   it("walks forward and back through the list", () => {
     expect(stepFile(rail, "a", false, 1)?.path).toBe("b");
@@ -197,9 +191,7 @@ describe("stepFile", () => {
 });
 
 describe("railPosition", () => {
-  const rail = buildFileRail(
-    input({ commitFiles: [commitFile("a"), commitFile("b"), commitFile("c")] }),
-  );
+  const rail = buildFileRail(input({ commitFiles: [commitFile("a"), commitFile("b"), commitFile("c")] }));
 
   it("reports a 1-based position for the readout", () => {
     expect(railPosition(rail, "b", false)).toEqual({ index: 2, total: 3 });
@@ -212,20 +204,31 @@ describe("railPosition", () => {
 
 describe("labels", () => {
   it("shows churn only when there is any", () => {
-    expect(churnLabel({ path: "a", statusCode: "M", additions: 12, deletions: 3, isStaged: false }))
-      .toBe("+12 −3");
-    expect(churnLabel({ path: "a", statusCode: "A", additions: 0, deletions: 0, isStaged: false }))
-      .toBe("");
+    expect(churnLabel({ path: "a", statusCode: "M", additions: 12, deletions: 3, isStaged: false })).toBe("+12 −3");
+    expect(churnLabel({ path: "a", statusCode: "A", additions: 0, deletions: 0, isStaged: false })).toBe("");
   });
-
 });
 
-
 it("a native mixed status exposes both sides with separate churn", () => {
-  const rail = buildFileRail(input({ selectionKind: "file", statuses: [worktreeFile("mixed.txt", true, {
-    status_code: "MM", additions: 3, deletions: 2,
-    staged_additions: 1, staged_deletions: 1, unstaged_additions: 2, unstaged_deletions: 1,
-  })] }));
-  expect(rail.entries.map(e => [e.isStaged, e.additions, e.deletions])).toEqual([[true, 1, 1], [false, 2, 1]]);
+  const rail = buildFileRail(
+    input({
+      selectionKind: "file",
+      statuses: [
+        worktreeFile("mixed.txt", true, {
+          status_code: "MM",
+          additions: 3,
+          deletions: 2,
+          staged_additions: 1,
+          staged_deletions: 1,
+          unstaged_additions: 2,
+          unstaged_deletions: 1,
+        }),
+      ],
+    }),
+  );
+  expect(rail.entries.map((e) => [e.isStaged, e.additions, e.deletions])).toEqual([
+    [true, 1, 1],
+    [false, 2, 1],
+  ]);
   expect(new Set(rail.entries.map(entryKey)).size).toBe(2);
 });

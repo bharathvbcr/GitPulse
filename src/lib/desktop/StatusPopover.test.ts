@@ -7,10 +7,7 @@ import StatusPopover from "./StatusPopover.svelte";
 import { sendableMenuState } from "./menuContract";
 import { statusFixture } from "../../../harness/statusFixtures";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "StatusPopover.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "StatusPopover.svelte"), "utf8");
 
 describe("compact status popover", () => {
   it("matches the reference's three-card first glance and keeps secondary controls behind Details", () => {
@@ -18,7 +15,7 @@ describe("compact status popover", () => {
     expect(body.match(/class="metric\s/g)).toHaveLength(3);
     expect(body).toContain("fetched 4 min ago");
     expect(body).toContain('class="caption');
-    expect(body).not.toContain('>last fetch<');
+    expect(body).not.toContain(">last fetch<");
     expect(body).not.toContain('aria-label="2 stashes"');
     expect(body).not.toContain('aria-label="Go"');
     expect(body).not.toContain('aria-label="Tools"');
@@ -70,10 +67,7 @@ describe("compact status popover", () => {
     // The material block should contain the hue field, glass fills, specular
     // edge treatment, and liquid-ease transitions so the popover reads as the
     // same glass surface language as the main workspace.
-    const nativeBlock = source.slice(
-      source.indexOf('[data-material="native"]'),
-      source.indexOf("@supports"),
-    );
+    const nativeBlock = source.slice(source.indexOf('[data-material="native"]'), source.indexOf("@supports"));
     // Hue field (radial-gradient blobs matching .gp-shell in app.css).
     expect(nativeBlock).toContain("radial-gradient");
     expect(nativeBlock).toContain("--hue-a");
@@ -92,12 +86,12 @@ describe("compact status popover", () => {
     // is the lowest round value that clears both. The glass is unaffected: the
     // hue field, sheen and tint above all still paint, and a fifth of the
     // desktop still shows through.
-    expect(nativeBlock).toContain("--bg:rgb(var(--base) / .8)");
+    expect(nativeBlock).toMatch(/--bg:\s*rgb\(var\(--base\) \/ 0?\.8\)/);
     // The inner cards sit ON the panel rather than on the desktop, so they are
     // free to stay thin — their backdrop is already the panel above.
-    expect(nativeBlock).toContain("--surface:rgb(var(--card-base) / .4)");
+    expect(nativeBlock).toMatch(/--surface:\s*rgb\(var\(--card-base\) \/ 0?\.4\)/);
     // Liquid-ease cubic-bezier on interactive elements.
-    expect(nativeBlock).toContain("--liquid-ease:var(--gp-ease-effect)");
+    expect(nativeBlock).toMatch(/--liquid-ease:\s*var\(--gp-ease-effect\)/);
     expect(nativeBlock).toContain("scale(0.97)");
   });
   it("tunes the browser fixture from the same rules as the native material", () => {
@@ -186,22 +180,27 @@ describe("reduced transparency in the status popover", () => {
   }
 
   it("keeps the media query beside the attribute", () => {
-    expect(styles).toContain("@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)");
+    expect(styles).toContain(
+      "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)",
+    );
   });
 
   it("restyles under html[data-transparency=reduced] with the media block's declarations", () => {
-    const attribute = [...styles.matchAll(/:global\(html\[data-transparency="reduced"\]\)\s*([^{}]+)\{([^}]*)\}/g)]
-      .map(([, selector, body]) => [normalize(selector), normalize(body)]);
-    const media = [...mediaBody().matchAll(/([^{}]+)\{([^}]*)\}/g)]
-      .map(([, selector, body]) => [normalize(selector), normalize(body)]);
+    const attribute = [...styles.matchAll(/:global\(html\[data-transparency="reduced"\]\)\s*([^{}]+)\{([^}]*)\}/g)].map(
+      ([, selector, body]) => [normalize(selector), normalize(body)],
+    );
+    const media = [...mediaBody().matchAll(/([^{}]+)\{([^}]*)\}/g)].map(([, selector, body]) => [
+      normalize(selector),
+      normalize(body),
+    ]);
     expect(media).toHaveLength(3);
     // The shell and the panel. The media block's third rule (inner cards) is
     // already satisfied by the glass rule through --surface and --line, and
     // repeating it would only add scoped widget-dialect selectors (rule 12).
     expect(attribute).toEqual(media.slice(0, 2));
     const [, , cards] = media;
-    expect(cards[1]).toBe("background:var(--surface); border-color:var(--line);");
-    expect(styles).toMatch(/--line:var\(--glass-edge\)/);
+    expect(cards[1]).toMatch(/^background:\s*var\(--surface\);\s*border-color:\s*var\(--line\);$/);
+    expect(styles).toMatch(/--line:\s*var\(--glass-edge\)/);
   });
 
   it("does not react to the unknown state", () => {
@@ -221,7 +220,9 @@ describe("status popover logo and agent requests overhaul", () => {
   });
 
   it("renders waiting agent requests above the fold with blocking vs error distinction and overflow link", () => {
-    const { body } = render(StatusPopover, { props: { snapshot: statusFixture("agents waiting"), onaction: () => {} } });
+    const { body } = render(StatusPopover, {
+      props: { snapshot: statusFixture("agents waiting"), onaction: () => {} },
+    });
     const reqIdx = body.indexOf('data-testid="status-agent-requests"');
     const metricsIdx = body.indexOf('aria-label="Working tree counts"');
     expect(reqIdx).toBeGreaterThan(-1);

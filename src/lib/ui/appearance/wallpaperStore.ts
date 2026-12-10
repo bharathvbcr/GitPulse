@@ -92,9 +92,11 @@ export type WallpaperState =
 export type WallpaperRefusal = { readonly ok: false; readonly reason: string };
 
 /** Whether `file` may be decoded at all. Pure, so the rule is tested without a browser. */
-export function checkWallpaperFile(file: { readonly type: string; readonly size: number; readonly name: string }):
-  | { readonly ok: true; readonly kind: "image" | "video" }
-  | WallpaperRefusal {
+export function checkWallpaperFile(file: {
+  readonly type: string;
+  readonly size: number;
+  readonly name: string;
+}): { readonly ok: true; readonly kind: "image" | "video" } | WallpaperRefusal {
   if (file.type === "image/svg+xml" || /\.svgz?$/i.test(file.name)) {
     return { ok: false, reason: "SVG files can't be used as a wallpaper. Use a PNG, JPEG, WebP, GIF or AVIF image." };
   }
@@ -172,7 +174,9 @@ async function firstFrame(file: Blob): Promise<{ blob: Blob; width: number; heig
         "error",
         () => {
           clearTimeout(timer);
-          const detail = video.error ? ` (${video.error.code}${video.error.message ? `: ${video.error.message}` : ""})` : "";
+          const detail = video.error
+            ? ` (${video.error.code}${video.error.message ? `: ${video.error.message}` : ""})`
+            : "";
           reject(new Error(`this window can't decode it${detail}`));
         },
         { once: true },
@@ -222,11 +226,7 @@ function openDb(): Promise<IDBDatabase> {
     request.onerror = () => {
       const error = request.error;
       if (error?.name === "VersionError") {
-        reject(
-          new Error(
-            "Custom wallpaper was saved by a newer version of Waylode and was left untouched.",
-          ),
-        );
+        reject(new Error("Custom wallpaper was saved by a newer version of Waylode and was left untouched."));
         return;
       }
       reject(error ?? new Error("IndexedDB refused to open."));
@@ -235,10 +235,7 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
-async function withStore<T>(
-  mode: IDBTransactionMode,
-  run: (store: IDBObjectStore) => IDBRequest<T>,
-): Promise<T> {
+async function withStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
   const db = await openDb();
   try {
     return await new Promise<T>((resolve, reject) => {
@@ -252,7 +249,9 @@ async function withStore<T>(
       // cannot hold); the transaction's is often null by the time it aborts.
       const cause = (fallback: string) => {
         const error = request.error ?? transaction.error;
-        return error ? new Error(`${fallback} (${error.name}${error.message ? `: ${error.message}` : ""})`) : new Error(fallback);
+        return error
+          ? new Error(`${fallback} (${error.name}${error.message ? `: ${error.message}` : ""})`)
+          : new Error(fallback);
       };
       transaction.oncomplete = () => resolve(value);
       transaction.onerror = () => reject(cause("IndexedDB refused the change."));
@@ -269,12 +268,16 @@ export function isStored(value: unknown): value is StoredWallpaper {
   const record = value as Record<string, unknown>;
   return (
     (record.blob instanceof Blob ||
-      (record.blob instanceof ArrayBuffer && typeof record.blobType === "string" && record.blobType.startsWith("image/"))) &&
+      (record.blob instanceof ArrayBuffer &&
+        typeof record.blobType === "string" &&
+        record.blobType.startsWith("image/"))) &&
     typeof record.name === "string" &&
     typeof record.width === "number" &&
     typeof record.height === "number" &&
     (record.video === undefined ||
-      (record.video instanceof ArrayBuffer && typeof record.videoType === "string" && record.videoType.startsWith("video/")))
+      (record.video instanceof ArrayBuffer &&
+        typeof record.videoType === "string" &&
+        record.videoType.startsWith("video/")))
   );
 }
 

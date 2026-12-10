@@ -48,7 +48,9 @@ export function floatingPanelDismiss(panelSelector: string, triggerSelector?: st
  * Text fields. A double-click in one selects a word; the reader is already
  * working in the page, so it is not a request to clear the way to it.
  */
-const EDITABLE_SELECTOR = ['input', 'textarea', 'select', '[contenteditable]:not([contenteditable="false"])'].join(", ");
+const EDITABLE_SELECTOR = ["input", "textarea", "select", '[contenteditable]:not([contenteditable="false"])'].join(
+  ", ",
+);
 
 const DRAG_REGION_ATTR = "data-tauri-drag-region";
 const CLICKABLE_TAGS = new Set(["A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "LABEL", "SUMMARY"]);

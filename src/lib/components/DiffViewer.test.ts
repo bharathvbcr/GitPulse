@@ -7,10 +7,7 @@ import { parseUnifiedDiff } from "../diff/wordDiff";
 import { buildFilePatchForHunk } from "../diff/patchBuilder";
 import { expandDiffLinesWithContext } from "./DiffViewer.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"),
-  "utf8"
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"), "utf8");
 
 /**
  * What the diff pane does is checked by rendering it: `harness/diff.html`
@@ -40,13 +37,18 @@ describe("DiffViewer source contracts", () => {
     expect(load).toContain("Promise.all");
     // The outer catch that nulled both sides is gone; a throw is caught per side.
     expect(load).not.toContain("catch");
-    expect(source.slice(source.indexOf("async function readImageSide"), source.indexOf("async function loadImageBlobs"))).toContain("catch");
+    expect(
+      source.slice(source.indexOf("async function readImageSide"), source.indexOf("async function loadImageBlobs")),
+    ).toContain("catch");
   });
 
   it("keeps the window key handler from taking another control's Enter and Escape", () => {
     // What a key does to a focused button is a rendered fact (harness/diff.html
     // dispatches it); these pin the structure that makes it true.
-    const handler = source.slice(source.indexOf("function onWindowKeydown"), source.indexOf("Switches the diff to another commit"));
+    const handler = source.slice(
+      source.indexOf("function onWindowKeydown"),
+      source.indexOf("Switches the diff to another commit"),
+    );
     expect(handler.slice(0, 400)).toContain("if (event.defaultPrevented) return;");
     // Enter that is not in the find box belongs to a control unless it is on the diff body.
     expect(handler).not.toMatch(/searchOpen && !typing && event\.key === "Enter"/);
@@ -103,7 +105,7 @@ describe("DiffViewer source contracts", () => {
     // A scroll frame must not re-parse the diff or re-tokenize a visible line;
     // a render check sees the same rows either way and cannot tell.
     expect(source).toContain("const parseCache = createParseCache();");
-    expect(source).not.toContain("parseUnifiedDiff($repoStore.selectedDiff || \"\")");
+    expect(source).not.toContain('parseUnifiedDiff($repoStore.selectedDiff || "")');
     expect(source).toContain("const spanCache = new WeakMap<");
   });
 
@@ -143,10 +145,7 @@ describe("DiffViewer source contracts", () => {
     ].join("\n");
     const base = parseUnifiedDiff(raw);
     const fileLines = new Map<string, readonly string[]>([
-      [
-        "a.ts",
-        ["line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8", "line9", "line10", "line11"],
-      ],
+      ["a.ts", ["line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8", "line9", "line10", "line11"]],
     ]);
     const expanded = expandDiffLinesWithContext(
       base,

@@ -93,9 +93,7 @@ describe("explorerFolder IPC wrappers", () => {
     };
     invokeMock.mockResolvedValueOnce(target);
 
-    const first = await resolvePathTarget(
-      "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
-    );
+    const first = await resolvePathTarget("/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md");
     expect(first).toEqual(target);
     expect(invokeMock).toHaveBeenCalledWith("cmd_resolve_path_target", {
       path: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",

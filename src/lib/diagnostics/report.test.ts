@@ -35,9 +35,7 @@ describe("createReporter", () => {
 
   it("redacts a secret-bearing IPC rejection before it can reach UI state", () => {
     const detail = formatDiagnosticFailure(
-      new Error(
-        "Authorization: Bearer opaque-rejection https://me:password@example.test/r",
-      ),
+      new Error("Authorization: Bearer opaque-rejection https://me:password@example.test/r"),
     );
     expect(detail).toContain("Authorization: Bearer <redacted>");
     expect(detail).toContain("https://me:<redacted>@example.test/r");
@@ -50,9 +48,7 @@ describe("createReporter", () => {
     const report = createReporter(sink);
     const banner = report("blame", new Error("nope"));
     expect(banner).toBe("nope");
-    expect(sink.recorded).toEqual([
-      { severity: "warning", source: "blame", message: "nope" },
-    ]);
+    expect(sink.recorded).toEqual([{ severity: "warning", source: "blame", message: "nope" }]);
   });
 
   it("routes opts.severity 'error' through sink.error with the same banner text", () => {
@@ -60,9 +56,7 @@ describe("createReporter", () => {
     const report = createReporter(sink);
     const banner = report("storage", "disk exploded", { severity: "error" });
     expect(banner).toBe("disk exploded");
-    expect(sink.recorded).toEqual([
-      { severity: "error", source: "storage", message: "disk exploded" },
-    ]);
+    expect(sink.recorded).toEqual([{ severity: "error", source: "storage", message: "disk exploded" }]);
   });
 
   it("keeps IPC strings and objects on the formatError contract", () => {
@@ -83,9 +77,7 @@ describe("createReporter", () => {
       },
     };
     expect(() => report("stack", hostile)).not.toThrow();
-    expect(sink.recorded).toEqual([
-      { severity: "warning", source: "stack", message: "Unknown error" },
-    ]);
+    expect(sink.recorded).toEqual([{ severity: "warning", source: "stack", message: "Unknown error" }]);
   });
 
   it("coalesces identical repeats through the singleton like any other entry", () => {
@@ -107,7 +99,10 @@ describe("formatDisplayFailure", () => {
   it("shows plain copy for a runtime fault and records the raw text under the source", () => {
     try {
       diagnostics.clear();
-      const shown = formatDisplayFailure(new TypeError("Cannot read properties of undefined (reading 'invoke')"), "coverage");
+      const shown = formatDisplayFailure(
+        new TypeError("Cannot read properties of undefined (reading 'invoke')"),
+        "coverage",
+      );
       expect(shown).toBe(INTERNAL_ERROR_COPY);
       const entries = get(diagnostics);
       expect(entries).toHaveLength(1);
@@ -121,7 +116,10 @@ describe("formatDisplayFailure", () => {
   it("keeps a backend failure's own words, redacted, and records nothing", () => {
     try {
       diagnostics.clear();
-      const shown = formatDisplayFailure(new Error("fatal: unable to access 'https://me:hunter2@example.test/r'"), "coverage");
+      const shown = formatDisplayFailure(
+        new Error("fatal: unable to access 'https://me:hunter2@example.test/r'"),
+        "coverage",
+      );
       expect(shown).toContain("fatal: unable to access");
       expect(shown).not.toContain("hunter2");
       expect(get(diagnostics)).toHaveLength(0);
@@ -139,10 +137,7 @@ describe("withBackendLogSection", () => {
   });
 
   it("appends the backend tail newest-last after a blank separator line", () => {
-    const out = withBackendLogSection("report body", [
-      "[2026-08-25T12:00:00Z] newest",
-      "[2026-08-25T11:59:00Z] older",
-    ]);
+    const out = withBackendLogSection("report body", ["[2026-08-25T12:00:00Z] newest", "[2026-08-25T11:59:00Z] older"]);
     expect(out).toBe(
       "report body\n\nBackend log (last 2)\n  [2026-08-25T12:00:00Z] newest\n  [2026-08-25T11:59:00Z] older",
     );
@@ -171,9 +166,7 @@ describe("withPersistedLogSection", () => {
 
   it("renders the durable tail oldest-first under a header naming the file", () => {
     const out = withPersistedLogSection("report body", healthy(["older", "newer"]));
-    expect(out).toBe(
-      "report body\n\nDurable backend log (2 line(s) from /tmp/gitpulse.log)\n  older\n  newer",
-    );
+    expect(out).toBe("report body\n\nDurable backend log (2 line(s) from /tmp/gitpulse.log)\n  older\n  newer");
     expect(out.indexOf("older")).toBeLessThan(out.indexOf("newer"));
   });
 

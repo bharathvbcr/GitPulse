@@ -75,15 +75,19 @@ describe("filesystem paths are derived portably", () => {
     const prop = "pathname";
     expect(usesFileUrlPathname(`const url = new URL(input); url.${prop} = "/repo";`)).toBe(false);
     expect(usesFileUrlPathname(`const url = new URL("file:///tmp"); read(url.${prop});`)).toBe(true);
-    expect(usesFileUrlPathname(`import { readFile } from "node:fs/promises"; const url = new URL(input); readFile(url.${prop});`)).toBe(true);
+    expect(
+      usesFileUrlPathname(
+        `import { readFile } from "node:fs/promises"; const url = new URL(input); readFile(url.${prop});`,
+      ),
+    ).toBe(true);
   });
   it("scans a real tree, so a passing run is not a vacuous one", () => {
     expect(FILES.length).toBeGreaterThan(100);
   });
 
   it("never treats a file: URL's pathname as a filesystem path", () => {
-    const offenders = FILES.filter((file) => usesFileUrlPathname(readFileSync(file, "utf8"))).map(
-      (file) => relative(REPO_ROOT, file).split(sep).join("/"),
+    const offenders = FILES.filter((file) => usesFileUrlPathname(readFileSync(file, "utf8"))).map((file) =>
+      relative(REPO_ROOT, file).split(sep).join("/"),
     );
 
     expect(
@@ -103,8 +107,6 @@ describe("filesystem paths are derived portably", () => {
     `;
     expect(usesFileUrlPathname(split)).toBe(true);
     expect(usesFileUrlPathname(`const p = new URL("./", import.meta.url).${prop};`)).toBe(true);
-    expect(
-      usesFileUrlPathname(`readFileSync(fileURLToPath(new URL("./x.ts", import.meta.url)));`),
-    ).toBe(false);
+    expect(usesFileUrlPathname(`readFileSync(fileURLToPath(new URL("./x.ts", import.meta.url)));`)).toBe(false);
   });
 });

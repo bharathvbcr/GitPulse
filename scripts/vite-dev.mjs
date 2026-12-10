@@ -37,4 +37,3 @@ if (wantsHelp(process.argv.slice(2))) {
 
   spawnLocalBin(repoRoot, "vite", process.argv.slice(2));
 }
-

@@ -245,11 +245,7 @@ function joined(segments: StateSegment[]): StateSegment[] {
  * row, has a last span whose end nobody observed, which is `unknown` and has no
  * duration.
  */
-export function segmentsFrom(
-  transitions: readonly Transition[],
-  window: RunWindow,
-  nowMs: number,
-): StateSegment[] {
+export function segmentsFrom(transitions: readonly Transition[], window: RunWindow, nowMs: number): StateSegment[] {
   const ordered = [...transitions].sort((a, b) => a.atMs - b.atMs || a.id - b.id);
   if (ordered.length === 0) return [];
   const out: StateSegment[] = [];
@@ -497,4 +493,3 @@ export function segmentTitle(segment: StateSegment): string {
   const tail = segment.bound === "now" ? " so far" : "";
   return `${SEGMENT_LABELS[segment.state]} from ${start}, ${spent}${tail}`;
 }
-

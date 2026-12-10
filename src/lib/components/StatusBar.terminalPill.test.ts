@@ -17,18 +17,9 @@ import TerminalPill from "./TerminalPill.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 import { terminalSessions } from "../terminal/sessionRegistry";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalPill.svelte"),
-  "utf8",
-);
-const menuSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "TerminalPillMenu.svelte"),
-  "utf8",
-);
-const statusBarSource = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TerminalPill.svelte"), "utf8");
+const menuSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "TerminalPillMenu.svelte"), "utf8");
+const statusBarSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "StatusBar.svelte"), "utf8");
 
 const pill = vi.hoisted(() => ({ terminalOpen: false, currentPath: "/repo/app" as string | null }));
 
@@ -145,10 +136,7 @@ describe("terminal pill", () => {
   });
 
   it("wires the hover menu to the dock's own actions", () => {
-    const menu = menuSource.slice(
-      menuSource.indexOf('data-testid="terminal-pill-menu"'),
-      menuSource.length,
-    );
+    const menu = menuSource.slice(menuSource.indexOf('data-testid="terminal-pill-menu"'), menuSource.length);
     expect(menu).toContain("Show dock");
     expect(menu).toContain("Hide dock");
     expect(menu).toContain("Focus session");
@@ -175,10 +163,7 @@ describe("terminal pill", () => {
   });
 
   it("renders structured session cards for 1 or more sessions with repo logo, repo name, agent icon, and session title", () => {
-    const menu = menuSource.slice(
-      menuSource.indexOf('data-testid="terminal-pill-menu"'),
-      menuSource.length,
-    );
+    const menu = menuSource.slice(menuSource.indexOf('data-testid="terminal-pill-menu"'), menuSource.length);
     expect(menu).toContain("terminalPill.sessions.length > 0");
     expect(menu).not.toContain("terminalPill.sessions.length > 1");
     expect(menu).toContain('data-testid="terminal-pill-session-title"');
@@ -192,10 +177,7 @@ describe("terminal pill", () => {
   });
 
   it("embeds hover search to filter agents across repos and quick-launch terminals without pointer-leave dismissal", () => {
-    const menu = menuSource.slice(
-      menuSource.indexOf('data-testid="terminal-pill-menu"'),
-      menuSource.length,
-    );
+    const menu = menuSource.slice(menuSource.indexOf('data-testid="terminal-pill-menu"'), menuSource.length);
     expect(menu).toContain('data-testid="terminal-pill-search"');
     expect(menu).toContain('role="combobox"');
     expect(menu).toContain('aria-autocomplete="list"');

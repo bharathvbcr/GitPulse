@@ -31,12 +31,16 @@ import { interfaceStore } from "../stores/interfaceStore";
 export const GITHUB_AUTHOR_AVATARS_COMMAND = "cmd_github_author_avatars";
 const LIST_REMOTES_COMMAND = "cmd_list_remotes";
 
-export interface AuthorAvatar { email: string; login: string; avatar_url: string }
+export interface AuthorAvatar {
+  email: string;
+  login: string;
+  avatar_url: string;
+}
 export interface AuthorAvatarReport {
-  available: boolean;        // false: no GitHub remote, gh missing/unauthenticated, request failed
+  available: boolean; // false: no GitHub remote, gh missing/unauthenticated, request failed
   avatars: AuthorAvatar[];
-  no_account: string[];      // emails with no linked GitHub account
-  unresolved: string[];      // not looked up / commits unknown to GitHub (unpushed) / past caps
+  no_account: string[]; // emails with no linked GitHub account
+  unresolved: string[]; // not looked up / commits unknown to GitHub (unpushed) / past caps
   truncated: boolean;
   error: string | null;
 }
@@ -173,9 +177,7 @@ const flights = new Map<string, RepoFlight>();
 
 const versionStore = writable(0);
 /** Increments whenever new URLs arrive, so components and the canvas re-derive. */
-export const githubAvatarsVersion: Readable<number> = readable(0, (set) =>
-  versionStore.subscribe(set),
-);
+export const githubAvatarsVersion: Readable<number> = readable(0, (set) => versionStore.subscribe(set));
 
 // App-lifetime subscription: the store is a singleton and so is this module.
 let avatarsEnabled = get(interfaceStore).showGithubAvatars;
@@ -283,9 +285,7 @@ async function runBatch(repoPath: string, candidates: Map<string, string[]>): Pr
 
   let report: AuthorAvatarReport;
   try {
-    report = parseAuthorAvatarReport(
-      await invoke(GITHUB_AUTHOR_AVATARS_COMMAND, { repoPath, authors: batch }),
-    );
+    report = parseAuthorAvatarReport(await invoke(GITHUB_AUTHOR_AVATARS_COMMAND, { repoPath, authors: batch }));
   } catch (error) {
     report = { ...FAILED_REPORT, error: error instanceof Error ? error.message : String(error) };
   }
@@ -313,10 +313,7 @@ async function runBatch(repoPath: string, candidates: Map<string, string[]>): Pr
  * repository: a call during a request queues at most one follow-up carrying
  * the union of what arrived meanwhile.
  */
-export async function requestAuthorAvatars(
-  repoPath: string,
-  rows: readonly AvatarRequestRow[],
-): Promise<void> {
+export async function requestAuthorAvatars(repoPath: string, rows: readonly AvatarRequestRow[]): Promise<void> {
   if (!repoPath || !get(interfaceStore).showGithubAvatars) return;
   if (isUnavailable(repoPath)) return;
   const candidates = collectCandidates(rows);

@@ -37,7 +37,14 @@ function createClock() {
     }
     now = target;
   }
-  return { setTimeoutFn, clearTimeoutFn, advance, get pending() { return jobs.length; } };
+  return {
+    setTimeoutFn,
+    clearTimeoutFn,
+    advance,
+    get pending() {
+      return jobs.length;
+    },
+  };
 }
 
 function req(path: string | null, query = "", revision: string | null = null): GraphFetchRequest {
@@ -65,15 +72,11 @@ describe("graphRequestKey", () => {
   it("includes every non-blank query, normalized: each filter edit is its own request", () => {
     // Every term runs in the backend (author, sha, type, free text, path),
     // so a different query is a different graph and must refetch.
-    expect(graphRequestKey(req("/a", "path:src/**/*.ts"))).toBe(
-      "/a\u241f\u241fnamed\u241fpath:src/**/*.ts"
-    );
+    expect(graphRequestKey(req("/a", "path:src/**/*.ts"))).toBe("/a\u241f\u241fnamed\u241fpath:src/**/*.ts");
     expect(graphRequestKey(req("/a", "author:ada"))).toBe("/a\u241f\u241fnamed\u241fauthor:ada");
     expect(graphRequestKey(req("/a", "dead"))).not.toBe(graphRequestKey(req("/a", "beef")));
     // Whitespace is not a different request: a stray space never re-walks.
-    expect(graphRequestKey(req("/a", "  author:ada   fix:  "))).toBe(
-      graphRequestKey(req("/a", "author:ada fix:")),
-    );
+    expect(graphRequestKey(req("/a", "  author:ada   fix:  "))).toBe(graphRequestKey(req("/a", "author:ada fix:")));
     expect(graphRequestKey(req("/a", "   "))).toBe(graphRequestKey(req("/a", "")));
   });
 });
@@ -111,7 +114,7 @@ describe("graphRequestKey ref scope", () => {
         query: "",
         revision: null,
         refScope: "nonsense" as never,
-      })
+      }),
     ).toBe(explicit);
   });
 });

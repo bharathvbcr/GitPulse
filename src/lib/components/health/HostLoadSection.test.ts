@@ -17,12 +17,7 @@ import {
   saveManviStewardSettings,
   setManviStewardForTest,
 } from "../../stores/stewardStore";
-import {
-  BANNED_UI_TERMS,
-  RETIRED_VERB_TERMS,
-  VOICE_TERMS,
-  findBannedTerms,
-} from "../../ui/copy/vocabulary";
+import { BANNED_UI_TERMS, RETIRED_VERB_TERMS, VOICE_TERMS, findBannedTerms } from "../../ui/copy/vocabulary";
 import { createAdaptiveTimer, type AdaptiveHost } from "../../runtime/adaptiveTimer";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -183,7 +178,7 @@ describe("HostLoadSection", () => {
     expect(isMasterStewardEnabled(globalOnRepoOff, null)).toBe(true);
     // A status from a build that predates `env_forced` carries no key at all:
     // that is "no override", not "forced to something".
-    const missingKey = (undefined as unknown) as boolean | null;
+    const missingKey = undefined as unknown as boolean | null;
     expect(isMasterStewardEnabled(globalOnRepoOff, missingKey)).toBe(true);
     expect(isMasterStewardEnabled({ ...globalOnRepoOff, enabled: false }, missingKey)).toBe(false);
     const activeBody = render(HostLoadSection).body;
@@ -307,10 +302,7 @@ describe("HostLoadSection", () => {
     expect(get(manviSteward).effective.enabled).toBe(true);
 
     vi.mocked(invoke).mockResolvedValueOnce(null);
-    const saved = await saveManviStewardSettings(
-      { ...globalOnRepoOff, interval_secs: 300 },
-      "/repo/opted-out",
-    );
+    const saved = await saveManviStewardSettings({ ...globalOnRepoOff, interval_secs: 300 }, "/repo/opted-out");
     expect(saved.settings.interval_secs).toBe(300);
     expect(get(manviSteward).settings.interval_secs).toBe(300);
   });
@@ -357,7 +349,10 @@ describe("HostLoadSection refresh while a read is slow", () => {
     next.sensor.age_ms = 1234;
     let settle: (status: typeof next) => void = () => {};
     vi.mocked(invoke).mockImplementation(
-      () => new Promise((resolve) => { settle = resolve as typeof settle; }),
+      () =>
+        new Promise((resolve) => {
+          settle = resolve as typeof settle;
+        }),
     );
 
     // The component's wiring: the adaptive timer calling refreshHostLoad.
@@ -402,7 +397,15 @@ describe("HostLoadSection refresh while a read is slow", () => {
     let hidden = false;
     const host: AdaptiveHost = { ...fakeHost(), isHidden: () => hidden };
     const reads = vi.fn();
-    const stop = createAdaptiveTimer(() => { reads(); void refreshHostLoad(); }, 4_000, host, { readLag: () => lag });
+    const stop = createAdaptiveTimer(
+      () => {
+        reads();
+        void refreshHostLoad();
+      },
+      4_000,
+      host,
+      { readLag: () => lag },
+    );
     try {
       await vi.advanceTimersByTimeAsync(4_000);
       expect(reads).toHaveBeenCalledTimes(1);

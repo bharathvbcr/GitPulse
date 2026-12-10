@@ -191,7 +191,8 @@ export function privacyLayers(os: HostOS): readonly PrivacyLayerCard[] {
     {
       id: "repo-trust",
       title: "2. Waylode Repository Trust",
-      summary: "Waylode asks (Trust and Open) before anything in a repository can run its own code; a repository whose Git setup runs nothing opens for reading without a prompt. Separate from OS folder access.",
+      summary:
+        "Waylode asks (Trust and Open) before anything in a repository can run its own code; a repository whose Git setup runs nothing opens for reading without a prompt. Separate from OS folder access.",
     },
     {
       id: "never-requested",
@@ -214,7 +215,8 @@ export function powerTips(os: HostOS): readonly PowerTipItem[] {
       id: "palette",
       title: "Command Palette (8 modes)",
       keys: shortcutTextLabel("⌘K", os),
-      detail: "Switch prefixes: > commands, / files, % repositories, # commits, @ branches, : symbols, :: workspace, ? help.",
+      detail:
+        "Switch prefixes: > commands, / files, % repositories, # commits, @ branches, : symbols, :: workspace, ? help.",
     },
     {
       id: "nav-chords",
@@ -237,5 +239,4 @@ export function powerTips(os: HostOS): readonly PowerTipItem[] {
   ];
 }
 
-export const READY_REPLAY_PATH =
-  "Help → Guided Walkthrough… or Settings → Appearance → Guided walkthrough";
+export const READY_REPLAY_PATH = "Help → Guided Walkthrough… or Settings → Appearance → Guided walkthrough";

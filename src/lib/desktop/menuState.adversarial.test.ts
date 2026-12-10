@@ -22,16 +22,35 @@ describe("attack 4: native menu ids while a prompt is open", () => {
 
   it("HOLDS: every id whose handler switches, opens or closes a tab is held", () => {
     const handlers = idsByHandler();
-    const tabHandlers = ["activateRepo", "openRecent", "openRepo", "closeRepoTab", "nextRepoTab", "prevRepoTab", "reopenRepoTab", "open"];
+    const tabHandlers = [
+      "activateRepo",
+      "openRecent",
+      "openRepo",
+      "closeRepoTab",
+      "nextRepoTab",
+      "prevRepoTab",
+      "reopenRepoTab",
+      "open",
+    ];
     const missing = tabHandlers.flatMap((h) => {
       const ids = handlers.get(h);
-      return ids ? ids.filter((id) => !blockedWhilePrompting(id)).map((id) => `${id} -> ${h}`) : [`${h} not found in nativeActions.ts`];
+      return ids
+        ? ids.filter((id) => !blockedWhilePrompting(id)).map((id) => `${id} -> ${h}`)
+        : [`${h} not found in nativeActions.ts`];
     });
     expect(missing).toEqual([]);
   });
 
   it("HOLDS: read-only and view-only ids are not held (copy, zoom, theme, refresh, section navigation)", () => {
-    for (const id of ["copy-repo-path", "zoom-in", "theme-dark", "refresh", "section:history:graph", "palette", "shortcuts"]) {
+    for (const id of [
+      "copy-repo-path",
+      "zoom-in",
+      "theme-dark",
+      "refresh",
+      "section:history:graph",
+      "palette",
+      "shortcuts",
+    ]) {
       expect(blockedWhilePrompting(id)).toBe(false);
     }
   });
@@ -41,7 +60,16 @@ describe("attack 4: native menu ids while a prompt is open", () => {
   });
 
   it("RULED: prompt-starting ids are held, so a second prompt never silently cancels the first", async () => {
-    for (const id of ["create-branch", "rename-branch", "quick-commit", "stash", "stash-pop", "operation-abort", "operation-skip", "operation-continue"]) {
+    for (const id of [
+      "create-branch",
+      "rename-branch",
+      "quick-commit",
+      "stash",
+      "stash-pop",
+      "operation-abort",
+      "operation-skip",
+      "operation-continue",
+    ]) {
       expect(blockedWhilePrompting(id)).toBe(true);
     }
     // The store itself still retires an older prompt when asked directly; the

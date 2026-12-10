@@ -59,7 +59,11 @@
 
 <div class="flex flex-col gap-3 p-2 bg-background text-textPrimary">
   <div class="flex gap-3">
-    <div data-host="tree" class="shrink-0" style="width: 240px; height: {hostHeight}px; display: flex; flex-direction: column">
+    <div
+      data-host="tree"
+      class="shrink-0"
+      style="width: 240px; height: {hostHeight}px; display: flex; flex-direction: column"
+    >
       <FileTreePanel
         repoPath={primary.repoPath}
         selectedFile={primary.filePath}
@@ -67,7 +71,11 @@
       />
     </div>
 
-    <div data-host="primary" class="shrink-0" style="width: {hostWidth}px; height: {hostHeight}px; display: flex; flex-direction: column">
+    <div
+      data-host="primary"
+      class="shrink-0"
+      style="width: {hostWidth}px; height: {hostHeight}px; display: flex; flex-direction: column"
+    >
       <SvgPreviewViewer
         filePath={primary.filePath}
         repoPathOverride={primary.repoPath}
@@ -81,7 +89,9 @@
           disk_base: primary.diskBase ?? null,
         }}
         draftContent={primary.draftContent ?? null}
-        dirty={primary.draftContent !== null && primary.draftContent !== undefined && primary.draftContent !== primary.text}
+        dirty={primary.draftContent !== null &&
+          primary.draftContent !== undefined &&
+          primary.draftContent !== primary.text}
         revealTarget={primary.revealTarget ?? null}
         onDraftChange={(next) => {
           primary = { ...primary, draftContent: next };
@@ -91,7 +101,11 @@
   </div>
 
   {#if mountSecondary}
-    <div data-host="secondary" class="shrink-0" style="width: {hostWidth}px; height: {hostHeight}px; display: flex; flex-direction: column">
+    <div
+      data-host="secondary"
+      class="shrink-0"
+      style="width: {hostWidth}px; height: {hostHeight}px; display: flex; flex-direction: column"
+    >
       <MediaViewer
         filePath={secondary.filePath}
         repoPath={secondary.repoPath}
@@ -105,7 +119,9 @@
           disk_base: secondary.diskBase ?? null,
         }}
         draftContent={secondary.draftContent ?? null}
-        dirty={secondary.draftContent !== null && secondary.draftContent !== undefined && secondary.draftContent !== secondary.text}
+        dirty={secondary.draftContent !== null &&
+          secondary.draftContent !== undefined &&
+          secondary.draftContent !== secondary.text}
         revealTarget={secondary.revealTarget ?? null}
         onDraftChange={(next) => {
           secondary = { ...secondary, draftContent: next };

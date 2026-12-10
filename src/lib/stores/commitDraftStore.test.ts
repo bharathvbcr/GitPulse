@@ -1,10 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import {
-  createCommitDraftStore,
-  STORAGE_KEY_COMMIT_DRAFTS,
-  type CommitDraftStorage,
-} from "./commitDraftStore";
+import { createCommitDraftStore, STORAGE_KEY_COMMIT_DRAFTS, type CommitDraftStorage } from "./commitDraftStore";
 import { flushPendingWrites } from "../async/deferredWrite";
 
 function memoryStorage(initial: Record<string, string> = {}): CommitDraftStorage & { map: Map<string, string> } {

@@ -30,11 +30,13 @@
 
   function scanRepository(repoPath: string, secondOpinion: boolean): Promise<SecretsReport> {
     return inflightScans.run(secondOpinion ? repoPath + SECOND_OPINION_KEY : repoPath, () =>
-      invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath }).then((payload) => {
-        const next = parseSecretsReport(payload);
-        if (shouldCache(secretsCache.get(repoPath), next)) secretsCache.set(repoPath, next);
-        return next;
-      }),
+      invoke<unknown>("cmd_scan_secrets", secondOpinion ? { repoPath, secondOpinion: true } : { repoPath }).then(
+        (payload) => {
+          const next = parseSecretsReport(payload);
+          if (shouldCache(secretsCache.get(repoPath), next)) secretsCache.set(repoPath, next);
+          return next;
+        },
+      ),
     );
   }
 </script>
@@ -373,10 +375,12 @@
         <span class="text-meta text-textMuted" data-testid="secrets-meta">
           {#if !report.ok}<span class="text-warn">Unavailable</span>{/if}
           {#if scannedAgo}{report.ok ? "" : "· "}scanned {scannedAgo}{/if}
-          <span data-testid="secrets-engine" title="The scanner that produced this result">· {engineLabel(report)}</span>
+          <span data-testid="secrets-engine" title="The scanner that produced this result">· {engineLabel(report)}</span
+          >
           {#if report.kingfisher_version_rejected}<span
               class="text-warn"
-              title="The scan output named a version that was refused as unsafe to display.">
+              title="The scan output named a version that was refused as unsafe to display."
+            >
               · scan-reported version refused</span
             >{/if}
         </span>
@@ -472,7 +476,8 @@
         {#if report.diagnostic}
           <pre
             class="whitespace-pre-wrap wrap-break-word font-mono text-micro leading-relaxed select-text opacity-90"
-            data-testid="secrets-diagnostic">{report.diagnostic}</pre>
+            data-testid="secrets-diagnostic">{report.diagnostic}</pre
+          >
         {/if}
         {#if cappedNote}<p class="opacity-80">{cappedNote}</p>{/if}
       </div>
@@ -503,7 +508,8 @@
             title={LOCATION_COPY[chip.location].hint}
             onclick={() => (filter = filter === chip.location ? "all" : chip.location)}
           >
-            {LOCATION_COPY[chip.location].label} {chip.count}
+            {LOCATION_COPY[chip.location].label}
+            {chip.count}
           </button>
         {/each}
       </div>
@@ -514,11 +520,13 @@
           {@const sameValue = sizes.get(finding.secret_group) ?? 0}
           <tr data-location={finding.location}>
             <td class="px-3 py-1.5">
-              <span class="gp-chip" data-kind="label" data-tone={chipTone[copy.tone]} title={copy.hint}>{copy.label}</span>
+              <span class="gp-chip" data-kind="label" data-tone={chipTone[copy.tone]} title={copy.hint}
+                >{copy.label}</span
+              >
             </td>
             <td class="px-3 py-1.5 font-mono text-textPrimary break-all">
-              <span title={finding.path}>{finding.path}</span>{#if finding.line !== null}<span
-                  class="text-textMuted">:{finding.line}</span
+              <span title={finding.path}>{finding.path}</span>{#if finding.line !== null}<span class="text-textMuted"
+                  >:{finding.line}</span
                 >{/if}
               {#if sameValue > 1}
                 <span

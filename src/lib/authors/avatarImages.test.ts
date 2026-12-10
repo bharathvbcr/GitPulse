@@ -1,10 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  MAX_AVATAR_IMAGES,
-  avatarImage,
-  onAvatarImagesLoaded,
-  resetAvatarImagesForTests,
-} from "./avatarImages";
+import { MAX_AVATAR_IMAGES, avatarImage, onAvatarImagesLoaded, resetAvatarImagesForTests } from "./avatarImages";
 
 class FakeImage {
   static created: FakeImage[] = [];

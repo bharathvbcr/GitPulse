@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  groupBuckets,
-  activeDayCount,
-  bucketCommitsByDay,
-  MAX_BUCKETS,
-  sparklineHeights,
-} from "./commitCadence";
+import { groupBuckets, activeDayCount, bucketCommitsByDay, MAX_BUCKETS, sparklineHeights } from "./commitCadence";
 
 /** Epoch seconds for a local date-time, so tests read as calendar dates. */
 function at(year: number, month: number, day: number, hour = 12, minute = 0): number {
@@ -86,11 +80,7 @@ describe("commit cadence bucketing", () => {
     const shortHistory = bucketCommitsByDay([{ timestamp: at(2026, 3, 14) }], 30, NOW);
     expect(shortHistory.partial).toBe(true);
 
-    const longHistory = bucketCommitsByDay(
-      [{ timestamp: at(2026, 1, 1) }, { timestamp: at(2026, 3, 14) }],
-      30,
-      NOW,
-    );
+    const longHistory = bucketCommitsByDay([{ timestamp: at(2026, 1, 1) }, { timestamp: at(2026, 3, 14) }], 30, NOW);
     expect(longHistory.partial).toBe(false);
   });
 
@@ -202,11 +192,7 @@ describe("non-UTC and DST overlap bucketing", () => {
       const now = new Date(2026, 10, 3, 12, 0, 0, 0).getTime();
       const first0130Edt = Math.floor(Date.UTC(2026, 10, 1, 5, 30, 0) / 1000);
       const second0130Est = Math.floor(Date.UTC(2026, 10, 1, 6, 30, 0) / 1000);
-      const summary = bucketCommitsByDay(
-        [{ timestamp: first0130Edt }, { timestamp: second0130Est }],
-        5,
-        now,
-      );
+      const summary = bucketCommitsByDay([{ timestamp: first0130Edt }, { timestamp: second0130Est }], 5, now);
       const byDay = Object.fromEntries(summary.buckets.map((b) => [b.day, b.count]));
       expect(byDay["2026-11-01"]).toBe(2);
       expect(summary.total).toBe(2);
@@ -220,11 +206,7 @@ describe("non-UTC and DST overlap bucketing", () => {
       const beforeIstMidnight = Math.floor(Date.UTC(2026, 2, 14, 18, 29, 0) / 1000);
       const afterIstMidnight = Math.floor(Date.UTC(2026, 2, 14, 18, 31, 0) / 1000);
       const now = new Date(2026, 2, 15, 12, 0, 0, 0).getTime();
-      const summary = bucketCommitsByDay(
-        [{ timestamp: beforeIstMidnight }, { timestamp: afterIstMidnight }],
-        3,
-        now,
-      );
+      const summary = bucketCommitsByDay([{ timestamp: beforeIstMidnight }, { timestamp: afterIstMidnight }], 3, now);
       const byDay = Object.fromEntries(summary.buckets.map((b) => [b.day, b.count]));
       expect(byDay["2026-03-14"]).toBe(1);
       expect(byDay["2026-03-15"]).toBe(1);

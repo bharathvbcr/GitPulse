@@ -182,7 +182,9 @@ export function computeTabLayout(
   grouping: GroupingOptions = {},
 ): TabLayoutResult {
   const collapsedSet = new Set(
-    Array.from(collapsedGroups).map((g) => normalizeGroupName(g)).filter((g): g is string => g !== null),
+    Array.from(collapsedGroups)
+      .map((g) => normalizeGroupName(g))
+      .filter((g): g is string => g !== null),
   );
   const collapsedInactiveSet = new Set(
     Array.from(grouping.collapsedInactiveGroups ?? [])
@@ -202,8 +204,7 @@ export function computeTabLayout(
     return globalCollapseInactive || collapsedInactiveSet.has(group);
   };
 
-  const hasLiveShell = (tab: OpenRepoTab): boolean =>
-    keepActiveShells && (terminalCounts?.get(tab.path) ?? 0) > 0;
+  const hasLiveShell = (tab: OpenRepoTab): boolean => keepActiveShells && (terminalCounts?.get(tab.path) ?? 0) > 0;
 
   /**
    * Whether a collapse hides a unit (one tab, or every checkout of a stack).
@@ -302,9 +303,7 @@ export function computeTabLayout(
     children: PendingNode[];
   }
   type PendingNode =
-    | { kind: "tab"; tab: OpenRepoTab; index: number; group: string | null }
-    | PendingStack
-    | PendingGroup;
+    { kind: "tab"; tab: OpenRepoTab; index: number; group: string | null } | PendingStack | PendingGroup;
 
   const pendingTop: PendingNode[] = [];
   const pendingGroups = new Map<string, PendingGroup>();
@@ -451,7 +450,8 @@ export function computeTabLayout(
     let activeShown = false;
     for (const child of node.children) {
       // Groups do not nest, so a child is a tab or a stack.
-      const unit = child.kind === "tab" ? [child.item.tab] : child.kind === "stack" ? child.members.map((m) => m.tab) : [];
+      const unit =
+        child.kind === "tab" ? [child.item.tab] : child.kind === "stack" ? child.members.map((m) => m.tab) : [];
       const childHidden = collapseHides(header.group, unit);
       if (childHidden) hiddenTabs += unit.length;
       // A folded stack shows its active checkout on its header.

@@ -127,7 +127,10 @@ describe("material intensity is stored per appearance", () => {
   });
 
   it("clamps each half of a stored pair on its own and ignores junk", () => {
-    expect(sanitizeAppearance({ materialIntensity: { light: 9, dark: "x" } }).materialIntensity).toEqual({ light: 1, dark: 0 });
+    expect(sanitizeAppearance({ materialIntensity: { light: 9, dark: "x" } }).materialIntensity).toEqual({
+      light: 1,
+      dark: 0,
+    });
     expect(sanitizeAppearance({ materialIntensity: null }).materialIntensity).toEqual({ light: 0, dark: 0 });
   });
 });
@@ -295,7 +298,10 @@ describe("imported theme", () => {
 describe("writeAppearance", () => {
   it("sets what the plan sets and clears what it no longer sets", () => {
     const root = new FakeRoot();
-    writeAppearance(planAppearance(prefs({ floatBlur: 0, materialIntensity: both(0.5), density: "compact" }), mac), root);
+    writeAppearance(
+      planAppearance(prefs({ floatBlur: 0, materialIntensity: both(0.5), density: "compact" }), mac),
+      root,
+    );
     expect(root.attributes.get("data-float-blur")).toBe("off");
     expect(root.values.get("--gp-material")).toBe("0.5");
     expect(root.attributes.get("data-density")).toBe("compact");
@@ -354,7 +360,9 @@ describe("reduced transparency still wins", () => {
     // The outputs are computed from inputs in the normal blocks...
     expect(css).toContain("--mac-fill-surface: rgb(var(--c-surface) / calc(0.5 + 0.5 * var(--gp-material, 0)))");
     // ...and the reduced blocks redeclare them as opaque colours, which an input cannot override.
-    const reduced = css.slice(css.indexOf('html.macos[data-transparency="reduced"],\nhtml.macos.light[data-transparency="reduced"] {'));
+    const reduced = css.slice(
+      css.indexOf('html.macos[data-transparency="reduced"],\nhtml.macos.light[data-transparency="reduced"] {'),
+    );
     expect(reduced).toMatch(/--mac-fill-surface: rgb\(var\(--c-surface\)\);/);
     expect(reduced).not.toMatch(/--gp-material/);
     // Float blur 0 only ever adds a `none`.
@@ -371,7 +379,12 @@ describe("sanitizeAppearance", () => {
     const read = sanitizeAppearance({
       accent: "nope",
       customAccent: "javascript:1",
-      customTheme: { schema: "gitpulse-theme/1", name: "x", appearance: "dark", colors: { base: "url(x)", accent: "#fff" } },
+      customTheme: {
+        schema: "gitpulse-theme/1",
+        name: "x",
+        appearance: "dark",
+        colors: { base: "url(x)", accent: "#fff" },
+      },
       fontUi: "a;b",
       fontMono: 5,
       density: "huge",
@@ -496,7 +509,7 @@ describe("the wallpaper", () => {
     }
   });
 
-  it("never writes a URL that could break out of url(\"…\")", () => {
+  it('never writes a URL that could break out of url("…")', () => {
     const plan = planAppearance(prefs({ backdrop: "custom" }), {
       ...mac,
       customBackdrop: { status: "ready", url: 'blob:x") ; background: red' },
@@ -530,7 +543,9 @@ describe("the wallpaper", () => {
     expect(draw).toBeGreaterThan(-1);
     expect(css).not.toMatch(/\.gp-shell[^{]*\{[^}]*--gp-backdrop/);
     // The solid-surface preferences remove it with the same selector, later in the cascade.
-    const media = css.indexOf("@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {");
+    const media = css.indexOf(
+      "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {",
+    );
     const hide = css.indexOf(`  ${selector}\n    background-image: none;`, media);
     expect(media).toBeGreaterThan(draw);
     expect(hide).toBeGreaterThan(media);
@@ -540,10 +555,16 @@ describe("the wallpaper", () => {
 
   it("removes the faded and the moving forms under the same preferences", () => {
     // The fade's selector is more specific than the plain hide, so it needs its own.
-    const media = css.indexOf("@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {");
-    expect(css.indexOf("  html.macos[data-backdrop][data-backdrop-dim] body {\n    background-image: none;", media)).toBeGreaterThan(media);
+    const media = css.indexOf(
+      "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {",
+    );
+    expect(
+      css.indexOf("  html.macos[data-backdrop][data-backdrop-dim] body {\n    background-image: none;", media),
+    ).toBeGreaterThan(media);
     expect(css.indexOf("  html.macos .gp-wallpaper-motion {\n    display: none;", media)).toBeGreaterThan(media);
-    expect(css).toContain('html.macos[data-transparency="reduced"][data-backdrop][data-backdrop-dim] body {\n  background-image: none;');
+    expect(css).toContain(
+      'html.macos[data-transparency="reduced"][data-backdrop][data-backdrop-dim] body {\n  background-image: none;',
+    );
     expect(css).toContain('html.macos[data-transparency="reduced"] .gp-wallpaper-motion {\n  display: none;');
     // The moving layer sits under body, below every in-flow box, and moves only transform and opacity.
     const layer = /\.gp-wallpaper-motion \{([^}]*)\}/.exec(css)?.[1] ?? "";
@@ -551,10 +572,13 @@ describe("the wallpaper", () => {
     expect(layer).toMatch(/z-index: -1;/);
     for (const [, name, body] of css.matchAll(/@keyframes (gp-wp-[a-z]+) \{([\s\S]*?)\n\}/g)) {
       const properties = [...body.matchAll(/^\s*([a-z-]+):/gm)].map((match) => match[1]);
-      expect(properties.every((property) => property === "transform" || property === "opacity"), name).toBe(true);
+      expect(
+        properties.every((property) => property === "transform" || property === "opacity"),
+        name,
+      ).toBe(true);
     }
     // Movement is declared only where motion is welcome.
-    const motionBlock = css.indexOf("html:not([data-motion=\"reduced\"]) .gp-wallpaper-motion > .gp-wp-drift");
+    const motionBlock = css.indexOf('html:not([data-motion="reduced"]) .gp-wallpaper-motion > .gp-wp-drift');
     expect(css.lastIndexOf("@media (prefers-reduced-motion: no-preference) {", motionBlock)).toBeGreaterThan(-1);
     expect(css).not.toMatch(/\.gp-wallpaper-motion[^{]*\{[^}]*\bfilter:/);
   });

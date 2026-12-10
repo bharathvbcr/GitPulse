@@ -42,9 +42,7 @@ describe("stripMarkupTags", () => {
   });
 
   it("can leave a gap where a tag was so neighbouring words stay apart", () => {
-    expect(stripMarkupTags("<span>Net</span><span>+100</span>", " ").replace(/\s+/g, " ").trim()).toBe(
-      "Net +100",
-    );
+    expect(stripMarkupTags("<span>Net</span><span>+100</span>", " ").replace(/\s+/g, " ").trim()).toBe("Net +100");
   });
 });
 
@@ -56,9 +54,7 @@ describe("visibleMarkupText", () => {
 
 describe("dropElements", () => {
   it("removes an svg element without leaving its contents as text", () => {
-    expect(dropElements('<button><svg><path d="M0"/></svg>Locate</button>', "svg")).toBe(
-      "<button>Locate</button>",
-    );
+    expect(dropElements('<button><svg><path d="M0"/></svg>Locate</button>', "svg")).toBe("<button>Locate</button>");
   });
 });
 

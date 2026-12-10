@@ -9,12 +9,7 @@ import type { RepoChange } from "../repos/events";
 export type NativeShellHandlers = NativeMenuHandlers;
 
 export type BootStepName =
-  | "native-shell"
-  | "pending-open"
-  | "workspace-restore"
-  | "open-pending"
-  | "recent-menu"
-  | "repo-changed-listen";
+  "native-shell" | "pending-open" | "workspace-restore" | "open-pending" | "recent-menu" | "repo-changed-listen";
 
 export interface BootStepDeps {
   subscribeNativeShell(handlers: NativeShellHandlers): Promise<() => void>;
@@ -92,8 +87,6 @@ export async function runBootSequence(
 
   // Registered last but reached even when every earlier step threw.
   await guarded("repo-changed-listen", async () => {
-    deps.track(
-      await deps.listenRepoChanged((path, change) => deps.handleRepoChanged(path, change)),
-    );
+    deps.track(await deps.listenRepoChanged((path, change) => deps.handleRepoChanged(path, change)));
   });
 }

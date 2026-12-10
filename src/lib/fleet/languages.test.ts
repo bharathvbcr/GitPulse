@@ -2,12 +2,7 @@ import { describe, expect, it } from "vitest";
 import { foldFleetLanguages, mergeLanguageStats } from "./languages";
 import type { FleetLanguageStat } from "./types";
 
-function language(
-  name: string,
-  lines: number,
-  percentage: number,
-  category = "programming",
-): FleetLanguageStat {
+function language(name: string, lines: number, percentage: number, category = "programming"): FleetLanguageStat {
   return {
     language: name,
     color_hex: "#123456",
@@ -28,9 +23,7 @@ describe("foldFleetLanguages", () => {
     // Seven languages against a cap of six: the tail folds into "Other" with
     // the names it swallowed, exactly as `pickLanguageBarStats` does for the
     // status bar. A second fold here would eventually disagree with that one.
-    const many = Array.from({ length: 7 }, (_, i) =>
-      language(`Lang${i}`, (7 - i) * 100, (7 - i) * 2),
-    );
+    const many = Array.from({ length: 7 }, (_, i) => language(`Lang${i}`, (7 - i) * 100, (7 - i) * 2));
     const folded = foldFleetLanguages(many);
     const other = folded.find((stat) => stat.language === "Other");
     expect(other, "the tail folds rather than being dropped").toBeTruthy();
@@ -45,10 +38,7 @@ describe("foldFleetLanguages", () => {
 
 describe("mergeLanguageStats", () => {
   it("recomputes shares from summed lines rather than averaging percentages", () => {
-    const merged = mergeLanguageStats([
-      [language("Rust", 200, 100)],
-      [language("TypeScript", 200_000, 100)],
-    ]);
+    const merged = mergeLanguageStats([[language("Rust", 200, 100)], [language("TypeScript", 200_000, 100)]]);
     expect(merged.totalLines).toBe(200_200);
     expect(merged.stats[0].language).toBe("TypeScript");
     expect(merged.stats[0].percentage).toBeCloseTo(99.9, 1);
@@ -74,9 +64,7 @@ describe("mergeLanguageStats", () => {
   it("survives a non-finite line count instead of poisoning the total", () => {
     // One bad row must stay one bad row. A NaN total renders as a broken bar
     // across the whole fleet, which is a worse lie than the missing count.
-    const merged = mergeLanguageStats([
-      [language("Go", Number.NaN, 50), language("Rust", 100, 50)],
-    ]);
+    const merged = mergeLanguageStats([[language("Go", Number.NaN, 50), language("Rust", 100, 50)]]);
     expect(Number.isFinite(merged.totalLines)).toBe(true);
     expect(merged.totalLines).toBe(100);
     expect(merged.stats.every((stat) => Number.isFinite(stat.percentage))).toBe(true);

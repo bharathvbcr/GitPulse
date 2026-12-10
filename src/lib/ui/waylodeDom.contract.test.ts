@@ -20,7 +20,7 @@ describe("Waylode DOM moddability and protected contracts", () => {
     expect(app).toContain('data-waylode-moddable="true"');
     expect(app).toContain('data-waylode-region="titlebar"');
     expect(app).toContain('data-waylode-region="workspace"');
-    expect(app).toContain('data-waylode-view={$repoStore.activeTab}');
+    expect(app).toContain("data-waylode-view={$repoStore.activeTab}");
     expect(app).toContain('data-waylode-section={$repoStore.viewSections[$repoStore.activeTab] ?? ""}');
 
     expect(statusBar).toContain('data-waylode-moddable="true"');
@@ -38,10 +38,7 @@ describe("Waylode DOM moddability and protected contracts", () => {
 
   it("places PromptModal inside a sibling [data-waylode-protected='true'] boundary, never inside a moddable ancestor", () => {
     const app = read("src/App.svelte");
-    const protectedBlock = app.slice(
-      app.indexOf('<div data-waylode-protected="true"'),
-      app.indexOf("<Splash />"),
-    );
+    const protectedBlock = app.slice(app.indexOf('<div data-waylode-protected="true"'), app.indexOf("<Splash />"));
     expect(protectedBlock).toContain("<PromptModal />");
     expect(protectedBlock).not.toContain('data-waylode-moddable="true"');
   });

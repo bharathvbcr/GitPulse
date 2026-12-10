@@ -65,10 +65,7 @@ describe("the two pointer gestures on a diff row stay separate", () => {
     // selection. Bailing out first when the gesture starts on the code is what
     // keeps both gestures usable on the same row.
     const text = source("DiffViewer.svelte");
-    const handler = text.slice(
-      text.indexOf("function onLinePointerDown"),
-      text.indexOf("function onLinePointerEnter"),
-    );
+    const handler = text.slice(text.indexOf("function onLinePointerDown"), text.indexOf("function onLinePointerEnter"));
     const guard = handler.indexOf('closest?.(".gp-diff-text")');
     const prevent = handler.indexOf("event.preventDefault()");
     expect(guard).toBeGreaterThan(-1);

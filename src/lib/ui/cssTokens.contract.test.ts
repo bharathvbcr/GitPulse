@@ -76,17 +76,17 @@ const STYLE_DIRECTIVE = /\bstyle:(--[A-Za-z0-9_-]+)\s*=/g;
 /** Declared in a stylesheet or a component `<style>` block, set on an element, or set from JS. */
 const defined = new Set([
   ...collect(DECLARATION, files).keys(),
-  ...collect(STYLE_DIRECTIVE, files.filter((file) => file.path.endsWith(".svelte"))).keys(),
+  ...collect(
+    STYLE_DIRECTIVE,
+    files.filter((file) => file.path.endsWith(".svelte")),
+  ).keys(),
   ...collect(/setProperty\(\s*["'`](--[A-Za-z0-9_-]+)/g, files).keys(),
 ]);
 
 /** Read by CSS, and by the helpers that pull a token through getComputedStyle. */
 const production = files.filter((file) => !file.isTest);
 const cssReferences = collect(/var\(\s*(--[A-Za-z0-9_-]+)/g, production);
-const scriptReferences = collect(
-  /(?:\bv|\bread|getPropertyValue)\(\s*["'`](--[A-Za-z0-9_-]+)/g,
-  production,
-);
+const scriptReferences = collect(/(?:\bv|\bread|getPropertyValue)\(\s*["'`](--[A-Za-z0-9_-]+)/g, production);
 
 describe("custom properties resolve to something that defines them", () => {
   it("sweeps a realistic surface, so a broken pattern cannot pass vacuously", () => {
@@ -129,10 +129,7 @@ describe("custom properties resolve to something that defines them", () => {
     const undefinedTokens = [...cssReferences]
       .filter(([token]) => !defined.has(token))
       .map(([token, where]) => `${token} (${where})`);
-    expect(
-      undefinedTokens,
-      "var() on an undefined token silently paints its fallback instead of failing",
-    ).toEqual([]);
+    expect(undefinedTokens, "var() on an undefined token silently paints its fallback instead of failing").toEqual([]);
   });
 
   it("defines every token read from script", () => {

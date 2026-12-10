@@ -37,10 +37,7 @@ function asResponse<T>(command: string) {
 }
 
 export async function getCodeintelStatus(repoPath: string): Promise<CodeintelStatus> {
-  return parseCodeintelStatus(
-    await invoke("cmd_codeintel_status", { repoPath }),
-    "cmd_codeintel_status",
-  );
+  return parseCodeintelStatus(await invoke("cmd_codeintel_status", { repoPath }), "cmd_codeintel_status");
 }
 
 export async function searchSymbols(
@@ -177,10 +174,7 @@ export async function refreshDevmap(repoPath: string): Promise<DevmapBuildOutcom
   return invoke<DevmapBuildOutcome>("cmd_devmap_refresh", { repoPath });
 }
 
-export async function maybeRefreshDevmap(
-  repoPath: string,
-  repoChanged = true,
-): Promise<LiveRefreshOutcome> {
+export async function maybeRefreshDevmap(repoPath: string, repoChanged = true): Promise<LiveRefreshOutcome> {
   return invoke<LiveRefreshOutcome>("cmd_devmap_maybe_refresh", {
     repoPath,
     repoChanged,
@@ -195,11 +189,7 @@ export async function getDevmapRepoMap(repoPath: string): Promise<RepoMapLoad> {
   return invoke<RepoMapLoad>("cmd_devmap_repo_map", { repoPath });
 }
 
-export async function getCodeGraphViz(
-  repoPath: string,
-  symbols?: boolean,
-  maxNodes?: number,
-): Promise<GraphVizLoad> {
+export async function getCodeGraphViz(repoPath: string, symbols?: boolean, maxNodes?: number): Promise<GraphVizLoad> {
   return invoke<GraphVizLoad>("cmd_devmap_viz", {
     repoPath,
     symbols,
@@ -233,14 +223,8 @@ export async function previewDevmapEdits(
  * never tracked content. Agent guides, editor rules and MCP files are a
  * separate, previewed action (`previewDevmapIntegration` / `applyDevmap…`).
  */
-export async function initializeDevcouncil(
-  repoPath: string,
-  openRepos: string[],
-): Promise<InitReport> {
-  return parseInitReport(
-    await invoke("cmd_devcouncil_init", { repoPath, openRepos }),
-    "cmd_devcouncil_init",
-  );
+export async function initializeDevcouncil(repoPath: string, openRepos: string[]): Promise<InitReport> {
+  return parseInitReport(await invoke("cmd_devcouncil_init", { repoPath, openRepos }), "cmd_devcouncil_init");
 }
 
 /* ── DevCouncil components and agent-host integration ──────────────────── */
@@ -251,9 +235,7 @@ export async function initializeDevcouncil(
  * without one the report says health was not checked rather than reporting
  * none.
  */
-export async function getDevcouncilSuite(
-  repoPath?: string | null,
-): Promise<SuiteReport> {
+export async function getDevcouncilSuite(repoPath?: string | null): Promise<SuiteReport> {
   return parseSuiteReport(
     await invoke("cmd_devcouncil_suite_status", { repoPath: repoPath ?? null }),
     "cmd_devcouncil_suite_status",
@@ -261,10 +243,7 @@ export async function getDevcouncilSuite(
 }
 
 /** What registering DevMap with one agent host would change. Writes nothing. */
-export async function previewDevmapIntegration(
-  repoPath: string,
-  host: IntegrationHost,
-): Promise<IntegrationPlan> {
+export async function previewDevmapIntegration(repoPath: string, host: IntegrationHost): Promise<IntegrationPlan> {
   return parseIntegrationPlan(
     await invoke("cmd_devmap_integration_preview", { repoPath, host }),
     "cmd_devmap_integration_preview",
@@ -285,10 +264,7 @@ export async function surveyDevmapIntegration(repoPath: string): Promise<Integra
  * machine-wide MCP registration — only call this from an explicit user action
  * that has shown `previewDevmapIntegration` first.
  */
-export async function applyDevmapIntegration(
-  repoPath: string,
-  host: IntegrationHost,
-): Promise<IntegrationPlan> {
+export async function applyDevmapIntegration(repoPath: string, host: IntegrationHost): Promise<IntegrationPlan> {
   return parseIntegrationPlan(
     await invoke("cmd_devmap_integration_apply", { repoPath, host }),
     "cmd_devmap_integration_apply",
@@ -302,10 +278,7 @@ export async function listWorkspaceRepos(registryRoot: string): Promise<Workspac
 }
 
 /** Sync open tabs into the registry rooted at `registryRoot`. */
-export async function syncWorkspaceTabs(
-  registryRoot: string,
-  repoPaths: string[],
-): Promise<WorkspaceSnapshot> {
+export async function syncWorkspaceTabs(registryRoot: string, repoPaths: string[]): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>("cmd_workspace_sync", {
     registryRoot,
     repoPaths,
@@ -330,9 +303,7 @@ export async function searchWorkspaceSymbols(
   });
 }
 
-export async function getWorkspaceLinkCandidates(
-  registryRoot: string,
-): Promise<WorkspaceLinksResult> {
+export async function getWorkspaceLinkCandidates(registryRoot: string): Promise<WorkspaceLinksResult> {
   return invoke<WorkspaceLinksResult>("cmd_workspace_link_candidates", {
     registryRoot,
   });

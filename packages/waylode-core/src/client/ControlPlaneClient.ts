@@ -32,13 +32,7 @@ export const RECONNECT_MAX_MS = 15_000;
 export const WS_CLOSE_REVOKED = 4003;
 export const WS_CLOSE_GOING_AWAY = 1001;
 
-export type ConnectionState =
-  | "disconnected"
-  | "connecting"
-  | "connected"
-  | "reconnecting"
-  | "resyncing"
-  | "revoked";
+export type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting" | "resyncing" | "revoked";
 
 export interface CursorPosition {
   after_epoch: number;
@@ -56,17 +50,10 @@ export interface WebSocketLike {
 
 export interface ControlPlaneTransport {
   /** Signed REST request helper (used for push-token, devices, or REST snapshot fallback). */
-  fetchJson<TResponse>(
-    method: "GET" | "POST" | "PUT" | "DELETE",
-    path: string,
-    body?: unknown,
-  ): Promise<TResponse>;
+  fetchJson<TResponse>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<TResponse>;
 
   /** Opens an authenticated WebSocket tunnel for the given relative URI. */
-  openWebSocket(
-    requestUri: string,
-    headers?: Record<string, string>,
-  ): WebSocketLike;
+  openWebSocket(requestUri: string, headers?: Record<string, string>): WebSocketLike;
 }
 
 export interface TimerAdapter {
@@ -98,11 +85,7 @@ export interface ControlPlaneClientCallbacks {
   onStateChange?: (state: ControlPlaneState) => void;
   onEvent?: (event: ControlPlaneEvent) => void;
   onApprovalResolved?: (resolved: ApprovalResolvedEvent) => void;
-  onSteeringExpired?: (info: {
-    request_id: string;
-    session_key: string;
-    expired_at: number;
-  }) => void;
+  onSteeringExpired?: (info: { request_id: string; session_key: string; expired_at: number }) => void;
   onRevoked?: (reason: string) => void;
 }
 
@@ -115,10 +98,7 @@ export interface ControlPlaneClientOptions {
   random?: () => number;
   timers?: TimerAdapter;
   /** Optional header provider (e.g. Ed25519 signed headers from native Rust UniFFI). */
-  authHeaders?: (
-    method: string,
-    requestUri: string,
-  ) => Record<string, string> | undefined;
+  authHeaders?: (method: string, requestUri: string) => Record<string, string> | undefined;
   /** Optional id generator for `snapshot_resync_req` correlation IDs. */
   nextId?: () => string;
 }
@@ -130,27 +110,16 @@ export interface ControlPlaneClientOptions {
  * clamped to `15_000`), guaranteeing a minimum floor of `250ms` and ceiling of
  * `15_000ms` so server restarts (`1001`) never trigger a thundering herd.
  */
-export function computeReconnectDelayMs(
-  attempt: number,
-  randomValue: number = Math.random(),
-): number {
+export function computeReconnectDelayMs(attempt: number, randomValue: number = Math.random()): number {
   const safeAttempt = Math.max(0, Math.floor(attempt));
-  const clampedRand = Number.isFinite(randomValue)
-    ? Math.min(1, Math.max(0, randomValue))
-    : 0.5;
-  const expCeiling = Math.min(
-    RECONNECT_MAX_MS,
-    RECONNECT_MIN_MS * 2 ** Math.min(safeAttempt, 10),
-  );
+  const clampedRand = Number.isFinite(randomValue) ? Math.min(1, Math.max(0, randomValue)) : 0.5;
+  const expCeiling = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** Math.min(safeAttempt, 10));
   const spread = expCeiling - RECONNECT_MIN_MS;
   return Math.round(RECONNECT_MIN_MS + spread * clampedRand);
 }
 
 /** Builds `/v1/tunnel/ws?role=...&after_epoch=...&after_seq=...`. */
-export function buildTunnelRequestUri(
-  role: "client" | "host",
-  cursor: CursorPosition,
-): string {
+export function buildTunnelRequestUri(role: "client" | "host", cursor: CursorPosition): string {
   const epoch = Math.max(0, Math.floor(cursor.after_epoch));
   const seq = Math.max(0, Math.floor(cursor.after_seq));
   return `/v1/tunnel/ws?role=${role}&after_epoch=${epoch}&after_seq=${seq}`;
@@ -182,10 +151,7 @@ export class ControlPlaneClient {
   private readonly callbacks: ControlPlaneClientCallbacks;
   private readonly random: () => number;
   private readonly timers: TimerAdapter;
-  private readonly authHeaders?: (
-    method: string,
-    requestUri: string,
-  ) => Record<string, string> | undefined;
+  private readonly authHeaders?: (method: string, requestUri: string) => Record<string, string> | undefined;
   private readonly nextId: () => string;
 
   private ws: WebSocketLike | null = null;
@@ -306,11 +272,7 @@ export class ControlPlaneClient {
   }
 
   /** Convenience REST wrapper through the injected transport. */
-  public rest<TResponse>(
-    method: "GET" | "POST" | "PUT" | "DELETE",
-    path: string,
-    body?: unknown,
-  ): Promise<TResponse> {
+  public rest<TResponse>(method: "GET" | "POST" | "PUT" | "DELETE", path: string, body?: unknown): Promise<TResponse> {
     return this.transport.fetchJson<TResponse>(method, path, body);
   }
 
@@ -399,8 +361,7 @@ export class ControlPlaneClient {
   private openSocket(): void {
     const uri = buildTunnelRequestUri(this.role, this.cursor);
     const headers = this.authHeaders?.("GET", uri);
-    this.connection =
-      this.reconnectAttempt > 0 ? "reconnecting" : "connecting";
+    this.connection = this.reconnectAttempt > 0 ? "reconnecting" : "connecting";
     this.emitState();
 
     const socket = this.transport.openWebSocket(uri, headers);
@@ -459,10 +420,7 @@ export class ControlPlaneClient {
 
   private scheduleReconnect(): void {
     this.clearReconnectTimer();
-    const delayMs = computeReconnectDelayMs(
-      this.reconnectAttempt,
-      this.random(),
-    );
+    const delayMs = computeReconnectDelayMs(this.reconnectAttempt, this.random());
     this.reconnectAttempt += 1;
     this.connection = "reconnecting";
     this.emitState();

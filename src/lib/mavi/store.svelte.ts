@@ -152,7 +152,10 @@ function newPaneId(): string {
 }
 
 /** The pane layout kept across a restart: which thread each column showed, and the focused one. */
-function readPanes(store: Storage | null, known: ReadonlySet<string>): { keys: (string | null)[]; focused: number } | null {
+function readPanes(
+  store: Storage | null,
+  known: ReadonlySet<string>,
+): { keys: (string | null)[]; focused: number } | null {
   try {
     const raw = store?.getItem(PANES_KEY);
     const value: unknown = raw ? JSON.parse(raw) : null;
@@ -170,7 +173,8 @@ function readPanes(store: Storage | null, known: ReadonlySet<string>): { keys: (
         out.push(null);
       }
     }
-    const index = typeof focused === "number" && Number.isInteger(focused) && focused >= 0 && focused < out.length ? focused : 0;
+    const index =
+      typeof focused === "number" && Number.isInteger(focused) && focused >= 0 && focused < out.length ? focused : 0;
     return { keys: out, focused: index };
   } catch {
     return null;
@@ -316,7 +320,10 @@ class MaviStore {
 
   #persistPanes(): void {
     const keys = this.panes.map((p) => p.key);
-    const focused = Math.max(0, this.panes.findIndex((p) => p.id === this.focusedPaneId));
+    const focused = Math.max(
+      0,
+      this.panes.findIndex((p) => p.id === this.focusedPaneId),
+    );
     try {
       storage()?.setItem(PANES_KEY, JSON.stringify({ keys, focused }));
     } catch {
@@ -811,7 +818,10 @@ class MaviStore {
     };
     const next = [...others, context];
     if (sharedContextBytes(next) > MAX_SHARED_BYTES) {
-      return { ok: false, reason: "That would make the message too large for the agent; remove a share or share a work summary instead." };
+      return {
+        ok: false,
+        reason: "That would make the message too large for the agent; remove a share or share a work summary instead.",
+      };
     }
     this.sharedContext[toKey] = next;
     return { ok: true, context };
@@ -972,7 +982,8 @@ class MaviStore {
 
   forget(key: string): void {
     const record = this.record(key);
-    if (record?.sessionId && this.summaries[record.sessionId]?.phase !== "ended") void maviClient.stop(record.sessionId);
+    if (record?.sessionId && this.summaries[record.sessionId]?.phase !== "ended")
+      void maviClient.stop(record.sessionId);
     // Forgetting a thread ends its terminal tabs too; a stop or interrupt does not.
     if (record) {
       childTabs.forget(key);
@@ -1017,7 +1028,9 @@ class MaviStore {
       id: `moved:${record.movedToTerminalAt ?? Date.now()}:${moved ? 1 : 0}`,
       turn: timeline.turn,
       tone: "info",
-      text: moved ? "Moved to a Claude Code tab in the terminal dock; the agent here ends." : "The move to the terminal did not happen; the conversation stays here.",
+      text: moved
+        ? "Moved to a Claude Code tab in the terminal dock; the agent here ends."
+        : "The move to the terminal did not happen; the conversation stays here.",
     });
   }
 

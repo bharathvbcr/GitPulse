@@ -42,11 +42,7 @@
  */
 
 import { writable } from "svelte/store";
-import {
-  isDeferredUnderLoad,
-  jitteredRetryDelayMs,
-  MAX_DEFERRED_RETRIES,
-} from "../async/deferral";
+import { isDeferredUnderLoad, jitteredRetryDelayMs, MAX_DEFERRED_RETRIES } from "../async/deferral";
 import type { BackgroundScope } from "../async/pacedQueue";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { initializeDevcouncil } from "./client";
@@ -183,9 +179,7 @@ export function createAutoInit(opts?: {
         held.set(activeKey, { sig, until: Date.now() + delayMs, attempt });
         // `pending` is set by a scope change that has not flushed yet. Stealing
         // the timer from it would drop that change and retry the old scope.
-        const queuedSig = pending?.activeKey
-          ? signature(pending.activeKey, pending.retained)
-          : null;
+        const queuedSig = pending?.activeKey ? signature(pending.activeKey, pending.retained) : null;
         if (queuedSig === null && stillCurrent) {
           pending = { activeKey, retained: [...retained] };
           if (timer !== null) clearTimeout(timer);
@@ -209,10 +203,7 @@ export function createAutoInit(opts?: {
         );
       }
       if (announce && report.workspace_registry === null && report.workspace_reason) {
-        warn(
-          "devcouncil-init",
-          `${activeKey}: cross-repository search has no registry — ${report.workspace_reason}`,
-        );
+        warn("devcouncil-init", `${activeKey}: cross-repository search has no registry — ${report.workspace_reason}`);
       } else if (report.workspace_registry !== null) {
         const untrusted = newlyOmitted(reportedOmissions.untrusted, report.skipped_untrusted);
         if (untrusted.length > 0) {

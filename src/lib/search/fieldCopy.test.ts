@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  FIELD_CHAR_PX,
-  FIELD_CHROME_PX,
-  FIELD_KEYCAP_MIN_WIDTH,
-  FIELD_KEYCAP_PX,
-  paletteFieldCopy,
-} from "./fieldCopy";
+import { FIELD_CHAR_PX, FIELD_CHROME_PX, FIELD_KEYCAP_MIN_WIDTH, FIELD_KEYCAP_PX, paletteFieldCopy } from "./fieldCopy";
 
 const LONG = "Search this repository: commands, / files, @ branches, # commits";
 

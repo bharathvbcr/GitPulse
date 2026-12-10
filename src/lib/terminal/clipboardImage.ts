@@ -22,10 +22,7 @@ export interface ClipboardDataLike {
  * Ordinary text copies from editors/terminals/browsers have non-empty `text/plain`
  * and zero file items, so they stay 100% synchronous with zero IPC overhead.
  */
-export function clipboardMayHoldFiles(
-  data: ClipboardDataLike | null | undefined,
-  plainText?: string,
-): boolean {
+export function clipboardMayHoldFiles(data: ClipboardDataLike | null | undefined, plainText?: string): boolean {
   if (!data) return false;
   const plain = plainText ?? data.getData("text/plain");
   if (!plain) return true;

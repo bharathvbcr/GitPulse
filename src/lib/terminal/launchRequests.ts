@@ -1,5 +1,13 @@
 import { writable } from "svelte/store";
-import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import {
+  isResumableSessionRef,
+  isSessionId,
+  normalizePaneFilePath,
+  type LauncherKind,
+  type ResumeLaunch,
+  type SessionKind,
+  type TabKind,
+} from "./tabs";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AGENT_PROMPT_MAX_BYTES } from "./agentPromptText";
@@ -153,7 +161,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
     signal?: AbortSignal,
     timeoutMessage = "The terminal did not open. Try again or copy the prompt.",
   ): Promise<void> {
-    if (!fields.repoPath.trim()) return Promise.reject(new Error("Open a repository before starting a terminal session"));
+    if (!fields.repoPath.trim())
+      return Promise.reject(new Error("Open a repository before starting a terminal session"));
     if (signal?.aborted) return Promise.reject(new Error(TERMINAL_SESSION_CANCELED));
     if (busy) return Promise.reject(new Error(TERMINAL_SESSION_PENDING));
     return new Promise<void>((resolve, reject) => {
@@ -182,20 +191,26 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
     subscribe: store.subscribe,
     sessions: { subscribe: sessions.subscribe },
     remember(session: AgentTerminal) {
-      sessions.update(rows => [...rows.filter(row => row.id !== session.id), session].slice(-16));
+      sessions.update((rows) => [...rows.filter((row) => row.id !== session.id), session].slice(-16));
     },
     update(id: string, status: string) {
-      sessions.update(rows => rows.map(row => row.id === id ? { ...row, status } : row));
+      sessions.update((rows) => rows.map((row) => (row.id === id ? { ...row, status } : row)));
     },
     forget(id: string) {
-      sessions.update(rows => rows.filter(row => row.id !== id));
+      sessions.update((rows) => rows.filter((row) => row.id !== id));
     },
     async request(
       repoPath: string,
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: {
+        autoWake?: boolean;
+        resume?: ResumeLaunch;
+        name?: string;
+        purpose?: LaunchPurpose;
+        permissionMode?: PermissionMode;
+      },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
@@ -207,8 +222,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
             throw new Error("Forking a conversation requires Claude Code with a valid session UUID.");
           }
         } else if (
-          (launcher !== "claude" && launcher !== "agy")
-          || !isResumableSessionRef(options.resume.sessionId, launcher)
+          (launcher !== "claude" && launcher !== "agy") ||
+          !isResumableSessionRef(options.resume.sessionId, launcher)
         ) {
           throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
         }
@@ -254,7 +269,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * loopback ones.
      */
     async requestBrowser(repoPath: string, url: string, signal?: AbortSignal): Promise<void> {
-      if (!url.trim() || url.length > 2048) throw new Error("A browser session needs an address of at most 2048 characters");
+      if (!url.trim() || url.length > 2048)
+        throw new Error("A browser session needs an address of at most 2048 characters");
       return enqueue({ repoPath, launcher: "browser", url: url.trim() }, signal);
     },
     /**
@@ -324,7 +340,10 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
      * identity — the panel holds its tab's path, the caller whatever path it
      * had, and one checkout spelled two ways is still one.
      */
-    take(repoPath: string, options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() }): LaunchRequest | null {
+    take(
+      repoPath: string,
+      options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() },
+    ): LaunchRequest | null {
       if (!pending || !sameRepo(pending.repoPath, repoPath, options)) return null;
       const request = pending;
       pending = null;
@@ -335,7 +354,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
 }
 
 export const terminalLaunchRequests = createTerminalLaunchRequests({
-  ensureTrusted: (repoPath) => requestRepositoryTrust(repoPath, "Trust Repository", undefined, { offerExtension: false }),
+  ensureTrusted: (repoPath) =>
+    requestRepositoryTrust(repoPath, "Trust Repository", undefined, { offerExtension: false }),
 });
 
 /** How a claimed file request is to be opened in the panel that claimed it. */
@@ -416,24 +436,16 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
   } catch {
     return null;
   }
-  const branch =
-    typeof raw.branch === "string"
-      ? raw.branch.trim()
-      : undefined;
+  const branch = typeof raw.branch === "string" ? raw.branch.trim() : undefined;
   if (branch !== undefined && (branch.length > 256 || /[\0\r\n]/.test(branch))) {
     return null;
   }
-  const worktreePath =
-    typeof raw.worktree_path === "string"
-      ? raw.worktree_path.trim()
-      : undefined;
+  const worktreePath = typeof raw.worktree_path === "string" ? raw.worktree_path.trim() : undefined;
   if (worktreePath !== undefined && (worktreePath.length > 4096 || worktreePath.includes("\0"))) {
     return null;
   }
   const permissionMode =
-    typeof raw.permission_mode === "string"
-      ? PERMISSION_MODES.find((mode) => mode === raw.permission_mode)
-      : undefined;
+    typeof raw.permission_mode === "string" ? PERMISSION_MODES.find((mode) => mode === raw.permission_mode) : undefined;
   return {
     repo: raw.repo,
     provider: raw.provider,
@@ -492,9 +504,7 @@ export async function installAgentKickoffRequests(): Promise<UnlistenFn> {
     const request = parseAgentKickoffRequest(event.payload);
     if (!request) return;
     if (waiting.length >= MAX_QUEUED_KICKOFF) {
-      toastStore.error(
-        `An agent kickoff session was not opened: ${MAX_QUEUED_KICKOFF} requests are already waiting.`,
-      );
+      toastStore.error(`An agent kickoff session was not opened: ${MAX_QUEUED_KICKOFF} requests are already waiting.`);
       return;
     }
     waiting.push(request);

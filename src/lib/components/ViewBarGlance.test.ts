@@ -18,9 +18,18 @@ interface RepoFacts {
 const { repo, plane } = await vi.hoisted(async () => {
   const { writable } = await import("svelte/store");
   const facts: RepoFacts = {
-    currentPath: "/r/glance", currentBranch: "feat/cache", stashEntries: [], stashTruncated: false, stashFailed: false, fetchedAt: null,
+    currentPath: "/r/glance",
+    currentBranch: "feat/cache",
+    stashEntries: [],
+    stashTruncated: false,
+    stashFailed: false,
+    fetchedAt: null,
   };
-  const probes: { probes: unknown[]; scanning: boolean; readAt: number | null } = { probes: [], scanning: false, readAt: null };
+  const probes: { probes: unknown[]; scanning: boolean; readAt: number | null } = {
+    probes: [],
+    scanning: false,
+    readAt: null,
+  };
   return { repo: writable(facts), plane: writable(probes) };
 });
 
@@ -34,17 +43,35 @@ const { notePullRequests } = await import("../github/pullRequestReads");
 
 const source = readFileSync(new URL("./ViewBarGlance.svelte", import.meta.url), "utf8");
 const glance = () => render(ViewBarGlance, { props: { onOpenAgents: () => {} } }).body;
-const chip = (body: string, name: string) => new RegExp(`<(button|span)\\b[^>]*data-glance="${name}"[^>]*>`).exec(body)?.[0] ?? "";
+const chip = (body: string, name: string) =>
+  new RegExp(`<(button|span)\\b[^>]*data-glance="${name}"[^>]*>`).exec(body)?.[0] ?? "";
 
 function context(prs: GitHubContext["pull_requests"]): GitHubContext {
   return {
-    available: true, owner: "o", repo: "r", workflow_runs: [], releases: [], cli_present: true, host: "github.com",
-    html_url: "", pull_requests: prs, issues: [], issues_truncated: false,
+    available: true,
+    owner: "o",
+    repo: "r",
+    workflow_runs: [],
+    releases: [],
+    cli_present: true,
+    host: "github.com",
+    html_url: "",
+    pull_requests: prs,
+    issues: [],
+    issues_truncated: false,
   };
 }
 
 beforeEach(() => {
-  repo.update((s) => ({ ...s, currentPath: "/r/glance", currentBranch: "feat/cache", stashEntries: [], stashTruncated: false, stashFailed: false, fetchedAt: null }));
+  repo.update((s) => ({
+    ...s,
+    currentPath: "/r/glance",
+    currentBranch: "feat/cache",
+    stashEntries: [],
+    stashTruncated: false,
+    stashFailed: false,
+    fetchedAt: null,
+  }));
   plane.set({ probes: [], scanning: false, readAt: null });
 });
 
@@ -76,10 +103,25 @@ describe("ViewBarGlance", () => {
   });
 
   it("shows the branch's pull request from a panel's earlier read, and none for another branch or repository", () => {
-    notePullRequests("/r/glance", context([{
-      number: 9, title: "Cache", state: "OPEN", head_ref: "feat/cache", base_ref: "main", url: "u", is_draft: false,
-      ci_status: "failure", created_at: "", updated_at: "", review_decision: "", first_review_at: "",
-    }]));
+    notePullRequests(
+      "/r/glance",
+      context([
+        {
+          number: 9,
+          title: "Cache",
+          state: "OPEN",
+          head_ref: "feat/cache",
+          base_ref: "main",
+          url: "u",
+          is_draft: false,
+          ci_status: "failure",
+          created_at: "",
+          updated_at: "",
+          review_decision: "",
+          first_review_at: "",
+        },
+      ]),
+    );
     const tag = chip(glance(), "pull-request");
     expect(tag).toContain('data-tone="danger"');
     expect(tag).toContain("checks failing");
@@ -95,16 +137,32 @@ describe("ViewBarGlance", () => {
     plane.set({
       scanning: false,
       readAt: Date.now() - 12 * 60_000,
-      probes: [{
-        path: "/r/glance", label: "glance", error: "", skipped: false,
-        snapshot: {
-          worktrees: { items: [] },
-          collisions: {
-            ok: true, error: "", overlapping_files: 3, worktrees_involved: 2, scanned_worktrees: 2, unscanned_worktrees: 0,
-            failed_worktrees: 0, truncated: false, items: [], shared_worktree_files: 0, shared_worktrees: [], sessions_ok: true, sessions_error: "",
+      probes: [
+        {
+          path: "/r/glance",
+          label: "glance",
+          error: "",
+          skipped: false,
+          snapshot: {
+            worktrees: { items: [] },
+            collisions: {
+              ok: true,
+              error: "",
+              overlapping_files: 3,
+              worktrees_involved: 2,
+              scanned_worktrees: 2,
+              unscanned_worktrees: 0,
+              failed_worktrees: 0,
+              truncated: false,
+              items: [],
+              shared_worktree_files: 0,
+              shared_worktrees: [],
+              sessions_ok: true,
+              sessions_error: "",
+            },
           },
         },
-      }],
+      ],
     });
     const tag = chip(glance(), "overlap");
     expect(tag).toContain('data-tone="warn"');

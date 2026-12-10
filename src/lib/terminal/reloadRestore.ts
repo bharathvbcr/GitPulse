@@ -20,7 +20,14 @@
  * dock was showing are in no strip of this dock, so they stay in Sessions.
  */
 
-import { LAUNCHERS, openAttachedChildTab, setTabTitle, type LauncherKind, type TabState, type TerminalTab } from "./tabs";
+import {
+  LAUNCHERS,
+  openAttachedChildTab,
+  setTabTitle,
+  type LauncherKind,
+  type TabState,
+  type TerminalTab,
+} from "./tabs";
 import { MAX_PERSISTED_SNIPPET_CHARS, parsePersistedLeaves, type PersistedSplitLeafMeta } from "./splitTree";
 
 /** The tab strip as saved: order, the focused tab, and each tab's own record. */
@@ -46,7 +53,11 @@ function isSessionLauncher(launcher: string): launcher is LauncherKind {
 }
 
 /** What a tab saves about itself, for a split leaf or a strip entry alike. */
-export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: string | null | undefined): PersistedSplitLeafMeta {
+export function leafMetaForTab(
+  tab: TerminalTab,
+  slotIndex: number,
+  backendId: string | null | undefined,
+): PersistedSplitLeafMeta {
   return {
     launcher: tab.launcher,
     slotIndex,
@@ -188,7 +199,13 @@ export function planReloadRestore(input: {
   for (const oldId of strip.order) {
     const meta = strip.leaves[oldId];
     const sessionId = meta?.backendSessionId;
-    if (!meta || !sessionId || usedOldIds.has(oldId) || usedSessions.has(sessionId) || !isSessionLauncher(meta.launcher)) {
+    if (
+      !meta ||
+      !sessionId ||
+      usedOldIds.has(oldId) ||
+      usedSessions.has(sessionId) ||
+      !isSessionLauncher(meta.launcher)
+    ) {
       dropped.push(oldId);
       continue;
     }

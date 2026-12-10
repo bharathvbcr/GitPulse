@@ -130,13 +130,7 @@ describe("extractFileReferences", () => {
   });
 
   it("deduplicates repeated references and respects limit", () => {
-    const output = [
-      "src/a.ts:10:1",
-      "./src/a.ts:10:5",
-      "src/b.ts:20",
-      "src/c.ts:30",
-      "src/d.ts:40",
-    ].join("\n");
+    const output = ["src/a.ts:10:1", "./src/a.ts:10:5", "src/b.ts:20", "src/c.ts:30", "src/d.ts:40"].join("\n");
 
     expect(extractFileReferences(output, 2)).toEqual([
       { path: "src/a.ts", line: 10, display: "src/a.ts:10" },
@@ -213,7 +207,8 @@ describe("analyzeConsoleExecution", () => {
       result: makeResult({
         command: "git rebase main",
         exit_code: 1,
-        stderr_tail: "error: cannot rebase: You have unstaged changes.\nPlease commit your changes or stash them before you rebase.",
+        stderr_tail:
+          "error: cannot rebase: You have unstaged changes.\nPlease commit your changes or stash them before you rebase.",
       }),
     };
 
@@ -246,7 +241,8 @@ describe("analyzeConsoleExecution", () => {
       result: makeResult({
         command: "git merge main",
         exit_code: 1,
-        stdout_tail: "CONFLICT (content): Merge conflict in src/App.svelte\nAutomatic merge failed; fix conflicts and then commit the result.",
+        stdout_tail:
+          "CONFLICT (content): Merge conflict in src/App.svelte\nAutomatic merge failed; fix conflicts and then commit the result.",
       }),
     };
 

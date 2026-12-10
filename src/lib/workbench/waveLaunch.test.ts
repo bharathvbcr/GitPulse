@@ -2,24 +2,64 @@ import { describe, expect, it, vi } from "vitest";
 import { MergeTeardownFailure } from "../branches/mergeTeardown";
 import type { MergeTeardownError } from "../branches/types";
 import {
-  MAX_WAVE_SIZE, clampWaveSize, clampWaves, planBatch, resumeWave, scopesOverlap, startWave,
-  type Candidate, type MainState, type MergeRead, type PostMerge, type RunRead, type Suggestion, type VerdictRead, type WaveDeps, type WaveRecord,
+  MAX_WAVE_SIZE,
+  clampWaveSize,
+  clampWaves,
+  planBatch,
+  resumeWave,
+  scopesOverlap,
+  startWave,
+  type Candidate,
+  type MainState,
+  type MergeRead,
+  type PostMerge,
+  type RunRead,
+  type Suggestion,
+  type VerdictRead,
+  type WaveDeps,
+  type WaveRecord,
 } from "./waveLaunch";
 
 const task = (id: string): Candidate => ({ id, title: `Task ${id}` });
 const passed = (head = "h1"): VerdictRead => ({ state: "passed", stale: false, head });
 
 /** A fake sidecar: runs, verdicts, merges and the persisted record, all in memory. */
-function world(options: { candidates?: Candidate[][]; scopes?: Record<string, string[]>; verdict?: (id: string, call: number, post?: PostMerge) => VerdictRead; mergeRead?: (id: string, call: number, said: string) => MergeRead; mergeError?: (id: string) => string | null; mergeFailure?: (id: string) => MergeTeardownError | null; mergeSaid?: (id: string) => string | null; main?: () => MainState; launchError?: (id: string) => string | null; runs?: Map<string, RunRead>; coverage?: Partial<Pick<Suggestion, "unread" | "unchecked">> } = {}) {
+function world(
+  options: {
+    candidates?: Candidate[][];
+    scopes?: Record<string, string[]>;
+    verdict?: (id: string, call: number, post?: PostMerge) => VerdictRead;
+    mergeRead?: (id: string, call: number, said: string) => MergeRead;
+    mergeError?: (id: string) => string | null;
+    mergeFailure?: (id: string) => MergeTeardownError | null;
+    mergeSaid?: (id: string) => string | null;
+    main?: () => MainState;
+    launchError?: (id: string) => string | null;
+    runs?: Map<string, RunRead>;
+    coverage?: Partial<Pick<Suggestion, "unread" | "unchecked">>;
+  } = {},
+) {
   const batches = options.candidates ?? [[task("a"), task("b"), task("c")]];
-  let suggestCalls = 0, tick = 0, ids = 0, mainReads = 0;
+  let suggestCalls = 0,
+    tick = 0,
+    ids = 0,
+    mainReads = 0;
   const runs = options.runs ?? new Map<string, RunRead>();
-  const launched: string[] = [], merged: string[] = [], verifies: string[] = [], persisted: WaveRecord[] = [], posts: { id: string; post: PostMerge }[] = [];
+  const launched: string[] = [],
+    merged: string[] = [],
+    verifies: string[] = [],
+    persisted: WaveRecord[] = [],
+    posts: { id: string; post: PostMerge }[] = [];
   // The target's tip moves with every merge: t0, then t1, t2, ...
   let tip = "t0";
   const heads = new Map<string, string>();
   const deps: WaveDeps = {
-    suggest: async () => ({ candidates: batches[Math.min(suggestCalls++, batches.length - 1)] ?? [], unread: "", unchecked: 0, ...options.coverage }),
+    suggest: async () => ({
+      candidates: batches[Math.min(suggestCalls++, batches.length - 1)] ?? [],
+      unread: "",
+      unchecked: 0,
+      ...options.coverage,
+    }),
     scopes: async (list) => new Map(list.filter((id) => options.scopes?.[id]).map((id) => [id, options.scopes![id]!])),
     launch: async (taskId, { runId }) => {
       const refusal = options.launchError?.(taskId);
@@ -43,16 +83,24 @@ function world(options: { candidates?: Candidate[][]; scopes?: Record<string, st
       if (error) throw new Error(error);
       const failure = options.mergeFailure?.(id);
       if (failure) throw new MergeTeardownFailure(failure);
-      merged.push(id); heads.set(id, head);
+      merged.push(id);
+      heads.set(id, head);
       const said = options.mergeSaid?.(id) ?? `Merged ${id}`;
       const read: MergeRead = { message: said, beforeOid: tip, afterOid: `t${merged.length}` };
       tip = `t${merged.length}`;
       return options.mergeRead?.(id, merged.length, said) ?? read;
     },
-    mainState: async () => { mainReads += 1; return options.main?.() ?? { dirty: 0, operation: null }; },
-    persist: async (record) => { persisted.push(structuredClone(record)); },
+    mainState: async () => {
+      mainReads += 1;
+      return options.main?.() ?? { dirty: 0, operation: null };
+    },
+    persist: async (record) => {
+      persisted.push(structuredClone(record));
+    },
     now: () => (tick += 1000),
-    sleep: async () => { await Promise.resolve(); },
+    sleep: async () => {
+      await Promise.resolve();
+    },
     id: () => `id${(ids += 1)}`,
     pollMs: 1,
     verifyLimit: 2,
@@ -87,15 +135,24 @@ describe("file-scope collisions", () => {
   });
 
   it("never admits two tasks with overlapping scopes into one batch, and skips the later by rank", () => {
-    const scopes = new Map([["a", ["src/x.ts"]], ["b", ["src/x.ts", "src/y.ts"]], ["c", ["docs/z.md"]]]);
+    const scopes = new Map([
+      ["a", ["src/x.ts"]],
+      ["b", ["src/x.ts", "src/y.ts"]],
+      ["c", ["docs/z.md"]],
+    ]);
     const plan = planBatch([task("a"), task("b"), task("c")], scopes, 3, new Set());
     expect(plan.chosen.map((c) => c.id)).toEqual(["a", "c"]);
     expect(plan.skipped).toEqual([{ id: "b", title: "Task b", reason: 'its files overlap "Task a" on src/x.ts' }]);
   });
 
   it("tells a member its file is claimed elsewhere and still launches it: a claim from another run or batch is a notice, not a hold", () => {
-    const scopes = new Map([["a", ["a.rs"]], ["b", ["b.rs"]]]);
-    const plan = planBatch([task("a"), task("b")], scopes, 2, new Set(), { caseInsensitive: false }, [{ path: "a.rs", holder: "run X" }]);
+    const scopes = new Map([
+      ["a", ["a.rs"]],
+      ["b", ["b.rs"]],
+    ]);
+    const plan = planBatch([task("a"), task("b")], scopes, 2, new Set(), { caseInsensitive: false }, [
+      { path: "a.rs", holder: "run X" },
+    ]);
     expect(plan.chosen.map((c) => c.id)).toEqual(["a", "b"]);
     expect(plan.skipped).toEqual([]);
     expect(plan.notices).toEqual([{ id: "a", title: "Task a", reason: "a.rs is claimed by run X" }]);
@@ -104,25 +161,42 @@ describe("file-scope collisions", () => {
 
   it("launches an unknown-scope candidate beside an unrelated claim", () => {
     const scopes = new Map<string, string[]>([["b", ["x"]]]);
-    const plan = planBatch([task("a"), task("b")], scopes, 2, new Set(), { caseInsensitive: false }, [{ path: "unrelated.rs", holder: "run X" }]);
+    const plan = planBatch([task("a"), task("b")], scopes, 2, new Set(), { caseInsensitive: false }, [
+      { path: "unrelated.rs", holder: "run X" },
+    ]);
     // Unknown scope still runs alone (the within-batch rule), but a claim elsewhere does not refuse it.
     expect(plan.chosen.map((c) => c.id)).toEqual(["a"]);
     expect(plan.skipped.map((s) => s.reason)).toEqual(['its file scope is unknown next to "Task a"']);
     expect(plan.notices).toEqual([]);
-    const alone = planBatch([task("a")], scopes, 2, new Set(), { caseInsensitive: false }, [{ path: "unrelated.rs", holder: "run X" }]);
+    const alone = planBatch([task("a")], scopes, 2, new Set(), { caseInsensitive: false }, [
+      { path: "unrelated.rs", holder: "run X" },
+    ]);
     expect(alone.chosen.map((c) => c.id)).toEqual(["a"]);
     expect(alone.skipped).toEqual([]);
   });
 
   it("treats an unknown scope as colliding with everything, so it runs alone", () => {
-    const scopes = new Map([["b", ["x"]], ["c", ["y"]]]);
+    const scopes = new Map([
+      ["b", ["x"]],
+      ["c", ["y"]],
+    ]);
     expect(planBatch([task("a"), task("b"), task("c")], scopes, 3, new Set()).chosen.map((c) => c.id)).toEqual(["a"]);
-    expect(planBatch([task("b"), task("a"), task("c")], scopes, 3, new Set()).chosen.map((c) => c.id)).toEqual(["b", "c"]);
+    expect(planBatch([task("b"), task("a"), task("c")], scopes, 3, new Set()).chosen.map((c) => c.id)).toEqual([
+      "b",
+      "c",
+    ]);
   });
 
   it("honours the bound, the exclusion list and duplicate suggestions", () => {
-    const scopes = new Map([["a", ["1"]], ["b", ["2"]], ["c", ["3"]], ["d", ["4"]]]);
-    expect(planBatch([task("a"), task("a"), task("b"), task("c"), task("d")], scopes, 2, new Set()).chosen.map((c) => c.id)).toEqual(["a", "b"]);
+    const scopes = new Map([
+      ["a", ["1"]],
+      ["b", ["2"]],
+      ["c", ["3"]],
+      ["d", ["4"]],
+    ]);
+    expect(
+      planBatch([task("a"), task("a"), task("b"), task("c"), task("d")], scopes, 2, new Set()).chosen.map((c) => c.id),
+    ).toEqual(["a", "b"]);
     expect(planBatch([task("a"), task("b")], scopes, 2, new Set(["a"])).chosen.map((c) => c.id)).toEqual(["b"]);
     expect(planBatch([], scopes, 2, new Set()).chosen).toEqual([]);
   });
@@ -148,7 +222,13 @@ describe("a wave end to end against a fake sidecar", () => {
   });
 
   it("launches the next N only after the first batch has no live member, and never relaunches an attempted task", async () => {
-    const w = world({ candidates: [[task("a"), task("b")], [task("a"), task("b"), task("c"), task("d")]], scopes: { a: ["a"], b: ["b"], c: ["c"], d: ["d"] } });
+    const w = world({
+      candidates: [
+        [task("a"), task("b")],
+        [task("a"), task("b"), task("c"), task("d")],
+      ],
+      scopes: { a: ["a"], b: ["b"], c: ["c"], d: ["d"] },
+    });
     const done = await (await startWave({ repositoryId: "r", n: 2, waves: 2 }, w.deps)).finished;
     expect(w.launched).toEqual(["a", "b", "c", "d"]);
     expect(done.batch).toBe(2);
@@ -164,15 +244,25 @@ describe("a wave end to end against a fake sidecar", () => {
       expect(done.members[0]!.detail, state).toMatch(/not a pass/);
     }
     const stale = world({ candidates: [[task("a")]], verdict: () => ({ state: "passed", stale: true, head: "h1" }) });
-    expect((await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, stale.deps)).finished).members[0]!.phase).toBe("held");
+    expect(
+      (await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, stale.deps)).finished).members[0]!.phase,
+    ).toBe("held");
     expect(stale.merged).toEqual([]);
     const other = world({ candidates: [[task("a")]], verdict: () => passed("not-the-head") });
-    expect((await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, other.deps)).finished).members[0]!.detail).toMatch(/not for the commit/);
+    expect(
+      (await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, other.deps)).finished).members[0]!.detail,
+    ).toMatch(/not for the commit/);
     expect(other.merged).toEqual([]);
   });
 
   it("holds a task whose verification throws, and carries on with the rest", async () => {
-    const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, verdict: (id) => { if (id === "b") throw new Error("sidecar down"); return passed(); } });
+    const w = world({
+      scopes: { a: ["a"], b: ["b"], c: ["c"] },
+      verdict: (id) => {
+        if (id === "b") throw new Error("sidecar down");
+        return passed();
+      },
+    });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
     expect(phases(done)).toEqual({ a: "merged", b: "held", c: "merged" });
     expect(done.members[1]!.detail).toMatch(/couldn't run: sidecar down/);
@@ -183,12 +273,26 @@ describe("a wave end to end against a fake sidecar", () => {
   // wave that carries on past a conflict is a wave that does not stop at the
   // first thing needing a person ("a conflict stops that task and is shown").
   it("halts the wave on a merge conflict: that task shows it, the ready ones are held pending it, and no batch follows", async () => {
-    const conflict: MergeTeardownError = { code: "conflict", message: "Merging gitpulse/b into main conflicted in 1 file(s): src/b.ts. It was rolled back; nothing was merged and the worktree and the branch were kept.", paths: ["src/b.ts"], total: 1, rolled_back: true, rollback_error: null };
-    const w = world({ candidates: [[task("a"), task("b"), task("c")], [task("d")]], scopes: { a: ["a"], b: ["b"], c: ["c"], d: ["d"] }, mergeFailure: (id) => (id === "b" ? conflict : null) });
+    const conflict: MergeTeardownError = {
+      code: "conflict",
+      message:
+        "Merging gitpulse/b into main conflicted in 1 file(s): src/b.ts. It was rolled back; nothing was merged and the worktree and the branch were kept.",
+      paths: ["src/b.ts"],
+      total: 1,
+      rolled_back: true,
+      rollback_error: null,
+    };
+    const w = world({
+      candidates: [[task("a"), task("b"), task("c")], [task("d")]],
+      scopes: { a: ["a"], b: ["b"], c: ["c"], d: ["d"] },
+      mergeFailure: (id) => (id === "b" ? conflict : null),
+    });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 2 }, w.deps)).finished;
     expect(done.state).toBe("halted");
     expect(phases(done)).toEqual({ a: "merged", b: "held", c: "held" });
-    expect(done.members[1]!.detail).toMatch(/Not merged: Merging gitpulse\/b into main conflicted in 1 file\(s\): src\/b\.ts/);
+    expect(done.members[1]!.detail).toMatch(
+      /Not merged: Merging gitpulse\/b into main conflicted in 1 file\(s\): src\/b\.ts/,
+    );
     expect(done.members[2]!.detail).toBe("not merged: conflict in Task b pending");
     expect(w.merged).toEqual(["a"]);
     expect(w.launched).toEqual(["a", "b", "c"]);
@@ -197,8 +301,22 @@ describe("a wave end to end against a fake sidecar", () => {
   });
 
   it("holds every member not yet ready, as stopped, when a conflict halts the wave", async () => {
-    const conflict: MergeTeardownError = { code: "conflict", message: "conflicted", paths: ["f"], total: 1, rolled_back: true, rollback_error: null };
-    const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, mergeFailure: () => conflict, verdict: (id) => { if (id !== "a") throw new Error("sidecar down"); return passed(); } });
+    const conflict: MergeTeardownError = {
+      code: "conflict",
+      message: "conflicted",
+      paths: ["f"],
+      total: 1,
+      rolled_back: true,
+      rollback_error: null,
+    };
+    const w = world({
+      scopes: { a: ["a"], b: ["b"], c: ["c"] },
+      mergeFailure: () => conflict,
+      verdict: (id) => {
+        if (id !== "a") throw new Error("sidecar down");
+        return passed();
+      },
+    });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("halted");
     expect(w.merged).toEqual([]);
@@ -207,7 +325,10 @@ describe("a wave end to end against a fake sidecar", () => {
   });
 
   it("treats a parked squash like a conflict: reported as parked in main, and nothing merges after it", async () => {
-    const parked: MergeTeardownError = { code: "squash_parked", message: "The squashed changes are staged but couldn't be committed", };
+    const parked: MergeTeardownError = {
+      code: "squash_parked",
+      message: "The squashed changes are staged but couldn't be committed",
+    };
     const w = world({ scopes: { a: ["a"], b: ["b"] }, mergeFailure: (id) => (id === "a" ? parked : null) });
     const done = await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("halted");
@@ -216,16 +337,31 @@ describe("a wave end to end against a fake sidecar", () => {
   });
 
   it("holds a rejected candidate and merges the rest, and halts the wave when merge-tree cannot write", async () => {
-    const rejected: MergeTeardownError = { code: "candidate_failed", message: "The candidate abc failed verification (y.ts calls foo). Nothing was merged.", candidate: "abc" };
-    const held = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, mergeFailure: (id) => (id === "b" ? rejected : null) });
+    const rejected: MergeTeardownError = {
+      code: "candidate_failed",
+      message: "The candidate abc failed verification (y.ts calls foo). Nothing was merged.",
+      candidate: "abc",
+    };
+    const held = world({
+      scopes: { a: ["a"], b: ["b"], c: ["c"] },
+      mergeFailure: (id) => (id === "b" ? rejected : null),
+    });
     const heldDone = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, held.deps)).finished;
     expect(heldDone.state).toBe("done");
     expect(phases(heldDone)).toEqual({ a: "merged", b: "held", c: "merged" });
     expect(held.merged).toEqual(["a", "c"]);
     expect(heldDone.members[1]!.detail).toMatch(/failed verification/);
 
-    const refused: MergeTeardownError = { code: "write_tree_unavailable", message: "This git is older than 2.38, so merge-tree --write-tree is unavailable. The wave will not merge in the checkout. Nothing was merged." };
-    const w = world({ candidates: [[task("a"), task("b"), task("c")], [task("d")]], scopes: { a: ["a"], b: ["b"], c: ["c"], d: ["d"] }, mergeFailure: (id) => (id === "b" ? refused : null) });
+    const refused: MergeTeardownError = {
+      code: "write_tree_unavailable",
+      message:
+        "This git is older than 2.38, so merge-tree --write-tree is unavailable. The wave will not merge in the checkout. Nothing was merged.",
+    };
+    const w = world({
+      candidates: [[task("a"), task("b"), task("c")], [task("d")]],
+      scopes: { a: ["a"], b: ["b"], c: ["c"], d: ["d"] },
+      mergeFailure: (id) => (id === "b" ? refused : null),
+    });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 2 }, w.deps)).finished;
     expect(done.state).toBe("halted");
     expect(phases(done)).toEqual({ a: "merged", b: "held", c: "held" });
@@ -236,7 +372,10 @@ describe("a wave end to end against a fake sidecar", () => {
   });
 
   it("does not take a refusal that merely mentions merge-tree for an old git: only the typed code halts the wave", async () => {
-    const wording: MergeTeardownError = { code: "refused", message: "merge-tree --write-tree was mentioned in passing" };
+    const wording: MergeTeardownError = {
+      code: "refused",
+      message: "merge-tree --write-tree was mentioned in passing",
+    };
     const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, mergeFailure: (id) => (id === "b" ? wording : null) });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("done");
@@ -245,10 +384,23 @@ describe("a wave end to end against a fake sidecar", () => {
 
   it("holds only that task when a checkout with the target is not safe to move or a commit hook would be skipped, and merges the rest", async () => {
     for (const refusal of [
-      { code: "held", reason: "checkout_dirty", message: "main is checked out in /repo, which has uncommitted files. Nothing was merged and nothing was moved.", path: "/repo" },
-      { code: "held", reason: "commit_hooks", message: "This repository has active pre-commit hook(s). Nothing was merged.", path: null },
+      {
+        code: "held",
+        reason: "checkout_dirty",
+        message: "main is checked out in /repo, which has uncommitted files. Nothing was merged and nothing was moved.",
+        path: "/repo",
+      },
+      {
+        code: "held",
+        reason: "commit_hooks",
+        message: "This repository has active pre-commit hook(s). Nothing was merged.",
+        path: null,
+      },
     ] as MergeTeardownError[]) {
-      const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, mergeFailure: (id) => (id === "b" ? refusal : null) });
+      const w = world({
+        scopes: { a: ["a"], b: ["b"], c: ["c"] },
+        mergeFailure: (id) => (id === "b" ? refusal : null),
+      });
       const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
       expect(done.state, refusal.code).toBe("done");
       expect(phases(done)).toEqual({ a: "merged", b: "held", c: "merged" });
@@ -257,20 +409,30 @@ describe("a wave end to end against a fake sidecar", () => {
   });
 
   it("holds only that task on any other refusal, and merges the rest", async () => {
-    for (const refusal of [{ code: "moved", message: "feature moved", branch: "b", expected: "e", actual: "a" }, { code: "refused", message: "nope" }] as MergeTeardownError[]) {
-      const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, mergeFailure: (id) => (id === "b" ? refusal : null) });
+    for (const refusal of [
+      { code: "moved", message: "feature moved", branch: "b", expected: "e", actual: "a" },
+      { code: "refused", message: "nope" },
+    ] as MergeTeardownError[]) {
+      const w = world({
+        scopes: { a: ["a"], b: ["b"], c: ["c"] },
+        mergeFailure: (id) => (id === "b" ? refusal : null),
+      });
       const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
       expect(phases(done)).toEqual({ a: "merged", b: "held", c: "merged" });
       expect(w.merged).toEqual(["a", "c"]);
     }
-    const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, mergeError: (id) => (id === "b" ? "merge conflict in src/b.ts" : null) });
+    const w = world({
+      scopes: { a: ["a"], b: ["b"], c: ["c"] },
+      mergeError: (id) => (id === "b" ? "merge conflict in src/b.ts" : null),
+    });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
     expect(phases(done)).toEqual({ a: "merged", b: "held", c: "merged" });
     expect(done.members[1]!.detail).toMatch(/Not merged: merge conflict in src\/b\.ts/);
   });
 
   it("counts a merge whose cleanup is pending as merged, and still re-verifies it", async () => {
-    const said = "Merged 1 commit from gitpulse/a into main; cleanup pending: the worktree couldn't be removed after 3 attempts.";
+    const said =
+      "Merged 1 commit from gitpulse/a into main; cleanup pending: the worktree couldn't be removed after 3 attempts.";
     const w = world({ candidates: [[task("a")]], mergeSaid: () => said });
     const done = await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps)).finished;
     expect(phases(done)).toEqual({ a: "merged" });
@@ -291,7 +453,9 @@ describe("a wave end to end against a fake sidecar", () => {
       expect(w.launched).toEqual([]);
     }
     const unreadable = world();
-    unreadable.deps.mainState = async () => { throw new Error("git is busy"); };
+    unreadable.deps.mainState = async () => {
+      throw new Error("git is busy");
+    };
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, unreadable.deps)).finished;
     expect(done.state).toBe("refused");
     expect(done.note).toMatch(/couldn't be read \(git is busy\)/);
@@ -302,7 +466,15 @@ describe("a wave end to end against a fake sidecar", () => {
     const w = world({
       scopes: { a: ["a"], b: ["b"] },
       main: () => ({ dirty: 3, operation: null }),
-      mergeFailure: (id) => (id === "b" ? { code: "held", reason: "checkout_dirty", message: "main has overlapping uncommitted files", path: "/repo" } as unknown as MergeTeardownError : null),
+      mergeFailure: (id) =>
+        id === "b"
+          ? ({
+              code: "held",
+              reason: "checkout_dirty",
+              message: "main has overlapping uncommitted files",
+              path: "/repo",
+            } as unknown as MergeTeardownError)
+          : null,
     });
     const done = await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("done");
@@ -315,7 +487,10 @@ describe("a wave end to end against a fake sidecar", () => {
   it("refuses each merge while the main checkout has a parked operation, merging nothing", async () => {
     let reads = 0;
     // Free for the launch of the batch, then parked operation for the merges.
-    const w = world({ scopes: { a: ["a"], b: ["b"] }, main: () => ((reads += 1) === 1 ? { dirty: 0, operation: null } : { dirty: 2, operation: "merge" }) });
+    const w = world({
+      scopes: { a: ["a"], b: ["b"] },
+      main: () => ((reads += 1) === 1 ? { dirty: 0, operation: null } : { dirty: 2, operation: "merge" }),
+    });
     const done = await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)).finished;
     expect(w.merged).toEqual([]);
     expect(phases(done)).toEqual({ a: "held", b: "held" });
@@ -324,7 +499,10 @@ describe("a wave end to end against a fake sidecar", () => {
   });
 
   it("halts further merges when a re-verify after a merge is not a pass", async () => {
-    const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, verdict: (id, call) => (id === "a" && call === 2 ? { state: "degraded", stale: false, head: "h1" } : passed()) });
+    const w = world({
+      scopes: { a: ["a"], b: ["b"], c: ["c"] },
+      verdict: (id, call) => (id === "a" && call === 2 ? { state: "degraded", stale: false, head: "h1" } : passed()),
+    });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("halted");
     expect(w.merged).toEqual(["a"]);
@@ -334,7 +512,20 @@ describe("a wave end to end against a fake sidecar", () => {
 
   it("shows a refused launch and does not retry it or launch it again in a later batch", async () => {
     let attempts = 0;
-    const w = world({ candidates: [[task("a"), task("b")], [task("a"), task("b")]], scopes: { a: ["a"], b: ["b"] }, launchError: (id) => { if (id === "a") { attempts += 1; return "the host is under load"; } return null; } });
+    const w = world({
+      candidates: [
+        [task("a"), task("b")],
+        [task("a"), task("b")],
+      ],
+      scopes: { a: ["a"], b: ["b"] },
+      launchError: (id) => {
+        if (id === "a") {
+          attempts += 1;
+          return "the host is under load";
+        }
+        return null;
+      },
+    });
     const done = await (await startWave({ repositoryId: "r", n: 2, waves: 2 }, w.deps)).finished;
     expect(attempts).toBe(1);
     expect(done.batch).toBe(1);
@@ -349,7 +540,12 @@ describe("a wave end to end against a fake sidecar", () => {
     const runs = new Map<string, RunRead>();
     const w = world({ candidates: [[task("a")]], runs });
     const original = w.deps.launch;
-    w.deps.launch = async (id, ids, signal) => { await original(id, ids, signal); const bad = { state: "exited", exitCode: 2, cwd: "/wt/a", reason: "" }; runs.set(ids.runId, bad); return bad; };
+    w.deps.launch = async (id, ids, signal) => {
+      await original(id, ids, signal);
+      const bad = { state: "exited", exitCode: 2, cwd: "/wt/a", reason: "" };
+      runs.set(ids.runId, bad);
+      return bad;
+    };
     const done = await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps)).finished;
     expect(done.members[0]!.detail).toBe("The run exited with code 2.");
     expect(w.verifies).toEqual([]);
@@ -358,7 +554,10 @@ describe("a wave end to end against a fake sidecar", () => {
   it("stops the wave when its state cannot be persisted, rather than carrying on unrecorded", async () => {
     const w = world({ candidates: [[task("a")]] });
     let writes = 0;
-    w.deps.persist = async () => { writes += 1; if (writes > 2) throw new Error("disk full"); };
+    w.deps.persist = async () => {
+      writes += 1;
+      if (writes > 2) throw new Error("disk full");
+    };
     const done = await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("failed");
     expect(done.note).toMatch(/disk full/);
@@ -379,10 +578,17 @@ describe("cancel", () => {
     const w = world({ candidates: [[task("a"), task("b")], [task("c")]], scopes: { a: ["a"], b: ["b"], c: ["c"] } });
     const deps = { ...w.deps };
     let release!: () => void;
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     // The first run never ends, so the wave is waiting on it when cancelled.
-    deps.getRun = async (runId) => { const run = w.runs.get(runId); return run ? { ...run, state: "running", exitCode: null } : null; };
-    deps.sleep = async (_ms, signal) => { await Promise.race([gate, new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()))]); };
+    deps.getRun = async (runId) => {
+      const run = w.runs.get(runId);
+      return run ? { ...run, state: "running", exitCode: null } : null;
+    };
+    deps.sleep = async (_ms, signal) => {
+      await Promise.race([gate, new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve()))]);
+    };
     const runner = await startWave({ repositoryId: "r", n: 2, waves: 2 }, deps);
     while (w.launched.length < 2) await Promise.resolve();
     await runner.cancel();
@@ -409,13 +615,25 @@ describe("restart mid-wave", () => {
     const w = world({ scopes: { a: ["a"], b: ["b"] }, candidates: [[task("a"), task("b")]] });
     // Crash after the claim was persisted but before anything launched.
     let crashed = false;
-    const first = { ...w.deps, persist: async (record: WaveRecord) => { await w.deps.persist(record); if (record.members.length && !crashed) { crashed = true; throw new Error("process died"); } } };
-    await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, first)).finished;
+    const first = {
+      ...w.deps,
+      persist: async (record: WaveRecord) => {
+        await w.deps.persist(record);
+        if (record.members.length && !crashed) {
+          crashed = true;
+          throw new Error("process died");
+        }
+      },
+    };
+    await (
+      await startWave({ repositoryId: "r", n: 2, waves: 1 }, first)
+    ).finished;
     const claimed = w.persisted.find((r) => r.members.length === 2)!;
     expect(claimed.members.map((m) => m.phase)).toEqual(["launching", "launching"]);
     // One run had actually been prepared before the crash.
     w.runs.set(claimed.members[0]!.runId, { state: "running", exitCode: null, cwd: "/wt/a", reason: "" });
-    w.runs.get(claimed.members[0]!.runId)!.state = "exited"; w.runs.get(claimed.members[0]!.runId)!.exitCode = 0;
+    w.runs.get(claimed.members[0]!.runId)!.state = "exited";
+    w.runs.get(claimed.members[0]!.runId)!.exitCode = 0;
     const runner = await resumeWave(claimed, w.deps);
     const done = await runner.finished;
     // Task a was adopted (never launched again); b had no run, so it is prepared with its recorded ids.
@@ -427,7 +645,11 @@ describe("restart mid-wave", () => {
   it("does not repeat a merge that was interrupted; it holds the task and says so", async () => {
     const w = world({ candidates: [[task("a")]] });
     const done0 = await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps)).finished;
-    const interrupted: WaveRecord = { ...done0, state: "running", members: done0.members.map((m) => ({ ...m, phase: "merging" as const })) };
+    const interrupted: WaveRecord = {
+      ...done0,
+      state: "running",
+      members: done0.members.map((m) => ({ ...m, phase: "merging" as const })),
+    };
     const before = w.merged.length;
     const done = await (await resumeWave(interrupted, w.deps)).finished;
     expect(w.merged).toHaveLength(before);
@@ -437,7 +659,19 @@ describe("restart mid-wave", () => {
 
   it("returns a wave that is not running exactly as it was, doing nothing", async () => {
     const w = world();
-    const record: WaveRecord = { v: 1, id: "x", repositoryId: "r", n: 3, batchesLeft: 2, batch: 1, state: "cancelled", members: [], attempted: [], note: "n", seq: 7 };
+    const record: WaveRecord = {
+      v: 1,
+      id: "x",
+      repositoryId: "r",
+      n: 3,
+      batchesLeft: 2,
+      batch: 1,
+      state: "cancelled",
+      members: [],
+      attempted: [],
+      note: "n",
+      seq: 7,
+    };
     const done = await (await resumeWave(record, w.deps)).finished;
     expect(done).toEqual(record);
     expect(w.persisted).toEqual([]);
@@ -446,10 +680,11 @@ describe("restart mid-wave", () => {
 });
 
 /** Never settles on its own, like a 20-minute verify wait or a worktree preparation; ends only when the signal does. */
-const untilAborted = (signal: AbortSignal) => new Promise<never>((_resolve, reject) => {
-  if (signal.aborted) reject(new Error("aborted"));
-  signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-});
+const untilAborted = (signal: AbortSignal) =>
+  new Promise<never>((_resolve, reject) => {
+    if (signal.aborted) reject(new Error("aborted"));
+    signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  });
 
 describe("stop reaches every wait", () => {
   it("interrupts a verify wait at once and leaves the member stopped, not held for a verification that never ran", async () => {
@@ -461,14 +696,18 @@ describe("stop reaches every wait", () => {
       await vi.advanceTimersByTimeAsync(5_000);
       expect(runner.record().members.map((m) => m.phase)).toContain("verifying");
       let settled = false;
-      const stopping = runner.cancel().then(() => { settled = true; });
+      const stopping = runner.cancel().then(() => {
+        settled = true;
+      });
       await vi.advanceTimersByTimeAsync(1_000);
       expect(settled).toBe(true);
       await stopping;
       expect(runner.record().state).toBe("cancelled");
       expect(Object.values(phases(runner.record()))).toEqual(["stopped", "stopped"]);
       expect(w.merged).toEqual([]);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("interrupts a launch that is still preparing its worktree", async () => {
@@ -479,12 +718,16 @@ describe("stop reaches every wait", () => {
       const runner = await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps);
       await vi.advanceTimersByTimeAsync(1_000);
       let settled = false;
-      void runner.cancel().then(() => { settled = true; });
+      void runner.cancel().then(() => {
+        settled = true;
+      });
       await vi.advanceTimersByTimeAsync(1_000);
       expect(settled).toBe(true);
       expect(runner.record().state).toBe("cancelled");
       expect(phases(runner.record())).toEqual({ a: "stopped" });
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("interrupts the suggest read of the next batch", async () => {
@@ -502,10 +745,16 @@ describe("stop reaches every wait", () => {
   it("a stop during a merge lets the merge finish, then does not halt on the interrupted re-verify", async () => {
     const w = world({ candidates: [[task("a"), task("b")]], scopes: { a: ["a"], b: ["b"] } });
     let release!: () => void;
-    const merging = new Promise<void>((resolve) => { release = resolve; });
+    const merging = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     let inMerge = false;
     const merge = w.deps.merge;
-    w.deps.merge = async (target) => { inMerge = true; await merging; return merge(target); };
+    w.deps.merge = async (target) => {
+      inMerge = true;
+      await merging;
+      return merge(target);
+    };
     const verify = w.deps.verify;
     w.deps.verify = (id, signal, post) => (w.merged.includes(id) ? untilAborted(signal) : verify(id, signal, post));
     const runner = await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps);
@@ -532,12 +781,16 @@ describe("stop reaches every wait", () => {
         const runner = await startWave({ repositoryId: "r", n: 1, waves: 1, acceptUnchecked: true }, w.deps);
         await vi.advanceTimersByTimeAsync(1_000);
         let settled = false;
-        void runner.cancel().then(() => { settled = true; });
+        void runner.cancel().then(() => {
+          settled = true;
+        });
         await vi.advanceTimersByTimeAsync(1_000);
         expect(settled, hang).toBe(true);
         expect(runner.record().state, hang).toBe("cancelled");
         expect(w.merged, hang).toEqual([]);
-      } finally { vi.useRealTimers(); }
+      } finally {
+        vi.useRealTimers();
+      }
     }
   });
 
@@ -545,14 +798,20 @@ describe("stop reaches every wait", () => {
     const w = world({ candidates: [[task("a")]] });
     w.deps.verify = (_id, signal) => untilAborted(signal);
     const runner = await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps);
-    while (!runner.record().members.some((m) => m.phase === "verifying")) await new Promise((resolve) => setTimeout(resolve, 0));
+    while (!runner.record().members.some((m) => m.phase === "verifying"))
+      await new Promise((resolve) => setTimeout(resolve, 0));
     await Promise.all([runner.cancel(), runner.cancel()]);
     await runner.cancel();
     expect(runner.record().state).toBe("cancelled");
   });
 
   it("still holds a member whose verification throws when nobody stopped the wave", async () => {
-    const w = world({ candidates: [[task("a")]], verdict: () => { throw new Error("sidecar down"); } });
+    const w = world({
+      candidates: [[task("a")]],
+      verdict: () => {
+        throw new Error("sidecar down");
+      },
+    });
     const done = await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps)).finished;
     expect(phases(done)).toEqual({ a: "held" });
   });
@@ -560,10 +819,25 @@ describe("stop reaches every wait", () => {
 
 describe("a partial board", () => {
   it("keeps the person's allowance of an unchecked ranking across a restart", async () => {
-    const w = world({ coverage: { unchecked: 2 }, candidates: [[task("a")], [task("b")]], scopes: { a: ["a"], b: ["b"] } });
+    const w = world({
+      coverage: { unchecked: 2 },
+      candidates: [[task("a")], [task("b")]],
+      scopes: { a: ["a"], b: ["b"] },
+    });
     let crashed = false;
-    const first = { ...w.deps, persist: async (record: WaveRecord) => { await w.deps.persist(record); if (record.members.some((m) => m.phase === "running") && !crashed) { crashed = true; throw new Error("process died"); } } };
-    await (await startWave({ repositoryId: "r", n: 1, waves: 2, acceptUnchecked: true }, first)).finished;
+    const first = {
+      ...w.deps,
+      persist: async (record: WaveRecord) => {
+        await w.deps.persist(record);
+        if (record.members.some((m) => m.phase === "running") && !crashed) {
+          crashed = true;
+          throw new Error("process died");
+        }
+      },
+    };
+    await (
+      await startWave({ repositoryId: "r", n: 1, waves: 2, acceptUnchecked: true }, first)
+    ).finished;
     const saved = w.persisted.findLast((r) => r.state === "running")!;
     expect(saved.acceptUnchecked).toBe(true);
     // The restart reads the record back from the card, so the allowance must survive the codec too.
@@ -575,8 +849,19 @@ describe("a partial board", () => {
   it("a resumed wave the person never allowed still refuses an unchecked ranking", async () => {
     const w = world({ candidates: [[task("a")], [task("b")]], scopes: { a: ["a"], b: ["b"] } });
     let crashed = false;
-    const first = { ...w.deps, persist: async (record: WaveRecord) => { await w.deps.persist(record); if (record.members.some((m) => m.phase === "running") && !crashed) { crashed = true; throw new Error("process died"); } } };
-    await (await startWave({ repositoryId: "r", n: 1, waves: 2 }, first)).finished;
+    const first = {
+      ...w.deps,
+      persist: async (record: WaveRecord) => {
+        await w.deps.persist(record);
+        if (record.members.some((m) => m.phase === "running") && !crashed) {
+          crashed = true;
+          throw new Error("process died");
+        }
+      },
+    };
+    await (
+      await startWave({ repositoryId: "r", n: 1, waves: 2 }, first)
+    ).finished;
     const saved = w.persisted.findLast((r) => r.state === "running")!;
     const read = w.deps.suggest;
     w.deps.suggest = async (signal) => ({ ...(await read(signal)), unchecked: 3 });
@@ -595,7 +880,9 @@ describe("a partial board", () => {
   });
 
   it("refuses to launch from a ranking whose links were not read, and records why", async () => {
-    const w = world({ coverage: { unread: "385 open tasks' links were not read, so a blocker may be among what was not read." } });
+    const w = world({
+      coverage: { unread: "385 open tasks' links were not read, so a blocker may be among what was not read." },
+    });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1, acceptUnchecked: true }, w.deps)).finished;
     expect(done.state).toBe("refused");
     expect(done.note).toMatch(/Nothing was launched: 385 open tasks' links were not read/);
@@ -611,7 +898,9 @@ describe("a partial board", () => {
     expect(refused.launched).toEqual([]);
 
     const allowed = world({ coverage: { unchecked: 1 }, scopes: { a: ["a"], b: ["b"], c: ["c"] } });
-    const yes = await (await startWave({ repositoryId: "r", n: 3, waves: 1, acceptUnchecked: true }, allowed.deps)).finished;
+    const yes = await (
+      await startWave({ repositoryId: "r", n: 3, waves: 1, acceptUnchecked: true }, allowed.deps)
+    ).finished;
     expect(yes.state).toBe("done");
     expect(allowed.launched).toEqual(["a", "b", "c"]);
     expect(yes.note).toMatch(/Ranked without a verification check on 1 task \(allowed/);
@@ -621,7 +910,10 @@ describe("a partial board", () => {
     const w = world({ candidates: [[task("a")], [task("b")]], scopes: { a: ["a"], b: ["b"] } });
     let calls = 0;
     const read = w.deps.suggest;
-    w.deps.suggest = async (signal) => ({ ...(await read(signal)), unread: ++calls > 1 ? "the board was only partly read." : "" });
+    w.deps.suggest = async (signal) => ({
+      ...(await read(signal)),
+      unread: ++calls > 1 ? "the board was only partly read." : "",
+    });
     const done = await (await startWave({ repositoryId: "r", n: 1, waves: 2 }, w.deps)).finished;
     expect(done.state).toBe("refused");
     expect(w.launched).toEqual(["a"]);
@@ -630,12 +922,22 @@ describe("a partial board", () => {
 });
 
 describe("adversarial: merge halting and main state", () => {
-  const conflict: MergeTeardownError = { code: "conflict", message: "conflicted", paths: ["f"], total: 1, rolled_back: true, rollback_error: null };
+  const conflict: MergeTeardownError = {
+    code: "conflict",
+    message: "conflicted",
+    paths: ["f"],
+    total: 1,
+    rolled_back: true,
+    rollback_error: null,
+  };
 
   it("adv: a mainState that rejects before a merge holds the member and merges nothing", async () => {
     const w = world({ candidates: [[task("a")]] });
     let calls = 0;
-    w.deps.mainState = async () => { if (calls++ >= 1) throw new Error("ipc down"); return { dirty: 0, operation: null }; };
+    w.deps.mainState = async () => {
+      if (calls++ >= 1) throw new Error("ipc down");
+      return { dirty: 0, operation: null };
+    };
     const done = await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps)).finished;
     expect(w.merged).toEqual([]);
     expect(done.members[0]!.phase).toBe("held");
@@ -644,7 +946,9 @@ describe("adversarial: merge halting and main state", () => {
 
   it("adv: a mainState that rejects at launch refuses the wave with nothing launched", async () => {
     const w = world();
-    w.deps.mainState = async () => { throw new Error("ipc down"); };
+    w.deps.mainState = async () => {
+      throw new Error("ipc down");
+    };
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("refused");
     expect(w.launched).toEqual([]);
@@ -652,14 +956,23 @@ describe("adversarial: merge halting and main state", () => {
 
   it("adv: a mainState that throws a non-Error value is still a refusal, not a crash", async () => {
     const w = world();
-    w.deps.mainState = async () => { throw { weird: true }; };
+    w.deps.mainState = async () => {
+      throw { weird: true };
+    };
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("refused");
     expect(w.launched).toEqual([]);
   });
 
   it("adv: dirty null or a malformed mainState reading is not free", async () => {
-    for (const bad of [{ dirty: null, operation: null }, { dirty: undefined, operation: null }, { dirty: NaN, operation: null }, { dirty: -1, operation: null }, {}, null] as unknown as MainState[]) {
+    for (const bad of [
+      { dirty: null, operation: null },
+      { dirty: undefined, operation: null },
+      { dirty: NaN, operation: null },
+      { dirty: -1, operation: null },
+      {},
+      null,
+    ] as unknown as MainState[]) {
       const w = world();
       w.deps.mainState = async () => bad;
       const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
@@ -670,7 +983,13 @@ describe("adversarial: merge halting and main state", () => {
 
   it("adv: two members conflicting in one batch produce one halt and exactly one merge attempt", async () => {
     let attempts = 0;
-    const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, mergeFailure: () => { attempts += 1; return conflict; } });
+    const w = world({
+      scopes: { a: ["a"], b: ["b"], c: ["c"] },
+      mergeFailure: () => {
+        attempts += 1;
+        return conflict;
+      },
+    });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 2 }, w.deps)).finished;
     expect(done.state).toBe("halted");
     expect(attempts).toBe(1);
@@ -682,8 +1001,16 @@ describe("adversarial: merge halting and main state", () => {
     // object: the raw rejection. The host said conflict; the wave must stop.
     const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] } });
     w.deps.merge = async ({ taskId }) => {
-      if (taskId === "b") throw { code: "conflict", message: "Merging b conflicted in 1 file(s)", total: 1, rolled_back: true, rollback_error: null };
-      w.merged.push(taskId); return { message: `Merged ${taskId}`, beforeOid: `t${w.merged.length - 1}`, afterOid: `t${w.merged.length}` };
+      if (taskId === "b")
+        throw {
+          code: "conflict",
+          message: "Merging b conflicted in 1 file(s)",
+          total: 1,
+          rolled_back: true,
+          rollback_error: null,
+        };
+      w.merged.push(taskId);
+      return { message: `Merged ${taskId}`, beforeOid: `t${w.merged.length - 1}`, afterOid: `t${w.merged.length}` };
     };
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
     expect(done.state, JSON.stringify(done.members.map((m) => [m.taskId, m.phase, m.detail]))).toBe("halted");
@@ -693,8 +1020,11 @@ describe("adversarial: merge halting and main state", () => {
   it("adv: a wave resumed while main is parked merges nothing", async () => {
     const first = world({ candidates: [[task("a"), task("b")]], scopes: { a: ["a"], b: ["b"] } });
     let reads = 0;
-    first.deps.mainState = async () => (reads++ === 0 ? { dirty: 0, operation: null } : { dirty: 0, operation: "squash merge" });
-    await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, first.deps)).finished;
+    first.deps.mainState = async () =>
+      reads++ === 0 ? { dirty: 0, operation: null } : { dirty: 0, operation: "squash merge" };
+    await (
+      await startWave({ repositoryId: "r", n: 2, waves: 1 }, first.deps)
+    ).finished;
     const ready = first.persisted.find((r) => r.members.some((m) => m.phase === "ready"));
     expect(ready).toBeTruthy();
     const second = world({ candidates: [[task("a"), task("b")]] });
@@ -706,8 +1036,31 @@ describe("adversarial: merge halting and main state", () => {
 
   it("adv: a wave resumed after a reload mid-merge does not merge the member behind the interrupted one", async () => {
     const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] } });
-    const member = (id: string, phase: WaveRecord["members"][number]["phase"]) => ({ taskId: id, title: `Task ${id}`, phase, runId: `run-${id}`, requestId: `req-${id}`, cwd: `/wt/${id}`, head: "h1", detail: "", startedAt: 1 });
-    const record: WaveRecord = { v: 1, id: "w", repositoryId: "r", n: 3, batchesLeft: 0, batch: 1, state: "running", members: [member("a", "merged"), member("b", "merging"), member("c", "ready")], attempted: ["a", "b", "c"], note: "", seq: 5, acceptUnchecked: false };
+    const member = (id: string, phase: WaveRecord["members"][number]["phase"]) => ({
+      taskId: id,
+      title: `Task ${id}`,
+      phase,
+      runId: `run-${id}`,
+      requestId: `req-${id}`,
+      cwd: `/wt/${id}`,
+      head: "h1",
+      detail: "",
+      startedAt: 1,
+    });
+    const record: WaveRecord = {
+      v: 1,
+      id: "w",
+      repositoryId: "r",
+      n: 3,
+      batchesLeft: 0,
+      batch: 1,
+      state: "running",
+      members: [member("a", "merged"), member("b", "merging"), member("c", "ready")],
+      attempted: ["a", "b", "c"],
+      note: "",
+      seq: 5,
+      acceptUnchecked: false,
+    };
     const done = await (await resumeWave(record, w.deps)).finished;
     expect(done.members[1]!.phase).toBe("held");
     // b's merge may have conflicted and been rolled back before the reload;
@@ -716,7 +1069,10 @@ describe("adversarial: merge halting and main state", () => {
   });
 
   it("adv: a cleanup-pending merge is a merge: the member is merged and re-verified", async () => {
-    const w = world({ candidates: [[task("a")]], mergeSaid: () => "Merged 1 commit from x into main; cleanup pending: locked." });
+    const w = world({
+      candidates: [[task("a")]],
+      mergeSaid: () => "Merged 1 commit from x into main; cleanup pending: locked.",
+    });
     const done = await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps)).finished;
     expect(phases(done)).toEqual({ a: "merged" });
     expect(w.verifies.filter((v) => v === "a").length).toBeGreaterThanOrEqual(2);
@@ -735,11 +1091,18 @@ describe("the gate after a merge", () => {
       { id: "a", post: { base: "t0", head: "t2" } },
       { id: "b", post: { base: "t1", head: "t2" } },
     ]);
-    expect(done.members.map((m) => [m.mergeBefore, m.mergeAfter])).toEqual([["t0", "t1"], ["t1", "t2"]]);
+    expect(done.members.map((m) => [m.mergeBefore, m.mergeAfter])).toEqual([
+      ["t0", "t1"],
+      ["t1", "t2"],
+    ]);
   });
 
   it("halts the wave when the second merge breaks a criterion of the first task", async () => {
-    const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] }, verdict: (id, _call, post) => (id === "a" && post?.head === "t2" ? { state: "failed", stale: false, head: post.head } : passed()) });
+    const w = world({
+      scopes: { a: ["a"], b: ["b"], c: ["c"] },
+      verdict: (id, _call, post) =>
+        id === "a" && post?.head === "t2" ? { state: "failed", stale: false, head: post.head } : passed(),
+    });
     const done = await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("halted");
     expect(w.merged).toEqual(["a", "b"]);
@@ -749,14 +1112,20 @@ describe("the gate after a merge", () => {
   });
 
   it("does not take an older verdict for the merged checkout's tip", async () => {
-    const w = world({ candidates: [[task("a")]], verdict: (_id, _call, post) => (post ? { state: "passed", stale: false, head: "an-older-tip" } : passed()) });
+    const w = world({
+      candidates: [[task("a")]],
+      verdict: (_id, _call, post) => (post ? { state: "passed", stale: false, head: "an-older-tip" } : passed()),
+    });
     const done = await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("halted");
     expect(done.note).toMatch(/was not a verdict for the merged checkout's tip/);
   });
 
   it("fails closed when the merge did not say where it landed: held, halted, never verified", async () => {
-    const w = world({ scopes: { a: ["a"], b: ["b"] }, mergeRead: (_id, _n, said) => ({ message: said, beforeOid: "t0", afterOid: null }) });
+    const w = world({
+      scopes: { a: ["a"], b: ["b"] },
+      mergeRead: (_id, _n, said) => ({ message: said, beforeOid: "t0", afterOid: null }),
+    });
     const done = await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)).finished;
     expect(done.state).toBe("halted");
     expect(w.merged).toEqual(["a"]);
@@ -766,7 +1135,11 @@ describe("the gate after a merge", () => {
   });
 
   it("holds a member whose worktree was removed by hand and carries on with the rest", async () => {
-    const w = world({ scopes: { a: ["a"], b: ["b"] }, mergeError: (id) => (id === "a" ? "/wt/a is no longer a worktree of /repo. It may already have been merged or removed." : null) });
+    const w = world({
+      scopes: { a: ["a"], b: ["b"] },
+      mergeError: (id) =>
+        id === "a" ? "/wt/a is no longer a worktree of /repo. It may already have been merged or removed." : null,
+    });
     const done = await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)).finished;
     expect(phases(done)).toEqual({ a: "held", b: "merged" });
     expect(done.members[0]!.detail).toMatch(/no longer a worktree/);
@@ -774,12 +1147,18 @@ describe("the gate after a merge", () => {
 
   it("never writes a member as merged without having written it as verifying_merge, with where it landed, first", async () => {
     const w = world({ scopes: { a: ["a"], b: ["b"], c: ["c"] } });
-    await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
+    await (
+      await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)
+    ).finished;
     const before = new Map<string, string>();
     for (const record of w.persisted) {
       for (const m of record.members) {
-        if (m.phase === "merged" && before.get(m.taskId) !== "merged") expect(before.get(m.taskId), m.taskId).toBe("verifying_merge");
-        if (m.phase === "verifying_merge") { expect(m.mergeBefore).toBeTruthy(); expect(m.mergeAfter).toBeTruthy(); }
+        if (m.phase === "merged" && before.get(m.taskId) !== "merged")
+          expect(before.get(m.taskId), m.taskId).toBe("verifying_merge");
+        if (m.phase === "verifying_merge") {
+          expect(m.mergeBefore).toBeTruthy();
+          expect(m.mergeAfter).toBeTruthy();
+        }
         before.set(m.taskId, m.phase);
       }
     }
@@ -789,8 +1168,19 @@ describe("the gate after a merge", () => {
   it("a restart between the merge and its re-verify resumes in verifying_merge and runs the gate, without merging again", async () => {
     const w = world({ candidates: [[task("a")]] });
     let crashed = false;
-    const first = { ...w.deps, persist: async (record: WaveRecord) => { await w.deps.persist(record); if (record.members.some((m) => m.phase === "verifying_merge") && !crashed) { crashed = true; throw new Error("process died"); } } };
-    await (await startWave({ repositoryId: "r", n: 1, waves: 1 }, first)).finished;
+    const first = {
+      ...w.deps,
+      persist: async (record: WaveRecord) => {
+        await w.deps.persist(record);
+        if (record.members.some((m) => m.phase === "verifying_merge") && !crashed) {
+          crashed = true;
+          throw new Error("process died");
+        }
+      },
+    };
+    await (
+      await startWave({ repositoryId: "r", n: 1, waves: 1 }, first)
+    ).finished;
     const saved = w.persisted.findLast((r) => r.state === "running")!;
     expect(saved.members[0]!.phase).toBe("verifying_merge");
     expect(w.posts).toEqual([]);
@@ -803,8 +1193,31 @@ describe("the gate after a merge", () => {
 
   it("a resume in verifying_merge whose before-oid is missing halts with a reason and never calls it verified", async () => {
     const w = world({ candidates: [[task("a")]] });
-    const member = { taskId: "a", title: "Task a", phase: "verifying_merge" as const, runId: "run-a", requestId: "req-a", cwd: "/wt/a", head: "h1", detail: "Merged a", startedAt: 1, mergeAfter: "t1" };
-    const record: WaveRecord = { v: 1, id: "w", repositoryId: "r", n: 1, batchesLeft: 0, batch: 1, state: "running", members: [member], attempted: ["a"], note: "", seq: 5 };
+    const member = {
+      taskId: "a",
+      title: "Task a",
+      phase: "verifying_merge" as const,
+      runId: "run-a",
+      requestId: "req-a",
+      cwd: "/wt/a",
+      head: "h1",
+      detail: "Merged a",
+      startedAt: 1,
+      mergeAfter: "t1",
+    };
+    const record: WaveRecord = {
+      v: 1,
+      id: "w",
+      repositoryId: "r",
+      n: 1,
+      batchesLeft: 0,
+      batch: 1,
+      state: "running",
+      members: [member],
+      attempted: ["a"],
+      note: "",
+      seq: 5,
+    };
     const done = await (await resumeWave(record, w.deps)).finished;
     expect(done.state).toBe("halted");
     expect(phases(done)).toEqual({ a: "held" });
@@ -818,10 +1231,26 @@ describe("verifying members together", () => {
     vi.useFakeTimers();
     try {
       const T = 60_000;
-      const w = world({ candidates: [[task("a"), task("b"), task("c"), task("d")]], scopes: { a: ["a"], b: ["b"], c: ["c"], d: ["d"] } });
-      const finishedAt = new Map<string, number>(), mergedAt = new Map<string, number>(), verifying: string[] = [];
+      const w = world({
+        candidates: [[task("a"), task("b"), task("c"), task("d")]],
+        scopes: { a: ["a"], b: ["b"], c: ["c"], d: ["d"] },
+      });
+      const finishedAt = new Map<string, number>(),
+        mergedAt = new Map<string, number>(),
+        verifying: string[] = [];
       const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-      w.deps.sleep = (ms, signal) => new Promise<void>((resolve) => { const timer = setTimeout(resolve, ms); signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true }); });
+      w.deps.sleep = (ms, signal) =>
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, ms);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
       w.deps.pollMs = 1_000;
       // Task a is quick; the others take T. Only the first verification takes time: the gate after a merge answers at once.
       w.deps.verify = async (id, _signal, post) => {
@@ -832,11 +1261,16 @@ describe("verifying members together", () => {
         return passed();
       };
       const merge = w.deps.merge;
-      w.deps.merge = async (target) => { mergedAt.set(target.taskId, Date.now()); return merge(target); };
+      w.deps.merge = async (target) => {
+        mergedAt.set(target.taskId, Date.now());
+        return merge(target);
+      };
       const start = Date.now();
       const runner = await startWave({ repositoryId: "r", n: 4, waves: 1 }, w.deps);
       let end = 0;
-      void runner.finished.then(() => { end = Date.now(); });
+      void runner.finished.then(() => {
+        end = Date.now();
+      });
       await vi.advanceTimersByTimeAsync(5 * T);
       expect(runner.record().state).toBe("done");
       expect(w.merged).toHaveLength(4);
@@ -846,13 +1280,17 @@ describe("verifying members together", () => {
       expect(end - start).toBeLessThan(3 * T);
       // a merged while b, c and d were still verifying.
       expect(mergedAt.get("a")!).toBeLessThan(finishedAt.get("b")!);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("persists verifying, so a reload finds the members mid-verification", async () => {
     const w = world({ candidates: [[task("a"), task("b")]], scopes: { a: ["a"], b: ["b"] } });
     expect(w.persisted.length).toBe(0);
-    await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)).finished;
+    await (
+      await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)
+    ).finished;
     const mid = w.persisted.find((r) => r.members.length === 2 && r.members.every((m) => m.phase === "verifying"));
     expect(mid).toBeTruthy();
     // Resumed from there, the verifications are started again and the wave finishes.
@@ -864,10 +1302,19 @@ describe("verifying members together", () => {
 
   it("writes the record one write at a time, though verifications settle together", async () => {
     const w = world({ candidates: [[task("a"), task("b"), task("c")]], scopes: { a: ["a"], b: ["b"], c: ["c"] } });
-    let writing = 0, overlapped = false;
+    let writing = 0,
+      overlapped = false;
     const persist = w.deps.persist;
-    w.deps.persist = async (record) => { writing += 1; if (writing > 1) overlapped = true; await new Promise((resolve) => setTimeout(resolve, 0)); await persist(record); writing -= 1; };
-    await (await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)).finished;
+    w.deps.persist = async (record) => {
+      writing += 1;
+      if (writing > 1) overlapped = true;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await persist(record);
+      writing -= 1;
+    };
+    await (
+      await startWave({ repositoryId: "r", n: 3, waves: 1 }, w.deps)
+    ).finished;
     expect(overlapped).toBe(false);
   });
 });
@@ -876,10 +1323,16 @@ describe("stopping", () => {
   it("says it is stopping while a merge is in flight, and the merge is not cut off", async () => {
     const w = world({ candidates: [[task("a")]] });
     let release!: () => void;
-    const held = new Promise<void>((resolve) => { release = resolve; });
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     let inMerge = false;
     const merge = w.deps.merge;
-    w.deps.merge = async (target) => { inMerge = true; await held; return merge(target); };
+    w.deps.merge = async (target) => {
+      inMerge = true;
+      await held;
+      return merge(target);
+    };
     const runner = await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps);
     while (!inMerge) await new Promise((resolve) => setTimeout(resolve, 0));
     expect(runner.stopping()).toBe(false);
@@ -895,7 +1348,11 @@ describe("stopping", () => {
     const w = world({ candidates: [[task("a")]] });
     let inGate = false;
     const verify = w.deps.verify;
-    w.deps.verify = (id, signal, post) => { if (!post) return verify(id, signal, post); inGate = true; return untilAborted(signal); };
+    w.deps.verify = (id, signal, post) => {
+      if (!post) return verify(id, signal, post);
+      inGate = true;
+      return untilAborted(signal);
+    };
     const runner = await startWave({ repositoryId: "r", n: 1, waves: 1 }, w.deps);
     while (!inGate) await new Promise((resolve) => setTimeout(resolve, 0));
     await runner.cancel();
@@ -918,7 +1375,10 @@ describe("a scope entry that cannot be read overlaps everything", () => {
   });
 
   it("runs a task alone when one of its scope entries cannot be read, rather than dropping the entry", () => {
-    const scopes = new Map([["a", ["src/a.ts", ""]], ["b", ["docs/b.md"]]]);
+    const scopes = new Map([
+      ["a", ["src/a.ts", ""]],
+      ["b", ["docs/b.md"]],
+    ]);
     expect(planBatch([task("a"), task("b")], scopes, 2, new Set(), ci).chosen.map((c) => c.id)).toEqual(["a"]);
     expect(planBatch([task("b"), task("a")], scopes, 2, new Set(), ci).chosen.map((c) => c.id)).toEqual(["b"]);
   });
@@ -930,9 +1390,16 @@ describe("file scopes follow the filesystem's case rules", () => {
     expect(scopesOverlap(["src/A.ts"], ["src/a.ts"], { caseInsensitive: false })).toBe(false);
     expect(scopesOverlap(["Src"], ["src/x.ts"], { caseInsensitive: true })).toBe(true);
     expect(scopesOverlap(["Src"], ["src/x.ts"], { caseInsensitive: false })).toBe(false);
-    const scopes = new Map([["a", ["src/A.ts"]], ["b", ["src/a.ts"]]]);
-    expect(planBatch([task("a"), task("b")], scopes, 2, new Set(), { caseInsensitive: true }).chosen.map((c) => c.id)).toEqual(["a"]);
-    expect(planBatch([task("a"), task("b")], scopes, 2, new Set(), { caseInsensitive: false }).chosen.map((c) => c.id)).toEqual(["a", "b"]);
+    const scopes = new Map([
+      ["a", ["src/A.ts"]],
+      ["b", ["src/a.ts"]],
+    ]);
+    expect(
+      planBatch([task("a"), task("b")], scopes, 2, new Set(), { caseInsensitive: true }).chosen.map((c) => c.id),
+    ).toEqual(["a"]);
+    expect(
+      planBatch([task("a"), task("b")], scopes, 2, new Set(), { caseInsensitive: false }).chosen.map((c) => c.id),
+    ).toEqual(["a", "b"]);
   });
 });
 
@@ -969,7 +1436,10 @@ describe("DAG readiness ordering", () => {
 
   it("skips blocked or unreadable candidates before scope claiming and admits unblocked work behind them", () => {
     // `a` is blocked and has an unknown scope; skipping it before scope matching lets `b` and `c` run together.
-    const scopes = new Map([["b", ["src/b.ts"]], ["c", ["src/c.ts"]]]);
+    const scopes = new Map([
+      ["b", ["src/b.ts"]],
+      ["c", ["src/c.ts"]],
+    ]);
     const readiness = new Map([
       ["a", blockedBy("a", "dep-1", "Finish API")],
       ["b", ready("b")],
@@ -995,10 +1465,7 @@ describe("DAG readiness ordering", () => {
 
   it("defers a blocked dependent to batch 2 until its blocker finishes merging in batch 1", async () => {
     const w = world({
-      candidates: [
-        [task("dependent"), task("blocker")],
-        [task("dependent")],
-      ],
+      candidates: [[task("dependent"), task("blocker")], [task("dependent")]],
       scopes: { dependent: ["src/dep.ts"], blocker: ["src/blocker.ts"] },
     });
     w.deps.readiness = async (ids) => {

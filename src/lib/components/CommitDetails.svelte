@@ -125,11 +125,7 @@
   // the commit list uses for its highlight (graph/currentCommit.ts), so the
   // panes cannot describe different commits.
   let currentCommitId = $derived(
-    resolveCurrentCommitId(
-      $repoStore.selectedCommitId,
-      $graphStore.selectedCommit?.id ?? null,
-      $graphStore.rows,
-    ),
+    resolveCurrentCommitId($repoStore.selectedCommitId, $graphStore.selectedCommit?.id ?? null, $graphStore.rows),
   );
   let selectedCommit = $derived(
     currentCommitId === null
@@ -144,48 +140,33 @@
   // reset or amend orphaned it). Its row is a stand-in carrying only the id
   // and the reflog's message, so author, date and subject come from the
   // details read, never from the stand-in's empty fields.
-  let offGraph = $derived(
-    selectedCommit !== null && !$graphStore.rows.some((r) => r.id === selectedCommit.id),
-  );
+  let offGraph = $derived(selectedCommit !== null && !$graphStore.rows.some((r) => r.id === selectedCommit.id));
   // Where Graph's Suspects list ranked this commit, whichever list it was
   // selected from: the verdict travels with the commit, not with the list.
   let suspect = $derived(
     selectedCommit ? (suspectMarks($suspectsQuery, $currentRepoPath).get(selectedCommit.id) ?? null) : null,
   );
-  let filterActive = $derived(
-    $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
-  );
+  let filterActive = $derived($filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch));
   // What the list that selected this commit calls it (a reflog selector), for
   // the branch-here and reset-here prompts.
   let actionLabel = $derived(labelFor($historySelectionLabel, selectedCommit?.id));
   let readDetails = $derived(details !== null && details.id === selectedCommit?.id ? details : null);
-  let headerSummary = $derived(
-    offGraph && readDetails ? readDetails.summary : (selectedCommit?.summary ?? ""),
-  );
-  let headerAuthor = $derived(
-    offGraph ? (readDetails?.author_name ?? "") : (selectedCommit?.author_name ?? ""),
-  );
-  let headerAuthorEmail = $derived(
-    offGraph ? (readDetails?.author_email ?? "") : (selectedCommit?.author_email ?? ""),
-  );
+  let headerSummary = $derived(offGraph && readDetails ? readDetails.summary : (selectedCommit?.summary ?? ""));
+  let headerAuthor = $derived(offGraph ? (readDetails?.author_name ?? "") : (selectedCommit?.author_name ?? ""));
+  let headerAuthorEmail = $derived(offGraph ? (readDetails?.author_email ?? "") : (selectedCommit?.author_email ?? ""));
 
   // The store's read status describes ITS selected commit; it only speaks for
   // the commit on screen when they are the same one. Anything else is "not
   // read yet", which renders as loading, never as an empty commit.
   let detailsStatus = $derived(
-    $graphStore.selectedCommit?.id === currentCommitId
-      ? $graphStore.selectedCommitDetailsStatus
-      : "idle",
+    $graphStore.selectedCommit?.id === currentCommitId ? $graphStore.selectedCommitDetailsStatus : "idle",
   );
-  let detailsError = $derived(
-    detailsStatus === "error" ? $graphStore.selectedCommitDetailsError : null,
-  );
+  let detailsError = $derived(detailsStatus === "error" ? $graphStore.selectedCommitDetailsError : null);
   // The preview pane's own states, in the order they win: a read in flight (or
   // not started: `selectedDiff` is null until the first read lands), a failed
   // read, then the text. An empty string is a diff that was read and is empty.
   let diffLoading = $derived(
-    $repoStore.selectedDiffPending ||
-      ($repoStore.selectedDiff === null && !$repoStore.selectedDiffError),
+    $repoStore.selectedDiffPending || ($repoStore.selectedDiff === null && !$repoStore.selectedDiffError),
   );
   let diffError = $derived($repoStore.selectedDiffError);
   /** Headline, then the reason, as one line. A space written between block tags is trimmed, so it is joined here. */
@@ -195,9 +176,7 @@
   let detailsFailure = $derived(
     detailsStatus === "error" ? describeFailure({ verb: "load", object: "commit details" }, detailsError) : null,
   );
-  let diffFailure = $derived(
-    diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null,
-  );
+  let diffFailure = $derived(diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null);
 
   /**
    * "Find suspects since this commit": the commit on screen becomes the last
@@ -434,7 +413,10 @@
           {#if copiedSha}
             <Check size={11} class="text-ok" />
           {:else}
-            <Copy size={10} class="text-textMuted opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 transition-opacity" />
+            <Copy
+              size={10}
+              class="text-textMuted opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 transition-opacity"
+            />
           {/if}
         </button>
 
@@ -452,7 +434,8 @@
               title={filtered
                 ? "The loaded graph does not draw this commit: the commit filter or the page size leaves it out. It stays selected because it was chosen from HEAD's moves or Suspects."
                 : "The loaded graph does not draw this commit. It was selected from HEAD's moves (the reflog); a reset or amend may have left it reachable only from there, or the page size leaves it out."}
-            >{filtered ? "Not in the loaded graph" : "Not in the graph"}</span>
+              >{filtered ? "Not in the loaded graph" : "Not in the graph"}</span
+            >
           {/if}
           {#if suspect}
             <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}>suspect #{suspect.rank}</span>
@@ -474,8 +457,19 @@
         </div>
       </div>
       <div class="flex items-center gap-4 text-meta text-textMuted shrink-0">
-        <span class="flex items-center gap-1.5 select-text"><AuthorAvatar name={headerAuthor} email={headerAuthorEmail} class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-micro font-semibold text-white" ariaHidden /> {headerAuthor || "—"}</span>
-        <span class="flex items-center gap-1.5 select-text"><Calendar size={13} /> {details?.author_date || (offGraph ? "—" : formatDate(selectedCommit.timestamp))}</span>
+        <span class="flex items-center gap-1.5 select-text"
+          ><AuthorAvatar
+            name={headerAuthor}
+            email={headerAuthorEmail}
+            class="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-micro font-semibold text-white"
+            ariaHidden
+          />
+          {headerAuthor || "—"}</span
+        >
+        <span class="flex items-center gap-1.5 select-text"
+          ><Calendar size={13} />
+          {details?.author_date || (offGraph ? "—" : formatDate(selectedCommit.timestamp))}</span
+        >
         <span class="flex items-center gap-1 {sig.ok ? 'text-ok' : 'text-textMuted'}">
           {#if sig.ok}
             <ShieldCheck size={13} />
@@ -520,18 +514,30 @@
     {#if suspect}
       <!-- The Suspects verdict on this commit, under whichever list selected it.
            Told apart from the header by its tint, not by a rule. -->
-      <div class="flex items-center gap-2 bg-danger/5 px-4 py-1 text-micro text-textSecondary min-w-0" aria-label="Suspect verdict">
+      <div
+        class="flex items-center gap-2 bg-danger/5 px-4 py-1 text-micro text-textSecondary min-w-0"
+        aria-label="Suspect verdict"
+      >
         <span
           class="gp-chip shrink-0"
           data-tone={evidenceTone(suspect.suspect.evidence)}
-          title={evidenceTitle(suspect.suspect.evidence)}
-        >{evidenceLabel(suspect.suspect.evidence)}</span>
-        <span class="shrink-0 font-mono tabular-nums text-textMuted" title="Call edges from the symptom to the nearest symbol this commit touched.">
+          title={evidenceTitle(suspect.suspect.evidence)}>{evidenceLabel(suspect.suspect.evidence)}</span
+        >
+        <span
+          class="shrink-0 font-mono tabular-nums text-textMuted"
+          title="Call edges from the symptom to the nearest symbol this commit touched."
+        >
           {hopsLabel(suspect.suspect.nearest_distance)}
         </span>
         {#if suspect.suspect.touched.length > 0}
-          <span class="min-w-0 truncate font-mono" title={suspect.suspect.touched.map((t) => t.qualified_name).join("\n")}>
-            touched {suspect.suspect.touched.slice(0, 3).map((t) => t.qualified_name).join(", ")}{suspect.suspect.touched.length > 3 ? ` +${suspect.suspect.touched.length - 3} more` : ""}
+          <span
+            class="min-w-0 truncate font-mono"
+            title={suspect.suspect.touched.map((t) => t.qualified_name).join("\n")}
+          >
+            touched {suspect.suspect.touched
+              .slice(0, 3)
+              .map((t) => t.qualified_name)
+              .join(", ")}{suspect.suspect.touched.length > 3 ? ` +${suspect.suspect.touched.length - 3} more` : ""}
           </span>
         {/if}
       </div>
@@ -572,7 +578,7 @@
             disabled={isExplaining || !aiReady || !currentCommitId}
             title={aiReady
               ? `Explain this commit with ${aiTarget}`
-              : ($aiReadiness.reason || "No model is available to explain this commit.")}
+              : $aiReadiness.reason || "No model is available to explain this commit."}
             class="gp-btn"
             data-size="sm"
           >

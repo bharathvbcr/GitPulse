@@ -14,10 +14,7 @@ import {
 import PolicyActivity from "./PolicyActivity.svelte";
 import { policyActivityVisible } from "../harness/policyPresentation";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "PolicyActivity.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "PolicyActivity.svelte"), "utf8");
 
 const harness = (over: Partial<HarnessStatus>): HarnessStatus =>
   ({ available: true, error: "", error_code: "", ...over }) as HarnessStatus;
@@ -76,7 +73,9 @@ describe("PolicyActivity grant ledger", () => {
 
   it("renders grant IPC failures instead of hiding the authority section", () => {
     expect(source).toContain("let grantsLoadError = $state<string | null>(null);");
-    expect(source).toContain('grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));');
+    expect(source).toContain(
+      'grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));',
+    );
     expect(source).toContain("{#if grantsLoadError}");
     expect(source).toContain("The last verified snapshot remains below.");
   });
@@ -101,15 +100,10 @@ describe("PolicyActivity grant ledger", () => {
     vi.useFakeTimers();
     try {
       const refreshed: string[] = [];
-      const timer = createRepositoryRefreshTimer(
-        10_000,
-        (repo) => refreshed.push(repo),
-        {
-          setInterval: (callback, delay) => globalThis.setInterval(callback, delay),
-          clearInterval: (handle) =>
-            globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>),
-        },
-      );
+      const timer = createRepositoryRefreshTimer(10_000, (repo) => refreshed.push(repo), {
+        setInterval: (callback, delay) => globalThis.setInterval(callback, delay),
+        clearInterval: (handle) => globalThis.clearInterval(handle as ReturnType<typeof globalThis.setInterval>),
+      });
       timer.update("/repo");
 
       // RepoStore can publish the same active path every ~6s while status is
@@ -143,9 +137,7 @@ describe("PolicyActivity grant ledger", () => {
   it("rejects a stale A grant response after switching to B", () => {
     expect(source).toContain("const grantRequests = beginGeneration();");
     expect(source).toContain("const generation = grantRequests.next();");
-    expect(source).toContain(
-      "if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;",
-    );
+    expect(source).toContain("if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;");
     const refresh = source.slice(
       source.indexOf("async function refreshGrants"),
       source.indexOf("$effect", source.indexOf("async function refreshGrants")),
@@ -224,8 +216,7 @@ describe("PolicyActivity journal", () => {
   });
 
   it("offers adoption whenever the history reports an error, without reading which", () => {
-    const ledger = (error: string) =>
-      ledgerStatus({ recording: false, path: "", dropped: 0, error, error_code: "x" });
+    const ledger = (error: string) => ledgerStatus({ recording: false, path: "", dropped: 0, error, error_code: "x" });
     expect(adoptionOffered(null, null)).toBe(false);
     expect(adoptionOffered(ledger(""), { error: "" })).toBe(false);
     expect(adoptionOffered(ledger("the ledger could not be opened"), null)).toBe(true);

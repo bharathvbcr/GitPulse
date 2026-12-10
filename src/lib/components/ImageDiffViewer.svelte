@@ -52,9 +52,7 @@
   let opacity = $state(50);
   let localCanvas = $state<ImageDiffCanvas | null>(null);
 
-  const activeCanvas = $derived<ImageDiffCanvas>(
-    canvas ?? localCanvas ?? ($themeStore === "dark" ? "dark" : "light"),
-  );
+  const activeCanvas = $derived<ImageDiffCanvas>(canvas ?? localCanvas ?? ($themeStore === "dark" ? "dark" : "light"));
   const stageSurfaceAttr = $derived(
     activeCanvas === "grid" ? ($themeStore === "dark" ? "dark-grid" : "grid") : activeCanvas,
   );
@@ -77,7 +75,11 @@
       <span class="font-medium text-textPrimary truncate">{filePath}</span>
     </div>
     <div class="flex items-center gap-2 shrink-0">
-      <div class="flex items-center rounded-full border border-edge bg-surface p-0.5 gap-0.5" role="group" aria-label="Image canvas surface">
+      <div
+        class="flex items-center rounded-full border border-edge bg-surface p-0.5 gap-0.5"
+        role="group"
+        aria-label="Image canvas surface"
+      >
         <button
           type="button"
           onclick={() => selectCanvas("light")}
@@ -121,22 +123,22 @@
           onclick={() => (mode = "2up")}
           aria-pressed={mode === "2up"}
           data-active={mode === "2up" ? "true" : "false"}
-          class="gp-seg-btn"
-        >2-up</button>
+          class="gp-seg-btn">2-up</button
+        >
         <button
           type="button"
           onclick={() => (mode = "swipe")}
           aria-pressed={mode === "swipe"}
           data-active={mode === "swipe" ? "true" : "false"}
-          class="gp-seg-btn"
-        >Swipe</button>
+          class="gp-seg-btn">Swipe</button
+        >
         <button
           type="button"
           onclick={() => (mode = "onion")}
           aria-pressed={mode === "onion"}
           data-active={mode === "onion" ? "true" : "false"}
-          class="gp-seg-btn"
-        >Onion skin</button>
+          class="gp-seg-btn">Onion skin</button
+        >
       </div>
     </div>
   </div>
@@ -210,11 +212,19 @@
           data-image-canvas={stageSurfaceAttr}
         >
           {#if newSrc}
-            <img src={newSrc} alt={`After version of ${filePath}`} class="absolute inset-0 w-full h-full object-contain" />
+            <img
+              src={newSrc}
+              alt={`After version of ${filePath}`}
+              class="absolute inset-0 w-full h-full object-contain"
+            />
           {/if}
           <div class="absolute inset-0 overflow-hidden" style="width: {swipePosition}%;">
             {#if oldSrc}
-              <img src={oldSrc} alt={`Before version of ${filePath}`} class="absolute inset-0 w-80 h-80 object-contain" />
+              <img
+                src={oldSrc}
+                alt={`Before version of ${filePath}`}
+                class="absolute inset-0 w-80 h-80 object-contain"
+              />
             {/if}
             <span class="absolute inset-y-0 right-0 w-0.5 bg-accent" aria-hidden="true"></span>
           </div>
@@ -236,10 +246,19 @@
           data-image-canvas={stageSurfaceAttr}
         >
           {#if oldSrc}
-            <img src={oldSrc} alt={`Before version of ${filePath}`} class="absolute inset-0 w-full h-full object-contain" />
+            <img
+              src={oldSrc}
+              alt={`Before version of ${filePath}`}
+              class="absolute inset-0 w-full h-full object-contain"
+            />
           {/if}
           {#if newSrc}
-            <img src={newSrc} alt={`After version of ${filePath}`} class="absolute inset-0 w-full h-full object-contain" style="opacity: {opacity / 100};" />
+            <img
+              src={newSrc}
+              alt={`After version of ${filePath}`}
+              class="absolute inset-0 w-full h-full object-contain"
+              style="opacity: {opacity / 100};"
+            />
           {/if}
         </div>
         {@render absentNotes()}

@@ -11,8 +11,7 @@ function harness(over: Partial<CommitHoverDeps> = {}) {
     (_repo: string, id: string) => new Promise<string>((resolve, reject) => bodies.set(id, { resolve, reject })),
   );
   const readNote = vi.fn(
-    (_repo: string, id: string) =>
-      new Promise<string | null>((resolve, reject) => notes.set(id, { resolve, reject })),
+    (_repo: string, id: string) => new Promise<string | null>((resolve, reject) => notes.set(id, { resolve, reject })),
   );
   const hover = createCommitHover({
     readBody,

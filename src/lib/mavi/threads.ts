@@ -91,7 +91,8 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         target: r.target,
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        conversationId:
+          typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
@@ -118,7 +119,11 @@ export function writeThreadRecords(storage: StorageLike | null, records: readonl
 
 /** A short title from the first message. */
 export function titleFrom(text: string): string {
-  const line = text.split("\n").map((l) => l.trim()).find(Boolean) ?? "";
+  const line =
+    text
+      .split("\n")
+      .map((l) => l.trim())
+      .find(Boolean) ?? "";
   const clean = line.replace(/\s+/g, " ");
   return clean.length > 64 ? `${clean.slice(0, 63)}…` : clean || "Untitled thread";
 }
@@ -134,14 +139,7 @@ export function targetLabel(target: MaviTarget): string {
  * the order is the order a person should attend to them.
  */
 export type ThreadStatus =
-  | "needs_you"
-  | "working"
-  | "failed"
-  | "review"
-  | "done"
-  | "idle"
-  | "background"
-  | "not_running";
+  "needs_you" | "working" | "failed" | "review" | "done" | "idle" | "background" | "not_running";
 
 export const STATUS_PRIORITY: readonly ThreadStatus[] = [
   "needs_you",
@@ -167,8 +165,10 @@ export const STATUS_LABEL: Record<ThreadStatus, string> = {
 
 export function threadStatus(
   record: Pick<ThreadRecord, "seenAt">,
-  summary: Pick<MaviSummary, "phase" | "last_activity_ms" | "background_tasks" | "exit_ok"> &
-    Partial<Pick<MaviSummary, "last_turn">> | null,
+  summary:
+    | (Pick<MaviSummary, "phase" | "last_activity_ms" | "background_tasks" | "exit_ok"> &
+        Partial<Pick<MaviSummary, "last_turn">>)
+    | null,
   state: Pick<ThreadState, "items"> | null,
   open: boolean,
 ): ThreadStatus {

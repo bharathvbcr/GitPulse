@@ -53,7 +53,11 @@ describe("resolveMarkdownLink", () => {
   });
 
   it("resolves relative paths against the note's folder, and /paths against the repository", () => {
-    expect(resolveMarkdownLink("setup.md", note)).toEqual({ kind: "file", path: "docs/guide/setup.md", fragment: null });
+    expect(resolveMarkdownLink("setup.md", note)).toEqual({
+      kind: "file",
+      path: "docs/guide/setup.md",
+      fragment: null,
+    });
     expect(resolveMarkdownLink("./setup.md#install", note)).toEqual({
       kind: "file",
       path: "docs/guide/setup.md",
@@ -66,7 +70,11 @@ describe("resolveMarkdownLink", () => {
       path: "docs/guide/Wiki Link.md",
       fragment: null,
     });
-    expect(resolveMarkdownLink("a.md?plain=1#L3", note)).toEqual({ kind: "file", path: "docs/guide/a.md", fragment: "L3" });
+    expect(resolveMarkdownLink("a.md?plain=1#L3", note)).toEqual({
+      kind: "file",
+      path: "docs/guide/a.md",
+      fragment: "L3",
+    });
     const atRoot = { repoPath: "/work/repo", path: "README.md" };
     expect(resolveMarkdownLink("docs/a.md", atRoot)).toEqual({ kind: "file", path: "docs/a.md", fragment: null });
   });
@@ -155,7 +163,15 @@ describe("handleMarkdownClick", () => {
     handleMarkdownClick(event(element(relative, ["img[data-withheld-src]"])), context());
     expect(relative.src).toBe("https://cdn.example/p.png");
 
-    for (const bad of ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", "", "http://plain.example/p.png", "https://", "///x"]) {
+    for (const bad of [
+      "javascript:alert(1)",
+      "data:text/html,x",
+      "file:///etc/passwd",
+      "",
+      "http://plain.example/p.png",
+      "https://",
+      "///x",
+    ]) {
       const held = { src: "#", "data-withheld-src": bad };
       handleMarkdownClick(event(element(held, ["img[data-withheld-src]"])), context());
       expect(held.src, bad).toBe("#");

@@ -53,11 +53,7 @@ export interface KeyEventLike {
   shiftKey: boolean;
 }
 
-export type KeyMatchResult =
-  | { kind: "action"; action: string }
-  | { kind: "terminal" }
-  | { kind: "unbound" }
-  | null;
+export type KeyMatchResult = { kind: "action"; action: string } | { kind: "terminal" } | { kind: "unbound" } | null;
 
 export interface KeybindingConflict {
   scope: string;
@@ -86,21 +82,76 @@ export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
   { id: "terminal.dock", label: "Toggle Terminal dock", scope: "global", description: "Show or hide terminal dock" },
   { id: "agent.next", label: "Next agent", scope: "global", description: "Cycle to next agent session" },
   { id: "agent.prev", label: "Previous agent", scope: "global", description: "Cycle to previous agent session" },
-  { id: "agent.next_urgent", label: "Next urgent agent", scope: "global", description: "Jump to next agent needing input" },
+  {
+    id: "agent.next_urgent",
+    label: "Next urgent agent",
+    scope: "global",
+    description: "Jump to next agent needing input",
+  },
   { id: "agents.open", label: "Open Agents", scope: "global", description: "Open Agents surface" },
   { id: "fleet.open", label: "Open Fleet", scope: "global", description: "Open Fleet surface" },
-  { id: "focus.toggle", label: "Toggle Agent Focus", scope: "global", description: "Hide secondary views and focus Work + Mavi + Dock" },
-  { id: "mavi.approve", label: "Approve Mavi request", scope: "global", description: "Approve active Mavi permission prompt (⌘Enter)" },
-  { id: "mavi.deny", label: "Deny Mavi request", scope: "global", description: "Deny active Mavi permission prompt (⌘⌫)" },
-  { id: "mavi.next_waiting", label: "Next waiting Mavi thread", scope: "global", description: "Jump to next Mavi thread awaiting input (]w)" },
-  { id: "mavi.prev_waiting", label: "Previous waiting Mavi thread", scope: "global", description: "Jump to previous Mavi thread awaiting input ([w)" },
-  { id: "worktree.next_review", label: "Next worktree review", scope: "global", description: "Step to next worktree in review stepper (]l)" },
-  { id: "worktree.prev_review", label: "Previous worktree review", scope: "global", description: "Step to previous worktree in review stepper ([l)" },
+  {
+    id: "focus.toggle",
+    label: "Toggle Agent Focus",
+    scope: "global",
+    description: "Hide secondary views and focus Work + Mavi + Dock",
+  },
+  {
+    id: "mavi.approve",
+    label: "Approve Mavi request",
+    scope: "global",
+    description: "Approve active Mavi permission prompt (⌘Enter)",
+  },
+  {
+    id: "mavi.deny",
+    label: "Deny Mavi request",
+    scope: "global",
+    description: "Deny active Mavi permission prompt (⌘⌫)",
+  },
+  {
+    id: "mavi.next_waiting",
+    label: "Next waiting Mavi thread",
+    scope: "global",
+    description: "Jump to next Mavi thread awaiting input (]w)",
+  },
+  {
+    id: "mavi.prev_waiting",
+    label: "Previous waiting Mavi thread",
+    scope: "global",
+    description: "Jump to previous Mavi thread awaiting input ([w)",
+  },
+  {
+    id: "worktree.next_review",
+    label: "Next worktree review",
+    scope: "global",
+    description: "Step to next worktree in review stepper (]l)",
+  },
+  {
+    id: "worktree.prev_review",
+    label: "Previous worktree review",
+    scope: "global",
+    description: "Step to previous worktree in review stepper ([l)",
+  },
   { id: "diff.next_file", label: "Next diff file", scope: "diff", description: "Jump to next file in diff rail (]f)" },
-  { id: "diff.prev_file", label: "Previous diff file", scope: "diff", description: "Jump to previous file in diff rail ([f)" },
+  {
+    id: "diff.prev_file",
+    label: "Previous diff file",
+    scope: "diff",
+    description: "Jump to previous file in diff rail ([f)",
+  },
   { id: "diff.stage_line", label: "Stage diff line", scope: "diff", description: "Stage selected line or hunk (s)" },
-  { id: "diff.unstage_line", label: "Unstage diff line", scope: "diff", description: "Unstage selected line or hunk (u)" },
-  { id: "code.goto_definition", label: "Go to definition", scope: "global", description: "Jump to DevMap symbol definition (F12 / gd)" },
+  {
+    id: "diff.unstage_line",
+    label: "Unstage diff line",
+    scope: "diff",
+    description: "Unstage selected line or hunk (u)",
+  },
+  {
+    id: "code.goto_definition",
+    label: "Go to definition",
+    scope: "global",
+    description: "Jump to DevMap symbol definition (F12 / gd)",
+  },
   { id: "zoom.in", label: "Zoom in", scope: "global", description: "Increase interface zoom" },
   { id: "zoom.out", label: "Zoom out", scope: "global", description: "Decrease interface zoom" },
   { id: "zoom.reset", label: "Actual size", scope: "global", description: "Reset interface zoom" },
@@ -233,13 +284,7 @@ export function canonicalAction(raw: string): string {
 
 /** Hardcoded, unbindable escape hatch: Ctrl+Alt+Shift+Escape. */
 export function isEscapeHatchEvent(e: KeyEventLike): boolean {
-  return (
-    e.ctrlKey &&
-    e.altKey &&
-    e.shiftKey &&
-    !e.metaKey &&
-    (e.key === "Escape" || e.code === "Escape")
-  );
+  return e.ctrlKey && e.altKey && e.shiftKey && !e.metaKey && (e.key === "Escape" || e.code === "Escape");
 }
 
 function normKey(raw: string): string {
@@ -387,10 +432,7 @@ function cloneDefaultKeys(preset: KeymapPresetId = "default"): UserKeysConfig {
 }
 
 /** Detects normalized chord collisions within each scope of `keys`. */
-export function detectKeybindingConflicts(
-  keys: UserKeysConfig,
-  mac = isMacOS(),
-): KeybindingConflict[] {
+export function detectKeybindingConflicts(keys: UserKeysConfig, mac = isMacOS()): KeybindingConflict[] {
   const conflicts: KeybindingConflict[] = [];
   const checkMap = (scope: string, map: Record<string, string> | undefined) => {
     if (!map) return;
@@ -420,11 +462,7 @@ export function detectKeybindingConflicts(
   return conflicts;
 }
 
-function lookupMap(
-  map: Record<string, string> | undefined,
-  chord: string,
-  mac: boolean,
-): KeyMatchResult {
+function lookupMap(map: Record<string, string> | undefined, chord: string, mac: boolean): KeyMatchResult {
   if (!map) return null;
   for (const [raw, rawAction] of Object.entries(map)) {
     const norm = normalizeChord(raw, mac);
@@ -437,10 +475,7 @@ function lookupMap(
   return null;
 }
 
-function lookupSequence(
-  map: Record<string, string> | undefined,
-  sequence: string,
-): KeyMatchResult {
+function lookupSequence(map: Record<string, string> | undefined, sequence: string): KeyMatchResult {
   if (!map || sequence.length < 2) return null;
   const lowerSeq = sequence.toLowerCase();
   for (const [raw, rawAction] of Object.entries(map)) {
@@ -454,10 +489,7 @@ function lookupSequence(
   return null;
 }
 
-function mapHasSequencePrefix(
-  map: Record<string, string> | undefined,
-  prefix: string,
-): boolean {
+function mapHasSequencePrefix(map: Record<string, string> | undefined, prefix: string): boolean {
   if (!map || prefix.length !== 1) return false;
   const lowerPrefix = prefix.toLowerCase();
   for (const [raw, rawAction] of Object.entries(map)) {
@@ -484,9 +516,10 @@ export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
     return cloneDefaultKeys();
   }
   const obj = raw as Record<string, unknown>;
-  const viewsRaw = obj.views && typeof obj.views === "object" && !Array.isArray(obj.views)
-    ? (obj.views as Record<string, unknown>)
-    : {};
+  const viewsRaw =
+    obj.views && typeof obj.views === "object" && !Array.isArray(obj.views)
+      ? (obj.views as Record<string, unknown>)
+      : {};
   const views: Record<string, Record<string, string>> = {};
   for (const [k, v] of Object.entries(viewsRaw)) {
     views[k] = sanitizeRecord(v);
@@ -612,11 +645,7 @@ function createKeymapStore() {
     return target !== null && eventToChord(e) === target;
   }
 
-  function chordTokensForAction(
-    actionId: string,
-    os: HostOS,
-    scope: KeyScope = "global",
-  ): string[] | null {
+  function chordTokensForAction(actionId: string, os: HostOS, scope: KeyScope = "global"): string[] | null {
     const canonical = canonicalAction(actionId);
     const scopes: Record<string, string>[] = [];
     if (scope === "terminal") scopes.push(state.keys.terminal);
@@ -656,10 +685,7 @@ function createKeymapStore() {
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
   }
 
-  function unbindAction(
-    scope: "global" | "diff" | "terminal" | "tasks" | "leader",
-    actionId: string,
-  ): void {
+  function unbindAction(scope: "global" | "diff" | "terminal" | "tasks" | "leader", actionId: string): void {
     const next = cloneKeysConfig(state.keys);
     const bucket = next[scope];
     for (const [chord, act] of Object.entries(bucket)) {
@@ -693,10 +719,7 @@ function createKeymapStore() {
     setLeaderKey: (leaderKey: string) => {
       const trimmed = leaderKey.trim();
       if (state.leaderKey === trimmed) return;
-      publish(
-        { ...state, leaderKey: trimmed, leaderActive: trimmed ? state.leaderActive : false },
-        true,
-      );
+      publish({ ...state, leaderKey: trimmed, leaderActive: trimmed ? state.leaderActive : false }, true);
     },
     applySnapshot: (snap: UserConfigSnapshot) => {
       publish(
@@ -735,11 +758,7 @@ function createKeymapStore() {
     exitLeader,
     isLeaderTrigger,
     resolve,
-    resolveSequence: (
-      prefix: string,
-      e: KeyEventLike,
-      scope: KeyScope,
-    ): KeyMatchResult => {
+    resolveSequence: (prefix: string, e: KeyEventLike, scope: KeyScope): KeyMatchResult => {
       if (isEscapeHatchEvent(e)) return null;
       if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1) return null;
       const sequence = `${prefix}${e.key}`;
@@ -785,8 +804,7 @@ export const KEYMAP_ACTION_EVENT = "waylode:keymap-action";
 /** Dispatches a cancelable surface keymap action event; returns true if consumed. */
 export function dispatchKeymapSurfaceAction(
   action: string,
-  target: Pick<EventTarget, "dispatchEvent"> | null | undefined =
-    typeof window !== "undefined" ? window : null,
+  target: Pick<EventTarget, "dispatchEvent"> | null | undefined = typeof window !== "undefined" ? window : null,
 ): boolean {
   if (!target || typeof CustomEvent === "undefined") return false;
   const event = new CustomEvent<{ action: string }>(KEYMAP_ACTION_EVENT, {

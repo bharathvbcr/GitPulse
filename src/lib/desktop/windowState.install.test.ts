@@ -15,9 +15,7 @@ const win = {
 };
 const unlistenResize = vi.fn();
 const unlistenMove = vi.fn();
-const availableMonitors = vi.fn(async () => [
-  { position: { x: 0, y: 0 }, size: { width: 1920, height: 1080 } },
-]);
+const availableMonitors = vi.fn(async () => [{ position: { x: 0, y: 0 }, size: { width: 1920, height: 1080 } }]);
 
 vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => win,
@@ -103,7 +101,10 @@ describe("installWindowStatePersistence", () => {
   it("pulls a rectangle saved on a monitor that is gone back onto one that exists", async () => {
     const offscreen = JSON.stringify({ x: 9000, y: 9000, width: 1280, height: 850, maximized: false });
     const dispose = await installWindowStatePersistence(true, memoryStorage({ [KEY]: offscreen }));
-    const position = (win.setPosition.mock.calls as unknown as [{ x: number; y: number }][])[0]?.[0] as { x: number; y: number };
+    const position = (win.setPosition.mock.calls as unknown as [{ x: number; y: number }][])[0]?.[0] as {
+      x: number;
+      y: number;
+    };
     expect(position.x).toBeLessThan(1920);
     expect(position.y).toBeLessThan(1080);
     dispose();

@@ -205,7 +205,7 @@ export function insertChildSplitPane(
     const rightLeaf = leafPaneIds(root.b)[0] ?? leaves[1];
     const next = splitPane(root, rightLeaf, childPaneId, "col", "after", 0.5);
     return next && next.kind === "branch" && next.b.kind === "branch"
-      ? equalizeSplits(next, next.b.id) ?? next
+      ? (equalizeSplits(next, next.b.id) ?? next)
       : next;
   }
 
@@ -218,7 +218,7 @@ export function insertChildSplitPane(
     const tailLeaf = rightLeaves[rightLeaves.length - 1] ?? splitTargetParent;
     const next = splitPane(root, tailLeaf, childPaneId, "col", "after", 0.5);
     return next && next.kind === "branch" && next.b.kind === "branch"
-      ? equalizeSplits(next, next.b.id) ?? next
+      ? (equalizeSplits(next, next.b.id) ?? next)
       : next;
   }
 
@@ -240,9 +240,7 @@ export function planChildSplit(
   containerHeight: number,
 ): SplitNode | null {
   const leaves = leafPaneIds(parentTree);
-  const splitTarget = parentTree
-    ? (hasPane(parentTree, parentPaneId) ? parentPaneId : leaves[0])
-    : parentPaneId;
+  const splitTarget = parentTree ? (hasPane(parentTree, parentPaneId) ? parentPaneId : leaves[0]) : parentPaneId;
   if (!splitTarget || leaves.length >= MAX_SPLIT_PANES) return null;
   return insertChildSplitPane(parentTree, splitTarget, childPaneId, containerWidth, containerHeight);
 }
@@ -265,11 +263,7 @@ export function removePaneAndReequalize(root: SplitNode | null, paneId: string):
  * Replaces `oldPaneId` with `newPaneId` in place. A no-op when `newPaneId` is
  * already visible in `root` so duplicate leaves can never form.
  */
-export function replacePane(
-  root: SplitNode | null,
-  oldPaneId: string,
-  newPaneId: string,
-): SplitNode | null {
+export function replacePane(root: SplitNode | null, oldPaneId: string, newPaneId: string): SplitNode | null {
   if (!root || !oldPaneId || !newPaneId || oldPaneId === newPaneId) return root;
   if (hasPane(root, newPaneId) || !hasPane(root, oldPaneId)) return root;
 
@@ -286,11 +280,7 @@ export function replacePane(
 }
 
 /** Swaps two leaves already present in `root`. */
-export function swapPanes(
-  root: SplitNode | null,
-  paneA: string,
-  paneB: string,
-): SplitNode | null {
+export function swapPanes(root: SplitNode | null, paneA: string, paneB: string): SplitNode | null {
   if (!root || !paneA || !paneB || paneA === paneB) return root;
   if (!hasPane(root, paneA) || !hasPane(root, paneB)) return root;
 
@@ -336,11 +326,7 @@ export function movePaneToSplit(
 }
 
 /** Rebuilds the branch `branchId` with `update`; returns `root` when it is absent or unchanged. */
-function replaceBranch(
-  root: SplitNode,
-  branchId: string,
-  update: (branch: SplitBranch) => SplitBranch,
-): SplitNode {
+function replaceBranch(root: SplitNode, branchId: string, update: (branch: SplitBranch) => SplitBranch): SplitNode {
   const walk = (node: SplitNode): SplitNode => {
     if (node.kind === "leaf") return node;
     if (node.id === branchId) return update(node);
@@ -403,11 +389,7 @@ function applyRunSizes(branch: SplitBranch, sizes: readonly number[]): SplitBran
  * least share of B|C), C is pushed just enough to keep that share, so the
  * sash still follows the pointer.
  */
-export function resizeBranch(
-  root: SplitNode | null,
-  branchId: string,
-  ratio: number,
-): SplitNode | null {
+export function resizeBranch(root: SplitNode | null, branchId: string, ratio: number): SplitNode | null {
   if (!root || !branchId) return root;
   const target = clampSplitRatio(ratio);
   return replaceBranch(root, branchId, (branch) => {
@@ -472,13 +454,9 @@ export function equalizeSplits(root: SplitNode | null, branchId?: string): Split
  * `targetPaneId` (or on `root` when `targetPaneId` is omitted/absent),
  * preserving branch IDs, sash ratios, and leaf order.
  */
-export function flipSplitOrientation(
-  root: SplitNode | null,
-  targetPaneId?: string | null,
-): SplitNode | null {
+export function flipSplitOrientation(root: SplitNode | null, targetPaneId?: string | null): SplitNode | null {
   if (!root || root.kind !== "branch") return root;
-  const flipDir = (direction: SplitDirection): SplitDirection =>
-    direction === "row" ? "col" : "row";
+  const flipDir = (direction: SplitDirection): SplitDirection => (direction === "row" ? "col" : "row");
 
   if (targetPaneId && hasPane(root, targetPaneId)) {
     const walk = (node: SplitNode): SplitNode => {
@@ -505,10 +483,7 @@ export function flipSplitOrientation(
  * Swaps `paneId` with the next cyclic leaf in `root`, preserving all branch
  * directions and sash ratios.
  */
-export function swapWithAdjacentSplitPane(
-  root: SplitNode | null,
-  paneId: string | null,
-): SplitNode | null {
+export function swapWithAdjacentSplitPane(root: SplitNode | null, paneId: string | null): SplitNode | null {
   if (!root || root.kind !== "branch" || !paneId || !hasPane(root, paneId)) return root;
   const partner = cycleVisibleSplitPane(root, paneId, 1);
   if (!partner || partner === paneId) return root;
@@ -651,9 +626,7 @@ export function adjacentPane(
     if (dir === "right" || dir === "left") {
       const overlap = Math.min(from.top + from.height, box.top + box.height) - Math.max(from.top, box.top);
       if (overlap <= eps) continue;
-      const dist = dir === "right"
-        ? box.left - (from.left + from.width)
-        : from.left - (box.left + box.width);
+      const dist = dir === "right" ? box.left - (from.left + from.width) : from.left - (box.left + box.width);
       if (dist < -eps) continue;
       const align = Math.abs(box.top - from.top);
       if (dist < bestDistance - eps || (Math.abs(dist - bestDistance) <= eps && align < bestAlign)) {
@@ -664,9 +637,7 @@ export function adjacentPane(
     } else {
       const overlap = Math.min(from.left + from.width, box.left + box.width) - Math.max(from.left, box.left);
       if (overlap <= eps) continue;
-      const dist = dir === "down"
-        ? box.top - (from.top + from.height)
-        : from.top - (box.top + box.height);
+      const dist = dir === "down" ? box.top - (from.top + from.height) : from.top - (box.top + box.height);
       if (dist < -eps) continue;
       const align = Math.abs(box.left - from.left);
       if (dist < bestDistance - eps || (Math.abs(dist - bestDistance) <= eps && align < bestAlign)) {
@@ -772,8 +743,7 @@ export function chooseSplitReplacementSlot(
     return { mode: "replace", targetPaneId: firstUnpinned };
   }
   if (leaves.length < MAX_SPLIT_PANES) {
-    const anchorPaneId =
-      preferredId && leaves.includes(preferredId) ? preferredId : leaves[leaves.length - 1];
+    const anchorPaneId = preferredId && leaves.includes(preferredId) ? preferredId : leaves[leaves.length - 1];
     return { mode: "split", anchorPaneId };
   }
   return { mode: "blocked" };
@@ -799,9 +769,7 @@ export function summarizeHiddenSplitSiblings(
   root: SplitNode | null,
   zoomedPaneId: string | null,
   unreadIds: ReadonlySet<string>,
-  agentStatuses: Readonly<
-    Record<string, { state?: string; detail?: string | null } | null | undefined>
-  >,
+  agentStatuses: Readonly<Record<string, { state?: string; detail?: string | null } | null | undefined>>,
 ): HiddenSplitSummary {
   const empty: HiddenSplitSummary = {
     hiddenIds: [],
@@ -825,11 +793,7 @@ export function summarizeHiddenSplitSiblings(
  * Cycles focus across visible leaves of `root` without touching non-split tabs
  * or evicting any pane.
  */
-export function cycleVisibleSplitPane(
-  root: SplitNode | null,
-  currentId: string | null,
-  step: 1 | -1,
-): string | null {
+export function cycleVisibleSplitPane(root: SplitNode | null, currentId: string | null, step: 1 | -1): string | null {
   if (!root || root.kind !== "branch") return null;
   const leaves = leafPaneIds(root);
   if (leaves.length < 2) return null;
@@ -894,10 +858,7 @@ export function allGroupedPaneIds(groups: readonly SplitGroup[]): Set<string> {
   return out;
 }
 
-export function findGroupForPane(
-  groups: readonly SplitGroup[],
-  paneId: string | null | undefined,
-): SplitGroup | null {
+export function findGroupForPane(groups: readonly SplitGroup[], paneId: string | null | undefined): SplitGroup | null {
   if (!paneId) return null;
   for (const group of groups) {
     if (hasPane(group.tree, paneId)) return group;
@@ -905,10 +866,7 @@ export function findGroupForPane(
   return null;
 }
 
-export function normalizeSplitGroups(
-  groups: readonly SplitGroup[],
-  validPaneIds?: ReadonlySet<string>,
-): SplitGroup[] {
+export function normalizeSplitGroups(groups: readonly SplitGroup[], validPaneIds?: ReadonlySet<string>): SplitGroup[] {
   const out: SplitGroup[] = [];
   const claimed = new Set<string>();
   const seenGroupIds = new Set<string>();
@@ -934,9 +892,7 @@ export function normalizeSplitGroups(
 
     const name = group.name ? cleanTabName(group.name, 48) || undefined : undefined;
     const activePaneId =
-      group.activePaneId && hasPane(pruned, group.activePaneId)
-        ? group.activePaneId
-        : survivingLeaves[0];
+      group.activePaneId && hasPane(pruned, group.activePaneId) ? group.activePaneId : survivingLeaves[0];
 
     out.push({
       id,
@@ -975,9 +931,8 @@ export function upsertSplitGroup(
   }
 
   const newLeaves = new Set(leafPaneIds(nextTree));
-  const resolvedId = targetId && groups.some((group) => group.id === targetId)
-    ? targetId
-    : (targetId || mintSplitGroupId());
+  const resolvedId =
+    targetId && groups.some((group) => group.id === targetId) ? targetId : targetId || mintSplitGroupId();
   const nextName =
     options?.name !== undefined
       ? cleanTabName(options.name, 48) || undefined
@@ -1011,19 +966,14 @@ export function upsertSplitGroup(
     updated.push({
       ...group,
       tree: stripped,
-      activePaneId:
-        group.activePaneId && hasPane(stripped, group.activePaneId)
-          ? group.activePaneId
-          : surviving[0],
+      activePaneId: group.activePaneId && hasPane(stripped, group.activePaneId) ? group.activePaneId : surviving[0],
     });
   }
 
   if (!replacedExisting) {
     const leaves = leafPaneIds(nextTree);
     const activeCandidate =
-      options?.activePaneId && hasPane(nextTree, options.activePaneId)
-        ? options.activePaneId
-        : leaves[0];
+      options?.activePaneId && hasPane(nextTree, options.activePaneId) ? options.activePaneId : leaves[0];
     updated.push({
       id: resolvedId,
       tree: nextTree,
@@ -1056,20 +1006,13 @@ export function removePaneFromGroups(groups: readonly SplitGroup[], paneId: stri
     next.push({
       ...group,
       tree: pruned,
-      activePaneId:
-        group.activePaneId && hasPane(pruned, group.activePaneId)
-          ? group.activePaneId
-          : surviving[0],
+      activePaneId: group.activePaneId && hasPane(pruned, group.activePaneId) ? group.activePaneId : surviving[0],
     });
   }
   return changed ? next : (groups as SplitGroup[]);
 }
 
-export function renameSplitGroup(
-  groups: readonly SplitGroup[],
-  groupId: string,
-  rawName: string,
-): SplitGroup[] {
+export function renameSplitGroup(groups: readonly SplitGroup[], groupId: string, rawName: string): SplitGroup[] {
   const cleaned = cleanTabName(rawName, 48) || undefined;
   let changed = false;
   const next = groups.map((group) => {
@@ -1083,10 +1026,7 @@ export function renameSplitGroup(
   return changed ? next : (groups as SplitGroup[]);
 }
 
-export function recordGroupActivePane(
-  groups: readonly SplitGroup[],
-  activePaneId: string | null,
-): SplitGroup[] {
+export function recordGroupActivePane(groups: readonly SplitGroup[], activePaneId: string | null): SplitGroup[] {
   if (!activePaneId) return groups as SplitGroup[];
   let changed = false;
   const next = groups.map((group) => {
@@ -1097,10 +1037,7 @@ export function recordGroupActivePane(
   return changed ? next : (groups as SplitGroup[]);
 }
 
-export function orderGroupsByTabOrder(
-  groups: readonly SplitGroup[],
-  tabs: readonly { id: string }[],
-): SplitGroup[] {
+export function orderGroupsByTabOrder(groups: readonly SplitGroup[], tabs: readonly { id: string }[]): SplitGroup[] {
   if (groups.length <= 1) return groups as SplitGroup[];
   const indexById = new Map<string, number>();
   tabs.forEach((tab, index) => indexById.set(tab.id, index));
@@ -1202,11 +1139,7 @@ export function buildTabStripSegments<T extends { id: string }>(
   return segments;
 }
 
-export function splitGroupDisplayLabel(
-  group: SplitGroup,
-  indexZeroBased: number,
-  totalGroups: number,
-): string {
+export function splitGroupDisplayLabel(group: SplitGroup, indexZeroBased: number, totalGroups: number): string {
   if (group.name) return group.name;
   if (totalGroups > 1) return `Pair ${indexZeroBased + 1}`;
   return leafPaneIds(group.tree).length > 2 ? "Split" : "Pair";
@@ -1227,10 +1160,7 @@ export function cycleSplitGroup(
       : groups[(idx + step + groups.length) % groups.length];
   const leaves = leafPaneIds(group.tree);
   if (leaves.length === 0) return null;
-  const targetPaneId =
-    group.activePaneId && hasPane(group.tree, group.activePaneId)
-      ? group.activePaneId
-      : leaves[0];
+  const targetPaneId = group.activePaneId && hasPane(group.tree, group.activePaneId) ? group.activePaneId : leaves[0];
   return { group, targetPaneId };
 }
 
@@ -1245,9 +1175,7 @@ export function cycleSplitGroup(
  * Explorer tab into a shell pair as a third pane. Any other tab still pairs
  * explicitly: "Pair With Open Tab…", "Open in Split", or a drag.
  */
-export function chooseSplitPartner<
-  T extends { id: string; launcher: string; checkout?: string | null },
->(
+export function chooseSplitPartner<T extends { id: string; launcher: string; checkout?: string | null }>(
   tabs: readonly T[],
   groups: readonly SplitGroup[],
   activeId: string | null,
@@ -1284,17 +1212,13 @@ export interface PairJoinTarget {
  * the tab on a pair's badge. Its own pair and pairs already at the pane limit
  * are left out. Labels match the strip's badges.
  */
-export function pairJoinTargets(
-  groups: readonly SplitGroup[],
-  tabId: string,
-): PairJoinTarget[] {
+export function pairJoinTargets(groups: readonly SplitGroup[], tabId: string): PairJoinTarget[] {
   const targets: PairJoinTarget[] = [];
   groups.forEach((group, index) => {
     const leaves = leafPaneIds(group.tree);
     if (leaves.length === 0 || leaves.includes(tabId)) return;
     if (leaves.length >= MAX_SPLIT_PANES) return;
-    const anchorPaneId =
-      group.activePaneId && leaves.includes(group.activePaneId) ? group.activePaneId : leaves[0];
+    const anchorPaneId = group.activePaneId && leaves.includes(group.activePaneId) ? group.activePaneId : leaves[0];
     targets.push({
       groupId: group.id,
       label: splitGroupDisplayLabel(group, index, groups.length),
@@ -1340,13 +1264,8 @@ export function moveTabWithGroups<T extends { id: string }>(
     return { tabs: coLocated, groups: orderedGroups };
   }
   const reorderedSegments = [...segments];
-  [reorderedSegments[segIdx], reorderedSegments[adjIdx]] = [
-    reorderedSegments[adjIdx],
-    reorderedSegments[segIdx],
-  ];
-  const nextTabs = reorderedSegments.flatMap((entry) =>
-    entry.kind === "group" ? entry.tabs : [entry.tab],
-  );
+  [reorderedSegments[segIdx], reorderedSegments[adjIdx]] = [reorderedSegments[adjIdx], reorderedSegments[segIdx]];
+  const nextTabs = reorderedSegments.flatMap((entry) => (entry.kind === "group" ? entry.tabs : [entry.tab]));
   return { tabs: nextTabs, groups: orderGroupsByTabOrder(orderedGroups, nextTabs) };
 }
 
@@ -1434,8 +1353,7 @@ export function applyTabStripDrop<T extends { id: string }>(
           return {
             tabs: coLocated,
             groups: orderGroupsByTabOrder(groups, coLocated),
-            refusedReason:
-              "That split pane is pinned and all 8 split slots are full — unpin or remove a pane first.",
+            refusedReason: "That split pane is pinned and all 8 split slots are full — unpin or remove a pane first.",
           };
         }
       }
@@ -1593,9 +1511,7 @@ export function reorderSplitGroupInStrip<T extends { id: string }>(
   const coLocated = coLocateTabsForGroups(tabs, groups);
   const orderedGroups = orderGroupsByTabOrder(groups, coLocated);
   const segments = buildTabStripSegments(coLocated, orderedGroups);
-  const fromSegIdx = segments.findIndex(
-    (seg) => seg.kind === "group" && seg.group.id === movingGroupId,
-  );
+  const fromSegIdx = segments.findIndex((seg) => seg.kind === "group" && seg.group.id === movingGroupId);
   const toSegIdx = segments.findIndex((seg) =>
     seg.kind === "group"
       ? seg.group.id === targetId || seg.tabs.some((tab) => tab.id === targetId)
@@ -1627,9 +1543,7 @@ export function moveSplitGroupToStripEnd<T extends { id: string }>(
   const coLocated = coLocateTabsForGroups(tabs, groups);
   const orderedGroups = orderGroupsByTabOrder(groups, coLocated);
   const segments = buildTabStripSegments(coLocated, orderedGroups);
-  const fromSegIdx = segments.findIndex(
-    (seg) => seg.kind === "group" && seg.group.id === movingGroupId,
-  );
+  const fromSegIdx = segments.findIndex((seg) => seg.kind === "group" && seg.group.id === movingGroupId);
   if (fromSegIdx < 0 || fromSegIdx === segments.length - 1) {
     return { tabs: coLocated, groups: orderedGroups };
   }
@@ -1657,30 +1571,20 @@ export function moveSplitGroupByStep<T extends { id: string }>(
   const coLocated = coLocateTabsForGroups(tabs, groups);
   const orderedGroups = orderGroupsByTabOrder(groups, coLocated);
   const segments = buildTabStripSegments(coLocated, orderedGroups);
-  const segIdx = segments.findIndex(
-    (seg) => seg.kind === "group" && seg.group.id === groupId,
-  );
+  const segIdx = segments.findIndex((seg) => seg.kind === "group" && seg.group.id === groupId);
   const targetIdx = segIdx + step;
   if (segIdx < 0 || targetIdx < 0 || targetIdx >= segments.length) {
     return { tabs: coLocated, groups: orderedGroups };
   }
   const neighbor = segments[targetIdx];
   const targetId = neighbor.kind === "group" ? neighbor.group.id : neighbor.tab.id;
-  return reorderSplitGroupInStrip(
-    coLocated,
-    orderedGroups,
-    groupId,
-    targetId,
-    step === -1 ? "before" : "after",
-  );
+  return reorderSplitGroupInStrip(coLocated, orderedGroups, groupId, targetId, step === -1 ? "before" : "after");
 }
 
 function summarizePaneSetAttention(
   paneIds: readonly string[],
   unreadIds: ReadonlySet<string>,
-  agentStatuses: Readonly<
-    Record<string, { state?: string; detail?: string | null } | null | undefined>
-  >,
+  agentStatuses: Readonly<Record<string, { state?: string; detail?: string | null } | null | undefined>>,
 ): HiddenSplitSummary {
   const empty: HiddenSplitSummary = {
     hiddenIds: paneIds as string[],
@@ -1785,9 +1689,7 @@ export function summarizeSplitGroupAttention(
   group: SplitGroup,
   isGroupActive: boolean,
   unreadIds: ReadonlySet<string>,
-  agentStatuses: Readonly<
-    Record<string, { state?: string; detail?: string | null } | null | undefined>
-  >,
+  agentStatuses: Readonly<Record<string, { state?: string; detail?: string | null } | null | undefined>>,
 ): HiddenSplitSummary {
   if (isGroupActive) {
     return {
@@ -1804,7 +1706,6 @@ export function summarizeSplitGroupAttention(
   }
   return summarizePaneSetAttention(leafPaneIds(group.tree), unreadIds, agentStatuses);
 }
-
 
 export function serializeSplitWorkspace(
   rootOrGroups: SplitNode | readonly SplitGroup[] | null,
@@ -1826,9 +1727,7 @@ export function serializeSplitWorkspace(
       tree: group.tree,
     }));
     const validActiveGroup =
-      activeGroupId && groupsPayload.some((group) => group.id === activeGroupId)
-        ? activeGroupId
-        : null;
+      activeGroupId && groupsPayload.some((group) => group.id === activeGroupId) ? activeGroupId : null;
     const payload: PersistedSplitWorkspace = {
       version: 3,
       activeGroupId: validActiveGroup,
@@ -1900,8 +1799,12 @@ export function parsePersistedLeaves(rawLeaves: unknown): Record<string, Persist
     leaves[id] = {
       launcher: meta.launcher as TabKind,
       slotIndex: typeof meta.slotIndex === "number" && Number.isFinite(meta.slotIndex) ? meta.slotIndex : 0,
-      ...(typeof meta.backendSessionId === "string" && meta.backendSessionId ? { backendSessionId: meta.backendSessionId } : {}),
-      ...(typeof meta.parentSessionId === "string" && meta.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
+      ...(typeof meta.backendSessionId === "string" && meta.backendSessionId
+        ? { backendSessionId: meta.backendSessionId }
+        : {}),
+      ...(typeof meta.parentSessionId === "string" && meta.parentSessionId
+        ? { parentSessionId: meta.parentSessionId }
+        : {}),
       ...(typeof meta.filePath === "string" && meta.filePath ? { filePath: meta.filePath } : {}),
       ...(typeof meta.revealLine === "number" ? { revealLine: meta.revealLine } : {}),
       ...(typeof meta.revealColumn === "number" ? { revealColumn: meta.revealColumn } : {}),
@@ -1919,9 +1822,7 @@ export function parsePersistedLeaves(rawLeaves: unknown): Record<string, Persist
   return leaves;
 }
 
-export function parsePersistedSplitWorkspace(
-  raw: string | null | undefined,
-): {
+export function parsePersistedSplitWorkspace(raw: string | null | undefined): {
   tree: SplitNode;
   groups: SplitGroup[];
   activeGroupId: string | null;
@@ -1989,10 +1890,7 @@ export function parsePersistedSplitWorkspace(
   };
 }
 
-export function remapSplitGroups(
-  groups: readonly SplitGroup[],
-  paneIdMap: ReadonlyMap<string, string>,
-): SplitGroup[] {
+export function remapSplitGroups(groups: readonly SplitGroup[], paneIdMap: ReadonlyMap<string, string>): SplitGroup[] {
   const mapped: SplitGroup[] = [];
   for (const group of groups) {
     const remapped = remapSplitTree(group.tree, paneIdMap);
@@ -2008,10 +1906,7 @@ export function remapSplitGroups(
   return normalizeSplitGroups(mapped);
 }
 
-export function remapSplitTree(
-  tree: SplitNode | null,
-  paneIdMap: ReadonlyMap<string, string>,
-): SplitNode | null {
+export function remapSplitTree(tree: SplitNode | null, paneIdMap: ReadonlyMap<string, string>): SplitNode | null {
   if (!tree) return null;
   const seen = new Set<string>();
   const seenBranches = new Set<string>();
@@ -2043,7 +1938,6 @@ export function remapSplitTree(
   };
   return normalizeRoot(walk(tree, 0));
 }
-
 
 export type SplitSlotChord =
   | "focus-pane-1"
@@ -2079,9 +1973,7 @@ function altSplitKey(event: { key: string; code?: string }): SplitChord | null {
   if (event.key === "]" || event.code === "BracketRight") return "focus-next-pane";
   if (event.key === "[" || event.code === "BracketLeft") return "focus-prev-pane";
   if (event.key === "0" || event.code === "Digit0") return "unsplit";
-  const digitMatch =
-    /^[1-8]$/.exec(event.key)?.[0] ??
-    /^Digit([1-8])$/.exec(event.code ?? "")?.[1];
+  const digitMatch = /^[1-8]$/.exec(event.key)?.[0] ?? /^Digit([1-8])$/.exec(event.code ?? "")?.[1];
   if (digitMatch) {
     return `focus-pane-${digitMatch}` as SplitSlotChord;
   }

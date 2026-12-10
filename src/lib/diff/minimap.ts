@@ -30,14 +30,7 @@ export interface ViewportBand {
   heightPct: number;
 }
 
-import {
-  TONE_ADD,
-  TONE_DEL,
-  TONE_FILE,
-  TONE_HUNK,
-  TONE_MOD,
-  TONE_NONE,
-} from "./rowModel";
+import { TONE_ADD, TONE_DEL, TONE_FILE, TONE_HUNK, TONE_MOD, TONE_NONE } from "./rowModel";
 
 /**
  * How many buckets the strip is divided into.
@@ -130,12 +123,7 @@ export function maxScroll(rowCount: number, rowHeight: number, viewportHeight: n
  * a scrollbar: aiming at the last tick has to show the last tick, and a
  * top-aligned jump clamps it off the bottom of the screen.
  */
-export function scrollForRatio(
-  ratio: number,
-  rowCount: number,
-  rowHeight: number,
-  viewportHeight: number,
-): number {
+export function scrollForRatio(ratio: number, rowCount: number, rowHeight: number, viewportHeight: number): number {
   const clamped = Math.max(0, Math.min(1, Number.isFinite(ratio) ? ratio : 0));
   const viewport = Number.isFinite(viewportHeight) ? Math.max(0, viewportHeight) : 0;
   const target = clamped * Math.max(0, rowCount) * Math.max(0, rowHeight);
@@ -143,12 +131,7 @@ export function scrollForRatio(
 }
 
 /** Scroll offset that centres one row, for "go to this line" jumps. */
-export function scrollForRow(
-  rowIndex: number,
-  rowCount: number,
-  rowHeight: number,
-  viewportHeight: number,
-): number {
+export function scrollForRow(rowIndex: number, rowCount: number, rowHeight: number, viewportHeight: number): number {
   const total = Math.max(0, rowCount);
   if (total === 0) return 0;
   const index = Math.max(0, Math.min(total - 1, Math.trunc(rowIndex)));

@@ -49,8 +49,8 @@ describe("TaskDuePicker", () => {
     // the same way makes the grid ambiguous on the day a task is due.
     expect(source).toContain("data-today={cell.isToday}");
     expect(source).toContain("data-selected={cell.isSelected}");
-    expect(source).toMatch(/\.day\[data-today="true"\]\{[^}]*border-color/);
-    expect(source).toMatch(/\.day\[data-selected="true"\]\{[^}]*background/);
+    expect(source).toMatch(/\.day\[data-today="true"\]\s*\{[^}]*border-color/);
+    expect(source).toMatch(/\.day\[data-selected="true"\]\s*\{[^}]*background/);
   });
 
   it("says how far away the deadline is, and reports the board's own urgency", () => {

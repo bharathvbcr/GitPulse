@@ -48,10 +48,7 @@ describe("LivePulseDashboard", () => {
     expect(loader.indexOf("recentCommits = []")).toBeGreaterThan(-1);
     expect(loader.indexOf("recentCommits = []")).toBeLessThan(firstAwait);
 
-    const selectionEffect = source.slice(
-      source.lastIndexOf("$effect(() =>"),
-      source.indexOf("</script>"),
-    );
+    const selectionEffect = source.slice(source.lastIndexOf("$effect(() =>"), source.indexOf("</script>"));
     expect(selectionEffect).toContain("const repo = $currentRepoPath;");
     expect(selectionEffect).toContain("commitGuard?.cancel()");
     expect(selectionEffect).toContain("isLoadingCommits = false");
@@ -59,8 +56,8 @@ describe("LivePulseDashboard", () => {
 
   it("links to Diff, Blame, and Graph via inspectCommitInHistory", () => {
     // Diff is addressed as a section of History now, not as a tab of its own.
-    expect(source).toContain("repoStore.setActiveTab('history', 'diff')");
-    expect(source).toContain("repoStore.setActiveTab('code', 'blame')");
+    expect(source).toContain('repoStore.setActiveTab("history", "diff")');
+    expect(source).toContain('repoStore.setActiveTab("code", "blame")');
     expect(source).toContain("inspectCommitInHistory");
     expect(source).toContain("statusLiveKey");
     expect(source).toContain("lastRefreshed");
@@ -76,7 +73,6 @@ describe("LivePulseDashboard", () => {
     expect(source).not.toContain("max-h-64");
   });
 
-
   /**
    * The selection effect reads `$repoStore`, which publishes on every draft
    * keystroke and status poll; without a key each publish cancelled and
@@ -84,16 +80,15 @@ describe("LivePulseDashboard", () => {
    * the key so a commit, pull, or checkout still refreshes the history.
    */
   it("reloads file details only when repository, selection, or HEAD changes", () => {
-    const selectionEffect = source.slice(
-      source.lastIndexOf("$effect(() =>"),
-      source.indexOf("</script>"),
-    );
+    const selectionEffect = source.slice(source.lastIndexOf("$effect(() =>"), source.indexOf("</script>"));
     // Keyed by value on the repository, the selection and HEAD, so the
     // effect runs only when one of them changes; the load runs untracked.
     expect(selectionEffect).toContain("const repo = $currentRepoPath;");
     expect(selectionEffect).toContain("const file = selectedFile;");
     expect(selectionEffect).toContain("void $currentHeadTip;");
-    expect(selectionEffect.indexOf("untrack(() => {")).toBeLessThan(selectionEffect.indexOf("loadFileDetails(repo, file)"));
+    expect(selectionEffect.indexOf("untrack(() => {")).toBeLessThan(
+      selectionEffect.indexOf("loadFileDetails(repo, file)"),
+    );
     expect(source).not.toContain("lastDetailsKey");
     // No teardown: `loadFileDetails` cancels its own predecessor.
     expect(selectionEffect).not.toMatch(/return \(\) =>/);
@@ -102,10 +97,7 @@ describe("LivePulseDashboard", () => {
   it("reloads file details on a checkout between commits with a detached HEAD", () => {
     // No current branch means an empty branch tip; the graph store's HEAD
     // (for the repository it shows) is the fallback. No new IPC is polled.
-    const selectionEffect = source.slice(
-      source.lastIndexOf("$effect(() =>"),
-      source.indexOf("</script>"),
-    );
+    const selectionEffect = source.slice(source.lastIndexOf("$effect(() =>"), source.indexOf("</script>"));
     // headTip.test.ts drives the fallback itself.
     expect(source).toContain('import { currentHeadTip } from "../../stores/headTip";');
     expect(selectionEffect).toContain("void $currentHeadTip;");

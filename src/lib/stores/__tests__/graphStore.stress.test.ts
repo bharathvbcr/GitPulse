@@ -2,12 +2,7 @@ import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import type { VisualCommitRow } from "../../canvas/GraphRenderer";
 import { DEFAULT_MAX_COMMITS, LOAD_MORE_STEP, MAX_LOAD_COMMITS } from "../graphLimits";
-import {
-  createGraphStore,
-  type CommitDetails,
-  type CommitGraphPayload,
-  type InvokeFn,
-} from "../graphStore";
+import { createGraphStore, type CommitDetails, type CommitGraphPayload, type InvokeFn } from "../graphStore";
 import { mulberry32 } from "../../__tests__/prng";
 
 function deferred<T>() {
@@ -191,7 +186,7 @@ describe("graphStore stress", () => {
     if (s.visiblePath !== null) {
       expect(
         s.isLoading,
-        `loader stranded on ${s.visiblePath}: rows=${s.rows.length} error=${JSON.stringify(s.error)}`
+        `loader stranded on ${s.visiblePath}: rows=${s.rows.length} error=${JSON.stringify(s.error)}`,
       ).toBe(false);
       // rows=[] + idle + no error is only legal when nothing is visible
       // (showRepo(null)/evict semantics) — payloads here are never empty.

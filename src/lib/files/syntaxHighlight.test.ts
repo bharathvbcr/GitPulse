@@ -54,11 +54,25 @@ describe("syntaxHighlight", () => {
 
   it("colours only with theme-aware roles, never a palette shade or an opacity modifier", () => {
     const types = [
-      "keyword", "type", "string", "comment", "number", "function", "operator",
-      "tag", "attribute", "property", "punctuation", "regex", "variable", "text",
+      "keyword",
+      "type",
+      "string",
+      "comment",
+      "number",
+      "function",
+      "operator",
+      "tag",
+      "attribute",
+      "property",
+      "punctuation",
+      "regex",
+      "variable",
+      "text",
     ] as const;
     for (const type of types) {
-      const colours = tokenClass(type).split(/\s+/).filter((token) => token.startsWith("text-"));
+      const colours = tokenClass(type)
+        .split(/\s+/)
+        .filter((token) => token.startsWith("text-"));
       expect(colours, type).toHaveLength(1);
       expect(colours[0], type).toMatch(/^text-(syntax-[a-z]+|faint|textPrimary(\/90)?)$/);
     }
@@ -179,30 +193,30 @@ describe("syntaxHighlight — language-specific keywords", () => {
     expect(typeOf("@Component class X {}", "typescript", "Component")).toBe("type");
   });
 
-  it("terminates on an at-rule instead of looping forever", () => {
-    // Regression: '@' could start a word but was not a word character, so the
-    // scanner never advanced — an empty word, `i` unchanged, and a token array
-    // that grew until the process ran out of memory. Every CSS file with
-    // `@media`, `@import` or `@tailwind` hung the viewer, including this
-    // repository's own app.css.
-    for (const line of [
-      "@tailwind base;",
-      "@media (min-width: 40rem) {",
-      "@import url(x);",
-      "@",
-      "@ ",
-      "@@",
-      "@-",
-    ]) {
-      const started = Date.now();
-      const tokens = tokenizeLine(line, "css");
-      expectWithinBudget(Date.now() - started, 200, `tokenize ${line}`);
-      expect(tokens.length, `${line} produced no tokens`).toBeGreaterThan(0);
-      expect(tokens.map((t) => t.text).join("")).toBe(line);
-    }
-    // Svelte allows '@' as a word start too, so it had the same defect.
-    expect(tokenizeLine("@const x", "svelte").map((t) => t.text).join("")).toBe("@const x");
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "terminates on an at-rule instead of looping forever",
+    () => {
+      // Regression: '@' could start a word but was not a word character, so the
+      // scanner never advanced — an empty word, `i` unchanged, and a token array
+      // that grew until the process ran out of memory. Every CSS file with
+      // `@media`, `@import` or `@tailwind` hung the viewer, including this
+      // repository's own app.css.
+      for (const line of ["@tailwind base;", "@media (min-width: 40rem) {", "@import url(x);", "@", "@ ", "@@", "@-"]) {
+        const started = Date.now();
+        const tokens = tokenizeLine(line, "css");
+        expectWithinBudget(Date.now() - started, 200, `tokenize ${line}`);
+        expect(tokens.length, `${line} produced no tokens`).toBeGreaterThan(0);
+        expect(tokens.map((t) => t.text).join("")).toBe(line);
+      }
+      // Svelte allows '@' as a word start too, so it had the same defect.
+      expect(
+        tokenizeLine("@const x", "svelte")
+          .map((t) => t.text)
+          .join(""),
+      ).toBe("@const x");
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("marks yaml and css keys as properties", () => {
     // The scanner treats ':' as a word character, so the key token carries the
@@ -243,8 +257,20 @@ describe("syntaxHighlight — json", () => {
 describe("syntaxHighlight — token classes", () => {
   it("gives every token type a distinct, non-empty class", () => {
     const types = [
-      "keyword", "type", "string", "comment", "number", "function", "operator",
-      "tag", "attribute", "property", "punctuation", "regex", "variable", "text",
+      "keyword",
+      "type",
+      "string",
+      "comment",
+      "number",
+      "function",
+      "operator",
+      "tag",
+      "attribute",
+      "property",
+      "punctuation",
+      "regex",
+      "variable",
+      "text",
     ] as const;
     const classes = types.map((t) => tokenClass(t));
     for (const [index, cls] of classes.entries()) {
@@ -289,9 +315,25 @@ describe("syntaxHighlight — termination invariant", () => {
   // This asserts the property directly, for every language, so a future
   // divergence fails here instead of hanging the viewer.
   const LANGUAGES = [
-    "typescript", "javascript", "rust", "svelte", "html", "css", "json",
-    "yaml", "markdown", "python", "go", "shell", "c", "cpp", "sql", "toml",
-    "xml", "diff", "plaintext",
+    "typescript",
+    "javascript",
+    "rust",
+    "svelte",
+    "html",
+    "css",
+    "json",
+    "yaml",
+    "markdown",
+    "python",
+    "go",
+    "shell",
+    "c",
+    "cpp",
+    "sql",
+    "toml",
+    "xml",
+    "diff",
+    "plaintext",
   ] as const;
 
   it("terminates and stays lossless for every single character, in every language", () => {
@@ -306,26 +348,28 @@ describe("syntaxHighlight — termination invariant", () => {
         for (const line of [char, char + char, `${char} `, ` ${char}`]) {
           const started = Date.now();
           const tokens = tokenizeLine(line, language);
-          expect(
-            Date.now() - started,
-            `${language} stalled on ${JSON.stringify(line)}`,
-          ).toBeLessThan(500);
-          expect(
-            tokens.map((t) => t.text).join(""),
-            `${language} altered ${JSON.stringify(line)}`,
-          ).toBe(line);
+          expect(Date.now() - started, `${language} stalled on ${JSON.stringify(line)}`).toBeLessThan(500);
+          expect(tokens.map((t) => t.text).join(""), `${language} altered ${JSON.stringify(line)}`).toBe(line);
         }
       }
     }
   });
 
-  it("terminates on pathological repetition", () => {
-    for (const language of LANGUAGES) {
-      for (const line of ["@".repeat(200), '"'.repeat(200), "/*".repeat(200), ":".repeat(200)]) {
-        const started = Date.now();
-        expect(tokenizeLine(line, language).map((t) => t.text).join("")).toBe(line);
-        expectWithinBudget(Date.now() - started, 100, `tokenize ${language}`);
+  it(
+    "terminates on pathological repetition",
+    () => {
+      for (const language of LANGUAGES) {
+        for (const line of ["@".repeat(200), '"'.repeat(200), "/*".repeat(200), ":".repeat(200)]) {
+          const started = Date.now();
+          expect(
+            tokenizeLine(line, language)
+              .map((t) => t.text)
+              .join(""),
+          ).toBe(line);
+          expectWithinBudget(Date.now() - started, 100, `tokenize ${language}`);
+        }
       }
-    }
-  }, STRESS_TIMEOUT_MS);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });

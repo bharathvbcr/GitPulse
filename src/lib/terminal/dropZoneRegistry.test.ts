@@ -1,10 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  classifyDropRegion,
-  createDropZoneRegistry,
-  physicalToCssPoint,
-  type DropRegion,
-} from "./dropZoneRegistry";
+import { classifyDropRegion, createDropZoneRegistry, physicalToCssPoint, type DropRegion } from "./dropZoneRegistry";
 
 describe("dropZoneRegistry", () => {
   it("converts physical pixels to CSS pixels using Retina scaleFactor and pageZoom", () => {

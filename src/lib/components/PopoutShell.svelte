@@ -8,9 +8,7 @@
   const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte");
   const loadTerminalPanel: ViewLoader = () => import("./TerminalPanel.svelte");
 
-  const target = $derived(
-    typeof window !== "undefined" ? parsePopoutQuery(window.location.search) : null,
-  );
+  const target = $derived(typeof window !== "undefined" ? parsePopoutQuery(window.location.search) : null);
 
   onMount(() => {
     const repoPath = target?.repoPath;

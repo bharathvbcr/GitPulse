@@ -28,12 +28,14 @@ function count(value: unknown): number {
 
 function decode(value: unknown): CardLineage {
   const raw = typeof value === "object" && value !== null ? (value as Record<string, unknown>) : null;
-  const kids = typeof raw?.children === "object" && raw.children !== null ? (raw.children as Record<string, unknown>) : null;
+  const kids =
+    typeof raw?.children === "object" && raw.children !== null ? (raw.children as Record<string, unknown>) : null;
   const parent = raw?.parent_item_id;
   if (!raw || !kids || (parent !== null && !(typeof parent === "string" && ID.test(parent)))) {
     throw new WorkbenchError("protocol_error", "Task storage returned an invalid task lineage.");
   }
-  const total = count(kids.total), done = count(kids.done);
+  const total = count(kids.total),
+    done = count(kids.done);
   if (done > total) throw new WorkbenchError("protocol_error", "Task storage returned an invalid task lineage.");
   return { parent_item_id: parent, children: { total, done } };
 }
@@ -48,10 +50,15 @@ export async function getLineage(ids: readonly string[]): Promise<Map<string, Ca
   const unique = [...new Set(ids)];
   const read = new Map<string, CardLineage>();
   if (!unique.length) return read;
-  if (unique.length > MAX_LINEAGE_BATCH) throw new WorkbenchError("invalid_input", "Too many tasks for one lineage read.");
+  if (unique.length > MAX_LINEAGE_BATCH)
+    throw new WorkbenchError("invalid_input", "Too many tasks for one lineage read.");
   const raw = await request("items.lineage", { ids: unique });
-  const items = typeof raw === "object" && raw !== null && (raw as Record<string, unknown>).ok === true ? (raw as Record<string, unknown>).items : undefined;
-  if (typeof items !== "object" || items === null) throw new WorkbenchError("protocol_error", "Task storage returned an invalid task lineage.");
+  const items =
+    typeof raw === "object" && raw !== null && (raw as Record<string, unknown>).ok === true
+      ? (raw as Record<string, unknown>).items
+      : undefined;
+  if (typeof items !== "object" || items === null)
+    throw new WorkbenchError("protocol_error", "Task storage returned an invalid task lineage.");
   for (const [id, value] of Object.entries(items)) {
     if (unique.includes(id)) read.set(id, decode(value));
   }
@@ -80,8 +87,13 @@ export function sameLineage(a: ReadonlyMap<string, CardLineage>, b: ReadonlyMap<
   if (a.size !== b.size) return false;
   for (const [id, next] of b) {
     const shown = a.get(id);
-    if (!shown || shown.parent_item_id !== next.parent_item_id
-      || shown.children.total !== next.children.total || shown.children.done !== next.children.done) return false;
+    if (
+      !shown ||
+      shown.parent_item_id !== next.parent_item_id ||
+      shown.children.total !== next.children.total ||
+      shown.children.done !== next.children.done
+    )
+      return false;
   }
   return true;
 }

@@ -4,12 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { classifyProvenance } from "./check-mcp-install.mjs";
-import {
-  RECORD_VERSION,
-  fileDigest,
-  sourceDigest,
-  sourceFiles,
-} from "./install-identity.mjs";
+import { RECORD_VERSION, fileDigest, sourceDigest, sourceFiles } from "./install-identity.mjs";
 import { installedBinNames } from "./record-install.mjs";
 
 /**
@@ -41,9 +36,9 @@ function tree(files: Record<string, string>): string {
 }
 
 const BASE = {
-  "src-tauri/Cargo.toml": "[package]\nname = \"gitpulse\"\n",
+  "src-tauri/Cargo.toml": '[package]\nname = "gitpulse"\n',
   "src-tauri/src/main.rs": "fn main() {}\n",
-  "src-tauri/src/hooks/mod.rs": "pub const VERSION: &str = \"1.1.0\";\n",
+  "src-tauri/src/hooks/mod.rs": 'pub const VERSION: &str = "1.1.0";\n',
 };
 
 describe("source digest", () => {
@@ -55,7 +50,7 @@ describe("source digest", () => {
   it("moves when a compiled source file changes by one byte", () => {
     const root = tree(BASE);
     const before = sourceDigest(root).digest;
-    writeFileSync(path.join(root, "src-tauri/src/hooks/mod.rs"), "pub const VERSION: &str = \"1.1.1\";\n");
+    writeFileSync(path.join(root, "src-tauri/src/hooks/mod.rs"), 'pub const VERSION: &str = "1.1.1";\n');
     expect(sourceDigest(root).digest).not.toBe(before);
   });
 
@@ -106,7 +101,10 @@ describe("source digest", () => {
       "contracts/verdict.schema.json": '{"type":"object"}\n',
     });
     const d0 = sourceDigest(root).digest;
-    writeFileSync(path.join(root, "src-tauri/vendored/dc-store/src/workbench/schema.sql"), "CREATE TABLE x(id INT, y TEXT);\n");
+    writeFileSync(
+      path.join(root, "src-tauri/vendored/dc-store/src/workbench/schema.sql"),
+      "CREATE TABLE x(id INT, y TEXT);\n",
+    );
     const d1 = sourceDigest(root).digest;
     expect(d1).not.toBe(d0);
 
@@ -163,7 +161,11 @@ describe("install record provenance", () => {
 
   it("reports unverifiable when nothing was ever recorded", () => {
     const verdict = classifyProvenance({
-      record: null, treeDigest: "a".repeat(64), treeFileCount: 3, binPaths: ["/usr/bin/x"], root: "/repo",
+      record: null,
+      treeDigest: "a".repeat(64),
+      treeFileCount: 3,
+      binPaths: ["/usr/bin/x"],
+      root: "/repo",
     });
     // Not `ok`: an install nobody recorded looked exactly like one that was
     // checked and matched, which is the whole defect being closed here.
@@ -173,7 +175,11 @@ describe("install record provenance", () => {
 
   it("reports unverifiable when no binary is on PATH at all", () => {
     const verdict = classifyProvenance({
-      record: record(), treeDigest: "a".repeat(64), treeFileCount: 3, binPaths: [null, null], root: "/repo",
+      record: record(),
+      treeDigest: "a".repeat(64),
+      treeFileCount: 3,
+      binPaths: [null, null],
+      root: "/repo",
     });
     expect(verdict.status).toBe("unverifiable");
   });
@@ -181,7 +187,11 @@ describe("install record provenance", () => {
   it("reports unverifiable for a binary the record does not describe", () => {
     const bin = binary("#!/bin/sh\n");
     const verdict = classifyProvenance({
-      record: record(), treeDigest: "a".repeat(64), treeFileCount: 3, binPaths: [bin.path], root: "/repo",
+      record: record(),
+      treeDigest: "a".repeat(64),
+      treeFileCount: 3,
+      binPaths: [bin.path],
+      root: "/repo",
     });
     expect(verdict.status).toBe("unverifiable");
     expect(verdict.violations.join(" ")).toMatch(/does not describe it/);
@@ -194,7 +204,10 @@ describe("install record provenance", () => {
     writeFileSync(bin.path, "#!/bin/sh\n# rebuilt elsewhere\n");
     const verdict = classifyProvenance({
       record: record({ binaries: { [bin.path]: bin.digest } }),
-      treeDigest: "a".repeat(64), treeFileCount: 3, binPaths: [bin.path], root: "/repo",
+      treeDigest: "a".repeat(64),
+      treeFileCount: 3,
+      binPaths: [bin.path],
+      root: "/repo",
     });
     expect(verdict.status).toBe("unverifiable");
     expect(verdict.violations.join(" ")).toMatch(/has changed since it was recorded/);
@@ -204,7 +217,10 @@ describe("install record provenance", () => {
     const bin = binary("#!/bin/sh\n");
     const verdict = classifyProvenance({
       record: record({ binaries: { [bin.path]: bin.digest } }),
-      treeDigest: "b".repeat(64), treeFileCount: 4, binPaths: [bin.path], root: "/repo",
+      treeDigest: "b".repeat(64),
+      treeFileCount: 4,
+      binPaths: [bin.path],
+      root: "/repo",
     });
     expect(verdict.status).toBe("stale");
     expect(verdict.violations.join(" ")).toMatch(/differs from this tree/);
@@ -214,7 +230,10 @@ describe("install record provenance", () => {
     const bin = binary("#!/bin/sh\n");
     const verdict = classifyProvenance({
       record: record({ binaries: { [bin.path]: bin.digest }, sourceRoot: "/elsewhere" }),
-      treeDigest: "b".repeat(64), treeFileCount: 4, binPaths: [bin.path], root: "/repo",
+      treeDigest: "b".repeat(64),
+      treeFileCount: 4,
+      binPaths: [bin.path],
+      root: "/repo",
     });
     expect(verdict.violations.join(" ")).toMatch(/installed from \/elsewhere/);
   });
@@ -223,7 +242,10 @@ describe("install record provenance", () => {
     const bin = binary("#!/bin/sh\n");
     const verdict = classifyProvenance({
       record: record({ binaries: { [bin.path]: bin.digest } }),
-      treeDigest: "a".repeat(64), treeFileCount: 3, binPaths: [bin.path, null], root: "/repo",
+      treeDigest: "a".repeat(64),
+      treeFileCount: 3,
+      binPaths: [bin.path, null],
+      root: "/repo",
     });
     expect(verdict.status).toBe("ok");
     expect(verdict.violations).toStrictEqual([]);

@@ -61,7 +61,9 @@ export interface PanelModeStore extends Readable<PanelModes> {
   toggle(panel: keyof PanelModes): void;
 }
 
-export function createPanelModeStore(storage: Pick<Storage, "getItem" | "setItem"> | null = readStorage()): PanelModeStore {
+export function createPanelModeStore(
+  storage: Pick<Storage, "getItem" | "setItem"> | null = readStorage(),
+): PanelModeStore {
   const { subscribe, update } = writable<PanelModes>(parsePanelModes(storage?.getItem(PANEL_MODE_STORAGE_KEY) ?? null));
 
   function commit(next: PanelModes): PanelModes {
@@ -75,7 +77,8 @@ export function createPanelModeStore(storage: Pick<Storage, "getItem" | "setItem
 
   return {
     subscribe,
-    set: (panel, mode) => update((current) => (current[panel] === mode ? current : commit({ ...current, [panel]: mode }))),
+    set: (panel, mode) =>
+      update((current) => (current[panel] === mode ? current : commit({ ...current, [panel]: mode }))),
     toggle: (panel) =>
       update((current) => commit({ ...current, [panel]: current[panel] === "docked" ? "overlay" : "docked" })),
   };

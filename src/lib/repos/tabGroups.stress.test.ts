@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  computeTabLayout,
-  normalizeGroupName,
-  parentFolderName,
-} from "./tabGroups";
+import { computeTabLayout, normalizeGroupName, parentFolderName } from "./tabGroups";
 import type { OpenRepoTab } from "../stores/repoStore";
 import { wallClockBudget } from "../testing/wallClock";
 

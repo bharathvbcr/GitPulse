@@ -59,7 +59,10 @@ describe("FileTreePanel source contracts", () => {
   it("creates through the create-only command and never the overwrite one", () => {
     // The store owns the command; the panel asks it to create and reads the
     // typed refusal off the outcome.
-    const store = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "stores", "repoStore.ts"), "utf8");
+    const store = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "..", "..", "stores", "repoStore.ts"),
+      "utf8",
+    );
     expect(store).toContain('"cmd_create_file"');
     expect(store).not.toContain("cmd_write_file_content");
     expect(source).toContain("repoStore.createFile(path, target)");
@@ -95,7 +98,7 @@ describe("FileTreePanel source contracts", () => {
     expect(ringRule).toContain("box-shadow: var(--ring-focus)");
     // The ring goes to controls you operate, never to a text box you type in.
     expect(ringRule).not.toMatch(/(^|[\s,])input:focus-visible/);
-    const textRuleStart = css.indexOf("input:not([type=\"checkbox\"]");
+    const textRuleStart = css.indexOf('input:not([type="checkbox"]');
     expect(textRuleStart).toBeGreaterThan(-1);
     const textRule = css.slice(textRuleStart, css.indexOf("}", textRuleStart) + 1);
     expect(textRule).not.toContain("box-shadow");
@@ -233,7 +236,9 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain("isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES");
     expect(source).toContain("disabled={isBrowseFolder}");
     // Open in editor requires repository_trust::require (Git repos only), so it stays inside !isBrowseFolder.
-    const browseGateStart = source.indexOf("{#if !isBrowseFolder}\n        <button type=\"button\" role=\"menuitem\" class=\"gp-menu-item\" onclick={() => openInExternalEditor(row.path)}>");
+    const browseGateStart = source.indexOf(
+      '{#if !isBrowseFolder}\n        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInExternalEditor(row.path)}>',
+    );
     expect(browseGateStart).toBeGreaterThan(-1);
   });
 
@@ -245,7 +250,9 @@ describe("FileTreePanel source contracts", () => {
     expect(source).toContain("supportsBrowseFolder = false");
     const openGit = functionBody(source, "openGitRepoTarget");
     expect(openGit).toContain('typeof onOpenRepo === "function"');
-    expect(openGit.indexOf("requestReveal(relativePath, line, column)")).toBeLessThan(openGit.indexOf("await onOpenRepo("));
+    expect(openGit.indexOf("requestReveal(relativePath, line, column)")).toBeLessThan(
+      openGit.indexOf("await onOpenRepo("),
+    );
     const choose = functionBody(source, "chooseFile");
     expect(choose).toContain("if (isBrowseFolder && !supportsBrowseFolder)");
     const pin = functionBody(source, "pinFile");

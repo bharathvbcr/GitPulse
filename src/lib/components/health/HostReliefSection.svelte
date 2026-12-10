@@ -55,11 +55,7 @@
    * End or Pause one tree: the confirm comes first (it is `requestEndTree` /
    * `requestPauseTree`'s), and the request is only left when it is accepted.
    */
-  async function askTree(
-    tree: FrozenTree,
-    ask: (tree: FrozenTree) => Promise<boolean>,
-    sent: string | null,
-  ) {
+  async function askTree(tree: FrozenTree, ask: (tree: FrozenTree) => Promise<boolean>, sent: string | null) {
     if (requesting) return;
     requesting = true;
     error = "";
@@ -105,5 +101,10 @@
   note={endNote || note}
   onresume={() => void resumeAll()}
   onend={(tree) => void askTree(tree, requestEndTree, null)}
-  onpause={(tree) => void askTree(tree, requestPauseTree, "Pause requested. The supervisor pauses it on its next check, if it still qualifies.")}
+  onpause={(tree) =>
+    void askTree(
+      tree,
+      requestPauseTree,
+      "Pause requested. The supervisor pauses it on its next check, if it still qualifies.",
+    )}
 />

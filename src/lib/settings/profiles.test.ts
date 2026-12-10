@@ -2,12 +2,7 @@ import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { interfaceStore } from "../stores/interfaceStore";
 import { FEATURE_CATALOG, isKnownFeature, isPinned } from "../features/catalog";
-import {
-  PROFILE_SCHEMA_ID,
-  WORKSPACE_PRESETS,
-  exportProfileDocument,
-  validateProfileImport,
-} from "./profiles";
+import { PROFILE_SCHEMA_ID, WORKSPACE_PRESETS, exportProfileDocument, validateProfileImport } from "./profiles";
 
 /** Rust's `validate_feature_id` shape (src-tauri/src/tool_config.rs). */
 const RUST_SHAPE = /^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$/;
@@ -153,7 +148,7 @@ describe("an imported profile cannot reach the keymap or the stylesheet unchecke
       "x{",
       "url(https://evil.test/a.woff)",
       "a".repeat(200),
-      "x\\\";}",
+      'x\\";}',
       "x\\7d y",
       "Inter, sans-serif",
       42,

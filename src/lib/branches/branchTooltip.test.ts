@@ -40,10 +40,7 @@ describe("branchTooltip", () => {
   });
 
   it("flags checked-out, default and gone branches", () => {
-    const text = branchTooltip(
-      branch({ is_current: true, is_default: true, is_gone: true }),
-      undefined,
-    );
+    const text = branchTooltip(branch({ is_current: true, is_default: true, is_gone: true }), undefined);
     expect(text).toContain("checked out");
     expect(text).toContain("default");
     expect(text).toContain("upstream gone");
@@ -100,7 +97,8 @@ describe("tagTooltip", () => {
       name: "v1.2.3",
       commit_id: "abcdef1234567890",
       message: "Release",
-      commits_ahead_of_base: 0, commits_behind_base: 0,
+      commits_ahead_of_base: 0,
+      commits_behind_base: 0,
     };
     const text = tagTooltip(tag);
     expect(text.split("\n")).toEqual(["Tag v1.2.3", "Release", "abcdef123456"]);
@@ -148,6 +146,8 @@ describe("tagTooltip", () => {
 
   it("handles sparse tags without message or id", () => {
     expect(tagTooltip({ name: "t", commit_id: "", commits_ahead_of_base: 0, commits_behind_base: 0 })).toBe("Tag t");
-    expect(tagTooltip({ name: "t", commit_id: "x", message: null, commits_ahead_of_base: 0, commits_behind_base: 0 })).toBe("Tag t\nx");
+    expect(
+      tagTooltip({ name: "t", commit_id: "x", message: null, commits_ahead_of_base: 0, commits_behind_base: 0 }),
+    ).toBe("Tag t\nx");
   });
 });

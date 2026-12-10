@@ -11,7 +11,17 @@
     animated = true,
     hold = false,
   }: {
-    variant?: "text" | "rect" | "circle" | "card" | "tree-row" | "code-lines" | "graph-rows" | "diff-hunks" | "terminal-replay" | "pane-shell";
+    variant?:
+      | "text"
+      | "rect"
+      | "circle"
+      | "card"
+      | "tree-row"
+      | "code-lines"
+      | "graph-rows"
+      | "diff-hunks"
+      | "terminal-replay"
+      | "pane-shell";
     count?: number;
     width?: string;
     height?: string;
@@ -82,16 +92,16 @@
       ></div>
     {:else if variant === "card"}
       <div
-        class="rounded-2xl bg-surface border border-edge p-4 space-y-2.5 w-full shadow-card {animated ? 'animate-pulse' : ''}"
+        class="rounded-2xl bg-surface border border-edge p-4 space-y-2.5 w-full shadow-card {animated
+          ? 'animate-pulse'
+          : ''}"
       >
         <div class="h-3.5 bg-surfaceHover/90 rounded-full w-1/3"></div>
         <div class="h-2.5 bg-surfaceHover/70 rounded-full w-3/4"></div>
         <div class="h-2 bg-surfaceHover/50 rounded-full w-1/2"></div>
       </div>
     {:else if variant === "tree-row"}
-      <div
-        class="flex items-center gap-2.5 py-1 px-2 w-full {animated ? 'animate-pulse' : ''}"
-      >
+      <div class="flex items-center gap-2.5 py-1 px-2 w-full {animated ? 'animate-pulse' : ''}">
         <div class="w-3.5 h-3.5 rounded bg-surfaceHover/80 shrink-0"></div>
         <div
           class="h-3 bg-surfaceHover/80 rounded-full"
@@ -99,9 +109,7 @@
         ></div>
       </div>
     {:else if variant === "code-lines"}
-      <div
-        class="flex items-center gap-3 py-0.5 px-3 w-full font-mono {animated ? 'animate-pulse' : ''}"
-      >
+      <div class="flex items-center gap-3 py-0.5 px-3 w-full font-mono {animated ? 'animate-pulse' : ''}">
         <div class="w-8 h-2.5 bg-surfaceHover/40 rounded shrink-0"></div>
         <div
           class="h-2.5 bg-surfaceHover/70 rounded-full"
@@ -109,9 +117,7 @@
         ></div>
       </div>
     {:else if variant === "graph-rows"}
-      <div
-        class="flex items-center gap-3 py-1.5 px-3 w-full {animated ? 'animate-pulse' : ''}"
-      >
+      <div class="flex items-center gap-3 py-1.5 px-3 w-full {animated ? 'animate-pulse' : ''}">
         <div class="w-6 flex items-center justify-center shrink-0">
           <div class="w-2.5 h-2.5 rounded-full bg-surfaceHover/90 border border-edgeSoft"></div>
         </div>
@@ -179,7 +185,8 @@
       <!-- Default Text Variant -->
       <div
         class="rounded-full bg-surfaceHover/80 border border-edgeSoft {animated ? 'animate-pulse' : ''}"
-        style="width: {width || (i === items.length - 1 && items.length > 1 ? '65%' : '100%')}; height: {height || '0.75rem'};"
+        style="width: {width || (i === items.length - 1 && items.length > 1 ? '65%' : '100%')}; height: {height ||
+          '0.75rem'};"
       ></div>
     {/if}
   {/each}

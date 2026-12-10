@@ -2,12 +2,24 @@ import { describe, expect, it, vi } from "vitest";
 import { createSessionLifecycle } from "./sessionLifecycle";
 import { createSessionRegistry } from "./sessionRegistry";
 import {
-  createPtyBus, EXIT_FENCE_MS, MAX_EARLY_MESSAGES, MAX_FORGOTTEN_SESSIONS, MAX_PENDING_IDS, MAX_PTY_TOMBSTONES,
-  type EventListen, type OutputMessage, type PtyBus, type PtyOutput, type TerminalExitEvent,
+  createPtyBus,
+  EXIT_FENCE_MS,
+  MAX_EARLY_MESSAGES,
+  MAX_FORGOTTEN_SESSIONS,
+  MAX_PENDING_IDS,
+  MAX_PTY_TOMBSTONES,
+  type EventListen,
+  type OutputMessage,
+  type PtyBus,
+  type PtyOutput,
+  type TerminalExitEvent,
 } from "./ptyBus";
 
 /** The channel each bus under test was handed, so a test can play the host. */
-const channels = new WeakMap<PtyBus, { push: Array<(message: OutputMessage) => void>; bound: Map<string, PtyOutput> }>();
+const channels = new WeakMap<
+  PtyBus,
+  { push: Array<(message: OutputMessage) => void>; bound: Map<string, PtyOutput> }
+>();
 
 /** A bus whose output channels are plain functions the test calls. */
 function testBus(listen: EventListen): PtyBus {
@@ -46,7 +58,8 @@ function channelPush(bus: PtyBus): (message: OutputMessage) => void {
 }
 
 /** One output message for session `id`. */
-const send = (bus: PtyBus, id: string, text: string) => playSession(bus, id)(encoder.encode(text).buffer as ArrayBuffer);
+const send = (bus: PtyBus, id: string, text: string) =>
+  playSession(bus, id)(encoder.encode(text).buffer as ArrayBuffer);
 /** The marker the host sends after a session's last byte. */
 const endOutput = (bus: PtyBus, id: string) => playSession(bus, id)("end");
 /** The bytes a view is handed for `text`. */
@@ -72,13 +85,14 @@ function fakeTransport() {
         current.filter((h) => h !== handler),
       );
     };
-    if (release) return new Promise<() => void>((resolve) => {
-      const prior = release;
-      release = () => {
-        prior?.();
-        resolve(unlisten);
-      };
-    });
+    if (release)
+      return new Promise<() => void>((resolve) => {
+        const prior = release;
+        release = () => {
+          prior?.();
+          resolve(unlisten);
+        };
+      });
     return Promise.resolve(unlisten);
   }) as EventListen;
 
@@ -104,7 +118,14 @@ function fakeTransport() {
 /** Drains the microtask queue so pending `listen()` promises settle. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-const exit = (id: string): TerminalExitEvent => ({ id, exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false });
+const exit = (id: string): TerminalExitEvent => ({
+  id,
+  exit_code: 0,
+  signal: "",
+  error: null,
+  reaped: true,
+  ended_by_gitpulse: false,
+});
 
 describe("ptyBus routing", () => {
   it("delivers each session only its own output", () => {
@@ -314,12 +335,14 @@ describe("ptyBus early output", () => {
     for (let i = 0; i < remembered + 1; i++) transport.emit("terminal-exit", exit(`gone-${i}`));
     const dropped = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn() };
     bus.subscribe("gone-0", dropped);
-    expect(dropped.onExit).toHaveBeenCalledWith(expect.objectContaining({
-      id: "gone-0",
-      exit_code: null,
-      reaped: false,
-      error: expect.stringContaining("discarded"),
-    }));
+    expect(dropped.onExit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "gone-0",
+        exit_code: null,
+        reaped: false,
+        error: expect.stringContaining("discarded"),
+      }),
+    );
     expect(dropped.onError).toHaveBeenCalledWith(expect.stringContaining("discarded"));
     const recent = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn() };
     bus.subscribe(`gone-${remembered}`, recent);
@@ -340,12 +363,14 @@ describe("ptyBus early output", () => {
     expect(oldest.onError).not.toHaveBeenCalled();
     const edge = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn() };
     bus.subscribe(`gone-${extra}`, edge);
-    expect(edge.onExit).toHaveBeenCalledWith(expect.objectContaining({
-      id: `gone-${extra}`,
-      exit_code: null,
-      reaped: false,
-      error: expect.stringContaining("discarded"),
-    }));
+    expect(edge.onExit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: `gone-${extra}`,
+        exit_code: null,
+        reaped: false,
+        error: expect.stringContaining("discarded"),
+      }),
+    );
     expect(edge.onError).toHaveBeenCalledWith(expect.stringContaining("discarded"));
     const newest = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn() };
     bus.subscribe(`gone-${total - 1}`, newest);
@@ -398,7 +423,14 @@ describe("ptyBus early output", () => {
     endOutput(bus, "native-a");
     transport.emit("terminal-exit", exit("native-a"));
     for (let i = 0; i < 80; i++) send(bus, `later-${i}`, "A");
-    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+    const hooks = {
+      state: vi.fn(),
+      started: vi.fn(),
+      output: vi.fn(),
+      exit: vi.fn(),
+      reset: vi.fn(),
+      warning: vi.fn(),
+    };
     const owner = createSessionLifecycle({
       key: "tab",
       repoPath: "/repo",
@@ -440,12 +472,14 @@ describe("ptyBus early output", () => {
     bus.subscribe("trimmed", trimmed);
     expect(trimmed.onOutput).toHaveBeenCalledTimes(128);
     expect(trimmed.onError).toHaveBeenCalledWith(expect.stringContaining("buffer limit"));
-    expect(trimmed.onExit).toHaveBeenCalledWith(expect.objectContaining({
-      id: "trimmed",
-      exit_code: 0,
-      reaped: true,
-      error: expect.stringContaining("buffer limit"),
-    }));
+    expect(trimmed.onExit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "trimmed",
+        exit_code: 0,
+        reaped: true,
+        error: expect.stringContaining("buffer limit"),
+      }),
+    );
 
     for (let i = 0; i < 129; i++) send(bus, "both", "A");
     endOutput(bus, "both");
@@ -464,9 +498,11 @@ describe("ptyBus early output", () => {
       const burst = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn() };
       bus.subscribe(id, burst)();
       expect(burst.onOutput).toHaveBeenCalledTimes(128);
-      expect(burst.onExit).toHaveBeenCalledWith(expect.objectContaining({
-        error: expect.stringContaining("buffer limit"),
-      }));
+      expect(burst.onExit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          error: expect.stringContaining("buffer limit"),
+        }),
+      );
     }
   });
 
@@ -477,7 +513,14 @@ describe("ptyBus early output", () => {
     for (let i = 0; i < 129; i++) send(bus, "native-trim", "A");
     endOutput(bus, "native-trim");
     transport.emit("terminal-exit", exit("native-trim"));
-    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+    const hooks = {
+      state: vi.fn(),
+      started: vi.fn(),
+      output: vi.fn(),
+      exit: vi.fn(),
+      reset: vi.fn(),
+      warning: vi.fn(),
+    };
     const owner = createSessionLifecycle({
       key: "tab",
       repoPath: "/repo",
@@ -496,11 +539,13 @@ describe("ptyBus early output", () => {
     await owner.start();
     ready();
     expect(hooks.output).toHaveBeenCalledTimes(128);
-    expect(hooks.exit).toHaveBeenCalledWith(expect.objectContaining({
-      id: "native-trim",
-      exit_code: 0,
-      error: expect.stringContaining("buffer limit"),
-    }));
+    expect(hooks.exit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "native-trim",
+        exit_code: 0,
+        error: expect.stringContaining("buffer limit"),
+      }),
+    );
     expect(hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("buffer limit"));
     owner.dispose();
   });
@@ -567,7 +612,6 @@ describe("ptyBus early output", () => {
     expect(delivered.reaped).toBe(false);
     expect(delivered.exit_code).toBeNull();
   });
-
 });
 
 describe("ptyBus attachment race", () => {
@@ -598,7 +642,6 @@ describe("ptyBus attachment race", () => {
     expect(handlers.onOutput).toHaveBeenCalledTimes(1);
   });
 });
-
 
 describe("ptyBus failure recovery", () => {
   it("releases a successful listener when its sibling fails, then allows retry", async () => {
@@ -651,7 +694,10 @@ describe("ptyBus failure recovery", () => {
 });
 
 it("rejects malformed exit events without breaking other terminal sessions", () => {
-  const transport = fakeTransport(), bus = testBus(transport.listen), onError = vi.fn(), onExit = vi.fn();
+  const transport = fakeTransport(),
+    bus = testBus(transport.listen),
+    onError = vi.fn(),
+    onExit = vi.fn();
   bus.subscribe("a", { onOutput: vi.fn(), onExit, onError });
   expect(() => transport.emit("terminal-exit", null)).not.toThrow();
   transport.emit("terminal-exit", { id: "a", exit_code: "success", signal: 7 });
@@ -660,7 +706,10 @@ it("rejects malformed exit events without breaking other terminal sessions", () 
 });
 
 it("refuses unknown reaping evidence and preserves a reported wait failure", () => {
-  const transport = fakeTransport(), bus = testBus(transport.listen), onError = vi.fn(), onExit = vi.fn();
+  const transport = fakeTransport(),
+    bus = testBus(transport.listen),
+    onError = vi.fn(),
+    onExit = vi.fn();
   bus.subscribe("a", { onOutput: vi.fn(), onExit, onError });
   transport.emit("terminal-exit", { ...exit("a"), reaped: undefined });
   transport.emit("terminal-exit", { ...exit("a"), reaped: false });
@@ -682,13 +731,20 @@ it("bounds listener setup time and releases listeners that arrive after timeout"
   vi.useFakeTimers();
   let finish: ((release: () => void) => void) | undefined;
   const release = vi.fn();
-  const listen: EventListen = (event) => event === "terminal-loss" ? Promise.resolve(release) : new Promise((resolve) => { finish = resolve; });
+  const listen: EventListen = (event) =>
+    event === "terminal-loss"
+      ? Promise.resolve(release)
+      : new Promise((resolve) => {
+          finish = resolve;
+        });
   const bus = testBus(listen);
   const ready = bus.prepare();
   const rejected = expect(ready).rejects.toThrow("Timed out listening");
-  await vi.advanceTimersByTimeAsync(5000); await rejected;
+  await vi.advanceTimersByTimeAsync(5000);
+  await rejected;
   expect(release).toHaveBeenCalledTimes(1);
-  finish?.(release); await vi.advanceTimersByTimeAsync(0);
+  finish?.(release);
+  await vi.advanceTimersByTimeAsync(0);
   expect(release).toHaveBeenCalledTimes(2);
   vi.useRealTimers();
 });
@@ -699,7 +755,8 @@ describe("ptyBus skipped-output notices", () => {
     const bus = testBus(transport.listen);
     const a = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn(), onNotice: vi.fn() };
     const b = { onOutput: vi.fn(), onExit: vi.fn(), onError: vi.fn(), onNotice: vi.fn() };
-    const releaseA = bus.subscribe("a", a), releaseB = bus.subscribe("b", b);
+    const releaseA = bus.subscribe("a", a),
+      releaseB = bus.subscribe("b", b);
     await settle();
     transport.emit("terminal-loss", { id: "a", message: "skipped" });
     expect(a.onNotice).toHaveBeenCalledWith("skipped");
@@ -709,7 +766,8 @@ describe("ptyBus skipped-output notices", () => {
     // A later clean exit carries no loss: the session never failed.
     transport.emit("terminal-exit", exit("a"));
     expect(a.onExit).toHaveBeenCalledWith(expect.objectContaining({ error: null }));
-    releaseA(); releaseB();
+    releaseA();
+    releaseB();
   });
 
   it("drops a notice for an id nobody holds, and bounds a hostile message", async () => {
@@ -819,7 +877,8 @@ describe("ptyBus exit ordering", () => {
   // An exit is an event; the bytes before it travel on the channel, and the
   // webview can deliver an event ahead of a channel message it is still
   // fetching. The host sends "end" after the last byte; the exit waits for it.
-  const exited = (h: { onOutput: ReturnType<typeof vi.fn>; onExit: ReturnType<typeof vi.fn> }) => h.onExit.mock.invocationCallOrder[0];
+  const exited = (h: { onOutput: ReturnType<typeof vi.fn>; onExit: ReturnType<typeof vi.fn> }) =>
+    h.onExit.mock.invocationCallOrder[0];
 
   it("holds an exit until the channel's end marker, so no byte is delivered after it", async () => {
     const transport = fakeTransport();

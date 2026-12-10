@@ -44,7 +44,9 @@ describe("gp-notice", () => {
   it("tints from the tone over an opaque surface, so it needs no Reduce Transparency twin", () => {
     const toned = blockOf("&[data-tone] {");
     expect(toned).toContain("background-color: rgb(var(--c-surface));");
-    expect(toned).toContain(`linear-gradient(rgb(var(--gp-notice-tone) / ${TINT}), rgb(var(--gp-notice-tone) / ${TINT}))`);
+    expect(toned).toContain(
+      `linear-gradient(rgb(var(--gp-notice-tone) / ${TINT}), rgb(var(--gp-notice-tone) / ${TINT}))`,
+    );
     expect(toned).toContain("border-color: rgb(var(--gp-notice-tone) / 0.35);");
     // Body text is the primary ink; the tone itself is exposed as ink for an icon or title.
     expect(toned).toContain("color: rgb(var(--c-text));");
@@ -69,7 +71,9 @@ describe("gp-notice", () => {
 
   it("uses role tokens only: no palette color, hex or rgb triplet literal", () => {
     const toned = TONES.map((tone) => blockOf(`&[data-tone="${tone}"] {`)).join("\n") + blockOf("&[data-tone] {");
-    expect(toned).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\brgb\(\s*\d|\b(?:zinc|slate|gray|amber|rose|emerald|sky|red|green|blue)-\d/);
+    expect(toned).not.toMatch(
+      /#[0-9a-fA-F]{3,8}\b|\brgb\(\s*\d|\b(?:zinc|slate|gray|amber|rose|emerald|sky|red|green|blue)-\d/,
+    );
   });
 
   it("animates nothing, so it adds no reduced-motion entry", () => {
@@ -78,7 +82,8 @@ describe("gp-notice", () => {
 
   it("keeps the bare form and the legacy modifiers working for the call sites that still use them", () => {
     expect(notice).toContain("@apply mx-3 mt-2 rounded-xl border border-border/65 bg-surface/60 px-3 py-2 text-xs;");
-    for (const legacy of ["gp-notice-error", "gp-notice-warn"]) expect(css).toMatch(new RegExp(`^@utility ${legacy} \\{`, "m"));
+    for (const legacy of ["gp-notice-error", "gp-notice-warn"])
+      expect(css).toMatch(new RegExp(`^@utility ${legacy} \\{`, "m"));
   });
 });
 
@@ -186,7 +191,8 @@ describe("gp-field-multi", () => {
         if (entry.isDirectory()) walk(new URL(`${entry.name}/`, dir));
         else if (entry.name.endsWith(".svelte")) {
           const text = readFileSync(new URL(entry.name, dir), "utf8");
-          if (/\bfocus(-within)?:(shadow-\(--ring-focus\)|border-accent\b(?!\/))/.test(text)) offenders.push(entry.name);
+          if (/\bfocus(-within)?:(shadow-\(--ring-focus\)|border-accent\b(?!\/))/.test(text))
+            offenders.push(entry.name);
         }
       }
     };
@@ -197,13 +203,19 @@ describe("gp-field-multi", () => {
   it("gives the ring back, opaque, to a user who asked for more contrast", () => {
     const more = blockOf("@media (prefers-contrast: more) {");
     expect(more).toContain("--field-focus-edge: rgb(var(--c-accent));");
-    expect(more).toMatch(/\.gp-field:focus,\s*\.gp-field:focus-within,\s*\.gp-field-multi:focus \{\s*box-shadow: var\(--ring-focus\);/);
+    expect(more).toMatch(
+      /\.gp-field:focus,\s*\.gp-field:focus-within,\s*\.gp-field-multi:focus \{\s*box-shadow: var\(--ring-focus\);/,
+    );
   });
 
   it("is in both reduced-motion lists and the macOS field fill, beside gp-field", () => {
     // gp-check sits between gp-field-multi and gp-view-flyout-item in both lists.
-    expect(css).toMatch(/html :is\([^)]*\.gp-field, \.gp-field-multi, \.gp-check, \.gp-view-flyout-item[^)]*\) \{\s*transition: none !important;/);
-    expect(css).toMatch(/html\[data-motion="reduced"\] :is\([^)]*\.gp-field, \.gp-field-multi, \.gp-check, \.gp-view-flyout-item[^)]*\) \{\s*transition: none !important;/);
+    expect(css).toMatch(
+      /html :is\([^)]*\.gp-field, \.gp-field-multi, \.gp-check, \.gp-view-flyout-item[^)]*\) \{\s*transition: none !important;/,
+    );
+    expect(css).toMatch(
+      /html\[data-motion="reduced"\] :is\([^)]*\.gp-field, \.gp-field-multi, \.gp-check, \.gp-view-flyout-item[^)]*\) \{\s*transition: none !important;/,
+    );
     expect(css).toContain('html.macos :where([class~="bg-background"], .gp-field, .gp-field-multi, .gp-select) {');
   });
 
@@ -249,7 +261,9 @@ describe("gp-check", () => {
   });
 
   it("uses role tokens only: no palette color, hex or rgb triplet literal", () => {
-    expect(check).not.toMatch(/#[0-9a-fA-F]{3,8}\b|\brgb\(\s*\d|\b(?:zinc|slate|gray|amber|rose|emerald|sky|red|green|blue)-\d/);
+    expect(check).not.toMatch(
+      /#[0-9a-fA-F]{3,8}\b|\brgb\(\s*\d|\b(?:zinc|slate|gray|amber|rose|emerald|sky|red|green|blue)-\d/,
+    );
   });
 });
 
@@ -269,15 +283,21 @@ describe("gp-check contrast, both themes", () => {
 
   describe.each(["dark", "light"] as const)("%s theme", (theme) => {
     it.each(SURFACES)("keeps the unchecked edge at 3:1 (WCAG 1.4.11) on %s", (surface) => {
-      expect(contrastRatio(triplet(theme, "c-text-faint"), triplet(theme, surface))).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      expect(contrastRatio(triplet(theme, "c-text-faint"), triplet(theme, surface))).toBeGreaterThanOrEqual(
+        NON_TEXT_MIN,
+      );
     });
 
     it.each(SURFACES)("keeps the hovered edge at 3:1 on %s", (surface) => {
-      expect(contrastRatio(triplet(theme, "c-text-muted"), triplet(theme, surface))).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      expect(contrastRatio(triplet(theme, "c-text-muted"), triplet(theme, surface))).toBeGreaterThanOrEqual(
+        NON_TEXT_MIN,
+      );
     });
 
     it.each(ACCENTS.map((accent) => accent.id))("keeps the glyph at 3:1 on the %s accent fill", (id) => {
-      expect(contrastRatio(triplet(theme, "c-on-accent"), accentFor(id).rgb[theme])).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      expect(contrastRatio(triplet(theme, "c-on-accent"), accentFor(id).rgb[theme])).toBeGreaterThanOrEqual(
+        NON_TEXT_MIN,
+      );
     });
 
     it.each(ACCENTS.map((accent) => accent.id))("keeps the %s accent fill at 3:1 on every surface", (id) => {

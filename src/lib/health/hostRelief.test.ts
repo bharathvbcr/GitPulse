@@ -237,9 +237,7 @@ describe("the Health row for memory protection", () => {
     const rest = status({ rung: "none", frozen: [], slowed: 0, binding: null });
     expect(reliefIsCalm(fresh(rest))).toBe(true);
     // A leftover failure from an earlier episode does not make rest uneasy.
-    expect(
-      reliefIsCalm(fresh({ ...rest, failures: [{ at_ms: 1, pid: 1, what: "old" }] })),
-    ).toBe(true);
+    expect(reliefIsCalm(fresh({ ...rest, failures: [{ at_ms: 1, pid: 1, what: "old" }] }))).toBe(true);
     expect(reliefIsCalm(fresh(status({ rung: "slow", frozen: [], slowed: 0 })))).toBe(false);
     expect(reliefIsCalm(stale(rest))).toBe(false);
     expect(reliefIsCalm(null)).toBe(false);
@@ -282,9 +280,7 @@ describe("the status bar text", () => {
     expect(plain).not.toBeNull();
     const chip = statusChip(hot, { paused: 2, unverified: false });
     expect(chip?.text).toBe(`${plain?.text} · 2 paused`);
-    expect(statusChip(hot, { paused: 1, unverified: true })?.text).toBe(
-      `${plain?.text} · 1 paused (unverified)`,
-    );
+    expect(statusChip(hot, { paused: 1, unverified: true })?.text).toBe(`${plain?.text} · 1 paused (unverified)`);
   });
 
   it("speaks alone when the bar would have been quiet, and says an unreadable status was not verified", () => {
@@ -381,9 +377,7 @@ describe("reading and resuming", () => {
       );
       expect(untrusted).toContain("does not trust this repository");
       expect(untrusted).not.toContain('data-testid="host-relief-pause"');
-      const advise = body(
-        fresh(status({ mode: "advise", rung: "slow", slowed: 0, frozen: [], offers: [offered()] })),
-      );
+      const advise = body(fresh(status({ mode: "advise", rung: "slow", slowed: 0, frozen: [], offers: [offered()] })));
       expect(advise).not.toContain('data-testid="host-relief-pause"');
       expect(advise).toContain("not in Act mode");
     });
@@ -419,20 +413,19 @@ describe("reading and resuming", () => {
       // Requested, no answer yet: waiting, never ended.
       expect(endRequestOutcome(status(), target, asked)).toEqual({ state: "waiting" });
       // SIGTERM sent, not confirmed.
-      expect(
-        endRequestOutcome(status({ frozen: [], ending: [{ ...target, since_ms: NOW }] }), target, asked),
-      ).toEqual({ state: "ending" });
+      expect(endRequestOutcome(status({ frozen: [], ending: [{ ...target, since_ms: NOW }] }), target, asked)).toEqual({
+        state: "ending",
+      });
       // Confirmed gone.
-      expect(
-        endRequestOutcome(status({ frozen: [], ended: [{ ...target, since_ms: NOW }] }), target, asked),
-      ).toEqual({ state: "ended" });
+      expect(endRequestOutcome(status({ frozen: [], ended: [{ ...target, since_ms: NOW }] }), target, asked)).toEqual({
+        state: "ended",
+      });
       // An older ending of the same process is not this request's.
       expect(
         endRequestOutcome(status({ frozen: [], ended: [{ ...target, since_ms: asked - 5 }] }), target, asked).state,
       ).toBe("waiting");
       // Refused: the reason from the supervisor, for this tree only.
-      const refused = (detail: string) =>
-        status({ last_action: { at_ms: NOW, kind: "refused", detail } });
+      const refused = (detail: string) => status({ last_action: { at_ms: NOW, kind: "refused", detail } });
       expect(
         endRequestOutcome(
           refused("a request to end pid 4242 was ignored: Waylode is not holding that process tree paused"),
@@ -443,9 +436,7 @@ describe("reading and resuming", () => {
         state: "refused",
         detail: "a request to end pid 4242 was ignored: Waylode is not holding that process tree paused",
       });
-      expect(endRequestOutcome(refused("a request to end pid 999 was ignored"), target, asked).state).toBe(
-        "waiting",
-      );
+      expect(endRequestOutcome(refused("a request to end pid 999 was ignored"), target, asked).state).toBe("waiting");
     });
 
     it("lists what was asked to end apart from what was confirmed ended", () => {

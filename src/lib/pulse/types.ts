@@ -11,14 +11,7 @@ export type CommitSignature = "none" | "pgp" | "ssh" | "x509" | "other" | "unkno
 
 /** What git's `%G?` said about one signed commit (mirrors Rust `SignatureStatus`). */
 export type SignatureStatus =
-  | "good"
-  | "bad"
-  | "good_unknown_validity"
-  | "expired"
-  | "expired_key"
-  | "revoked"
-  | "cannot_check"
-  | "none";
+  "good" | "bad" | "good_unknown_validity" | "expired" | "expired_key" | "revoked" | "cannot_check" | "none";
 
 /** Wire shape of `cmd_verify_commit_signature`. */
 export interface CommitSignatureCheck {
@@ -314,7 +307,6 @@ export interface PeriodCompareDeltas {
    */
   readonly priorWindowCovered: boolean;
 }
-
 
 /**
  * Scope of the commit population a summary is drawn from.

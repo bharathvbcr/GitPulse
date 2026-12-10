@@ -16,11 +16,27 @@ import {
 } from "./viewControls";
 import { initialState, openTab, terminalTabDestination } from "./tabs";
 
-const key = (key: string, mods = {}) => ({ key, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, ...mods });
+const key = (key: string, mods = {}) => ({
+  key,
+  metaKey: false,
+  ctrlKey: false,
+  altKey: false,
+  shiftKey: false,
+  ...mods,
+});
 
 describe("terminal view controls", () => {
   it("keeps shell editing, IME and application chords intact", () => {
-    for (const event of [key("f", { ctrlKey: true }), key("k", { metaKey: true }), key("c", { ctrlKey: true }), key("f", { metaKey: true, altKey: true }), key("f", { metaKey: true, isComposing: true }), key("f", { metaKey: true, keyCode: 229 }), key("f", { metaKey: true, ctrlKey: true }), key("f")]) {
+    for (const event of [
+      key("f", { ctrlKey: true }),
+      key("k", { metaKey: true }),
+      key("c", { ctrlKey: true }),
+      key("f", { metaKey: true, altKey: true }),
+      key("f", { metaKey: true, isComposing: true }),
+      key("f", { metaKey: true, keyCode: 229 }),
+      key("f", { metaKey: true, ctrlKey: true }),
+      key("f"),
+    ]) {
       expect(terminalViewChord(event)).toBeNull();
     }
   });
@@ -62,7 +78,12 @@ describe("terminal view controls", () => {
     expect(macLineEditing(left, "macos", true)).toBeNull();
     expect(macLineEditing({ ...left, isComposing: true }, "macos", false)).toBeNull();
     expect(macLineEditing({ ...left, keyCode: 229 }, "macos", false)).toBeNull();
-    for (const mods of [{ metaKey: true, shiftKey: true }, { metaKey: true, ctrlKey: true }, { metaKey: true, altKey: true }, {}]) {
+    for (const mods of [
+      { metaKey: true, shiftKey: true },
+      { metaKey: true, ctrlKey: true },
+      { metaKey: true, altKey: true },
+      {},
+    ]) {
       expect(macLineEditing(key("ArrowLeft", mods), "macos", false)).toBeNull();
     }
     for (const k of ["ArrowUp", "ArrowDown", "a", "Delete", "Enter"]) {
@@ -90,7 +111,11 @@ describe("terminal view controls", () => {
     expect(spawnGridSize({ rows: 6, cols: 11 }, false)).toEqual({ rows: 24, cols: 80 });
     expect(spawnGridSize({ rows: 50, cols: 200 }, false)).toEqual({ rows: 24, cols: 80 });
     expect(spawnGridSize({ rows: 6, cols: 11 }, true)).toEqual({ rows: 6, cols: 11 });
-    const box = (rects: number, width: number, height: number) => ({ getClientRects: () => ({ length: rects }), clientWidth: width, clientHeight: height });
+    const box = (rects: number, width: number, height: number) => ({
+      getClientRects: () => ({ length: rects }),
+      clientWidth: width,
+      clientHeight: height,
+    });
     expect(hasRenderedBox(box(1, 640, 300))).toBe(true);
     expect(hasRenderedBox(box(0, 0, 0))).toBe(false);
     expect(hasRenderedBox(box(1, 640, 0))).toBe(false);
@@ -117,12 +142,12 @@ describe("terminal view controls", () => {
     expect(terminalScrollbackFor({ launcher: "claude" }, settings)).toBe(700);
     expect(terminalScrollbackFor({ launcher: "shell", taskRunId: "run-1" }, settings)).toBe(700);
     // A corrupt stored value degrades to the per-kind default, never to the other kind's.
-    expect(terminalScrollbackFor({ launcher: "shell" }, { terminalScrollback: Number.NaN, terminalAgentScrollback: 1 })).toBe(
-      TERMINAL_SCROLLBACK_DEFAULT,
-    );
-    expect(terminalScrollbackFor({ launcher: "codex" }, { terminalScrollback: 1, terminalAgentScrollback: Number.NaN })).toBe(
-      TERMINAL_AGENT_SCROLLBACK_DEFAULT,
-    );
+    expect(
+      terminalScrollbackFor({ launcher: "shell" }, { terminalScrollback: Number.NaN, terminalAgentScrollback: 1 }),
+    ).toBe(TERMINAL_SCROLLBACK_DEFAULT);
+    expect(
+      terminalScrollbackFor({ launcher: "codex" }, { terminalScrollback: 1, terminalAgentScrollback: Number.NaN }),
+    ).toBe(TERMINAL_AGENT_SCROLLBACK_DEFAULT);
     expect(TERMINAL_AGENT_SCROLLBACK_DEFAULT).toBeLessThan(TERMINAL_SCROLLBACK_DEFAULT);
   });
 

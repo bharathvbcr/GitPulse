@@ -202,9 +202,7 @@ export async function refreshSessionAlerts(): Promise<SessionAlertsView> {
   return view;
 }
 
-export async function saveSessionAlerts(
-  settings: SessionAlertSettings,
-): Promise<SessionAlertsView> {
+export async function saveSessionAlerts(settings: SessionAlertSettings): Promise<SessionAlertsView> {
   if (!isTauri()) {
     store.update((view) => ({ ...view, settings }));
     return current();

@@ -3,7 +3,12 @@ import { createResizeLog, RESIZE_CAUSES, RESIZE_LOG_CAPACITY } from "./resizeLog
 
 function clock(start = 1_000_000) {
   let t = start;
-  return { now: () => t, advance: (ms: number) => { t += ms; } };
+  return {
+    now: () => t,
+    advance: (ms: number) => {
+      t += ms;
+    },
+  };
 }
 const grid = (cols: number, rows: number) => ({ cols, rows });
 
@@ -21,14 +26,28 @@ describe("the resize log", () => {
   });
 
   it("names every cause the owner asked for", () => {
-    for (const cause of ["reveal", "observer", "font", "dpr", "swap", "drag-settle", "window-resize", "spawn", "zoom", "unzoom", "notice", "unknown"]) {
+    for (const cause of [
+      "reveal",
+      "observer",
+      "font",
+      "dpr",
+      "swap",
+      "drag-settle",
+      "window-resize",
+      "spawn",
+      "zoom",
+      "unzoom",
+      "notice",
+      "unknown",
+    ]) {
       expect(RESIZE_CAUSES).toContain(cause);
     }
   });
 
   it("is a bounded ring: the oldest entries go and are counted, never silently", () => {
     const log = createResizeLog({ capacity: 4, now: () => 1 });
-    for (let i = 0; i < 10; i++) log.resize({ sessionId: `s${i}`, cause: "observer", from: null, to: grid(80, 24), renderer: "dom" });
+    for (let i = 0; i < 10; i++)
+      log.resize({ sessionId: `s${i}`, cause: "observer", from: null, to: grid(80, 24), renderer: "dom" });
     expect(log.entries()).toHaveLength(4);
     expect(log.entries()[0]).toMatchObject({ sessionId: "s6" });
     expect(log.dropped()).toBe(6);
@@ -79,8 +98,15 @@ describe("the resize log", () => {
     log.markFlicker();
     expect(sink).toHaveBeenCalledTimes(1);
     expect(sink.mock.calls[0]![0]).toBe("term@1700000000123 resize s1 cause=dpr 1x1 -> 2x2 renderer=dom");
-    const bad = createResizeLog({ now: () => 1, sink: () => { throw new Error("backend down"); } });
-    expect(() => bad.resize({ sessionId: "s", cause: "unknown", from: null, to: grid(1, 1), renderer: "dom" })).not.toThrow();
+    const bad = createResizeLog({
+      now: () => 1,
+      sink: () => {
+        throw new Error("backend down");
+      },
+    });
+    expect(() =>
+      bad.resize({ sessionId: "s", cause: "unknown", from: null, to: grid(1, 1), renderer: "dom" }),
+    ).not.toThrow();
     expect(bad.entries()).toHaveLength(1);
   });
 });

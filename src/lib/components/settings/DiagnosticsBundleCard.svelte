@@ -1,9 +1,6 @@
 <script lang="ts">
   import { Check, Copy, Download, ShieldCheck } from "@lucide/svelte";
-  import {
-    exportDiagnosticsBundle,
-    type DiagnosticsBundleReceipt,
-  } from "../../settings/platformOps";
+  import { exportDiagnosticsBundle, type DiagnosticsBundleReceipt } from "../../settings/platformOps";
   import { currentRepoPath } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
   import { formatError } from "../../ui/formatError";
@@ -56,7 +53,9 @@
           <span>Redacted Diagnostics Support Bundle</span>
         </h4>
         <p class="text-micro text-textMuted">
-          Collects OS/arch, CLI versions, host-load, worktrees, and sanitized logs scrubbed with <code class="font-mono">dc-redact</code>.
+          Collects OS/arch, CLI versions, host-load, worktrees, and sanitized logs scrubbed with <code class="font-mono"
+            >dc-redact</code
+          >.
         </p>
       </div>
       <button
@@ -91,7 +90,10 @@
   {/if}
 
   {#if receipt}
-    <div class="gp-card p-2.5 bg-background/60 flex items-center justify-between gap-2 flex-wrap text-micro" data-testid="diagnostics-bundle-receipt">
+    <div
+      class="gp-card p-2.5 bg-background/60 flex items-center justify-between gap-2 flex-wrap text-micro"
+      data-testid="diagnostics-bundle-receipt"
+    >
       <span class="text-textPrimary">
         Bundle ready · {(receipt.size_bytes / 1024).toFixed(1)} KiB · {receipt.redacted_count} secret(s) redacted
         {#if receipt.output_path}· saved to <code class="font-mono">{receipt.output_path}</code>{/if}

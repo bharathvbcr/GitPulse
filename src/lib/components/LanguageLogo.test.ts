@@ -160,11 +160,7 @@ function arcExtent(
     let travelled = sweep ? angle - startAngle : startAngle - angle;
     travelled = ((travelled % TWO_PI) + TWO_PI) % TWO_PI;
     if (travelled > Math.abs(delta)) continue;
-    extent = extend(
-      extent,
-      centreX + rx * Math.cos(angle),
-      centreY + ry * Math.sin(angle),
-    );
+    extent = extend(extent, centreX + rx * Math.cos(angle), centreY + ry * Math.sin(angle));
   }
   return extent;
 }
@@ -214,10 +210,7 @@ function pathExtent(d: string): Extent {
         // changed what it proved would be worse than no check.
         throw new Error(`rotated arc is unsupported by this sweep: ${d}`);
       }
-      extent = merge(
-        extent,
-        arcExtent(cursorX, cursorY, rx, ry, largeArc === 1, sweep === 1, endX, endY),
-      );
+      extent = merge(extent, arcExtent(cursorX, cursorY, rx, ry, largeArc === 1, sweep === 1, endX, endY));
       cursorX = endX;
       cursorY = endY;
     } else if (PAIRS_PER_COMMAND[command]) {
@@ -258,12 +251,11 @@ function drawnExtent(markup: string): Drawing {
   const groupStroke = markup.match(/<g\b[^>]*stroke-width="([\d.]+)"/)?.[1];
 
   for (const tag of tags) {
-    const strokeWidth =
-      tag.includes("stroke-width=")
-        ? Number(tag.match(/stroke-width="([\d.]+)"/)?.[1] ?? 0)
-        : tag.includes("stroke=") || groupStroke
-          ? Number(groupStroke ?? 0)
-          : 0;
+    const strokeWidth = tag.includes("stroke-width=")
+      ? Number(tag.match(/stroke-width="([\d.]+)"/)?.[1] ?? 0)
+      : tag.includes("stroke=") || groupStroke
+        ? Number(groupStroke ?? 0)
+        : 0;
     const pad = strokeWidth / 2;
 
     let shape = EMPTY;
@@ -284,11 +276,7 @@ function drawnExtent(markup: string): Drawing {
     } else if (tag.startsWith("<rect")) {
       const x = attribute(tag, "x") ?? 0;
       const y = attribute(tag, "y") ?? 0;
-      shape = extend(
-        extend(EMPTY, x, y),
-        x + (attribute(tag, "width") ?? 0),
-        y + (attribute(tag, "height") ?? 0),
-      );
+      shape = extend(extend(EMPTY, x, y), x + (attribute(tag, "width") ?? 0), y + (attribute(tag, "height") ?? 0));
     } else {
       throw new Error(`unmeasured shape: ${tag}`);
     }
@@ -324,9 +312,7 @@ describe("LanguageLogo geometry", () => {
     const { extent } = drawnExtent(renderKey(key));
     // Marks that occupy wildly different areas read as different weights in a
     // column of file rows; the old outline icons vanished beside the badges.
-    expect(Math.max(extent.maxX - extent.minX, extent.maxY - extent.minY)).toBeGreaterThanOrEqual(
-      17,
-    );
+    expect(Math.max(extent.maxX - extent.minX, extent.maxY - extent.minY)).toBeGreaterThanOrEqual(17);
   });
 
   it.each(ICON_KEYS)("uses only absolute path commands for %s", (key) => {

@@ -167,9 +167,7 @@ describe("connector rails", () => {
         lane: 0,
         active_lanes: [],
         is_merge: true,
-        connections: [
-          { from_lane: 0, to_lane: 8, to_row_offset: 3, is_merge: true, color_index: 1 },
-        ],
+        connections: [{ from_lane: 0, to_lane: 8, to_row_offset: 3, is_merge: true, color_index: 1 }],
       }),
       row({ id: "a", lane: 0, active_lanes: [] }),
       row({ id: "b", lane: 0, active_lanes: [] }),
@@ -209,9 +207,7 @@ describe("connector rails", () => {
         id: "tip",
         lane: 8,
         active_lanes: [],
-        connections: [
-          { from_lane: 8, to_lane: 0, to_row_offset: 4, is_merge: false, color_index: 1 },
-        ],
+        connections: [{ from_lane: 8, to_lane: 0, to_row_offset: 4, is_merge: false, color_index: 1 }],
       }),
       row({ id: "a", lane: 8, active_lanes: [] }),
       row({ id: "b", lane: 8, active_lanes: [] }),
@@ -252,25 +248,19 @@ describe("connector rails", () => {
         id: "tip4",
         lane: 4,
         active_lanes: [],
-        connections: [
-          { from_lane: 4, to_lane: 0, to_row_offset: 5, is_merge: false, color_index: 1 },
-        ],
+        connections: [{ from_lane: 4, to_lane: 0, to_row_offset: 5, is_merge: false, color_index: 1 }],
       }),
       row({
         id: "tip7",
         lane: 7,
         active_lanes: [],
-        connections: [
-          { from_lane: 7, to_lane: 0, to_row_offset: 4, is_merge: false, color_index: 2 },
-        ],
+        connections: [{ from_lane: 7, to_lane: 0, to_row_offset: 4, is_merge: false, color_index: 2 }],
       }),
       row({
         id: "tip10",
         lane: 10,
         active_lanes: [],
-        connections: [
-          { from_lane: 10, to_lane: 0, to_row_offset: 3, is_merge: false, color_index: 3 },
-        ],
+        connections: [{ from_lane: 10, to_lane: 0, to_row_offset: 3, is_merge: false, color_index: 3 }],
       }),
       row({ id: "a", lane: 0, active_lanes: [] }),
       row({ id: "b", lane: 0, active_lanes: [] }),
@@ -303,59 +293,67 @@ describe("connector rails", () => {
     expect(corridorSamples, "the corridor must actually be crossed").toBeGreaterThan(0);
   });
 
-  it("holds the rail envelope for every connector under seeded fuzz across configs", () => {
-    let state = 20260826 >>> 0;
-    const rnd = () => {
-      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
-      return state / 2 ** 32;
-    };
-    for (let iter = 0; iter < 100; iter++) {
-      const rowHeight = 8 + Math.floor(rnd() * 41);
-      const laneWidth = 6 + Math.floor(rnd() * 35);
-      const renderer = new GraphRenderer({ rowHeight, laneWidth, originX: 12 });
-      const fromLane = Math.floor(rnd() * 13);
-      let toLane = Math.floor(rnd() * 13);
-      if (toLane === fromLane) toLane = (toLane + 1) % 13;
-      const offset = 1 + Math.floor(rnd() * 30);
-      const isMerge = rnd() < 0.5;
-      const rows: VisualCommitRow[] = [
-        row({
-          id: `child${iter}`,
-          lane: fromLane,
-          active_lanes: [],
-          is_merge: isMerge,
-          connections: [
-            { from_lane: fromLane, to_lane: toLane, to_row_offset: offset, is_merge: isMerge, color_index: 1 },
-          ],
-        }),
-      ];
-      for (let i = 1; i < offset; i++) rows.push(row({ id: `mid${iter}-${i}`, lane: fromLane, active_lanes: [] }));
-      rows.push(row({ id: `parent${iter}`, lane: toLane, active_lanes: [] }));
+  it(
+    "holds the rail envelope for every connector under seeded fuzz across configs",
+    () => {
+      let state = 20260826 >>> 0;
+      const rnd = () => {
+        state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+        return state / 2 ** 32;
+      };
+      for (let iter = 0; iter < 100; iter++) {
+        const rowHeight = 8 + Math.floor(rnd() * 41);
+        const laneWidth = 6 + Math.floor(rnd() * 35);
+        const renderer = new GraphRenderer({ rowHeight, laneWidth, originX: 12 });
+        const fromLane = Math.floor(rnd() * 13);
+        let toLane = Math.floor(rnd() * 13);
+        if (toLane === fromLane) toLane = (toLane + 1) % 13;
+        const offset = 1 + Math.floor(rnd() * 30);
+        const isMerge = rnd() < 0.5;
+        const rows: VisualCommitRow[] = [
+          row({
+            id: `child${iter}`,
+            lane: fromLane,
+            active_lanes: [],
+            is_merge: isMerge,
+            connections: [
+              { from_lane: fromLane, to_lane: toLane, to_row_offset: offset, is_merge: isMerge, color_index: 1 },
+            ],
+          }),
+        ];
+        for (let i = 1; i < offset; i++) rows.push(row({ id: `mid${iter}-${i}`, lane: fromLane, active_lanes: [] }));
+        rows.push(row({ id: `parent${iter}`, lane: toLane, active_lanes: [] }));
 
-      const paths = renderPaths(renderer, rows);
-      const connector = paths.find((pts) => xSpread(pts) > 1);
-      expect(connector, `iter ${iter}: connector must be drawn`).toBeDefined();
-      const first = connector![0];
-      const last = connector![connector!.length - 1];
-      const xFrom = renderer.getLaneX(fromLane);
-      const xTo = renderer.getLaneX(toLane);
-      // Endpoints are exact: the stroke starts on the child and ends on the parent.
-      expect(Math.abs(first.x - xFrom)).toBeLessThanOrEqual(0.01);
-      expect(Math.abs(first.y - renderer.getRowY(0, 0))).toBeLessThanOrEqual(0.01);
-      expect(Math.abs(last.x - xTo)).toBeLessThanOrEqual(0.01);
-      expect(Math.abs(last.y - renderer.getRowY(offset, 0))).toBeLessThanOrEqual(0.01);
-      // Bounding box: no overshoot past either column or either row.
-      const loX = Math.min(xFrom, xTo) - 0.51;
-      const hiX = Math.max(xFrom, xTo) + 0.51;
-      for (const p of connector!) {
-        expect(p.x).toBeGreaterThanOrEqual(loX);
-        expect(p.x).toBeLessThanOrEqual(hiX);
-        expect(p.y).toBeGreaterThanOrEqual(first.y - 0.51);
-        expect(p.y).toBeLessThanOrEqual(last.y + 0.51);
+        const paths = renderPaths(renderer, rows);
+        const connector = paths.find((pts) => xSpread(pts) > 1);
+        expect(connector, `iter ${iter}: connector must be drawn`).toBeDefined();
+        const first = connector![0];
+        const last = connector![connector!.length - 1];
+        const xFrom = renderer.getLaneX(fromLane);
+        const xTo = renderer.getLaneX(toLane);
+        // Endpoints are exact: the stroke starts on the child and ends on the parent.
+        expect(Math.abs(first.x - xFrom)).toBeLessThanOrEqual(0.01);
+        expect(Math.abs(first.y - renderer.getRowY(0, 0))).toBeLessThanOrEqual(0.01);
+        expect(Math.abs(last.x - xTo)).toBeLessThanOrEqual(0.01);
+        expect(Math.abs(last.y - renderer.getRowY(offset, 0))).toBeLessThanOrEqual(0.01);
+        // Bounding box: no overshoot past either column or either row.
+        const loX = Math.min(xFrom, xTo) - 0.51;
+        const hiX = Math.max(xFrom, xTo) + 0.51;
+        for (const p of connector!) {
+          expect(p.x).toBeGreaterThanOrEqual(loX);
+          expect(p.x).toBeLessThanOrEqual(hiX);
+          expect(p.y).toBeGreaterThanOrEqual(first.y - 0.51);
+          expect(p.y).toBeLessThanOrEqual(last.y + 0.51);
+        }
+        assertRailEnvelope(
+          connector!,
+          rowHeight,
+          `iter ${iter} (rh=${rowHeight} lw=${laneWidth} ${fromLane}->${toLane} +${offset} merge=${isMerge})`,
+        );
       }
-      assertRailEnvelope(connector!, rowHeight, `iter ${iter} (rh=${rowHeight} lw=${laneWidth} ${fromLane}->${toLane} +${offset} merge=${isMerge})`);
-    }
-  }, STRESS_TIMEOUT_MS);
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   describe("scholarlm confluence fixture (real solver output behind the artifact screenshot)", () => {
     const rows = scholarlmConfluence as VisualCommitRow[];

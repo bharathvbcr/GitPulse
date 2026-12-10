@@ -23,7 +23,8 @@ function init(overrides: Partial<InitReport> = {}): InitReport {
     exclude: { status: "added", file: "/w/a/.git/info/exclude", pattern: "/.devmap/" },
     workspace_registry: "/w/a/.devmap/workspace.json",
     workspace_reason: null,
-    skipped_untrusted: [], skipped_unavailable: [],
+    skipped_untrusted: [],
+    skipped_unavailable: [],
     devmap_available: true,
     ...overrides,
   };
@@ -89,8 +90,7 @@ describe("runIndexSweep", () => {
   it("keeps 'already current' apart from 'indexed'", async () => {
     const result = await runIndexSweep(targets("a", "b"), {
       initialize: async () => init(),
-      build: async (repoPath) =>
-        repoPath === "/w/a" ? built({ report: { unchanged: true } }) : built(),
+      build: async (repoPath) => (repoPath === "/w/a" ? built({ report: { unchanged: true } }) : built()),
     });
     expect(countByStatus(result)).toMatchObject({ current: 1, indexed: 1 });
     // A fleet that needed nothing must not read like one that rebuilt.

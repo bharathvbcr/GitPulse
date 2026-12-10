@@ -185,21 +185,38 @@ describe("motionReasonText", () => {
   });
 
   it("has a line for every reason a reader can see", () => {
-    for (const reason of ["playing", "settling", "still", "reduce-transparency", "reduce-motion", "hidden", "refused", "unknown", "sensing-off", "battery", "thermal", "pressure", "busy"] as const) {
+    for (const reason of [
+      "playing",
+      "settling",
+      "still",
+      "reduce-transparency",
+      "reduce-motion",
+      "hidden",
+      "refused",
+      "unknown",
+      "sensing-off",
+      "battery",
+      "thermal",
+      "pressure",
+      "busy",
+    ] as const) {
       expect(motionReasonText({ ...MOTION_IDLE, reason })?.length ?? 0, reason).toBeGreaterThan(0);
     }
   });
 });
 
 describe("motionPlan", () => {
-  it.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))("plans every layer of %s, the base being the still", (id) => {
-    const plan = motionPlan(id, { status: "none" });
-    expect(plan?.kind).toBe("builtin");
-    if (plan?.kind !== "builtin") return;
-    expect(plan.layers).toHaveLength(BACKDROP_MOTION[id].length);
-    const base = BACKDROP_MOTION[id].findIndex((layer) => layer.texture === "base");
-    if (base !== -1) expect(plan.layers[base].url).toBe(builtinBackdropUrl(id));
-  });
+  it.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))(
+    "plans every layer of %s, the base being the still",
+    (id) => {
+      const plan = motionPlan(id, { status: "none" });
+      expect(plan?.kind).toBe("builtin");
+      if (plan?.kind !== "builtin") return;
+      expect(plan.layers).toHaveLength(BACKDROP_MOTION[id].length);
+      const base = BACKDROP_MOTION[id].findIndex((layer) => layer.texture === "base");
+      if (base !== -1) expect(plan.layers[base].url).toBe(builtinBackdropUrl(id));
+    },
+  );
 
   it("plays a custom video over its still, and has nothing for a custom image or none", () => {
     const ready = { status: "ready" as const, url: "blob:still", name: "loop.mp4", width: 10, height: 10 };

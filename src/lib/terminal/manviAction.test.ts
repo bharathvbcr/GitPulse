@@ -15,12 +15,24 @@ const request = {
   label: "npm test",
 };
 const result = (over: Record<string, unknown> = {}) => ({
-  command: "npm test", gated: false, policy: null, timed_out: false, exit_code: 0,
-  stdout_tail: "", stderr_tail: "", truncated: false, truncation_reason: null, duration_ms: 5, ...over,
+  command: "npm test",
+  gated: false,
+  policy: null,
+  timed_out: false,
+  exit_code: 0,
+  stdout_tail: "",
+  stderr_tail: "",
+  truncated: false,
+  truncation_reason: null,
+  duration_ms: 5,
+  ...over,
 });
 
 describe("runManviAction", () => {
-  beforeEach(() => { invoke.mockReset(); recordAction.mockReset(); });
+  beforeEach(() => {
+    invoke.mockReset();
+    recordAction.mockReset();
+  });
 
   it("sends one bounded call with the shared timeout and the caller's action kind", async () => {
     invoke.mockResolvedValue(result());
@@ -38,7 +50,11 @@ describe("runManviAction", () => {
     expect(res.exit_code).toBe(2);
     expect(recordAction).toHaveBeenCalledTimes(1);
     expect(recordAction).toHaveBeenCalledWith({
-      repoPath: "/repo", kind: "coverage-step", label: "npm test", ok: false, verdict: { decision: "allow" },
+      repoPath: "/repo",
+      kind: "coverage-step",
+      label: "npm test",
+      ok: false,
+      verdict: { decision: "allow" },
     });
   });
 
@@ -53,6 +69,11 @@ describe("runManviAction", () => {
     invoke.mockRejectedValue(boom);
     await expect(runManviAction(request)).rejects.toBe(boom);
     expect(recordAction).toHaveBeenCalledTimes(1);
-    expect(recordAction).toHaveBeenCalledWith({ repoPath: "/repo", kind: "coverage-step", label: "npm test", ok: false });
+    expect(recordAction).toHaveBeenCalledWith({
+      repoPath: "/repo",
+      kind: "coverage-step",
+      label: "npm test",
+      ok: false,
+    });
   });
 });

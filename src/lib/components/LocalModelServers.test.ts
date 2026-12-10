@@ -6,10 +6,7 @@ import { render } from "svelte/server";
 import { functionBody } from "../stores/sourceScan";
 import LocalModelServers from "./LocalModelServers.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "LocalModelServers.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "LocalModelServers.svelte"), "utf8");
 
 describe("LocalModelServers", () => {
   it("renders the card heading and the Claude model control it sits with", () => {

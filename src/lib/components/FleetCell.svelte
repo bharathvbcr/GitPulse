@@ -69,9 +69,7 @@
    * and a baseline the value has not moved from — because neither is something
    * to draw. What matters is that neither renders as a zero.
    */
-  const deltaText = $derived(
-    cell.kind === "read" && cell.delta ? formatDelta(cell.delta, deltaUnit) : "",
-  );
+  const deltaText = $derived(cell.kind === "read" && cell.delta ? formatDelta(cell.delta, deltaUnit) : "");
 
   const now = Date.now();
   const alignClass = $derived(align === "right" ? "text-right justify-end" : "text-left justify-start");

@@ -3,8 +3,7 @@ import { formatError } from "../ui/formatError";
 
 /** One worktree's task binding, or why it could not be read. */
 export type WorktreeTaskRead =
-  | { path: string; taskId: string | null; ok: true }
-  | { path: string; taskId: null; ok: false; detail: string };
+  { path: string; taskId: string | null; ok: true } | { path: string; taskId: null; ok: false; detail: string };
 
 type TaskCall = <T>(command: string, args: { repoPath: string; worktreePath: string }) => Promise<T>;
 

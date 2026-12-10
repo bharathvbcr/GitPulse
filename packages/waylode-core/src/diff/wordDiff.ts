@@ -48,10 +48,7 @@ function computeLcsTable(a: string[], b: string[]): number[][] {
   const table: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
   for (let i = 1; i <= m; i++) {
     for (let j = 1; j <= n; j++) {
-      table[i][j] =
-        a[i - 1] === b[j - 1]
-          ? table[i - 1][j - 1] + 1
-          : Math.max(table[i - 1][j], table[i][j - 1]);
+      table[i][j] = a[i - 1] === b[j - 1] ? table[i - 1][j - 1] + 1 : Math.max(table[i - 1][j], table[i][j - 1]);
     }
   }
   return table;
@@ -246,18 +243,12 @@ export interface ReplacementBlock {
   end: number;
 }
 
-export function replacementBlockBounds(
-  lines: AnnotatedDiffLine[],
-  index: number,
-): [number, number] | null {
+export function replacementBlockBounds(lines: AnnotatedDiffLine[], index: number): [number, number] | null {
   const block = replacementBlock(lines, index);
   return block ? [block.start, block.end] : null;
 }
 
-export function replacementBlock(
-  lines: AnnotatedDiffLine[],
-  index: number,
-): ReplacementBlock | null {
+export function replacementBlock(lines: AnnotatedDiffLine[], index: number): ReplacementBlock | null {
   const line = lines[index];
   if (!line || (line.type !== "del" && line.type !== "add")) return null;
   let start = index;
@@ -309,11 +300,7 @@ export function annotateAround(
   }
 }
 
-export function annotateRange(
-  lines: AnnotatedDiffLine[],
-  start: number,
-  end: number,
-): AnnotatedDiffLine[] {
+export function annotateRange(lines: AnnotatedDiffLine[], start: number, end: number): AnnotatedDiffLine[] {
   const lo = Math.max(0, start);
   const hi = Math.min(lines.length, end);
   const slice = lines.slice(lo, hi);

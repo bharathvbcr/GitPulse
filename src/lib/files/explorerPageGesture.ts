@@ -65,9 +65,7 @@ interface ClosestCapable {
 
 function canAskClosest(target: unknown): target is ClosestCapable {
   return (
-    typeof target === "object" &&
-    target !== null &&
-    typeof (target as { closest?: unknown }).closest === "function"
+    typeof target === "object" && target !== null && typeof (target as { closest?: unknown }).closest === "function"
   );
 }
 

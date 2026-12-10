@@ -15,11 +15,7 @@ import {
   type DevmapPreviewFileResult,
   type DevmapPreviewReport,
 } from "./types";
-import {
-  boundText,
-  summarizeWalkIncomplete,
-  WALK_INCOMPLETE_MAX_CHARS,
-} from "./walkIncomplete";
+import { boundText, summarizeWalkIncomplete, WALK_INCOMPLETE_MAX_CHARS } from "./walkIncomplete";
 import { asRecord } from "../record";
 
 /**
@@ -47,9 +43,7 @@ function asNumber(value: unknown, fallback = 0): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-function normalizeBrokenCallers(
-  raw: unknown,
-): CodeintelResponse<DevmapPreviewCaller> {
+function normalizeBrokenCallers(raw: unknown): CodeintelResponse<DevmapPreviewCaller> {
   const rec = asRecord(raw);
   if (!rec) {
     return {
@@ -73,20 +67,13 @@ function normalizeBrokenCallers(
       const detail = res.Unavailable;
       if (typeof detail === "string") reason = boundEngineText(detail);
       else if (detail && typeof detail === "object" && "reason" in detail) {
-        reason = boundEngineText(
-          asString((detail as { reason?: unknown }).reason, reason ?? ""),
-        );
+        reason = boundEngineText(asString((detail as { reason?: unknown }).reason, reason ?? ""));
       }
     }
   }
 
-  const items = Array.isArray(rec.items)
-    ? (rec.items as DevmapPreviewCaller[])
-    : [];
-  const foldedWalk =
-    typeof rec.walk_incomplete === "string"
-      ? summarizeWalkIncomplete([rec.walk_incomplete])
-      : null;
+  const items = Array.isArray(rec.items) ? (rec.items as DevmapPreviewCaller[]) : [];
+  const foldedWalk = typeof rec.walk_incomplete === "string" ? summarizeWalkIncomplete([rec.walk_incomplete]) : null;
   const source_freshness = rec.source_freshness
     ? parseSourceFreshness(rec.source_freshness, "preview")
     : unverifiedSourceFreshness();
@@ -103,10 +90,7 @@ function normalizeBrokenCallers(
 }
 
 /** Parse one file's preview report from the CLI/IPC Value. */
-export function normalizePreviewReport(
-  raw: unknown,
-  fallbackPath = "",
-): DevmapPreviewReport | null {
+export function normalizePreviewReport(raw: unknown, fallbackPath = ""): DevmapPreviewReport | null {
   const rec = asRecord(raw);
   if (!rec) return null;
   return {
@@ -131,9 +115,7 @@ export function normalizePreviewReport(
 }
 
 /** Normalize a whole file result so UI code always sees typed reports. */
-export function normalizePreviewFileResult(
-  raw: DevmapPreviewFileResult,
-): DevmapPreviewFileResult {
+export function normalizePreviewFileResult(raw: DevmapPreviewFileResult): DevmapPreviewFileResult {
   if (!raw.report) return raw;
   const report = normalizePreviewReport(raw.report, raw.file_path);
   return { ...raw, report };

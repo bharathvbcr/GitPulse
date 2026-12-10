@@ -50,7 +50,10 @@ describe("previewStore.refresh", () => {
   it("does not start a second in-flight preview for the same key", async () => {
     let release!: (value: string) => void;
     vi.mocked(invoke).mockImplementation(
-      () => new Promise((resolve) => { release = resolve; }),
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
     );
     const first = previewStore.refresh("/repo", ["src/a.ts"]);
     await Promise.resolve();
@@ -80,7 +83,9 @@ describe("previewStore.refresh", () => {
     vi.mocked(invoke).mockImplementation((_cmd, args) => {
       const filePath = (args as { filePath: string }).filePath;
       return new Promise((resolve, reject) => {
-        releases.set(filePath, () => (filePath === "src/b.ts" ? reject("permission denied") : resolve(`// ${filePath}\n`)));
+        releases.set(filePath, () =>
+          filePath === "src/b.ts" ? reject("permission denied") : resolve(`// ${filePath}\n`),
+        );
       });
     });
     const paths = ["src/a.ts", "src/b.ts", "src/c.ts", "src/d.ts"];

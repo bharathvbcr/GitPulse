@@ -173,22 +173,26 @@
 
   const repoPaths = $derived(repositoryPaths($registered, $repoStore.openTabs, pathOpts));
 
-  const taskProbe = $derived(taskProbeFromBoard($board, {
-    records: $terminalSessions,
-    requests: $taskTerminalRequests,
-    activity: (sessionId) => $sessionActivity.get(sessionId),
-    notices: (runId) => $attemptNotices.get(runId),
-    sessionLimit: $terminalSessionLimit,
-    now,
-    repositoryPath: (id) => repoPaths.get(id) ?? null,
-  }));
+  const taskProbe = $derived(
+    taskProbeFromBoard($board, {
+      records: $terminalSessions,
+      requests: $taskTerminalRequests,
+      activity: (sessionId) => $sessionActivity.get(sessionId),
+      notices: (runId) => $attemptNotices.get(runId),
+      sessionLimit: $terminalSessionLimit,
+      now,
+      repositoryPath: (id) => repoPaths.get(id) ?? null,
+    }),
+  );
 
-  const plane = $derived(projectAgentPlane({
-    probes: $agentPlaneStore.probes,
-    terminals,
-    tasks: taskProbe,
-    paths: pathOpts,
-  }));
+  const plane = $derived(
+    projectAgentPlane({
+      probes: $agentPlaneStore.probes,
+      terminals,
+      tasks: taskProbe,
+      paths: pathOpts,
+    }),
+  );
   // The plane is a tree: a terminal that continues an attempt, and a child
   // agent process, sit under the row they came from. The scope and the filter
   // pick roots, and a kept root keeps everything under it; `collapsed` only
@@ -216,11 +220,16 @@
   // Mavi threads are agents too: listed under the plane's rows, in its
   // columns, under the same filter and scope, and counted in the headline.
   const rawMaviRows = $derived(
-    maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
-      filter,
-      scope: $agentsRepositoryScope || null,
-      sameRepo: (a, b) => sameRepo(a, b, pathOpts),
-    }),
+    maviAgentRows(
+      maviStore.records,
+      (record) => maviStore.summaryOf(record),
+      (record) => maviStore.status(record),
+      {
+        filter,
+        scope: $agentsRepositoryScope || null,
+        sameRepo: (a, b) => sameRepo(a, b, pathOpts),
+      },
+    ),
   );
   const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
   const groupMode = $derived($interfaceStore.agentsGroupByRepo);
@@ -241,10 +250,7 @@
       if (row.attentionUrgency === "error" || row.attention.includes("error")) {
         blocking += 1;
         error += 1;
-      } else if (
-        row.attentionUrgency === "blocking" ||
-        row.attention.some((reason) => BLOCKING_REASONS.has(reason))
-      ) {
+      } else if (row.attentionUrgency === "blocking" || row.attention.some((reason) => BLOCKING_REASONS.has(reason))) {
         blocking += 1;
       } else {
         done += 1;
@@ -305,13 +311,13 @@
   );
   const maviClause = $derived(maviHeadline(maviRows));
   const headline = $derived(
-    maviClause ? `${planeHeadline(plane, countAgentRows(visible))} · ${maviClause}` : planeHeadline(plane, countAgentRows(visible)),
+    maviClause
+      ? `${planeHeadline(plane, countAgentRows(visible))} · ${maviClause}`
+      : planeHeadline(plane, countAgentRows(visible)),
   );
   // Exactly one row is in the tab order (a roving tabindex), and it is the one
   // last focused while that row is still drawn.
-  const activeId = $derived(
-    navItems.some((item) => item.id === focusedId) ? focusedId : (navItems[0]?.id ?? null),
-  );
+  const activeId = $derived(navItems.some((item) => item.id === focusedId) ? focusedId : (navItems[0]?.id ?? null));
   const visibleColumnCount = $derived(
     1 +
       (columnVisible("checkout") ? 1 : 0) +
@@ -325,9 +331,23 @@
   const notes = $derived<GapNote[]>([
     ...plane.gaps,
     ...($registeredStatus.error
-      ? [{ kind: "partial" as const, repoPath: "", label: "Repositories", reason: `Couldn't read the registered repositories, so a run's repository is not named. ${$registeredStatus.error}` }]
+      ? [
+          {
+            kind: "partial" as const,
+            repoPath: "",
+            label: "Repositories",
+            reason: `Couldn't read the registered repositories, so a run's repository is not named. ${$registeredStatus.error}`,
+          },
+        ]
       : !$registeredStatus.complete
-        ? [{ kind: "partial" as const, repoPath: "", label: "Repositories", reason: "The registered repository list was capped. Some runs may not name their repository." }]
+        ? [
+            {
+              kind: "partial" as const,
+              repoPath: "",
+              label: "Repositories",
+              reason: "The registered repository list was capped. Some runs may not name their repository.",
+            },
+          ]
         : []),
   ]);
   // The same failure in every repository is one line naming them all, not
@@ -376,10 +396,7 @@
     ) {
       return "danger";
     }
-    if (
-      row.attentionUrgency === "blocking" ||
-      row.attention.some((reason) => BLOCKING_REASONS.has(reason))
-    ) {
+    if (row.attentionUrgency === "blocking" || row.attention.some((reason) => BLOCKING_REASONS.has(reason))) {
       return "warn";
     }
     if (row.attention.some((reason) => NOTIFICATION_REASONS.has(reason))) {
@@ -470,7 +487,7 @@
 
   /** The run behind a row, from the board's read when it has it. */
   async function runOf(runId: string) {
-    return get(board).runs.find((run) => run.id === runId) ?? await getTaskRun(runId);
+    return get(board).runs.find((run) => run.id === runId) ?? (await getTaskRun(runId));
   }
 
   /**
@@ -536,7 +553,12 @@
       if (!(await repoStore.trustRepo(path))) return;
       interfaceStore.setGlobalSurface("repository");
       let readyPath: string | null = null;
-      const opened = await repoStore.openRepo(path, { activate: true, onReady: (canonical) => { readyPath = canonical; } });
+      const opened = await repoStore.openRepo(path, {
+        activate: true,
+        onReady: (canonical) => {
+          readyPath = canonical;
+        },
+      });
       const at = opened ? (readyPath ?? path) : null;
       if (!at) {
         toastStore.error(`Couldn't open ${path}, so nothing was started.`);
@@ -713,7 +735,7 @@
         }
         break;
       case "Enter": {
-        const parent = entry.row.parentId ? rowsById.get(entry.row.parentId) ?? null : null;
+        const parent = entry.row.parentId ? (rowsById.get(entry.row.parentId) ?? null) : null;
         const primary = agentRowActions(entry.row, parent, $interfaceStore.terminalLauncher)[0];
         if (primary) runAction(primary);
         break;
@@ -810,29 +832,22 @@
           {/if}
         </button>
       </div>
-        <button
-          type="button"
-          class="gp-btn" data-size="sm"
-          onclick={refresh}
-          disabled={scanning}
-        >
-          <RefreshCw size={11} class={scanning ? "animate-spin" : ""} />
-          <span>Refresh</span>
-        </button>
-        {#if scanning}
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => agentPlaneStore.cancel()}>
-            Cancel
-          </button>
-        {/if}
-        <button
-          type="button"
-          class="gp-icon-btn"
-          onclick={() => interfaceStore.setAgentsOpen(false)}
-          title="Close Agents"
-          aria-label="Close Agents"
-        >
-          <X size={14} />
-        </button>
+      <button type="button" class="gp-btn" data-size="sm" onclick={refresh} disabled={scanning}>
+        <RefreshCw size={11} class={scanning ? "animate-spin" : ""} />
+        <span>Refresh</span>
+      </button>
+      {#if scanning}
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => agentPlaneStore.cancel()}> Cancel </button>
+      {/if}
+      <button
+        type="button"
+        class="gp-icon-btn"
+        onclick={() => interfaceStore.setAgentsOpen(false)}
+        title="Close Agents"
+        aria-label="Close Agents"
+      >
+        <X size={14} />
+      </button>
     {/snippet}
   </PageHeader>
 
@@ -840,7 +855,10 @@
        Inbox has neither, and showing them there offered controls that did
        nothing. Each group is labelled rather than told apart by a divider. -->
   {#if activeView === "plane"}
-    <div class="shrink-0 min-w-0 flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3.5 py-2" data-testid="agents-toolbar">
+    <div
+      class="shrink-0 min-w-0 flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3.5 py-2"
+      data-testid="agents-toolbar"
+    >
       {#if scopeLabel && $agentsRepositoryScope}
         <span class="gp-chip" data-tone="accent" data-kind="removable" data-testid="agents-scope">
           <RepoLogo path={$agentsRepositoryScope} name={scopeLabel} size={12} />
@@ -858,7 +876,11 @@
         </span>
       {/if}
       <div class="relative min-w-64 flex-1 max-w-80" data-width-cap="toolbar search field">
-        <Search size={12} class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted" aria-hidden="true" />
+        <Search
+          size={12}
+          class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
+          aria-hidden="true"
+        />
         <input
           bind:this={searchInput}
           type="text"
@@ -896,8 +918,8 @@
         {:else}
           <kbd
             class="gp-keycap pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-micro text-textMuted"
-            aria-hidden="true"
-          >/</kbd>
+            aria-hidden="true">/</kbd
+          >
         {/if}
       </div>
       {#if searchQuery.trim() !== ""}
@@ -949,7 +971,9 @@
           <Columns3 size={12} aria-hidden="true" />
           <span>Columns</span>
           {#if hidden.size > 0}
-            <span class="tabular-nums text-textMuted">({AGENT_COLUMNS.length - hidden.size}/{AGENT_COLUMNS.length})</span>
+            <span class="tabular-nums text-textMuted"
+              >({AGENT_COLUMNS.length - hidden.size}/{AGENT_COLUMNS.length})</span
+            >
           {/if}
         </button>
         {#if columnMenuOpen}
@@ -1061,7 +1085,8 @@
           <span class="text-meta text-textMuted">{plural(notes.length, "note", "notes")}</span>
           <button
             type="button"
-            class="gp-btn ml-auto" data-size="sm"
+            class="gp-btn ml-auto"
+            data-size="sm"
             onclick={refresh}
             disabled={scanning}
             data-testid="agents-gaps-retry"
@@ -1073,7 +1098,8 @@
         <ul class="flex flex-col gap-1.5 px-3 pb-2.5 pl-[33px] max-h-56 overflow-y-auto">
           {#each noteGroups as group (group.key)}
             <li class="text-meta text-textSecondary min-w-0" role="status" data-gap-kind={group.kind}>
-              <span class="font-medium text-textPrimary">{gapGroupTitle(group)}.</span> {group.reason}
+              <span class="font-medium text-textPrimary">{gapGroupTitle(group)}.</span>
+              {group.reason}
               {#if group.labels.length > 1}
                 <!-- Every name, wrapped: the card scrolls, so none is dropped. -->
                 <span class="mt-0.5 block text-textMuted" data-gap-names>{group.labels.join(", ")}</span>
@@ -1144,7 +1170,11 @@
             {#each attentionTrayRows as row (row.id)}
               {@const tone = attentionTone(row)}
               {@const attTs = attentionTimestamp(row)}
-              {@const primaryAction = agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher)[0]}
+              {@const primaryAction = agentRowActions(
+                row,
+                row.parentId ? (rowsById.get(row.parentId) ?? null) : null,
+                $interfaceStore.terminalLauncher,
+              )[0]}
               <li
                 class="flex flex-wrap items-center gap-2 rounded-md px-2 py-1.5 hover:bg-surfaceHover/60"
                 data-testid="agents-attention-item"
@@ -1169,11 +1199,7 @@
                     <span class="text-meta text-textMuted truncate">
                       {row.repoLabel}{row.checkout ? ` · ${row.checkout}` : ""}
                     </span>
-                    <span
-                      class="gp-chip font-medium"
-                      data-tone={tone}
-                      data-urgency={row.attentionUrgency ?? undefined}
-                    >
+                    <span class="gp-chip font-medium" data-tone={tone} data-urgency={row.attentionUrgency ?? undefined}>
                       <span>{row.attentionLabel || "—"}</span>
                     </span>
                     {#if attTs !== null}
@@ -1205,7 +1231,11 @@
                       {:else if primaryAction.kind === "start"}<Play size={11} />
                       {:else if primaryAction.kind === "review"}<FileDiff size={11} />
                       {:else}<FolderOpen size={11} />{/if}
-                      <span>{primaryAction.kind === "start" && starting === primaryAction.target.id ? "Starting…" : primaryAction.label}</span>
+                      <span
+                        >{primaryAction.kind === "start" && starting === primaryAction.target.id
+                          ? "Starting…"
+                          : primaryAction.label}</span
+                      >
                     </button>
                   {/if}
                   {#if isInformationalRow(row)}
@@ -1230,399 +1260,444 @@
       </section>
     {/if}
 
-  <div class="gp-page">
-    {#if visible.length === 0 && maviRows.length > 0}
-      <!-- Mavi threads below are agent work, so no "nothing here" state; an
+    <div class="gp-page">
+      {#if visible.length === 0 && maviRows.length > 0}
+        <!-- Mavi threads below are agent work, so no "nothing here" state; an
            unread or failed plane still says so rather than looking quiet. -->
-      {#if plane.gaps.some((gap) => gap.kind === "failed" || gap.kind === "skipped")}
-        <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Sessions couldn't be read. The notes above are the reason, not an empty workspace.</div></div>
-      {:else if plane.gaps.length > 0 || scanning}
-        <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div></div>
-      {/if}
-    {:else if visible.length === 0}
-      <div class="gp-page-body" data-testid="agents-empty">
-        {#if searchQuery.trim() !== ""}
-          <EmptyState
-            compact
-            icon={Search}
-            title={`No agents match “${searchQuery.trim()}”`}
-            hint={filter !== "all" ? "Active filter may also hide matching rows." : "Try another session, repository, or branch."}
-            action={{
-              label: "Clear search",
-              onClick: () => {
-                searchQuery = "";
-                searchInput?.focus();
-              },
-              icon: X,
-            }}
-          />
-          {#if filter !== "all"}
-            <div class="mt-2 flex justify-center">
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                data-testid="agents-empty-show-all"
-                onclick={() => interfaceStore.setAgentsFilter("all")}
-              >
-                Show all
-              </button>
-            </div>
-          {/if}
-        {:else if scopeLabel && plane.rows.length > 0 && scoped.length === 0}
-          <EmptyState
-            compact
-            icon={Bot}
-            title="No agent work in {scopeLabel}"
-            hint="No agent checkouts, terminals or task runs here. Other repositories have {plural(plane.rows.length, "row", "rows")}; clear the scope to see them."
-            action={{
-              label: "Show all repositories",
-              onClick: () => setAgentsRepositoryScope(null),
-              icon: X,
-            }}
-          />
-        {:else if plane.rows.length > 0}
-          <EmptyState
-            compact
-            icon={Bot}
-            title="Nothing matches this filter"
-            hint="The headline still counts the {plural(plane.rows.length, "row", "rows")} it hid."
-            action={{
-              label: "Show all",
-              onClick: () => interfaceStore.setAgentsFilter("all"),
-              icon: X,
-            }}
-          />
-        {:else if plane.gaps.some((gap) => gap.kind === "failed" || gap.kind === "skipped")}
-          <div class="gp-notice" data-tone="unknown" role="status">Sessions couldn't be read. The notes above are the reason, not an empty workspace.</div>
+        {#if plane.gaps.some((gap) => gap.kind === "failed" || gap.kind === "skipped")}
+          <div class="gp-page-body"
+            ><div class="gp-notice" data-tone="unknown" role="status"
+              >Sessions couldn't be read. The notes above are the reason, not an empty workspace.</div
+            ></div
+          >
         {:else if plane.gaps.length > 0 || scanning}
-          <div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div>
-        {:else}
-          <EmptyState compact icon={Bot} title="No agent work yet" hint="No agent checkouts, terminals or task runs in the open repositories. A checkout appears when its path is an agent worktree. A terminal appears when this window started it." />
+          <div class="gp-page-body"
+            ><div class="gp-notice" data-tone="unknown" role="status"
+              >Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div
+            ></div
+          >
         {/if}
-      </div>
-    {:else if visible.length > 0}
-      <!-- A table whose rows nest is a treegrid (ARIA authoring practices); the
+      {:else if visible.length === 0}
+        <div class="gp-page-body" data-testid="agents-empty">
+          {#if searchQuery.trim() !== ""}
+            <EmptyState
+              compact
+              icon={Search}
+              title={`No agents match “${searchQuery.trim()}”`}
+              hint={filter !== "all"
+                ? "Active filter may also hide matching rows."
+                : "Try another session, repository, or branch."}
+              action={{
+                label: "Clear search",
+                onClick: () => {
+                  searchQuery = "";
+                  searchInput?.focus();
+                },
+                icon: X,
+              }}
+            />
+            {#if filter !== "all"}
+              <div class="mt-2 flex justify-center">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="agents-empty-show-all"
+                  onclick={() => interfaceStore.setAgentsFilter("all")}
+                >
+                  Show all
+                </button>
+              </div>
+            {/if}
+          {:else if scopeLabel && plane.rows.length > 0 && scoped.length === 0}
+            <EmptyState
+              compact
+              icon={Bot}
+              title="No agent work in {scopeLabel}"
+              hint="No agent checkouts, terminals or task runs here. Other repositories have {plural(
+                plane.rows.length,
+                'row',
+                'rows',
+              )}; clear the scope to see them."
+              action={{
+                label: "Show all repositories",
+                onClick: () => setAgentsRepositoryScope(null),
+                icon: X,
+              }}
+            />
+          {:else if plane.rows.length > 0}
+            <EmptyState
+              compact
+              icon={Bot}
+              title="Nothing matches this filter"
+              hint="The headline still counts the {plural(plane.rows.length, 'row', 'rows')} it hid."
+              action={{
+                label: "Show all",
+                onClick: () => interfaceStore.setAgentsFilter("all"),
+                icon: X,
+              }}
+            />
+          {:else if plane.gaps.some((gap) => gap.kind === "failed" || gap.kind === "skipped")}
+            <div class="gp-notice" data-tone="unknown" role="status"
+              >Sessions couldn't be read. The notes above are the reason, not an empty workspace.</div
+            >
+          {:else if plane.gaps.length > 0 || scanning}
+            <div class="gp-notice" data-tone="unknown" role="status"
+              >Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div
+            >
+          {:else}
+            <EmptyState
+              compact
+              icon={Bot}
+              title="No agent work yet"
+              hint="No agent checkouts, terminals or task runs in the open repositories. A checkout appears when its path is an agent worktree. A terminal appears when this window started it."
+            />
+          {/if}
+        </div>
+      {:else if visible.length > 0}
+        <!-- A table whose rows nest is a treegrid (ARIA authoring practices); the
            rows carry their level and open state, and the arrow keys move through
            them (harness/agents.html drives them). -->
-      <!-- Justified: Svelte's rule only knows the flat table, not the treegrid. -->
-      <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
-      <table
-        bind:this={treegrid}
-        role="treegrid"
-        aria-label="Agent checkouts, terminals, task runs and the child sessions under them"
-        class="w-full text-left border-collapse {compact ? 'text-meta' : 'text-xs'}"
-      >
-        <caption class="sr-only">Agent checkouts, terminals and task runs across open repositories</caption>
-        <thead class="sticky top-0 bg-background text-textMuted">
-          <tr>
-            <th scope="col" class="px-4 py-2 font-medium">Agent</th>
-            {#if columnVisible("checkout")}<th scope="col" class="px-3 py-2 font-medium">Checkout</th>{/if}
-            {#if columnVisible("presence")}<th scope="col" class="px-3 py-2 font-medium">Presence</th>{/if}
-            {#if columnVisible("attention")}<th scope="col" class="px-3 py-2 font-medium">Attention</th>{/if}
-            {#if columnVisible("parallel")}<th scope="col" class="px-3 py-2 font-medium">Parallel</th>{/if}
-            {#if columnVisible("changes")}<th scope="col" class="px-3 py-2 font-medium">Changes</th>{/if}
-          </tr>
-        </thead>
-        <tbody>
-          {#each navItems as item, index (item.id)}
-            {#if item.kind === "group"}
-              {@const group = item.group}
-              <tr
-                class="bg-surface/60 hover:bg-surfaceHover/60 cursor-pointer focus-visible:outline-2 focus-visible:outline-accent"
-                data-testid="agents-repo-group"
-                data-repo-path={group.repoPath}
-                data-row-id={item.id}
-                aria-level={1}
-                aria-posinset={item.posInSet}
-                aria-setsize={item.setSize}
-                aria-expanded={item.expanded}
-                tabindex={item.id === activeId ? 0 : -1}
-                onclick={() => setRepoExpanded(group.key, !item.expanded)}
-                onfocus={(event) => {
-                  if (event.target === event.currentTarget) focusedId = item.id;
-                }}
-                onkeydown={(event) => onGroupKey(event, item, index)}
-              >
-                <td colspan={visibleColumnCount} class="px-4 py-1.5">
-                  <div class="flex flex-wrap items-center gap-2 min-w-0">
-                    <button
-                      type="button"
-                      class="gp-icon-btn shrink-0"
-                      data-size="sm"
-                      tabindex="-1"
-                      aria-label="{item.expanded ? 'Collapse' : 'Expand'} {group.repoLabel}"
-                      title={item.expanded ? "Collapse" : "Expand"}
-                      data-testid="agents-repo-group-toggle"
-                      onclick={(event) => {
-                        event.stopPropagation();
-                        setRepoExpanded(group.key, !item.expanded);
-                      }}
-                    >
-                      {#if item.expanded}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
-                    </button>
-                    {#if group.repoPath}
-                      <RepoLogo path={group.repoPath} name={group.repoLabel} size={16} />
-                    {:else}
-                      <Bot size={16} class="shrink-0 text-textMuted" aria-hidden="true" />
-                    {/if}
-                    <span class="font-semibold text-textPrimary truncate">{group.repoLabel}</span>
-                    <span class="gp-chip" data-kind="count" data-tone="neutral">{group.total}</span>
-                    {#if group.running > 0}
-                      <span class="gp-chip" data-tone="accent" data-testid="agents-repo-group-running">
-                        <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
-                        <span>{group.running} running</span>
-                      </span>
-                    {/if}
-                    {#if group.attention > 0}
-                      <span class="gp-chip" data-tone="warn" data-testid="agents-repo-group-attention">
-                        <ShieldAlert size={11} aria-hidden="true" />
-                        <span>{group.attention} {group.attention === 1 ? "needs" : "need"} attention</span>
-                      </span>
-                    {/if}
-                    {#if group.done > 0}
-                      <span class="gp-chip" data-tone="info" data-testid="agents-repo-group-done">
-                        <CheckCircle2 size={11} class="text-ok shrink-0" aria-hidden="true" />
-                        <span>{group.done} done</span>
-                      </span>
-                    {/if}
-                    {#if repoGroups.length > 1 && group.repoPath}
+        <!-- Justified: Svelte's rule only knows the flat table, not the treegrid. -->
+        <!-- svelte-ignore a11y_no_noninteractive_element_to_interactive_role -->
+        <table
+          bind:this={treegrid}
+          role="treegrid"
+          aria-label="Agent checkouts, terminals, task runs and the child sessions under them"
+          class="w-full text-left border-collapse {compact ? 'text-meta' : 'text-xs'}"
+        >
+          <caption class="sr-only">Agent checkouts, terminals and task runs across open repositories</caption>
+          <thead class="sticky top-0 bg-background text-textMuted">
+            <tr>
+              <th scope="col" class="px-4 py-2 font-medium">Agent</th>
+              {#if columnVisible("checkout")}<th scope="col" class="px-3 py-2 font-medium">Checkout</th>{/if}
+              {#if columnVisible("presence")}<th scope="col" class="px-3 py-2 font-medium">Presence</th>{/if}
+              {#if columnVisible("attention")}<th scope="col" class="px-3 py-2 font-medium">Attention</th>{/if}
+              {#if columnVisible("parallel")}<th scope="col" class="px-3 py-2 font-medium">Parallel</th>{/if}
+              {#if columnVisible("changes")}<th scope="col" class="px-3 py-2 font-medium">Changes</th>{/if}
+            </tr>
+          </thead>
+          <tbody>
+            {#each navItems as item, index (item.id)}
+              {#if item.kind === "group"}
+                {@const group = item.group}
+                <tr
+                  class="bg-surface/60 hover:bg-surfaceHover/60 cursor-pointer focus-visible:outline-2 focus-visible:outline-accent"
+                  data-testid="agents-repo-group"
+                  data-repo-path={group.repoPath}
+                  data-row-id={item.id}
+                  aria-level={1}
+                  aria-posinset={item.posInSet}
+                  aria-setsize={item.setSize}
+                  aria-expanded={item.expanded}
+                  tabindex={item.id === activeId ? 0 : -1}
+                  onclick={() => setRepoExpanded(group.key, !item.expanded)}
+                  onfocus={(event) => {
+                    if (event.target === event.currentTarget) focusedId = item.id;
+                  }}
+                  onkeydown={(event) => onGroupKey(event, item, index)}
+                >
+                  <td colspan={visibleColumnCount} class="px-4 py-1.5">
+                    <div class="flex flex-wrap items-center gap-2 min-w-0">
                       <button
                         type="button"
-                        class="gp-btn ml-auto"
+                        class="gp-icon-btn shrink-0"
                         data-size="sm"
-                        data-testid="agents-repo-focus"
-                        aria-label="Focus repository {group.repoLabel}"
+                        tabindex="-1"
+                        aria-label="{item.expanded ? 'Collapse' : 'Expand'} {group.repoLabel}"
+                        title={item.expanded ? "Collapse" : "Expand"}
+                        data-testid="agents-repo-group-toggle"
                         onclick={(event) => {
                           event.stopPropagation();
-                          setAgentsRepositoryScope(group.repoPath);
+                          setRepoExpanded(group.key, !item.expanded);
                         }}
                       >
-                        Focus repository
+                        {#if item.expanded}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
                       </button>
-                    {/if}
-                  </div>
-                </td>
-              </tr>
-            {:else}
-            {@const entry = item.entry}
-            {@const row = entry.row}
-            {@const under = rollupSummary(row)}
-            {@const activelyRunning = isRowActivelyRunning(row)}
-            {@const rowDone = isRowDone(row)}
-            <tr
-              class="hover:bg-surfaceHover/60 focus-visible:outline-2 focus-visible:outline-accent"
-              data-testid="agents-row"
-              data-row-id={row.id}
-              data-level={item.level}
-              data-origin={row.origin}
-              aria-level={item.level}
-              aria-posinset={entry.posInSet}
-              aria-setsize={entry.setSize}
-              aria-expanded={entry.expandable ? entry.expanded : undefined}
-              tabindex={row.id === activeId ? 0 : -1}
-              onfocus={(event) => {
-                if (event.target === event.currentTarget) focusedId = row.id;
-              }}
-              onkeydown={(event) => onRowKey(event, item, index)}
-            >
-              <th scope="row" class="py-2 pr-4 font-normal text-left align-top" style:padding-left="{16 + (item.level - 1) * 20}px">
-                <span class="flex items-start gap-1">
-                  {#if entry.expandable}
-                    <button
-                      type="button"
-                      class="gp-icon-btn mt-0.5 shrink-0" data-size="sm"
-                      tabindex="-1"
-                      aria-label="{entry.expanded ? 'Collapse' : 'Expand'} {row.session}"
-                      title={entry.expanded ? "Collapse" : "Expand"}
-                      data-testid="agents-row-toggle"
-                      onclick={() => setExpanded(row.id, !entry.expanded)}
-                    >
-                      {#if entry.expanded}<ChevronDown size={11} />{:else}<ChevronRight size={11} />{/if}
-                    </button>
-                  {:else if entry.level > 1}
-                    <span class="w-4 shrink-0" aria-hidden="true"></span>
-                  {/if}
-                  <LauncherIcon kind={launcherKindFor(row.launcher || row.kind)} size={14} class="mt-0.5 shrink-0" />
-                  <span class="min-w-0">
-                <span class="flex items-center gap-1.5 font-medium text-textPrimary">
-                  {#if activelyRunning && !columnVisible("attention")}
-                    <Loader2 size={11} class="gp-agent-spinner animate-spin text-accent shrink-0" aria-hidden="true" />
-                  {/if}
-                  <span class="truncate">{row.session}</span>
-                </span>
-                <span class="mt-0.5 flex items-center gap-1.5 text-textMuted min-w-0">
-                  <span class="shrink-0">{agentKindLabel(row.kind)}</span>
-                  {#if !effectiveGrouped && !$agentsRepositoryScope}
-                    <span aria-hidden="true">·</span>
-                    {#if row.repoPath}
-                      <RepoLogo path={row.repoPath} name={row.repoLabel} size={14} />
-                    {/if}
-                    <span class="truncate">{row.repoLabel}</span>
-                  {/if}
-                </span>
-                <span class="mt-1 flex flex-wrap gap-1" data-testid="agents-row-actions">
-                  {#each agentRowActions(row, row.parentId ? rowsById.get(row.parentId) ?? null : null, $interfaceStore.terminalLauncher) as action (action.kind)}
-                    <button
-                      type="button"
-                      class="gp-btn" data-size="sm"
-                      data-action={action.kind}
-                      aria-label={action.ariaLabel}
-                      title={action.title}
-                      disabled={action.kind === "start" && starting !== null}
-                      onclick={() => runAction(action)}
-                    >
-                      {#if action.kind === "terminal"}<SquareTerminal size={11} />
-                      {:else if action.kind === "task"}<ListChecks size={11} />
-                      {:else if action.kind === "start"}<Play size={11} />
-                      {:else if action.kind === "review"}<FileDiff size={11} />
-                      {:else}<FolderOpen size={11} />{/if}
-                      <span>{action.kind === "start" && starting === action.target.id ? "Starting…" : action.label}</span>
-                    </button>
-                  {/each}
-                </span>
-                  </span>
-                </span>
-              </th>
-              {#if columnVisible("checkout")}
-                <td class="px-3 py-2 align-top text-textSecondary">{row.checkout}</td>
-              {/if}
-              {#if columnVisible("presence")}
-                <td class="px-3 py-2 align-top" title={row.presenceDetail}>
-                  <span class="inline-flex items-center gap-1.5">
-                    {#if row.presence === "live"}
-                      <span class="gp-live-dot" aria-hidden="true"></span>
-                    {/if}
-                    <span>{presenceWord(row)}</span>
-                  </span>
-                  {#if under.presence}
-                    <span class="block text-textMuted" data-testid="agents-row-rollup-presence">{under.presence}</span>
-                  {/if}
-                </td>
-              {/if}
-              {#if columnVisible("attention")}
-                {@const attTs = attentionTimestamp(row)}
-                <td class="px-3 py-2 align-top min-w-0">
-                  {#if !row.attentionObserved}
-                    <span
-                      class="gp-chip font-medium"
-                      data-tone="unknown"
-                      title="Nothing in this window watches what this process asks for."
-                    >
-                      <CircleHelp size={11} />
-                      <span>Not observed</span>
-                    </span>
-                  {:else if row.attention.length > 0 || row.attentionLabel}
-                    {@const tone = attentionTone(row)}
-                    <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-                      <span
-                        class="gp-chip font-medium"
-                        data-tone={tone}
-                        data-urgency={row.attentionUrgency ?? undefined}
-                      >
-                        {#if tone === "danger"}
-                          <AlertCircle size={11} />
-                        {:else if tone === "warn"}
-                          <ShieldAlert size={11} />
-                        {:else if rowDone && row.attention.includes("finished")}
-                          <CheckCircle2 size={11} class="text-ok shrink-0" />
-                        {:else if tone === "info"}
-                          <Bell size={11} />
-                        {:else if tone === "unknown"}
-                          <CircleHelp size={11} />
-                        {:else}
-                          <FileDiff size={11} />
-                        {/if}
-                        <span>{row.attentionLabel || "—"}</span>
-                      </span>
-                      {#if attTs !== null}
-                        <time
-                          class="text-micro text-textMuted tabular-nums shrink-0"
-                          datetime={safeIsoDatetime(attTs)}
-                        >
-                          {formatAge(attTs, now)}
-                        </time>
+                      {#if group.repoPath}
+                        <RepoLogo path={group.repoPath} name={group.repoLabel} size={16} />
+                      {:else}
+                        <Bot size={16} class="shrink-0 text-textMuted" aria-hidden="true" />
                       {/if}
-                      {#if isInformationalRow(row)}
+                      <span class="font-semibold text-textPrimary truncate">{group.repoLabel}</span>
+                      <span class="gp-chip" data-kind="count" data-tone="neutral">{group.total}</span>
+                      {#if group.running > 0}
+                        <span class="gp-chip" data-tone="accent" data-testid="agents-repo-group-running">
+                          <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                          <span>{group.running} running</span>
+                        </span>
+                      {/if}
+                      {#if group.attention > 0}
+                        <span class="gp-chip" data-tone="warn" data-testid="agents-repo-group-attention">
+                          <ShieldAlert size={11} aria-hidden="true" />
+                          <span>{group.attention} {group.attention === 1 ? "needs" : "need"} attention</span>
+                        </span>
+                      {/if}
+                      {#if group.done > 0}
+                        <span class="gp-chip" data-tone="info" data-testid="agents-repo-group-done">
+                          <CheckCircle2 size={11} class="text-ok shrink-0" aria-hidden="true" />
+                          <span>{group.done} done</span>
+                        </span>
+                      {/if}
+                      {#if repoGroups.length > 1 && group.repoPath}
                         <button
                           type="button"
-                          class="gp-btn"
+                          class="gp-btn ml-auto"
                           data-size="sm"
-                          data-action="dismiss"
-                          aria-label="Dismiss notification for {row.session}"
-                          title="Dismiss this notification without stopping the terminal"
-                          onclick={() => dismissNotice(row)}
+                          data-testid="agents-repo-focus"
+                          aria-label="Focus repository {group.repoLabel}"
+                          onclick={(event) => {
+                            event.stopPropagation();
+                            setAgentsRepositoryScope(group.repoPath);
+                          }}
                         >
-                          <Check size={11} />
-                          <span>Dismiss</span>
+                          Focus repository
                         </button>
                       {/if}
                     </div>
-                    {#if row.attentionDetail}
-                      <p
-                        class="m-0 mt-1 min-w-0 max-w-[min(28rem,32cqw)] line-clamp-2 wrap-anywhere text-meta text-textMuted"
-                        data-width-cap="truncating attention detail cell"
-                        title={row.attentionDetail}
-                      >{row.attentionDetail}</p>
-                    {/if}
-                  {:else if activelyRunning}
-                    <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-                      <span class="gp-chip font-medium" data-tone="accent" data-testid="agents-running-indicator">
-                        <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
-                        <span>Working</span>
-                      </span>
-                      {#if attTs !== null}
-                        <time
-                          class="text-micro text-textMuted tabular-nums shrink-0"
-                          datetime={safeIsoDatetime(attTs)}
+                  </td>
+                </tr>
+              {:else}
+                {@const entry = item.entry}
+                {@const row = entry.row}
+                {@const under = rollupSummary(row)}
+                {@const activelyRunning = isRowActivelyRunning(row)}
+                {@const rowDone = isRowDone(row)}
+                <tr
+                  class="hover:bg-surfaceHover/60 focus-visible:outline-2 focus-visible:outline-accent"
+                  data-testid="agents-row"
+                  data-row-id={row.id}
+                  data-level={item.level}
+                  data-origin={row.origin}
+                  aria-level={item.level}
+                  aria-posinset={entry.posInSet}
+                  aria-setsize={entry.setSize}
+                  aria-expanded={entry.expandable ? entry.expanded : undefined}
+                  tabindex={row.id === activeId ? 0 : -1}
+                  onfocus={(event) => {
+                    if (event.target === event.currentTarget) focusedId = row.id;
+                  }}
+                  onkeydown={(event) => onRowKey(event, item, index)}
+                >
+                  <th
+                    scope="row"
+                    class="py-2 pr-4 font-normal text-left align-top"
+                    style:padding-left="{16 + (item.level - 1) * 20}px"
+                  >
+                    <span class="flex items-start gap-1">
+                      {#if entry.expandable}
+                        <button
+                          type="button"
+                          class="gp-icon-btn mt-0.5 shrink-0"
+                          data-size="sm"
+                          tabindex="-1"
+                          aria-label="{entry.expanded ? 'Collapse' : 'Expand'} {row.session}"
+                          title={entry.expanded ? "Collapse" : "Expand"}
+                          data-testid="agents-row-toggle"
+                          onclick={() => setExpanded(row.id, !entry.expanded)}
                         >
-                          {formatAge(attTs, now)}
-                        </time>
+                          {#if entry.expanded}<ChevronDown size={11} />{:else}<ChevronRight size={11} />{/if}
+                        </button>
+                      {:else if entry.level > 1}
+                        <span class="w-4 shrink-0" aria-hidden="true"></span>
                       {/if}
-                    </div>
-                  {:else if row.presence === "live"}
-                    <div class="flex flex-wrap items-center gap-1.5 min-w-0">
-                      <span class="gp-chip font-medium" data-tone="neutral">
-                        <CheckCircle2 size={11} class="text-ok shrink-0" aria-hidden="true" />
-                        <span>Idle</span>
+                      <LauncherIcon
+                        kind={launcherKindFor(row.launcher || row.kind)}
+                        size={14}
+                        class="mt-0.5 shrink-0"
+                      />
+                      <span class="min-w-0">
+                        <span class="flex items-center gap-1.5 font-medium text-textPrimary">
+                          {#if activelyRunning && !columnVisible("attention")}
+                            <Loader2
+                              size={11}
+                              class="gp-agent-spinner animate-spin text-accent shrink-0"
+                              aria-hidden="true"
+                            />
+                          {/if}
+                          <span class="truncate">{row.session}</span>
+                        </span>
+                        <span class="mt-0.5 flex items-center gap-1.5 text-textMuted min-w-0">
+                          <span class="shrink-0">{agentKindLabel(row.kind)}</span>
+                          {#if !effectiveGrouped && !$agentsRepositoryScope}
+                            <span aria-hidden="true">·</span>
+                            {#if row.repoPath}
+                              <RepoLogo path={row.repoPath} name={row.repoLabel} size={14} />
+                            {/if}
+                            <span class="truncate">{row.repoLabel}</span>
+                          {/if}
+                        </span>
+                        <span class="mt-1 flex flex-wrap gap-1" data-testid="agents-row-actions">
+                          {#each agentRowActions(row, row.parentId ? (rowsById.get(row.parentId) ?? null) : null, $interfaceStore.terminalLauncher) as action (action.kind)}
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              data-action={action.kind}
+                              aria-label={action.ariaLabel}
+                              title={action.title}
+                              disabled={action.kind === "start" && starting !== null}
+                              onclick={() => runAction(action)}
+                            >
+                              {#if action.kind === "terminal"}<SquareTerminal size={11} />
+                              {:else if action.kind === "task"}<ListChecks size={11} />
+                              {:else if action.kind === "start"}<Play size={11} />
+                              {:else if action.kind === "review"}<FileDiff size={11} />
+                              {:else}<FolderOpen size={11} />{/if}
+                              <span
+                                >{action.kind === "start" && starting === action.target.id
+                                  ? "Starting…"
+                                  : action.label}</span
+                              >
+                            </button>
+                          {/each}
+                        </span>
                       </span>
-                      {#if attTs !== null}
-                        <time
-                          class="text-micro text-textMuted tabular-nums shrink-0"
-                          datetime={safeIsoDatetime(attTs)}
+                    </span>
+                  </th>
+                  {#if columnVisible("checkout")}
+                    <td class="px-3 py-2 align-top text-textSecondary">{row.checkout}</td>
+                  {/if}
+                  {#if columnVisible("presence")}
+                    <td class="px-3 py-2 align-top" title={row.presenceDetail}>
+                      <span class="inline-flex items-center gap-1.5">
+                        {#if row.presence === "live"}
+                          <span class="gp-live-dot" aria-hidden="true"></span>
+                        {/if}
+                        <span>{presenceWord(row)}</span>
+                      </span>
+                      {#if under.presence}
+                        <span class="block text-textMuted" data-testid="agents-row-rollup-presence"
+                          >{under.presence}</span
                         >
-                          {formatAge(attTs, now)}
-                        </time>
                       {/if}
-                    </div>
-                  {:else}
-                    <span class="text-textMuted">—</span>
+                    </td>
                   {/if}
-                  {#if under.attention}
-                    <span class="block text-textMuted" data-testid="agents-row-rollup-attention">{under.attention}</span>
+                  {#if columnVisible("attention")}
+                    {@const attTs = attentionTimestamp(row)}
+                    <td class="px-3 py-2 align-top min-w-0">
+                      {#if !row.attentionObserved}
+                        <span
+                          class="gp-chip font-medium"
+                          data-tone="unknown"
+                          title="Nothing in this window watches what this process asks for."
+                        >
+                          <CircleHelp size={11} />
+                          <span>Not observed</span>
+                        </span>
+                      {:else if row.attention.length > 0 || row.attentionLabel}
+                        {@const tone = attentionTone(row)}
+                        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span
+                            class="gp-chip font-medium"
+                            data-tone={tone}
+                            data-urgency={row.attentionUrgency ?? undefined}
+                          >
+                            {#if tone === "danger"}
+                              <AlertCircle size={11} />
+                            {:else if tone === "warn"}
+                              <ShieldAlert size={11} />
+                            {:else if rowDone && row.attention.includes("finished")}
+                              <CheckCircle2 size={11} class="text-ok shrink-0" />
+                            {:else if tone === "info"}
+                              <Bell size={11} />
+                            {:else if tone === "unknown"}
+                              <CircleHelp size={11} />
+                            {:else}
+                              <FileDiff size={11} />
+                            {/if}
+                            <span>{row.attentionLabel || "—"}</span>
+                          </span>
+                          {#if attTs !== null}
+                            <time
+                              class="text-micro text-textMuted tabular-nums shrink-0"
+                              datetime={safeIsoDatetime(attTs)}
+                            >
+                              {formatAge(attTs, now)}
+                            </time>
+                          {/if}
+                          {#if isInformationalRow(row)}
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
+                              data-action="dismiss"
+                              aria-label="Dismiss notification for {row.session}"
+                              title="Dismiss this notification without stopping the terminal"
+                              onclick={() => dismissNotice(row)}
+                            >
+                              <Check size={11} />
+                              <span>Dismiss</span>
+                            </button>
+                          {/if}
+                        </div>
+                        {#if row.attentionDetail}
+                          <p
+                            class="m-0 mt-1 min-w-0 max-w-[min(28rem,32cqw)] line-clamp-2 wrap-anywhere text-meta text-textMuted"
+                            data-width-cap="truncating attention detail cell"
+                            title={row.attentionDetail}>{row.attentionDetail}</p
+                          >
+                        {/if}
+                      {:else if activelyRunning}
+                        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span class="gp-chip font-medium" data-tone="accent" data-testid="agents-running-indicator">
+                            <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                            <span>Working</span>
+                          </span>
+                          {#if attTs !== null}
+                            <time
+                              class="text-micro text-textMuted tabular-nums shrink-0"
+                              datetime={safeIsoDatetime(attTs)}
+                            >
+                              {formatAge(attTs, now)}
+                            </time>
+                          {/if}
+                        </div>
+                      {:else if row.presence === "live"}
+                        <div class="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span class="gp-chip font-medium" data-tone="neutral">
+                            <CheckCircle2 size={11} class="text-ok shrink-0" aria-hidden="true" />
+                            <span>Idle</span>
+                          </span>
+                          {#if attTs !== null}
+                            <time
+                              class="text-micro text-textMuted tabular-nums shrink-0"
+                              datetime={safeIsoDatetime(attTs)}
+                            >
+                              {formatAge(attTs, now)}
+                            </time>
+                          {/if}
+                        </div>
+                      {:else}
+                        <span class="text-textMuted">—</span>
+                      {/if}
+                      {#if under.attention}
+                        <span class="block text-textMuted" data-testid="agents-row-rollup-attention"
+                          >{under.attention}</span
+                        >
+                      {/if}
+                    </td>
                   {/if}
-                </td>
+                  {#if columnVisible("parallel")}
+                    <td class="px-3 py-2 align-top tabular-nums">
+                      {row.parallelFloor ? `at least ${row.parallelCount}` : row.parallelCount}
+                    </td>
+                  {/if}
+                  {#if columnVisible("changes")}
+                    <td class="px-3 py-2 align-top tabular-nums">
+                      {row.dirtyKnown ? row.dirtyFiles : "Not read"}
+                    </td>
+                  {/if}
+                </tr>
               {/if}
-              {#if columnVisible("parallel")}
-                <td class="px-3 py-2 align-top tabular-nums">
-                  {row.parallelFloor ? `at least ${row.parallelCount}` : row.parallelCount}
-                </td>
-              {/if}
-              {#if columnVisible("changes")}
-                <td class="px-3 py-2 align-top tabular-nums">
-                  {row.dirtyKnown ? row.dirtyFiles : "Not read"}
-                </td>
-              {/if}
-            </tr>
-            {/if}
-          {/each}
-        </tbody>
-      </table>
-    {/if}
-    {#if maviRows.length > 0}
-      <MaviAgentsTable rows={maviRows} {compact} {columnVisible} />
-    {/if}
-  </div>
+            {/each}
+          </tbody>
+        </table>
+      {/if}
+      {#if maviRows.length > 0}
+        <MaviAgentsTable rows={maviRows} {compact} {columnVisible} />
+      {/if}
+    </div>
   {/if}
 </div>
 

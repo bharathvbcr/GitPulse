@@ -1,12 +1,5 @@
 import { describe, it, expect } from "vitest";
-import {
-  fallbackHostPlatform,
-  hostOSFromUserAgent,
-  isHostOS,
-  isMacOS,
-  isTauri,
-  parseHostPlatform,
-} from "./platform";
+import { fallbackHostPlatform, hostOSFromUserAgent, isHostOS, isMacOS, isTauri, parseHostPlatform } from "./platform";
 
 /** Runs `body` with `navigator` stubbed, restoring the real one after. */
 function withNavigator(value: unknown, body: () => void): void {
@@ -74,9 +67,8 @@ describe("platform", () => {
 
 describe("host OS identity", () => {
   it("names each desktop host GitPulse ships to", () => {
-    withNavigator(
-      { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
-      () => expect(hostOSFromUserAgent()).toBe("macos"),
+    withNavigator({ platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" }, () =>
+      expect(hostOSFromUserAgent()).toBe("macos"),
     );
     withNavigator({ platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" }, () =>
       expect(hostOSFromUserAgent()).toBe("windows"),
@@ -98,9 +90,7 @@ describe("host OS identity", () => {
   it("does not mistake an Android UA for desktop Linux", () => {
     // Android's UA contains "Linux" but is not a host GitPulse ships to, so it
     // must stay unknown rather than inherit desktop Linux behaviour.
-    expect(hostOSFromUserAgent("Linux armv8l", "Mozilla/5.0 (Linux; Android 14) Mobile")).toBe(
-      "unknown",
-    );
+    expect(hostOSFromUserAgent("Linux armv8l", "Mozilla/5.0 (Linux; Android 14) Mobile")).toBe("unknown");
   });
 
   it("answers unknown rather than guessing when the webview says nothing", () => {
@@ -130,8 +120,7 @@ describe("host OS identity", () => {
 
   it("recognises exactly the four host names", () => {
     for (const value of ["macos", "windows", "linux", "unknown"]) expect(isHostOS(value)).toBe(true);
-    for (const value of ["darwin", "win32", "MacOS", "", null, undefined, 7])
-      expect(isHostOS(value)).toBe(false);
+    for (const value of ["darwin", "win32", "MacOS", "", null, undefined, 7]) expect(isHostOS(value)).toBe(false);
   });
 });
 

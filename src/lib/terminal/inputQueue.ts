@@ -32,7 +32,10 @@ const STALL_MS = 500;
 
 /** The deadline passed with no answer. Not an answer: the work may still be in flight. */
 export class TerminalTimeoutError extends Error {
-  constructor(readonly label: string, readonly ms: number) {
+  constructor(
+    readonly label: string,
+    readonly ms: number,
+  ) {
     super(`${label} timed out`);
     this.name = "TerminalTimeoutError";
   }
@@ -60,7 +63,12 @@ export interface DeadlineOptions {
  * suspended window) does not charge the stall to the backend as latency. This
  * is the one place deadlines are measured; every caller gets the same rule.
  */
-export function terminalDeadline<T>(work: Promise<T>, ms: number, label: string, options: DeadlineOptions = {}): Promise<T> {
+export function terminalDeadline<T>(
+  work: Promise<T>,
+  ms: number,
+  label: string,
+  options: DeadlineOptions = {},
+): Promise<T> {
   const { softMs, onSlow, pauseWhileHidden = false, cancelled } = options;
   const clock = options.clock ?? pageClock;
   return new Promise<T>((resolve, reject) => {
@@ -72,7 +80,10 @@ export function terminalDeadline<T>(work: Promise<T>, ms: number, label: string,
     const finish = () => {
       done = true;
       if (timer !== null) clearTimeout(timer);
-      if (slow) { slow = false; onSlow?.(false); }
+      if (slow) {
+        slow = false;
+        onSlow?.(false);
+      }
     };
     const arm = () => {
       const untilSoft = softMs !== undefined && onSlow && !slow ? softMs - counted : Infinity;
@@ -84,16 +95,37 @@ export function terminalDeadline<T>(work: Promise<T>, ms: number, label: string,
       const now = clock.now();
       const gap = now - last;
       last = now;
-      if (cancelled?.()) { finish(); reject(new Error(`${label} abandoned`)); return; }
+      if (cancelled?.()) {
+        finish();
+        reject(new Error(`${label} abandoned`));
+        return;
+      }
       const stalled = gap < 0 || gap > due + STALL_MS;
       if (!(pauseWhileHidden && clock.hidden())) counted += stalled ? due : gap;
-      if (counted >= ms) { finish(); reject(new TerminalTimeoutError(label, ms)); return; }
-      if (softMs !== undefined && onSlow && !slow && counted >= softMs) { slow = true; onSlow(true); }
+      if (counted >= ms) {
+        finish();
+        reject(new TerminalTimeoutError(label, ms));
+        return;
+      }
+      if (softMs !== undefined && onSlow && !slow && counted >= softMs) {
+        slow = true;
+        onSlow(true);
+      }
       arm();
     };
     void work.then(
-      (value) => { if (!done) { finish(); resolve(value); } },
-      (error: unknown) => { if (!done) { finish(); reject(error); } },
+      (value) => {
+        if (!done) {
+          finish();
+          resolve(value);
+        }
+      },
+      (error: unknown) => {
+        if (!done) {
+          finish();
+          reject(error);
+        }
+      },
     );
     arm();
   });
@@ -233,7 +265,9 @@ export function createTerminalInput(
           clock: options.clock,
           pauseWhileHidden: true,
           cancelled: () => stopped,
-          ...(options.onSlow ? { softMs: INPUT_SOFT_MS, onSlow: (slow: boolean) => options.onSlow?.(slow ? INPUT_SLOW_NOTICE : null) } : {}),
+          ...(options.onSlow
+            ? { softMs: INPUT_SOFT_MS, onSlow: (slow: boolean) => options.onSlow?.(slow ? INPUT_SLOW_NOTICE : null) }
+            : {}),
         });
         bytes -= chunk.binary ? chunk.data.length : encoder.encode(chunk.data).length;
       }
@@ -243,9 +277,9 @@ export function createTerminalInput(
           stopped = true;
           onError(
             error instanceof TerminalTimeoutError
-              // All that is known is that nothing answered. The session may be fine;
-              // the write may still land, so nothing after it can safely be sent.
-              ? `Input to this terminal stopped: no answer from the terminal backend for ${Math.round(error.ms / 1000)} s; the host may be overloaded. The session may still be running, but its input cannot be resumed in order; restart to type again.`
+              ? // All that is known is that nothing answered. The session may be fine;
+                // the write may still land, so nothing after it can safely be sent.
+                `Input to this terminal stopped: no answer from the terminal backend for ${Math.round(error.ms / 1000)} s; the host may be overloaded. The session may still be running, but its input cannot be resumed in order; restart to type again.`
               : `Input delivery failed; restart before typing again. ${describeError(error, "terminal")}`,
             true,
           );
@@ -260,7 +294,10 @@ export function createTerminalInput(
         }
       }
     } finally {
-      if (stopped) { queue.length = 0; bytes = 0; }
+      if (stopped) {
+        queue.length = 0;
+        bytes = 0;
+      }
       pumping = null;
     }
   }
@@ -292,7 +329,11 @@ export function createTerminalInput(
       for (const character of data) {
         const code = character.codePointAt(0) ?? 0;
         const width = binary || code <= 0x7f ? 1 : code <= 0x7ff ? 2 : code <= 0xffff ? 3 : 4;
-        if (size + width > CHUNK_BYTES) { queue.push({ data: chunk, binary }); chunk = ""; size = 0; }
+        if (size + width > CHUNK_BYTES) {
+          queue.push({ data: chunk, binary });
+          chunk = "";
+          size = 0;
+        }
         chunk += character;
         size += width;
       }
@@ -302,6 +343,9 @@ export function createTerminalInput(
       return true;
     },
     idle: () => pumping ?? Promise.resolve(),
-    dispose() { stopped = true; queue.length = 0; },
+    dispose() {
+      stopped = true;
+      queue.length = 0;
+    },
   };
 }

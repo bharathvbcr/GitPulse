@@ -1,10 +1,5 @@
 import { describe, expect, it, beforeEach } from "vitest";
-import {
-  authorIdentity,
-  authorColor,
-  resetAuthorIdentityCache,
-  authorIdentityCacheSize,
-} from "./authorIdentity";
+import { authorIdentity, authorColor, resetAuthorIdentityCache, authorIdentityCacheSize } from "./authorIdentity";
 
 describe("authorIdentity", () => {
   beforeEach(() => resetAuthorIdentityCache());

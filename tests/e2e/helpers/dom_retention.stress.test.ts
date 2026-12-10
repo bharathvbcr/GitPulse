@@ -219,9 +219,7 @@ describe("Feature 11 Challenge 2: State and Scroll Retention across Navigation",
       scrollOffset: 620,
       activeDiffFile: "src-tauri/src/main.rs",
       expandedTreeNodes: new Set(["src-tauri", "src-tauri/src"]),
-      editorTabs: [
-        { id: "tab-b1", path: "src-tauri/src/main.rs", dirty: false, cursor: { line: 1, col: 1 } },
-      ],
+      editorTabs: [{ id: "tab-b1", path: "src-tauri/src/main.rs", dirty: false, cursor: { line: 1, col: 1 } }],
       searchQuery: "tauri_main",
       selectedCommitId: "7ae2fa6a",
     });
@@ -232,9 +230,7 @@ describe("Feature 11 Challenge 2: State and Scroll Retention across Navigation",
       scrollOffset: 1200,
       activeDiffFile: "Cargo.toml",
       expandedTreeNodes: new Set(["docs"]),
-      editorTabs: [
-        { id: "tab-g1", path: "Cargo.toml", dirty: false, cursor: { line: 20, col: 4 } },
-      ],
+      editorTabs: [{ id: "tab-g1", path: "Cargo.toml", dirty: false, cursor: { line: 20, col: 4 } }],
       searchQuery: "dependencies",
       selectedCommitId: "ba35cba4",
     });
@@ -448,12 +444,7 @@ describe("Feature 11 Challenge 3: Memory Leak and Node Growth Bounds", () => {
 // PART 4: STATIC SCAN FOR ABSENCE OF LEAF {#key $repoStore.currentPath} BLOCKS
 // ============================================================================
 describe("Feature 11 Challenge 4: Leaf Key Absence Scan", () => {
-  const PRIMARY_VIEWS = [
-    "WorkspaceView.svelte",
-    "CodeView.svelte",
-    "HistoryView.svelte",
-    "InsightsView.svelte",
-  ];
+  const PRIMARY_VIEWS = ["WorkspaceView.svelte", "CodeView.svelte", "HistoryView.svelte", "InsightsView.svelte"];
 
   it("4.1: None of the 4 primary view components contain any KeyBlock in AST or local currentPath keying", () => {
     for (const viewName of PRIMARY_VIEWS) {
@@ -465,7 +456,9 @@ describe("Feature 11 Challenge 4: Leaf Key Absence Scan", () => {
       expect(keyBlocks.length, `${viewName} contains unexpected KeyBlock in template AST`).toBe(0);
 
       // Verify no key blocks on currentPath or repoStore
-      expect(content, `${viewName} contains {#key $repoStore.currentPath}`).not.toMatch(/\{#key\s+\$repoStore\.currentPath\}/);
+      expect(content, `${viewName} contains {#key $repoStore.currentPath}`).not.toMatch(
+        /\{#key\s+\$repoStore\.currentPath\}/,
+      );
       expect(content, `${viewName} contains {#key $currentRepoPath}`).not.toMatch(/\{#key\s+\$currentRepoPath\}/);
       expect(content, `${viewName} contains {#key currentPath}`).not.toMatch(/\{#key\s+currentPath\}/);
 
@@ -479,7 +472,9 @@ describe("Feature 11 Challenge 4: Leaf Key Absence Scan", () => {
     const appSource = readFileSync(appPath, "utf8");
 
     // Verify architectural comment and absence of destructive keys
-    expect(appSource).not.toMatch(/\{#key \$repoStore\.currentPath\}\s*<(?:WorkspaceView|CodeView|HistoryView|InsightsView)/);
+    expect(appSource).not.toMatch(
+      /\{#key \$repoStore\.currentPath\}\s*<(?:WorkspaceView|CodeView|HistoryView|InsightsView)/,
+    );
     expect(appSource).not.toMatch(/\{#key currentPath\}\s*<(?:WorkspaceView|CodeView|HistoryView|InsightsView)/);
   });
 

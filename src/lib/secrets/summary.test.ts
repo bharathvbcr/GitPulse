@@ -50,7 +50,14 @@ function report(overrides: Partial<SecretsReport> = {}): SecretsReport {
     engine: IN_HOUSE,
     skipped_total: 0,
     skipped: [],
-    second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 0, confirmed: 0, added: 0 },
+    second_opinion: {
+      state: "ran",
+      completeness: "complete",
+      version: "2.7.0",
+      findings_total: 0,
+      confirmed: 0,
+      added: 0,
+    },
     ...overrides,
   };
 }
@@ -78,8 +85,26 @@ describe("verdict", () => {
       { second_opinion: { state: "not_run" } },
       { second_opinion: { state: "not_installed" } },
       { second_opinion: { state: "unavailable", reason: "kingfisher did not finish within 300s" } },
-      { second_opinion: { state: "ran", completeness: "partial", version: null, findings_total: 0, confirmed: 0, added: 0 } },
-      { second_opinion: { state: "ran", completeness: "unverified", version: null, findings_total: 0, confirmed: 0, added: 0 } },
+      {
+        second_opinion: {
+          state: "ran",
+          completeness: "partial",
+          version: null,
+          findings_total: 0,
+          confirmed: 0,
+          added: 0,
+        },
+      },
+      {
+        second_opinion: {
+          state: "ran",
+          completeness: "unverified",
+          version: null,
+          findings_total: 0,
+          confirmed: 0,
+          added: 0,
+        },
+      },
       { findings_unreadable: 1 },
       { findings_truncated: true },
       { ok: false, error: "kingfisher timed out" },
@@ -101,21 +126,15 @@ describe("verdict", () => {
   it("marks a lossy count as a floor", () => {
     const rows = [row()];
     expect(verdict(report({ findings: rows, findings_total: 1 })).title).toBe("1 finding");
-    expect(
-      verdict(report({ findings: rows, findings_total: 1, findings_unreadable: 2 })).title,
-    ).toBe("1 finding+");
-    expect(
-      verdict(report({ findings: rows, findings_total: 1, findings_unreadable: 2 })).detail,
-    ).toContain("2 findings couldn't be read and are not listed.");
-    expect(verdict(report({ findings: rows, findings_total: 1, findings_truncated: true })).title).toBe(
-      "1 finding+",
+    expect(verdict(report({ findings: rows, findings_total: 1, findings_unreadable: 2 })).title).toBe("1 finding+");
+    expect(verdict(report({ findings: rows, findings_total: 1, findings_unreadable: 2 })).detail).toContain(
+      "2 findings couldn't be read and are not listed.",
     );
+    expect(verdict(report({ findings: rows, findings_total: 1, findings_truncated: true })).title).toBe("1 finding+");
   });
 
   it("says a cut list is cut without blaming one engine", () => {
-    const detail = verdict(
-      inHouse({ findings: [row()], findings_total: 250, findings_truncated: true }),
-    ).detail;
+    const detail = verdict(inHouse({ findings: [row()], findings_total: 250, findings_truncated: true })).detail;
     expect(detail).toContain("More findings were found than are listed.");
     expect(detail).not.toContain("Kingfisher omitted");
   });
@@ -167,7 +186,12 @@ describe("value groups", () => {
       row({ secret_group: 0, path: "d.sh" }),
       row({ secret_group: 0, path: "e.sh" }),
     ];
-    expect(groupSizes(rows)).toEqual(new Map([[1, 2], [2, 1]]));
+    expect(groupSizes(rows)).toEqual(
+      new Map([
+        [1, 2],
+        [2, 1],
+      ]),
+    );
     expect(distinctSecrets(rows)).toBe(4);
   });
 });
@@ -191,9 +215,7 @@ describe("cap and scope", () => {
   });
 
   it("names every tree the scan left out", () => {
-    const notes = scopeNotes(
-      report({ excluded_paths: [".claude/worktrees/lane/", "src-tauri/target/", "tmp/"] }),
-    );
+    const notes = scopeNotes(report({ excluded_paths: [".claude/worktrees/lane/", "src-tauri/target/", "tmp/"] }));
     const left = notes.find((note) => note.startsWith("Not scanned"));
     expect(left).toBeDefined();
     for (const path of [".claude/worktrees/lane/", "src-tauri/target/", "tmp/"]) {
@@ -203,9 +225,7 @@ describe("cap and scope", () => {
 
   it("says how many trees it does not list when there are many", () => {
     const many = Array.from({ length: 30 }, (_, i) => `p${i}/target/`);
-    const left = scopeNotes(report({ excluded_paths: many })).find((note) =>
-      note.startsWith("Not scanned"),
-    );
+    const left = scopeNotes(report({ excluded_paths: many })).find((note) => note.startsWith("Not scanned"));
     expect(left).toContain("p0/target/");
     expect(left).toContain("and 20 more");
   });
@@ -242,9 +262,7 @@ describe("scanFailureCopy", () => {
         diagnostic: "kingfisher: 2.7.0\nstdout_bytes_captured: 0",
       }),
     );
-    expect(text).toBe(
-      "kingfisher did not finish within 300s\nkingfisher: 2.7.0\nstdout_bytes_captured: 0",
-    );
+    expect(text).toBe("kingfisher did not finish within 300s\nkingfisher: 2.7.0\nstdout_bytes_captured: 0");
     expect(scanFailureCopy(report({ ok: false, error: "kingfisher couldn't be started" }))).toBe(
       "kingfisher couldn't be started",
     );
@@ -352,8 +370,9 @@ describe("parseSecretsReport", () => {
   });
 
   it("carries a refused scan version through the IPC boundary", () => {
-    expect(parseSecretsReport({ ...report(), kingfisher_version_rejected: true })
-      .kingfisher_version_rejected).toBe(true);
+    expect(parseSecretsReport({ ...report(), kingfisher_version_rejected: true }).kingfisher_version_rejected).toBe(
+      true,
+    );
     expect(parseSecretsReport(report()).kingfisher_version_rejected).toBe(false);
   });
 });
@@ -373,7 +392,7 @@ describe("the in-process engine", () => {
   it("is named in the header, with Kingfisher added once it has run", () => {
     expect(engineLabel(inHouse())).toBe(IN_HOUSE);
     expect(engineLabel(report())).toBe(`${IN_HOUSE} + Kingfisher 2.7.0`);
-    expect(engineLabel(report({ engine: "" , second_opinion: { state: "not_run" } }))).toBe("unknown engine");
+    expect(engineLabel(report({ engine: "", second_opinion: { state: "not_run" } }))).toBe("unknown engine");
   });
 
   it("is not green on its own: a complete empty scan says only that no known shape matched", () => {
@@ -400,22 +419,29 @@ describe("the in-process engine", () => {
     expect(
       verdict(inHouse({ second_opinion: { state: "unavailable", reason: "kingfisher did not finish within 300s." } }))
         .detail,
-    ).toContain("Kingfisher's second opinion was unavailable: kingfisher did not finish within 300s. Rescan to try again.");
+    ).toContain(
+      "Kingfisher's second opinion was unavailable: kingfisher did not finish within 300s. Rescan to try again.",
+    );
   });
 
   it("is green only when the second opinion ran complete and both found nothing", () => {
     expect(verdict(report())).toMatchObject({ tone: "ok", title: "No secrets reported" });
     // Both ran clean, but Kingfisher reported a row: not clean.
-    expect(
-      verdict(report({ findings_total: 1, findings: [row()] })).tone,
-    ).toBe("danger");
+    expect(verdict(report({ findings_total: 1, findings: [row()] })).tone).toBe("danger");
   });
 
   it("states what a second opinion added, and when it was unavailable, beside the findings", () => {
     const ran = report({
       findings: [row()],
       findings_total: 3,
-      second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 3, confirmed: 1, added: 2 },
+      second_opinion: {
+        state: "ran",
+        completeness: "complete",
+        version: "2.7.0",
+        findings_total: 3,
+        confirmed: 1,
+        added: 2,
+      },
     });
     expect(verdict(ran).detail).toContain("Kingfisher 2.7.0 reported 3 findings: 1 already listed here, 2 added.");
     const down = report({
@@ -425,9 +451,20 @@ describe("the in-process engine", () => {
     });
     expect(verdict(down).title).toBe("1 finding");
     expect(verdict(down).detail).toContain("Kingfisher's second opinion was unavailable: kingfisher crashed (SIGBUS).");
-    expect(secondOpinionNote(report({ second_opinion: { state: "ran", completeness: "partial", version: null, findings_total: 0, confirmed: 0, added: 0 } }))).toContain(
-      "It didn't read every file.",
-    );
+    expect(
+      secondOpinionNote(
+        report({
+          second_opinion: {
+            state: "ran",
+            completeness: "partial",
+            version: null,
+            findings_total: 0,
+            confirmed: 0,
+            added: 0,
+          },
+        }),
+      ),
+    ).toContain("It didn't read every file.");
   });
 
   it("never calls a scan that left nested repositories unread clean, and names them", () => {
@@ -475,20 +512,31 @@ describe("the in-process engine", () => {
     expect(parseSecretsReport({ ...base, second_opinion: { state: "not_installed" } }).second_opinion).toEqual({
       state: "not_installed",
     });
-    expect(parseSecretsReport({ ...base, second_opinion: { state: "ran", completeness: "bogus" } }).second_opinion.state).toBe(
+    expect(
+      parseSecretsReport({ ...base, second_opinion: { state: "ran", completeness: "bogus" } }).second_opinion.state,
+    ).toBe("unavailable");
+    expect(parseSecretsReport({ ...base, second_opinion: "ran" }).second_opinion.state).toBe("unavailable");
+    expect(parseSecretsReport({ ...base, second_opinion: { state: "mystery" } }).second_opinion.state).toBe(
       "unavailable",
     );
-    expect(parseSecretsReport({ ...base, second_opinion: "ran" }).second_opinion.state).toBe("unavailable");
-    expect(parseSecretsReport({ ...base, second_opinion: { state: "mystery" } }).second_opinion.state).toBe("unavailable");
     expect(
       parseSecretsReport({
         ...base,
-        second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 4, confirmed: 1, added: -3 },
+        second_opinion: {
+          state: "ran",
+          completeness: "complete",
+          version: "2.7.0",
+          findings_total: 4,
+          confirmed: 1,
+          added: -3,
+        },
       }).second_opinion,
     ).toEqual({ state: "ran", completeness: "complete", version: "2.7.0", findings_total: 4, confirmed: 1, added: 0 });
     const token = "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5";
-    const redacted = parseSecretsReport({ ...base, second_opinion: { state: "unavailable", reason: `failed near ${token}` } })
-      .second_opinion;
+    const redacted = parseSecretsReport({
+      ...base,
+      second_opinion: { state: "unavailable", reason: `failed near ${token}` },
+    }).second_opinion;
     expect(JSON.stringify(redacted)).not.toContain(token);
   });
 

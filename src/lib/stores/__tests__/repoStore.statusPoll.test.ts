@@ -38,7 +38,9 @@ function harness() {
     holdNext: false,
     held: null as { reject: (error: Error) => void } | null,
   };
-  const statuses = [{ path: "README.md", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }];
+  const statuses = [
+    { path: "README.md", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+  ];
   const invoke: InvokeFn = async (cmd, args) => {
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
@@ -61,15 +63,29 @@ function harness() {
           throw new Error("git status exploded");
         }
         return statuses as never;
-      case "cmd_list_branches": return [branch("main")] as never;
-      case "cmd_list_tags": return { tags: [], truncated: false } as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
-      case "cmd_repo_operation": return null as never;
-      case "cmd_last_fetch_at": return null as never;
-      case "cmd_watch_repo": return path as never;
+      case "cmd_list_branches":
+        return [branch("main")] as never;
+      case "cmd_list_tags":
+        return { tags: [], truncated: false } as never;
+      case "cmd_stash_list":
+        return { entries: [], truncated: false } as never;
+      case "cmd_repo_operation":
+        return null as never;
+      case "cmd_last_fetch_at":
+        return null as never;
+      case "cmd_watch_repo":
+        return path as never;
       case "cmd_branch_stats":
-        return { compared_to: "main", updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 } as never;
-      default: return undefined as never;
+        return {
+          compared_to: "main",
+          updates: [],
+          computed: 0,
+          cached: 0,
+          capped: false,
+          compute_failures: 0,
+        } as never;
+      default:
+        return undefined as never;
     }
   };
   const store = createRepoStore({
@@ -77,7 +93,12 @@ function harness() {
     storage: memoryStorage(),
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
     terminals: { countFor: () => 0, hostedFor: () => 0 },
   });
   return { store, state };

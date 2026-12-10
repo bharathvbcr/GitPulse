@@ -7,28 +7,13 @@ import { clearMocks } from "@tauri-apps/api/mocks";
 import { mockIPCWithEvents } from "../../harness/tauriMocks";
 import Logo from "../../src/lib/components/Logo.svelte";
 import StatusPopover from "../../src/lib/desktop/StatusPopover.svelte";
-import {
-  canDispatchMenuEvent,
-  countAgentsWaiting,
-  type MenuAgentRequest,
-} from "../../src/lib/desktop/menuState";
-import {
-  MENU_LIMITS,
-  menuStateProblem,
-  sendableMenuState,
-} from "../../src/lib/desktop/menuContract";
+import { canDispatchMenuEvent, countAgentsWaiting, type MenuAgentRequest } from "../../src/lib/desktop/menuState";
+import { MENU_LIMITS, menuStateProblem, sendableMenuState } from "../../src/lib/desktop/menuContract";
 import { nativeMenuState } from "../../src/lib/desktop/menuStateStore";
-import {
-  dispatchNativeMenu,
-  type NativeMenuHandlers,
-} from "../../src/lib/desktop/nativeActions";
+import { dispatchNativeMenu, type NativeMenuHandlers } from "../../src/lib/desktop/nativeActions";
 import { createRepoStore, repoStore, type RepoState } from "../../src/lib/stores/repoStore";
 import { interfaceStore } from "../../src/lib/stores/interfaceStore";
-import {
-  asksForReader,
-  sessionActivity,
-  type AttentionKind,
-} from "../../src/lib/terminal/sessionActivity";
+import { asksForReader, sessionActivity, type AttentionKind } from "../../src/lib/terminal/sessionActivity";
 import { projectAgentPlane } from "../../src/lib/agents/plane";
 import { planeTerminals, repoAgentPill } from "../../src/lib/agents/repoAttention";
 import {
@@ -545,9 +530,7 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
           expect(asks, "sessionActivity.asksForReader").toBe(expectedBlocking);
           expect(menuWaiting, "menuState.countAgentsWaiting > 0").toBe(expectedBlocking);
           expect(plane.attention.needing > 0, "plane.attention.needing > 0").toBe(expectedBlocking);
-          expect(pill.state === "attention", "repoAttention pill.state === attention").toBe(
-            expectedBlocking,
-          );
+          expect(pill.state === "attention", "repoAttention pill.state === attention").toBe(expectedBlocking);
         });
       }
     }
@@ -593,9 +576,7 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
       });
       expect(verdict.crashes).toEqual([]);
       expect(verdict.unexpected).toEqual([]);
-      const focusClick = verdict.results.find((r) =>
-        r.name.includes("focus-agent:<id>"),
-      );
+      const focusClick = verdict.results.find((r) => r.name.includes("focus-agent:<id>"));
       expect(focusClick?.pass, JSON.stringify(verdict.results)).toBe(true);
 
       const menuWithRequest = makeMenuStateWithRequests([
@@ -923,9 +904,7 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
       expect(r1r4Increases, JSON.stringify(r1r4Increases)).toEqual([]);
 
       // Also assert any remaining open violations across the repo are exclusively pre-existing unrelated dirty BrandMark.svelte
-      const unexpectedOpen = report.open.filter(
-        (v) => v.file !== "src/lib/components/BrandMark.svelte",
-      );
+      const unexpectedOpen = report.open.filter((v) => v.file !== "src/lib/components/BrandMark.svelte");
       expect(unexpectedOpen, JSON.stringify(unexpectedOpen)).toEqual([]);
     });
   });
@@ -933,11 +912,7 @@ describe("[Tier 3] Cross-Feature Pairwise Combinations (R1–R4)", () => {
   describe("[Tier 3] [R2] Pair 14 (F4 <-> F10): status-popover 4-command ACL + MenuState bounded agentRequests", () => {
     it("enforces strict 4-command popover ACL and bounded agentRequests in Rust & TS contracts", async () => {
       const aclRes = await execCargoSuite(
-        [
-          "--test",
-          "acl_contract",
-          "the_status_popover_is_granted_only_the_commands_it_calls",
-        ],
+        ["--test", "acl_contract", "the_status_popover_is_granted_only_the_commands_it_calls"],
         { timeoutMs: 280_000 },
       );
       assertCargoPassed(aclRes, "cargo test --test acl_contract");

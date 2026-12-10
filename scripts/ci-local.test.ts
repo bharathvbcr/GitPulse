@@ -44,8 +44,7 @@ import {
  * WKWebView sweep was a CI step with no local counterpart, so the engine that
  * produced the only failure was the one engine nobody could run before pushing.
  */
-const workflow = (name: string) =>
-  readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
+const workflow = (name: string) => readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
 
 /**
  * package.json script names a workflow (or a command line) invokes: `bun run x`.
@@ -177,8 +176,10 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     // Bare `--check` fails whenever DevCouncil commits, with no change here,
     // so it is the post-refresh question, not a gate. CI and this runner both
     // run the edit check, through the same script so they cannot diverge.
-    const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
-      .scripts as Record<string, string>;
+    const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts as Record<
+      string,
+      string
+    >;
     expect(scripts["check:vendor-edits"]).toBe("node scripts/vendor-crates.mjs --check --allow-drift");
     expect(scripts["vendor:check"]).toBe("node scripts/vendor-crates.mjs --check");
     expect(workflow("ci.yml")).toContain("bun run check:vendor-edits");
@@ -191,10 +192,17 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     const gate = GATES.find((g) => g.id === "design-lint");
     expect(gate).toBeDefined();
     expect(commandLine(gate!)).toBe("bun run design:gate");
-    const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts as Record<string, string>;
+    const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts as Record<
+      string,
+      string
+    >;
     expect(scripts["design:gate"]).toBe("node scripts/design-lint.mjs --strict");
     // A failing design gate fails the run, like any other gate.
-    const outcomes = runGates(GATES, { run: (g) => ({ ok: g.id !== "design-lint", detail: "", ms: 0 }), platform: "darwin", log: () => {} });
+    const outcomes = runGates(GATES, {
+      run: (g) => ({ ok: g.id !== "design-lint", detail: "", ms: 0 }),
+      platform: "darwin",
+      log: () => {},
+    });
     expect(outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id)).toEqual(["design-lint"]);
   });
 
@@ -232,9 +240,7 @@ describe("a failing gate does not hide the ones after it", () => {
       },
     });
     expect(ran).toEqual(GATES.map((gate) => gate.id));
-    expect(outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id)).toEqual([
-      "ipc-contract",
-    ]);
+    expect(outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id)).toEqual(["ipc-contract"]);
     expect(outcomes.filter((o) => o.status === "passed")).toHaveLength(GATES.length - 1);
   });
 
@@ -244,7 +250,10 @@ describe("a failing gate does not hide the ones after it", () => {
       log: () => {},
       run: stub(["ipc-contract", "cargo-clippy", "build"]),
     });
-    const failed = outcomes.filter((o) => o.status === "failed").map((o) => o.gate.id).sort();
+    const failed = outcomes
+      .filter((o) => o.status === "failed")
+      .map((o) => o.gate.id)
+      .sort();
     expect(failed).toEqual(["build", "cargo-clippy", "ipc-contract"]);
     const report = summarize(outcomes);
     for (const id of failed) {
@@ -407,7 +416,9 @@ beforeEach(() => {
 const guardedRemove = (dir: string) => {
   const real = realpathSync(dir);
   if (![root, outside].some((base) => real.startsWith(`${base}${sep}`))) {
-    throw new Error(`test guard: refusing to really delete ${dir}, which is not inside a temp directory this test made`);
+    throw new Error(
+      `test guard: refusing to really delete ${dir}, which is not inside a temp directory this test made`,
+    );
   }
   rmSync(real, { recursive: true, force: false });
 };
@@ -439,7 +450,8 @@ const backdate = (dir: string) => {
 const defaultDir = () => join(root, "src-tauri", "target", "llvm-cov-target");
 
 /** What `cargo metadata` would say, for a repo whose target dir is src-tauri/target. */
-const metadata = (targetDirectory = join(root, "src-tauri", "target"), buildDirectory = targetDirectory) =>
+const metadata =
+  (targetDirectory = join(root, "src-tauri", "target"), buildDirectory = targetDirectory) =>
   () => ({ targetDirectory, buildDirectory });
 
 const scratchOptions = (env: Record<string, string> = {}, cargoMetadata = metadata()) => ({
@@ -483,15 +495,18 @@ const firstCleanup = (outcomes: Outcome[]) => {
 describe("the coverage build is removed once nothing needs it", () => {
   it("keeps it through the gate that reads the report, then deletes it, leaving lcov.info", () => {
     const seen: Record<string, boolean[]> = {};
-    run([OWNER, OTHER, READER, OTHER].map((g, i) => (i === 3 ? gate("after") : g)), {
-      onRun: (id) => {
-        if (id === "owner") {
-          plant(defaultDir());
-          writeFileSync(join(root, "lcov.info"), "TN:\nend_of_record\n");
-        }
-        seen[id] = [existsSync(defaultDir()), existsSync(join(root, "lcov.info"))];
+    run(
+      [OWNER, OTHER, READER, OTHER].map((g, i) => (i === 3 ? gate("after") : g)),
+      {
+        onRun: (id) => {
+          if (id === "owner") {
+            plant(defaultDir());
+            writeFileSync(join(root, "lcov.info"), "TN:\nend_of_record\n");
+          }
+          seen[id] = [existsSync(defaultDir()), existsSync(join(root, "lcov.info"))];
+        },
       },
-    });
+    );
     // The reader still sees both; the next gate sees no build directory and the report.
     expect(seen.reader).toEqual([true, true]);
     expect(seen.other).toEqual([true, true]);
@@ -564,7 +579,8 @@ describe("the coverage build is removed once nothing needs it", () => {
 
   it("reports what it removed and how much, on the gate that owned it and in the summary", () => {
     const { outcomes, lines, report } = run([OWNER, READER], {
-      onRun: (id) => id === "owner" && plant(defaultDir(), { "a.bin": "x".repeat(10_000), "b/c.bin": "y".repeat(20_000) }),
+      onRun: (id) =>
+        id === "owner" && plant(defaultDir(), { "a.bin": "x".repeat(10_000), "b/c.bin": "y".repeat(20_000) }),
     });
     const done = firstCleanup(outcomes);
     expect(done.status).toBe("removed");
@@ -1212,7 +1228,9 @@ describe("a run lock keeps two ci:local runs from deleting each other's build", 
         depth += 1;
         plant(defaultDir());
         // The other run: same directory, and it writes to it while the first run's lock is live.
-        nested = run([OWNER], { onRun: (inner) => inner === "owner" && writeFileSync(join(defaultDir(), "debug", "theirs.bin"), "t") }).outcomes;
+        nested = run([OWNER], {
+          onRun: (inner) => inner === "owner" && writeFileSync(join(defaultDir(), "debug", "theirs.bin"), "t"),
+        }).outcomes;
         expect(existsSync(lockFile())).toBe(true);
         expect(existsSync(join(defaultDir(), "debug", "theirs.bin"))).toBe(true);
       },
@@ -1263,20 +1281,25 @@ describe("a run lock keeps two ci:local runs from deleting each other's build", 
   });
 
   // POSIX-only: a read-only directory is how this makes the lock unwritable; chmod does not do that on Windows.
-  it.skipIf(process.getuid?.() === 0 || process.platform === "win32")("reports a lock that cannot be created as a refusal, never as removed", () => {
-    const parent = join(root, "src-tauri", "target");
-    plant(defaultDir());
-    chmodSync(parent, 0o555);
-    try {
-      const { outcomes, report } = run([OWNER], { onRun: () => writeFileSync(join(defaultDir(), "debug", "new.bin"), "n") });
-      expect(firstCleanup(outcomes).status).toBe("refused");
-      expect(firstCleanup(outcomes).detail).toMatch(/could not take the run lock/);
-      expect(report).toMatch(/NOT REMOVED/);
-      expect(existsSync(defaultDir())).toBe(true);
-    } finally {
-      chmodSync(parent, 0o755);
-    }
-  });
+  it.skipIf(process.getuid?.() === 0 || process.platform === "win32")(
+    "reports a lock that cannot be created as a refusal, never as removed",
+    () => {
+      const parent = join(root, "src-tauri", "target");
+      plant(defaultDir());
+      chmodSync(parent, 0o555);
+      try {
+        const { outcomes, report } = run([OWNER], {
+          onRun: () => writeFileSync(join(defaultDir(), "debug", "new.bin"), "n"),
+        });
+        expect(firstCleanup(outcomes).status).toBe("refused");
+        expect(firstCleanup(outcomes).detail).toMatch(/could not take the run lock/);
+        expect(report).toMatch(/NOT REMOVED/);
+        expect(existsSync(defaultDir())).toBe(true);
+      } finally {
+        chmodSync(parent, 0o755);
+      }
+    },
+  );
 
   it("applies outside the repository too, beside the shared directory", () => {
     const shared = join(outside, "shared-target");
@@ -1357,7 +1380,11 @@ describe("a passing gate whose build cannot be found is a warning, not a quiet s
 });
 
 describe("the exit code when the gates passed but the disk was not cleaned", () => {
-  const mainWith = (env: Record<string, string>, results: Record<string, typeof ok> = {}, onRun?: (id: string) => void) =>
+  const mainWith = (
+    env: Record<string, string>,
+    results: Record<string, typeof ok> = {},
+    onRun?: (id: string) => void,
+  ) =>
     main([], {
       gates: [OWNER, READER],
       root,
@@ -1407,7 +1434,11 @@ describe("exit code precedence: a failed gate, then --strict-tree, then a stuck 
   let reads = 0;
   const moved = () => ({ ok: true as const, id: reads++ === 0 ? A : B });
   // OWNER passes and its coverage build cannot be found: a stuck cleanup.
-  const mainWith = (argv: string[], readTree: () => { ok: true; id: string }, results: Record<string, typeof ok> = {}) => {
+  const mainWith = (
+    argv: string[],
+    readTree: () => { ok: true; id: string },
+    results: Record<string, typeof ok> = {},
+  ) => {
     reads = 0;
     return main(argv, {
       gates: [OWNER, READER],
@@ -1511,7 +1542,9 @@ describe("the declaration on the real gate list", () => {
 });
 
 describe("the wiring main uses, and the cargo query behind it", () => {
-  const answer = (stdout: string, status: number | null = 0, error?: Error) => () => ({ stdout, status, error });
+  const answer =
+    (stdout: string, status: number | null = 0, error?: Error) =>
+    () => ({ stdout, status, error });
 
   it("reads target and build directories from cargo metadata", () => {
     const got = cargoMetadata(MANIFEST, answer(JSON.stringify({ target_directory: "/t", build_directory: "/b" })));
@@ -1790,7 +1823,10 @@ describe("the summary says which tree was tested", () => {
     const lines: string[] = [];
     const code = execute({ platform: "darwin", run: passing, log: (line: string) => lines.push(line), ...options });
     const text = lines.join("\n");
-    const last = text.split("\n").filter((line) => line.trim() !== "").at(-1);
+    const last = text
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .at(-1);
     return { code, text, last };
   };
 
@@ -1806,7 +1842,9 @@ describe("the summary says which tree was tested", () => {
     expect(text).toContain("TREE CHANGED DURING THE RUN");
     expect(text).toContain(`at start: ${A}`);
     expect(text).toContain(`at end:   ${B}`);
-    expect(text).toContain("The working tree changed while the gates ran, so this result does not describe either tree.");
+    expect(text).toContain(
+      "The working tree changed while the gates ran, so this result does not describe either tree.",
+    );
     expect(text).not.toContain("tested tree:");
     // A reader who sees only the last line cannot take it for a clean pass.
     expect(last).toMatch(/INCONCLUSIVE, not a clean pass/);
@@ -1862,12 +1900,12 @@ describe("exit codes with and without --strict-tree", () => {
     expect(EXIT_TREE_UNSTABLE).not.toBe(1);
     expect(EXIT_TREE_UNSTABLE).not.toBe(2);
     expect(execute({ ...base, strictTree: true, run: pass, readTree: seq(good(A), good(B)) })).toBe(EXIT_TREE_UNSTABLE);
-    expect(
-      execute({ ...base, strictTree: true, run: pass, readTree: seq({ ok: false, reason: "no" }, good(A)) }),
-    ).toBe(EXIT_TREE_UNSTABLE);
-    expect(
-      execute({ ...base, strictTree: true, run: pass, readTree: seq(good(A), { ok: false, reason: "no" }) }),
-    ).toBe(EXIT_TREE_UNSTABLE);
+    expect(execute({ ...base, strictTree: true, run: pass, readTree: seq({ ok: false, reason: "no" }, good(A)) })).toBe(
+      EXIT_TREE_UNSTABLE,
+    );
+    expect(execute({ ...base, strictTree: true, run: pass, readTree: seq(good(A), { ok: false, reason: "no" }) })).toBe(
+      EXIT_TREE_UNSTABLE,
+    );
   });
 
   it("--strict-tree: a gate failure still exits 1 when the tree also moved", () => {
@@ -1915,7 +1953,9 @@ describe("Tested-tree: appears only for a complete, passing, stable run", () => 
   });
 
   it("is absent when a gate failed", () => {
-    expect(capture({ readTree: stable, run: (g: { id: string }) => ({ ok: g.id !== "build", detail: "exit 1", ms: 1 }) })).not.toMatch(evidence);
+    expect(
+      capture({ readTree: stable, run: (g: { id: string }) => ({ ok: g.id !== "build", detail: "exit 1", ms: 1 }) }),
+    ).not.toMatch(evidence);
   });
 
   it("is absent when a gate was skipped", () => {

@@ -115,11 +115,7 @@ describe("portFromEnv", () => {
 
 describe("isDevServerCommand", () => {
   it("matches Vite listeners", () => {
-    expect(
-      isDevServerCommand(
-        "node /Users/acme/gitpulse/node_modules/vite/bin/vite.js --port 5173",
-      ),
-    ).toBe(true);
+    expect(isDevServerCommand("node /Users/acme/gitpulse/node_modules/vite/bin/vite.js --port 5173")).toBe(true);
     expect(isDevServerCommand("node ./node_modules/.bin/vite")).toBe(true);
     expect(isDevServerCommand("vite --host 127.0.0.1")).toBe(true);
   });
@@ -148,44 +144,28 @@ describe("shouldReclaimListener", () => {
   }
 
   it("reclaims this repo's leftover Vite once it is older than the grace window", () => {
-    expect(
-      shouldReclaimListener(repoVite({ startedAgoMs: oldEnough })),
-    ).toBe(true);
-    expect(
-      shouldReclaimListener(repoVite({ startedAgoMs: oldEnough, pid: 100 })),
-    ).toBe(false);
+    expect(shouldReclaimListener(repoVite({ startedAgoMs: oldEnough }))).toBe(true);
+    expect(shouldReclaimListener(repoVite({ startedAgoMs: oldEnough, pid: 100 }))).toBe(false);
   });
 
   it("spares young Vite so concurrent starts cannot kill each other", () => {
-    expect(
-      shouldReclaimListener(repoVite({ startedAgoMs: RECLAIM_GRACE_MS - 1 })),
-    ).toBe(false);
+    expect(shouldReclaimListener(repoVite({ startedAgoMs: RECLAIM_GRACE_MS - 1 }))).toBe(false);
     expect(shouldReclaimListener(repoVite({ startedAgoMs: 0 }))).toBe(false);
   });
 
   it("never reclaims when the start time is unknown (fail closed)", () => {
     expect(shouldReclaimListener(repoVite({}))).toBe(false);
-    expect(
-      shouldReclaimListener(repoVite({ startedAgoMs: null })),
-    ).toBe(false);
+    expect(shouldReclaimListener(repoVite({ startedAgoMs: null }))).toBe(false);
   });
 
   it("reclaims regardless of age when reclaimAll is opted in (GITPULSE_RECLAIM=1)", () => {
     expect(shouldReclaimListener(repoVite({ reclaimAll: true }))).toBe(true);
-    expect(
-      shouldReclaimListener(repoVite({ reclaimAll: true, startedAgoMs: 0 })),
-    ).toBe(true);
+    expect(shouldReclaimListener(repoVite({ reclaimAll: true, startedAgoMs: 0 }))).toBe(true);
   });
 
   it("honors a custom grace period", () => {
-    expect(
-      shouldReclaimListener(
-        repoVite({ startedAgoMs: 5_000, graceMs: 1_000 }),
-      ),
-    ).toBe(true);
-    expect(
-      shouldReclaimListener(repoVite({ startedAgoMs: 500, graceMs: 1_000 })),
-    ).toBe(false);
+    expect(shouldReclaimListener(repoVite({ startedAgoMs: 5_000, graceMs: 1_000 }))).toBe(true);
+    expect(shouldReclaimListener(repoVite({ startedAgoMs: 500, graceMs: 1_000 }))).toBe(false);
   });
 
   it("leaves foreign Vite and non-Vite listeners alone", () => {
@@ -280,9 +260,9 @@ describe("tauri config helpers", () => {
   });
 
   it("keeps generated dev CSP in lockstep with tauri.conf.json at the preferred port", () => {
-    const conf = JSON.parse(
-      readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
-    ) as { app: { security: { devCsp: Record<string, string> } } };
+    const conf = JSON.parse(readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8")) as {
+      app: { security: { devCsp: Record<string, string> } };
+    };
     expect(devCspForPort(PREFERRED_DEV_PORT)).toEqual(conf.app.security.devCsp);
   });
 
@@ -294,9 +274,9 @@ describe("tauri config helpers", () => {
    * this origin or an object URL the page minted (a video wallpaper).
    */
   it("admits remote https pictures and nothing else remote", () => {
-    const conf = JSON.parse(
-      readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
-    ) as { app: { security: { csp: Record<string, string>; devCsp: Record<string, string> } } };
+    const conf = JSON.parse(readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8")) as {
+      app: { security: { csp: Record<string, string>; devCsp: Record<string, string> } };
+    };
     const policies: Record<string, string>[] = [conf.app.security.csp, conf.app.security.devCsp, devCspForPort(5181)];
     for (const csp of policies) {
       const sources = (directive: string) => (csp[directive] ?? "").split(/\s+/).filter(Boolean);
@@ -392,8 +372,7 @@ describe("resolveDevPort", () => {
       repoRoot: "/tmp/gitpulse",
       io: mockIo({
         listListeners: async () => [{ pid: 4242 }],
-        processCommand: async () =>
-          "node /tmp/gitpulse/node_modules/vite/bin/vite.js",
+        processCommand: async () => "node /tmp/gitpulse/node_modules/vite/bin/vite.js",
         processCwd: async () => "/tmp/gitpulse",
         processElapsedMs: async () => RECLAIM_GRACE_MS * 10,
         isFree: async () => false,
@@ -423,8 +402,7 @@ describe("resolveDevPort", () => {
       allowAutoport: true,
       io: mockIo({
         listListeners: async () => [{ pid: 4242 }],
-        processCommand: async () =>
-          "node /tmp/gitpulse/node_modules/vite/bin/vite.js",
+        processCommand: async () => "node /tmp/gitpulse/node_modules/vite/bin/vite.js",
         processCwd: async () => "/tmp/gitpulse",
         processElapsedMs: async () => {
           elapsedCalls += 1;
@@ -453,8 +431,7 @@ describe("resolveDevPort", () => {
       repoRoot: "/tmp/gitpulse",
       io: mockIo({
         listListeners: async () => [{ pid: 4242 }],
-        processCommand: async () =>
-          "node /tmp/gitpulse/node_modules/vite/bin/vite.js",
+        processCommand: async () => "node /tmp/gitpulse/node_modules/vite/bin/vite.js",
         processCwd: async () => "/tmp/gitpulse",
         processElapsedMs: async () => {
           elapsedCalls += 1;
@@ -544,9 +521,7 @@ describe("tryListen error matrix", () => {
     const { server, port } = await claimPort();
     try {
       const diagnostics: string[] = [];
-      await expect(tryListen(port, "127.0.0.1", diagnostics)).resolves.toBe(
-        false,
-      );
+      await expect(tryListen(port, "127.0.0.1", diagnostics)).resolves.toBe(false);
       expect(diagnostics).toEqual([]);
     } finally {
       await closeServer(server);
@@ -576,13 +551,9 @@ describe("tryListen error matrix", () => {
 describe("findFreePort argument handling", () => {
   it("rejects inverted or invalid ranges with a distinct message", async () => {
     await expect(findFreePort(5180, 5173)).rejects.toThrow(/invalid port range/);
-    await expect(findFreePort(Number.NaN, 5180)).rejects.toThrow(
-      /invalid port range/,
-    );
+    await expect(findFreePort(Number.NaN, 5180)).rejects.toThrow(/invalid port range/);
     await expect(findFreePort(0, 10)).rejects.toThrow(/invalid port range/);
-    await expect(findFreePort(60000, 70000)).rejects.toThrow(
-      /invalid port range/,
-    );
+    await expect(findFreePort(60000, 70000)).rejects.toThrow(/invalid port range/);
   });
 
   it("throws an honest all-busy message (not 'could not identify') when the range is exhausted", async () => {
@@ -610,23 +581,25 @@ describe("IPv4-only hosts", () => {
 });
 
 describe("live ports", () => {
-  it("findFreePort skips an occupied bind", async () => {
-    const { server: occupied, port: base } = await claimPort(5);
-    try {
-      const next = await findFreePort(base, base + 5);
-      expect(next).toBeGreaterThan(base);
-      expect(await isPortFree(next), `port ${next}`).toBe(true);
-    } finally {
-      await closeServer(occupied);
-    }
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "findFreePort skips an occupied bind",
+    async () => {
+      const { server: occupied, port: base } = await claimPort(5);
+      try {
+        const next = await findFreePort(base, base + 5);
+        expect(next).toBeGreaterThan(base);
+        expect(await isPortFree(next), `port ${next}`).toBe(true);
+      } finally {
+        await closeServer(occupied);
+      }
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it.runIf(process.platform !== "win32")(
     "kills a leftover Vite-named listener in this repo and keeps the preferred port",
     async () => {
-      const { child, port } = await spawnHolder(
-        path.join(scriptsDir, "fixtures/vite/hold-port.mjs"),
-      );
+      const { child, port } = await spawnHolder(path.join(scriptsDir, "fixtures/vite/hold-port.mjs"));
       expect(await isPortFree(port)).toBe(false);
 
       const result = await resolveDevPort({
@@ -645,30 +618,24 @@ describe("live ports", () => {
     },
   );
 
-  it.runIf(process.platform !== "win32")(
-    "does not kill a non-Vite holder; picks another port instead",
-    async () => {
-      const range = 20;
-      const { port } = await spawnHolder(
-        path.join(scriptsDir, "fixtures/hold-port.mjs"),
-        range,
-      );
-      expect(await isPortFree(port)).toBe(false);
+  it.runIf(process.platform !== "win32")("does not kill a non-Vite holder; picks another port instead", async () => {
+    const range = 20;
+    const { port } = await spawnHolder(path.join(scriptsDir, "fixtures/hold-port.mjs"), range);
+    expect(await isPortFree(port)).toBe(false);
 
-      const result = await resolveDevPort({
-        preferred: port,
-        env: {},
-        repoRoot,
-        allowAutoport: true,
-        range,
-      });
+    const result = await resolveDevPort({
+      preferred: port,
+      env: {},
+      repoRoot,
+      allowAutoport: true,
+      range,
+    });
 
-      expect(result.source).toBe("autoport");
-      expect(result.port).not.toBe(port);
-      expect(await isPortFree(port)).toBe(false);
-      expect(await isPortFree(result.port), `port ${result.port}`).toBe(true);
-    },
-  );
+    expect(result.source).toBe("autoport");
+    expect(result.port).not.toBe(port);
+    expect(await isPortFree(port)).toBe(false);
+    expect(await isPortFree(result.port), `port ${result.port}`).toBe(true);
+  });
 });
 
 describe("PREFERRED_DEV_PORT", () => {
@@ -718,10 +685,7 @@ function listenOn(port: number): Promise<http.Server> {
 }
 
 /** `count` consecutive band ports, all held, with `headroom` band ports above. */
-async function holdConsecutive(
-  count: number,
-  headroom = 0,
-): Promise<{ servers: http.Server[]; base: number }> {
+async function holdConsecutive(count: number, headroom = 0): Promise<{ servers: http.Server[]; base: number }> {
   for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt += 1) {
     const base = randomBandPort(count - 1 + headroom);
     const servers: http.Server[] = [];
@@ -739,9 +703,7 @@ async function holdConsecutive(
 }
 
 /** One held band port with `headroom` band ports above it. */
-async function claimPort(
-  headroom = 0,
-): Promise<{ server: http.Server; port: number }> {
+async function claimPort(headroom = 0): Promise<{ server: http.Server; port: number }> {
   const { servers, base } = await holdConsecutive(1, headroom);
   return { server: servers[0], port: base };
 }
@@ -756,10 +718,7 @@ function closeServer(server: http.Server): Promise<void> {
  * Spawns a holder on a band port with `headroom` band ports above it, moving
  * to another port when the holder's bind meets EADDRINUSE.
  */
-async function spawnHolder(
-  script: string,
-  headroom = 0,
-): Promise<{ child: ChildProcess; port: number }> {
+async function spawnHolder(script: string, headroom = 0): Promise<{ child: ChildProcess; port: number }> {
   for (let attempt = 0; attempt < CLAIM_ATTEMPTS; attempt += 1) {
     const port = randomBandPort(headroom);
     const child = spawn(process.execPath, [script, String(port)], {
@@ -809,7 +768,10 @@ function waitForReady(child: ChildProcess): Promise<void> {
 function waitForExit(child: ChildProcess): Promise<void> {
   if (child.exitCode != null || child.signalCode != null) return Promise.resolve();
   return new Promise((resolve, reject) => {
-    const exited = () => { clearTimeout(timer); resolve(); };
+    const exited = () => {
+      clearTimeout(timer);
+      resolve();
+    };
     const timer = setTimeout(() => {
       child.removeListener("exit", exited);
       reject(new Error("child did not exit within the observation budget"));
@@ -827,7 +789,9 @@ describe("process exit observations", () => {
     await exited;
     expect(child.signalCode).toBe("SIGTERM");
     let settled = false;
-    void waitForExit(child).then(() => { settled = true; });
+    void waitForExit(child).then(() => {
+      settled = true;
+    });
     await Promise.resolve();
     expect(settled).toBe(true);
   });

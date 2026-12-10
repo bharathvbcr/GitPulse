@@ -26,12 +26,7 @@ const LIVE: ReadonlySet<string> = new Set(["succeeded"]);
 const FAILED: ReadonlySet<string> = new Set(["failed", "cancelled"]);
 
 /** States that are still moving. Neither a success nor a failure yet. */
-const IN_FLIGHT: ReadonlySet<string> = new Set([
-  "queued",
-  "pending_build",
-  "progressing",
-  "paused",
-]);
+const IN_FLIGHT: ReadonlySet<string> = new Set(["queued", "pending_build", "progressing", "paused"]);
 
 export function isLive(state: RolloutState): boolean {
   return LIVE.has(state.kind);

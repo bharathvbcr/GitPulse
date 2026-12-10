@@ -1,26 +1,49 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  CONTEXT_UNKNOWN, closeQuestion, contextReadOf, foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, startDirFrom,
-  type ContextRead, type SessionVantage, type TerminalContext,
+  CONTEXT_UNKNOWN,
+  closeQuestion,
+  contextReadOf,
+  foregroundName,
+  isProvablyIdle,
+  parseTerminalContext,
+  readSessionContext,
+  startDirFrom,
+  type ContextRead,
+  type SessionVantage,
+  type TerminalContext,
 } from "./sessionContext";
 import { terminalDeadline } from "./inputQueue";
 import { closeTab, initialState, openTab, setTabStartDir } from "./tabs";
 
-const idle: TerminalContext = { process: "zsh", busy: false, jobs: false, cwd: "/repo/crates/core", repo_dir: "crates/core" };
+const idle: TerminalContext = {
+  process: "zsh",
+  busy: false,
+  jobs: false,
+  cwd: "/repo/crates/core",
+  repo_dir: "crates/core",
+};
 const known = (context: TerminalContext): ContextRead => ({ kind: "known", context });
 const NONE: ContextRead = { kind: "none" };
 
 describe("terminal context at the boundary", () => {
   it("accepts the backend's shape, unknowns included", () => {
     expect(parseTerminalContext(idle)).toEqual(idle);
-    expect(parseTerminalContext({ process: null, busy: null, cwd: null, repo_dir: null }))
-      .toEqual({ process: null, busy: null, cwd: null, repo_dir: null });
+    expect(parseTerminalContext({ process: null, busy: null, cwd: null, repo_dir: null })).toEqual({
+      process: null,
+      busy: null,
+      cwd: null,
+      repo_dir: null,
+    });
     expect(parseTerminalContext({})).toEqual({ process: null, busy: null, cwd: null, repo_dir: null });
   });
 
   it("refuses anything malformed rather than guessing", () => {
     for (const bad of [
-      null, undefined, 7, "zsh", [],
+      null,
+      undefined,
+      7,
+      "zsh",
+      [],
       { ...idle, busy: "yes" },
       { ...idle, busy: 1 },
       { ...idle, process: 42 },
@@ -73,8 +96,9 @@ describe("closing a terminal with a job in it", () => {
       title: "Close Shell?",
       message: "cargo is still running in this terminal. Closing it stops it.",
     });
-    expect(closeQuestion(known({ ...idle, busy: true, process: null }), "Shell")?.message)
-      .toBe("A program is still running in this terminal. Closing it stops that program.");
+    expect(closeQuestion(known({ ...idle, busy: true, process: null }), "Shell")?.message).toBe(
+      "A program is still running in this terminal. Closing it stops that program.",
+    );
     expect(closeQuestion(known(idle), "Shell")).toBeNull();
     expect(closeQuestion(NONE, "Shell")).toBeNull();
   });
@@ -84,8 +108,19 @@ describe("closing a terminal with a job in it", () => {
   // tab — or a task attempt's — killed it without a word.
   it("asks before stopping a running agent even though the OS reports it idle", () => {
     const claude = { name: "Claude", running: true, taskAttempt: false };
-    const leaderIsTheAgent: TerminalContext = { process: "claude", busy: false, jobs: false, cwd: "/repo", repo_dir: "" };
-    for (const context of [known(leaderIsTheAgent), CONTEXT_UNKNOWN, NONE, known({ ...leaderIsTheAgent, busy: null })]) {
+    const leaderIsTheAgent: TerminalContext = {
+      process: "claude",
+      busy: false,
+      jobs: false,
+      cwd: "/repo",
+      repo_dir: "",
+    };
+    for (const context of [
+      known(leaderIsTheAgent),
+      CONTEXT_UNKNOWN,
+      NONE,
+      known({ ...leaderIsTheAgent, busy: null }),
+    ]) {
       expect(closeQuestion(context, "Claude", claude)).toEqual({
         title: "Close Claude?",
         message: "Claude is still running in this tab. Closing it stops the agent.",
@@ -99,8 +134,16 @@ describe("closing a terminal with a job in it", () => {
 
   it("closes an agent that has already ended without asking, and still asks for a busy shell job", () => {
     const ended = { name: "Claude", running: false, taskAttempt: true };
-    expect(closeQuestion(known({ process: "claude", busy: false, jobs: false, cwd: "/repo", repo_dir: "" }), "Claude", ended)).toBeNull();
-    expect(closeQuestion(known({ ...idle, busy: true, process: "cargo" }), "Claude", ended)?.message).toContain("cargo is still running");
+    expect(
+      closeQuestion(
+        known({ process: "claude", busy: false, jobs: false, cwd: "/repo", repo_dir: "" }),
+        "Claude",
+        ended,
+      ),
+    ).toBeNull();
+    expect(closeQuestion(known({ ...idle, busy: true, process: "cargo" }), "Claude", ended)?.message).toContain(
+      "cargo is still running",
+    );
   });
 });
 
@@ -139,12 +182,18 @@ describe("closing when it cannot be told whether anything is running", () => {
       expect(closeQuestion(known(context), "Shell"), JSON.stringify(patch)).toEqual(COULD_NOT_TELL);
     }
     // The host's all-null answer, which is also what it sends for a child that is already gone.
-    expect(closeQuestion(known({ process: null, busy: null, cwd: null, repo_dir: null }), "Shell")).toEqual(COULD_NOT_TELL);
+    expect(closeQuestion(known({ process: null, busy: null, cwd: null, repo_dir: null }), "Shell")).toEqual(
+      COULD_NOT_TELL,
+    );
   });
 
   it("still names a job it does know about when another field is unreadable", () => {
-    expect(closeQuestion(known({ ...idle, busy: true, jobs: null, process: "cargo" }), "Shell")?.message).toContain("cargo is still running");
-    expect(closeQuestion(known({ ...idle, busy: null, jobs: true }), "Shell")?.message).toMatch(/background or stopped job/);
+    expect(closeQuestion(known({ ...idle, busy: true, jobs: null, process: "cargo" }), "Shell")?.message).toContain(
+      "cargo is still running",
+    );
+    expect(closeQuestion(known({ ...idle, busy: null, jobs: true }), "Shell")?.message).toMatch(
+      /background or stopped job/,
+    );
   });
 
   it("asks about an agent tab that has ended but whose shell cannot be read", () => {
@@ -176,7 +225,11 @@ describe("reading a session's context", () => {
   });
 
   it("is unknown when the read fails", async () => {
-    expect(await readSessionContext(live, async () => { throw new Error("Terminal session 'term-1' not found"); })).toEqual(CONTEXT_UNKNOWN);
+    expect(
+      await readSessionContext(live, async () => {
+        throw new Error("Terminal session 'term-1' not found");
+      }),
+    ).toEqual(CONTEXT_UNKNOWN);
   });
 
   it("is unknown when the read never answers within its deadline", async () => {

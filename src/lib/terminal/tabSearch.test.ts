@@ -107,19 +107,13 @@ describe("filterTerminalTabs", () => {
       }).map((tab) => tab.id),
     ).toEqual([shell.id]);
     expect(
-      filterTerminalTabs([claude, shell], "unread", { [shell.id]: { unread: true } }).map(
-        (tab) => tab.id,
-      ),
+      filterTerminalTabs([claude, shell], "unread", { [shell.id]: { unread: true } }).map((tab) => tab.id),
     ).toEqual([shell.id]);
     expect(
-      filterTerminalTabs([claude, shell], "error", { [claude.id]: { status: "error" } }).map(
-        (tab) => tab.id,
-      ),
+      filterTerminalTabs([claude, shell], "error", { [claude.id]: { status: "error" } }).map((tab) => tab.id),
     ).toEqual([claude.id]);
     expect(
-      filterTerminalTabs([claude, shell], "Pair 2", { [claude.id]: { groupLabel: "Pair 2" } }).map(
-        (tab) => tab.id,
-      ),
+      filterTerminalTabs([claude, shell], "Pair 2", { [claude.id]: { groupLabel: "Pair 2" } }).map((tab) => tab.id),
     ).toEqual([claude.id]);
   });
 
@@ -150,9 +144,17 @@ describe("filterLaunchers / filterSessionRecords", () => {
     expect(filterSessionRecords(sessions, "nope")).toEqual([]);
   });
 
-  it("finds a session by the task it is working on, not only by \"Claude\"", () => {
+  it('finds a session by the task it is working on, not only by "Claude"', () => {
     const sessions: TerminalSessionRecord[] = [
-      { key: "a", repoPath: "/repos/GitPulse", label: "Claude", title: "Fix the importer", taskRunId: "run-1", status: "running", close: async () => {} },
+      {
+        key: "a",
+        repoPath: "/repos/GitPulse",
+        label: "Claude",
+        title: "Fix the importer",
+        taskRunId: "run-1",
+        status: "running",
+        close: async () => {},
+      },
       { key: "b", repoPath: "/repos/GitPulse", label: "Claude", status: "running", close: async () => {} },
     ];
     expect(filterSessionRecords(sessions, "importer").map((row) => row.key)).toEqual(["a"]);

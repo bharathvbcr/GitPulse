@@ -52,7 +52,7 @@ function fnv1a(input: string): number {
  * exact in float64 (2^32 × 137.508 < 2^53).
  */
 function hueFromHash(hash: number): number {
-  return (((hash >>> 0) * 137.508) % 360 + 360) % 360;
+  return ((((hash >>> 0) * 137.508) % 360) + 360) % 360;
 }
 
 /** Grapheme splitter with a code-point fallback for runtimes without Segmenter. */

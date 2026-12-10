@@ -88,11 +88,7 @@
   );
 </script>
 
-<section
-  class="@container shrink-0 px-4 py-2.5"
-  aria-label="Fleet pulse"
-  data-testid="fleet-pulse"
->
+<section class="@container shrink-0 px-4 py-2.5" aria-label="Fleet pulse" data-testid="fleet-pulse">
   <div class="flex items-center gap-2">
     <button
       type="button"
@@ -128,12 +124,7 @@
     <!-- The window control. Every count on this panel is meaningless without
          the span it was taken over, so the span is a control rather than a
          caption, and changing it re-reads rather than relabels. -->
-    <div
-      class="gp-segmented shrink-0"
-      role="group"
-      aria-label="Commit window"
-      data-testid="fleet-window"
-    >
+    <div class="gp-segmented shrink-0" role="group" aria-label="Commit window" data-testid="fleet-window">
       {#each COMMIT_WINDOWS as days (days)}
         <button
           type="button"
@@ -189,7 +180,10 @@
           />
           <div class="flex items-center gap-3 text-micro text-textMuted tabular-nums flex-wrap">
             <span>{pulse.activeDays} of {pulse.windowDays} days active</span>
-            <span class="inline-flex items-center gap-1" title="Authors summed per repository — someone working in three repositories counts three times, because the sweep reports counts, never identities.">
+            <span
+              class="inline-flex items-center gap-1"
+              title="Authors summed per repository — someone working in three repositories counts three times, because the sweep reports counts, never identities."
+            >
               <Users size={10} />{pulse.authorSlots} author {pulse.authorSlots === 1 ? "slot" : "slots"}
             </span>
             <span>counted across {pulse.counted} of {pulse.eligible}</span>
@@ -238,8 +232,7 @@
                       type="button"
                       class="gp-row flex-1 min-w-0 text-left text-meta truncate text-textPrimary"
                       onclick={() => onSelect?.(repo.path)}
-                      title="{repo.path} — no commits in the window. Click to find its row."
-                      >{repo.label}</button
+                      title="{repo.path} — no commits in the window. Click to find its row.">{repo.label}</button
                     >
                     <button
                       type="button"
@@ -267,9 +260,7 @@
         <div class="mt-2 gp-card rounded-lg px-3 py-2 flex flex-col gap-1.5">
           <div class="flex items-baseline gap-2 flex-wrap">
             <span class="gp-label">Fleet languages</span>
-            <span
-              class="text-micro text-textMuted tabular-nums {languages.partial ? 'gp-floor' : ''}"
-            >
+            <span class="text-micro text-textMuted tabular-nums {languages.partial ? 'gp-floor' : ''}">
               {languages.totalLines.toLocaleString()} lines across {languages.counted} of {languages.eligible}
             </span>
             {#if languages.partial}
@@ -291,10 +282,7 @@
           <div class="flex flex-wrap gap-x-3 gap-y-0.5 text-micro">
             {#each languageStats as stat (stat.language)}
               <span class="inline-flex items-center gap-1">
-                <span
-                  class="h-2 w-2 rounded-full shrink-0"
-                  style="background-color: {stat.color_hex}"
-                ></span>
+                <span class="h-2 w-2 rounded-full shrink-0" style="background-color: {stat.color_hex}"></span>
                 <span class="text-textPrimary/90">{stat.language}</span>
                 <span class="text-textMuted tabular-nums">{stat.percentage.toFixed(1)}%</span>
               </span>

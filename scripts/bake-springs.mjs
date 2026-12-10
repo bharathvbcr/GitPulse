@@ -94,7 +94,7 @@ export function springVelocity(damping, stiffness, t) {
   if (damping < 1) {
     const decay = damping * w0;
     const wd = w0 * Math.sqrt(1 - damping * damping);
-    return (w0 * w0 / wd) * Math.exp(-decay * t) * Math.sin(wd * t);
+    return ((w0 * w0) / wd) * Math.exp(-decay * t) * Math.sin(wd * t);
   }
   if (damping === 1) return w0 * w0 * t * Math.exp(-w0 * t);
   const root = w0 * Math.sqrt(damping * damping - 1);
@@ -274,7 +274,9 @@ export function bakeSpring(damping, stiffness) {
       };
     }
   }
-  throw new Error(`spring (zeta ${damping}, k ${stiffness}) cannot be baked within ${MAX_POINTS} points at ${MAX_ERROR} error`);
+  throw new Error(
+    `spring (zeta ${damping}, k ${stiffness}) cannot be baked within ${MAX_POINTS} points at ${MAX_ERROR} error`,
+  );
 }
 
 /** The exact text of `springs.generated.ts`. */

@@ -1,11 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { get } from "svelte/store";
-import {
-  consumeSearchFocus,
-  explorerLens,
-  resetExplorerLens,
-  showExplorerRail,
-} from "./explorerLens";
+import { consumeSearchFocus, explorerLens, resetExplorerLens, showExplorerRail } from "./explorerLens";
 
 afterEach(() => resetExplorerLens());
 

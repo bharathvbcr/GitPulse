@@ -21,11 +21,7 @@ function aheadBehind(branch: BranchInfo): string {
   return parts.join(", ");
 }
 
-export function branchTooltip(
-  branch: BranchInfo,
-  nowSec?: number,
-  style: TimestampStyle = "relative",
-): string {
+export function branchTooltip(branch: BranchInfo, nowSec?: number, style: TimestampStyle = "relative"): string {
   const lines: string[] = [branch.name];
 
   const summary = branch.last_summary?.trim();
@@ -33,9 +29,7 @@ export function branchTooltip(
 
   const attribution = [
     branch.last_author?.trim() || null,
-    branch.last_commit_timestamp
-      ? formatTimestamp(branch.last_commit_timestamp, style, nowSec) || null
-      : null,
+    branch.last_commit_timestamp ? formatTimestamp(branch.last_commit_timestamp, style, nowSec) || null : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -80,8 +74,7 @@ export function tagTooltip(tag: TagInfo): string {
   const base = tag.compared_to?.trim();
   if (base) {
     if (tag.commits_ahead_of_base > 0) {
-      const behind =
-        tag.commits_behind_base > 0 ? `, ${plural(tag.commits_behind_base, "commit")} behind` : "";
+      const behind = tag.commits_behind_base > 0 ? `, ${plural(tag.commits_behind_base, "commit")} behind` : "";
       lines.push(`${plural(tag.commits_ahead_of_base, "commit")} not in ${base}${behind}`);
     } else {
       lines.push(`Every commit is already in ${base}.`);

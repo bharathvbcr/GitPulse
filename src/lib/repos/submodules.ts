@@ -9,11 +9,7 @@
  */
 
 /** Mirrors the Rust `SubmoduleState`. */
-export type SubmoduleState =
-  | "Uninitialized"
-  | "UpToDate"
-  | "CommitDiffers"
-  | "Conflicted";
+export type SubmoduleState = "Uninitialized" | "UpToDate" | "CommitDiffers" | "Conflicted";
 
 /** Mirrors the Rust `SubmoduleInfo`. */
 export interface SubmoduleInfo {
@@ -38,12 +34,7 @@ export interface SubmoduleList {
   truncated: boolean;
 }
 
-const SUBMODULE_STATES: ReadonlySet<string> = new Set([
-  "Uninitialized",
-  "UpToDate",
-  "CommitDiffers",
-  "Conflicted",
-]);
+const SUBMODULE_STATES: ReadonlySet<string> = new Set(["Uninitialized", "UpToDate", "CommitDiffers", "Conflicted"]);
 
 /**
  * Unwraps a `cmd_list_submodules` payload.
@@ -205,9 +196,7 @@ export function describeSubmodules(subs: readonly SubmoduleInfo[]): string {
   if (subs.length === 0) return "This repository has no submodules.";
   const needing = subs.filter(needsAttention);
   if (needing.length === 0) {
-    return subs.length === 1
-      ? "1 submodule, up to date."
-      : `${subs.length} submodules, all up to date.`;
+    return subs.length === 1 ? "1 submodule, up to date." : `${subs.length} submodules, all up to date.`;
   }
   const uninitialized = needing.filter((s) => s.state === "Uninitialized").length;
   if (uninitialized === needing.length) {
@@ -223,19 +212,12 @@ export function describeSubmodules(subs: readonly SubmoduleInfo[]): string {
  * Orphaned entries are excluded: including them would make the bulk action
  * report a partial failure every time, for a cause the action cannot address.
  */
-export function initializableSubmodules(
-  subs: readonly SubmoduleInfo[],
-): SubmoduleInfo[] {
+export function initializableSubmodules(subs: readonly SubmoduleInfo[]): SubmoduleInfo[] {
   return subs.filter(canInitialize);
 }
 
 /** Worst state first, so the broken ones lead the list. */
-const STATE_ORDER: readonly SubmoduleState[] = [
-  "Conflicted",
-  "Uninitialized",
-  "CommitDiffers",
-  "UpToDate",
-];
+const STATE_ORDER: readonly SubmoduleState[] = ["Conflicted", "Uninitialized", "CommitDiffers", "UpToDate"];
 
 export function sortSubmodules(subs: readonly SubmoduleInfo[]): SubmoduleInfo[] {
   return [...subs].sort((a, b) => {

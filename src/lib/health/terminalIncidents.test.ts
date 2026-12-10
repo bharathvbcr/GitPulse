@@ -4,11 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalIncidentsSection from "../components/health/TerminalIncidentsSection.svelte";
-import {
-  MAX_INCIDENTS_SHOWN,
-  describeSender,
-  mergeIncident,
-} from "./terminalIncidents";
+import { MAX_INCIDENTS_SHOWN, describeSender, mergeIncident } from "./terminalIncidents";
 import { setSessionLedgerViewForTest, type SessionLedgerOffer } from "../terminal/sessionLedger";
 import type { TerminalIncident } from "../terminal/incident";
 

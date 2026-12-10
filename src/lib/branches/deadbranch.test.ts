@@ -49,9 +49,10 @@ describe("deadbranch pre-selection", () => {
     const protectedBranch = sampleBranch({ name: "main", is_merged: true, is_protected: true });
     const inUse = sampleBranch({ name: "wt", is_merged: true, is_current_or_worktree: true });
 
-    expect(
-      [...preselectMerged([merged, squashed, goneAhead, protectedBranch, inUse])].sort(),
-    ).toEqual(["refs/heads/gone-squash", "refs/heads/merged"]);
+    expect([...preselectMerged([merged, squashed, goneAhead, protectedBranch, inUse])].sort()).toEqual([
+      "refs/heads/gone-squash",
+      "refs/heads/merged",
+    ]);
   });
 
   it("keys a local branch and a same-named remote branch apart, by full ref", () => {
@@ -63,14 +64,9 @@ describe("deadbranch pre-selection", () => {
       is_remote: true,
       is_merged: true,
     });
-    expect([...preselectMerged([local, remote])]).toEqual([
-      "refs/heads/feature",
-      "refs/remotes/origin/feature",
-    ]);
+    expect([...preselectMerged([local, remote])]).toEqual(["refs/heads/feature", "refs/remotes/origin/feature"]);
     // Selecting only the local row sends exactly the local ref.
-    expect([...preselectMerged([local, { ...remote, is_merged: false }])]).toEqual([
-      "refs/heads/feature",
-    ]);
+    expect([...preselectMerged([local, { ...remote, is_merged: false }])]).toEqual(["refs/heads/feature"]);
   });
 });
 
@@ -129,25 +125,14 @@ describe("deadbranch frontend helpers", () => {
 
     // Filter by minimum age
     const aged = filterStaleBranches(branches, "", 30, false, false);
-    expect(aged.map((b) => b.name)).toEqual([
-      "feature/old-2",
-      "feature/old-3",
-      "origin/remote-1",
-    ]);
+    expect(aged.map((b) => b.name)).toEqual(["feature/old-2", "feature/old-3", "origin/remote-1"]);
 
     // Filter by mergedOnly
     const merged = filterStaleBranches(branches, "", 0, true, false);
-    expect(merged.map((b) => b.name)).toEqual([
-      "feature/old-2",
-      "origin/remote-1",
-    ]);
+    expect(merged.map((b) => b.name)).toEqual(["feature/old-2", "origin/remote-1"]);
 
     // Filter by localOnly
     const local = filterStaleBranches(branches, "", 0, false, true);
-    expect(local.map((b) => b.name)).toEqual([
-      "feature/old-1",
-      "feature/old-2",
-      "feature/old-3",
-    ]);
+    expect(local.map((b) => b.name)).toEqual(["feature/old-1", "feature/old-2", "feature/old-3"]);
   });
 });

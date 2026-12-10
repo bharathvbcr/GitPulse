@@ -328,10 +328,13 @@ export function createIdleShedder(
         }
         enterSoftShed();
       } else if (softTimer === null) {
-        softTimer = timers.setTimeout(() => {
-          softTimer = null;
-          if (!stopped && isUnfocused()) enterSoftShed();
-        }, Math.max(0, schedule.softShedMs - elapsed));
+        softTimer = timers.setTimeout(
+          () => {
+            softTimer = null;
+            if (!stopped && isUnfocused()) enterSoftShed();
+          },
+          Math.max(0, schedule.softShedMs - elapsed),
+        );
       }
     }
 
@@ -358,16 +361,21 @@ export function createIdleShedder(
         }
         enterDeepShed();
       } else if (deepTimer === null) {
-        deepTimer = timers.setTimeout(() => {
-          deepTimer = null;
-          if (!stopped && isHidden()) enterDeepShed();
-        }, Math.max(0, schedule.deepShedMs - hiddenElapsed));
+        deepTimer = timers.setTimeout(
+          () => {
+            deepTimer = null;
+            if (!stopped && isHidden()) enterDeepShed();
+          },
+          Math.max(0, schedule.deepShedMs - hiddenElapsed),
+        );
       }
     }
 
     if (stage !== "hibernating") {
       if (
-        (critical && schedule.hibernateOnCriticalWhenHidden && (hibernateTimer === null || metricsState.lastDeferReason === null)) ||
+        (critical &&
+          schedule.hibernateOnCriticalWhenHidden &&
+          (hibernateTimer === null || metricsState.lastDeferReason === null)) ||
         (hiddenElapsed >= schedule.hibernateMs && hibernateTimer === null)
       ) {
         if (hibernateTimer !== null) {
@@ -376,10 +384,13 @@ export function createIdleShedder(
         }
         void attemptHibernate();
       } else if (hibernateTimer === null) {
-        hibernateTimer = timers.setTimeout(() => {
-          hibernateTimer = null;
-          void attemptHibernate();
-        }, Math.max(0, schedule.hibernateMs - hiddenElapsed));
+        hibernateTimer = timers.setTimeout(
+          () => {
+            hibernateTimer = null;
+            void attemptHibernate();
+          },
+          Math.max(0, schedule.hibernateMs - hiddenElapsed),
+        );
       }
     }
   };

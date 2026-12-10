@@ -13,8 +13,12 @@
   style="z-index: {LAYERS.DROP_OVERLAY}"
   data-testid="drop-overlay"
 >
-  <div class="w-full h-full rounded-2xl border-2 border-dashed border-accent/65 bg-accent/5 flex items-center justify-center">
-    <div class="gp-pop px-6 py-4 rounded-2xl bg-surface border border-accent/35 text-sm font-semibold text-textPrimary shadow-float">
+  <div
+    class="w-full h-full rounded-2xl border-2 border-dashed border-accent/65 bg-accent/5 flex items-center justify-center"
+  >
+    <div
+      class="gp-pop px-6 py-4 rounded-2xl bg-surface border border-accent/35 text-sm font-semibold text-textPrimary shadow-float"
+    >
       Drop a Git repository to open
     </div>
   </div>

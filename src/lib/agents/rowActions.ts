@@ -52,9 +52,7 @@ function startAction(row: AgentRow, defaultLauncher: SessionKind): AgentRowActio
   const launcher = startLauncher(row, defaultLauncher);
   const name = launcher === "shell" ? "" : agentKindLabel(launcher);
   const occupied = row.outsideSessions > 0;
-  const label = launcher === "shell"
-    ? "Open terminal"
-    : occupied ? `Start another ${name}` : `Start ${name}`;
+  const label = launcher === "shell" ? "Open terminal" : occupied ? `Start another ${name}` : `Start ${name}`;
   const already = occupied
     ? ` ${plural(row.outsideSessions, "agent process", "agent processes")} started outside this window ${row.outsideSessions === 1 ? "is" : "are"} already running there.`
     : "";
@@ -107,7 +105,9 @@ export function agentRowActions(
         kind: "terminal",
         label: "Show terminal",
         ariaLabel: `Show terminal for ${row.session}`,
-        title: row.liveKey ? "Brings this terminal on screen." : "Shows this run's terminal, starting it if it is not open here.",
+        title: row.liveKey
+          ? "Brings this terminal on screen."
+          : "Shows this run's terminal, starting it if it is not open here.",
         target: row,
       });
     }

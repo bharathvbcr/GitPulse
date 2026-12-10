@@ -36,7 +36,14 @@
   let campMaxParallel = $state(2);
   let draftNodes = $state<CampaignNodeSpec[]>([
     { id: "impl", title: "Implement change", task_id: null, depends_on: [], launcher: "claude", role: "author" },
-    { id: "verify", title: "Adversarial review", task_id: null, depends_on: ["impl"], launcher: "codex", role: "verifier" },
+    {
+      id: "verify",
+      title: "Adversarial review",
+      task_id: null,
+      depends_on: ["impl"],
+      launcher: "codex",
+      role: "verifier",
+    },
   ]);
 
   // Best-of-N race creator state
@@ -53,10 +60,7 @@
     loading = true;
     error = null;
     try {
-      const [nextCampaigns, nextRaces] = await Promise.all([
-        listCampaigns(repo),
-        listBestOfNRaces(repo),
-      ]);
+      const [nextCampaigns, nextRaces] = await Promise.all([listCampaigns(repo), listBestOfNRaces(repo)]);
       campaigns = nextCampaigns;
       races = nextRaces;
     } catch (err) {
@@ -174,7 +178,11 @@
   }
 </script>
 
-<section class="gp-card p-4 flex flex-col gap-3" data-testid="campaigns-matrix-panel" aria-label="Campaign DAGs and Best-of-N Races">
+<section
+  class="gp-card p-4 flex flex-col gap-3"
+  data-testid="campaigns-matrix-panel"
+  aria-label="Campaign DAGs and Best-of-N Races"
+>
   <header class="flex items-center justify-between gap-2 flex-wrap">
     <div class="flex items-center gap-2">
       <Workflow size={15} class="text-accent" />
@@ -234,7 +242,14 @@
           <Plus size={11} />
           <span>Add node</span>
         </button>
-        <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !campTitle.trim()} data-testid="campaign-create-btn">
+        <button
+          type="submit"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={busy || !campTitle.trim()}
+          data-testid="campaign-create-btn"
+        >
           <Play size={11} />
           <span>Launch DAG</span>
         </button>
@@ -247,7 +262,12 @@
               <option value="author">author</option>
               <option value="verifier">verifier</option>
             </select>
-            <input type="text" class="gp-field w-20" bind:value={draftNodes[idx]!.launcher} aria-label="Node launcher" />
+            <input
+              type="text"
+              class="gp-field w-20"
+              bind:value={draftNodes[idx]!.launcher}
+              aria-label="Node launcher"
+            />
           </div>
         {/each}
       </div>
@@ -269,7 +289,9 @@
             </div>
             {#if layout.hasCycle || layout.missingDeps.length > 0}
               <div class="gp-notice text-micro" data-tone="warn">
-                DAG integrity warning: {layout.hasCycle ? "cycle detected" : `missing dependencies: ${layout.missingDeps.join(", ")}`}
+                DAG integrity warning: {layout.hasCycle
+                  ? "cycle detected"
+                  : `missing dependencies: ${layout.missingDeps.join(", ")}`}
               </div>
             {/if}
             <div class="flex items-stretch gap-3 overflow-x-auto pb-1">
@@ -314,37 +336,77 @@
       <div class="gp-card p-3 bg-background/60 flex flex-col gap-1.5" data-testid="campaign-replay-preview">
         <div class="flex items-center justify-between gap-2 text-xs">
           <span class="font-medium text-textPrimary">
-            Replay bundle <code class="font-mono">{replayExport.bundle_id}</code> · base {replayExport.base_sha.slice(0, 8)} · {replayExport.redacted_secrets_count} secret(s) redacted
+            Replay bundle <code class="font-mono">{replayExport.bundle_id}</code> · base {replayExport.base_sha.slice(
+              0,
+              8,
+            )} · {replayExport.redacted_secrets_count} secret(s) redacted
           </span>
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => void copyText(replayExport?.bundle_json ?? "")}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            onclick={() => void copyText(replayExport?.bundle_json ?? "")}
+          >
             <Copy size={11} />
             <span>Copy JSON</span>
           </button>
         </div>
-        <pre class="text-micro font-mono text-textMuted max-h-36 overflow-auto p-2 rounded bg-surface border border-edge">{replayExport.bundle_json}</pre>
+        <pre
+          class="text-micro font-mono text-textMuted max-h-36 overflow-auto p-2 rounded bg-surface border border-edge"
+          >{replayExport.bundle_json}</pre
+        >
       </div>
     {/if}
   {:else}
     <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handleStartRace}>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        <input type="text" class="gp-field" placeholder="Race title" bind:value={raceTitle} aria-label="Race title" data-testid="race-title-input" />
+        <input
+          type="text"
+          class="gp-field"
+          placeholder="Race title"
+          bind:value={raceTitle}
+          aria-label="Race title"
+          data-testid="race-title-input"
+        />
         <div class="flex items-center justify-end gap-2">
           <button type="button" class="gp-btn" data-size="sm" onclick={addCandidateSpec}>
             <Plus size={11} />
             <span>Add candidate</span>
           </button>
-          <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !raceTitle.trim() || !racePrompt.trim()} data-testid="race-start-btn">
+          <button
+            type="submit"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={busy || !raceTitle.trim() || !racePrompt.trim()}
+            data-testid="race-start-btn"
+          >
             <Play size={11} />
             <span>Start Best-of-{raceCandidates.length}</span>
           </button>
         </div>
       </div>
-      <textarea class="gp-field-multi min-h-16" placeholder="Shared prompt across all candidate worktrees…" bind:value={racePrompt} aria-label="Race prompt" data-testid="race-prompt-input"></textarea>
+      <textarea
+        class="gp-field-multi min-h-16"
+        placeholder="Shared prompt across all candidate worktrees…"
+        bind:value={racePrompt}
+        aria-label="Race prompt"
+        data-testid="race-prompt-input"></textarea>
       <div class="flex flex-wrap gap-2">
         {#each raceCandidates as _c, idx (`${idx}`)}
           <div class="gp-card px-2 py-1 text-micro flex items-center gap-1.5 bg-surface">
-            <input type="text" class="gp-field w-28" bind:value={raceCandidates[idx]!.label} aria-label="Candidate label" />
-            <input type="text" class="gp-field w-20" bind:value={raceCandidates[idx]!.provider} aria-label="Candidate provider" />
+            <input
+              type="text"
+              class="gp-field w-28"
+              bind:value={raceCandidates[idx]!.label}
+              aria-label="Candidate label"
+            />
+            <input
+              type="text"
+              class="gp-field w-20"
+              bind:value={raceCandidates[idx]!.provider}
+              aria-label="Candidate provider"
+            />
           </div>
         {/each}
       </div>
@@ -388,12 +450,16 @@
                         </div>
                       </td>
                       <td class="py-1.5 pr-3">
-                        <span class="gp-chip" data-tone={c.ci_passed === true ? "ok" : c.ci_passed === false ? "danger" : "neutral"}>
+                        <span
+                          class="gp-chip"
+                          data-tone={c.ci_passed === true ? "ok" : c.ci_passed === false ? "danger" : "neutral"}
+                        >
                           {c.ci_passed === true ? "CI passed" : c.ci_passed === false ? "CI failed" : c.status}
                         </span>
                       </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">
-                        {c.files_changed}f · <span class="text-ok">+{c.insertions}</span> <span class="text-danger">-{c.deletions}</span>
+                        {c.files_changed}f · <span class="text-ok">+{c.insertions}</span>
+                        <span class="text-danger">-{c.deletions}</span>
                       </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">{formatDurationMs(c.duration_ms)}</td>
                       <td class="py-1.5 pr-3 font-mono text-micro">${c.cost_usd.toFixed(3)}</td>

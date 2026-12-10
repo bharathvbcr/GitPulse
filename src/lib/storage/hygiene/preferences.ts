@@ -87,9 +87,7 @@ const LEGACY_PREFIX = "gitpulse:hygiene:v1:";
 function parse(storage: StorageLike | null, key: string): Record<string, unknown> | null {
   try {
     const raw: unknown = JSON.parse(storage?.getItem(key) ?? "null");
-    return raw && typeof raw === "object" && !Array.isArray(raw)
-      ? (raw as Record<string, unknown>)
-      : null;
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
   } catch {
     return null;
   }
@@ -146,18 +144,11 @@ export function readOverride(storage: StorageLike | null, repo: string): RepoHyg
   return raw ? { retentionDays: readRetention(raw.retentionDays) } : { ...INHERITED_OVERRIDE };
 }
 
-export function saveOverride(
-  storage: StorageLike | null,
-  repo: string,
-  override: RepoHygieneOverride,
-): boolean {
+export function saveOverride(storage: StorageLike | null, repo: string, override: RepoHygieneOverride): boolean {
   return write(storage, REPO_PREFIX + repo, override);
 }
 
-export function resolveRetention(
-  defaults: HygieneDefaults,
-  override: RepoHygieneOverride,
-): ResolvedRetention {
+export function resolveRetention(defaults: HygieneDefaults, override: RepoHygieneOverride): ResolvedRetention {
   return override.retentionDays === null
     ? { days: defaults.retentionDays, source: "default" }
     : { days: override.retentionDays, source: "repository" };
@@ -235,6 +226,12 @@ export function escapeGitignoreLiteral(value: string): string {
 
 /** One anchored literal directory rule, never a broad glob or an index edit. */
 export function ignoreRule(path: string): string | null {
-  if (!path || path.length > 4096 || /[\x00-\x1f\x7f\\]/.test(path) || path.split("/").some(p => !p || p === "." || p === ".." || p === ".git")) return null;
+  if (
+    !path ||
+    path.length > 4096 ||
+    /[\x00-\x1f\x7f\\]/.test(path) ||
+    path.split("/").some((p) => !p || p === "." || p === ".." || p === ".git")
+  )
+    return null;
   return "/" + escapeGitignoreLiteral(path) + "/";
 }

@@ -25,12 +25,7 @@ import { get, writable, type Readable } from "svelte/store";
 import { createAsyncGuard, type AsyncGuard } from "../async/guard";
 import { reportPanelError } from "../diagnostics/report";
 import { formatError } from "../ui/formatError";
-import {
-  runAcrossRepos,
-  type BulkRunReport,
-  type RepoTarget,
-  type RunOptions,
-} from "../repos/workspaceOps";
+import { runAcrossRepos, type BulkRunReport, type RepoTarget, type RunOptions } from "../repos/workspaceOps";
 import { fetchFleetSnapshot, recordFleetMetrics, scanRepoFamily, type InvokeFn } from "./client";
 import type { ScanFailures } from "./row";
 import {
@@ -111,20 +106,11 @@ const INITIAL: FleetState = {
   windowDays: DEFAULT_COMMIT_WINDOW,
 };
 
-function withFailure(
-  failures: ScanFailures,
-  repoPath: string,
-  family: ScanFamily,
-  reason: string,
-): ScanFailures {
+function withFailure(failures: ScanFailures, repoPath: string, family: ScanFamily, reason: string): ScanFailures {
   return { ...failures, [repoPath]: { ...failures[repoPath], [family]: reason } };
 }
 
-function withoutFailure(
-  failures: ScanFailures,
-  repoPath: string,
-  family: ScanFamily,
-): ScanFailures {
+function withoutFailure(failures: ScanFailures, repoPath: string, family: ScanFamily): ScanFailures {
   const forRepo = failures[repoPath];
   if (!forRepo || forRepo[family] === undefined) return failures;
   const next = { ...forRepo };
@@ -212,10 +198,7 @@ export function createFleetStore(deps: FleetStoreDeps = {}): FleetStore {
     await refresh(lastPaths);
   }
 
-  async function scanAll(
-    family: ScanFamily,
-    targets: readonly RepoTarget[],
-  ): Promise<BulkRunReport | null> {
+  async function scanAll(family: ScanFamily, targets: readonly RepoTarget[]): Promise<BulkRunReport | null> {
     // One family at a time. Two concurrent sweeps would each honor their own
     // concurrency cap and together blow through both.
     if (get({ subscribe }).scanning !== null) return null;
@@ -229,10 +212,7 @@ export function createFleetStore(deps: FleetStoreDeps = {}): FleetStore {
       progress: { family, done: 0, total: targets.length, running: [] },
       // A repository about to be re-scanned starts from no recorded failure,
       // or a retry would look like it failed again before it ran.
-      scanFailures: targets.reduce(
-        (acc, target) => withoutFailure(acc, target.path, family),
-        s.scanFailures,
-      ),
+      scanFailures: targets.reduce((acc, target) => withoutFailure(acc, target.path, family), s.scanFailures),
     }));
 
     // `running` is maintained by the two callbacks together rather than

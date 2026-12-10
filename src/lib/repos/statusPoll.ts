@@ -211,10 +211,7 @@ const MARKDOWN_EXT = /\.(md|markdown|mdown|mkd|mdx)$/i;
  * moved: every row that appeared, disappeared or changed. An entry that is, or may contain, a document (a
  * Markdown name, or no extension) also marks `documents`, as the watcher does.
  */
-export function changeFromStatusPoll(
-  before: readonly StatusLike[],
-  after: readonly StatusLike[],
-): RepoChange | null {
+export function changeFromStatusPoll(before: readonly StatusLike[], after: readonly StatusLike[]): RepoChange | null {
   const prior = new Map(before.map((row) => [row.path, row]));
   const touched: string[] = [];
   for (const row of after) {

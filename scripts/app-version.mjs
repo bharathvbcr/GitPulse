@@ -56,7 +56,10 @@ export function appBuild() {
 export function releaseRevisions(cwd = REPO_ROOT) {
   try {
     const out = execFileSync("git", ["for-each-ref", "--format=%(objectname) %(*objectname)", "refs/tags/"], {
-      cwd, encoding: "utf8", timeout: 2_000, stdio: ["ignore", "pipe", "ignore"],
+      cwd,
+      encoding: "utf8",
+      timeout: 2_000,
+      stdio: ["ignore", "pipe", "ignore"],
     });
     return new Set(out.split(/\s+/).filter((oid) => /^[0-9a-f]{40,64}$/.test(oid)));
   } catch {

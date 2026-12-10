@@ -27,10 +27,7 @@ export function countWrapped(children: ArrayLike<{ offsetTop: number }>): number
  * that chip on the visible line and clips it; the chip is then not whole, and
  * whole-or-gone makes it gone, which takes every chip after it too.
  */
-export function countHidden(
-  children: ArrayLike<{ offsetTop: number }>,
-  firstOverflows: boolean,
-): number {
+export function countHidden(children: ArrayLike<{ offsetTop: number }>, firstOverflows: boolean): number {
   if (children.length === 0) return 0;
   return firstOverflows ? children.length : countWrapped(children);
 }
@@ -68,8 +65,7 @@ export function wrappedChildren(node: HTMLElement, params: WrappedChildrenParams
     node.style.maxWidth = "";
     const children = node.children as unknown as ArrayLike<HTMLElement>;
     const box = node.getBoundingClientRect();
-    const firstOverflows =
-      children.length > 0 && children[0].getBoundingClientRect().right > box.right + 1;
+    const firstOverflows = children.length > 0 && children[0].getBoundingClientRect().right > box.right + 1;
     const next = countHidden(children, firstOverflows);
     if (next >= children.length && next > 0) {
       node.style.maxWidth = "0px";

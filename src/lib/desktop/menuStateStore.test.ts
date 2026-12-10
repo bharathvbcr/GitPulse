@@ -101,8 +101,7 @@ vi.mock("../stores/repoStore", async () => {
   return {
     ...actual,
     repoStore: {
-      subscribe: (fn: (v: RepoState) => void) =>
-        mocks.repoWritable.subscribe((v) => fn(v ?? fallback)),
+      subscribe: (fn: (v: RepoState) => void) => mocks.repoWritable.subscribe((v) => fn(v ?? fallback)),
       mutationActivity: { subscribe: mocks.mutationActivityWritable.subscribe },
       jumpStopCount: () => 0,
     },

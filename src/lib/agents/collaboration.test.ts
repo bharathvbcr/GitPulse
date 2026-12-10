@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AgentInboxThread, InboxDecomposeReceipt, InboxMessageReceipt, InboxSnapshot, ReconciledPeer } from "./inboxTypes";
+import type {
+  AgentInboxThread,
+  InboxDecomposeReceipt,
+  InboxMessageReceipt,
+  InboxSnapshot,
+  ReconciledPeer,
+} from "./inboxTypes";
 import { WorkbenchError, type Repository, type Task, type TaskCard, type TaskRun } from "../workbench/client";
 import {
   batchResolveThreadsWithNote,
@@ -24,7 +30,12 @@ import {
   visibleSelectionState,
 } from "./collaboration";
 
-function makeThread(key: string, status: AgentInboxThread["status"], body = "Ask body", from = "claude-worker"): AgentInboxThread {
+function makeThread(
+  key: string,
+  status: AgentInboxThread["status"],
+  body = "Ask body",
+  from = "claude-worker",
+): AgentInboxThread {
   const msg = {
     seq: 1,
     from_agent: from,
@@ -125,25 +136,24 @@ describe("Agent collaboration & batch inbox triage", () => {
   });
 
   it("batch withdraws only open selected threads and preserves non-open threads", async () => {
-    const threads = [
-      makeThread("open-1", "open"),
-      makeThread("ans-1", "answered"),
-      makeThread("open-2", "open"),
-    ];
-    const invokeMock = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => ({
-      ok: true,
-      thread_key: String(args?.threadKey ?? ""),
-      message: {
-        seq: 99,
-        from_agent: "developer",
-        to_agent: "claude-worker",
-        kind: "withdraw",
-        body: `Ask withdrawn: ${String(args?.reason ?? "")}`,
-        branch: null,
-        created_at_ms: 1700000050000,
-        thread_key: String(args?.threadKey ?? ""),
-      },
-    } satisfies InboxMessageReceipt));
+    const threads = [makeThread("open-1", "open"), makeThread("ans-1", "answered"), makeThread("open-2", "open")];
+    const invokeMock = vi.fn(
+      async (_cmd: string, args?: Record<string, unknown>) =>
+        ({
+          ok: true,
+          thread_key: String(args?.threadKey ?? ""),
+          message: {
+            seq: 99,
+            from_agent: "developer",
+            to_agent: "claude-worker",
+            kind: "withdraw",
+            body: `Ask withdrawn: ${String(args?.reason ?? "")}`,
+            branch: null,
+            created_at_ms: 1700000050000,
+            thread_key: String(args?.threadKey ?? ""),
+          },
+        }) satisfies InboxMessageReceipt,
+    );
 
     const res = await batchWithdrawOpenThreads(
       {
@@ -152,7 +162,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         selectedKeys: new Set(["open-1", "ans-1", "open-2"]),
         reason: "Superseded by Round 2",
       },
-      { invoke: invokeMock as never }
+      { invoke: invokeMock as never },
     );
 
     expect(res.withdrawnKeys).toEqual(["open-1", "open-2"]);
@@ -190,7 +200,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         threads,
         selectedKeys: new Set(["open-ok", "open-err"]),
       },
-      { invoke: invokeMock as never }
+      { invoke: invokeMock as never },
     );
     expect(partial.withdrawnKeys).toEqual(["open-ok"]);
     expect(partial.errors).toEqual(["open-err: disk full"]);
@@ -211,7 +221,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         threads: [makeThread("open-1", "open")],
         selectedKeys: new Set(["open-1"]),
         note: "   ",
-      })
+      }),
     ).rejects.toThrow(/Resolution note is required/);
 
     await expect(
@@ -219,23 +229,26 @@ describe("Agent collaboration & batch inbox triage", () => {
         threads: [makeThread("open-1", "open")],
         selectedKeys: new Set(["open-1"]),
         note: "x".repeat(9000),
-      })
+      }),
     ).rejects.toThrow(/exceeds/);
 
-    const invokeMock = vi.fn(async (_cmd: string, args?: Record<string, unknown>) => ({
-      ok: true,
-      thread_key: String(args?.threadKey ?? ""),
-      message: {
-        seq: 12,
-        from_agent: "developer",
-        to_agent: String(args?.toAgent ?? ""),
-        kind: String(args?.kind ?? "reply"),
-        body: String(args?.body ?? ""),
-        branch: null,
-        created_at_ms: 1700000060000,
-        thread_key: String(args?.threadKey ?? ""),
-      },
-    } satisfies InboxMessageReceipt));
+    const invokeMock = vi.fn(
+      async (_cmd: string, args?: Record<string, unknown>) =>
+        ({
+          ok: true,
+          thread_key: String(args?.threadKey ?? ""),
+          message: {
+            seq: 12,
+            from_agent: "developer",
+            to_agent: String(args?.toAgent ?? ""),
+            kind: String(args?.kind ?? "reply"),
+            body: String(args?.body ?? ""),
+            branch: null,
+            created_at_ms: 1700000060000,
+            thread_key: String(args?.threadKey ?? ""),
+          },
+        }) satisfies InboxMessageReceipt,
+    );
 
     const threads = [
       makeThread("open-1", "open"),
@@ -249,7 +262,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         selectedKeys: new Set(["open-1", "ans-1", "withdrawn-1"]),
         note: "Resolved in commit abc1234",
       },
-      { invoke: invokeMock as never }
+      { invoke: invokeMock as never },
     );
 
     expect(res.resolvedKeys).toEqual(["open-1", "ans-1"]);
@@ -271,7 +284,9 @@ describe("Agent collaboration & batch inbox triage", () => {
   it("kicks off real Managed (warm multi-turn) and Terminal worktree sessions for a board task", async () => {
     const task = makeTask("task-1");
     const repo = makeRepo("repo-1", "/workspace/gitpulse");
-    const prepareMock = vi.fn(async (prep) => makeRun(prep.id, prep.kind ?? "external_terminal", prep.provider as "claude" | "agy" | "codex"));
+    const prepareMock = vi.fn(async (prep) =>
+      makeRun(prep.id, prep.kind ?? "external_terminal", prep.provider as "claude" | "agy" | "codex"),
+    );
     const startMock = vi.fn(async (run) => ({ ok: true as const, run }));
     let seq = 0;
 
@@ -290,7 +305,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         prepareTaskRun: prepareMock,
         startPreparedAttempt: startMock,
         newID: () => `id-${++seq}`,
-      }
+      },
     );
 
     expect(prepareMock).toHaveBeenCalledWith(
@@ -300,7 +315,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         provider: "agy",
         repo_path: "/workspace/gitpulse",
         worktree: true,
-      })
+      }),
     );
     expect(startMock).toHaveBeenCalledWith(expect.objectContaining({ provider: "agy" }), {
       maxContinuations: 8,
@@ -324,7 +339,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         prepareTaskRun: prepareMock,
         startPreparedAttempt: startMock,
         newID: () => `id-${++seq}`,
-      }
+      },
     );
     expect(registerMock).toHaveBeenCalledWith("/workspace/gitpulse");
     expect(startMock).toHaveBeenLastCalledWith(expect.objectContaining({ provider: "claude" }), {});
@@ -355,13 +370,13 @@ describe("Agent collaboration & batch inbox triage", () => {
         prepareTaskRun: prepareMock,
         startPreparedAttempt: startMock,
         newID: () => `id-${++seq}`,
-      }
+      },
     );
     expect(resFallback.checkoutPath).toBe("/workspace/fallback-checkout");
     expect(prepareMock).toHaveBeenLastCalledWith(
       expect.objectContaining({
         repo_path: "/workspace/fallback-checkout",
-      })
+      }),
     );
   });
 
@@ -397,14 +412,21 @@ describe("Agent collaboration & batch inbox triage", () => {
       } satisfies InboxMessageReceipt;
     });
     const terminalRequestMock = vi.fn(async () => {});
-    const prepareMock = vi.fn(async (prep) => makeRun(prep.id, prep.kind ?? "external_terminal", prep.provider as "claude" | "agy" | "codex"));
+    const prepareMock = vi.fn(async (prep) =>
+      makeRun(prep.id, prep.kind ?? "external_terminal", prep.provider as "claude" | "agy" | "codex"),
+    );
     const startMock = vi.fn(async (run) => ({ ok: true as const, run }));
 
     // 1. Linked task thread -> launches board task run + posts handoff message
     const linkedThread = makeThread(
       "task-gp-123",
       "open",
-      JSON.stringify({ ask_type: "do", task_id: "gp-123", question: "Fix worktree seat", steps: ["Copy .claude-account"] })
+      JSON.stringify({
+        ask_type: "do",
+        task_id: "gp-123",
+        question: "Fix worktree seat",
+        steps: ["Copy .claude-account"],
+      }),
     );
     const r1 = await kickOffAgentFromInboxThread(
       {
@@ -424,12 +446,12 @@ describe("Agent collaboration & batch inbox triage", () => {
         startPreparedAttempt: startMock,
         requestTerminalLaunch: terminalRequestMock,
         newID: () => "id-linked",
-      }
+      },
     );
     expect(r1.launchedVia).toBe("task_run");
     expect(invokeMock).toHaveBeenCalledWith(
       "cmd_worktree_send_message",
-      expect.objectContaining({ threadKey: "task-gp-123", toAgent: "claude", kind: "handoff" })
+      expect.objectContaining({ threadKey: "task-gp-123", toAgent: "claude", kind: "handoff" }),
     );
 
     // 2. Unlinked thread in Terminal mode -> opens pre-seeded terminal tab + posts handoff message
@@ -462,13 +484,13 @@ describe("Agent collaboration & batch inbox triage", () => {
         startPreparedAttempt: startMock,
         requestTerminalLaunch: terminalRequestMock,
         newID: () => "id-term",
-      }
+      },
     );
     expect(r2.launchedVia).toBe("terminal_tab");
     expect(terminalRequestMock).toHaveBeenCalledWith(
       "/workspace/gitpulse",
       "agy",
-      expect.stringContaining("decide-cache-42")
+      expect.stringContaining("decide-cache-42"),
     );
 
     // 3. Unlinked thread in Managed mode -> decomposes/files board task first + launches warm managed run
@@ -490,12 +512,12 @@ describe("Agent collaboration & batch inbox triage", () => {
         startPreparedAttempt: startMock,
         requestTerminalLaunch: terminalRequestMock,
         newID: () => "id-mgd",
-      }
+      },
     );
     expect(r3.launchedVia).toBe("task_run");
     expect(invokeMock).toHaveBeenCalledWith(
       "cmd_inbox_decompose_task",
-      expect.objectContaining({ repoPath: "/workspace/gitpulse", title: unlinkedThread.title })
+      expect.objectContaining({ repoPath: "/workspace/gitpulse", title: unlinkedThread.title }),
     );
   });
 
@@ -506,14 +528,14 @@ describe("Agent collaboration & batch inbox triage", () => {
         title: String(body.title),
         status: "ready",
         links: [{ kind: "parent", item_id: "parent-1" }],
-      })
+      }),
     );
     const invokeMock = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === "cmd_inbox_read") {
         const tMatch = makeThread(
           "task-parent-1",
           "open",
-          JSON.stringify({ ask_type: "do", task_id: "parent-1", steps: ["Sub 1"] })
+          JSON.stringify({ ask_type: "do", task_id: "parent-1", steps: ["Sub 1"] }),
         );
         const tOther = makeThread("other-thread", "open", "Unrelated");
         return {
@@ -551,7 +573,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         putTask: putMock,
         invoke: invokeMock as never,
         newID: () => `sub-${++idSeq}`,
-      }
+      },
     );
 
     expect(created).toHaveLength(2);
@@ -560,10 +582,7 @@ describe("Agent collaboration & batch inbox triage", () => {
       title: "Implement API",
       links: [{ kind: "parent", item_id: "parent-1" }],
     });
-    expect(invokeMock).toHaveBeenCalledWith(
-      "cmd_inbox_post",
-      expect.objectContaining({ threadKey: "task-parent-1" })
-    );
+    expect(invokeMock).toHaveBeenCalledWith("cmd_inbox_post", expect.objectContaining({ threadKey: "task-parent-1" }));
 
     // Load child subtasks via listTasks + getBoardLineage
     const cards: TaskCard[] = [
@@ -592,8 +611,8 @@ describe("Agent collaboration & batch inbox triage", () => {
     expect(
       matchesTaskThread(
         makeThread("custom-key", "open", JSON.stringify({ ask_type: "answer", task_id: "parent-1" })),
-        "parent-1"
-      )
+        "parent-1",
+      ),
     ).toBe(true);
 
     await replyToTaskThread(
@@ -603,11 +622,11 @@ describe("Agent collaboration & batch inbox triage", () => {
         toAgent: "claude-worker",
         body: "Go ahead with SQLite",
       },
-      { invoke: invokeMock as never }
+      { invoke: invokeMock as never },
     );
     expect(invokeMock).toHaveBeenCalledWith(
       "cmd_worktree_send_message",
-      expect.objectContaining({ threadKey: "task-parent-1", body: "Go ahead with SQLite" })
+      expect.objectContaining({ threadKey: "task-parent-1", body: "Go ahead with SQLite" }),
     );
 
     await postTaskAgentAsk(
@@ -618,11 +637,11 @@ describe("Agent collaboration & batch inbox triage", () => {
         toAgent: "agy",
         question: "Please review worktree propagation edge cases",
       },
-      { invoke: invokeMock as never }
+      { invoke: invokeMock as never },
     );
     expect(invokeMock).toHaveBeenCalledWith(
       "cmd_inbox_post",
-      expect.objectContaining({ threadKey: "task-parent-1", toAgent: "agy", kind: "ask" })
+      expect.objectContaining({ threadKey: "task-parent-1", toAgent: "agy", kind: "ask" }),
     );
   });
 
@@ -654,7 +673,7 @@ describe("Agent collaboration & batch inbox triage", () => {
           if (args?.threadKey === "fail-1") throw new Error("bus locked");
           return { ok: true, thread_key: "ok-1", message: null };
         }) as never,
-      }
+      },
     );
     expect(batchRes.resolvedKeys).toEqual(["ok-1"]);
     expect(batchRes.errors).toEqual(["fail-1: bus locked"]);
@@ -664,8 +683,8 @@ describe("Agent collaboration & batch inbox triage", () => {
     await expect(
       kickOffAgentForTask(
         { taskId: "orphan", provider: "claude", mode: "terminal" },
-        { getTask: async () => orphanTask }
-      )
+        { getTask: async () => orphanTask },
+      ),
     ).rejects.toThrow(/Link a repository/);
 
     const blankRepo = makeRepo("repo-blank", "   ");
@@ -675,8 +694,8 @@ describe("Agent collaboration & batch inbox triage", () => {
         {
           getTask: async () => makeTask("t-blank", { primary_repository_id: "repo-blank" }),
           getRepository: async () => blankRepo,
-        }
-      )
+        },
+      ),
     ).rejects.toThrow(/Open the task's repository checkout/);
 
     const repo = makeRepo("repo-1", "/workspace/gitpulse");
@@ -689,8 +708,8 @@ describe("Agent collaboration & batch inbox triage", () => {
           prepareTaskRun: async (p) => makeRun(p.id, "managed", "claude"),
           startPreparedAttempt: async (run) => ({ ok: false, run, error: "manvi host busy" }),
           newID: () => "run-fail",
-        }
-      )
+        },
+      ),
     ).rejects.toThrow("manvi host busy");
 
     // 4. kickOffAgentFromInboxThread: non-not_found error rethrows; missing repoPath rejects; not_found falls back
@@ -708,8 +727,8 @@ describe("Agent collaboration & batch inbox triage", () => {
           getTask: async () => {
             throw new Error("permission denied");
           },
-        }
-      )
+        },
+      ),
     ).rejects.toThrow("permission denied");
 
     await expect(
@@ -719,7 +738,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         provider: "claude",
         mode: "terminal",
         repoPath: "   ",
-      })
+      }),
     ).rejects.toThrow(/Open a repository/);
 
     const fallbackLaunch = await kickOffAgentFromInboxThread(
@@ -736,13 +755,13 @@ describe("Agent collaboration & batch inbox triage", () => {
         },
         requestTerminalLaunch: async () => {},
         invoke: vi.fn(async () => ({ ok: true, thread_key: "task-gp-404", message: null })) as never,
-      }
+      },
     );
     expect(fallbackLaunch.launchedVia).toBe("terminal_tab");
 
     // 5. Empty input & global-scope edge cases
     await expect(
-      createChildSubtasksForParent({ parentTask: makeTask("p-1"), subtaskTitles: ["   ", " -  "] })
+      createChildSubtasksForParent({ parentTask: makeTask("p-1"), subtaskTitles: ["   ", " -  "] }),
     ).rejects.toThrow(/Enter at least one subtask line/);
 
     const emptyChildren = await loadChildSubtasks("p-1", undefined, {
@@ -753,9 +772,9 @@ describe("Agent collaboration & batch inbox triage", () => {
     expect(await loadLinkedTaskThreads("", "p-1")).toEqual([]);
     expect(matchesTaskThread(makeThread("unrelated", "open", "not json"), "p-1")).toBe(false);
 
-    await expect(
-      replyToTaskThread({ repoPath: "/workspace/gitpulse", threadKey: "t-1", body: "   " })
-    ).rejects.toThrow(/Reply text is required/);
+    await expect(replyToTaskThread({ repoPath: "/workspace/gitpulse", threadKey: "t-1", body: "   " })).rejects.toThrow(
+      /Reply text is required/,
+    );
 
     await expect(
       postTaskAgentAsk({
@@ -764,7 +783,7 @@ describe("Agent collaboration & batch inbox triage", () => {
         taskTitle: "Title",
         toAgent: "",
         question: "   ",
-      })
+      }),
     ).rejects.toThrow(/Ask or handoff prompt is required/);
   });
 
@@ -869,7 +888,6 @@ describe("Agent collaboration & batch inbox triage", () => {
     expect(parseMobileTaskBreakdown(JSON.stringify({ kind: "decompose", title: "Empty", steps: [] }))).toBeNull();
   });
 });
-
 
 function makePeer(peer_id: string, liveness: string, updated_at_ms: number): ReconciledPeer {
   return {

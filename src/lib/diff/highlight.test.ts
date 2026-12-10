@@ -40,9 +40,7 @@ describe("segmentRanges", () => {
 
   it("maps the removed side against the old text", () => {
     const diff = computeWordDiff("const a = 1;", "const b = 1;");
-    expect(segmentRanges("const a = 1;", diff.original_segments, "Removed")).toEqual([
-      { start: 6, end: 7 },
-    ]);
+    expect(segmentRanges("const a = 1;", diff.original_segments, "Removed")).toEqual([{ start: 6, end: 7 }]);
   });
 
   it("refuses segments that do not reconstruct the line", () => {
@@ -59,27 +57,54 @@ describe("segmentRanges", () => {
 
   it("skips zero-length segments rather than emitting empty ranges", () => {
     expect(
-      segmentRanges("ab", [{ kind: "Added", text: "" }, { kind: "Added", text: "ab" }], "Added"),
+      segmentRanges(
+        "ab",
+        [
+          { kind: "Added", text: "" },
+          { kind: "Added", text: "ab" },
+        ],
+        "Added",
+      ),
     ).toEqual([{ start: 0, end: 2 }]);
   });
 });
 
 describe("normalizeRanges", () => {
   it("merges overlapping and touching ranges", () => {
-    expect(normalizeRanges([{ start: 5, end: 9 }, { start: 0, end: 5 }, { start: 7, end: 12 }]))
-      .toEqual([{ start: 0, end: 12 }]);
+    expect(
+      normalizeRanges([
+        { start: 5, end: 9 },
+        { start: 0, end: 5 },
+        { start: 7, end: 12 },
+      ]),
+    ).toEqual([{ start: 0, end: 12 }]);
   });
 
   it("drops empty and inverted ranges", () => {
-    expect(normalizeRanges([{ start: 3, end: 3 }, { start: 8, end: 2 }])).toEqual([]);
+    expect(
+      normalizeRanges([
+        { start: 3, end: 3 },
+        { start: 8, end: 2 },
+      ]),
+    ).toEqual([]);
   });
 
   it("drops non-finite ranges instead of producing NaN boundaries", () => {
-    expect(normalizeRanges([{ start: Number.NaN, end: 4 }, { start: 0, end: Infinity }])).toEqual([]);
+    expect(
+      normalizeRanges([
+        { start: Number.NaN, end: 4 },
+        { start: 0, end: Infinity },
+      ]),
+    ).toEqual([]);
   });
 
   it("keeps disjoint ranges apart", () => {
-    expect(normalizeRanges([{ start: 0, end: 2 }, { start: 5, end: 7 }])).toEqual([
+    expect(
+      normalizeRanges([
+        { start: 0, end: 2 },
+        { start: 5, end: 7 },
+      ]),
+    ).toEqual([
       { start: 0, end: 2 },
       { start: 5, end: 7 },
     ]);
@@ -90,16 +115,12 @@ describe("composeSpans / composeLineSpans", () => {
   it("reproduces the line exactly, whatever the layers say", () => {
     const line = 'const greeting = "hello, world"; // note';
     const diff = computeWordDiff('const greeting = "hi"; // note', line);
-    const spans = composeLineSpans(line, "typescript", diff.modified_segments, "Added", [
-      { start: 6, end: 14 },
-    ]);
+    const spans = composeLineSpans(line, "typescript", diff.modified_segments, "Added", [{ start: 6, end: 14 }]);
     expect(text(spans)).toBe(line);
   });
 
   it("keeps syntax, change and match answers on the same span", () => {
-    const spans = composeLineSpans("let x = 1;", "typescript", undefined, "Added", [
-      { start: 0, end: 3 },
-    ]);
+    const spans = composeLineSpans("let x = 1;", "typescript", undefined, "Added", [{ start: 0, end: 3 }]);
     const keyword = spans.find((span) => span.text.startsWith("let"));
     expect(keyword?.token).toBe("keyword");
     expect(keyword?.match).toBe(true);
@@ -180,7 +201,7 @@ describe("composeSpans / composeLineSpans", () => {
       ["markdown", "# Title *bold* `code`"],
       ["css", ".cls { color: #fff; }"],
       ["html", '<div class="a">text</div>'],
-      ["shell", "echo \"$HOME\" | grep -q x"],
+      ["shell", 'echo "$HOME" | grep -q x'],
       ["sql", "SELECT * FROM t WHERE a = 1;"],
       ["toml", "[section]\nkey = 1"],
       ["svelte", "{#if ok}<p>{value}</p>{/if}"],
@@ -200,7 +221,7 @@ describe("composeSpans / composeLineSpans", () => {
   it("reproduces hostile lines exactly", () => {
     const hostile = [
       "\t\tindented\twith\ttabs",
-      "unterminated \"string",
+      'unterminated "string',
       "emoji 🚀 and é and 中文",
       "'''",
       "/* unclosed comment",
@@ -217,9 +238,7 @@ describe("composeSpans / composeLineSpans", () => {
     const before = "  const total = countOf(items);";
     const after = "  const total = countOf(rows) + 1;";
     const diff = computeWordDiff(before, after);
-    const spans = composeLineSpans(after, "typescript", diff.modified_segments, "Added", [
-      { start: 8, end: 13 },
-    ]);
+    const spans = composeLineSpans(after, "typescript", diff.modified_segments, "Added", [{ start: 8, end: 13 }]);
     expect(text(spans)).toBe(after);
     expect(spans.some((span) => span.changed && span.match)).toBe(false);
     expect(spans.some((span) => span.match)).toBe(true);
@@ -229,15 +248,21 @@ describe("composeSpans / composeLineSpans", () => {
 
 describe("tree-sitter and syntect backend highlight owner", () => {
   it("names the six MarkDev tree-sitter languages and routes all non-plaintext languages through backend highlight", () => {
-    expect([...TREE_SITTER_LANGUAGES].sort()).toEqual([
-      "javascript",
-      "json",
-      "python",
+    expect([...TREE_SITTER_LANGUAGES].sort()).toEqual(["javascript", "json", "python", "rust", "shell", "typescript"]);
+    for (const lang of [
       "rust",
-      "shell",
-      "typescript",
-    ]);
-    for (const lang of ["rust", "go", "svelte", "html", "css", "yaml", "markdown", "c", "cpp", "sql", "toml", "xml"] as const) {
+      "go",
+      "svelte",
+      "html",
+      "css",
+      "yaml",
+      "markdown",
+      "c",
+      "cpp",
+      "sql",
+      "toml",
+      "xml",
+    ] as const) {
       expect(usesBackendHighlight(lang), lang).toBe(true);
       expect(usesTreeSitter(lang), lang).toBe(true);
     }
@@ -271,11 +296,7 @@ describe("tree-sitter and syntect backend highlight owner", () => {
     ];
     const lines = lineTokensFromSpans(code, spans);
     expect(lines).toHaveLength(3);
-    expect(lines.map((line) => line.map((t) => t.text).join(""))).toEqual([
-      "fn a() {",
-      "  let x = 1;",
-      "}",
-    ]);
+    expect(lines.map((line) => line.map((t) => t.text).join(""))).toEqual(["fn a() {", "  let x = 1;", "}"]);
     expect(lines[0].some((t) => t.type === "keyword")).toBe(true);
     expect(lines[1].some((t) => t.type === "keyword")).toBe(true);
     expect(lines[1].some((t) => t.type === "number")).toBe(true);

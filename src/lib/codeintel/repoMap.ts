@@ -5,12 +5,7 @@
  * pairs shown length with `liveness_meta` / `role_file_counts` totals.
  */
 
-import type {
-  DevmapStatusPayload,
-  RepoMapDocument,
-  RepoMapSubsystem,
-  RepoMapUnwiredMeta,
-} from "./types";
+import type { DevmapStatusPayload, RepoMapDocument, RepoMapSubsystem, RepoMapUnwiredMeta } from "./types";
 import { dedupePreserveOrder } from "../ui/eachKeys";
 
 export function formatCap(shown: number, total: number, truncated: boolean): string {
@@ -83,9 +78,7 @@ export function preferredDeadLists(map: RepoMapDocument): {
   return {
     unwired: dedupePreserveOrder(map.unwired_candidates ?? []),
     deadSymbols: dedupePreserveOrder(map.dead_symbol_candidates ?? []),
-    unreachable: unreachableSuppressed
-      ? []
-      : dedupePreserveOrder(map.unreachable_files ?? []),
+    unreachable: unreachableSuppressed ? [] : dedupePreserveOrder(map.unreachable_files ?? []),
     unreachableSuppressed,
   };
 }
@@ -118,9 +111,7 @@ export function unwiredExclusionSummary(meta: RepoMapUnwiredMeta): string[] {
   push(
     "exempt",
     meta.excluded_exempt,
-    isCount(directoryUnit) && directoryUnit > 0
-      ? ` (${directoryUnit} whose unit is a directory)`
-      : "",
+    isCount(directoryUnit) && directoryUnit > 0 ? ` (${directoryUnit} whose unit is a directory)` : "",
   );
   return phrases;
 }

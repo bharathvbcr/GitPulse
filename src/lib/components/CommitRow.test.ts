@@ -28,9 +28,7 @@ const row: VisualCommitRow = {
   color_index: 3,
   active_lanes: [0, 2],
   active_lane_colors: [0, 3],
-  connections: [
-    { from_lane: 2, to_lane: 0, to_row_offset: 5, is_merge: false, color_index: 3 },
-  ],
+  connections: [{ from_lane: 2, to_lane: 0, to_row_offset: 5, is_merge: false, color_index: 3 }],
   is_merge: false,
   is_root: false,
 };
@@ -84,7 +82,10 @@ describe("CommitRow accessible graph context", () => {
   });
 
   it("does not show copied feedback when the clipboard rejects the write", () => {
-    const shaCopy = source.slice(source.indexOf("async function handleCopySha"), source.indexOf("function openContextMenu"));
+    const shaCopy = source.slice(
+      source.indexOf("async function handleCopySha"),
+      source.indexOf("function openContextMenu"),
+    );
     expect(shaCopy).toContain("if (!(await copyText(row.id)))");
     expect(shaCopy).toContain("toastStore.error");
     expect(source).toContain("if (await copyText(row.summary))");
@@ -140,7 +141,6 @@ describe("CommitRow ref chips", () => {
   });
 });
 
-
 /**
  * Ref chips hold their width and the summary gives way; a chip that does not
  * fit leaves the row whole and is counted by a "+N" chip (both measured in
@@ -159,8 +159,7 @@ describe("CommitRow ref strip", () => {
 });
 
 describe("CommitRow timestamp style", () => {
-  const at = (props: Record<string, unknown>) =>
-    render(CommitRow, { props: { row, ...props } }).body;
+  const at = (props: Record<string, unknown>) => render(CommitRow, { props: { row, ...props } }).body;
 
   it("defaults to the relative form", () => {
     // 1_700_000_000 is well over a year back, so any real clock renders a

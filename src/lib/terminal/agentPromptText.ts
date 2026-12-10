@@ -31,7 +31,10 @@ export function safeText(value: unknown): string {
 
 /** A multi-line block of producer-owned text: line breaks and tabs kept, every other control visible. */
 export function safeBlock(value: string): string {
-  return value.split("\n").map((line) => line.split("\t").map(safeText).join("\t")).join("\n");
+  return value
+    .split("\n")
+    .map((line) => line.split("\t").map(safeText).join("\t"))
+    .join("\n");
 }
 
 /** The longest prefix of `value` within `maxBytes` of UTF-8, never splitting a code point. */

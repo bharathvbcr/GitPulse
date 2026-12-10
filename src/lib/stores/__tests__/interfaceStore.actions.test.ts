@@ -92,8 +92,19 @@ describe("task board preferences", () => {
     expect(get(interfaceStore).taskBoards.global.views).toHaveLength(1);
 
     const view = get(interfaceStore).taskBoards.global.views[0];
-    interfaceStore.applyTaskView({ ...view, layout: "list", density: "compact", hiddenColumns: ["done"], cardFields: ["repo"] });
-    expect(get(interfaceStore)).toMatchObject({ taskLayout: "list", taskDensity: "compact", taskHiddenColumns: ["done"], taskCardFields: ["repo"] });
+    interfaceStore.applyTaskView({
+      ...view,
+      layout: "list",
+      density: "compact",
+      hiddenColumns: ["done"],
+      cardFields: ["repo"],
+    });
+    expect(get(interfaceStore)).toMatchObject({
+      taskLayout: "list",
+      taskDensity: "compact",
+      taskHiddenColumns: ["done"],
+      taskCardFields: ["repo"],
+    });
 
     interfaceStore.deleteTaskView("global", view.id);
     expect(get(interfaceStore).taskBoards.global?.views ?? []).toEqual([]);

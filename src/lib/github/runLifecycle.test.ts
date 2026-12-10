@@ -37,14 +37,7 @@ function baseRun(overrides: Partial<WorkflowRunInfo>): WorkflowRunInfo {
  * gh 2.101.0's documented `--status` filter vocabulary, which is the union of
  * the two fields. Every word must land somewhere deliberate.
  */
-const GH_STATUS_WORDS = [
-  "queued",
-  "completed",
-  "in_progress",
-  "requested",
-  "waiting",
-  "pending",
-] as const;
+const GH_STATUS_WORDS = ["queued", "completed", "in_progress", "requested", "waiting", "pending"] as const;
 
 const GH_CONCLUSION_WORDS = [
   "action_required",
@@ -60,9 +53,7 @@ const GH_CONCLUSION_WORDS = [
 
 describe("the phase is the Rust outcome and nothing else", () => {
   it("maps every outcome to one deliberate phase", () => {
-    const phases = Object.fromEntries(
-      RUN_OUTCOMES.map((outcome) => [outcome, runPhase(makeRun({ outcome }))]),
-    );
+    const phases = Object.fromEntries(RUN_OUTCOMES.map((outcome) => [outcome, runPhase(makeRun({ outcome }))]));
     expect(phases).toEqual({
       in_flight: "in_flight",
       passed: "settled_ok",
@@ -78,12 +69,8 @@ describe("the phase is the Rust outcome and nothing else", () => {
   it("does not look at status or conclusion when judging", () => {
     // If the renderer kept a table of its own, these would come out as a pass
     // and a failure. The only opinion is the one Rust attached.
-    expect(
-      runPhase(makeRun({ status: "completed", conclusion: "success", outcome: "unknown" })),
-    ).toBe("unknown");
-    expect(
-      runPhase(makeRun({ status: "in_progress", conclusion: "", outcome: "failed" })),
-    ).toBe("settled_bad");
+    expect(runPhase(makeRun({ status: "completed", conclusion: "success", outcome: "unknown" }))).toBe("unknown");
+    expect(runPhase(makeRun({ status: "in_progress", conclusion: "", outcome: "failed" }))).toBe("settled_bad");
   });
 
   it("gives no verdict to an outcome this build has never heard of", () => {
@@ -139,9 +126,7 @@ describe("a completed run is judged only by its conclusion", () => {
     const phase = runPhase(makeRun({ status: "completed", conclusion: "" }));
     expect(phase).toBe("unknown");
     expect(phase).not.toBe("settled_ok");
-    expect(runStateLabel(makeRun({ status: "completed", conclusion: "" }))).toContain(
-      "no conclusion",
-    );
+    expect(runStateLabel(makeRun({ status: "completed", conclusion: "" }))).toContain("no conclusion");
   });
 
   it("gives no verdict to a conclusion this build has never heard of", () => {
@@ -176,9 +161,7 @@ describe("every word gh documents lands somewhere deliberate", () => {
 
 describe("malformed input is judged, not trusted", () => {
   it("ignores case and surrounding whitespace", () => {
-    expect(runPhase(makeRun({ status: "  COMPLETED  ", conclusion: " Success " }))).toBe(
-      "settled_ok",
-    );
+    expect(runPhase(makeRun({ status: "  COMPLETED  ", conclusion: " Success " }))).toBe("settled_ok");
     expect(runPhase(makeRun({ status: "In_Progress", conclusion: "" }))).toBe("in_flight");
   });
 

@@ -6,21 +6,10 @@ import { mockIPCWithEvents } from "../../harness/tauriMocks";
 import { projectAgentPlane } from "../../src/lib/agents/plane";
 import { planeTerminals, repoAgentPill } from "../../src/lib/agents/repoAttention";
 import AgentsView from "../../src/lib/components/AgentsView.svelte";
-import {
-  menuStateProblem,
-  menuStateWireProblem,
-  sendableMenuState,
-} from "../../src/lib/desktop/menuContract";
-import {
-  countAgentsWaiting,
-  type MenuAgentRequest,
-  type MenuState,
-} from "../../src/lib/desktop/menuState";
+import { menuStateProblem, menuStateWireProblem, sendableMenuState } from "../../src/lib/desktop/menuContract";
+import { countAgentsWaiting, type MenuAgentRequest, type MenuState } from "../../src/lib/desktop/menuState";
 import { nativeMenuState } from "../../src/lib/desktop/menuStateStore";
-import {
-  dispatchNativeMenu,
-  type NativeMenuHandlers,
-} from "../../src/lib/desktop/nativeActions";
+import { dispatchNativeMenu, type NativeMenuHandlers } from "../../src/lib/desktop/nativeActions";
 import StatusPopover from "../../src/lib/desktop/StatusPopover.svelte";
 import { interfaceStore } from "../../src/lib/stores/interfaceStore";
 import { repoStore } from "../../src/lib/stores/repoStore";
@@ -60,10 +49,7 @@ import {
 
 const PATHS = { caseInsensitive: false };
 
-async function withMockedLoadedRepo(
-  currentPath: string,
-  fn: () => Promise<void> | void,
-): Promise<void> {
+async function withMockedLoadedRepo(currentPath: string, fn: () => Promise<void> | void): Promise<void> {
   const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, "window");
   const prevWindow = (globalThis as { window?: unknown }).window;
   if (!hadWindow || !prevWindow) {
@@ -153,9 +139,7 @@ async function withMockedLoadedRepo(
   }
 }
 
-function createNoopHandlers(
-  overrides: Record<string, unknown> = {},
-): NativeMenuHandlers & Record<string, unknown> {
+function createNoopHandlers(overrides: Record<string, unknown> = {}): NativeMenuHandlers & Record<string, unknown> {
   const noop = () => {};
   return {
     activateRepo: noop,
@@ -450,9 +434,7 @@ describe("[Tier 1] [R4] F7 — Claude Code Attention vs Informational Classifica
       expect(att.at, `${c.raw.session} at`).toBe(42_000);
 
       expect(activity.announce(c.raw)).toBe(true);
-      const stored = get(activity).get(c.raw.session)?.attention as unknown as
-        | Record<string, unknown>
-        | undefined;
+      const stored = get(activity).get(c.raw.session)?.attention as unknown as Record<string, unknown> | undefined;
       expect(stored?.urgency, `${c.raw.session} stored urgency`).toBe(c.expectedUrgency);
       expect(stored?.event, `${c.raw.session} stored event`).toBe(c.expectedEvent);
       expect(stored?.channel, `${c.raw.session} stored channel`).toBe(c.raw.channel);
@@ -502,13 +484,7 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
       gitpulse: Record<string, unknown[]>;
     };
 
-    const requiredEvents = [
-      "SessionStart",
-      "PreInvocation",
-      "PostInvocation",
-      "PostToolUse",
-      "Stop",
-    ];
+    const requiredEvents = ["SessionStart", "PreInvocation", "PostInvocation", "PostToolUse", "Stop"];
 
     for (const event of requiredEvents) {
       expect(embedded.gitpulse[event], `plugins/gitpulse/hooks.json missing ${event}`).toBeDefined();
@@ -520,7 +496,10 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
     // and PreToolUse is intentionally omitted (Antigravity IDE 2.32.1 denies non-"allow" answers).
     for (const disallowed of ["PreToolUse", "Notification", "SessionEnd"]) {
       expect(embedded.gitpulse[disallowed], `plugins/gitpulse/hooks.json unexpected ${disallowed}`).toBeUndefined();
-      expect(agyPlugin.gitpulse[disallowed], `plugins/gitpulse-agy/hooks.json unexpected ${disallowed}`).toBeUndefined();
+      expect(
+        agyPlugin.gitpulse[disallowed],
+        `plugins/gitpulse-agy/hooks.json unexpected ${disallowed}`,
+      ).toBeUndefined();
     }
 
     const extractCommands = (root: Record<string, unknown[]>, event: string) => {
@@ -544,10 +523,16 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
       return out;
     };
 
-    expect(extractCommands(embedded.gitpulse, "SessionStart").some((c) => c.command.includes("session-brief"))).toBe(true);
-    expect(extractCommands(agyPlugin.gitpulse, "SessionStart").some((c) => c.command.includes("session-brief"))).toBe(true);
+    expect(extractCommands(embedded.gitpulse, "SessionStart").some((c) => c.command.includes("session-brief"))).toBe(
+      true,
+    );
+    expect(extractCommands(agyPlugin.gitpulse, "SessionStart").some((c) => c.command.includes("session-brief"))).toBe(
+      true,
+    );
     expect(extractCommands(embedded.gitpulse, "SessionStart").some((c) => c.command.includes("peer-inbox"))).toBe(true);
-    expect(extractCommands(agyPlugin.gitpulse, "SessionStart").some((c) => c.command.includes("peer-inbox"))).toBe(true);
+    expect(extractCommands(agyPlugin.gitpulse, "SessionStart").some((c) => c.command.includes("peer-inbox"))).toBe(
+      true,
+    );
 
     // PreInvocation & PostInvocation run peer-inbox (emitting prompt_submitted only on fresh turns).
     for (const invocationEvent of ["PreInvocation", "PostInvocation"] as const) {
@@ -561,8 +546,12 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
       ).toBe(true);
     }
 
-    expect(extractCommands(embedded.gitpulse, "PostToolUse").some((c) => c.command.includes("notify tool_finished"))).toBe(true);
-    expect(extractCommands(agyPlugin.gitpulse, "PostToolUse").some((c) => c.command.includes("notify tool_finished"))).toBe(true);
+    expect(
+      extractCommands(embedded.gitpulse, "PostToolUse").some((c) => c.command.includes("notify tool_finished")),
+    ).toBe(true);
+    expect(
+      extractCommands(agyPlugin.gitpulse, "PostToolUse").some((c) => c.command.includes("notify tool_finished")),
+    ).toBe(true);
 
     // Stop must run stop-or-notify on both manifests.
     expect(extractCommands(embedded.gitpulse, "Stop").some((c) => c.command.includes("stop-or-notify"))).toBe(true);
@@ -687,10 +676,7 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
       { session: "pty-agy-f8-notif", channel: "hook", event: "agent_completed" },
       1_000,
     );
-    const idleParsed = parseAttention(
-      { session: "pty-agy-f8-notif", channel: "hook", event: "idle_prompt" },
-      1_000,
-    );
+    const idleParsed = parseAttention({ session: "pty-agy-f8-notif", channel: "hook", event: "idle_prompt" }, 1_000);
     expect(asksForReader(permParsed?.attention?.kind)).toBe(true);
     expect(asksForReader(doneParsed?.attention?.kind)).toBe(false);
     expect(asksForReader(idleParsed?.attention?.kind)).toBe(false);
@@ -738,15 +724,11 @@ describe("[Tier 1] [R4] F8 — Antigravity (agy) Hook Parity & Lifecycle", () =>
 
     for (const route of routesFixture.routes) {
       const entries = claudeHooks.hooks[route.hook] ?? [];
-      const matching = entries.filter((entry) =>
-        route.matcher ? entry.matcher === route.matcher : !entry.matcher,
-      );
+      const matching = entries.filter((entry) => (route.matcher ? entry.matcher === route.matcher : !entry.matcher));
       const hasCommand = matching.some((entry) =>
         entry.hooks.some((h) => String(h.command ?? "").includes(`notify ${route.event}`)),
       );
-      expect(hasCommand, `hooks.json missing route ${route.hook}/${route.matcher} -> ${route.event}`).toBe(
-        true,
-      );
+      expect(hasCommand, `hooks.json missing route ${route.hook}/${route.matcher} -> ${route.event}`).toBe(true);
     }
   });
 });
@@ -1139,14 +1121,7 @@ describe("[Tier 1] [R2] F10 — Menu Bar Agent Requests, Waiting States & FocusA
 
   it("Rust acl_contract, desktop_menu_integration, and native_menu_main_thread integration suites pass", async () => {
     const res = await execCargoSuite(
-      [
-        "--test",
-        "acl_contract",
-        "--test",
-        "desktop_menu_integration",
-        "--test",
-        "native_menu_main_thread",
-      ],
+      ["--test", "acl_contract", "--test", "desktop_menu_integration", "--test", "native_menu_main_thread"],
       { timeoutMs: 300_000 },
     );
     assertCargoPassed(res, "acl_contract + desktop_menu_integration + native_menu_main_thread");
@@ -1158,9 +1133,7 @@ describe("[Tier 1] [R2] F10 — Menu Bar Agent Requests, Waiting States & FocusA
 
     const traySrc = readRepoFile("src-tauri/src/desktop/tray.rs");
     const trayTestIdx = traySrc.indexOf("#[cfg(test)]");
-    const trayProdCode = stripRustCommentsAndStrings(
-      trayTestIdx > -1 ? traySrc.slice(0, trayTestIdx) : traySrc,
-    );
+    const trayProdCode = stripRustCommentsAndStrings(trayTestIdx > -1 ? traySrc.slice(0, trayTestIdx) : traySrc);
     expect(trayProdCode).toContain("tray_tooltip");
     expect(trayProdCode).toContain("build_tray_menu");
     expect(trayProdCode).toContain("agent_requests");

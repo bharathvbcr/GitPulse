@@ -4,7 +4,10 @@ import { recomputeWhileActive } from "./recomputeWhileActive";
 
 describe("recomputeWhileActive", () => {
   it("computes on first read even when inactive", () => {
-    const get = recomputeWhileActive(() => false, () => 7);
+    const get = recomputeWhileActive(
+      () => false,
+      () => 7,
+    );
     expect(get()).toBe(7);
   });
 
@@ -12,10 +15,13 @@ describe("recomputeWhileActive", () => {
     let active = true;
     let source = 1;
     let computed = 0;
-    const get = recomputeWhileActive(() => active, () => {
-      computed += 1;
-      return source;
-    });
+    const get = recomputeWhileActive(
+      () => active,
+      () => {
+        computed += 1;
+        return source;
+      },
+    );
     expect(get()).toBe(1);
     active = false;
     source = 2;

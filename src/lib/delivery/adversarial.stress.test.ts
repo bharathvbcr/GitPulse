@@ -5,14 +5,7 @@ import { outcomeFor } from "../github/runOutcomeFixtures";
 import type { WorkflowRunInfo } from "../github/types";
 import { createLivePoll } from "./livePoll";
 import { isSettled, isVerdict, type MonitorPhase } from "./phase";
-import {
-  afterPoll,
-  backoffDelayMs,
-  decidePoll,
-  resolveLimits,
-  type PollLimits,
-  type PollState,
-} from "./pollSchedule";
+import { afterPoll, backoffDelayMs, decidePoll, resolveLimits, type PollLimits, type PollState } from "./pollSchedule";
 import {
   barWidthPct,
   displayText,
@@ -142,10 +135,7 @@ describe("the run vocabulary under fuzz", () => {
         expect(["failure", "cancelled", "timed_out", "startup_failure"]).toContain(conclusion);
       }
       if (phase === "in_flight") {
-        expect(
-          ["queued", "in_progress", "requested", "waiting", "pending"],
-          JSON.stringify(run),
-        ).toContain(status);
+        expect(["queued", "in_progress", "requested", "waiting", "pending"], JSON.stringify(run)).toContain(status);
       }
     }
     // Non-vacuity: a fuzz run that only ever produced `unknown` would pass
@@ -163,9 +153,7 @@ describe("the run vocabulary under fuzz", () => {
         expect(typeof value, key).toBe("string");
         // No line terminator may reach a row: one newline in a label pushes
         // every later row down the page.
-        expect(/[\n\r\u2028\u2029]/.test(value as string), `${key}: ${value}`).toBe(
-          false,
-        );
+        expect(/[\n\r\u2028\u2029]/.test(value as string), `${key}: ${value}`).toBe(false);
       }
       expect(row.label.length, "a row must always have a label").toBeGreaterThan(0);
       expect([...row.label].length).toBeLessThanOrEqual(MAX_LABEL_CHARS + 1);
@@ -247,9 +235,7 @@ describe("timeline arithmetic at scale and under hostile clocks", () => {
 
       const median = medianSettledDurationMs(rows, now);
       expect(median.sample).toBeGreaterThanOrEqual(0);
-      expect(
-        median.medianMs === null || (Number.isFinite(median.medianMs) && median.medianMs >= 0),
-      ).toBe(true);
+      expect(median.medianMs === null || (Number.isFinite(median.medianMs) && median.medianMs >= 0)).toBe(true);
       // A figure must never be reported without the sample behind it.
       expect(median.medianMs === null).toBe(median.sample === 0);
     }
@@ -279,12 +265,8 @@ describe("transitions under fuzz", () => {
     let sawTransition = false;
     for (let iteration = 0; iteration < 5_000; iteration += 1) {
       const ids = Array.from({ length: 1 + Math.floor(random() * 8) }, (_, i) => `r${i}`);
-      const previous = ids
-        .filter(() => random() > 0.25)
-        .map((id) => ({ id, phase: pick(random, phases) }));
-      const next = ids
-        .filter(() => random() > 0.25)
-        .map((id) => ({ id, phase: pick(random, phases) }));
+      const previous = ids.filter(() => random() > 0.25).map((id) => ({ id, phase: pick(random, phases) }));
+      const next = ids.filter(() => random() > 0.25).map((id) => ({ id, phase: pick(random, phases) }));
 
       const transitions = settledSince(previous, next);
       if (transitions.length > 0) sawTransition = true;
@@ -351,9 +333,7 @@ describe("the scheduler under fuzz", () => {
       const decision = decidePoll({ anyInFlight: anyMoving, state, now, limits });
       kinds.add(decision.kind);
       expect(["poll", "idle", "exhausted"]).toContain(decision.kind);
-      expect(Number.isFinite(decision.delayMs), JSON.stringify({ limits, state, now })).toBe(
-        true,
-      );
+      expect(Number.isFinite(decision.delayMs), JSON.stringify({ limits, state, now })).toBe(true);
       expect(decision.delayMs).toBeGreaterThanOrEqual(0);
       expect(decision.reason.trim()).not.toBe("");
 
@@ -457,7 +437,11 @@ describe("the live loop under sustained churn", () => {
         live.reset();
         pollsThisSession = 0;
       }
-      { const due = [...timers.values()]; timers.clear(); for (const handler of due) handler(); }
+      {
+        const due = [...timers.values()];
+        timers.clear();
+        for (const handler of due) handler();
+      }
       // Two turns: the poll awaits once internally before settling.
       await Promise.resolve();
       await Promise.resolve();
@@ -471,10 +455,9 @@ describe("the live loop under sustained churn", () => {
     }
 
     expect(maxConcurrent, "two polls must never be in flight at once").toBe(1);
-    expect(
-      worstSessionPolls,
-      "no session may exceed its poll budget however the sampling churns",
-    ).toBeLessThanOrEqual(limits.maxPolls);
+    expect(worstSessionPolls, "no session may exceed its poll budget however the sampling churns").toBeLessThanOrEqual(
+      limits.maxPolls,
+    );
 
     live.dispose();
     expect(timers.size).toBe(0);
@@ -509,7 +492,11 @@ describe("the live loop under sustained churn", () => {
     });
     for (let i = 0; i < 10_000; i += 1) {
       live.sync(false);
-      { const due = [...timers.values()]; timers.clear(); for (const handler of due) handler(); }
+      {
+        const due = [...timers.values()];
+        timers.clear();
+        for (const handler of due) handler();
+      }
       await Promise.resolve();
     }
     expect(polls).toBe(0);

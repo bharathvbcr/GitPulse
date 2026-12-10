@@ -11,12 +11,7 @@
 /** Mirrors the Rust `ConflictResolutionChoice` enum's serde form: unit
  * variants as bare strings, `Custom` as a single-key object. */
 export type ConflictResolutionChoice =
-  | "Unresolved"
-  | "AcceptOurs"
-  | "AcceptTheirs"
-  | "AcceptBothOursFirst"
-  | "AcceptBothTheirsFirst"
-  | { Custom: string };
+  "Unresolved" | "AcceptOurs" | "AcceptTheirs" | "AcceptBothOursFirst" | "AcceptBothTheirsFirst" | { Custom: string };
 
 export interface ConflictChunk {
   chunk_index: number;

@@ -4,7 +4,14 @@ import type { MergeTeardownError } from "./types";
 
 const valid: MergeTeardownError[] = [
   { code: "conflict", message: "conflicted", paths: ["a.txt"], total: 1, rolled_back: true, rollback_error: null },
-  { code: "conflict", message: "conflicted", paths: [], total: 0, rolled_back: false, rollback_error: "index.lock exists" },
+  {
+    code: "conflict",
+    message: "conflicted",
+    paths: [],
+    total: 0,
+    rolled_back: false,
+    rollback_error: "index.lock exists",
+  },
   { code: "moved", message: "moved", branch: "b", expected: "e", actual: "a" },
   { code: "base_mismatch", message: "mismatch", base_branch: "main", target_branch: "dev", base_oid: "abc" },
   { code: "squash_parked", message: "parked" },
@@ -48,6 +55,7 @@ describe("readMergeTeardownError", () => {
       { code: "write_tree_unavailable" },
       { code: "exploded", message: "m" },
       { message: "no code" },
-    ]) expect(readMergeTeardownError(bad), JSON.stringify(bad)).toBeNull();
+    ])
+      expect(readMergeTeardownError(bad), JSON.stringify(bad)).toBeNull();
   });
 });

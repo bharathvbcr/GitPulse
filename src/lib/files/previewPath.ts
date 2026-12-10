@@ -27,11 +27,7 @@ export function isLocalAssetRef(raw: string): boolean {
  * `../img/logo.png`, `/assets/site.css`) to a repo-relative POSIX path, or
  * `null` if it escapes the repository, uses a URL scheme, or is malformed.
  */
-export function resolveRelativeRepoAsset(
-  repoPath: string,
-  ownerFilePath: string,
-  rawRef: string,
-): string | null {
+export function resolveRelativeRepoAsset(repoPath: string, ownerFilePath: string, rawRef: string): string | null {
   const trimmed = rawRef.trim();
   if (!repoPath || !isLocalAssetRef(trimmed)) return null;
   const withoutHash = trimmed.split("#", 1)[0];
@@ -47,14 +43,8 @@ export function resolveRelativeRepoAsset(
   if (!decoded || decoded.includes("\0") || decoded.endsWith("/")) return null;
 
   const cleanOwnerPath = normalizeRepoRelativePath(ownerFilePath);
-  const folder = cleanOwnerPath.includes("/")
-    ? cleanOwnerPath.slice(0, cleanOwnerPath.lastIndexOf("/"))
-    : "";
-  const candidate = decoded.startsWith("/")
-    ? decoded.slice(1)
-    : folder
-      ? `${folder}/${decoded}`
-      : decoded;
+  const folder = cleanOwnerPath.includes("/") ? cleanOwnerPath.slice(0, cleanOwnerPath.lastIndexOf("/")) : "";
+  const candidate = decoded.startsWith("/") ? decoded.slice(1) : folder ? `${folder}/${decoded}` : decoded;
   const resolved = resolveRepoFile(repoPath, { path: candidate, line: null, column: null });
   return resolved ? resolved.path : null;
 }
@@ -118,7 +108,11 @@ export function resolveTerminalFileCandidate(
   if (!stripped || /\s/.test(stripped) || ASSET_SCHEME_RE.test(stripped) || !matchesPath(stripped)) {
     return null;
   }
-  const cleanSubdir = activeCwdSubdir?.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "") ?? "";
+  const cleanSubdir =
+    activeCwdSubdir
+      ?.trim()
+      .replace(/\\/g, "/")
+      .replace(/^\/+|\/+$/g, "") ?? "";
   if (cleanSubdir && !stripped.startsWith("/") && !stripped.includes("\\")) {
     const subResolved = resolveRepoFile(workPath, {
       path: `${cleanSubdir}/${stripped}`,
@@ -131,8 +125,7 @@ export function resolveTerminalFileCandidate(
         path: subResolved.path,
         line: null,
         column: null,
-        fallbackPath:
-          rootResolved && rootResolved.path !== subResolved.path ? rootResolved.path : undefined,
+        fallbackPath: rootResolved && rootResolved.path !== subResolved.path ? rootResolved.path : undefined,
       };
     }
   }

@@ -14,7 +14,12 @@ const CANCELLATION = { kind: "read_cancelled", message: "git read cancelled: its
 const DEFERRED = { kind: "deferred_under_load", message: "git log deferred under load after 1s" };
 
 function backend() {
-  const pending: Array<{ cmd: string; args: Record<string, unknown> | undefined; answer: (value: unknown) => void; fail: (error: unknown) => void }> = [];
+  const pending: Array<{
+    cmd: string;
+    args: Record<string, unknown> | undefined;
+    answer: (value: unknown) => void;
+    fail: (error: unknown) => void;
+  }> = [];
   const naps: Array<() => void> = [];
   const raw = (cmd: string, args?: Record<string, unknown>) =>
     new Promise<unknown>((answer, fail) => {

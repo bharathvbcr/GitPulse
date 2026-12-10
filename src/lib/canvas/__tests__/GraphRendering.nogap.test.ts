@@ -46,8 +46,7 @@ function pathRecordingContext() {
       beginPath: start,
       moveTo: push,
       lineTo: push,
-      bezierCurveTo: (_a: number, _b: number, _c: number, _d: number, x: number, y: number) =>
-        push(x, y),
+      bezierCurveTo: (_a: number, _b: number, _c: number, _d: number, x: number, y: number) => push(x, y),
       arc: () => {},
       fill: () => {},
       stroke: () => {
@@ -193,15 +192,10 @@ describe("no-gap oracle: production frame composition", () => {
       const range = primedRowRange(stripFirstRow, rowCount, rows.length);
       const stripTopCss = stripFirstRow * ROW_HEIGHT;
       const { ctx, paths } = pathRecordingContext();
-      renderer.render(
-        ctx,
-        rows,
-        range.from,
-        stripFirstRow + rowCount - 1,
-        stripTopCss,
-        undefined,
-        { viewportHeight: rowCount * ROW_HEIGHT, skipLongConnectors: true },
-      );
+      renderer.render(ctx, rows, range.from, stripFirstRow + rowCount - 1, stripTopCss, undefined, {
+        viewportHeight: rowCount * ROW_HEIGHT,
+        skipLongConnectors: true,
+      });
       passes.push({ offset: stripTopCss, paths: paths.filter((p) => p.points.length >= 2) });
     }
 
@@ -295,10 +289,7 @@ describe("no-gap oracle: production frame composition", () => {
       color_index: 0,
       active_lanes: [0],
       active_lane_colors: [0],
-      connections:
-        i + 1 < N
-          ? [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }]
-          : [],
+      connections: i + 1 < N ? [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0 }] : [],
       is_merge: false,
       is_root: i + 1 === N,
     }));
@@ -311,9 +302,7 @@ describe("no-gap oracle: production frame composition", () => {
       active_lanes: [0, 1],
       active_lane_colors: [0, 1],
       parent_ids: ["c305"],
-      connections: [
-        { from_lane: 1, to_lane: 0, to_row_offset: 300, is_merge: false, color_index: 1 },
-      ],
+      connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 300, is_merge: false, color_index: 1 }],
     };
 
     const renderer = new GraphRenderer();
@@ -336,10 +325,7 @@ describe("no-gap oracle: production frame composition", () => {
           return top <= sliceTop + 0.5 && bottom >= sliceBottom - 0.5;
         }),
       );
-      expect(
-        covered,
-        `window [${winStart},${winEnd}): the closing descent's lane vanished mid-span`,
-      ).toBe(true);
+      expect(covered, `window [${winStart},${winEnd}): the closing descent's lane vanished mid-span`).toBe(true);
     }
 
     // The bypass path (single direct render) must cover a mid-span window too.
@@ -373,9 +359,7 @@ describe("no-gap oracle: production frame composition", () => {
 
     for (const p of paths.filter((q) => q.points.length >= 2)) {
       const span = Math.abs(p.points[p.points.length - 1].y - p.points[0].y) / ROW_HEIGHT;
-      expect(span, "a >LOOKBACK connector leaked into the strip layer").toBeLessThanOrEqual(
-        LOOKBACK_ROWS + 1,
-      );
+      expect(span, "a >LOOKBACK connector leaked into the strip layer").toBeLessThanOrEqual(LOOKBACK_ROWS + 1);
     }
   });
 

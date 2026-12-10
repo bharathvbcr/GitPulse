@@ -5,24 +5,21 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import AgentCommitMenu from "./AgentCommitMenu.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "AgentCommitMenu.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentCommitMenu.svelte"), "utf8");
 
 describe("AgentCommitMenu", () => {
   it("renders regular button by default", () => {
     const { body } = render(AgentCommitMenu, { props: { compact: false } });
     expect(body).toContain("Ask agent to commit");
     expect(body).toContain('aria-haspopup="dialog"');
-    expect(body).toContain('data-agent-commit-menu');
+    expect(body).toContain("data-agent-commit-menu");
   });
 
   it("renders compact button when compact is true", () => {
     const { body } = render(AgentCommitMenu, { props: { compact: true } });
     expect(body).toContain("Ask agent");
-    expect(body).toContain('gp-btn');
-    expect(body).toContain('data-agent-commit-menu');
+    expect(body).toContain("gp-btn");
+    expect(body).toContain("data-agent-commit-menu");
   });
 
   it("includes Antigravity and Claude Code launch options in source", () => {
@@ -85,7 +82,7 @@ describe("AgentCommitMenu", () => {
   });
 
   it("handles staging scope toggle and custom note", () => {
-    expect(source).toContain("scope === \"staged\"");
+    expect(source).toContain('scope === "staged"');
     expect(source).toContain("userNote");
     expect(source).toContain("agent-commit-note");
   });

@@ -149,20 +149,11 @@ export function buildFileTree(paths: readonly string[]): FileTree {
  * (one shared ordering per level, matching the tree sorts); collapsing a dir
  * hides its entire subtree.
  */
-export function flattenFileTree(
-  tree: FileTree,
-  isCollapsed: (dirPath: string) => boolean,
-): FileRow[] {
+export function flattenFileTree(tree: FileTree, isCollapsed: (dirPath: string) => boolean): FileRow[] {
   const rows: FileRow[] = [];
 
-  const emitChildren = (
-    dirs: readonly FileTreeDir[],
-    files: readonly string[],
-    depth: number,
-  ): void => {
-    type Child =
-      | { order: 0; name: string; dir: FileTreeDir }
-      | { order: 1; name: string; file: string };
+  const emitChildren = (dirs: readonly FileTreeDir[], files: readonly string[], depth: number): void => {
+    type Child = { order: 0; name: string; dir: FileTreeDir } | { order: 1; name: string; file: string };
     const merged: Child[] = [
       ...dirs.map((dir): Child => ({ order: 0, name: dir.name, dir })),
       ...files.map((file): Child => ({

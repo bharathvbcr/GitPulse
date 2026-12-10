@@ -7,7 +7,8 @@
  * `model.ts` re-exports all of it: one owner.
  */
 
-export type PaletteMode = "commands" | "files" | "repositories" | "commits" | "branches" | "symbols" | "workspace" | "help";
+export type PaletteMode =
+  "commands" | "files" | "repositories" | "commits" | "branches" | "symbols" | "workspace" | "help";
 
 export const MAX_QUERY_LENGTH = 256;
 
@@ -30,7 +31,12 @@ export const PALETTE_MODES: ReadonlyArray<{ mode: PaletteMode; prefix: string; l
   { mode: "commits", prefix: "#", label: "Commits", hint: "Search loaded history by hash, message or author" },
   { mode: "branches", prefix: "@", label: "Branches", hint: "Search local and remote branches" },
   { mode: "symbols", prefix: ":", label: "Symbols", hint: "Search the active repository's code map" },
-  { mode: "workspace", prefix: "::", label: "Workspace", hint: "Search registered repositories; append ~ for TF-IDF name ranking" },
+  {
+    mode: "workspace",
+    prefix: "::",
+    label: "Workspace",
+    hint: "Search registered repositories; append ~ for TF-IDF name ranking",
+  },
   { mode: "help", prefix: "?", label: "Help", hint: "Discover search modes and keyboard shortcuts" },
 ];
 
@@ -38,14 +44,28 @@ export function parsePaletteQuery(query: string) {
   const trimmed = query.trim().slice(0, MAX_QUERY_LENGTH);
   let mode: PaletteMode = "commands";
   let prefix = "";
-  if (trimmed.startsWith("::")) { mode = "workspace"; prefix = "::"; }
-  else if (trimmed.startsWith("#")) { mode = "commits"; prefix = "#"; }
-  else if (trimmed.startsWith("@")) { mode = "branches"; prefix = "@"; }
-  else if (trimmed.startsWith(":")) { mode = "symbols"; prefix = ":"; }
-  else if (trimmed.startsWith("?")) { mode = "help"; prefix = "?"; }
-  else if (trimmed.startsWith("/")) { mode = "files"; prefix = "/"; }
-  else if (trimmed.startsWith("%")) { mode = "repositories"; prefix = "%"; }
-  else if (trimmed.startsWith(">")) prefix = ">";
+  if (trimmed.startsWith("::")) {
+    mode = "workspace";
+    prefix = "::";
+  } else if (trimmed.startsWith("#")) {
+    mode = "commits";
+    prefix = "#";
+  } else if (trimmed.startsWith("@")) {
+    mode = "branches";
+    prefix = "@";
+  } else if (trimmed.startsWith(":")) {
+    mode = "symbols";
+    prefix = ":";
+  } else if (trimmed.startsWith("?")) {
+    mode = "help";
+    prefix = "?";
+  } else if (trimmed.startsWith("/")) {
+    mode = "files";
+    prefix = "/";
+  } else if (trimmed.startsWith("%")) {
+    mode = "repositories";
+    prefix = "%";
+  } else if (trimmed.startsWith(">")) prefix = ">";
   let text = trimmed.slice(prefix.length).trim();
   const semantic = mode === "workspace" && text.endsWith("~");
   if (semantic) text = text.slice(0, -1).trim();

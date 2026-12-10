@@ -253,10 +253,7 @@ export function outlineTitle(outline: DiffOutline, fallback: string): string {
  * wear a JSON badge, because the reader's last click happened to land on a
  * `.json`.
  */
-export function outlineLanguagePath(
-  outline: DiffOutline,
-  fallback: string | null = null,
-): string | null {
+export function outlineLanguagePath(outline: DiffOutline, fallback: string | null = null): string | null {
   const named = outline.files.filter((file) => file.path.length > 0);
   if (named.length === 1) return named[0].path;
   return named.length === 0 ? fallback : null;

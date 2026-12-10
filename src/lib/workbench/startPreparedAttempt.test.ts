@@ -1,7 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 
-vi.mock("../stores/repoStore", () => ({ repoStore: { subscribe: (fn: (value: unknown) => void) => { fn({ currentPath: "/work", openTabs: [] }); return () => {}; } } }));
+vi.mock("../stores/repoStore", () => ({
+  repoStore: {
+    subscribe: (fn: (value: unknown) => void) => {
+      fn({ currentPath: "/work", openTabs: [] });
+      return () => {};
+    },
+  },
+}));
 vi.mock("../stores/interfaceStore", () => ({ interfaceStore: { setTaskHandoff: vi.fn(), setGlobalSurface: vi.fn() } }));
 vi.mock("./client", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./client")>()),
@@ -11,16 +18,42 @@ vi.mock("./client", async (importOriginal) => ({
 }));
 
 const { startPreparedAttempt, stopWatchingAttempt, watchedAttempts } = await import("./taskTerminal");
-const { attemptNotices, clearAttemptNotice, consumeTaskTerminal, consumeTaskTerminalRequest, enqueueTaskTerminal, hasTaskTerminalRequest, noteAttempt, pruneTaskTerminals, taskTerminalRequests } = await import("../terminal/taskLaunches");
+const {
+  attemptNotices,
+  clearAttemptNotice,
+  consumeTaskTerminal,
+  consumeTaskTerminalRequest,
+  enqueueTaskTerminal,
+  hasTaskTerminalRequest,
+  noteAttempt,
+  pruneTaskTerminals,
+  taskTerminalRequests,
+} = await import("../terminal/taskLaunches");
 type Deps = import("./taskTerminal").PreparedAttemptDeps;
 type Start = import("./taskTerminal").AttemptStart;
 type Run = import("./client").TaskRun;
 
 const NOW = 1_800_000_000_000;
 const run = (id: string, fields: Partial<Run> = {}): Run => ({
-  id, revision: 1, updated_at: NOW / 1000, kind: "external_terminal", task_id: "t", source_revision: 3, task_title: "Fix",
-  repository_id: "r", provider: "claude", permission_mode: "ask", state: "prepared", cwd: `/work/${id}`, created_at: NOW / 1000,
-  expires_at: NOW / 1000 + 300, session_id: null, exit_code: null, reason: "", outcome_uncertain: false, ...fields,
+  id,
+  revision: 1,
+  updated_at: NOW / 1000,
+  kind: "external_terminal",
+  task_id: "t",
+  source_revision: 3,
+  task_title: "Fix",
+  repository_id: "r",
+  provider: "claude",
+  permission_mode: "ask",
+  state: "prepared",
+  cwd: `/work/${id}`,
+  created_at: NOW / 1000,
+  expires_at: NOW / 1000 + 300,
+  session_id: null,
+  exit_code: null,
+  reason: "",
+  outcome_uncertain: false,
+  ...fields,
 });
 
 /** A clock and timers the test advances, and every toast said. */
@@ -40,10 +73,24 @@ function harness(start: (run: Run) => Promise<Start>, extra: Partial<Deps> = {})
     launchManaged: vi.fn(),
     remember,
     show: vi.fn(async () => "opened"),
-    toast: { info: add("info"), success: add("success"), error: add("error"), dismiss: (id) => { const t = toasts.find((x) => x.id === id); if (t) t.dismissed = true; } },
+    toast: {
+      info: add("info"),
+      success: add("success"),
+      error: add("error"),
+      dismiss: (id) => {
+        const t = toasts.find((x) => x.id === id);
+        if (t) t.dismissed = true;
+      },
+    },
     now: () => now,
-    setTimer: (fn, ms) => { const id = next++; timers.set(id, { at: now + ms, fn }); return id as unknown as ReturnType<typeof setTimeout>; },
-    clearTimer: (handle) => { timers.delete(handle as unknown as number); },
+    setTimer: (fn, ms) => {
+      const id = next++;
+      timers.set(id, { at: now + ms, fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearTimer: (handle) => {
+      timers.delete(handle as unknown as number);
+    },
     ...extra,
   };
   /** Advances the clock, firing due timers in order. */
@@ -64,7 +111,10 @@ function harness(start: (run: Run) => Promise<Start>, extra: Partial<Deps> = {})
 /** What the real `startTaskTerminal` does with the queue, by outcome. */
 function queuedStart(outcome: Start["kind"], gate: Promise<void> = Promise.resolve()) {
   return async (r: Run): Promise<Start> => {
-    if (outcome === "failed") { await gate; return { kind: "failed", checkout: r.cwd, reason: "Too many open repositories (max 24)." }; }
+    if (outcome === "failed") {
+      await gate;
+      return { kind: "failed", checkout: r.cwd, reason: "Too many open repositories (max 24)." };
+    }
     enqueueTaskTerminal({ runId: r.id, repoPath: r.cwd, provider: r.provider, title: r.task_title });
     await gate;
     if (outcome === "waiting") return { kind: "waiting", reason: "checkout", checkout: r.cwd };
@@ -100,7 +150,10 @@ describe("startPreparedAttempt", () => {
     await startPreparedAttempt(run("a"), {}, h.deps);
     consumeTaskTerminal("a");
     noteAttempt("a", "failed", "Claude Code 1.0.3 is too old for --setting-sources.");
-    expect(h.toasts.at(-1)).toMatchObject({ kind: "error", message: "Couldn't start Claude Code. Claude Code 1.0.3 is too old for --setting-sources." });
+    expect(h.toasts.at(-1)).toMatchObject({
+      kind: "error",
+      message: "Couldn't start Claude Code. Claude Code 1.0.3 is too old for --setting-sources.",
+    });
     expect(get(attemptNotices).get("a")).toMatchObject({ phase: "failed", tone: "error" });
   });
 
@@ -108,13 +161,18 @@ describe("startPreparedAttempt", () => {
     const h = harness(queuedStart("failed"));
     const result = await startPreparedAttempt(run("a"), {}, h.deps);
     expect(result).toMatchObject({ ok: false, error: "Couldn't open a. Too many open repositories (max 24)." });
-    expect(get(attemptNotices).get("a")).toMatchObject({ phase: "failed", text: "Couldn't open a. Too many open repositories (max 24)." });
+    expect(get(attemptNotices).get("a")).toMatchObject({
+      phase: "failed",
+      text: "Couldn't open a. Too many open repositories (max 24).",
+    });
     expect(hasTaskTerminalRequest("a")).toBe(false);
     expect(h.toasts.at(-1)?.kind).toBe("error");
   });
 
   it("records 'no checkout contains it' from the start itself", async () => {
-    const h = harness(async () => { throw new Error("No Git checkout contains /gone, so its terminal cannot start."); });
+    const h = harness(async () => {
+      throw new Error("No Git checkout contains /gone, so its terminal cannot start.");
+    });
     const result = await startPreparedAttempt(run("a", { cwd: "/gone" }), {}, h.deps);
     expect(result.ok).toBe(false);
     expect(get(attemptNotices).get("a")?.text).toMatch(/No Git checkout contains \/gone/);
@@ -145,11 +203,15 @@ describe("startPreparedAttempt", () => {
 
   it("says nothing more about an attempt cancelled while its open was answered", async () => {
     let release = () => {};
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const h = harness(queuedStart("waiting", gate));
     const pending = startPreparedAttempt(run("a"), {}, h.deps);
     // The pane's Cancel preparation.
-    consumeTaskTerminal("a"); stopWatchingAttempt("a"); clearAttemptNotice("a");
+    consumeTaskTerminal("a");
+    stopWatchingAttempt("a");
+    clearAttemptNotice("a");
     release();
     expect((await pending).ok).toBe(false);
     expect(get(attemptNotices).has("a")).toBe(false);
@@ -158,7 +220,9 @@ describe("startPreparedAttempt", () => {
 
   it("never lets 'waiting for the checkout' overwrite a start the tab already reported", async () => {
     let release = () => {};
-    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     const h = harness(queuedStart("waiting", gate));
     const pending = startPreparedAttempt(run("a"), {}, h.deps);
     consumeTaskTerminal("a");
@@ -170,16 +234,31 @@ describe("startPreparedAttempt", () => {
 
   it("remembers the settings it was launched with, never bypass", async () => {
     const h = harness(queuedStart("started"));
-    await startPreparedAttempt(run("a"), { remember: { provider: "codex", kind: "external_terminal", permission: "bypass" } }, h.deps);
+    await startPreparedAttempt(
+      run("a"),
+      { remember: { provider: "codex", kind: "external_terminal", permission: "bypass" } },
+      h.deps,
+    );
     expect(h.remember).toHaveBeenCalledWith({ provider: "codex", kind: "external_terminal", permission: "ask" });
-    await startPreparedAttempt(run("b"), { remember: { provider: "claude", kind: "external_terminal", permission: "inspect" } }, h.deps);
-    expect(h.remember).toHaveBeenLastCalledWith({ provider: "claude", kind: "external_terminal", permission: "inspect" });
+    await startPreparedAttempt(
+      run("b"),
+      { remember: { provider: "claude", kind: "external_terminal", permission: "inspect" } },
+      h.deps,
+    );
+    expect(h.remember).toHaveBeenLastCalledWith({
+      provider: "claude",
+      kind: "external_terminal",
+      permission: "inspect",
+    });
   });
 
   it("starts a managed attempt and records a failed start on its row", async () => {
     const launchManaged = vi.fn(async (id: string) => run(id, { kind: "managed", state: "running", session_id: "m" }));
     const h = harness(queuedStart("started"), { launchManaged });
-    expect(await startPreparedAttempt(run("m", { kind: "managed" }), {}, h.deps)).toMatchObject({ ok: true, run: { state: "running" } });
+    expect(await startPreparedAttempt(run("m", { kind: "managed" }), {}, h.deps)).toMatchObject({
+      ok: true,
+      run: { state: "running" },
+    });
     expect(launchManaged).toHaveBeenLastCalledWith("m");
     expect(get(attemptNotices).get("m")?.phase).toBe("running");
 
@@ -196,7 +275,9 @@ describe("startPreparedAttempt", () => {
     const failed = await startPreparedAttempt(run("n", { kind: "managed" }), {}, h.deps);
     expect(failed.ok).toBe(false);
     expect(get(attemptNotices).get("n")).toMatchObject({ phase: "failed" });
-    expect(get(attemptNotices).get("n")?.text).toMatch(/^Couldn't start managed .*\. Manvi is not installed.*Start or recover managed run retries this same run\.$/);
+    expect(get(attemptNotices).get("n")?.text).toMatch(
+      /^Couldn't start managed .*\. Manvi is not installed.*Start or recover managed run retries this same run\.$/,
+    );
   });
 });
 
@@ -208,9 +289,17 @@ describe("startPreparedAttempt", () => {
 describe("startPreparedAttempt under random interleavings", () => {
   function rng(seed: number) {
     let x = seed >>> 0 || 1;
-    return () => { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; return x / 0x1_0000_0000; };
+    return () => {
+      x ^= x << 13;
+      x >>>= 0;
+      x ^= x >>> 17;
+      x ^= x << 5;
+      x >>>= 0;
+      return x / 0x1_0000_0000;
+    };
   }
-  type Event = "resolve-open" | "tab-takes" | "tab-starts" | "tab-fails" | "cancel" | "dispose" | "ended-elsewhere" | "tick";
+  type Event =
+    "resolve-open" | "tab-takes" | "tab-starts" | "tab-fails" | "cancel" | "dispose" | "ended-elsewhere" | "tick";
 
   it("holds for 400 seeded schedules", async () => {
     for (let seed = 1; seed <= 400; seed += 1) {
@@ -218,7 +307,9 @@ describe("startPreparedAttempt under random interleavings", () => {
       const id = `s${seed}`;
       const outcome = (["started", "waiting", "failed"] as const)[Math.floor(random() * 3)];
       let release = () => {};
-      const gate = new Promise<void>((resolve) => { release = resolve; });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
       const h = harness(queuedStart(outcome, gate));
       let cancelled = false;
       let endedElsewhere = false;
@@ -228,18 +319,66 @@ describe("startPreparedAttempt under random interleavings", () => {
       // The form's part: start the owner, then (maybe) be destroyed. The
       // owner's work must not depend on which.
       const launch = startPreparedAttempt(run(id), {}, h.deps).then((result) => (disposed ? null : result));
-      const events: Event[] = ["resolve-open", "tab-takes", "tab-starts", "tab-fails", "cancel", "dispose", "ended-elsewhere", "tick", "tick"];
-      for (let i = events.length - 1; i > 0; i -= 1) { const j = Math.floor(random() * (i + 1)); [events[i], events[j]] = [events[j], events[i]]; }
+      const events: Event[] = [
+        "resolve-open",
+        "tab-takes",
+        "tab-starts",
+        "tab-fails",
+        "cancel",
+        "dispose",
+        "ended-elsewhere",
+        "tick",
+        "tick",
+      ];
+      for (let i = events.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(random() * (i + 1));
+        [events[i], events[j]] = [events[j], events[i]];
+      }
       for (const event of events) {
         switch (event) {
-          case "resolve-open": release(); await Promise.resolve(); await Promise.resolve(); break;
-          case "tab-takes": if (!cancelled && hasTaskTerminalRequest(id)) { consumeTaskTerminal(id); taken = true; } break;
-          case "tab-starts": if (taken && !reported) { noteAttempt(id, "running", "running"); reported = true; } break;
-          case "tab-fails": if (taken && !reported && random() < 0.5) { noteAttempt(id, "failed", "claude: command not found"); reported = true; } break;
-          case "cancel": if (!taken && !cancelled && random() < 0.4) { cancelled = true; consumeTaskTerminal(id); stopWatchingAttempt(id); clearAttemptNotice(id); } break;
-          case "dispose": disposed = true; break;
-          case "ended-elsewhere": if (!taken && !cancelled && random() < 0.2) { endedElsewhere = true; pruneTaskTerminals([{ id, state: "cancelled", expires_at: 0 }], NOW); } break;
-          case "tick": h.advance(Math.floor(random() * 200_000)); break;
+          case "resolve-open":
+            release();
+            await Promise.resolve();
+            await Promise.resolve();
+            break;
+          case "tab-takes":
+            if (!cancelled && hasTaskTerminalRequest(id)) {
+              consumeTaskTerminal(id);
+              taken = true;
+            }
+            break;
+          case "tab-starts":
+            if (taken && !reported) {
+              noteAttempt(id, "running", "running");
+              reported = true;
+            }
+            break;
+          case "tab-fails":
+            if (taken && !reported && random() < 0.5) {
+              noteAttempt(id, "failed", "claude: command not found");
+              reported = true;
+            }
+            break;
+          case "cancel":
+            if (!taken && !cancelled && random() < 0.4) {
+              cancelled = true;
+              consumeTaskTerminal(id);
+              stopWatchingAttempt(id);
+              clearAttemptNotice(id);
+            }
+            break;
+          case "dispose":
+            disposed = true;
+            break;
+          case "ended-elsewhere":
+            if (!taken && !cancelled && random() < 0.2) {
+              endedElsewhere = true;
+              pruneTaskTerminals([{ id, state: "cancelled", expires_at: 0 }], NOW);
+            }
+            break;
+          case "tick":
+            h.advance(Math.floor(random() * 200_000));
+            break;
         }
       }
       release();
@@ -257,7 +396,10 @@ describe("startPreparedAttempt under random interleavings", () => {
       // Started, or shown as an error: never a start left "in progress".
       expect(["running", "failed"], where).toContain(notice?.phase);
       // The "Starting…" toast never outlives the decision.
-      expect(h.toasts.filter((t) => t.kind === "info" && !t.dismissed), where).toEqual([]);
+      expect(
+        h.toasts.filter((t) => t.kind === "info" && !t.dismissed),
+        where,
+      ).toEqual([]);
       for (const request of get(taskTerminalRequests)) consumeTaskTerminalRequest(request);
       clearAttemptNotice(id);
     }

@@ -35,14 +35,16 @@ interface Harness {
   clock: { now: number };
 }
 
-function harness(options: {
-  files?: Record<string, readonly string[]>;
-  blobs?: Record<string, LogoBlob | "refuse">;
-  listRefused?: boolean;
-  storage?: ReturnType<typeof memoryStorage>;
-  concurrency?: number;
-  clock?: { now: number };
-} = {}): Harness {
+function harness(
+  options: {
+    files?: Record<string, readonly string[]>;
+    blobs?: Record<string, LogoBlob | "refuse">;
+    listRefused?: boolean;
+    storage?: ReturnType<typeof memoryStorage>;
+    concurrency?: number;
+    clock?: { now: number };
+  } = {},
+): Harness {
   const clock = options.clock ?? { now: 1_000_000 };
   const list = vi.fn(async (repoPath: string) => {
     if (options.listRefused) throw new Error("Repository not trusted");
@@ -143,7 +145,10 @@ describe("createRepoLogoStore", () => {
   });
 
   it("calls every-read-refused unavailable rather than 'no logo'", async () => {
-    const h = harness({ files: { "/r": ["logo.png", "icon.png"] }, blobs: { "logo.png": "refuse", "icon.png": "refuse" } });
+    const h = harness({
+      files: { "/r": ["logo.png", "icon.png"] },
+      blobs: { "logo.png": "refuse", "icon.png": "refuse" },
+    });
     h.store.request(target);
     await flush();
     expect(get(h.store)[target.key].status).toBe("unavailable");
@@ -271,7 +276,10 @@ describe("createRepoLogoStore", () => {
 
 describe("browsing a repository's images", () => {
   it("lists every image from the same listing the picker reads", async () => {
-    const h = harness({ files: { "/r": ["logo.png", "tests/a.png", "main.rs"] }, blobs: { "logo.png": { base64: PNG } } });
+    const h = harness({
+      files: { "/r": ["logo.png", "tests/a.png", "main.rs"] },
+      blobs: { "logo.png": { base64: PNG } },
+    });
     await h.store.candidates(target);
     const list = await h.store.images(target);
     expect(list).toEqual({ paths: ["logo.png", "tests/a.png"], total: 2 });
@@ -290,7 +298,12 @@ describe("browsing a repository's images", () => {
 
   it("previews an image once, null for one that is not drawable, and rejects a refused read", async () => {
     const h = harness({
-      blobs: { "logo.png": { base64: PNG }, "fake.png": { base64: "AAAA" }, "huge.svg": { text: "x" }, "gone.png": "refuse" },
+      blobs: {
+        "logo.png": { base64: PNG },
+        "fake.png": { base64: "AAAA" },
+        "huge.svg": { text: "x" },
+        "gone.png": "refuse",
+      },
     });
     expect(await h.store.preview(target, "logo.png")).toMatch(/^data:image\/png;base64,/);
     expect(await h.store.preview(target, "logo.png")).toMatch(/^data:image\/png;base64,/);
@@ -350,7 +363,8 @@ describe("browsing a repository's images", () => {
   });
 
   it("bounds the thumbnails it holds by size and lets a closed browser release them", async () => {
-    const big = (n: number) => btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) + "x".repeat(n));
+    const big = (n: number) =>
+      btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a) + "x".repeat(n));
     // ~300 KiB of base64 each, so 60 of them exceed MAX_PREVIEW_CHARS.
     const blobs: Record<string, LogoBlob> = {};
     for (let i = 0; i < 60; i++) blobs[`shot${i}.png`] = { base64: big(225 * 1024) };
@@ -431,7 +445,7 @@ describe("loadRememberedLogos", () => {
   });
 
   it("reads an object-shaped or unparsable store as empty", () => {
-    expect(loadRememberedLogos(memoryStorage({ [REPO_LOGO_STORAGE_KEY]: "{\"a\":1}" })).size).toBe(0);
+    expect(loadRememberedLogos(memoryStorage({ [REPO_LOGO_STORAGE_KEY]: '{"a":1}' })).size).toBe(0);
     expect(loadRememberedLogos(memoryStorage({ [REPO_LOGO_STORAGE_KEY]: "{" })).size).toBe(0);
     expect(loadRememberedLogos(null).size).toBe(0);
   });

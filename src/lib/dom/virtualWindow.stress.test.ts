@@ -1,9 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  clampScrollTop,
-  computeWindow,
-  ensureNonEmptyWindow,
-} from "./virtualWindow";
+import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "./virtualWindow";
 import { mulberry32 } from "../__tests__/prng";
 
 /**
@@ -13,10 +9,7 @@ import { mulberry32 } from "../__tests__/prng";
  * - for a real (finite, non-negative) totalRows: end ≤ totalRows;
  * - degenerate totals fail closed with an empty window.
  */
-function expectInvariants(
-  win: { start: number; end: number },
-  totalRows: number
-): void {
+function expectInvariants(win: { start: number; end: number }, totalRows: number): void {
   expect(Number.isFinite(win.start)).toBe(true);
   expect(Number.isFinite(win.end)).toBe(true);
   expect(win.start).toBeGreaterThanOrEqual(0);
@@ -36,7 +29,7 @@ function expectCoverage(
   scrollTop: number,
   viewportHeight: number,
   totalRows: number,
-  rowHeight: number
+  rowHeight: number,
 ): void {
   if (!(viewportHeight > 0 && Number.isFinite(viewportHeight))) return;
   if (!Number.isFinite(scrollTop)) return;
@@ -61,13 +54,7 @@ describe("computeWindow stress: exhaustive adversarial grid", () => {
         for (const scrollTop of scrolls) {
           for (const overscan of overscans) {
             for (const viewportHeight of viewports) {
-              const win = computeWindow(
-                scrollTop,
-                viewportHeight,
-                totalRows,
-                rowHeight,
-                overscan
-              );
+              const win = computeWindow(scrollTop, viewportHeight, totalRows, rowHeight, overscan);
               expectInvariants(win, totalRows);
               expectCoverage(win, scrollTop, viewportHeight, totalRows, rowHeight);
             }
@@ -128,14 +115,14 @@ function effectiveWindow(
   viewportHeight: number,
   totalRows: number,
   rowHeight: number,
-  overscan: number
+  overscan: number,
 ): { clamped: number; win: { start: number; end: number } } {
   const clamped = clampScrollTop(rawScrollTop, totalRows, rowHeight, viewportHeight);
   const win = ensureNonEmptyWindow(
     computeWindow(clamped, viewportHeight, totalRows, rowHeight, overscan),
     totalRows,
     rowHeight,
-    viewportHeight
+    viewportHeight,
   );
   return { clamped, win };
 }
@@ -151,7 +138,7 @@ function expectPostClampInvariants(
   win: { start: number; end: number },
   totalRows: number,
   rowHeight: number,
-  viewportHeight: number
+  viewportHeight: number,
 ): void {
   expect(Number.isFinite(win.start)).toBe(true);
   expect(Number.isFinite(win.end)).toBe(true);
@@ -183,8 +170,7 @@ describe("clampScrollTop stress: shrink/grow cycles under deep scrolls", () => {
     for (let i = 0; i < 2_000; i++) {
       // Whitespace-collapse style churn: half the frames collapse a huge diff
       // to a handful of rows, the rest regrow it.
-      const total =
-        rand() < 0.5 ? Math.floor(rand() * 300_000) : Math.floor(rand() * 40) + 1;
+      const total = rand() < 0.5 ? Math.floor(rand() * 300_000) : Math.floor(rand() * 40) + 1;
       const rowHeight = rowHeights[i % rowHeights.length];
       const viewportHeight = viewports[i % viewports.length];
       // Mostly deep anchors past the shrunk content, sometimes beyond 32 bits,
@@ -215,13 +201,7 @@ describe("clampScrollTop stress: shrink/grow cycles under deep scrolls", () => {
         for (const viewport of viewports) {
           for (const scroll of scrolls) {
             for (const overscan of overscans) {
-              const { clamped, win } = effectiveWindow(
-                scroll,
-                viewport,
-                total,
-                rowHeight,
-                overscan
-              );
+              const { clamped, win } = effectiveWindow(scroll, viewport, total, rowHeight, overscan);
               // The clamp itself must be a sane projection first.
               expect(Number.isFinite(clamped)).toBe(true);
               expect(clamped).toBeGreaterThanOrEqual(0);

@@ -142,18 +142,12 @@
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
   let agyCatalogState = $derived($agentModelCatalogs.agy);
-  let modelsLoading = $derived(
-    claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
-  );
+  let modelsLoading = $derived(claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading");
   let agentModelOptions = $derived.by(() => {
     const claudeModels =
-      claudeCatalogState?.status === "ready"
-        ? claudeCatalogState.catalog.models
-        : claudeCatalogState?.previous?.models;
+      claudeCatalogState?.status === "ready" ? claudeCatalogState.catalog.models : claudeCatalogState?.previous?.models;
     const agyModels =
-      agyCatalogState?.status === "ready"
-        ? agyCatalogState.catalog.models
-        : agyCatalogState?.previous?.models;
+      agyCatalogState?.status === "ready" ? agyCatalogState.catalog.models : agyCatalogState?.previous?.models;
     return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
   });
 
@@ -175,9 +169,7 @@
           ? matchedModels.length
           : 0,
   );
-  let effectiveSelectedIndex = $derived(
-    itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0,
-  );
+  let effectiveSelectedIndex = $derived(itemCount > 0 ? Math.min(selectedIndex, itemCount - 1) : 0);
 
   let lastTriggerSignature = "";
   $effect(() => {
@@ -512,10 +504,16 @@
 <div class="mavi-composer-wrap">
   <div class="mavi-lane">
     {#if pendingApprovals > 0}
-      <button class="mavi-dock gp-notice w-full text-left flex items-center gap-2.5" data-tone="warn" onclick={onReviewApproval}>
+      <button
+        class="mavi-dock gp-notice w-full text-left flex items-center gap-2.5"
+        data-tone="warn"
+        onclick={onReviewApproval}
+      >
         <ShieldAlert size={14} class="text-warn shrink-0" aria-hidden="true" />
         <span class="text-xs font-medium text-textPrimary min-w-0 flex-1">
-          {pendingApprovals === 1 ? "The agent is waiting for your answer." : `${pendingApprovals} requests are waiting for your answer.`}
+          {pendingApprovals === 1
+            ? "The agent is waiting for your answer."
+            : `${pendingApprovals} requests are waiting for your answer.`}
         </span>
         <span class="gp-chip shrink-0" data-tone="warn">Review</span>
       </button>
@@ -536,7 +534,8 @@
               </span>
               {#if qAtts.length > 0}
                 <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
-                  <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
+                  <Paperclip size={10} aria-hidden="true" />
+                  {qAtts.length}
                 </span>
               {/if}
               <button
@@ -556,7 +555,9 @@
     {#if pendingHandoff}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model
+            ? ` · ${pendingHandoff.model}`
+            : ""}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button
@@ -638,8 +639,7 @@
             syncCaret();
             fit();
             onDraft?.(text);
-          }}
-        ></textarea>
+          }}></textarea>
         <div class="flex items-center gap-1.5 pt-1">
           {#if onChangeMode}
             <MaviModePicker
@@ -717,7 +717,8 @@
             onclick={send}
             title={sendTitle}
           >
-            <ArrowUp size={12} aria-hidden="true" /> {working ? "Queue" : "Send"}
+            <ArrowUp size={12} aria-hidden="true" />
+            {working ? "Queue" : "Send"}
           </button>
         </div>
         {#if error}

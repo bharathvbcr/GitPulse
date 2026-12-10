@@ -119,11 +119,9 @@ describe("buildOutline sections", () => {
     // escapes separately yields "Ã©". A binary file has no ---/+++ pair, so
     // the `diff --git` line is the only path there is.
     const outline = outlineOf(
-      [
-        'diff --git "a/sp ace/\\303\\251.png" "b/sp ace/\\303\\251.png"',
-        "Binary files a/x and b/x differ",
-        "",
-      ].join("\n"),
+      ['diff --git "a/sp ace/\\303\\251.png" "b/sp ace/\\303\\251.png"', "Binary files a/x and b/x differ", ""].join(
+        "\n",
+      ),
     );
     expect(outline.files[0].path).toBe("sp ace/é.png");
   });
@@ -152,18 +150,16 @@ describe("buildOutline sections", () => {
 
   it("drops the timestamp git appends to a ---/+++ path after a tab", () => {
     const outline = outlineOf(
-      ["--- a/src/x.ts\t2024-01-01 10:00:00", "+++ b/src/x.ts\t2024-01-02 10:00:00", "@@ -1 +1 @@", "+a", ""].join("\n"),
+      ["--- a/src/x.ts\t2024-01-01 10:00:00", "+++ b/src/x.ts\t2024-01-02 10:00:00", "@@ -1 +1 @@", "+a", ""].join(
+        "\n",
+      ),
     );
     expect(outline.files[0].path).toBe("src/x.ts");
   });
 
   it("marks a binary section without claiming line counts", () => {
     const outline = outlineOf(
-      [
-        "diff --git a/logo.png b/logo.png",
-        "Binary files a/logo.png and b/logo.png differ",
-        "",
-      ].join("\n"),
+      ["diff --git a/logo.png b/logo.png", "Binary files a/logo.png and b/logo.png differ", ""].join("\n"),
     );
     expect(outline.files[0].binary).toBe(true);
     expect(outline.files[0].additions).toBe(0);
@@ -237,13 +233,9 @@ describe("sectionAt / hunkAt", () => {
   it("agrees with a linear scan over a many-section diff", () => {
     const many = parseUnifiedDiff(
       Array.from({ length: 60 }, (_, i) =>
-        [
-          `diff --git a/f${i}.ts b/f${i}.ts`,
-          `--- a/f${i}.ts`,
-          `+++ b/f${i}.ts`,
-          "@@ -1 +1 @@",
-          `+line ${i}`,
-        ].join("\n"),
+        [`diff --git a/f${i}.ts b/f${i}.ts`, `--- a/f${i}.ts`, `+++ b/f${i}.ts`, "@@ -1 +1 @@", `+line ${i}`].join(
+          "\n",
+        ),
       ).join("\n") + "\n",
     );
     const wide = buildOutline(many);

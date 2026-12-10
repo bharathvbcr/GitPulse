@@ -32,9 +32,7 @@ export const MAX_AGENT_CWD_READS = 64;
  * the same list, so a caller keyed on it does not re-read every directory
  * whenever a terminal retitles itself.
  */
-export function agentCwdTargets(
-  records: readonly { sessionId?: string | null; label: string }[],
-): string[] {
+export function agentCwdTargets(records: readonly { sessionId?: string | null; label: string }[]): string[] {
   const agents = new Set<string>();
   const shells = new Set<string>();
   for (const record of records) {

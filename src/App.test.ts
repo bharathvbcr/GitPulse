@@ -26,7 +26,10 @@ function importedBindings(script: string): Set<string> {
     for (const spec of match[1].split(",")) {
       const trimmed = spec.trim();
       if (!trimmed || trimmed.startsWith("type ")) continue;
-      const local = trimmed.split(/\s+as\s+/).at(-1)?.trim();
+      const local = trimmed
+        .split(/\s+as\s+/)
+        .at(-1)
+        ?.trim();
       if (local) names.add(local);
     }
   }
@@ -66,21 +69,16 @@ describe("App view code splitting", () => {
   const { script, template } = scriptAndTemplate(source);
 
   it.each(DEFERRED_VIEWS)("loads %s lazily rather than at startup", (view) => {
-    expect(
-      script,
-      `${view} is statically imported, which puts it back in the entry chunk`,
-    ).not.toMatch(new RegExp(`import\\s+${view}\\s+from`));
-    expect(script, `${view} has no dynamic loader`).toContain(
-      `const load${view} = () => import(`,
+    expect(script, `${view} is statically imported, which puts it back in the entry chunk`).not.toMatch(
+      new RegExp(`import\\s+${view}\\s+from`),
     );
+    expect(script, `${view} has no dynamic loader`).toContain(`const load${view} = () => import(`);
     // Used in the template, not necessarily as `load={…}` on a LazyView:
     // a loader may be handed to a view that owns the section it belongs to
     // (History takes the reflog's, for Graph's HEAD-moves list). What must never happen is a loader that
     // is declared and then reaches nothing, which is a chunk nobody loads.
     // A lazy view's own loaders travel in its LazyView `props={{ … }}`.
-    expect(template, `load${view} is declared but never rendered`).toMatch(
-      new RegExp(`(=\\{|:\\s*)load${view}\\b`),
-    );
+    expect(template, `load${view} is declared but never rendered`).toMatch(new RegExp(`(=\\{|:\\s*)load${view}\\b`));
   });
 
   /**
@@ -143,16 +141,11 @@ describe("App overlay code splitting", () => {
   const { script, template } = scriptAndTemplate(source);
 
   it.each(DEFERRED_OVERLAYS)("loads %s lazily rather than at startup", (overlay) => {
-    expect(
-      script,
-      `${overlay} is statically imported, which puts it back in the entry chunk`,
-    ).not.toMatch(new RegExp(`import\\s+${overlay}\\s+from`));
-    expect(script, `${overlay} has no dynamic loader`).toContain(
-      `const load${overlay} = () => import(`,
+    expect(script, `${overlay} is statically imported, which puts it back in the entry chunk`).not.toMatch(
+      new RegExp(`import\\s+${overlay}\\s+from`),
     );
-    expect(template, `load${overlay} is declared but never rendered`).toMatch(
-      new RegExp(`load=\\{load${overlay}\\}`),
-    );
+    expect(script, `${overlay} has no dynamic loader`).toContain(`const load${overlay} = () => import(`);
+    expect(template, `load${overlay} is declared but never rendered`).toMatch(new RegExp(`load=\\{load${overlay}\\}`));
   });
 
   it("keeps each overlay mounted once opened so its exit transition can play", () => {
@@ -229,10 +222,7 @@ describe("App overlay wiring", () => {
     // The field filters commits only on Graph; elsewhere it finds or runs the
     // palette. Switching the view alone left History's Diff section showing,
     // where the menu item focused a find instead of the commit filter.
-    const fn = source.slice(
-      source.indexOf("async function focusCommitSearch"),
-      source.indexOf("onMount(() => {"),
-    );
+    const fn = source.slice(source.indexOf("async function focusCommitSearch"), source.indexOf("onMount(() => {"));
     expect(fn).toContain("tabForCommitSearch");
     expect(fn).toContain("repoStore.setActiveTab(target, COMMIT_FILTER_SECTION)");
     expect(fn).toContain("focusPageSearch()");
@@ -267,8 +257,7 @@ describe("App overlay wiring", () => {
     const diagIdx = source.indexOf("load={loadDiagnosticsModal}");
     expect(promptIdx).toBeGreaterThan(-1);
     expect(diagIdx).toBeGreaterThan(-1);
-    const between =
-      promptIdx < diagIdx ? source.slice(promptIdx, diagIdx) : source.slice(diagIdx, promptIdx);
+    const between = promptIdx < diagIdx ? source.slice(promptIdx, diagIdx) : source.slice(diagIdx, promptIdx);
     expect(between).toContain("</svelte:boundary>");
   });
 
@@ -305,7 +294,7 @@ describe("App overlay wiring", () => {
     expect(managed).toBeGreaterThan(-1);
     expect(managed).toBeLessThan(body.indexOf("decideQuitTerminals({"));
     expect(body).toContain("listRuns: listAllLiveRuns");
-    expect(body).toMatch(/if \(managedRuns\.cancelled\) \{ cancelNativeExitRequest\(\); return; \}/);
+    expect(body).toMatch(/if \(managedRuns\.cancelled\) \{\s*cancelNativeExitRequest\(\);\s*return;\s*\}/);
     expect(source).toContain('import { listAllLiveRuns } from "./lib/workbench/client"');
   });
 
@@ -320,7 +309,7 @@ describe("App overlay wiring", () => {
     expect(body).toContain("if (exitRequestPending) return;");
     expect(cancelled.length).toBe(returns.length - 1);
     expect(cancelled.length).toBeGreaterThanOrEqual(5);
-    expect(body).toContain("cancelNativeExitRequest();\n      diagnostics.error(\"desktop:exit\"");
+    expect(body).toContain('cancelNativeExitRequest();\n      diagnostics.error("desktop:exit"');
 
     // The acknowledgement goes out before the confirmation can await anything.
     const listener = source.slice(source.indexOf('listen<void>("gitpulse-exit-requested"'));
@@ -374,13 +363,10 @@ describe("App overlay wiring", () => {
     expect(start).toBeGreaterThan(-1);
     const effect = script.slice(start, start + 400);
     expect(effect).toContain("untrack(() => {");
-    expect(effect.indexOf("untrack(() => {")).toBeLessThan(
-      effect.indexOf("harnessStore.activateRepository"),
-    );
+    expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("harnessStore.activateRepository"));
     expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("harnessStore.catchUp"));
   });
 });
-
 
 describe("App chrome preferences", () => {
   it("has one Open entry point, on the tab strip, with Clone wired beside it", () => {
@@ -429,19 +415,18 @@ describe("App chrome preferences", () => {
     // Tasks, Open, Recents and the app-wide keydown listener.
     const idx = source.indexOf("<RepoTabBar");
     expect(idx).toBeGreaterThan(-1);
-    expect(source).toContain("<RepoTabBar onOpen={() => void repoStore.pickAndOpenRepo()} onClone={openCloneDialog} />");
+    expect(source).toContain(
+      "<RepoTabBar onOpen={() => void repoStore.pickAndOpenRepo()} onClone={openCloneDialog} />",
+    );
     expect(source.slice(Math.max(0, idx - 160), idx)).not.toContain("autoHideRepoTabs");
   });
 
   it("gates the diagnostics button on the shared rule, not an inline error count", () => {
     // showsDiagnosticsButton keys off every recorded entry, so choosing
     // "when recorded" cannot bury warnings the error badge never counted.
-    expect(source).toContain(
-      "showsDiagnosticsButton($interfaceStore.diagnosticsButton, $diagnostics.length)",
-    );
+    expect(source).toContain("showsDiagnosticsButton($interfaceStore.diagnosticsButton, $diagnostics.length)");
   });
 });
-
 
 describe("App display preferences", () => {
   /**
@@ -519,9 +504,9 @@ describe("the two header rows", () => {
   it("keeps only the compact Manvi chip in the title bar, and only where the status bar is not showing it", () => {
     const row = source.slice(source.indexOf('class="gp-titlebar-actions'), source.indexOf("</header>"));
     expect(row).toContain('<HarnessBadge variant="compact" />');
-    expect(row).not.toContain('<HarnessBadge />');
+    expect(row).not.toContain("<HarnessBadge />");
     // One signal: the status bar says whether it is on screen, the surface says whether it is visible.
-    expect(source).toContain('bind:shown={statusBarShown}');
+    expect(source).toContain("bind:shown={statusBarShown}");
     expect(source).toMatch(
       /manviInStatusBar = \$derived\(\$interfaceStore\.globalSurface === "repository" && statusBarShown\)/,
     );
@@ -567,7 +552,10 @@ describe("title-bar overflow", () => {
   });
 
   it("refuses the tab-changing native menu items while a prompt is open", () => {
-    const gate = source.slice(source.indexOf("canDispatch: (event) =>"), source.indexOf("open: () => void repoStore.pickAndOpenRepo()"));
+    const gate = source.slice(
+      source.indexOf("canDispatch: (event) =>"),
+      source.indexOf("open: () => void repoStore.pickAndOpenRepo()"),
+    );
     expect(gate).toContain("!exitRequestPending");
     expect(gate).toContain("!(isPromptOpen() && blockedWhilePrompting(event.id))");
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));

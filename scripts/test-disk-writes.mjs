@@ -69,9 +69,7 @@ export function parseReport(text) {
  * @param {Map<string, number>} bytesByTest @param {number} budgetBytes
  */
 export function overBudget(bytesByTest, budgetBytes) {
-  return [...bytesByTest]
-    .filter(([, bytes]) => bytes > budgetBytes)
-    .sort((a, b) => b[1] - a[1]);
+  return [...bytesByTest].filter(([, bytes]) => bytes > budgetBytes).sort((a, b) => b[1] - a[1]);
 }
 
 /** @param {string[]} argv */
@@ -88,7 +86,11 @@ function parseArgs(argv) {
     i += 1;
   }
   /** @type {[string, number][]} */
-  const counts = [["--budget-mib", options.budgetMib], ["--jobs", options.jobs], ["--top", options.top]];
+  const counts = [
+    ["--budget-mib", options.budgetMib],
+    ["--jobs", options.jobs],
+    ["--top", options.top],
+  ];
   for (const [name, number] of counts) {
     if (!Number.isInteger(number) || number < 1) throw new Error(`${name} needs a positive integer`);
   }
@@ -105,7 +107,12 @@ function libTestBinary() {
   for (const line of build.stdout.split("\n")) {
     if (!line.startsWith("{")) continue;
     const message = JSON.parse(line);
-    if (message.reason === "compiler-artifact" && message.profile?.test && message.target?.name === "waylode_lib" && message.executable) {
+    if (
+      message.reason === "compiler-artifact" &&
+      message.profile?.test &&
+      message.target?.name === "waylode_lib" &&
+      message.executable
+    ) {
       return message.executable;
     }
   }
@@ -184,10 +191,18 @@ async function main() {
   }
   if (unmeasured.length > 0 || unreadable.length > 0) {
     ok = false;
-    console.error(`\n${unmeasured.length} test(s) produced no measurement and ${unreadable.length} report line(s) were unreadable; an unmeasured test is not a test within budget.`);
+    console.error(
+      `\n${unmeasured.length} test(s) produced no measurement and ${unreadable.length} report line(s) were unreadable; an unmeasured test is not a test within budget.`,
+    );
     for (const test of unmeasured.slice(0, 20)) console.error(`  unmeasured: ${test}`);
   }
-  if (failed.length > 0) console.error(`\n${failed.length} test(s) failed when run alone (not a budget finding): ${failed.slice(0, 10).map((f) => f.test).join(", ")}`);
+  if (failed.length > 0)
+    console.error(
+      `\n${failed.length} test(s) failed when run alone (not a budget finding): ${failed
+        .slice(0, 10)
+        .map((f) => f.test)
+        .join(", ")}`,
+    );
   process.exit(ok ? 0 : 1);
 }
 

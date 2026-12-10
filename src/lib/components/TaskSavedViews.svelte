@@ -16,10 +16,22 @@
   import { portal } from "../dom/portal";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { LAYERS } from "../ui/layers";
-  import { MAX_VIEW_NAME, boardPrefs, sameSnapshot, type SavedTaskView, type TaskViewSnapshot } from "../ui/taskBoardViews";
+  import {
+    MAX_VIEW_NAME,
+    boardPrefs,
+    sameSnapshot,
+    type SavedTaskView,
+    type TaskViewSnapshot,
+  } from "../ui/taskBoardViews";
   import { newID } from "../workbench/client";
 
-  let { disabled = false, board, boardName, current, onApply }: {
+  let {
+    disabled = false,
+    board,
+    boardName,
+    current,
+    onApply,
+  }: {
     disabled?: boolean;
     board: string;
     boardName: string;
@@ -36,7 +48,12 @@
   const views = $derived(boardPrefs($interfaceStore.taskBoards, board).views);
   const showing = $derived(views.find((view) => sameSnapshot(view, current)) ?? null);
   // A different board's draft name and message must not carry over.
-  $effect(() => { board; name = ""; message = ""; failed = false; });
+  $effect(() => {
+    board;
+    name = "";
+    message = "";
+    failed = false;
+  });
 
   let toggleEl: HTMLButtonElement | undefined = $state();
 
@@ -61,7 +78,10 @@
     event.preventDefault();
     const result = interfaceStore.saveTaskView(board, name, current, newID);
     failed = !result.ok;
-    if (!result.ok) { message = result.reason; return; }
+    if (!result.ok) {
+      message = result.reason;
+      return;
+    }
     message = result.replaced ? `Updated “${result.view.name}”.` : `Saved “${result.view.name}”.`;
     name = "";
   }
@@ -86,7 +106,9 @@
     aria-expanded={open}
     aria-haspopup="true"
     {disabled}
-    onclick={() => { open = !open; }}
+    onclick={() => {
+      open = !open;
+    }}
     title={`Saved views for ${boardName}`}
   >
     <Bookmark size={12} />
@@ -95,7 +117,8 @@
   {#if open}
     <div
       use:portal={"body"}
-      use:popover={dismissal} out:popoverExit
+      use:popover={dismissal}
+      out:popoverExit
       data-task-saved-views
       class="panel fixed gp-menu gp-pop p-2 w-64 flex flex-col gap-1"
       style="z-index: {LAYERS.MENU}"
@@ -107,12 +130,23 @@
       {#if views.length === 0}<p class="note">None yet. Arrange the board, then save it here by name.</p>{/if}
       {#each views as view (view.id)}
         <div class="view-row" data-task-view={view.id}>
-          <button type="button" class="apply" aria-pressed={showing?.id === view.id} onclick={() => apply(view)}>{view.name}</button>
-          <button type="button" class="gp-icon-btn" aria-label={`Delete view ${view.name}`} onclick={() => remove(view)}><X size={11} /></button>
+          <button type="button" class="apply" aria-pressed={showing?.id === view.id} onclick={() => apply(view)}
+            >{view.name}</button
+          >
+          <button type="button" class="gp-icon-btn" aria-label={`Delete view ${view.name}`} onclick={() => remove(view)}
+            ><X size={11} /></button
+          >
         </div>
       {/each}
       <form class="save" onsubmit={save}>
-        <input class="gp-field" data-size="sm" aria-label="View name" placeholder="Name this view" maxlength={MAX_VIEW_NAME} bind:value={name} />
+        <input
+          class="gp-field"
+          data-size="sm"
+          aria-label="View name"
+          placeholder="Name this view"
+          maxlength={MAX_VIEW_NAME}
+          bind:value={name}
+        />
         <button type="submit" class="gp-btn">Save</button>
       </form>
       <p class="note" role="status" class:failed>{message}</p>
@@ -121,14 +155,56 @@
 </div>
 
 <style>
-  .panel{max-height:min(70vh,32rem);overflow:hidden auto}
-  .view-row{display:flex;align-items:center;gap:4px}
-  .apply{flex:1;min-width:0;text-align:left;padding:4px 6px;border-radius:var(--gp-r-sm);font-size:var(--text-meta);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .apply:hover{background:rgb(var(--c-surface-hover) / 0.7)}
-  .apply[aria-pressed="true"]{color:rgb(var(--c-accent));font-weight:600}
-  .apply:focus-visible{outline:2px solid rgb(var(--c-accent));outline-offset:-1px}
-  .save{display:flex;gap:4px;padding-top:6px}
-  .save input{flex:1;min-width:0;font-size:var(--text-meta)}
-  .note{margin:0;padding:0 6px;font-size:var(--text-micro);line-height:1.35;color:rgb(var(--c-text-muted));min-height:0}
-  .note.failed{color:rgb(var(--c-danger))}
+  .panel {
+    max-height: min(70vh, 32rem);
+    overflow: hidden auto;
+  }
+  .view-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .apply {
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+    padding: 4px 6px;
+    border-radius: var(--gp-r-sm);
+    font-size: var(--text-meta);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .apply:hover {
+    background: rgb(var(--c-surface-hover) / 0.7);
+  }
+  .apply[aria-pressed="true"] {
+    color: rgb(var(--c-accent));
+    font-weight: 600;
+  }
+  .apply:focus-visible {
+    outline: 2px solid rgb(var(--c-accent));
+    outline-offset: -1px;
+  }
+  .save {
+    display: flex;
+    gap: 4px;
+    padding-top: 6px;
+  }
+  .save input {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--text-meta);
+  }
+  .note {
+    margin: 0;
+    padding: 0 6px;
+    font-size: var(--text-micro);
+    line-height: 1.35;
+    color: rgb(var(--c-text-muted));
+    min-height: 0;
+  }
+  .note.failed {
+    color: rgb(var(--c-danger));
+  }
 </style>

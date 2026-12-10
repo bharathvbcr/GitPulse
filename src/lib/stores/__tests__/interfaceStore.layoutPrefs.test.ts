@@ -181,7 +181,10 @@ describe("interfaceStore across windows", () => {
       Object.defineProperty(globalThis, "window", {
         value: {
           localStorage: storage,
-          addEventListener: (type: string, handler: (event: { key: string | null; newValue: string | null }) => void) => {
+          addEventListener: (
+            type: string,
+            handler: (event: { key: string | null; newValue: string | null }) => void,
+          ) => {
             listeners.set(type, handler);
           },
         },

@@ -67,10 +67,7 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
-export async function listTurnCheckpoints(
-  repoPath: string,
-  limit = 50,
-): Promise<TurnCheckpointList> {
+export async function listTurnCheckpoints(repoPath: string, limit = 50): Promise<TurnCheckpointList> {
   return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", { repoPath, limit });
 }
 
@@ -116,18 +113,14 @@ export function formatOmissionSummary(omissions: Omissions): string[] {
   } else {
     const skippedUntracked = Math.max(0, omissions.untracked_found - omissions.untracked_admitted);
     if (skippedUntracked > 0) {
-      notes.push(
-        `${skippedUntracked} untracked file${skippedUntracked === 1 ? "" : "s"} skipped by cap`,
-      );
+      notes.push(`${skippedUntracked} untracked file${skippedUntracked === 1 ? "" : "s"} skipped by cap`);
     }
   }
   if (omissions.env_files > 0) {
     notes.push(`${omissions.env_files} .env file${omissions.env_files === 1 ? "" : "s"} excluded`);
   }
   if (omissions.secret_flagged > 0) {
-    notes.push(
-      `${omissions.secret_flagged} secret-flagged file${omissions.secret_flagged === 1 ? "" : "s"} excluded`,
-    );
+    notes.push(`${omissions.secret_flagged} secret-flagged file${omissions.secret_flagged === 1 ? "" : "s"} excluded`);
   }
   if (omissions.unreadable_or_special > 0) {
     notes.push(
@@ -155,15 +148,13 @@ export function filterTurnCheckpoints(
   const needle = query.trim().toLowerCase();
   if (!needle) return [...entries];
   return entries.filter((entry) =>
-    [entry.label, entry.branch ?? "", entry.session_id ?? "", entry.id, entry.event ?? "", entry.commit]
-      .some((field) => field.toLowerCase().includes(needle)),
+    [entry.label, entry.branch ?? "", entry.session_id ?? "", entry.id, entry.event ?? "", entry.commit].some((field) =>
+      field.toLowerCase().includes(needle),
+    ),
   );
 }
 
-export function formatRelativeTurnTime(
-  epochSeconds: number,
-  nowSeconds = Math.floor(Date.now() / 1000),
-): string {
+export function formatRelativeTurnTime(epochSeconds: number, nowSeconds = Math.floor(Date.now() / 1000)): string {
   if (!Number.isFinite(epochSeconds) || epochSeconds <= 0) return "";
   const delta = Math.max(0, Math.floor(nowSeconds - epochSeconds));
   if (delta < 60) return "just now";

@@ -25,7 +25,7 @@ const modal = readFileSync(join(here, "SettingsModal.svelte"), "utf8");
  * pass over `<!<!---->--` leaves a fresh `<!--` behind.
  */
 function withoutComments(text: string): string {
-  for (let previous = ""; previous !== text; ) {
+  for (let previous = ""; previous !== text;) {
     previous = text;
     text = text.replace(/<!--[\s\S]*?-->|\/\*[\s\S]*?\*\//g, "");
   }
@@ -105,7 +105,9 @@ describe("Claude settings files", () => {
     // saving leaves the box ticked, with no element to put back by hand.
     expect(sources).toContain("<Checkbox");
     expect(sources).not.toContain('type="checkbox"');
-    expect(sources).toMatch(/canonical === null\) \{[\s\S]*?error = "Claude Code needs at least one settings source\.";[\s\S]*?return;/);
+    expect(sources).toMatch(
+      /canonical === null\) \{[\s\S]*?error = "Claude Code needs at least one settings source\.";[\s\S]*?return;/,
+    );
   });
 });
 
@@ -142,7 +144,7 @@ describe("the settings pane", () => {
 
   it("offers 'the CLI's own default' as a real choice, not an empty select", () => {
     // Absence is a distinct answer from every mode, and it is the shipped one.
-    expect(panel).toContain("const INHERIT = \"\";");
+    expect(panel).toContain('const INHERIT = "";');
     expect(panel).toContain("delete next[launcher]");
     expect(panel).toContain("own default");
   });
@@ -183,9 +185,7 @@ describe("the terminal session's bypass gate", () => {
   it("sends an acknowledgement only for the mode that needs one", () => {
     // The backend refuses an acknowledgement attached to any other mode, so
     // an unconditional `true` here would fail on the next ordinary launch.
-    expect(session).toContain(
-      "acknowledged: requiresAcknowledgement(permissionMode) ? acknowledgedBypass : false,",
-    );
+    expect(session).toContain("acknowledged: requiresAcknowledgement(permissionMode) ? acknowledgedBypass : false,");
   });
 
   it("offers a way out that still opens a terminal, by narrowing rather than refusing", () => {
@@ -209,7 +209,7 @@ describe("the terminal session's bypass gate", () => {
   });
 
   it("covers the grid rather than sitting beside it, so nothing reads as started", () => {
-    expect(session).toContain('data-terminal-acknowledge');
+    expect(session).toContain("data-terminal-acknowledge");
     expect(session).toContain('role="alertdialog"');
   });
 });

@@ -110,12 +110,16 @@
       finished; quitting asks whether to stop them or leave them running.
     {/if}
     {#if backend}
-      Terminals now: {runningInHost ? "held by the terminal host (survive quit and crash)" : "held in-process (end when Waylode quits)"}.
+      Terminals now: {runningInHost
+        ? "held by the terminal host (survive quit and crash)"
+        : "held in-process (end when Waylode quits)"}.
     {/if}
   </p>
   {#if backend?.managed}
     <p
-      class="text-micro leading-snug mt-1 {backend.managed.requested && !backend.managed.hosted ? 'text-warn' : 'text-textMuted'}"
+      class="text-micro leading-snug mt-1 {backend.managed.requested && !backend.managed.hosted
+        ? 'text-warn'
+        : 'text-textMuted'}"
       data-testid="keep-managed-status"
     >
       {backend.managed.detail}
@@ -124,7 +128,9 @@
   {#if backendError}
     <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
       <AlertTriangle size={12} class="shrink-0 mt-px" />
-      <span data-testid="keep-terminals-backend-error">Couldn't read which process holds the terminals. {backendError}</span>
+      <span data-testid="keep-terminals-backend-error"
+        >Couldn't read which process holds the terminals. {backendError}</span
+      >
     </div>
   {/if}
   {#each backend?.trouble ?? [] as trouble (trouble)}

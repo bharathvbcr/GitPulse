@@ -26,7 +26,13 @@ describe("forwarding to the app log", () => {
   it("is inert where there is no backend", () => {
     const send = vi.fn(async () => undefined);
     const stop = installResizeLogForwarding({ enabled: false, send });
-    terminalResizeLog.resize({ sessionId: "x", cause: "unknown", from: null, to: { cols: 1, rows: 1 }, renderer: "dom" });
+    terminalResizeLog.resize({
+      sessionId: "x",
+      cause: "unknown",
+      from: null,
+      to: { cols: 1, rows: 1 },
+      renderer: "dom",
+    });
     stop();
     expect(send).not.toHaveBeenCalled();
   });
@@ -36,14 +42,31 @@ describe("forwarding to the app log", () => {
     try {
       const send = vi.fn(async () => undefined);
       const stop = installResizeLogForwarding({ enabled: true, send, now: () => 42 });
-      terminalResizeLog.resize({ sessionId: "s9", cause: "font", from: null, to: { cols: 100, rows: 30 }, renderer: "webgl" });
+      terminalResizeLog.resize({
+        sessionId: "s9",
+        cause: "font",
+        from: null,
+        to: { cols: 100, rows: 30 },
+        renderer: "webgl",
+      });
       await vi.advanceTimersByTimeAsync(FORWARD_FLUSH_MS + 1);
       expect(send).toHaveBeenCalledTimes(1);
       expect(send).toHaveBeenCalledWith([
-        { level: "info", source: RESIZE_LOG_SOURCE, message: expect.stringMatching(/^term@\d+ resize s9 cause=font - -> 100x30 renderer=webgl$/), at_ms: 42 },
+        {
+          level: "info",
+          source: RESIZE_LOG_SOURCE,
+          message: expect.stringMatching(/^term@\d+ resize s9 cause=font - -> 100x30 renderer=webgl$/),
+          at_ms: 42,
+        },
       ]);
       stop();
-      terminalResizeLog.resize({ sessionId: "s10", cause: "font", from: null, to: { cols: 100, rows: 30 }, renderer: "webgl" });
+      terminalResizeLog.resize({
+        sessionId: "s10",
+        cause: "font",
+        from: null,
+        to: { cols: 100, rows: 30 },
+        renderer: "webgl",
+      });
       await vi.advanceTimersByTimeAsync(FORWARD_FLUSH_MS + 1);
       expect(send).toHaveBeenCalledTimes(1);
     } finally {

@@ -24,7 +24,11 @@ describe("pane crash evidence", () => {
     let context = { view: "code", section: "map", repo: "/r/one", file: "A.md" };
     const writes: string[] = [];
     const pending: Array<() => void> = [];
-    const reporter = createPaneCrashReporter({ error: (_source, message) => writes.push(String(message)) }, () => context, (work) => pending.push(work));
+    const reporter = createPaneCrashReporter(
+      { error: (_source, message) => writes.push(String(message)) },
+      () => context,
+      (work) => pending.push(work),
+    );
     reporter.observe(context);
     const error = new Error("each_key_duplicate");
     error.stack = "Error: each_key_duplicate\n at RepoMapPanel.svelte:620";
@@ -41,16 +45,29 @@ describe("pane crash evidence", () => {
   it("bounds and redacts context, history, and hostile stacks", () => {
     const writes: string[] = [];
     const context = { view: "code", section: "map", repo: "https://user:secret@example.test/r", file: "A.md" };
-    const reporter = createPaneCrashReporter({ error: (_source, message) => writes.push(String(message)) }, () => context, (work) => work());
+    const reporter = createPaneCrashReporter(
+      { error: (_source, message) => writes.push(String(message)) },
+      () => context,
+      (work) => work(),
+    );
     for (let i = 0; i < 10_000; i++) reporter.observe({ ...context, file: `file-${i}.md` });
-    reporter.report("workspace", { message: "oops", stack: "Authorization: Bearer private-value\n" + "frame\n".repeat(10_000) + "at RepoMapPanel.svelte:620" });
+    reporter.report("workspace", {
+      message: "oops",
+      stack: "Authorization: Bearer private-value\n" + "frame\n".repeat(10_000) + "at RepoMapPanel.svelte:620",
+    });
     expect(writes[0].length).toBeLessThanOrEqual(2000);
     expect(writes[0]).not.toContain("private-value");
     expect(writes[0]).not.toContain("user:secret");
     expect(writes[0]).toContain("file-9999.md");
     expect(writes[0]).toContain("truncated");
     expect(writes[0]).toContain("RepoMapPanel.svelte:620");
-    expect(() => reporter.report("workspace", { get stack() { throw new Error("hostile"); } })).not.toThrow();
+    expect(() =>
+      reporter.report("workspace", {
+        get stack() {
+          throw new Error("hostile");
+        },
+      }),
+    ).not.toThrow();
     expect(writes[1]).toContain("stack unavailable");
   });
 

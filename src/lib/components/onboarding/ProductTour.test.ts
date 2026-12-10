@@ -15,13 +15,15 @@ const source = readFileSync(new URL("./ProductTour.svelte", import.meta.url), "u
 describe("ProductTour scroll edge", () => {
   it("scrolls the body, not the card, and fades the body's clipped edge", () => {
     expect(source).toContain('import { scrollEdgeFade } from "../../ui/scrollEdgeFade";');
-    expect(source).toMatch(/<div class="[^"]*min-h-0 overflow-y-auto scroll-py-8[^"]*" data-dialog-body use:scrollEdgeFade>/);
+    expect(source).toMatch(
+      /<div\s+class="[^"]*min-h-0 overflow-y-auto scroll-py-8[^"]*"\s+data-dialog-body\s+use:scrollEdgeFade\s*>/,
+    );
     expect(source).toMatch(/\.tour-card \{[^}]*overflow: hidden;/);
     expect(source).not.toMatch(/\.tour-card \{[^}]*overflow: auto;/);
   });
 
   it("keeps the heading on the type scale and names surfaces as proper nouns", () => {
-    expect(source).toMatch(/<h1 id="product-tour-title"[^>]*class="text-lg /);
+    expect(source).toMatch(/<h1\s+id="product-tour-title"[^>]*class="text-lg /);
     expect(source).not.toMatch(/\btext-xl\b/);
     expect(source).toContain(">Open Tasks</button>");
     expect(source).toContain(">Open Settings</button>");
@@ -34,7 +36,7 @@ describe("ProductTour scroll edge", () => {
       expect(TOUR_CHAPTERS[step].title.length).toBeGreaterThan(0);
     }
     expect(source).toContain("tour.goTo(index)");
-    expect(source).toContain('aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}');
+    expect(source).toContain("aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}");
     expect(source).toContain('aria-current={index === $tour.step ? "step" : undefined}');
     expect(source).toContain("readSystemPermissions");
     expect(source).toContain("Open System Settings");

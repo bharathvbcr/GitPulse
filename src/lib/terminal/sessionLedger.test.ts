@@ -79,9 +79,9 @@ describe("sessionLedger helpers and filtering", () => {
       caseInsensitive: true,
     });
     expect(filtered.map((o) => o.row_id)).toEqual(["row-a", "corrupt-1"]);
-    expect(filterOffersForRepo([claudeA, claudeB], "/Work/Repo-A", { caseInsensitive: false }).map((o) => o.row_id)).toEqual([
-      "row-a",
-    ]);
+    expect(
+      filterOffersForRepo([claudeA, claudeB], "/Work/Repo-A", { caseInsensitive: false }).map((o) => o.row_id),
+    ).toEqual(["row-a"]);
   });
 
   it("counts only resumable rows with a native session id as reopenable", () => {
@@ -163,12 +163,7 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
     });
 
     expect(outcome).toEqual({ reopened: true, offer, error: null });
-    expect(calls).toEqual([
-      "check:row-reopen-1",
-      "showRepositorySurface",
-      "activateTab:tab-1",
-      "setTerminalOpen:true",
-    ]);
+    expect(calls).toEqual(["check:row-reopen-1", "showRepositorySurface", "activateTab:tab-1", "setTerminalOpen:true"]);
     expect(enqueued).toEqual([
       {
         runId: "",

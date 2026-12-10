@@ -72,12 +72,7 @@
 
 <div class="mt-4 space-y-2 text-meta" data-testid="host-relief" data-state={outcome?.state ?? "loading"}>
   <h4 class="gp-label">Memory protection</h4>
-  <div
-    class="gp-notice"
-    data-tone={calm ? "ok" : "unknown"}
-    role="status"
-    data-testid="host-relief-headline"
-  >
+  <div class="gp-notice" data-tone={calm ? "ok" : "unknown"} role="status" data-testid="host-relief-headline">
     <div class="min-w-0 flex-1">{reliefHeadline(outcome)}</div>
   </div>
 
@@ -161,7 +156,8 @@
           <li class="rounded-xl border border-edge bg-surface px-3 py-2" data-testid="host-relief-ended-row">
             <div class="font-mono text-textPrimary break-all">{row.command}</div>
             <div class="text-textMuted">
-              {row.repo} · {row.agent} · ended, confirmed gone <span data-testid="host-relief-ended-since">{row.since}</span>
+              {row.repo} · {row.agent} · ended, confirmed gone
+              <span data-testid="host-relief-ended-since">{row.since}</span>
             </div>
           </li>
         {/each}
@@ -172,7 +168,8 @@
       <ul class="space-y-1.5" data-testid="host-relief-offers">
         {#each offers as row (row.key)}
           <li class="rounded-xl border border-edge bg-surface px-3 py-2" data-testid="host-relief-offer-row">
-            <div class="font-mono text-textPrimary break-all" data-testid="host-relief-offer-command">{row.command}</div>
+            <div class="font-mono text-textPrimary break-all" data-testid="host-relief-offer-command">{row.command}</div
+            >
             <div class="text-textMuted">
               <span title={row.repoPath}>{row.repo}</span>
               · {row.agent}
@@ -229,9 +226,8 @@
       </button>
       {#if requested && unverified}
         <span class="text-warn" data-testid="host-relief-requested-stale">
-          Requested, but the memory protection status couldn't be verified. If the supervisor is not running,
-          nothing will act on this and a paused process stays paused until it is resumed by hand
-          (kill -CONT with its pid).
+          Requested, but the memory protection status couldn't be verified. If the supervisor is not running, nothing
+          will act on this and a paused process stays paused until it is resumed by hand (kill -CONT with its pid).
         </span>
       {:else if requested}
         <span class="text-textMuted" data-testid="host-relief-requested">

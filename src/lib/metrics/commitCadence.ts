@@ -83,11 +83,7 @@ function isUsable(commit: CadenceCommit): boolean {
  * @param nowMs      End of the window, epoch ms. Injected so this stays pure.
  * @returns Buckets oldest-first, one per day, including days with no commits.
  */
-export function bucketCommitsByDay(
-  commits: readonly CadenceCommit[],
-  days: number,
-  nowMs: number,
-): CadenceSummary {
+export function bucketCommitsByDay(commits: readonly CadenceCommit[], days: number, nowMs: number): CadenceSummary {
   const empty: CadenceSummary = { buckets: [], total: 0, peak: 0, mean: 0, partial: true };
   if (!Number.isFinite(nowMs)) return empty;
 

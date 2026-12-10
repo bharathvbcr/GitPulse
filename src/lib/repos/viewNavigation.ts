@@ -11,9 +11,7 @@ import { sameRepo, type PathIdentityOptions } from "./paths";
 import type { ViewTab } from "./persist";
 import type { DiffPayload, RepoSession } from "./storeTypes";
 
-export type ViewSessionPatch =
-  | Partial<RepoSession>
-  | ((current: RepoSession) => Partial<RepoSession>);
+export type ViewSessionPatch = Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
 
 export interface ViewNavigationDeps {
   invoke: InvokeFn;
@@ -22,15 +20,9 @@ export interface ViewNavigationDeps {
   applyToSession(id: string, generation: number, patchOrFn: ViewSessionPatch): boolean;
   getOpenEpoch(): number;
   bumpOpenEpoch(): number;
-  openRepo(
-    rawPath: string,
-    extras?: { onReady?: (canonicalPath: string) => void },
-  ): Promise<boolean>;
+  openRepo(rawPath: string, extras?: { onReady?: (canonicalPath: string) => void }): Promise<boolean>;
   flushPersist(force?: boolean): void;
-  selectCommitById?: (
-    commitId: string,
-    opts?: { summary?: string; pin?: boolean },
-  ) => Promise<void>;
+  selectCommitById?: (commitId: string, opts?: { summary?: string; pin?: boolean }) => Promise<void>;
   setFleetOpen?: (open: boolean) => void;
   /** Feature ids turned off in Settings → Features. Defaults to the feature store. */
   disabledFeatures?: () => readonly string[];
@@ -40,15 +32,9 @@ export interface ViewNavigationDeps {
 
 /** One notice, with a way to the switch that closed the door. */
 function noticeDoorClosed(destination: string): void {
-  toastStore.action(
-    `${destination} is turned off in Settings → Features.`,
-    "Open Features settings",
-    () => {
-      window.dispatchEvent(
-        new CustomEvent("waylode:open-settings", { detail: { section: "features" } }),
-      );
-    },
-  );
+  toastStore.action(`${destination} is turned off in Settings → Features.`, "Open Features settings", () => {
+    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "features" } }));
+  });
 }
 
 /**
@@ -57,11 +43,8 @@ function noticeDoorClosed(destination: string): void {
  */
 export function createViewNavigation(deps: ViewNavigationDeps) {
   const { invoke: invokeFn, options } = deps;
-  const selectCommitById =
-    deps.selectCommitById ??
-    ((commitId, opts) => graphStore.selectCommitById(commitId, opts));
-  const setFleetOpen =
-    deps.setFleetOpen ?? ((open) => interfaceStore.setFleetOpen(open));
+  const selectCommitById = deps.selectCommitById ?? ((commitId, opts) => graphStore.selectCommitById(commitId, opts));
+  const setFleetOpen = deps.setFleetOpen ?? ((open) => interfaceStore.setFleetOpen(open));
 
   const disabledNow = deps.disabledFeatures ?? disabledFeatures;
   const refuse = deps.refuseDoor ?? noticeDoorClosed;
@@ -117,8 +100,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
 
   function selectCommitDiff(commitId: string): Promise<void> {
     return diffSelection.select({
-      read: (invoke, repoPath) =>
-        invoke<DiffPayload>("cmd_get_commit_diff", { repoPath, commitId }),
+      read: (invoke, repoPath) => invoke<DiffPayload>("cmd_get_commit_diff", { repoPath, commitId }),
       filePath: null,
       commitId,
       isStaged: false,
@@ -147,8 +129,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   function selectRangeDiff(from: string, to: string): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
-      read: (invoke, repoPath) =>
-        invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
+      read: (invoke, repoPath) => invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
       filePath: `${from}...${to}`,
       commitId: null,
       isStaged: false,
@@ -157,11 +138,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     });
   }
 
-  function selectComparison(
-    base: string,
-    target: string,
-    filePath: string | null,
-  ): Promise<void> {
+  function selectComparison(base: string, target: string, filePath: string | null): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
@@ -180,20 +157,12 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     });
   }
 
-  async function previewUncommitted(
-    repoPath?: string,
-    isStaged?: boolean,
-  ): Promise<void> {
+  async function previewUncommitted(repoPath?: string, isStaged?: boolean): Promise<void> {
     if (doorClosed("history", "diff")) return;
     const session = deps.activeSession();
     const target = repoPath ?? session?.path;
     if (!target) return;
-    if (
-      !session ||
-      !sameRepo(session.path, target, options) ||
-      session.isLoading ||
-      session.error
-    ) {
+    if (!session || !sameRepo(session.path, target, options) || session.isLoading || session.error) {
       let preview: Promise<void> | undefined;
       await deps.openRepo(target, {
         onReady: () => {
@@ -205,14 +174,9 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     }
     const file =
       session.statuses.find(
-        (status) =>
-          isStaged === undefined ||
-          (isStaged ? status.is_staged : hasUnstagedChanges(status)),
+        (status) => isStaged === undefined || (isStaged ? status.is_staged : hasUnstagedChanges(status)),
       ) ?? session.statuses[0];
-    const side =
-      isStaged === false && file && hasUnstagedChanges(file)
-        ? false
-        : (file?.is_staged ?? false);
+    const side = isStaged === false && file && hasUnstagedChanges(file) ? false : (file?.is_staged ?? false);
     deps.bumpOpenEpoch();
     diffSelection.supersede();
     deps.applyToSession(session.id, session.generation, {
@@ -255,21 +219,14 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       const session = deps.activeSession();
       if (!session) return;
       if (session.selectedIgnoreWhitespace === next) return;
-      const {
-        selectedFilePath: filePath,
-        selectedIsStaged: isStaged,
-        selectionKind,
-      } = session;
+      const { selectedFilePath: filePath, selectedIsStaged: isStaged, selectionKind } = session;
       deps.applyToSession(session.id, session.generation, {
         selectedIgnoreWhitespace: next,
       });
       if (selectionKind !== "file" || !filePath) return;
       void selectFileDiff(filePath, isStaged);
     },
-    selectHistoryCommit: (
-      commitId: string,
-      opts: { summary?: string; pin?: boolean; label?: string } = {},
-    ) => {
+    selectHistoryCommit: (commitId: string, opts: { summary?: string; pin?: boolean; label?: string } = {}) => {
       if (!commitId) return;
       historySelectionLabel.set(opts.label ? { commitId, label: opts.label } : null);
       void selectCommitById(commitId, { summary: opts.summary, pin: opts.pin });
@@ -278,10 +235,8 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     selectCommitDiff,
     selectCommitFileDiff,
     selectRangeDiff,
-    selectCompareDiff: (base: string, target: string) =>
-      selectComparison(base, target, null),
-    selectCompareFileDiff: (base: string, target: string, filePath: string) =>
-      selectComparison(base, target, filePath),
+    selectCompareDiff: (base: string, target: string) => selectComparison(base, target, null),
+    selectCompareFileDiff: (base: string, target: string, filePath: string) => selectComparison(base, target, filePath),
     setActiveTab: (tab: ViewTab, section?: string) => {
       if (doorClosed(tab, section)) return;
       deps.bumpOpenEpoch();
@@ -290,12 +245,8 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       const resolved = section ? resolveSection(tab, section) : null;
       deps.applyToSession(session.id, session.generation, {
         activeTab: tab,
-        ...(resolved
-          ? { viewSections: { ...session.viewSections, [tab]: resolved } }
-          : {}),
-        ...(tab === "history" && resolved === "graph"
-          ? { historyList: "commits" as const }
-          : {}),
+        ...(resolved ? { viewSections: { ...session.viewSections, [tab]: resolved } } : {}),
+        ...(tab === "history" && resolved === "graph" ? { historyList: "commits" as const } : {}),
       });
       deps.flushPersist();
     },

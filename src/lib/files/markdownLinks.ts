@@ -36,8 +36,7 @@ export interface MarkdownNote {
 
 const SCHEME = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 
-const REFUSED_SCHEME =
-  "Waylode opens http, https and mailto links, and files inside this repository.";
+const REFUSED_SCHEME = "Waylode opens http, https and mailto links, and files inside this repository.";
 
 /**
  * Decides what activating `href` in a rendered note may do.

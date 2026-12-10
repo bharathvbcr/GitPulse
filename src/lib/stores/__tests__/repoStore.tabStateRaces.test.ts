@@ -69,11 +69,16 @@ function harness() {
       }
       case "cmd_list_branches":
         return NAMES.map((name, i) => branch(name, i === 0)) as never;
-      case "cmd_list_tags": return { tags: [], truncated: false } as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
-      case "cmd_repo_operation": return null as never;
-      case "cmd_last_fetch_at": return null as never;
-      case "cmd_watch_repo": return path as never;
+      case "cmd_list_tags":
+        return { tags: [], truncated: false } as never;
+      case "cmd_stash_list":
+        return { entries: [], truncated: false } as never;
+      case "cmd_repo_operation":
+        return null as never;
+      case "cmd_last_fetch_at":
+        return null as never;
+      case "cmd_watch_repo":
+        return path as never;
       case "cmd_branch_stats": {
         state.statsCalls.push(path);
         if (state.holdNextStats) {
@@ -105,7 +110,8 @@ function harness() {
           compute_failures: 0,
         } as never;
       }
-      default: return undefined as never;
+      default:
+        return undefined as never;
     }
   };
   const store = createRepoStore({
@@ -113,7 +119,12 @@ function harness() {
     storage: memoryStorage(),
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
     terminals: { countFor: () => 0, hostedFor: () => 0 },
   });
   return { store, state };

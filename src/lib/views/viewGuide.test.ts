@@ -3,12 +3,7 @@ import { REGISTERED_VIEWS, sectionsFor } from "./viewRegistry";
 import { sectionForChord } from "./viewShortcuts";
 import { sectionFeatureId } from "../features/catalog";
 import { sectionOff } from "../features/clamp";
-import {
-  destinationGuide,
-  parseTipGuideKey,
-  tipGuideDescId,
-  tipGuideKey,
-} from "./viewGuide";
+import { destinationGuide, parseTipGuideKey, tipGuideDescId, tipGuideKey } from "./viewGuide";
 
 describe("destination guides", () => {
   it("resolves every registered view and section", () => {
@@ -18,9 +13,7 @@ describe("destination guides", () => {
       expect(page?.title).toBe(view.label);
       expect(page?.summary.length ?? 0).toBeGreaterThan(view.label.length);
       expect(page?.summary).not.toBe(view.label);
-      expect(page?.chips.map((chip) => chip.id)).toEqual(
-        sectionsFor(view.id).map((section) => section.id),
-      );
+      expect(page?.chips.map((chip) => chip.id)).toEqual(sectionsFor(view.id).map((section) => section.id));
       expect(page?.chips.every((chip) => !chip.active)).toBe(true);
 
       for (const section of sectionsFor(view.id)) {
@@ -29,9 +22,7 @@ describe("destination guides", () => {
         expect(lens?.title).toBe(section.label);
         expect(lens?.summary.length ?? 0).toBeGreaterThan(section.label.length);
         expect(lens?.summary).not.toBe(section.label);
-        expect(lens?.chips.some((chip) => chip.id === section.id && chip.active)).toBe(
-          true,
-        );
+        expect(lens?.chips.some((chip) => chip.id === section.id && chip.active)).toBe(true);
       }
     }
   });
@@ -104,7 +95,10 @@ describe("destination guides", () => {
           if (shortcut === null || shortcut === undefined) {
             // Only past the ninth digit is there no chord to print.
             const on = all.filter((entry) => !sectionOff(view.id, entry.id, disabled));
-            expect(on.findIndex((entry) => entry.id === section.id), `${view.id}:${section.id}`).toBeGreaterThanOrEqual(9);
+            expect(
+              on.findIndex((entry) => entry.id === section.id),
+              `${view.id}:${section.id}`,
+            ).toBeGreaterThanOrEqual(9);
             continue;
           }
           const digit = /(\d+)$/.exec(shortcut)?.[1];

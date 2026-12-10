@@ -71,7 +71,13 @@ export function whenIdle(run: () => void, delayMs: number): () => void {
   const timer = setTimeout(() => {
     if (cancelled) return;
     if (typeof requestIdleCallback === "function") {
-      idleHandle = requestIdleCallback(() => { idleHandle = null; if (!cancelled) run(); }, { timeout: PREWARM_IDLE_TIMEOUT_MS });
+      idleHandle = requestIdleCallback(
+        () => {
+          idleHandle = null;
+          if (!cancelled) run();
+        },
+        { timeout: PREWARM_IDLE_TIMEOUT_MS },
+      );
     } else {
       run();
     }
@@ -130,7 +136,11 @@ export function createPrewarmLedger(max: number = PREWARM_MAX, page: PageWarmCou
       const released: string[] = [];
       for (const [id, since] of settling) {
         const status = statusOf(id);
-        if (!exists(id) || (status !== undefined && SETTLED_STATUSES.has(status)) || now - since >= PREWARM_SETTLE_MAX_MS) {
+        if (
+          !exists(id) ||
+          (status !== undefined && SETTLED_STATUSES.has(status)) ||
+          now - since >= PREWARM_SETTLE_MAX_MS
+        ) {
           settling.delete(id);
           released.push(id);
         }

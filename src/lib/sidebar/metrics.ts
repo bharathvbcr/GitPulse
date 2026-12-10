@@ -53,11 +53,7 @@ export function branchRowHeight(density: SidebarDensity): number {
  */
 export type BranchRowLayout = "three-line" | "two-line" | "one-line";
 
-export const BRANCH_ROW_LAYOUTS: readonly BranchRowLayout[] = [
-  "three-line",
-  "two-line",
-  "one-line",
-];
+export const BRANCH_ROW_LAYOUTS: readonly BranchRowLayout[] = ["three-line", "two-line", "one-line"];
 
 export const DEFAULT_BRANCH_ROW_LAYOUT: BranchRowLayout = "three-line";
 
@@ -143,11 +139,7 @@ export type SidebarRowKind = FlatRow["kind"];
  * matching `branchRowHeight`: a row drawn too tall is ugly, a row drawn too
  * short clips its own content and desynchronises the window math.
  */
-export function sidebarRowHeight(
-  kind: SidebarRowKind,
-  density: SidebarDensity,
-  layout: BranchRowLayout
-): number {
+export function sidebarRowHeight(kind: SidebarRowKind, density: SidebarDensity, layout: BranchRowLayout): number {
   const lines = branchRowLines(layout);
   if (kind !== "branch" || lines === 1) {
     return branchRowHeight(density);

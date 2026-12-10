@@ -52,8 +52,9 @@ describe("repositoryRows", () => {
     // The filter runs over the whole catalog on every keystroke. A reader's
     // "(" must cost nothing and match nothing, not compile.
     expect(repositoryRows(catalog, [], "", null, "(").map((row) => row.id)).toEqual([]);
-    expect(repositoryRows([{ id: "r9", name: "app (old)" }], [], "", null, "(old)").map((row) => row.id))
-      .toEqual(["r9"]);
+    expect(repositoryRows([{ id: "r9", name: "app (old)" }], [], "", null, "(old)").map((row) => row.id)).toEqual([
+      "r9",
+    ]);
   });
 
   it("never hides a linked repository behind the filter, and says the row was kept", () => {
@@ -64,8 +65,11 @@ describe("repositoryRows", () => {
   });
 
   it("marks workspace members only when membership is known", () => {
-    expect(repositoryRows(catalog, [], "", ["r1"], "").filter((row) => row.member).map((row) => row.id))
-      .toEqual(["r1"]);
+    expect(
+      repositoryRows(catalog, [], "", ["r1"], "")
+        .filter((row) => row.member)
+        .map((row) => row.id),
+    ).toEqual(["r1"]);
     // `null` is "no home workspace, or membership unread" — not "member of none".
     expect(repositoryRows(catalog, [], "", null, "").some((row) => row.member)).toBe(false);
   });
@@ -97,15 +101,12 @@ describe("linkSummary", () => {
 
 describe("summary lines", () => {
   it("says a task still needs a repository rather than reporting an empty link set", () => {
-    expect(summaryLine(linkSummary(catalog, [], "", null)))
-      .toBe("No repository linked yet — a task needs one.");
+    expect(summaryLine(linkSummary(catalog, [], "", null))).toBe("No repository linked yet — a task needs one.");
   });
 
   it("never names a primary the task has not chosen", () => {
-    expect(summaryLine(linkSummary(catalog, ["r1"], "", null)))
-      .toBe("1 repository linked · no primary chosen");
-    expect(summaryLine(linkSummary(catalog, ["r1", "r3"], "r1", null)))
-      .toBe("2 repositories linked · primary Manvi");
+    expect(summaryLine(linkSummary(catalog, ["r1"], "", null))).toBe("1 repository linked · no primary chosen");
+    expect(summaryLine(linkSummary(catalog, ["r1", "r3"], "r1", null))).toBe("2 repositories linked · primary Manvi");
   });
 
   it("counts the outsiders in the workspace it names", () => {
@@ -180,7 +181,10 @@ describe("groupRows", () => {
   });
 
   it("has no workspace group when the task has no home workspace", () => {
-    expect(groupRows(repositoryRows(catalog, ["r0"], "r0", null, "")).map((group) => group.id)).toEqual(["linked", "other"]);
+    expect(groupRows(repositoryRows(catalog, ["r0"], "r0", null, "")).map((group) => group.id)).toEqual([
+      "linked",
+      "other",
+    ]);
   });
 
   it("loses no row", () => {
@@ -204,7 +208,9 @@ describe("isTaskRepositorySort", () => {
 });
 
 describe("sortNavigatorRepositories", () => {
-  const repo = (over: Partial<SortableNavigatorRepository> & Pick<SortableNavigatorRepository, "id" | "name">): SortableNavigatorRepository => ({
+  const repo = (
+    over: Partial<SortableNavigatorRepository> & Pick<SortableNavigatorRepository, "id" | "name">,
+  ): SortableNavigatorRepository => ({
     identity_key: `local:/repos/${over.id}/.git`,
     updated_at: 100,
     ...over,
@@ -328,14 +334,10 @@ describe("sortNavigatorRepositories", () => {
   });
 
   it("falls back safely to name-asc when passed an unknown sort key at runtime", () => {
-    const list = Object.freeze([
-      repo({ id: "r2", name: "Zeta" }),
-      repo({ id: "r1", name: "Alpha" }),
-    ]);
+    const list = Object.freeze([repo({ id: "r2", name: "Zeta" }), repo({ id: "r1", name: "Alpha" })]);
 
-    expect(sortNavigatorRepositories(list, "unexpected" as unknown as TaskRepositorySort).map((item) => item.id)).toEqual([
-      "r1",
-      "r2",
-    ]);
+    expect(
+      sortNavigatorRepositories(list, "unexpected" as unknown as TaskRepositorySort).map((item) => item.id),
+    ).toEqual(["r1", "r2"]);
   });
 });

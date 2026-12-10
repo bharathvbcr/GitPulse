@@ -58,7 +58,8 @@ describe("checkWallpaperFile for videos", () => {
   });
 
   it("offers every image and video type in the picker", () => {
-    for (const type of [...WALLPAPER_TYPES, ...WALLPAPER_VIDEO_TYPES]) expect(WALLPAPER_ACCEPT.split(",")).toContain(type);
+    for (const type of [...WALLPAPER_TYPES, ...WALLPAPER_VIDEO_TYPES])
+      expect(WALLPAPER_ACCEPT.split(",")).toContain(type);
   });
 });
 
@@ -71,17 +72,35 @@ describe("stored wallpaper records", () => {
 
   it("reads a still saved as bytes only with an image type", () => {
     const bytes = new ArrayBuffer(8);
-    expect(isStored({ blob: bytes, blobType: "image/jpeg", name: "new.jpg", width: 10, height: 10, savedAt: 1 })).toBe(true);
+    expect(isStored({ blob: bytes, blobType: "image/jpeg", name: "new.jpg", width: 10, height: 10, savedAt: 1 })).toBe(
+      true,
+    );
     expect(isStored({ blob: bytes, name: "new.jpg", width: 10, height: 10, savedAt: 1 })).toBe(false);
-    expect(isStored({ blob: bytes, blobType: "text/html", name: "new.jpg", width: 10, height: 10, savedAt: 1 })).toBe(false);
+    expect(isStored({ blob: bytes, blobType: "text/html", name: "new.jpg", width: 10, height: 10, savedAt: 1 })).toBe(
+      false,
+    );
   });
 
   it("reads a video record, and refuses one whose video is not bytes of a video type", () => {
     const video = new ArrayBuffer(8);
-    expect(isStored({ blob: still, name: "loop.mp4", width: 10, height: 10, savedAt: 1, video, videoType: "video/mp4" })).toBe(true);
-    expect(isStored({ blob: still, name: "loop.mp4", width: 10, height: 10, savedAt: 1, video, videoType: "text/html" })).toBe(false);
+    expect(
+      isStored({ blob: still, name: "loop.mp4", width: 10, height: 10, savedAt: 1, video, videoType: "video/mp4" }),
+    ).toBe(true);
+    expect(
+      isStored({ blob: still, name: "loop.mp4", width: 10, height: 10, savedAt: 1, video, videoType: "text/html" }),
+    ).toBe(false);
     expect(isStored({ blob: still, name: "loop.mp4", width: 10, height: 10, savedAt: 1, video })).toBe(false);
-    expect(isStored({ blob: still, name: "loop.mp4", width: 10, height: 10, savedAt: 1, video: "blob:x", videoType: "video/mp4" })).toBe(false);
+    expect(
+      isStored({
+        blob: still,
+        name: "loop.mp4",
+        width: 10,
+        height: 10,
+        savedAt: 1,
+        video: "blob:x",
+        videoType: "video/mp4",
+      }),
+    ).toBe(false);
     expect(isStored({ name: "no still", width: 10, height: 10 })).toBe(false);
   });
 });

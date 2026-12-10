@@ -93,7 +93,12 @@ describe("aiReadiness", () => {
       ai: ai(localManvi(), { ready: false, detail: "No local model server answered." }),
       claudeCredential: credential(null),
     });
-    expect(down).toMatchObject({ ready: false, target: "local", via: "manvi", reason: "No local model server answered." });
+    expect(down).toMatchObject({
+      ready: false,
+      target: "local",
+      via: "manvi",
+      reason: "No local model server answered.",
+    });
   });
 
   it("a mode GitPulse cannot use is not ready and never borrows local readiness", () => {
@@ -129,7 +134,8 @@ describe("aiReadiness", () => {
   });
 
   it("names the destination for tooltips", () => {
-    const named = (s: ManviStatus, cred = credential({})) => describeAiTarget(deriveAiReadiness({ ai: ai(s), claudeCredential: cred }));
+    const named = (s: ManviStatus, cred = credential({})) =>
+      describeAiTarget(deriveAiReadiness({ ai: ai(s), claudeCredential: cred }));
     expect(named(manvi())).toBe("claude-sonnet-5-5 (Claude API, via Manvi)");
     expect(named(localManvi())).toBe("qwen3 (local model, via Manvi)");
     expect(named(unreadable("needs_update"))).toBe("the local model");

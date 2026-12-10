@@ -9,13 +9,15 @@ import {
 
 describe("resolveFilePaneLayout", () => {
   it("keeps a usable editor at 900px instead of mounting both fixed rails", () => {
-    expect(resolveFilePaneLayout({
-      containerWidth: 900,
-      explorerRequested: true,
-      dashboardRequested: true,
-      preferredPane: "explorer",
-      compactPane: null,
-    })).toEqual({
+    expect(
+      resolveFilePaneLayout({
+        containerWidth: 900,
+        explorerRequested: true,
+        dashboardRequested: true,
+        preferredPane: "explorer",
+        compactPane: null,
+      }),
+    ).toEqual({
       mode: "single",
       explorerVisible: true,
       dashboardVisible: false,
@@ -24,7 +26,8 @@ describe("resolveFilePaneLayout", () => {
   });
 
   it("shows both requested rails only when their widths leave the editor minimum", () => {
-    const exactWideWidth = FILE_EXPLORER_WIDTH + FILE_DASHBOARD_WIDTH + 2 * FILE_SIDE_CARD_GUTTERS + FILE_EDITOR_MIN_WIDTH;
+    const exactWideWidth =
+      FILE_EXPLORER_WIDTH + FILE_DASHBOARD_WIDTH + 2 * FILE_SIDE_CARD_GUTTERS + FILE_EDITOR_MIN_WIDTH;
     const input = {
       explorerRequested: true,
       dashboardRequested: true,
@@ -55,13 +58,15 @@ describe("resolveFilePaneLayout", () => {
     expect(layout.mode).toBe("single");
     expect(layout.dashboardVisible).toBe(false);
     // One card at its bare width would leave the editor 12px short as well.
-    expect(resolveFilePaneLayout({
-      containerWidth: FILE_EXPLORER_WIDTH + FILE_EDITOR_MIN_WIDTH,
-      explorerRequested: true,
-      dashboardRequested: false,
-      preferredPane: "explorer",
-      compactPane: null,
-    }).explorerVisible).toBe(false);
+    expect(
+      resolveFilePaneLayout({
+        containerWidth: FILE_EXPLORER_WIDTH + FILE_EDITOR_MIN_WIDTH,
+        explorerRequested: true,
+        dashboardRequested: false,
+        preferredPane: "explorer",
+        compactPane: null,
+      }).explorerVisible,
+    ).toBe(false);
   });
 
   it("honors the requested single-pane priority when either rail can fit", () => {
@@ -90,13 +95,15 @@ describe("resolveFilePaneLayout", () => {
   });
 
   it("lets an explicitly selected wider pane replace the editor when only the narrower rail fits", () => {
-    expect(resolveFilePaneLayout({
-      containerWidth: FILE_EXPLORER_WIDTH + FILE_SIDE_CARD_GUTTERS + FILE_EDITOR_MIN_WIDTH,
-      explorerRequested: true,
-      dashboardRequested: true,
-      preferredPane: "dashboard",
-      compactPane: "dashboard",
-    })).toEqual({
+    expect(
+      resolveFilePaneLayout({
+        containerWidth: FILE_EXPLORER_WIDTH + FILE_SIDE_CARD_GUTTERS + FILE_EDITOR_MIN_WIDTH,
+        explorerRequested: true,
+        dashboardRequested: true,
+        preferredPane: "dashboard",
+        compactPane: "dashboard",
+      }),
+    ).toEqual({
       mode: "compact",
       explorerVisible: false,
       dashboardVisible: true,
@@ -134,13 +141,15 @@ describe("resolveFilePaneLayout", () => {
   });
 
   it("never reveals a compact pane whose persisted preference is closed", () => {
-    expect(resolveFilePaneLayout({
-      containerWidth: 500,
-      explorerRequested: false,
-      dashboardRequested: true,
-      preferredPane: "dashboard",
-      compactPane: "explorer",
-    })).toEqual({
+    expect(
+      resolveFilePaneLayout({
+        containerWidth: 500,
+        explorerRequested: false,
+        dashboardRequested: true,
+        preferredPane: "dashboard",
+        compactPane: "explorer",
+      }),
+    ).toEqual({
       mode: "compact",
       explorerVisible: false,
       dashboardVisible: false,
@@ -150,13 +159,15 @@ describe("resolveFilePaneLayout", () => {
 
   it("fails safely to an editor-only layout before a finite width is measured", () => {
     for (const containerWidth of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
-      expect(resolveFilePaneLayout({
-        containerWidth,
-        explorerRequested: true,
-        dashboardRequested: true,
-        preferredPane: "explorer",
-        compactPane: "explorer",
-      })).toEqual({
+      expect(
+        resolveFilePaneLayout({
+          containerWidth,
+          explorerRequested: true,
+          dashboardRequested: true,
+          preferredPane: "explorer",
+          compactPane: "explorer",
+        }),
+      ).toEqual({
         mode: "unmeasured",
         explorerVisible: false,
         dashboardVisible: false,

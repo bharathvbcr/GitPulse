@@ -9,11 +9,7 @@ import {
   type HideName,
 } from "./catalog";
 import type { ViewTab } from "../repos/persist";
-import {
-  defaultSectionFor,
-  REGISTERED_VIEWS,
-  resolveSection,
-} from "../views/viewRegistry";
+import { defaultSectionFor, REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
 
 /** The reason every door gives for a feature that is off. */
 export const DISABLED_REASON = "Turned off in Settings → Features";
@@ -62,11 +58,7 @@ export function sectionOff(view: ViewTab, section: string, disabled: readonly st
 }
 
 /** True when the section is unreachable: its view is off, or the section is. */
-export function sectionDisabled(
-  view: ViewTab,
-  section: string,
-  disabled: readonly string[],
-): boolean {
+export function sectionDisabled(view: ViewTab, section: string, disabled: readonly string[]): boolean {
   return viewDisabled(view, disabled) || sectionOff(view, section, disabled);
 }
 
@@ -78,20 +70,14 @@ export function enabledViews(disabled: readonly string[]): ViewTab[] {
 /** The sections of `view` still on, in registry order. */
 export function enabledSectionIds(view: ViewTab, disabled: readonly string[]): string[] {
   const entry = REGISTERED_VIEWS.find((candidate) => candidate.id === view);
-  return (entry?.sections ?? [])
-    .map((section) => section.id)
-    .filter((id) => !sectionOff(view, id, disabled));
+  return (entry?.sections ?? []).map((section) => section.id).filter((id) => !sectionOff(view, id, disabled));
 }
 
 /**
  * A remembered section, moved to the view's landing section when it is off.
  * Null for a view that has no sections.
  */
-export function clampSection(
-  view: ViewTab,
-  section: unknown,
-  disabled: readonly string[],
-): string | null {
+export function clampSection(view: ViewTab, section: unknown, disabled: readonly string[]): string | null {
   const resolved = resolveSection(view, section);
   if (resolved === null) return null;
   return sectionOff(view, resolved, disabled) ? defaultSectionFor(view) : resolved;
@@ -143,11 +129,7 @@ export function clampSession(
 }
 
 /** `disabled` with `id` turned on or off; pinned ids are never added. */
-export function withFeatureState(
-  disabled: readonly string[],
-  id: string,
-  on: boolean,
-): string[] {
+export function withFeatureState(disabled: readonly string[], id: string, on: boolean): string[] {
   const rest = disabled.filter((entry) => entry !== id);
   return on || isPinned(id) ? rest : [...rest, id];
 }
@@ -160,10 +142,7 @@ export function withFeatureState(
  * their view without a list that can drift. The global surfaces and the dock
  * toggle are the only ids named here, because they belong to no view.
  */
-export function featureReasonForItem(
-  itemId: string,
-  disabled: readonly string[],
-): string | undefined {
+export function featureReasonForItem(itemId: string, disabled: readonly string[]): string | undefined {
   if (disabled.length === 0) return undefined;
   const surface = SURFACE_ITEMS[itemId];
   if (surface !== undefined) return surfaceDisabled(surface, disabled) ? DISABLED_REASON : undefined;
@@ -180,9 +159,10 @@ export function featureReasonForItem(
  * A projected state with its view fields clamped; the same object when nothing
  * is turned off for it. The session behind it is never touched.
  */
-export function applyFeatureClamp<
-  T extends { activeTab: ViewTab; viewSections: Readonly<Record<string, string>> },
->(state: T, disabled: readonly string[]): T {
+export function applyFeatureClamp<T extends { activeTab: ViewTab; viewSections: Readonly<Record<string, string>> }>(
+  state: T,
+  disabled: readonly string[],
+): T {
   const clamped = clampSession(state.activeTab, state.viewSections, disabled);
   if (clamped.activeTab === state.activeTab && clamped.viewSections === state.viewSections) {
     return state;

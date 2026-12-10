@@ -9,7 +9,15 @@ const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "IssueTaskActions.svelte"), "utf8");
 const panel = readFileSync(join(here, "GitHubPanel.svelte"), "utf8");
 
-const issue = { number: 7, title: "Crash on open", state: "OPEN", url: "https://example.invalid/7", labels: ["bug"], updated_at: "", author: "a" };
+const issue = {
+  number: 7,
+  title: "Crash on open",
+  state: "OPEN",
+  url: "https://example.invalid/7",
+  labels: ["bug"],
+  updated_at: "",
+  author: "a",
+};
 
 describe("IssueTaskActions rendering", () => {
   it("offers Report issue… and, when issues exist, Add all to tasks", () => {
@@ -73,7 +81,9 @@ describe("IssueTaskActions task integration", () => {
 
   it("confirms, then adds every unimported open issue in one batch", () => {
     expect(source).toContain("addAllIssuesToTasks");
-    expect(source).toContain("const unimportedIssues = $derived(issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)));");
+    expect(source).toContain(
+      "const unimportedIssues = $derived(issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)));",
+    );
     expect(source).toContain("await askConfirm({");
     expect(source).toContain("batchCreateTasksFromIssues(pending, repoPath, repoTasks)");
   });
@@ -91,7 +101,7 @@ describe("IssueTaskActions task integration", () => {
   it("subscribes to workbench-changed with an on-screen-gated live loader and tears it down", () => {
     expect(source).toContain("changed: scheduleRefreshRepoTasks");
     expect(source).toContain("canRun: () => liveOnScreen()");
-    expect(source).toContain("function scheduleRefreshRepoTasks() { repoTaskLoader.schedule(); }");
+    expect(source.replace(/\s+/g, " ")).toContain("function scheduleRefreshRepoTasks() { repoTaskLoader.schedule(); }");
     expect(source).toContain("bindForegroundChanges");
     expect(source).toContain("createListenerTracker()");
     expect(source).toContain("listeners.dispose();");
@@ -113,7 +123,9 @@ describe("IssueTaskActions task integration", () => {
 
   it("keeps an unread catalog distinct from an empty one and offers a retry", () => {
     expect(source).toContain("let repoTasks = $state<TaskCard[] | null>(null);");
-    expect(source).toMatch(/catch \(err\) \{[^}]*repoTasks = null;\s*repoTasksError = failure\("read", "the task list", err\);/s);
+    expect(source).toMatch(
+      /catch \(err\) \{[^}]*repoTasks = null;\s*repoTasksError = failure\("read", "the task list", err\);/s,
+    );
     expect(source).not.toMatch(/repoTasks = \[\];/);
     expect(source).toContain("repoTasks === null");
     expect(source).toContain("TASK_CATALOG_UNREAD_MESSAGE");

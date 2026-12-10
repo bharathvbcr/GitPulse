@@ -72,8 +72,8 @@
           class="mavi-sign"
           class:text-ok={line.sign === "+"}
           class:text-danger={line.sign === "-"}
-          aria-label={line.sign === "+" ? "added" : line.sign === "-" ? "removed" : "context"}
-        >{line.sign}</span>
+          aria-label={line.sign === "+" ? "added" : line.sign === "-" ? "removed" : "context"}>{line.sign}</span
+        >
         <span class="whitespace-pre-wrap break-all min-w-0 flex-1 text-textPrimary">{line.text || " "}</span>
       </div>
     {/each}

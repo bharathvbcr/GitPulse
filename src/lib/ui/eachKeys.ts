@@ -56,10 +56,7 @@ export interface KeyedItem<T> {
  * Prefer this at the template edge when the source may legally repeat an id
  * (or when an empty fallback would collapse many rows onto one key).
  */
-export function keyedList<T>(
-  items: readonly T[],
-  keyOf: (item: T, index: number) => string,
-): KeyedItem<T>[] {
+export function keyedList<T>(items: readonly T[], keyOf: (item: T, index: number) => string): KeyedItem<T>[] {
   const alloc = uniqueKeyAllocator();
   return items.map((item, index) => ({
     item,
@@ -68,10 +65,7 @@ export function keyedList<T>(
 }
 
 /** True when every `keyOf` result is unique — for contract tests. */
-export function eachKeysAreUnique<T>(
-  items: readonly T[],
-  keyOf: (item: T, index: number) => string,
-): boolean {
+export function eachKeysAreUnique<T>(items: readonly T[], keyOf: (item: T, index: number) => string): boolean {
   const seen = new Set<string>();
   for (let i = 0; i < items.length; i++) {
     const key = keyOf(items[i], i);

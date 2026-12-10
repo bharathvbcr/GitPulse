@@ -47,15 +47,26 @@ describe("page progress beats", () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(sent.map((beat) => beat.body)).toEqual([JSON.stringify({ count: 5, name: "fifth" })]);
     await vi.advanceTimersByTimeAsync(600);
-    expect(sent.map((beat) => beat.body)).toEqual([JSON.stringify({ count: 5, name: "fifth" }), JSON.stringify({ count: 6, name: "sixth" })]);
+    expect(sent.map((beat) => beat.body)).toEqual([
+      JSON.stringify({ count: 5, name: "fifth" }),
+      JSON.stringify({ count: 6, name: "sixth" }),
+    ]);
   });
 
   it("settles only once the request has", async () => {
     let answer: (response: Response) => void = () => {};
-    vi.stubGlobal("fetch", () => new Promise<Response>((resolve) => { answer = resolve; }));
+    vi.stubGlobal(
+      "fetch",
+      () =>
+        new Promise<Response>((resolve) => {
+          answer = resolve;
+        }),
+    );
     reportProgress(7, "seventh");
     let settled = false;
-    const flushed = flushProgress().then(() => { settled = true; });
+    const flushed = flushProgress().then(() => {
+      settled = true;
+    });
     await vi.advanceTimersByTimeAsync(10);
     expect(settled).toBe(false);
     answer(new Response("ok"));

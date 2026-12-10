@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  formatSectionCount,
-  isBounded,
-  vulnerabilityEmptyMessage,
-  type SectionCount,
-} from "./counts";
+import { formatSectionCount, isBounded, vulnerabilityEmptyMessage, type SectionCount } from "./counts";
 
 /**
  * This replaces a regex that read the panel's `<h3>` text and asserted that a
@@ -27,27 +22,19 @@ describe("formatSectionCount", () => {
   });
 
   it("marks a total that is itself a floor", () => {
-    expect(formatSectionCount({ shown: 3, total: 12, atLeast: true })).toBe(
-      "at least 12; showing 3",
-    );
+    expect(formatSectionCount({ shown: 3, total: 12, atLeast: true })).toBe("at least 12; showing 3");
     expect(formatSectionCount({ shown: 3, total: 3, atLeast: true })).toBe("at least 3");
   });
 
   it("qualifies a filtered view rather than presenting it as a total", () => {
     // "Direct" filters the rows that survived the scan cap, so it has no total
     // of its own. An unqualified "3 direct" was a floor printed as a count.
-    expect(
-      formatSectionCount({ shown: 3, total: 3, atLeast: true, qualifier: "direct" }),
-    ).toBe("at least 3 direct");
-    expect(formatSectionCount({ shown: 3, total: 3, qualifier: "direct" })).toBe(
-      "3 direct",
-    );
+    expect(formatSectionCount({ shown: 3, total: 3, atLeast: true, qualifier: "direct" })).toBe("at least 3 direct");
+    expect(formatSectionCount({ shown: 3, total: 3, qualifier: "direct" })).toBe("3 direct");
   });
 
   it("never prints a floor of zero when a cap dropped everything that was filtered", () => {
-    expect(
-      formatSectionCount({ shown: 0, total: 0, atLeast: true, qualifier: "direct" }),
-    ).toBe("direct count unknown");
+    expect(formatSectionCount({ shown: 0, total: 0, atLeast: true, qualifier: "direct" })).toBe("direct count unknown");
     expect(formatSectionCount({ shown: 0, total: 0, atLeast: true })).toBe("count unknown");
     expect(formatSectionCount({ shown: 0, total: 0, qualifier: "direct" })).toBe("0 direct");
   });
@@ -79,9 +66,7 @@ describe("formatSectionCount", () => {
             const text = formatSectionCount(count);
             const observed = Math.max(shown, total);
             if (observed > shown) {
-              expect(text, `${JSON.stringify(count)} hid a shortfall`).toContain(
-                `showing ${shown}`,
-              );
+              expect(text, `${JSON.stringify(count)} hid a shortfall`).toContain(`showing ${shown}`);
               expect(text).toContain(`${observed}`);
             }
             if (atLeast) {
@@ -122,9 +107,7 @@ describe("vulnerabilityEmptyMessage", () => {
   });
 
   it("keeps the direct-specific all-clear only when nothing was dropped", () => {
-    expect(vulnerabilityEmptyMessage("direct", false)).toBe(
-      "No direct dependencies are vulnerable.",
-    );
+    expect(vulnerabilityEmptyMessage("direct", false)).toBe("No direct dependencies are vulnerable.");
   });
 
   it("is not direct-specific under the All filter", () => {

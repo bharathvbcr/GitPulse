@@ -66,9 +66,7 @@ export function listCustomLaunchers(): Promise<CustomLauncherProfile[]> {
   return invoke<CustomLauncherProfile[]>("cmd_custom_launchers_list");
 }
 
-export function saveCustomLaunchers(
-  profiles: CustomLauncherProfile[],
-): Promise<CustomLauncherProfile[]> {
+export function saveCustomLaunchers(profiles: CustomLauncherProfile[]): Promise<CustomLauncherProfile[]> {
   return invoke<CustomLauncherProfile[]>("cmd_custom_launchers_save", { profiles });
 }
 

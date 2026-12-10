@@ -29,7 +29,11 @@ export interface SettingsGroup {
 }
 
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
-  { section: "appearance", label: "Theme and wallpaper", settings: ["theme", "theme-gallery", "wallpaper", "theme-file"] },
+  {
+    section: "appearance",
+    label: "Theme and wallpaper",
+    settings: ["theme", "theme-gallery", "wallpaper", "theme-file"],
+  },
   { section: "appearance", label: "Brand mark", settings: ["appearance.logoStyle", "appearance.logoPalette"] },
   { section: "appearance", label: "Colors", settings: ["accent"] },
   { section: "appearance", label: "Type", settings: ["ui-scale", "font-ui", "font-mono"] },
@@ -54,7 +58,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "terminal-scrollback",
     ],
   },
-  { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
+  {
+    section: "appearance",
+    label: "Interface",
+    settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"],
+  },
 
   {
     section: "layout",
@@ -92,7 +100,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope"] },
   { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
 
-  { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
+  {
+    section: "diff",
+    label: "Opening a diff",
+    settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"],
+  },
   { section: "diff", label: "Code display", settings: ["tab-width", "preferred-editor"] },
 
   { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
@@ -106,7 +118,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
-  { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
+  {
+    section: "agents",
+    label: "Import and support",
+    settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"],
+  },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
   {
@@ -180,10 +196,7 @@ const ENTRIES = new Map(SETTINGS_CATALOG.map((entry) => [entry.id, entry]));
  * never points at a card the page has hidden, and a search narrows the pills
  * and the tooltip the same way it narrows the rows.
  */
-export function visibleGroups(
-  section: SettingsSectionId,
-  shown: (id: string) => boolean,
-): VisibleGroup[] {
+export function visibleGroups(section: SettingsSectionId, shown: (id: string) => boolean): VisibleGroup[] {
   const out: VisibleGroup[] = [];
   for (const group of SETTINGS_GROUPS) {
     if (group.section !== section) continue;

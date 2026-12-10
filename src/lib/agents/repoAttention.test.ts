@@ -2,10 +2,7 @@ import { describe, expect, it } from "vitest";
 import { planeTerminals, repoAgentPill } from "./repoAttention";
 import { listing, PATHS, probe, project, snapshot, terminal, worktree } from "./__tests__/fixtures";
 
-const pill = (
-  repoPath: string,
-  fields: Parameters<typeof project>[0] = {},
-) => {
+const pill = (repoPath: string, fields: Parameters<typeof project>[0] = {}) => {
   const plane = project(fields);
   return repoAgentPill({ plane, probes: fields.probes ?? [probe()], repoPath, paths: PATHS });
 };
@@ -67,14 +64,16 @@ describe("repoAgentPill", () => {
   });
 
   it("reports active with live count for checkout-attached live terminals carrying informational or no attention", () => {
-    const probes = [probe({
-      snapshot: snapshot({
-        worktrees: listing([
-          worktree({ path: "/repo/.claude/worktrees/alpha", name: "alpha", session_slug: "alpha" }),
-          worktree({ path: "/repo/.claude/worktrees/beta", name: "beta", session_slug: "beta" }),
-        ]),
+    const probes = [
+      probe({
+        snapshot: snapshot({
+          worktrees: listing([
+            worktree({ path: "/repo/.claude/worktrees/alpha", name: "alpha", session_slug: "alpha" }),
+            worktree({ path: "/repo/.claude/worktrees/beta", name: "beta", session_slug: "beta" }),
+          ]),
+        }),
       }),
-    })];
+    ];
     const answer = pill("/repo", {
       probes,
       terminals: [
@@ -132,7 +131,10 @@ describe("repoAgentPill", () => {
   });
 
   it("is unknown when the read of this repository failed or was skipped", () => {
-    for (const fields of [{ error: "boom", snapshot: null }, { skipped: true, skipReason: "deadline" as const }]) {
+    for (const fields of [
+      { error: "boom", snapshot: null },
+      { skipped: true, skipReason: "deadline" as const },
+    ]) {
       const probes = [probe(fields)];
       const plane = project({ probes });
       expect(repoAgentPill({ plane, probes, repoPath: "/repo", paths: PATHS }).state).toBe("unknown");

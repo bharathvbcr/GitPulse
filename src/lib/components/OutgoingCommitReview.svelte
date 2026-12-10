@@ -10,9 +10,7 @@
    * the count unmeasured, and the card says so instead of hiding.
    */
   export type OutgoingState =
-    | { kind: "unknown"; reason: string }
-    | { kind: "none" }
-    | { kind: "ahead"; count: number; upstream: string };
+    { kind: "unknown"; reason: string } | { kind: "none" } | { kind: "ahead"; count: number; upstream: string };
 
   export function outgoingState(
     branch: BranchInfo | null,
@@ -29,15 +27,17 @@
     if (!upstream) {
       return {
         kind: "unknown",
-        reason: "This branch has no upstream, so unpushed commits can't be counted. A review compares against the default branch.",
+        reason:
+          "This branch has no upstream, so unpushed commits can't be counted. A review compares against the default branch.",
       };
     }
     if (branch.is_gone) {
-      return { kind: "unknown", reason: `The upstream ${upstream} no longer exists, so unpushed commits can't be counted.` };
+      return {
+        kind: "unknown",
+        reason: `The upstream ${upstream} no longer exists, so unpushed commits can't be counted.`,
+      };
     }
-    return branch.ahead_count > 0
-      ? { kind: "ahead", count: branch.ahead_count, upstream }
-      : { kind: "none" };
+    return branch.ahead_count > 0 ? { kind: "ahead", count: branch.ahead_count, upstream } : { kind: "none" };
   }
 </script>
 
@@ -57,9 +57,7 @@
    */
   const branchesStore = repoStore.branches;
   const current = $derived($branchesStore.find((b) => b.is_current && !b.is_remote) ?? null);
-  const outgoing = $derived(
-    outgoingState(current, { loading: $repoStore.isLoading, error: $repoStore.error }),
-  );
+  const outgoing = $derived(outgoingState(current, { loading: $repoStore.isLoading, error: $repoStore.error }));
 
   let review = $state<CommitReviewReport | null>(null);
   let busy = $state(false);
@@ -101,7 +99,9 @@
     <div class="mb-3 flex items-start justify-between gap-3">
       <div class="min-w-0">
         <h3 class="font-semibold">Outgoing commits</h3>
-        <p class="text-textMuted">Conventional format, duplicate subjects, issue links and length, checked before you push.</p>
+        <p class="text-textMuted"
+          >Conventional format, duplicate subjects, issue links and length, checked before you push.</p
+        >
       </div>
       <div class="flex shrink-0 items-center gap-2">
         {#if outgoing.kind === "ahead"}
@@ -111,7 +111,8 @@
         {/if}
         {#if review}
           <span class="gp-chip" data-tone={review.findings.length === 0 ? "ok" : "warn"} data-kind="label">
-            {review.findings.length} {review.findings.length === 1 ? "finding" : "findings"}
+            {review.findings.length}
+            {review.findings.length === 1 ? "finding" : "findings"}
           </span>
         {/if}
         <button type="button" class="gp-btn" data-size="sm" onclick={reviewCommits} disabled={busy}>
@@ -131,19 +132,29 @@
     {#if busy}
       <div class="py-3" aria-label="Reviewing commit headers"><Skeleton variant="text" count={3} /></div>
     {:else if review}
-      <p class="mb-2 text-textSecondary">{summarizeCommitReview(review)} <span class="font-mono text-textMuted">{review.range}</span></p>
+      <p class="mb-2 text-textSecondary"
+        >{summarizeCommitReview(review)} <span class="font-mono text-textMuted">{review.range}</span></p
+      >
       <div class="max-h-56 space-y-1 overflow-auto">
         {#each review.findings as finding, i (`${finding.commit_id}:${finding.code}#${i}`)}
           <div class="rounded-lg bg-surface/50 px-2.5 py-2">
             <div class="flex items-center gap-2">
               <span class="font-mono text-accent">{finding.short_id}</span>
-              <span class={finding.severity === "error" ? "text-danger" : finding.severity === "warning" ? "text-warn" : "text-textMuted"}>{finding.code}</span>
+              <span
+                class={finding.severity === "error"
+                  ? "text-danger"
+                  : finding.severity === "warning"
+                    ? "text-warn"
+                    : "text-textMuted"}>{finding.code}</span
+              >
             </div>
             <div class="mt-0.5 truncate">{finding.subject}</div>
             <div class="text-textMuted">{finding.detail}</div>
           </div>
         {:else}
-          <div class="flex items-center gap-2 py-3 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> No commit-message findings.</div>
+          <div class="flex items-center gap-2 py-3 text-textMuted"
+            ><CheckCircle2 size={15} class="text-ok" /> No commit-message findings.</div
+          >
         {/each}
       </div>
     {/if}

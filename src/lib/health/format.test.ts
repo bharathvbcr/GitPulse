@@ -24,9 +24,7 @@ describe("health format", () => {
     expect(updateKind("1.2.3", "1.2.3")).toBe("same");
     expect(updateKind("v5.6.0", "5.9.2")).toBe("minor");
     expect(updateKind("not-a-version", "1.0.0")).toBe("unknown");
-    expect(
-      updateKind("7.0.0-dev.20260514.1", "7.0.0-dev.20260707.2"),
-    ).toBe("prerelease");
+    expect(updateKind("7.0.0-dev.20260514.1", "7.0.0-dev.20260707.2")).toBe("prerelease");
     expect(updateKind("1.0.0-rc.1", "1.0.0")).toBe("prerelease");
   });
 
@@ -34,30 +32,19 @@ describe("health format", () => {
     // UPDATED: a bare zero used to read as "No known vulnerabilities", which
     // claimed a clean scan even when no scanner had run. Absence of the ran
     // signal now fails closed to "Audit did not run".
+    expect(formatAuditCounts({ critical: 0, high: 0, moderate: 0, low: 0, total: 0 })).toBe("Audit did not run");
+    expect(formatAuditCounts({ critical: 0, high: 0, moderate: 0, low: 0, total: 0 }, { ran: false })).toBe(
+      "Audit did not run",
+    );
     expect(
-      formatAuditCounts({ critical: 0, high: 0, moderate: 0, low: 0, total: 0 }),
-    ).toBe("Audit did not run");
-    expect(
-      formatAuditCounts(
-        { critical: 0, high: 0, moderate: 0, low: 0, total: 0 },
-        { ran: false },
-      ),
-    ).toBe("Audit did not run");
-    expect(
-      formatAuditCounts(
-        { critical: 0, high: 0, moderate: 0, low: 0, total: 0 },
-        { complete: true, ran: true },
-      ),
+      formatAuditCounts({ critical: 0, high: 0, moderate: 0, low: 0, total: 0 }, { complete: true, ran: true }),
     ).toBe("No known vulnerabilities");
     expect(
-      formatAuditCounts(
-        { critical: 0, high: 0, moderate: 0, low: 0, total: 0 },
-        { complete: false, ran: true },
-      ),
+      formatAuditCounts({ critical: 0, high: 0, moderate: 0, low: 0, total: 0 }, { complete: false, ran: true }),
     ).toBe("Audit incomplete");
-    expect(
-      formatAuditCounts({ critical: 1, high: 2, moderate: 0, low: 4, total: 7 }),
-    ).toBe("1 critical · 2 high · 4 low");
+    expect(formatAuditCounts({ critical: 1, high: 2, moderate: 0, low: 4, total: 7 })).toBe(
+      "1 critical · 2 high · 4 low",
+    );
   });
 
   it("reports unranked findings separately instead of calling them informational", () => {
@@ -132,10 +119,7 @@ describe("health format", () => {
         }
       });
       const rendered = formatAuditCounts(summary, { complete: true, ran: true });
-      const printed = [...rendered.matchAll(/(\d+)\s/g)].reduce(
-        (sum, match) => sum + Number(match[1]),
-        0,
-      );
+      const printed = [...rendered.matchAll(/(\d+)\s/g)].reduce((sum, match) => sum + Number(match[1]), 0);
       expect(printed, `mask ${mask} rendered ${rendered}`).toBe(summary.total);
     }
   });
@@ -181,9 +165,9 @@ describe("health format — audit coverage honesty (regression)", () => {
 
   it("keeps the bare count when the caller states no coverage opinion", () => {
     // Callers that pass no options get the unchanged legacy rendering.
-    expect(
-      formatAuditCounts({ critical: 1, high: 2, moderate: 0, low: 4, total: 7 }),
-    ).toBe("1 critical · 2 high · 4 low");
+    expect(formatAuditCounts({ critical: 1, high: 2, moderate: 0, low: 4, total: 7 })).toBe(
+      "1 critical · 2 high · 4 low",
+    );
   });
 });
 
@@ -217,9 +201,7 @@ describe("dependabotBadgeClass — severity casing (regression)", () => {
   });
 
   it("takes the worst severity in the list, not the first", () => {
-    expect(
-      dependabotBadgeClass([{ severity: "low" }, { severity: "CRITICAL" }]),
-    ).toBe("text-danger");
+    expect(dependabotBadgeClass([{ severity: "low" }, { severity: "CRITICAL" }])).toBe("text-danger");
   });
 });
 
@@ -244,15 +226,13 @@ describe("formatAuditCoverage", () => {
 
   it("prints both numbers, and names what was not audited", () => {
     expect(formatAuditCoverage({ found: 3, audited: 3, unaudited: [] })).toBe("3 of 3 audited");
-    expect(
-      formatAuditCoverage({ found: 3, audited: 1, unaudited: ["cargo:Cargo.lock", "go:go.mod"] }),
-    ).toBe("1 of 3 audited; not audited: cargo:Cargo.lock, go:go.mod");
+    expect(formatAuditCoverage({ found: 3, audited: 1, unaudited: ["cargo:Cargo.lock", "go:go.mod"] })).toBe(
+      "1 of 3 audited; not audited: cargo:Cargo.lock, go:go.mod",
+    );
   });
 
   it("never reads a shortfall as complete when the names are missing", () => {
-    expect(formatAuditCoverage({ found: 2, audited: 1, unaudited: [] })).toBe(
-      "1 of 2 audited; not audited: unknown",
-    );
+    expect(formatAuditCoverage({ found: 2, audited: 1, unaudited: [] })).toBe("1 of 2 audited; not audited: unknown");
   });
 
   it("bounds the list and strips control characters from target paths", () => {

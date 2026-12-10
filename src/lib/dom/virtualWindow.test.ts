@@ -129,12 +129,7 @@ describe("clampScrollTop", () => {
   it("fails closed to 0 for non-measurable viewports", () => {
     // A viewport that cannot bound scrolling yields no cap at all; zero and
     // positive values stay legitimate.
-    for (const viewport of [
-      Number.NaN,
-      Number.POSITIVE_INFINITY,
-      Number.NEGATIVE_INFINITY,
-      -50,
-    ]) {
+    for (const viewport of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -50]) {
       expect(clampScrollTop(120, 100, 20, viewport)).toBe(0);
     }
   });
@@ -219,9 +214,7 @@ describe("ensureNonEmptyWindow", () => {
     // Past MAX_SAFE_INTEGER rows there is no representable "last row"; the
     // input window is returned rather than an invented one.
     const beyond = { start: Number.MAX_SAFE_INTEGER, end: Number.MAX_SAFE_INTEGER };
-    expect(
-      ensureNonEmptyWindow(beyond, Number.MAX_SAFE_INTEGER + 1, 20, 600)
-    ).toEqual(beyond);
+    expect(ensureNonEmptyWindow(beyond, Number.MAX_SAFE_INTEGER + 1, 20, 600)).toEqual(beyond);
     // Fractional totals still yield a non-empty band inside [0, total].
     expect(ensureNonEmptyWindow({ start: 2.5, end: 2.5 }, 2.5, 20, 600)).toEqual({
       start: 1.5,
@@ -231,8 +224,7 @@ describe("ensureNonEmptyWindow", () => {
 });
 
 describe("every fixed-row list windows through this owner", () => {
-  const read = (path: string) =>
-    readFileSync(new URL(`../components/${path}`, import.meta.url), "utf8");
+  const read = (path: string) => readFileSync(new URL(`../components/${path}`, import.meta.url), "utf8");
 
   // BranchList is deliberately NOT in these lists any more: a two-line branch
   // row is taller than the headers around it, so it windows through
@@ -275,10 +267,7 @@ describe("every fixed-row list windows through this owner", () => {
     for (const { name, source } of windowed) {
       const fixed = source.includes("computeWindow(");
       const variable = source.includes("windowFromOffsets(");
-      expect(
-        fixed || variable,
-        `${name} windows a slice but imports neither windowing owner`,
-      ).toBe(true);
+      expect(fixed || variable, `${name} windows a slice but imports neither windowing owner`).toBe(true);
       expect(fixed && variable, `${name} mixes both windowing owners`).toBe(false);
     }
   });

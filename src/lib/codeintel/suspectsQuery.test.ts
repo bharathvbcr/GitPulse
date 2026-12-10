@@ -66,11 +66,7 @@ describe("answerFromPayload", () => {
   });
 
   it("keeps a refusal apart from an empty walk", () => {
-    const refused = answerFromPayload(
-      payload([suspect("a")], { available: false, reason: "no index" }),
-      "f",
-      "HEAD~5",
-    );
+    const refused = answerFromPayload(payload([suspect("a")], { available: false, reason: "no index" }), "f", "HEAD~5");
     expect(refused.available).toBe(false);
     expect(refused.reason).toBe("no index");
     expect(refused.items).toEqual([]);

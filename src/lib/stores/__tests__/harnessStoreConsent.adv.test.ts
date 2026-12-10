@@ -80,10 +80,7 @@ describe("AI endpoint consent, adversarial", () => {
         return false;
       },
     });
-    await Promise.allSettled([
-      store.generateCommitMessage("/repo"),
-      store.generateCommitMessage("/repo"),
-    ]);
+    await Promise.allSettled([store.generateCommitMessage("/repo"), store.generateCommitMessage("/repo")]);
     expect(calls.filter((c) => c.baseUrl)).toHaveLength(0);
     // One dialog per user-visible action is acceptable; a stampede is not.
     expect(asked).toBeLessThanOrEqual(1);

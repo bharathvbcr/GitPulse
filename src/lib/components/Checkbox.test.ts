@@ -39,7 +39,9 @@ describe("Checkbox", () => {
 
     it("reflects indeterminate on the input", () => {
       expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toContain("indeterminate");
-      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x", indeterminate: true } }).body)).toContain("indeterminate");
+      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x", indeterminate: true } }).body)).toContain(
+        "indeterminate",
+      );
     });
 
     it("names a bare box by its required aria-label and renders no label row", () => {
@@ -77,8 +79,12 @@ describe("Checkbox", () => {
     });
 
     it("puts testId on the native input as data-testid, and nothing when it is not passed", () => {
-      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x", testId: "refine-all" } }).body)).toContain('data-testid="refine-all"');
-      expect(boxTag(render(Checkbox, { props: { label: "Sure", testId: "sure" } }).body)).toContain('data-testid="sure"');
+      expect(boxTag(render(Checkbox, { props: { ariaLabel: "x", testId: "refine-all" } }).body)).toContain(
+        'data-testid="refine-all"',
+      );
+      expect(boxTag(render(Checkbox, { props: { label: "Sure", testId: "sure" } }).body)).toContain(
+        'data-testid="sure"',
+      );
       expect(boxTag(render(Checkbox, { props: { ariaLabel: "x" } }).body)).not.toContain("data-testid");
     });
 
@@ -140,7 +146,9 @@ describe("Checkbox", () => {
 
   describe("tokens", () => {
     it("carries no literal palette color, hex, z-index, radius or duration", () => {
-      expect(source).not.toMatch(/#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|\bz-\d+\b|rounded-\[|text-\[\d+px\]|\bduration-\d|\b\d+ms\b|transition/);
+      expect(source).not.toMatch(
+        /#[0-9a-fA-F]{3,8}\b|rgb\(|\b(?:zinc|slate|gray|amber|rose|emerald|sky)-\d|\bz-\[|\bz-\d+\b|rounded-\[|text-\[\d+px\]|\bduration-\d|\b\d+ms\b|transition/,
+      );
     });
   });
 });

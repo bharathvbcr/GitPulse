@@ -135,7 +135,5 @@ export function visibleSectionsFor(
   context: SectionVisibilityContext = {},
   disabled: readonly string[] = [],
 ): ViewSection[] {
-  return sectionsFor(tab).filter((section) =>
-    isSectionVisible(tab, section.id, hiddenSections, context, disabled),
-  );
+  return sectionsFor(tab).filter((section) => isSectionVisible(tab, section.id, hiddenSections, context, disabled));
 }

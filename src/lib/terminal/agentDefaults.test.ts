@@ -109,9 +109,9 @@ describe("sanitizeAgentDefaults", () => {
   });
 
   it("keeps supported launchers with valid modes", () => {
-    expect(
-      sanitizeAgentDefaults({ permission: { claude: "edit", grok: "inspect" } }),
-    ).toEqual({ permission: { claude: "edit", grok: "inspect" } });
+    expect(sanitizeAgentDefaults({ permission: { claude: "edit", grok: "inspect" } })).toEqual({
+      permission: { claude: "edit", grok: "inspect" },
+    });
   });
 
   it("drops unknown launchers and unknown modes, keeping the rest", () => {
@@ -172,7 +172,10 @@ describe("sanitizeAgentDefaults", () => {
 describe("agents running at once", () => {
   it("keeps a whole number in the store's range and nothing else", () => {
     for (const ok of [1, 2, DEFAULT_LIVE_RUNS, 40, MAX_LIVE_RUNS]) {
-      expect(sanitizeAgentDefaults({ permission: {}, max_live_runs: ok })).toEqual({ permission: {}, max_live_runs: ok });
+      expect(sanitizeAgentDefaults({ permission: {}, max_live_runs: ok })).toEqual({
+        permission: {},
+        max_live_runs: ok,
+      });
       expect(isLiveRunLimit(ok)).toBe(true);
     }
     for (const bad of [0, -1, MAX_LIVE_RUNS + 1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "12", null, [8], {}]) {
@@ -197,9 +200,24 @@ describe("Claude settings sources", () => {
   it("keeps a canonical proper subset and drops everything else alone", () => {
     expect(canonicalSettingSources(["local", "user", "user"])).toEqual(["user", "local"]);
     expect(canonicalSettingSources(["project", "local", "user"])).toBeUndefined();
-    for (const bad of [[], ["policy"], ["User"], ["user,project"], [""], "user", null, {}, [1], Array(17).fill("user")]) {
+    for (const bad of [
+      [],
+      ["policy"],
+      ["User"],
+      ["user,project"],
+      [""],
+      "user",
+      null,
+      {},
+      [1],
+      Array(17).fill("user"),
+    ]) {
       expect(canonicalSettingSources(bad), JSON.stringify(bad)).toBeNull();
-      const sanitized = sanitizeAgentDefaults({ permission: { claude: "edit" }, max_live_runs: 9, claude_setting_sources: bad });
+      const sanitized = sanitizeAgentDefaults({
+        permission: { claude: "edit" },
+        max_live_runs: 9,
+        claude_setting_sources: bad,
+      });
       // One bad key costs that key, never the settings beside it.
       expect(sanitized).toEqual({ permission: { claude: "edit" }, max_live_runs: 9 });
       expect(settingSources(sanitized)).toEqual([...CLAUDE_SETTING_SOURCES]);
@@ -209,7 +227,9 @@ describe("Claude settings sources", () => {
     expect(sanitizeAgentDefaults(narrowed)).toEqual(narrowed);
     expect(settingSources(narrowed)).toEqual(["user", "local"]);
     // Every source chosen is the CLI's default, stored as absence.
-    expect(sanitizeAgentDefaults({ permission: {}, claude_setting_sources: ["user", "project", "local"] })).toEqual({ permission: {} });
+    expect(sanitizeAgentDefaults({ permission: {}, claude_setting_sources: ["user", "project", "local"] })).toEqual({
+      permission: {},
+    });
   });
 });
 

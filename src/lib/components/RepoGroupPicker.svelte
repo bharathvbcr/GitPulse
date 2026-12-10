@@ -26,9 +26,7 @@
 
   // The parent folder has its own row, so it is not listed twice.
   const offerParent = $derived(parentFolder !== null && parentFolder !== current);
-  const choices = $derived(
-    groups.filter((group) => group !== current && !(offerParent && group === parentFolder)),
-  );
+  const choices = $derived(groups.filter((group) => group !== current && !(offerParent && group === parentFolder)));
 </script>
 
 <button role="menuitem" class="gp-menu-item" data-group-back onclick={onback}>

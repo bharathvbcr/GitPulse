@@ -116,7 +116,7 @@ describe("where the header uses it", () => {
 
   it("brings the Fetch-all pill and its ring in and out", () => {
     const actions = read("lib/components/WorkspaceActions.svelte");
-    expect(actions).toContain("in:markEnter out:markExit");
+    expect(actions).toMatch(/in:markEnter\s+out:markExit/);
     // The ring's dash is set per update: only the pill's opacity and scale move.
     expect(actions).toContain("never animated");
   });

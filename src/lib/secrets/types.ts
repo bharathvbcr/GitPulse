@@ -8,13 +8,7 @@ import { redactDiagnosticText } from "../diagnostics/diagnostics";
 
 /** Where a finding sits relative to the repository's Git state. */
 export type SecretLocation =
-  | "git_metadata"
-  | "tracked"
-  | "untracked"
-  | "nested_repo"
-  | "ignored"
-  | "outside"
-  | "unknown";
+  "git_metadata" | "tracked" | "untracked" | "nested_repo" | "ignored" | "outside" | "unknown";
 
 /**
  * Whether the scan read every input: Kingfisher's own audit for its deep
@@ -120,11 +114,7 @@ const LOCATIONS: ReadonlySet<string> = new Set<SecretLocation>([
   "outside",
   "unknown",
 ]);
-const COMPLETENESS: ReadonlySet<string> = new Set<ScanCompleteness>([
-  "complete",
-  "partial",
-  "unverified",
-]);
+const COMPLETENESS: ReadonlySet<string> = new Set<ScanCompleteness>(["complete", "partial", "unverified"]);
 
 /**
  * A non-string or blank value is absent. Credentials are stripped before the
@@ -171,9 +161,7 @@ function parseSecondOpinion(value: unknown): SecondOpinion {
 }
 
 function count(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? Math.floor(value)
-    : 0;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
 }
 
 /**
@@ -203,9 +191,7 @@ export function parseSecretsReport(value: unknown): SecretsReport {
       continue;
     }
     const location =
-      typeof f.location === "string" && LOCATIONS.has(f.location)
-        ? (f.location as SecretLocation)
-        : "unknown";
+      typeof f.location === "string" && LOCATIONS.has(f.location) ? (f.location as SecretLocation) : "unknown";
     findings.push({
       rule_id,
       rule_name: typeof f.rule_name === "string" ? f.rule_name : "",
@@ -235,9 +221,7 @@ export function parseSecretsReport(value: unknown): SecretsReport {
   // Fail closed: a report that lists unread inputs is not a complete scan,
   // whatever it declared.
   const completeness =
-    declared === "complete" && (skipped.length > 0 || count(raw.skipped_total) > 0)
-      ? "partial"
-      : declared;
+    declared === "complete" && (skipped.length > 0 || count(raw.skipped_total) > 0) ? "partial" : declared;
   return {
     // A report that claims success with no findings array is not a scan
     // that found nothing; it is a payload this build cannot read.
@@ -251,8 +235,7 @@ export function parseSecretsReport(value: unknown): SecretsReport {
           : null,
     diagnostic: boundedText(raw.diagnostic, 4_000),
     kingfisher_present: raw.kingfisher_present === true,
-    kingfisher_version:
-      typeof raw.kingfisher_version === "string" ? raw.kingfisher_version : null,
+    kingfisher_version: typeof raw.kingfisher_version === "string" ? raw.kingfisher_version : null,
     kingfisher_version_rejected: raw.kingfisher_version_rejected === true,
     nested_repos_scanned: raw.nested_repos_scanned !== false,
     excluded_paths: Array.isArray(raw.excluded_paths)

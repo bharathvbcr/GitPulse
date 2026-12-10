@@ -41,7 +41,16 @@ describe.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))("built-in wallpap
     expect(svg.startsWith("<svg ")).toBe(true);
     expect(unbalanced(svg)).toBeNull();
     // No script, no animation, nothing fetched: a picture, not a document.
-    for (const forbidden of [/<script/i, /<animate/i, /<set\b/i, /<image/i, /<foreignObject/i, /\bon[a-z]+=/i, /href=/i, /@import/i]) {
+    for (const forbidden of [
+      /<script/i,
+      /<animate/i,
+      /<set\b/i,
+      /<image/i,
+      /<foreignObject/i,
+      /\bon[a-z]+=/i,
+      /href=/i,
+      /@import/i,
+    ]) {
       expect(svg).not.toMatch(forbidden);
     }
     // Every url() reference is to a local gradient or pattern id.
@@ -71,7 +80,7 @@ describe("wallpaper ids and URLs", () => {
     for (const id of ["", "None", "url(x)", 3, null, undefined, "neural "]) expect(isBackdropId(id)).toBe(false);
   });
 
-  it("refuses any URL that could escape url(\"…\") or load something else", () => {
+  it('refuses any URL that could escape url("…") or load something else', () => {
     for (const url of [
       'blob:http://x/a")',
       "blob:http://x/a\\",
@@ -90,7 +99,18 @@ describe("wallpaper ids and URLs", () => {
   });
 });
 
-const STATIC_FORBIDDEN = [/<script/i, /<animate/i, /<set\b/i, /<image/i, /<foreignObject/i, /\bon[a-z]+=/i, /href=/i, /@import/i, /@keyframes/i, /animation/i];
+const STATIC_FORBIDDEN = [
+  /<script/i,
+  /<animate/i,
+  /<set\b/i,
+  /<image/i,
+  /<foreignObject/i,
+  /\bon[a-z]+=/i,
+  /href=/i,
+  /@import/i,
+  /@keyframes/i,
+  /animation/i,
+];
 
 describe.each(BUILTIN_BACKDROP_IDS.map((id) => [id] as const))("motion for built-in wallpaper %s", (id) => {
   const layers = BACKDROP_MOTION[id];
@@ -136,6 +156,8 @@ describe.each(MOTION_TEXTURE_IDS.map((id) => [id] as const))("motion texture %s"
   });
 
   it("is used by some wallpaper", () => {
-    expect(BUILTIN_BACKDROP_IDS.some((backdrop) => BACKDROP_MOTION[backdrop].some((layer) => layer.texture === id))).toBe(true);
+    expect(
+      BUILTIN_BACKDROP_IDS.some((backdrop) => BACKDROP_MOTION[backdrop].some((layer) => layer.texture === id)),
+    ).toBe(true);
   });
 });

@@ -38,13 +38,7 @@ export interface FrozenTree {
 
 export type OfferWhy = "observed" | "untrusted";
 
-export type ReliefActionKind =
-  | "slow"
-  | "freeze"
-  | "resume"
-  | "cap_resume"
-  | "refused"
-  | "terminate";
+export type ReliefActionKind = "slow" | "freeze" | "resume" | "cap_resume" | "refused" | "terminate";
 
 export interface ReliefAction {
   at_ms: number;
@@ -93,8 +87,7 @@ export function reliefEnded(status: ReliefStatus): FrozenTree[] {
   return status.ended ?? [];
 }
 
-const sameTree = (a: FrozenTree, b: FrozenTree) =>
-  a.pid === b.pid && a.start_us === b.start_us;
+const sameTree = (a: FrozenTree, b: FrozenTree) => a.pid === b.pid && a.start_us === b.start_us;
 
 /**
  * What became of a request to end `tree`, read from the status published
@@ -103,10 +96,7 @@ const sameTree = (a: FrozenTree, b: FrozenTree) =>
  * never shown as done.
  */
 export type EndRequestOutcome =
-  | { state: "waiting" }
-  | { state: "ending" }
-  | { state: "ended" }
-  | { state: "refused"; detail: string };
+  { state: "waiting" } | { state: "ending" } | { state: "ended" } | { state: "refused"; detail: string };
 
 export function endRequestOutcome(status: ReliefStatus, tree: FrozenTree, requestedAtMs: number): EndRequestOutcome {
   if (reliefEnded(status).some((t) => sameTree(t, tree) && t.since_ms >= requestedAtMs)) return { state: "ended" };
@@ -305,9 +295,7 @@ function rowOf(tree: FrozenTree, now: number): PausedRow {
     command: tree.command,
     repo: repoName(tree.repo_path),
     repoPath: tree.repo_path,
-    agent: tree.terminal_session_id
-      ? `session ${tree.terminal_session_id}`
-      : `agent pid ${tree.agent_root_pid}`,
+    agent: tree.terminal_session_id ? `session ${tree.terminal_session_id}` : `agent pid ${tree.agent_root_pid}`,
     footprint: humanBytes(tree.footprint_bytes),
     since: `${reliefAge(now - tree.since_ms)} ago`,
   };
@@ -364,7 +352,12 @@ export function pauseConfirmCopy(tree: FrozenTree): { title: string; message: st
   };
 }
 
-type Confirm = (options: { title: string; message: string; confirmLabel: string; destructive?: boolean }) => Promise<boolean>;
+type Confirm = (options: {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  destructive?: boolean;
+}) => Promise<boolean>;
 
 /**
  * Asks the person first, then leaves the end request for the supervisor.
@@ -454,30 +447,27 @@ export async function loadHostRelief(): Promise<ReliefOutcome | null> {
  * failed is an `unreadable` outcome, never the last good one: a status that
  * could not be read must not keep showing what it said before.
  */
-export const hostRelief: Readable<ReliefOutcome | null> = readable<ReliefOutcome | null>(
-  null,
-  (set) => {
-    if (!isTauri()) return () => {};
-    let live = true;
-    const read = () => {
-      void loadHostRelief()
-        .then((outcome) => {
-          if (live) set(outcome);
-        })
-        .catch((cause: unknown) => {
-          if (live) {
-            set({
-              state: "unreadable",
-              reason: cause instanceof Error ? cause.message : String(cause),
-            });
-          }
-        });
-    };
-    read();
-    const stop = createAdaptiveTimer(read, HOST_RELIEF_POLL_MS);
-    return () => {
-      live = false;
-      stop();
-    };
-  },
-);
+export const hostRelief: Readable<ReliefOutcome | null> = readable<ReliefOutcome | null>(null, (set) => {
+  if (!isTauri()) return () => {};
+  let live = true;
+  const read = () => {
+    void loadHostRelief()
+      .then((outcome) => {
+        if (live) set(outcome);
+      })
+      .catch((cause: unknown) => {
+        if (live) {
+          set({
+            state: "unreadable",
+            reason: cause instanceof Error ? cause.message : String(cause),
+          });
+        }
+      });
+  };
+  read();
+  const stop = createAdaptiveTimer(read, HOST_RELIEF_POLL_MS);
+  return () => {
+    live = false;
+    stop();
+  };
+});

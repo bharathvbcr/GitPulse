@@ -19,7 +19,13 @@ const record = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecord =>
 });
 
 const phases: Record<string, MaviPhase | null> = { a: "approval", b: "working", c: "ended", d: null, e: "idle" };
-const statuses: Record<string, ThreadStatus> = { a: "needs_you", b: "working", c: "failed", d: "not_running", e: "idle" };
+const statuses: Record<string, ThreadStatus> = {
+  a: "needs_you",
+  b: "working",
+  c: "failed",
+  d: "not_running",
+  e: "idle",
+};
 const records = [
   record("e", { lastActivityAt: 5 }),
   record("d", { conversationId: "x" }),
@@ -36,8 +42,18 @@ describe("maviAgentRows", () => {
   it("lists every thread, most urgent first, with presence and attention words", () => {
     const rows = maviAgentRows(records, summaryOf, statusOf, { filter: "all", scope: null, sameRepo: same });
     expect(rows.map((r) => r.key)).toEqual(["a", "b", "c", "e", "d", "s"]);
-    expect(rows[0]).toMatchObject({ presence: "Waiting for you", attention: "Needs you", live: true, needsAction: true, edited: 2 });
-    expect(rows.find((r) => r.key === "d")).toMatchObject({ presence: "Not running (can resume)", live: false, edited: null });
+    expect(rows[0]).toMatchObject({
+      presence: "Waiting for you",
+      attention: "Needs you",
+      live: true,
+      needsAction: true,
+      edited: 2,
+    });
+    expect(rows.find((r) => r.key === "d")).toMatchObject({
+      presence: "Not running (can resume)",
+      live: false,
+      edited: null,
+    });
     expect(rows.find((r) => r.key === "s")).toMatchObject({ ssh: true, where: "gpu:~/x", root: null });
   });
 
@@ -52,15 +68,24 @@ describe("maviAgentRows", () => {
   it("keeps a repository scope, which an SSH thread never matches", () => {
     const scoped = maviAgentRows(records, summaryOf, statusOf, { filter: "all", scope: "/code/other", sameRepo: same });
     expect(scoped).toEqual([]);
-    expect(maviAgentRows(records, summaryOf, statusOf, { filter: "all", scope: "/code/app", sameRepo: same }).some((r) => r.ssh)).toBe(false);
+    expect(
+      maviAgentRows(records, summaryOf, statusOf, { filter: "all", scope: "/code/app", sameRepo: same }).some(
+        (r) => r.ssh,
+      ),
+    ).toBe(false);
   });
 
   it("says a moved conversation is in a terminal tab", () => {
-    const [row] = maviAgentRows([record("m", { movedToTerminalAt: 1 })], () => ({ phase: "ended", touched: [] }), () => "not_running", {
-      filter: "all",
-      scope: null,
-      sameRepo: same,
-    });
+    const [row] = maviAgentRows(
+      [record("m", { movedToTerminalAt: 1 })],
+      () => ({ phase: "ended", touched: [] }),
+      () => "not_running",
+      {
+        filter: "all",
+        scope: null,
+        sameRepo: same,
+      },
+    );
     expect(row!.presence).toBe("In a terminal tab");
   });
 });

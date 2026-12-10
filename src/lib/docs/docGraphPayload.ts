@@ -18,9 +18,7 @@ export const DOCS_SEARCH_DEFAULT_LIMIT = 50;
 
 export function docGraphToVizPayload(graph: DocGraph): GraphVizPayload {
   const nodes = graph.nodes.map((node, i) => {
-    const folder = node.path.includes("/")
-      ? node.path.slice(0, node.path.lastIndexOf("/"))
-      : "_root";
+    const folder = node.path.includes("/") ? node.path.slice(0, node.path.lastIndexOf("/")) : "_root";
     return {
       id: node.path || `doc:${i}`,
       name: node.title || node.path || `doc:${i}`,
@@ -60,10 +58,7 @@ export function docGraphToVizPayload(graph: DocGraph): GraphVizPayload {
   };
 }
 
-export function docGraphToLoad(
-  graph: DocGraph | null,
-  reason: string | null,
-): GraphVizLoad {
+export function docGraphToLoad(graph: DocGraph | null, reason: string | null): GraphVizLoad {
   if (!graph) {
     return {
       available: false,

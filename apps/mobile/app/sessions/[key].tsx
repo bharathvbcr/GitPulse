@@ -27,9 +27,7 @@ export default function SessionDetailScreen() {
   }
 
   const badges = deriveCapabilityBadges(session);
-  const sessionTickets = state.openTickets.filter((t) =>
-    session.pending_approval_ids.includes(t.ticket_id),
-  );
+  const sessionTickets = state.openTickets.filter((t) => session.pending_approval_ids.includes(t.ticket_id));
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
@@ -60,9 +58,7 @@ export default function SessionDetailScreen() {
             })
           }
         >
-          <Text style={styles.ptyBtnText}>
-            Open Opt-In PTY Drawer (Read-Only Default)
-          </Text>
+          <Text style={styles.ptyBtnText}>Open Opt-In PTY Drawer (Read-Only Default)</Text>
         </Pressable>
       </View>
 

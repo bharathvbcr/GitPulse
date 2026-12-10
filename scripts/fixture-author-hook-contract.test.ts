@@ -385,9 +385,7 @@ describe.skipIf(!gitAvailable || !hasBash)("fixture-commits.sh", { timeout: 30_0
     const merge = git(dir, ["rev-parse", "--short", "HEAD"]).trim();
     const result = run(dir, "bash", [script]);
     expect(result.status).toBe(1);
-    expect(result.stdout.trim().split("\n")).toEqual([
-      `${merge} <contract@gitpulse.test> <contract@gitpulse.test>`,
-    ]);
+    expect(result.stdout.trim().split("\n")).toEqual([`${merge} <contract@gitpulse.test> <contract@gitpulse.test>`]);
   });
 
   it("finds the one fixture commit in a five-thousand-commit history, quickly", () => {

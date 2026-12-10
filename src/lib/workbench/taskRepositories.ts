@@ -176,7 +176,7 @@ export function linkSummary(
   }
   return {
     linked: linked.length,
-    primaryName: primary ? names.get(primary) ?? primary : null,
+    primaryName: primary ? (names.get(primary) ?? primary) : null,
     outsiders,
     unknown,
   };
@@ -249,9 +249,7 @@ function compareRepositoryIdentity(a: SortableNavigatorRepository, b: SortableNa
 
 function compareByNameAsc(a: SortableNavigatorRepository, b: SortableNavigatorRepository): number {
   return (
-    repositoryNameCollator.compare(a.name, b.name) ||
-    compareCodeUnit(a.name, b.name) ||
-    compareRepositoryIdentity(a, b)
+    repositoryNameCollator.compare(a.name, b.name) || compareCodeUnit(a.name, b.name) || compareRepositoryIdentity(a, b)
   );
 }
 
@@ -293,9 +291,7 @@ export function sortNavigatorRepositories<T extends SortableNavigatorRepository>
     });
   }
   if (mode === "recent") {
-    return [...repositories].sort(
-      (a, b) => safeTime(b.updated_at) - safeTime(a.updated_at) || compareByNameAsc(a, b),
-    );
+    return [...repositories].sort((a, b) => safeTime(b.updated_at) - safeTime(a.updated_at) || compareByNameAsc(a, b));
   }
   if (mode === "name-desc") {
     return [...repositories].sort(

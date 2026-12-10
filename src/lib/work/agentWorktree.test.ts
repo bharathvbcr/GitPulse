@@ -74,12 +74,7 @@ describe("agentKind and agentKindsOn", () => {
 
   it("deduplicates kinds while preserving first-seen order", () => {
     expect(
-      agentKindsOn([
-        "/repo/.claude/worktrees/a",
-        "/repo/.cursor/worktrees/b",
-        "/repo/.claude/worktrees/c",
-        "/repo",
-      ]),
+      agentKindsOn(["/repo/.claude/worktrees/a", "/repo/.cursor/worktrees/b", "/repo/.claude/worktrees/c", "/repo"]),
     ).toEqual(["claude", "cursor"]);
   });
 });
@@ -88,9 +83,7 @@ describe("agentSessionSlug", () => {
   it("returns the whole session segment, hash included", () => {
     // The trailing hash is what distinguishes two sessions working the same
     // feature; trimming to a prettier prefix merges them in the reader's eye.
-    expect(agentSessionSlug("/repo/.claude/worktrees/agentic-git-repo-8540d4")).toBe(
-      "agentic-git-repo-8540d4",
-    );
+    expect(agentSessionSlug("/repo/.claude/worktrees/agentic-git-repo-8540d4")).toBe("agentic-git-repo-8540d4");
   });
 
   it("stops at the session directory, ignoring anything nested below", () => {

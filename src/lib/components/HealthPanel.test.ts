@@ -6,10 +6,7 @@ import { render } from "svelte/server";
 import HealthPanel, { dependabotFreshness } from "./HealthPanel.svelte";
 import { HEALTH_SECTIONS } from "../health/sections";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "HealthPanel.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "HealthPanel.svelte"), "utf8");
 
 describe("HealthPanel rendering", () => {
   it("renders the Health header and initial scan state", () => {
@@ -52,9 +49,7 @@ describe("HealthPanel rendering", () => {
   });
 
   it("labels outdated results as npm-only, through the catalog heading", () => {
-    expect(HEALTH_SECTIONS.find((s) => s.id === "outdated")?.heading).toBe(
-      "Outdated npm packages",
-    );
+    expect(HEALTH_SECTIONS.find((s) => s.id === "outdated")?.heading).toBe("Outdated npm packages");
   });
 });
 
@@ -102,8 +97,13 @@ describe("HealthPanel source contracts", () => {
     const teardownStart = source.indexOf("return () => {");
     const teardown = source.slice(teardownStart, source.indexOf("};", teardownStart));
     const required = [
-      "inflight?.cancel();", "dependabotInflight?.cancel();", "fixInflight?.cancel();", "stepsInflight?.cancel();",
-      "copyFlash.dispose();", "planCopyFlash.dispose();", "agentCopyFlash.dispose();",
+      "inflight?.cancel();",
+      "dependabotInflight?.cancel();",
+      "fixInflight?.cancel();",
+      "stepsInflight?.cancel();",
+      "copyFlash.dispose();",
+      "planCopyFlash.dispose();",
+      "agentCopyFlash.dispose();",
     ];
     expect(required.filter((line) => !teardown.includes(line))).toEqual([]);
   });
@@ -112,7 +112,7 @@ describe("HealthPanel source contracts", () => {
 describe("HealthPanel scan-failure banner", () => {
   it("strips a trailing full stop from the error before adding its own", () => {
     // errorMsg often ends in "." already; appending another read "..".
-    expect(source).toContain("{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? \"\")}");
+    expect(source.replace(/\s+/g, " ")).toContain('{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? "")}');
   });
 });
 
@@ -128,7 +128,7 @@ describe("HealthPanel missing-code-map notice", () => {
   });
 
   it("does not offer install when the status read itself failed", () => {
-    expect(source).toContain("codegraphReadError = graph.status === \"fulfilled\" ? null : formatError(graph.reason);");
+    expect(source).toContain('codegraphReadError = graph.status === "fulfilled" ? null : formatError(graph.reason);');
     expect(source).toContain("{#if codegraphReadError}");
     expect(source).toContain("codegraph && !codegraph.available && !codegraphReadError");
     expect(source).toContain("That is not the same as");

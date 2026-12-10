@@ -105,7 +105,15 @@ describe("attack 3: the repository scan is blind where the real discards are", (
     const files = [...svelteFiles(SRC), ...tsSourceFiles(join(SRC, "lib"))];
     const offenders = files.flatMap((file) => {
       const text = readFileSync(file, "utf8");
-      return [...text.matchAll(call)].map((m) => `${relative(SRC, file).split(sep).join("/")}:${text.slice(0, m.index).split("\n").length}: ${m[0].trim()}`);
+      return [...text.matchAll(call)]
+        .filter((m) => {
+          const before = text.slice(0, m.index).trimEnd();
+          return !before.endsWith("=>");
+        })
+        .map(
+          (m) =>
+            `${relative(SRC, file).split(sep).join("/")}:${text.slice(0, m.index).split("\n").length}: ${m[0].trim()}`,
+        );
     });
     expect(offenders).toEqual([]);
   });

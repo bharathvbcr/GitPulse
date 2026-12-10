@@ -76,11 +76,24 @@ describe("graphPayloadSignature sees every rendered difference", () => {
   const base = { rows: [row()], head_id: "a" };
 
   it("changes when a lane connection changes", () => {
-    const connection = { from_lane: 0, to_lane: 1, to_row_offset: 2, color_index: 3, is_merge: false, is_dangling: false };
+    const connection = {
+      from_lane: 0,
+      to_lane: 1,
+      to_row_offset: 2,
+      color_index: 3,
+      is_merge: false,
+      is_dangling: false,
+    };
     const plain = graphPayloadSignature({ ...base, rows: [row({ connections: [connection] })] });
-    expect(graphPayloadSignature({ ...base, rows: [row({ connections: [{ ...connection, is_merge: true }] })] })).not.toBe(plain);
-    expect(graphPayloadSignature({ ...base, rows: [row({ connections: [{ ...connection, is_dangling: true }] })] })).not.toBe(plain);
-    expect(graphPayloadSignature({ ...base, rows: [row({ connections: [{ ...connection, to_lane: 2 }] })] })).not.toBe(plain);
+    expect(
+      graphPayloadSignature({ ...base, rows: [row({ connections: [{ ...connection, is_merge: true }] })] }),
+    ).not.toBe(plain);
+    expect(
+      graphPayloadSignature({ ...base, rows: [row({ connections: [{ ...connection, is_dangling: true }] })] }),
+    ).not.toBe(plain);
+    expect(graphPayloadSignature({ ...base, rows: [row({ connections: [{ ...connection, to_lane: 2 }] })] })).not.toBe(
+      plain,
+    );
     expect(graphPayloadSignature({ ...base, rows: [row({ connections: [{ ...connection }] })] })).toBe(plain);
   });
 

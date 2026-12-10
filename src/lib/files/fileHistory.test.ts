@@ -54,7 +54,12 @@ describe("file history", () => {
   });
 
   it("caps an oversized answer and reports it as more", async () => {
-    const history = await loadFileHistory(fakeInvoke({ rows: [row(0), row(1), row(2)], has_more: false }), "/r", "a.ts", 2);
+    const history = await loadFileHistory(
+      fakeInvoke({ rows: [row(0), row(1), row(2)], has_more: false }),
+      "/r",
+      "a.ts",
+      2,
+    );
     expect(history).toMatchObject({ status: "loaded", hasMore: true });
     if (history.status === "loaded") expect(history.commits).toHaveLength(2);
   });
@@ -68,7 +73,11 @@ describe("file history", () => {
   });
 
   it("keeps a failed read distinct from a file with no history", async () => {
-    expect(await loadFileHistory(fakeInvoke({ rows: [] }), "/r", "a.ts", 5)).toEqual({ status: "loaded", commits: [], hasMore: false });
+    expect(await loadFileHistory(fakeInvoke({ rows: [] }), "/r", "a.ts", 5)).toEqual({
+      status: "loaded",
+      commits: [],
+      hasMore: false,
+    });
     const failed = await loadFileHistory(fakeInvoke(null, true), "/r", "a.ts", 5);
     expect(failed.status).toBe("error");
   });

@@ -14,7 +14,12 @@ describe("readSavedThemes", () => {
   });
 
   it("drops entries that fail the theme validator instead of repairing them", () => {
-    const evil = { schema: THEME_SCHEMA_ID, name: "Evil", appearance: "dark", colors: { base: "url(x)", accent: "#fff" } };
+    const evil = {
+      schema: THEME_SCHEMA_ID,
+      name: "Evil",
+      appearance: "dark",
+      colors: { base: "url(x)", accent: "#fff" },
+    };
     const css = { ...theme("Css"), css: "body{}" };
     expect(readSavedThemes([theme("Good"), evil, css, 7, null]).map((entry) => entry.name)).toEqual(["Good"]);
   });

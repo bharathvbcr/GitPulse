@@ -133,7 +133,6 @@ const EMPTY_PULSE: FleetPulse = {
   dormant: [],
 };
 
-
 /**
  * The window the majority of readable rows agree on.
  *
@@ -244,9 +243,7 @@ export function fleetPulse(rows: readonly FleetRow[]): FleetPulse {
     else busiest.push(contributor);
   }
 
-  busiest.sort(
-    (a, b) => b.recent - a.recent || b.commits - a.commits || a.label.localeCompare(b.label),
-  );
+  busiest.sort((a, b) => b.recent - a.recent || b.commits - a.commits || a.label.localeCompare(b.label));
   dormant.sort((a, b) => a.label.localeCompare(b.label));
 
   const recent = sumTail(daily, windowDays - TREND_DAYS, windowDays);

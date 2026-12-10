@@ -80,11 +80,9 @@ function createToastStore() {
     // nothing failed, the read simply has not run yet, and at launch every
     // panel reported one at once.
     const requested = opts.kind ?? "info";
-    const kind: ToastKind =
-      requested === "error" && isDeferredUnderLoad(opts.message) ? "warning" : requested;
+    const kind: ToastKind = requested === "error" && isDeferredUnderLoad(opts.message) ? "warning" : requested;
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const duration =
-      opts.duration ?? (opts.action ? ACTION_DURATION_MS : DEFAULT_DURATIONS[kind]);
+    const duration = opts.duration ?? (opts.action ? ACTION_DURATION_MS : DEFAULT_DURATIONS[kind]);
 
     const item: ToastItem = {
       id,
@@ -135,7 +133,10 @@ function createToastStore() {
     if (timer) clearTimeout(timer);
     // Frozen while the user is on the stack: resumeAll restarts it.
     if (paused.has(id)) return;
-    timers.set(id, setTimeout(() => dismiss(id), duration));
+    timers.set(
+      id,
+      setTimeout(() => dismiss(id), duration),
+    );
   }
 
   function clear() {

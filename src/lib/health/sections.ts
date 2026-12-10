@@ -91,8 +91,7 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     id: "secrets",
     label: "Secrets",
     heading: "Working-tree secrets",
-    summary:
-      "Secrets matched in the working tree, located against Git. No secret values are shown.",
+    summary: "Secrets matched in the working tree, located against Git. No secret values are shown.",
   },
   {
     id: "issues",
@@ -136,12 +135,11 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     heading: "Host load",
     summary:
       "This machine's memory pressure, the agent sessions running on it, and what is using memory — for every repository, not just this one.",
-  },]);
+  },
+]);
 
 /** Section ids in rendered order. */
-export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(
-  HEALTH_SECTIONS.map((section) => section.id),
-);
+export const HEALTH_SECTION_IDS: readonly string[] = Object.freeze(HEALTH_SECTIONS.map((section) => section.id));
 
 /** DOM id of a section's region, used by both the section and its jump chip. */
 export function healthSectionDomId(id: string): string {

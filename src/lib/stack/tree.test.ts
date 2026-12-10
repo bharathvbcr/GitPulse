@@ -85,11 +85,7 @@ describe("stackTreeRows", () => {
   it("emits every node exactly once even when parent pointers form a cycle", () => {
     // The backend guards its own breadcrumb walk against this; the renderer
     // must not be the place a malformed payload turns into a hang.
-    const cyclic = [
-      node("a", "b", ["b"]),
-      node("b", "a", ["a"]),
-      node("main", null),
-    ];
+    const cyclic = [node("a", "b", ["b"]), node("b", "a", ["a"]), node("main", null)];
     const rows = stackTreeRows(cyclic);
     expect(rows.map((r) => r.node.branch_name).sort()).toEqual(["a", "b", "main"]);
   });
@@ -115,11 +111,7 @@ describe("stackTreeRows", () => {
 
 describe("descendantsOf", () => {
   it("returns everything stacked above a branch, nearest first", () => {
-    expect(descendantsOf(CHAIN, "main").map((n) => n.branch_name)).toEqual([
-      "feat-a",
-      "zzz-side",
-      "feat-b",
-    ]);
+    expect(descendantsOf(CHAIN, "main").map((n) => n.branch_name)).toEqual(["feat-a", "zzz-side", "feat-b"]);
     expect(descendantsOf(CHAIN, "feat-a").map((n) => n.branch_name)).toEqual(["feat-b"]);
     expect(descendantsOf(CHAIN, "feat-b")).toEqual([]);
   });
@@ -223,9 +215,7 @@ describe("stackBranchFacts", () => {
   });
 
   it("never reads a remote branch of the same name", () => {
-    const facts = stackBranchFacts("feat-a", [
-      branch("feat-a", { is_remote: true, commits_behind_base: 9 }),
-    ]);
+    const facts = stackBranchFacts("feat-a", [branch("feat-a", { is_remote: true, commits_behind_base: 9 })]);
     expect(facts).toBeNull();
   });
 });

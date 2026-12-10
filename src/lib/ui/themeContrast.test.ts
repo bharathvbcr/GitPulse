@@ -30,9 +30,7 @@ function contrast(foreground: readonly number[], background: readonly number[]):
 }
 
 function composite(foreground: readonly number[], background: readonly number[], alpha: number) {
-  return foreground.map((channel, index) =>
-    Math.round(channel * alpha + background[index] * (1 - alpha)),
-  );
+  return foreground.map((channel, index) => Math.round(channel * alpha + background[index] * (1 - alpha)));
 }
 
 describe("light-theme contrast contract", () => {
@@ -67,7 +65,9 @@ describe("light-theme contrast contract", () => {
         if (entry.isDirectory()) walk(child);
         else if (/\.(svelte|ts)$/.test(entry.name) && !/\.test\.ts$/.test(entry.name)) {
           const text = readFileSync(child, "utf8");
-          const hit = text.match(/(?<![\w\-/[])(?:placeholder:)?text-(?:textMuted\/(?:40|50|60|70|80)|accent\/(?:60|70|80))(?![\w/])/);
+          const hit = text.match(
+            /(?<![\w\-/[])(?:placeholder:)?text-(?:textMuted\/(?:40|50|60|70|80)|accent\/(?:60|70|80))(?![\w/])/,
+          );
           if (hit) offenders.push(`${entry.name}: ${hit[0]}`);
         }
       }
@@ -125,7 +125,9 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
     });
 
     it.each([...ROLES, "accent"])("keeps the ink on a %s fill at 4.5:1", (role) => {
-      expect(contrastRatio(triplet(theme, `c-on-${role}`), triplet(theme, `c-${role}`))).toBeGreaterThanOrEqual(TEXT_MIN);
+      expect(contrastRatio(triplet(theme, `c-on-${role}`), triplet(theme, `c-${role}`))).toBeGreaterThanOrEqual(
+        TEXT_MIN,
+      );
     });
 
     it.each(ROLES)("keeps %s text readable on its own 10% chip tint over every surface", (role) => {
@@ -185,7 +187,16 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
 
       const names = [
-        "keyword", "type", "string", "number", "function", "operator", "attribute", "property", "regex", "variable",
+        "keyword",
+        "type",
+        "string",
+        "number",
+        "function",
+        "operator",
+        "attribute",
+        "property",
+        "regex",
+        "variable",
         "punctuation",
       ];
 
@@ -200,17 +211,33 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       it.each(names)("keeps %s at 4.5:1 on the code background, the diff row tints and a selected line", (name) => {
         const colour = syntaxColour(name);
         for (const bg of codeBackgrounds) {
-          expect(contrastRatio(colour, bg), `${name} on rgb(${bg.map(Math.round).join(" ")})`).toBeGreaterThanOrEqual(TEXT_MIN);
+          expect(contrastRatio(colour, bg), `${name} on rgb(${bg.map(Math.round).join(" ")})`).toBeGreaterThanOrEqual(
+            TEXT_MIN,
+          );
         }
       });
 
       it("resolves every colour class tokenClass returns to a defined role", () => {
         const types = [
-          "keyword", "type", "string", "comment", "number", "function", "operator", "tag", "attribute",
-          "property", "punctuation", "regex", "variable", "text",
+          "keyword",
+          "type",
+          "string",
+          "comment",
+          "number",
+          "function",
+          "operator",
+          "tag",
+          "attribute",
+          "property",
+          "punctuation",
+          "regex",
+          "variable",
+          "text",
         ] as const;
         for (const type of types) {
-          const colour = tokenClass(type).split(/\s+/).find((token) => token.startsWith("text-"));
+          const colour = tokenClass(type)
+            .split(/\s+/)
+            .find((token) => token.startsWith("text-"));
           const role = colour?.match(/^text-syntax-([a-z]+)$/)?.[1];
           if (role) expect(names, `${type} -> ${colour}`).toContain(role);
           else expect(colour, type).toMatch(/^text-(faint|textPrimary\/90)$/);

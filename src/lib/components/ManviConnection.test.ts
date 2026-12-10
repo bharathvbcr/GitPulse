@@ -6,10 +6,7 @@ import { render } from "svelte/server";
 import { scopedRunnerPresentation } from "../harness/policyPresentation";
 import ManviConnection from "./ManviConnection.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "ManviConnection.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "ManviConnection.svelte"), "utf8");
 
 describe("ManviConnection capability truth", () => {
   it("distinguishes the user PTY from scoped model-authored execution", () => {

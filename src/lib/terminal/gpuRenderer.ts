@@ -234,8 +234,8 @@ export class WebglContextLostAttachError extends Error {
 
 export function isRecoverableWebglAttachError(error: unknown): boolean {
   return (
-    error instanceof WebglContextLostAttachError
-    || (typeof error === "object" && error !== null && (error as { recoverable?: unknown }).recoverable === true)
+    error instanceof WebglContextLostAttachError ||
+    (typeof error === "object" && error !== null && (error as { recoverable?: unknown }).recoverable === true)
   );
 }
 
@@ -301,10 +301,7 @@ function silenceAndDetachCanvas<TCanvas extends WebglHostCanvas<TCanvas>>(node: 
  * freeing any still-live partial WebGL context keeps the DOM renderer
  * unobstructed and prevents orphaned context-loss timers from firing later.
  */
-export function attachWebglAddon<
-  TAddon extends GpuAddon,
-  TCanvas extends WebglHostCanvas<TCanvas> = WebglHostCanvas,
->(
+export function attachWebglAddon<TAddon extends GpuAddon, TCanvas extends WebglHostCanvas<TCanvas> = WebglHostCanvas>(
   terminal: {
     element?: WebglHostElement<TCanvas> | null;
     screenElement?: WebglHostElement<TCanvas> | null;
@@ -363,8 +360,7 @@ export function attachWebglAddon<
   const host = terminal.screenElement ?? terminal.element;
   const canvases = [...(host?.querySelectorAll("canvas") ?? [])];
   const canvas =
-    canvases.find((node) => !before.has(node) && !isLayerCanvas(node))
-    ?? canvases.find((node) => !isLayerCanvas(node));
+    canvases.find((node) => !before.has(node) && !isLayerCanvas(node)) ?? canvases.find((node) => !isLayerCanvas(node));
   return {
     canvas,
     dispose: () => addon.dispose(),
@@ -848,14 +844,15 @@ export function createGpuRenderer(deps: {
     else withdraw();
   };
 
-  const stopSuspend = slots.onSuspend?.(() => {
-    if (closed) return;
-    const shouldReattach = wanted && !final;
-    toDom();
-    if (shouldReattach) {
-      stopWaiting ??= slots.wait(retry);
-    }
-  }) ?? null;
+  const stopSuspend =
+    slots.onSuspend?.(() => {
+      if (closed) return;
+      const shouldReattach = wanted && !final;
+      toDom();
+      if (shouldReattach) {
+        stopWaiting ??= slots.wait(retry);
+      }
+    }) ?? null;
 
   return {
     sync(want, enabled = true) {

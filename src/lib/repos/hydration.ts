@@ -6,12 +6,7 @@ import type { RepoChange } from "./events";
 import type { OperationState, RepoOperation } from "./operation";
 import type { createSessionBook } from "./sessionBook";
 import { parseStashList, type StashEntry } from "./stash";
-import type {
-  BranchStatsReport,
-  FileStatus,
-  RepoSession,
-  ResolvedRepo,
-} from "./storeTypes";
+import type { BranchStatsReport, FileStatus, RepoSession, ResolvedRepo } from "./storeTypes";
 import { needsFullPoll } from "./watchState";
 
 /**
@@ -60,12 +55,8 @@ export type HydrationFacet = "status" | "branches" | "metadata" | "all";
 export function facetForChange(change?: RepoChange | null): HydrationFacet {
   if (!change || !change.kinds || change.kinds.length === 0) return "all";
   const kinds = change.kinds;
-  const hasStatus = kinds.some(
-    (k) => k === "worktree" || k === "index" || k === "documents" || k === "ignore",
-  );
-  const hasBranches = kinds.some(
-    (k) => k === "refs" || k === "git_state" || k === "objects",
-  );
+  const hasStatus = kinds.some((k) => k === "worktree" || k === "index" || k === "documents" || k === "ignore");
+  const hasBranches = kinds.some((k) => k === "refs" || k === "git_state" || k === "objects");
   const hasMeta = kinds.some((k) => k === "config");
 
   if (hasStatus && !hasBranches && !hasMeta) return "status";
@@ -74,10 +65,7 @@ export function facetForChange(change?: RepoChange | null): HydrationFacet {
   return "all";
 }
 
-export function mergeFacets(
-  existing: HydrationFacet | undefined,
-  incoming: HydrationFacet,
-): HydrationFacet {
+export function mergeFacets(existing: HydrationFacet | undefined, incoming: HydrationFacet): HydrationFacet {
   if (!existing || existing === incoming) return incoming;
   if (existing === "all" || incoming === "all") return "all";
   return "all";
@@ -92,11 +80,7 @@ export function repositoryTrustRefused(cause: unknown): boolean {
   return ipcErrorKind(cause) === "repository_trust_required";
 }
 
-export function branchStatsKey(
-  name: string,
-  isRemote: boolean,
-  remoteName?: string | null,
-): string {
+export function branchStatsKey(name: string, isRemote: boolean, remoteName?: string | null): string {
   return `${isRemote ? "remote" : "local"}:${remoteName ?? ""}:${name}`;
 }
 
@@ -114,9 +98,7 @@ export function branchTipSignature(branches: readonly BranchInfo[]): string {
     .join("\n");
 }
 
-export type HydrationSessionPatch =
-  | Partial<RepoSession>
-  | ((current: RepoSession) => Partial<RepoSession>);
+export type HydrationSessionPatch = Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
 
 function withoutStatuses(patch: Partial<RepoSession>): Partial<RepoSession> {
   const kept = { ...patch };
@@ -150,10 +132,7 @@ export function createHydrationController(deps: HydrationDeps) {
     controller.abort();
   }
 
-  async function loadFileStatusFacet(
-    path: string,
-    signal?: AbortSignal,
-  ): Promise<FileStatusFacetPayload> {
+  async function loadFileStatusFacet(path: string, signal?: AbortSignal): Promise<FileStatusFacetPayload> {
     const statuses = await invokeFn<FileStatus[]>(
       "cmd_get_status",
       { repoPath: path },
@@ -169,8 +148,7 @@ export function createHydrationController(deps: HydrationDeps) {
   async function loadBranchGraphFacet(path: string): Promise<BranchGraphFacetPayload> {
     const branches = await invokeFn<BranchInfo[]>("cmd_list_branches", { repoPath: path });
     const currentBranch = branches.find((b) => b.is_current)?.name || null;
-    const defaultBranch =
-      branches.find((b) => b.is_default)?.name || currentBranch || "main";
+    const defaultBranch = branches.find((b) => b.is_default)?.name || currentBranch || "main";
     return {
       branches,
       currentBranch,
@@ -241,16 +219,12 @@ export function createHydrationController(deps: HydrationDeps) {
     snapshot: T,
   ): { patch: T; drainVerified: boolean } {
     if (live.branches.length === 0) return { patch: snapshot, drainVerified: false };
-    const liveByKey = new Map(
-      live.branches.map((b) => [branchStatsKey(b.name, b.is_remote, b.remote_name), b]),
-    );
+    const liveByKey = new Map(live.branches.map((b) => [branchStatsKey(b.name, b.is_remote, b.remote_name), b]));
 
     const liveReady = !live.statsPending && !live.statsFailed;
     const drainedRecord = statsDrained.get(id);
     const wasCleanlyDrained =
-      liveReady &&
-      !statsInflight.has(id) &&
-      drainedRecord?.signature === branchTipSignature(live.branches);
+      liveReady && !statsInflight.has(id) && drainedRecord?.signature === branchTipSignature(live.branches);
     const liveDefault = live.branches.find((b) => !b.is_remote && b.is_default)?.name ?? null;
     const snapDefault = snapshot.branches.find((b) => !b.is_remote && b.is_default)?.name ?? null;
     const drainedBase =
@@ -258,13 +232,10 @@ export function createHydrationController(deps: HydrationDeps) {
         ? drainedRecord.comparedTo
         : undefined;
     const measuredBase =
-      live.branches.find(
-        (b) => typeof b.compared_to === "string" && b.compared_to.length > 0,
-      )?.compared_to ??
+      live.branches.find((b) => typeof b.compared_to === "string" && b.compared_to.length > 0)?.compared_to ??
       drainedBase ??
       liveDefault;
-    const findNamedRef = (list: BranchInfo[], refName: string) =>
-      list.find((b) => b.name === refName);
+    const findNamedRef = (list: BranchInfo[], refName: string) => list.find((b) => b.name === refName);
     const liveBase = measuredBase ? findNamedRef(live.branches, measuredBase) : undefined;
     const snapBase = measuredBase ? findNamedRef(snapshot.branches, measuredBase) : undefined;
     const baseStable =
@@ -275,16 +246,10 @@ export function createHydrationController(deps: HydrationDeps) {
       liveBase.tip_commit_id === snapBase.tip_commit_id &&
       liveDefault === snapDefault;
 
-    const liveLocalNames = new Set(
-      live.branches.filter((b) => !b.is_remote).map((b) => b.name),
-    );
-    const snapLocalNames = new Set(
-      snapshot.branches.filter((b) => !b.is_remote).map((b) => b.name),
-    );
+    const liveLocalNames = new Set(live.branches.filter((b) => !b.is_remote).map((b) => b.name));
+    const snapLocalNames = new Set(snapshot.branches.filter((b) => !b.is_remote).map((b) => b.name));
     const strippedRemoteName = (b: BranchInfo) =>
-      b.remote_name && b.name.startsWith(`${b.remote_name}/`)
-        ? b.name.slice(b.remote_name.length + 1)
-        : b.name;
+      b.remote_name && b.name.startsWith(`${b.remote_name}/`) ? b.name.slice(b.remote_name.length + 1) : b.name;
 
     const donorByTip = new Map<string, BranchInfo>();
     if (baseStable && measuredBase) {
@@ -318,9 +283,7 @@ export function createHydrationController(deps: HydrationDeps) {
         (!!measuredBase && b.name === measuredBase) ||
         (b.is_remote && snapLocalNames.has(strippedRemoteName(b)));
       const newlyUnshadowedRemote =
-        b.is_remote &&
-        liveLocalNames.has(strippedRemoteName(b)) &&
-        !snapLocalNames.has(strippedRemoteName(b));
+        b.is_remote && liveLocalNames.has(strippedRemoteName(b)) && !snapLocalNames.has(strippedRemoteName(b));
 
       const carried = liveByKey.get(branchStatsKey(b.name, b.is_remote, b.remote_name));
       const carriedBaseMoved = (() => {
@@ -329,12 +292,7 @@ export function createHydrationController(deps: HydrationDeps) {
         const nextRef = findNamedRef(snapshot.branches, carried.compared_to);
         return !!prevRef && !!nextRef && prevRef.tip_commit_id !== nextRef.tip_commit_id;
       })();
-      if (
-        carried &&
-        carried.tip_commit_id === b.tip_commit_id &&
-        !newlyUnshadowedRemote &&
-        !carriedBaseMoved
-      ) {
+      if (carried && carried.tip_commit_id === b.tip_commit_id && !newlyUnshadowedRemote && !carriedBaseMoved) {
         return {
           ...b,
           additions: carried.additions,
@@ -413,11 +371,7 @@ export function createHydrationController(deps: HydrationDeps) {
     );
   }
 
-  async function fetchBranchStats(
-    id: string,
-    path: string,
-    generation: number,
-  ): Promise<void> {
+  async function fetchBranchStats(id: string, path: string, generation: number): Promise<void> {
     if (statsInflight.has(id)) return;
     const known = deps.sessionById(id);
     if (
@@ -436,8 +390,7 @@ export function createHydrationController(deps: HydrationDeps) {
     if (
       liveNow &&
       liveNow.generation === generation &&
-      (liveNow.statsFailed ||
-        liveNow.branches.some((b) => b.compared_to === undefined))
+      (liveNow.statsFailed || liveNow.branches.some((b) => b.compared_to === undefined))
     ) {
       deps.applyToSession(id, generation, { statsPending: true });
     }
@@ -496,10 +449,7 @@ export function createHydrationController(deps: HydrationDeps) {
         }
 
         const updates = new Map(
-          report.updates.map((update) => [
-            branchStatsKey(update.name, update.is_remote, update.remote_name),
-            update,
-          ]),
+          report.updates.map((update) => [branchStatsKey(update.name, update.is_remote, update.remote_name), update]),
         );
         let batchTouched = false;
         for (const [key, update] of updates) {
@@ -581,10 +531,8 @@ export function createHydrationController(deps: HydrationDeps) {
       await learnFamily(id, path, generation);
       if (snapshotRuns.get(id) !== run) return;
     }
-    const previousStatus =
-      facet === "status" || facet === "all" ? statusControllers.get(id) : undefined;
-    const statusController =
-      facet === "status" || facet === "all" ? new AbortController() : undefined;
+    const previousStatus = facet === "status" || facet === "all" ? statusControllers.get(id) : undefined;
+    const statusController = facet === "status" || facet === "all" ? new AbortController() : undefined;
     if (statusController) {
       statusControllers.set(id, statusController);
     }
@@ -638,9 +586,7 @@ export function createHydrationController(deps: HydrationDeps) {
         trustRequired: false,
         missing: false,
         hasHydrated: true,
-        ...(facet === "status" || facet === "all"
-          ? { statusPollFailures: 0, statusUnavailableSince: null }
-          : {}),
+        ...(facet === "status" || facet === "all" ? { statusPollFailures: 0, statusUnavailableSince: null } : {}),
       });
 
       if (facet === "all" || facet === "branches") {
@@ -649,9 +595,8 @@ export function createHydrationController(deps: HydrationDeps) {
           if (drainVerified && !statsInflight.has(id)) {
             const comparedTo =
               statsDrained.get(id)?.comparedTo ??
-              current.branches.find(
-                (b) => typeof b.compared_to === "string" && b.compared_to.length > 0,
-              )?.compared_to ??
+              current.branches.find((b) => typeof b.compared_to === "string" && b.compared_to.length > 0)
+                ?.compared_to ??
               null;
             statsDrained.set(id, {
               signature: branchTipSignature(current.branches),
@@ -683,15 +628,8 @@ export function createHydrationController(deps: HydrationDeps) {
     }
   }
 
-  function hydrate(
-    id: string,
-    path: string,
-    generation: number,
-    facet: HydrationFacet = "all",
-  ): Promise<void> {
-    return sessionBook.hydrates.run(id, generation, () =>
-      hydrateFacet(id, path, generation, facet),
-    );
+  function hydrate(id: string, path: string, generation: number, facet: HydrationFacet = "all"): Promise<void> {
+    return sessionBook.hydrates.run(id, generation, () => hydrateFacet(id, path, generation, facet));
   }
 
   return {

@@ -108,12 +108,8 @@ describe("resolveGraphLayout", () => {
 
 describe("graph viewport overflow geometry", () => {
   it("locks the flex item so content width cannot inflate the gutter", () => {
-    expect(graphViewportBoxStyle(440)).toBe(
-      "width:440px;max-width:440px;min-width:0px;flex-basis:440px;",
-    );
-    expect(graphContentBoxStyle(1_928)).toBe(
-      "width:1928px;min-width:1928px;height:100%;",
-    );
+    expect(graphViewportBoxStyle(440)).toBe("width:440px;max-width:440px;min-width:0px;flex-basis:440px;");
+    expect(graphContentBoxStyle(1_928)).toBe("width:1928px;min-width:1928px;height:100%;");
   });
 
   it("stays finite for corrupt measurements", () => {
@@ -169,9 +165,10 @@ describe("lanes past the canvas ceiling", () => {
       widthMode: "balanced",
     });
     expect(fits.clippedWidth).toBe(0);
-    expect(resolveGraphLayout({ measuredLaneWidth: 9_000, avatarSlotWidth: 0, availableWidth: 0, widthMode: "full" }).clippedWidth).toBe(
-      9_000 - MAX_GRAPH_CONTENT_WIDTH,
-    );
+    expect(
+      resolveGraphLayout({ measuredLaneWidth: 9_000, avatarSlotWidth: 0, availableWidth: 0, widthMode: "full" })
+        .clippedWidth,
+    ).toBe(9_000 - MAX_GRAPH_CONTENT_WIDTH);
   });
 
   it("words the cut in lanes, and says nothing when nothing is cut", () => {

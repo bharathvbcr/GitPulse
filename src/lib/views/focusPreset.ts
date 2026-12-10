@@ -1,10 +1,6 @@
 import type { ViewTab } from "../repos/persist";
 import { VIEW_NAV, type ViewNavItem } from "./viewNav";
-import {
-  sanitizeHiddenViews,
-  visibleViewNav,
-  type ViewVisibilityContext,
-} from "./viewVisibility";
+import { sanitizeHiddenViews, visibleViewNav, type ViewVisibilityContext } from "./viewVisibility";
 
 /**
  * One-click "Agent Focus" layout preset over `viewVisibility.ts`.
@@ -15,11 +11,7 @@ import {
  * and dock state in one click.
  */
 export const AGENT_FOCUS_VISIBLE_VIEWS: readonly ViewTab[] = ["work", "mavi"] as const;
-export const AGENT_FOCUS_HIDDEN_VIEWS: readonly ViewTab[] = [
-  "code",
-  "history",
-  "insights",
-] as const;
+export const AGENT_FOCUS_HIDDEN_VIEWS: readonly ViewTab[] = ["code", "history", "insights"] as const;
 
 export interface FocusPresetSnapshot {
   readonly previousHiddenViews: readonly ViewTab[];
@@ -58,13 +50,9 @@ export function isAgentFocusActive(state: FocusPresetState): boolean {
  * restored in one click. If the user is currently on a secondary view, moves
  * focus to `preferredTab` (default `"work"`).
  */
-export function enterAgentFocus(
-  state: FocusPresetState,
-  preferredTab: "work" | "mavi" = "work",
-): FocusPresetState {
+export function enterAgentFocus(state: FocusPresetState, preferredTab: "work" | "mavi" = "work"): FocusPresetState {
   if (state.active) return state;
-  const keepCurrent =
-    state.activeTab === "work" || state.activeTab === "mavi";
+  const keepCurrent = state.activeTab === "work" || state.activeTab === "mavi";
   return {
     active: true,
     hiddenViews: [...AGENT_FOCUS_HIDDEN_VIEWS],
@@ -95,13 +83,8 @@ export function exitAgentFocus(state: FocusPresetState): FocusPresetState {
 }
 
 /** One-click toggle between Agent Focus and the user's normal layout. */
-export function toggleAgentFocus(
-  state: FocusPresetState,
-  preferredTab: "work" | "mavi" = "work",
-): FocusPresetState {
-  return state.active
-    ? exitAgentFocus(state)
-    : enterAgentFocus(state, preferredTab);
+export function toggleAgentFocus(state: FocusPresetState, preferredTab: "work" | "mavi" = "work"): FocusPresetState {
+  return state.active ? exitAgentFocus(state) : enterAgentFocus(state, preferredTab);
 }
 
 /**

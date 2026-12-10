@@ -16,13 +16,7 @@
   } = $props();
 </script>
 
-<svg
-  data-view-guide-art
-  viewBox="0 0 256 96"
-  class="h-[76px] w-full"
-  role="img"
-  aria-hidden="true"
->
+<svg data-view-guide-art viewBox="0 0 256 96" class="h-[76px] w-full" role="img" aria-hidden="true">
   <rect width="256" height="96" rx="10" fill="rgb(var(--c-bg))" />
   <rect
     x="0.5"
@@ -43,8 +37,22 @@
     {#each [0, 1, 2] as row (row)}
       <rect x="10" y={24 + row * 22} width="236" height="18" rx="5" fill="rgb(var(--c-surface))" />
       <rect x="18" y={29 + row * 22} width="18" height="8" rx="4" fill="rgb(var(--c-accent))" fill-opacity="0.35" />
-      <rect x="42" y={30 + row * 22} width={90 - row * 12} height="6" rx="3" fill="rgb(var(--c-text-muted))" fill-opacity="0.45" />
-      <circle cx="228" cy={33 + row * 22} r="3.2" fill={row === 1 ? "rgb(var(--c-warn))" : "rgb(var(--c-ok))"} fill-opacity="0.8" />
+      <rect
+        x="42"
+        y={30 + row * 22}
+        width={90 - row * 12}
+        height="6"
+        rx="3"
+        fill="rgb(var(--c-text-muted))"
+        fill-opacity="0.45"
+      />
+      <circle
+        cx="228"
+        cy={33 + row * 22}
+        r="3.2"
+        fill={row === 1 ? "rgb(var(--c-warn))" : "rgb(var(--c-ok))"}
+        fill-opacity="0.8"
+      />
     {/each}
   {:else if view === "work"}
     {#each [0, 1, 2] as row (row)}
@@ -58,8 +66,24 @@
         fill={row === 0 ? "rgb(var(--c-danger))" : row === 1 ? "rgb(var(--c-warn))" : "rgb(var(--c-ok))"}
         fill-opacity="0.8"
       />
-      <rect x="24" y={30 + row * 22} width={88 - row * 8} height="6" rx="3" fill="rgb(var(--c-text))" fill-opacity="0.35" />
-      <rect x="188" y={29 + row * 22} width="48" height="8" rx="4" fill="rgb(var(--c-accent))" fill-opacity={row === 0 ? 0.28 : 0.12} />
+      <rect
+        x="24"
+        y={30 + row * 22}
+        width={88 - row * 8}
+        height="6"
+        rx="3"
+        fill="rgb(var(--c-text))"
+        fill-opacity="0.35"
+      />
+      <rect
+        x="188"
+        y={29 + row * 22}
+        width="48"
+        height="8"
+        rx="4"
+        fill="rgb(var(--c-accent))"
+        fill-opacity={row === 0 ? 0.28 : 0.12}
+      />
     {/each}
   {:else if view === "code" && section === "blame"}
     <rect x="10" y="24" width="236" height="62" rx="6" fill="rgb(var(--c-surface))" />
@@ -74,7 +98,15 @@
         fill={row < 2 ? "rgb(var(--c-accent))" : row < 4 ? "rgb(var(--c-warn))" : "rgb(var(--c-info))"}
         fill-opacity="0.55"
       />
-      <rect x="52" y={31 + row * 10} width={140 - row * 14} height="4.5" rx="2" fill="rgb(var(--c-text-muted))" fill-opacity="0.35" />
+      <rect
+        x="52"
+        y={31 + row * 10}
+        width={140 - row * 14}
+        height="4.5"
+        rx="2"
+        fill="rgb(var(--c-text-muted))"
+        fill-opacity="0.35"
+      />
     {/each}
   {:else if view === "code" && section === "map"}
     <rect x="10" y="24" width="72" height="62" rx="6" fill="rgb(var(--c-surface))" />
@@ -141,7 +173,15 @@
   {:else if view === "insights" && section === "coverage"}
     {#each [0, 1, 2, 3] as row (row)}
       <rect x="16" y={26 + row * 16} width="224" height="13" rx="4" fill="rgb(var(--c-surface))" />
-      <rect x="24" y={30 + row * 16} width="52" height="5" rx="2.5" fill="rgb(var(--c-text-muted))" fill-opacity="0.4" />
+      <rect
+        x="24"
+        y={30 + row * 16}
+        width="52"
+        height="5"
+        rx="2.5"
+        fill="rgb(var(--c-text-muted))"
+        fill-opacity="0.4"
+      />
       <rect x="120" y={31 + row * 16} width="110" height="5" rx="2.5" fill="rgb(var(--c-border))" fill-opacity="0.35" />
       <rect
         x="120"
@@ -170,7 +210,15 @@
         r="3"
         fill={row === 0 ? "rgb(var(--c-danger))" : row === 1 ? "rgb(var(--c-warn))" : "rgb(var(--c-ok))"}
       />
-      <rect x="100" y={35 + row * 16} width={70 - row * 8} height="5" rx="2.5" fill="rgb(var(--c-text-muted))" fill-opacity="0.4" />
+      <rect
+        x="100"
+        y={35 + row * 16}
+        width={70 - row * 8}
+        height="5"
+        rx="2.5"
+        fill="rgb(var(--c-text-muted))"
+        fill-opacity="0.4"
+      />
     {/each}
   {:else if view === "insights" && section === "storage"}
     <rect x="16" y="28" width="224" height="14" rx="7" fill="rgb(var(--c-border))" fill-opacity="0.25" />
@@ -178,7 +226,15 @@
     <rect x="112" y="28" width="52" height="14" fill="rgb(var(--c-warn))" fill-opacity="0.55" />
     {#each [0, 1, 2] as row (row)}
       <rect x="16" y={50 + row * 14} width="224" height="11" rx="4" fill="rgb(var(--c-surface))" />
-      <rect x="24" y={53 + row * 14} width={80 - row * 10} height="5" rx="2.5" fill="rgb(var(--c-text-muted))" fill-opacity="0.4" />
+      <rect
+        x="24"
+        y={53 + row * 14}
+        width={80 - row * 10}
+        height="5"
+        rx="2.5"
+        fill="rgb(var(--c-text-muted))"
+        fill-opacity="0.4"
+      />
       <rect x="200" y={53 + row * 14} width="28" height="5" rx="2.5" fill="rgb(var(--c-text))" fill-opacity="0.3" />
     {/each}
   {:else}

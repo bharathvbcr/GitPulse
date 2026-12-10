@@ -55,7 +55,11 @@ describe("peerInbox", () => {
 
   it("picks the newest wake that is for the tab", () => {
     const pending = parsePeerInboxPending({
-      wakes: [wire({ msg_id: "old" }), wire({ msg_id: "other", session_id: "term-2", provider_session_id: null }), wire({ msg_id: "new" })],
+      wakes: [
+        wire({ msg_id: "old" }),
+        wire({ msg_id: "other", session_id: "term-2", provider_session_id: null }),
+        wire({ msg_id: "new" }),
+      ],
       auto_wake: null,
     });
     expect(newestWakeFor(pending, { sessionId: "term-1", providerSessionId: null })?.msgId).toBe("new");
@@ -77,6 +81,10 @@ describe("peerInbox", () => {
   it("persists the toggle through cmd_peer_set_auto_wake", async () => {
     invoke.mockResolvedValue(true);
     await expect(persistPeerAutoWake("/r", "term-1", true)).resolves.toBe(true);
-    expect(invoke).toHaveBeenCalledWith("cmd_peer_set_auto_wake", { repoPath: "/r", sessionId: "term-1", enabled: true });
+    expect(invoke).toHaveBeenCalledWith("cmd_peer_set_auto_wake", {
+      repoPath: "/r",
+      sessionId: "term-1",
+      enabled: true,
+    });
   });
 });

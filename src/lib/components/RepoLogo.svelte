@@ -119,7 +119,9 @@
     ></span>
   {/if}
   <span
-    class="repo-logo-tile relative grid h-full w-full place-items-center overflow-hidden font-semibold leading-none text-white select-none {error ? 'ring-1 ring-danger' : ''}"
+    class="repo-logo-tile relative grid h-full w-full place-items-center overflow-hidden font-semibold leading-none text-white select-none {error
+      ? 'ring-1 ring-danger'
+      : ''}"
     style:border-radius="{radius}px"
     style:background-color={showImage ? "transparent" : TAB_COLOR_INK[tile]}
     style:font-size="{fontSize}px"
@@ -143,7 +145,16 @@
   </span>
   {#if pinned}
     <span class="repo-logo-pin absolute grid place-items-center rounded-full bg-accent" data-logo-pinned>
-      <svg viewBox="0 0 10 10" width="6" height="6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+      <svg
+        viewBox="0 0 10 10"
+        width="6"
+        height="6"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
         <path d="M5 6.6V9.2M3 1h4M3.6 1.1l-.5 3.1L1.8 5.6h6.4L6.9 4.2l-.5-3.1" />
       </svg>
     </span>

@@ -1,13 +1,5 @@
-import {
-  getNeighbors,
-  searchSymbols,
-  symbolsForFile,
-} from "./client";
-import type {
-  CodeintelEdge,
-  CodeintelFileSymbol,
-  CodeintelNeighbors,
-} from "./types";
+import { getNeighbors, searchSymbols, symbolsForFile } from "./client";
+import type { CodeintelEdge, CodeintelFileSymbol, CodeintelNeighbors } from "./types";
 
 export interface ResolvedDefinition {
   symbolName: string;
@@ -255,9 +247,7 @@ export async function loadFileSymbolIntelligence(
   }
 
   const sorted = [...page.items].sort((a, b) => a.span_start_line - b.span_start_line);
-  const targets = sorted
-    .slice(0, MAX_OUTLINE_NEIGHBOR_TARGETS)
-    .map((item) => item.qualified_name || item.symbol_name);
+  const targets = sorted.slice(0, MAX_OUTLINE_NEIGHBOR_TARGETS).map((item) => item.qualified_name || item.symbol_name);
 
   let neighborsByTarget = new Map<string, CodeintelNeighbors>();
   if (targets.length > 0) {
@@ -271,9 +261,7 @@ export async function loadFileSymbolIntelligence(
 
   const byStartLine = new Map<number, SymbolIntelligenceEntry>();
   const entries: SymbolIntelligenceEntry[] = sorted.map((symbol) => {
-    const neighbor =
-      neighborsByTarget.get(symbol.qualified_name) ??
-      neighborsByTarget.get(symbol.symbol_name);
+    const neighbor = neighborsByTarget.get(symbol.qualified_name) ?? neighborsByTarget.get(symbol.symbol_name);
     const entry: SymbolIntelligenceEntry = {
       symbol,
       callerCount: neighbor?.callers.total ?? 0,

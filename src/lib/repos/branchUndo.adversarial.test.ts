@@ -2,8 +2,11 @@ import { get } from "svelte/store";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MutationOutcome, MutationTarget } from "./storeTypes";
 
-const createBranch = vi.fn<(name: string, startPoint?: string, target?: MutationTarget | null) => Promise<MutationOutcome>>();
-vi.mock("../stores/repoStore", () => ({ repoStore: { createBranch: (...args: Parameters<typeof createBranch>) => createBranch(...args) } }));
+const createBranch =
+  vi.fn<(name: string, startPoint?: string, target?: MutationTarget | null) => Promise<MutationOutcome>>();
+vi.mock("../stores/repoStore", () => ({
+  repoStore: { createBranch: (...args: Parameters<typeof createBranch>) => createBranch(...args) },
+}));
 
 import { toastStore } from "../stores/toastStore";
 import { offerBranchUndo } from "./branchUndo";
@@ -29,19 +32,42 @@ describe("attack 5: Undo", () => {
   it("HOLDS: a double click while a restore is running creates each branch once and the second click keeps the offer", async () => {
     const gate = deferred<MutationOutcome>();
     createBranch.mockReturnValue(gate.promise);
-    offerBranchUndo("Deleted", [{ name: "x", tip: "a" }, { name: "y", tip: "b" }], target);
+    offerBranchUndo(
+      "Deleted",
+      [
+        { name: "x", tip: "a" },
+        { name: "y", tip: "b" },
+      ],
+      target,
+    );
     const first = undoToast()!.action!.onClick();
     const second = undoToast()!.action!.onClick();
     expect(await second).toBe(false);
     gate.resolve({ ok: true });
     expect(await first).toBe(true);
     expect(createBranch.mock.calls.map((c) => c[0])).toEqual(["x", "y"]);
-    expect(get(toastStore).filter((t) => t.message.startsWith("Restored")).map((t) => t.message)).toEqual(["Restored 2 branches"]);
+    expect(
+      get(toastStore)
+        .filter((t) => t.message.startsWith("Restored"))
+        .map((t) => t.message),
+    ).toEqual(["Restored 2 branches"]);
   });
 
   it("HOLDS: an Undo whose tab closed restores nothing and names every branch with its sha", async () => {
-    createBranch.mockResolvedValue({ ok: false, error: "The repository changed while this was waiting; nothing was run.", refused: true, surfaced: false });
-    offerBranchUndo("Deleted 2", [{ name: "x", tip: "a1" }, { name: "y", tip: "b2" }], target);
+    createBranch.mockResolvedValue({
+      ok: false,
+      error: "The repository changed while this was waiting; nothing was run.",
+      refused: true,
+      surfaced: false,
+    });
+    offerBranchUndo(
+      "Deleted 2",
+      [
+        { name: "x", tip: "a1" },
+        { name: "y", tip: "b2" },
+      ],
+      target,
+    );
     expect(await undoToast()!.action!.onClick()).toBe(false);
     const message = get(toastStore).find((t) => t.kind === "error")!.message;
     expect(message).toContain("x at a1");
@@ -55,7 +81,14 @@ describe("attack 5: Undo", () => {
       made.add(name);
       return { ok: true };
     });
-    offerBranchUndo("Deleted", [{ name: "x", tip: "a" }, { name: "x", tip: "b" }], target);
+    offerBranchUndo(
+      "Deleted",
+      [
+        { name: "x", tip: "a" },
+        { name: "x", tip: "b" },
+      ],
+      target,
+    );
     expect(await undoToast()!.action!.onClick()).toBe(true);
     expect(createBranch.mock.calls.map((c) => [c[0], c[1]])).toEqual([["x", "b"]]);
     const report = get(toastStore).find((t) => t.message.startsWith("Restored 1 of 2"))!;

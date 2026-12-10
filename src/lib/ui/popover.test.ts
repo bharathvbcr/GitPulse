@@ -17,8 +17,7 @@ function fakeWindow(viewport = { width: 1000, height: 800 }) {
     },
     removeEventListener(type: string, handler: EventListener, capture?: boolean) {
       const index = listeners.findIndex(
-        (entry) =>
-          entry.type === type && entry.handler === handler && entry.capture === (capture === true),
+        (entry) => entry.type === type && entry.handler === handler && entry.capture === (capture === true),
       );
       if (index >= 0) listeners.splice(index, 1);
     },
@@ -91,13 +90,7 @@ describe("popover listener registration", () => {
     // pointerdown and Escape capture so a stopPropagation below cannot
     // suppress dismissal; scroll captures because scroll does not bubble at
     // all, so a bubble listener would never see an inner scroller move.
-    expect(win.shape()).toEqual([
-      "contextmenu",
-      "keydown:capture",
-      "pointerdown:capture",
-      "resize",
-      "scroll:capture",
-    ]);
+    expect(win.shape()).toEqual(["contextmenu", "keydown:capture", "pointerdown:capture", "resize", "scroll:capture"]);
     handle.destroy();
   });
 
@@ -204,7 +197,11 @@ describe("popover dismissal", () => {
     const checkbox = { nodeType: 1, tagName: "INPUT", type: "checkbox" };
     const node = fakeNode({ width: 100, height: 50 }, [field, button, checkbox]);
     let active: unknown = field;
-    vi.stubGlobal("document", { get activeElement() { return active; } });
+    vi.stubGlobal("document", {
+      get activeElement() {
+        return active;
+      },
+    });
     const { seen, options } = dismissals({ dismiss: { scroll: true, resize: true } });
     const handle = popover(node, options as PopoverOptions);
     win.dispatch("scroll", { target: { nodeType: 1 } }, true);

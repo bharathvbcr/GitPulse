@@ -1,9 +1,4 @@
-import {
-  boundAgentPrompt,
-  safeBlock,
-  safeText,
-  AGENT_CONTEXT_CLIP_NOTE,
-} from "../terminal/agentPromptText";
+import { boundAgentPrompt, safeBlock, safeText, AGENT_CONTEXT_CLIP_NOTE } from "../terminal/agentPromptText";
 import {
   isPromptLauncher,
   TERMINAL_SESSION_CANCELED,
@@ -16,8 +11,7 @@ import { describeError } from "../ui/copy/describeFailure";
 export const AGENT_COMMIT_NO_REPO = "Open a repository before asking an agent to commit.";
 export const AGENT_COMMIT_CONFLICTS = "Resolve merge conflicts before asking an agent to commit.";
 export const AGENT_COMMIT_CLEAN = "No uncommitted changes to commit.";
-export const AGENT_COMMIT_UNSUPPORTED_LAUNCHER =
-  "Unsupported agent launcher. Choose Antigravity or Claude.";
+export const AGENT_COMMIT_UNSUPPORTED_LAUNCHER = "Unsupported agent launcher. Choose Antigravity or Claude.";
 
 export interface CommitFileRef {
   path: string;
@@ -98,11 +92,7 @@ export function formatCommitAgentPrompt(options: CommitAgentPromptOptions): stri
 /**
  * Generates the terminal CLI invocation string for the selected agent.
  */
-export function getAgentCommitCliCommand(
-  launcher: PromptLauncher,
-  prompt: string,
-  repoPath?: string,
-): string {
+export function getAgentCommitCliCommand(launcher: PromptLauncher, prompt: string, repoPath?: string): string {
   const safeDir = repoPath ? `cd ${posixShellQuote(repoPath)} && ` : "";
   if (launcher === "agy") {
     return `${safeDir}agy --prompt-interactive ${posixShellQuote(prompt)}`;
@@ -127,11 +117,7 @@ function posixShellQuote(value: string): string {
  * Generates an agent SDK script snippet (e.g. Google Antigravity Python SDK or Claude CLI SDK)
  * demonstrating how to run or embed this task programmatically.
  */
-export function getAgentCommitSdkSnippet(
-  launcher: PromptLauncher,
-  prompt: string,
-  repoPath: string,
-): string {
+export function getAgentCommitSdkSnippet(launcher: PromptLauncher, prompt: string, repoPath: string): string {
   if (launcher === "agy") {
     return [
       `# Google Antigravity SDK - Autonomous Commit Agent`,

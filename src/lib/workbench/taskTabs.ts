@@ -60,7 +60,7 @@ export function publishTaskChrome(next: TaskChrome): void {
 }
 
 export function taskTabLabel(tab: TaskTab): string {
-  const title = tab.draft ? (tab.title.trim() || "New task") : tab.title;
+  const title = tab.draft ? tab.title.trim() || "New task" : tab.title;
   return displayTitle(title, 28);
 }
 

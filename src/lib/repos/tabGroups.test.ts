@@ -228,11 +228,7 @@ describe("computeTabLayout", () => {
         layout.visibleItems.map((it) =>
           it.kind === "group-header" ? it.group : it.kind === "tab" ? it.tab.id : it.id,
         ),
-      ).toEqual([
-        "devtools",
-        "dev1",
-        "web",
-      ]);
+      ).toEqual(["devtools", "dev1", "web"]);
       expect(layout.visibleTabs.map((t) => t.id)).toEqual(["dev1"]);
     });
 
@@ -244,11 +240,15 @@ describe("computeTabLayout", () => {
       ];
 
       // Switch to dev2
-      const layoutDev2 = computeTabLayout(makeTabsWithActive("dev2"), [], undefined, [], undefined, { collapseInactive: true });
+      const layoutDev2 = computeTabLayout(makeTabsWithActive("dev2"), [], undefined, [], undefined, {
+        collapseInactive: true,
+      });
       expect(layoutDev2.visibleTabs.map((t) => t.id)).toEqual(["dev2"]);
 
       // Switch to web1
-      const layoutWeb1 = computeTabLayout(makeTabsWithActive("web1"), [], undefined, [], undefined, { collapseInactive: true });
+      const layoutWeb1 = computeTabLayout(makeTabsWithActive("web1"), [], undefined, [], undefined, {
+        collapseInactive: true,
+      });
       expect(layoutWeb1.visibleTabs.map((t) => t.id)).toEqual(["web1"]);
       expect(layoutWeb1.groups.find((g) => g.group === "devtools")?.isCollapsed).toBe(true);
       expect(layoutWeb1.groups.find((g) => g.group === "web")?.isCollapsed).toBe(false);
@@ -314,9 +314,10 @@ describe("computeTabLayout", () => {
 
       // Only the focused active tab t1 is visible
       expect(layout.visibleTabs.map((t) => t.id)).toEqual(["t1"]);
-      expect(
-        layout.visibleItems.map((it) => (it.kind === "group-header" ? it.group : it.id)),
-      ).toEqual(["devtools", "t1"]);
+      expect(layout.visibleItems.map((it) => (it.kind === "group-header" ? it.group : it.id))).toEqual([
+        "devtools",
+        "t1",
+      ]);
 
       // Inactive tab with shells is marked as collapsed inside group
       const t2Item = layout.allItems.find((it): it is TabItem => it.kind === "tab" && it.id === "t2")!;
@@ -342,9 +343,11 @@ describe("computeTabLayout", () => {
 
       // Only dev1 tab is visible; backend is collapsed into header showing terminalCount
       expect(layout.visibleTabs.map((t) => t.id)).toEqual(["dev1"]);
-      expect(
-        layout.visibleItems.map((it) => (it.kind === "group-header" ? it.group : it.id)),
-      ).toEqual(["devtools", "dev1", "backend"]);
+      expect(layout.visibleItems.map((it) => (it.kind === "group-header" ? it.group : it.id))).toEqual([
+        "devtools",
+        "dev1",
+        "backend",
+      ]);
     });
 
     it("keeps tabs with active shells visible when keepActiveShells is true", () => {

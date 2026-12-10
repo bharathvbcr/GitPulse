@@ -82,13 +82,7 @@ describe("buildMatcher", () => {
    * `{2,4}` registered — and takes 5.0 s at 26 characters, tripling every two.
    */
   it("treats {n} and {n,m} repetition as repetition", () => {
-    for (const pattern of [
-      "(?:\\w|(\\w+){2,4}){3}",
-      "(\\w+){2,4}",
-      "(a+){2}",
-      "(?:a|a){3}",
-      "(a|a){2,5}",
-    ]) {
+    for (const pattern of ["(?:\\w|(\\w+){2,4}){3}", "(\\w+){2,4}", "(a+){2}", "(?:a|a){3}", "(a|a){2,5}"]) {
       expect(hasUnboundedNesting(pattern), pattern).toBe(true);
     }
   });
@@ -108,16 +102,7 @@ describe("buildMatcher", () => {
    * ending in a character it cannot match.
    */
   it("every pattern it admits runs fast on an adversarial input", () => {
-    const admitted = [
-      "(foo|bar)+$",
-      "(a|b)*$",
-      "(\\d+)$",
-      "a*$",
-      "x?$",
-      "(?:x|y)+$",
-      "[a-z]+$",
-      "^src/.*\\.ts$",
-    ];
+    const admitted = ["(foo|bar)+$", "(a|b)*$", "(\\d+)$", "a*$", "x?$", "(?:x|y)+$", "[a-z]+$", "^src/.*\\.ts$"];
     const hostile = "a".repeat(40) + "!";
     for (const pattern of admitted) {
       expect(hasUnboundedNesting(pattern), pattern).toBe(false);
@@ -172,9 +157,7 @@ describe("findMatches", () => {
   });
 
   it("keeps the non-empty hits of a pattern that can also match nothing", () => {
-    expect(findMatches(["abc"], "b*", { regex: true }).matches).toEqual([
-      { lineIndex: 0, colStart: 1, length: 1 },
-    ]);
+    expect(findMatches(["abc"], "b*", { regex: true }).matches).toEqual([{ lineIndex: 0, colStart: 1, length: 1 }]);
   });
 
   it("stops at the cap and says so instead of reporting a floor as a total", () => {
@@ -233,10 +216,7 @@ describe("findMatches", () => {
     // The diff searches line content with the +/- marker stripped, without
     // materialising a second copy of a 300,000-line array.
     const raw = ["+added text", "-removed text", " context"];
-    const result = findMatches(
-      { length: raw.length, at: (i: number) => raw[i].slice(1) },
-      "added",
-    );
+    const result = findMatches({ length: raw.length, at: (i: number) => raw[i].slice(1) }, "added");
     expect(result.matches).toEqual([{ lineIndex: 0, colStart: 0, length: 5 }]);
   });
 
@@ -322,8 +302,9 @@ describe("match navigation", () => {
 
 describe("matchLabel", () => {
   it("counts the current hit against the total", () => {
-    expect(matchLabel({ matches: [{ lineIndex: 0, colStart: 0, length: 1 }], truncated: false, invalid: false }, 0))
-      .toBe("1 of 1");
+    expect(
+      matchLabel({ matches: [{ lineIndex: 0, colStart: 0, length: 1 }], truncated: false, invalid: false }, 0),
+    ).toBe("1 of 1");
   });
 
   it("marks a capped count as a floor rather than a total", () => {
@@ -336,9 +317,9 @@ describe("matchLabel", () => {
   });
 
   it("distinguishes a refused pattern from a malformed one", () => {
-    expect(
-      matchLabel({ matches: [], truncated: false, invalid: true, reason: "unbounded" }, 0),
-    ).toBe("pattern may not terminate");
+    expect(matchLabel({ matches: [], truncated: false, invalid: true, reason: "unbounded" }, 0)).toBe(
+      "pattern may not terminate",
+    );
   });
 
   it("says no matches when there are none, and labels a truncated zero-match scan partial", () => {
@@ -442,12 +423,7 @@ describe("sliceTokensWithMatches", () => {
   it("falls back to single plain token when token lengths do not sum to line length", () => {
     const line = "hello world";
     const brokenTokens: TestToken[] = [{ text: "hello", color: "ident" }];
-    const out = sliceTokensWithMatches(
-      line,
-      brokenTokens,
-      [{ start: 6, end: 11, active: true }],
-      fallback,
-    );
+    const out = sliceTokensWithMatches(line, brokenTokens, [{ start: 6, end: 11, active: true }], fallback);
     expect(out).toEqual([
       { text: "hello ", color: "plain", match: "none" },
       { text: "world", color: "plain", match: "active" },

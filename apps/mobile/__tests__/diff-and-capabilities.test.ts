@@ -1,11 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { computeWordDiff, parseUnifiedDiffToFlatLines } from "../src/diff/mobileDiff";
 import { assertSecureRelayUrl } from "../src/client/noiseRelayTransport";
-import {
-  deriveCapabilityBadges,
-  parsePairingQrPayload,
-  type SessionSnapshot,
-} from "../src/protocol/types";
+import { deriveCapabilityBadges, parsePairingQrPayload, type SessionSnapshot } from "../src/protocol/types";
 
 function makeSession(overrides: Partial<SessionSnapshot>): SessionSnapshot {
   return {
@@ -56,10 +52,7 @@ describe("Honest capability badges across harnesses", () => {
         },
       }),
     );
-    expect(badges.map((b) => b.label)).toEqual([
-      "Ungated / Native Only",
-      "Queued — Next Turn",
-    ]);
+    expect(badges.map((b) => b.label)).toEqual(["Ungated / Native Only", "Queued — Next Turn"]);
   });
 
   it("labels Codex Tier 1 as Codex App-Server and Manvi as Manvi Policy Authority", () => {
@@ -100,22 +93,12 @@ describe("Honest capability badges across harnesses", () => {
 describe("Flat-span mobile diff model & QR pairing parser", () => {
   it("computes intra-line word diff segments and hunk line numbers", () => {
     const intra = computeWordDiff("const mode = 'testing';", "const mode = 'enforced';");
-    expect(intra.original_segments.some((s) => s.kind === "Removed" && s.text === "testing")).toBe(
-      true,
-    );
-    expect(intra.modified_segments.some((s) => s.kind === "Added" && s.text === "enforced")).toBe(
-      true,
-    );
+    expect(intra.original_segments.some((s) => s.kind === "Removed" && s.text === "testing")).toBe(true);
+    expect(intra.modified_segments.some((s) => s.kind === "Added" && s.text === "enforced")).toBe(true);
 
     const lines = parseUnifiedDiffToFlatLines(
       "main.go",
-      [
-        "@@ -118,3 +118,3 @@",
-        " func main() {",
-        "-  paywall := \"testing\"",
-        "+  paywall := \"enforced\"",
-        " }",
-      ].join("\n"),
+      ["@@ -118,3 +118,3 @@", " func main() {", '-  paywall := "testing"', '+  paywall := "enforced"', " }"].join("\n"),
     );
 
     expect(lines[0]?.type).toBe("hdr");
@@ -138,8 +121,7 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
       safety_code: "482-910",
       expires_at_ms: NOW + 5 * 60_000,
     };
-    const parse = (over: Record<string, unknown>) =>
-      parsePairingQrPayload(JSON.stringify({ ...good, ...over }), NOW);
+    const parse = (over: Record<string, unknown>) => parsePairingQrPayload(JSON.stringify({ ...good, ...over }), NOW);
 
     it("accepts a well-formed payload", () => {
       expect(parse({}).safety_code).toBe("482-910");

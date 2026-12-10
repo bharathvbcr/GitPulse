@@ -182,7 +182,10 @@ describe("resumers", () => {
 
 describe("what a PTY's end does to its conversation", () => {
   const exit = (overrides: Partial<{ signal: string; ended_by_gitpulse: boolean; error: string | null }> = {}) => ({
-    signal: "", ended_by_gitpulse: false, error: null, ...overrides,
+    signal: "",
+    ended_by_gitpulse: false,
+    error: null,
+    ...overrides,
   });
 
   // S2-08: GitPulse's own Close never offers Resume; a signal from outside does.
@@ -192,7 +195,11 @@ describe("what a PTY's end does to its conversation", () => {
     expect(endedFromOutside(exit())).toBe(false);
     expect(endedFromOutside(exit({ ended_by_gitpulse: true }))).toBe(false);
     // GitPulse stopped a session it could not serve: not what the person asked for.
-    expect(endedFromOutside(exit({ signal: "Hangup: 1", ended_by_gitpulse: true, error: "Terminal output could not be read" }))).toBe(true);
+    expect(
+      endedFromOutside(
+        exit({ signal: "Hangup: 1", ended_by_gitpulse: true, error: "Terminal output could not be read" }),
+      ),
+    ).toBe(true);
   });
 
   // S2-02: a Close or a clean exit ends the record; an outside signal keeps it, marked.
@@ -221,7 +228,13 @@ describe("the conversation a start records", () => {
     store.begin(launch(ID));
     store.bind(ID, "term-1");
     const before = store.list();
-    const decided = conversationForStart(store, { attach: "term-1", resumeId: null, args: ["--model", "opus"], record, newId: () => OTHER });
+    const decided = conversationForStart(store, {
+      attach: "term-1",
+      resumeId: null,
+      args: ["--model", "opus"],
+      record,
+      newId: () => OTHER,
+    });
     expect(decided).toEqual({ args: ["--model", "opus"], sessionId: ID, resume: null });
     expect(store.list()).toEqual(before);
     expect(store.byTerminal("term-1")?.sessionId).toBe(ID);
@@ -229,7 +242,13 @@ describe("the conversation a start records", () => {
 
   it("a takeover of a PTY with no record names nothing and records nothing", () => {
     const store = createHostedClaudeStore(null);
-    const decided = conversationForStart(store, { attach: "term-9", resumeId: null, args: undefined, record, newId: () => OTHER });
+    const decided = conversationForStart(store, {
+      attach: "term-9",
+      resumeId: null,
+      args: undefined,
+      record,
+      newId: () => OTHER,
+    });
     expect(decided.sessionId).toBeNull();
     expect(decided.resume).toBeNull();
     expect(store.list()).toEqual([]);
@@ -237,12 +256,29 @@ describe("the conversation a start records", () => {
 
   it("a fresh launch and a typed resume launch each record exactly one", () => {
     const store = createHostedClaudeStore(null);
-    const fresh = conversationForStart(store, { attach: null, resumeId: null, args: ["--model", "opus"], record, newId: () => OTHER });
+    const fresh = conversationForStart(store, {
+      attach: null,
+      resumeId: null,
+      args: ["--model", "opus"],
+      record,
+      newId: () => OTHER,
+    });
     expect(fresh).toEqual({ args: ["--model", "opus"], sessionId: OTHER, resume: null });
     expect(store.list().map((r) => r.sessionId)).toEqual([OTHER]);
-    const resumed = conversationForStart(store, { attach: null, resumeId: ID, args: undefined, record, newId: () => "unused" });
+    const resumed = conversationForStart(store, {
+      attach: null,
+      resumeId: ID,
+      args: undefined,
+      record,
+      newId: () => "unused",
+    });
     expect(resumed).toEqual({ args: undefined, sessionId: ID, resume: { session_id: ID, fork: false } });
-    expect(store.list().map((r) => r.sessionId).sort()).toEqual([ID, OTHER].sort());
+    expect(
+      store
+        .list()
+        .map((r) => r.sessionId)
+        .sort(),
+    ).toEqual([ID, OTHER].sort());
   });
 
   it("records a forked session as a distinct hosted record while keeping the source intact and verifies transcript gating", () => {
@@ -312,18 +348,21 @@ describe("resolveClaudeForkSource", () => {
     });
 
     // Unhosted transcript discovered on disk by backend: must NOT borrow bypass mode from bypassOther.
-    expect(
-      resolveClaudeForkSource(store, "/work/wt-src", OTHER.toUpperCase(), { caseInsensitive: false }),
-    ).toEqual({ sessionId: OTHER, mode: null });
+    expect(resolveClaudeForkSource(store, "/work/wt-src", OTHER.toUpperCase(), { caseInsensitive: false })).toEqual({
+      sessionId: OTHER,
+      mode: null,
+    });
 
     // Non-claude record matching backend id must NOT inherit its mode as a claude mode.
-    expect(
-      resolveClaudeForkSource(store, "/work/wt-src", agyId, { caseInsensitive: false }),
-    ).toEqual({ sessionId: agyId, mode: null });
+    expect(resolveClaudeForkSource(store, "/work/wt-src", agyId, { caseInsensitive: false })).toEqual({
+      sessionId: agyId,
+      mode: null,
+    });
 
     // Direct match on hosted claude record keeps its recorded mode.
-    expect(
-      resolveClaudeForkSource(store, "/work/wt-src", bypassOther, { caseInsensitive: false }),
-    ).toEqual({ sessionId: bypassOther, mode: "bypass" });
+    expect(resolveClaudeForkSource(store, "/work/wt-src", bypassOther, { caseInsensitive: false })).toEqual({
+      sessionId: bypassOther,
+      mode: "bypass",
+    });
   });
 });

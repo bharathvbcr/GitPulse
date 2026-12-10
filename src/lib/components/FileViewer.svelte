@@ -10,11 +10,7 @@
   import { overwriteNote } from "../files/overwriteNote";
   import { draftPaths } from "../files/openDocuments";
   import { loadPersistedEditorTabs, savePersistedEditorTabs } from "../files/editorTabPersist";
-  import {
-    createLatestOwnerRegistry,
-    editorFileSaveQueue,
-    type LatestOwnerLease,
-  } from "../files/serialSave";
+  import { createLatestOwnerRegistry, editorFileSaveQueue, type LatestOwnerLease } from "../files/serialSave";
 
   const tabCache = createRepoPanelCache<{
     tabs: EditorTabState;
@@ -128,7 +124,6 @@
   let livePulseToggle: HTMLButtonElement | undefined = $state();
   let pathStrip: HTMLElement | undefined = $state();
 
-
   let explorerOpen = $state(true);
   // App-wide and remembered across launches (`livePulsePref`), so hiding Live
   // pulse sticks across repository switches and restarts.
@@ -196,21 +191,23 @@
       explorerForcedWithOuterSidebar = false;
     }
   });
-  const effectiveExplorerOpen = $derived(
-    explorerOpen && (!outerExplorerDocked || explorerForcedWithOuterSidebar),
+  const effectiveExplorerOpen = $derived(explorerOpen && (!outerExplorerDocked || explorerForcedWithOuterSidebar));
+  let paneLayout = $derived(
+    resolveFilePaneLayout({
+      containerWidth: fileViewWidth,
+      explorerRequested: effectiveExplorerOpen,
+      dashboardRequested: dashboardOpen,
+      preferredPane: preferredSidePane,
+      compactPane,
+    }),
   );
-  let paneLayout = $derived(resolveFilePaneLayout({
-    containerWidth: fileViewWidth,
-    explorerRequested: effectiveExplorerOpen,
-    dashboardRequested: dashboardOpen,
-    preferredPane: preferredSidePane,
-    compactPane,
-  }));
   // The tree may grow, but not into the editor's minimum — or the dashboard,
   // which stays a fixed rail beside it. Each side column is a floating card
   // whose margins the editor has to leave room for too.
   let explorerReserve = $derived(
-    FILE_EDITOR_MIN_WIDTH + FILE_SIDE_CARD_GUTTERS + (paneLayout.dashboardVisible ? FILE_DASHBOARD_WIDTH + FILE_SIDE_CARD_GUTTERS : 0),
+    FILE_EDITOR_MIN_WIDTH +
+      FILE_SIDE_CARD_GUTTERS +
+      (paneLayout.dashboardVisible ? FILE_DASHBOARD_WIDTH + FILE_SIDE_CARD_GUTTERS : 0),
   );
 
   let pathSegments = $derived.by(() => (activeTabPath ? activeTabPath.split("/") : []));
@@ -234,12 +231,20 @@
     });
     // Open tabs outlive this component (the cache, then storage), so they are
     // claimed in the store whether or not they are on screen.
-    claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+    claimDocuments(
+      repo,
+      HOLDER,
+      tabState.tabs.map((tab) => tab.path),
+    );
     if (isExplorerBrowseFolder(repo)) return;
-    savePersistedEditorTabs(repo, {
-      tabs: tabState.tabs.map((tab) => ({ path: tab.path, preview: tab.preview })),
-      active: tabState.active,
-    }, commit);
+    savePersistedEditorTabs(
+      repo,
+      {
+        tabs: tabState.tabs.map((tab) => ({ path: tab.path, preview: tab.preview })),
+        active: tabState.active,
+      },
+      commit,
+    );
   }
 
   function previewFile(path: string) {
@@ -272,10 +277,7 @@
    * a draft another host (a terminal split) still shows is that host's to
    * keep, so it neither asks nor goes.
    */
-  async function confirmDiscardDrafts(
-    candidatePaths: readonly string[],
-    closing: boolean,
-  ): Promise<string[] | null> {
+  async function confirmDiscardDrafts(candidatePaths: readonly string[], closing: boolean): Promise<string[] | null> {
     const repo = hydratedRepo;
     if (!repo) return null;
     // An accepted save owns the disk outcome. Let it settle before deciding
@@ -290,9 +292,8 @@
       (path) => hasDraft(repo, path) && !(closing && isHeldElsewhere(repo, path, HOLDER)),
     );
     if (dirtyPaths.length === 0) return [];
-    const names = dirtyPaths.length <= 3
-      ? dirtyPaths.map((path) => `• ${path}`).join("\n")
-      : `${dirtyPaths.length} files`;
+    const names =
+      dirtyPaths.length <= 3 ? dirtyPaths.map((path) => `• ${path}`).join("\n") : `${dirtyPaths.length} files`;
     const confirmed = await askConfirm({
       title: "Discard Unsaved Edits?",
       message: `These editor drafts have not been saved:\n${names}`,
@@ -347,9 +348,7 @@
     if (!keepPath) return;
     const repo = hydratedRepo;
     if (!repo) return;
-    const pathsToClose = tabState.tabs
-      .filter((tab) => tab.path !== keepPath)
-      .map((tab) => tab.path);
+    const pathsToClose = tabState.tabs.filter((tab) => tab.path !== keepPath).map((tab) => tab.path);
     if (!(await closeTabsAfterConfirm(pathsToClose))) return;
     tabState = pinEditorTab(tabState, keepPath);
     syncSelectedFilePath();
@@ -372,12 +371,7 @@
    * draft's own base; a string saves against that version, which is how
    * Overwrite names the one it already saw; null is an unconditional write.
    */
-  async function saveDraft(
-    path: string,
-    newContent: string,
-    overrideBase?: string | null,
-    overwrite = false,
-  ) {
+  async function saveDraft(path: string, newContent: string, overrideBase?: string | null, overwrite = false) {
     // The repository the save was started in, not whichever repository is open
     // when it settles.
     const repo = hydratedRepo;
@@ -456,18 +450,15 @@
     if (!repo || !activeTabPath) return;
     // Rust validates containment and rebuilds the absolute path; a failure
     // surfaces rather than leaving a menu item that quietly does nothing.
-    void openInDefaultApp(repo, activeTabPath).catch((err) =>
-      repoStore.setError(describeError(err, "repo")),
-    );
+    void openInDefaultApp(repo, activeTabPath).catch((err) => repoStore.setError(describeError(err, "repo")));
   }
 
   async function openActiveInPreferredEditor() {
     const repo = activeRoot;
     if (!repo || !activeTabPath || isBrowseFolder) return;
     const revealed = $revealRequest;
-    const line = revealed && revealed.path === activeTabPath && revealed.line && revealed.line > 0
-      ? revealed.line
-      : undefined;
+    const line =
+      revealed && revealed.path === activeTabPath && revealed.line && revealed.line > 0 ? revealed.line : undefined;
     try {
       await openInPreferredEditor(repo, activeTabPath, { line });
     } catch (err) {
@@ -520,9 +511,7 @@
 
   function toggleSidePane(pane: FileSidePane) {
     const requested = pane === "explorer" ? effectiveExplorerOpen : dashboardOpen;
-    const visible = pane === "explorer"
-      ? paneLayout.explorerVisible
-      : paneLayout.dashboardVisible;
+    const visible = pane === "explorer" ? paneLayout.explorerVisible : paneLayout.dashboardVisible;
     preferredSidePane = pane;
 
     if (visible) {
@@ -602,14 +591,22 @@
       !fileViewRoot ||
       fileViewRoot.closest("[inert]") ||
       !isSurfaceShortcutVisible(fileViewRoot)
-    ) return;
+    )
+      return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey) {
       e.preventDefault();
       toggleSidePane("explorer");
     } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "d") {
       e.preventDefault();
       toggleSidePane("dashboard");
-    } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "o" && activeTabPath && !isBrowseFolder) {
+    } else if (
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      e.key.toLowerCase() === "o" &&
+      activeTabPath &&
+      !isBrowseFolder
+    ) {
       if (isSurfaceShortcutEligible(fileViewRoot, e.target)) {
         e.preventDefault();
         void openActiveInPreferredEditor();
@@ -684,7 +681,11 @@
         preferredSidePane = "explorer";
       }
       // Tabs restored from storage are open before any mutation announces them.
-      claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+      claimDocuments(
+        repo,
+        HOLDER,
+        tabState.tabs.map((tab) => tab.path),
+      );
       // Leaving a read-only browse folder restores the repository's own active tab
       // so a browse-only file name does not try to load inside the Git repository.
       if (prevWasBrowse && !browsingNow) {
@@ -825,7 +826,9 @@
     // grows enough to restore an editor split, do not resurrect it on a later
     // resize unless the user requests it again.
     if (paneLayout.mode !== "compact" && compactPane !== null) {
-      untrack(() => { compactPane = null; });
+      untrack(() => {
+        compactPane = null;
+      });
     }
   });
 
@@ -840,10 +843,7 @@
         return;
       }
       const active = document.activeElement;
-      if (
-        active instanceof Element &&
-        active.closest("[data-terminal-dock], [role='dialog'], [data-page-search]")
-      ) {
+      if (active instanceof Element && active.closest("[data-terminal-dock], [role='dialog'], [data-page-search]")) {
         return;
       }
       if (isCommitSearchChord(e)) {
@@ -863,9 +863,7 @@
     const stopResize = fileViewRoot
       ? observeResize(fileViewRoot, (entries) => {
           const measured = entries.find((entry) => entry.target === fileViewRoot)?.contentRect.width;
-          fileViewWidth = typeof measured === "number" && Number.isFinite(measured) && measured > 0
-            ? measured
-            : 0;
+          fileViewWidth = typeof measured === "number" && Number.isFinite(measured) && measured > 0 ? measured : 0;
         })
       : () => {};
     if (fileViewRoot) {
@@ -905,7 +903,9 @@
       aria-label="{paneLayout.explorerVisible ? 'Hide' : 'Show'} Explorer"
       aria-pressed={paneLayout.explorerVisible}
       title="{paneLayout.explorerVisible ? 'Hide' : 'Show'} Explorer ({shortcutTextLabel('⌘B', $hostPlatform.os)})"
-      class="gp-icon-btn shrink-0 {paneLayout.explorerVisible ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'}"
+      class="gp-icon-btn shrink-0 {paneLayout.explorerVisible
+        ? 'text-accent bg-accent/15'
+        : 'text-textMuted hover:text-textPrimary'}"
     >
       {#if paneLayout.explorerVisible}
         <PanelLeftClose size={14} />
@@ -922,68 +922,72 @@
       <!-- The strip listens for the arrow keys but is not itself a tab stop:
            the roving tabindex on the tabs is what the user lands on. -->
       <div class="relative min-w-0 flex-1 h-full">
-      <div
-        bind:this={tabStrip}
-        class="flex items-stretch gap-1 min-w-0 h-full overflow-x-auto gp-header-scroll py-1"
-        role="tablist"
-        aria-label="Open files"
-        tabindex="-1"
-        onkeydown={handleTabStripKeydown}
-      >
-        {#each openTabs as tab (tab.path)}
-          {@const isActive = tab.path === activeTabPath}
-          {@const tabDirty = isTabDirty(tab.path)}
-          {@const tabKind = isBrowseFolder ? "clean" : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
-          <div
-            role="tab"
-            data-editor-tab={tab.path}
-            tabindex={isActive ? 0 : -1}
-            aria-selected={isActive}
-            aria-controls={EDITOR_PANE_ID}
-            onclick={() => activateTab(tab.path)}
-            ondblclick={() => pinFile(tab.path)}
-            onkeydown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                activateTab(tab.path);
-              }
-            }}
-            class="px-2 flex items-center gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group cursor-pointer {isActive
-              ? 'bg-background text-textPrimary font-semibold shadow-card'
-              : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'} {tab.preview ? 'italic' : ''}"
-            title={tabDirty
-              ? `${tab.path} — Unsaved changes`
-              : tab.preview ? `${tab.path} (preview — double-click to pin)` : tab.path}
-          >
-            <LanguageLogo filePath={tab.path} size={13} class="shrink-0" />
-            <span class="truncate">{tab.name}</span>
-            {#if tabDirty}
-              <span
-                class="w-1.5 h-1.5 rounded-full bg-warn not-italic shrink-0"
-                title="Unsaved changes"
-                aria-label="Unsaved changes"
-              ></span>
-            {:else if tabKind !== "clean"}
-              <span
-                class="w-1.5 h-1.5 rounded-full bg-accent not-italic shrink-0"
-                title={statusBadgeLabel(tabKind, true)}
-                aria-label={statusBadgeLabel(tabKind, true)}
-              ></span>
-            {/if}
-            <button
-              type="button"
-              tabindex="-1"
-              onclick={(e) => closeTab(tab.path, e)}
-              class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
-              aria-label={`Close ${tab.name}`}
-              title="Close tab"
+        <div
+          bind:this={tabStrip}
+          class="flex items-stretch gap-1 min-w-0 h-full overflow-x-auto gp-header-scroll py-1"
+          role="tablist"
+          aria-label="Open files"
+          tabindex="-1"
+          onkeydown={handleTabStripKeydown}
+        >
+          {#each openTabs as tab (tab.path)}
+            {@const isActive = tab.path === activeTabPath}
+            {@const tabDirty = isTabDirty(tab.path)}
+            {@const tabKind = isBrowseFolder
+              ? "clean"
+              : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
+            <div
+              role="tab"
+              data-editor-tab={tab.path}
+              tabindex={isActive ? 0 : -1}
+              aria-selected={isActive}
+              aria-controls={EDITOR_PANE_ID}
+              onclick={() => activateTab(tab.path)}
+              ondblclick={() => pinFile(tab.path)}
+              onkeydown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  activateTab(tab.path);
+                }
+              }}
+              class="px-2 flex items-center gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group cursor-pointer {isActive
+                ? 'bg-background text-textPrimary font-semibold shadow-card'
+                : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'} {tab.preview ? 'italic' : ''}"
+              title={tabDirty
+                ? `${tab.path} — Unsaved changes`
+                : tab.preview
+                  ? `${tab.path} (preview — double-click to pin)`
+                  : tab.path}
             >
-              <X size={11} />
-            </button>
-          </div>
-        {/each}
-      </div>
-      <ScrollCue target={tabStrip} axis="x" />
+              <LanguageLogo filePath={tab.path} size={13} class="shrink-0" />
+              <span class="truncate">{tab.name}</span>
+              {#if tabDirty}
+                <span
+                  class="w-1.5 h-1.5 rounded-full bg-warn not-italic shrink-0"
+                  title="Unsaved changes"
+                  aria-label="Unsaved changes"
+                ></span>
+              {:else if tabKind !== "clean"}
+                <span
+                  class="w-1.5 h-1.5 rounded-full bg-accent not-italic shrink-0"
+                  title={statusBadgeLabel(tabKind, true)}
+                  aria-label={statusBadgeLabel(tabKind, true)}
+                ></span>
+              {/if}
+              <button
+                type="button"
+                tabindex="-1"
+                onclick={(e) => closeTab(tab.path, e)}
+                class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
+                aria-label={`Close ${tab.name}`}
+                title="Close tab"
+              >
+                <X size={11} />
+              </button>
+            </div>
+          {/each}
+        </div>
+        <ScrollCue target={tabStrip} axis="x" />
       </div>
     {/if}
 
@@ -996,7 +1000,8 @@
           onclick={closeOtherTabs}
           aria-label="Close other tabs"
           title="Close other tabs"
-          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
+          class="gp-icon-btn text-textMuted hover:text-textPrimary"
+          data-size="sm"
         >
           <Columns2 size={13} />
         </button>
@@ -1005,7 +1010,8 @@
           onclick={closeAllTabs}
           aria-label="Close all tabs"
           title="Close all tabs"
-          class="gp-icon-btn text-textMuted hover:text-danger" data-size="sm"
+          class="gp-icon-btn text-textMuted hover:text-danger"
+          data-size="sm"
         >
           <XCircle size={13} />
         </button>
@@ -1018,8 +1024,14 @@
         onclick={() => toggleSidePane("dashboard")}
         aria-pressed={paneLayout.dashboardVisible}
         aria-label="{paneLayout.dashboardVisible ? 'Hide' : 'Show'} Live pulse dashboard"
-        title="{paneLayout.dashboardVisible ? 'Hide' : 'Show'} Live pulse dashboard ({shortcutTextLabel('⌘⇧D', $hostPlatform.os)})"
-        class="gp-btn px-2! flex items-center gap-1 text-meta {paneLayout.dashboardVisible ? 'border-accent bg-accent/15 text-accent font-semibold' : ''}" data-size="sm"
+        title="{paneLayout.dashboardVisible ? 'Hide' : 'Show'} Live pulse dashboard ({shortcutTextLabel(
+          '⌘⇧D',
+          $hostPlatform.os,
+        )})"
+        class="gp-btn px-2! flex items-center gap-1 text-meta {paneLayout.dashboardVisible
+          ? 'border-accent bg-accent/15 text-accent font-semibold'
+          : ''}"
+        data-size="sm"
       >
         <Activity size={12} />
         <span>Live pulse</span>
@@ -1035,49 +1047,56 @@
       question a breadcrumb exists to answer — "where is this?" — and the
       answer used to require scrolling the tree by hand.
     -->
-    <div class="flex items-center justify-between gap-2 px-2.5 py-1 gp-section-edge shrink-0 text-xs" data-file-path-strip>
+    <div
+      class="flex items-center justify-between gap-2 px-2.5 py-1 gp-section-edge shrink-0 text-xs"
+      data-file-path-strip
+    >
       <div class="relative min-w-0 flex-1">
-      <nav
-        bind:this={pathStrip}
-        class="gp-header-scroll text-meta text-textMuted font-mono"
-        aria-label="Path to the open file"
-      >
-        <div class="flex items-center gap-0.5 min-w-max py-0.5">
-        {#each pathSegments as seg, idx}
-          {#if idx > 0}
-            <ChevronRight size={10} class="shrink-0 text-faint" aria-hidden="true" />
-          {/if}
-          {#if idx === pathSegments.length - 1}
-            <span class="text-textPrimary font-semibold select-text">{seg}</span>
-          {:else}
-            {@const dir = pathSegments.slice(0, idx + 1).join("/")}
-            <button
-              type="button"
-              onclick={() => revealDirectory(dir)}
-              title="Reveal {dir}/ in the Explorer"
-              class="shrink-0 rounded px-1 py-0.5 hover:bg-surfaceHover hover:text-textPrimary transition-colors"
-            >{seg}</button>
-          {/if}
-        {/each}
+        <nav
+          bind:this={pathStrip}
+          class="gp-header-scroll text-meta text-textMuted font-mono"
+          aria-label="Path to the open file"
+        >
+          <div class="flex items-center gap-0.5 min-w-max py-0.5">
+            {#each pathSegments as seg, idx}
+              {#if idx > 0}
+                <ChevronRight size={10} class="shrink-0 text-faint" aria-hidden="true" />
+              {/if}
+              {#if idx === pathSegments.length - 1}
+                <span class="text-textPrimary font-semibold select-text">{seg}</span>
+              {:else}
+                {@const dir = pathSegments.slice(0, idx + 1).join("/")}
+                <button
+                  type="button"
+                  onclick={() => revealDirectory(dir)}
+                  title="Reveal {dir}/ in the Explorer"
+                  class="shrink-0 rounded px-1 py-0.5 hover:bg-surfaceHover hover:text-textPrimary transition-colors"
+                  >{seg}</button
+                >
+              {/if}
+            {/each}
 
-        {#if activeKind !== "clean"}
-          <span class="ml-1.5 shrink-0 px-1.5 py-0.2 text-micro font-semibold rounded {statusBadgeClass(activeKind)}">
-            {statusBadgeLabel(activeKind, true)}
-          </span>
-        {/if}
-        {#if activeTabDirty}
-          <span class="ml-1.5 shrink-0 text-micro font-semibold text-warn">Unsaved</span>
-        {/if}
-        </div>
-      </nav>
-      <ScrollCue target={pathStrip} axis="x" />
+            {#if activeKind !== "clean"}
+              <span
+                class="ml-1.5 shrink-0 px-1.5 py-0.2 text-micro font-semibold rounded {statusBadgeClass(activeKind)}"
+              >
+                {statusBadgeLabel(activeKind, true)}
+              </span>
+            {/if}
+            {#if activeTabDirty}
+              <span class="ml-1.5 shrink-0 text-micro font-semibold text-warn">Unsaved</span>
+            {/if}
+          </div>
+        </nav>
+        <ScrollCue target={pathStrip} axis="x" />
       </div>
 
       <div class="flex items-center gap-1 shrink-0">
         <button
           type="button"
           onclick={copyActivePath}
-          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
+          class="gp-icon-btn text-textMuted hover:text-textPrimary"
+          data-size="sm"
           aria-label="Copy relative path"
           title="Copy relative path"
         >
@@ -1085,62 +1104,70 @@
         </button>
 
         {#if !isBrowseFolder}
-        <button
-          type="button"
-          onclick={() => void openActiveInPreferredEditor()}
-          class="gp-btn px-1.5! text-micro flex items-center gap-1 text-textMuted hover:text-textPrimary"
-          data-size="sm"
-          data-testid="file-open-in-editor"
-          aria-label="Open in preferred editor"
-          title="Open in preferred editor (O)"
-        >
-          <FileCode2 size={11} />
-          <span class="hidden md:inline">Editor</span>
-        </button>
+          <button
+            type="button"
+            onclick={() => void openActiveInPreferredEditor()}
+            class="gp-btn px-1.5! text-micro flex items-center gap-1 text-textMuted hover:text-textPrimary"
+            data-size="sm"
+            data-testid="file-open-in-editor"
+            aria-label="Open in preferred editor"
+            title="Open in preferred editor (O)"
+          >
+            <FileCode2 size={11} />
+            <span class="hidden md:inline">Editor</span>
+          </button>
 
-        <button
-          type="button"
-          onclick={openActiveInDefaultApp}
-          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
-          aria-label="Open in default application"
-          title="Open in Default Application"
-        >
-          <ExternalLink size={12} />
-        </button>
+          <button
+            type="button"
+            onclick={openActiveInDefaultApp}
+            class="gp-icon-btn text-textMuted hover:text-textPrimary"
+            data-size="sm"
+            aria-label="Open in default application"
+            title="Open in Default Application"
+          >
+            <ExternalLink size={12} />
+          </button>
 
-        <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
+          <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
 
-        <button
-          type="button"
-          onclick={inspectInDiff}
-          class="gp-btn px-1.5! text-micro flex items-center gap-1 text-info" data-size="sm"
-          title="View in Diff Tab"
-        >
-          <Layers size={11} />
-          <span>Diff</span>
-        </button>
+          <button
+            type="button"
+            onclick={inspectInDiff}
+            class="gp-btn px-1.5! text-micro flex items-center gap-1 text-info"
+            data-size="sm"
+            title="View in Diff Tab"
+          >
+            <Layers size={11} />
+            <span>Diff</span>
+          </button>
 
-        <!-- Diff is this file's uncommitted change; History is the way back
+          <!-- Diff is this file's uncommitted change; History is the way back
              through the commits before it, each opening on the Diff page. -->
-        <FileHistoryMenu repoPath={$currentRepoPath} path={activeTabPath} />
+          <FileHistoryMenu repoPath={$currentRepoPath} path={activeTabPath} />
 
-        <!-- A toggle, not a destination: the open file reads as its blame
+          <!-- A toggle, not a destination: the open file reads as its blame
              in place, and the tabs, tree and selection stay where they are. -->
-        <button
-          type="button"
-          onclick={toggleBlameLens}
-          aria-pressed={$explorerLens.lens === "blame"}
-          data-blame-lens
-          class="gp-btn px-1.5! text-micro flex items-center gap-1 {$explorerLens.lens === 'blame' ? 'text-accent bg-accent/15 border-accent!' : 'text-accent'}" data-size="sm"
-          title={$explorerLens.lens === "blame" ? "Back to the editor" : "Show Git blame for this file"}
-        >
-          <GitCommit size={11} />
-          <span>Blame</span>
-        </button>
+          <button
+            type="button"
+            onclick={toggleBlameLens}
+            aria-pressed={$explorerLens.lens === "blame"}
+            data-blame-lens
+            class="gp-btn px-1.5! text-micro flex items-center gap-1 {$explorerLens.lens === 'blame'
+              ? 'text-accent bg-accent/15 border-accent!'
+              : 'text-accent'}"
+            data-size="sm"
+            title={$explorerLens.lens === "blame" ? "Back to the editor" : "Show Git blame for this file"}
+          >
+            <GitCommit size={11} />
+            <span>Blame</span>
+          </button>
         {:else}
-        <span class="px-1.5 py-0.5 rounded bg-surface border border-edge text-micro text-textMuted" data-testid="file-viewer-readonly-badge">
-          Read-only folder
-        </span>
+          <span
+            class="px-1.5 py-0.5 rounded bg-surface border border-edge text-micro text-textMuted"
+            data-testid="file-viewer-readonly-badge"
+          >
+            Read-only folder
+          </span>
         {/if}
       </div>
     </div>
@@ -1212,8 +1239,7 @@
             draftContent={activeDraft?.content ?? null}
             dirty={activeTabDirty}
             onSave={(newContent) => saveDraft(activeTabPath, newContent)}
-            onDraftChange={(newContent, sourceContent) =>
-              handleDraftChange(activeTabPath, newContent, sourceContent)}
+            onDraftChange={(newContent, sourceContent) => handleDraftChange(activeTabPath, newContent, sourceContent)}
             onRequestDiscard={() => requestDiscardDraft(activeTabPath)}
             onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
           />

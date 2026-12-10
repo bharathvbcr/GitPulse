@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  hunkSymbolLabels,
-  symbolForHunk,
-  type HunkLineRange,
-  type SymbolSpan,
-} from "./symbolGroups";
+import { hunkSymbolLabels, symbolForHunk, type HunkLineRange, type SymbolSpan } from "./symbolGroups";
 
 const symbols: SymbolSpan[] = [
   { symbol_name: "outer", span_start_line: 1, span_end_line: 40 },

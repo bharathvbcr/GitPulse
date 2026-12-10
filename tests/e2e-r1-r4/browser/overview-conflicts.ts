@@ -27,11 +27,7 @@ window.addEventListener("unhandledrejection", (event) => crashes.push(String(eve
 const REPO = "/workspace/GitPulse";
 const REPO_B = "/workspace/GitPulse-B";
 let activeMode: "clean" | "dirty" | "conflicted" | "parked" =
-  scenario === "dirty"
-    ? "dirty"
-    : scenario === "conflicted"
-      ? "conflicted"
-      : "clean";
+  scenario === "dirty" ? "dirty" : scenario === "conflicted" ? "conflicted" : "clean";
 
 const getFixture = () => makeRepoFixtures(activeMode, REPO);
 
@@ -79,8 +75,7 @@ mockIPCWithEvents((cmd, args) => {
     cmd_list_repo_files: () => fx.statuses.map((s) => s.path),
     cmd_task_view: () => ({ available: false, store_path: "", leases: [], error: "" }),
     cmd_worktree_task: () => null,
-    cmd_list_worktrees: () =>
-      reqRepo === REPO_B ? makeRepoFixtures("clean", REPO_B).worktrees : fx.worktrees,
+    cmd_list_worktrees: () => (reqRepo === REPO_B ? makeRepoFixtures("clean", REPO_B).worktrees : fx.worktrees),
     cmd_github_context: () => ({
       available: false,
       cli_present: false,
@@ -188,9 +183,9 @@ function findHideConflictsButton(): HTMLButtonElement | undefined {
     ...(bar ? [...bar.querySelectorAll("button")] : []),
     ...(section ? [...section.querySelectorAll("button")] : []),
   ];
-  return candidates.find((btn) =>
-    /^(hide|close)$/i.test(btn.textContent?.trim() ?? "") ||
-    /hide|close/i.test(btn.getAttribute("aria-label") ?? ""),
+  return candidates.find(
+    (btn) =>
+      /^(hide|close)$/i.test(btn.textContent?.trim() ?? "") || /hide|close/i.test(btn.getAttribute("aria-label") ?? ""),
   );
 }
 
@@ -200,7 +195,9 @@ let pane: Record<string, unknown> | undefined;
 try {
   conflictSessions.clear();
   if (scenario === "drafts") {
-    const draftSnap = makeRepoFixtures("conflicted", REPO).conflictDocs["src/conflict.ts"] as Parameters<typeof conflictSessions.open>[1];
+    const draftSnap = makeRepoFixtures("conflicted", REPO).conflictDocs["src/conflict.ts"] as Parameters<
+      typeof conflictSessions.open
+    >[1];
     const opened = conflictSessions.open(REPO, draftSnap);
     conflictSessions.edit(REPO, "src/conflict.ts", {
       ...opened.state,
@@ -219,26 +216,24 @@ try {
   await settle(60);
 
   const initialWorkView = stage.querySelector(".work-overview");
-  const layoutBefore =
-    stage.querySelector("[data-overview-layout]")?.getAttribute("data-overview-layout") ?? null;
+  const layoutBefore = stage.querySelector("[data-overview-layout]")?.getAttribute("data-overview-layout") ?? null;
   dataSummary.layoutBefore = layoutBefore;
 
   check("WorkView mounts inside WorkOverviewPane", () => Boolean(initialWorkView));
-  check("Overview fits viewport width without horizontal overflow", () =>
-    stage.scrollWidth <= stage.clientWidth + 1,
-  );
+  check("Overview fits viewport width without horizontal overflow", () => stage.scrollWidth <= stage.clientWidth + 1);
 
   if (scenario === "conflicted") {
     const arrived = await until(() => Boolean(stage.querySelector("#work-conflicts .resolve-page")), "ConflictEditor");
-    check("conflicted repo leads Overview with #work-conflicts", () =>
-      arrived &&
-      stage.querySelector("[data-overview-layout]")?.getAttribute("data-overview-layout") === "with-conflicts",
+    check(
+      "conflicted repo leads Overview with #work-conflicts",
+      () =>
+        arrived &&
+        stage.querySelector("[data-overview-layout]")?.getAttribute("data-overview-layout") === "with-conflicts",
     );
-    check("conflicted repo omits Hide button so live conflicts cannot be hidden", () =>
-      !findHideConflictsButton(),
-    );
-    check("WorkView DOM node identity preserved in conflicted layout", () =>
-      stage.querySelector(".work-overview") === initialWorkView,
+    check("conflicted repo omits Hide button so live conflicts cannot be hidden", () => !findHideConflictsButton());
+    check(
+      "WorkView DOM node identity preserved in conflicted layout",
+      () => stage.querySelector(".work-overview") === initialWorkView,
     );
   } else {
     const conflictsBtn = findOverviewConflictsButton();
@@ -264,21 +259,22 @@ try {
       stage.querySelector("[data-overview-layout]")?.getAttribute("data-overview-layout") ?? null;
     dataSummary.activeElementId = document.activeElement?.id ?? null;
 
-    check("opening Conflicts/Resolve reveals #work-conflicts and ConflictEditor", () =>
-      openedSection && Boolean(stage.querySelector("#work-conflicts")),
+    check(
+      "opening Conflicts/Resolve reveals #work-conflicts and ConflictEditor",
+      () => openedSection && Boolean(stage.querySelector("#work-conflicts")),
     );
-    check("opening #work-conflicts focuses section#work-conflicts", () =>
-      document.activeElement?.id === "work-conflicts",
+    check(
+      "opening #work-conflicts focuses section#work-conflicts",
+      () => document.activeElement?.id === "work-conflicts",
     );
-    check("WorkView DOM node identity is preserved when opening Conflicts", () =>
-      stage.querySelector(".work-overview") === initialWorkView,
+    check(
+      "WorkView DOM node identity is preserved when opening Conflicts",
+      () => stage.querySelector(".work-overview") === initialWorkView,
     );
 
     if (scenario === "repo-switch") {
       dataSummary.panelOpenAfterReveal = get(conflictsPanelOpen);
-      check("conflictsPanelOpen becomes true while #work-conflicts is open", () =>
-        get(conflictsPanelOpen) === true,
-      );
+      check("conflictsPanelOpen becomes true while #work-conflicts is open", () => get(conflictsPanelOpen) === true);
 
       await repoStore.openRepo(REPO_B);
       repoStore.setActiveTab("work", "overview");
@@ -291,10 +287,12 @@ try {
       dataSummary.panelOpenAfterRepoSwitch = get(conflictsPanelOpen);
       dataSummary.layoutAfterClose =
         stage.querySelector("[data-overview-layout]")?.getAttribute("data-overview-layout") ?? null;
-      check("switching repository closes manual #work-conflicts and resets conflictsPanelOpen", () =>
-        closedOnSwitch &&
-        stage.querySelector("[data-overview-layout]")?.getAttribute("data-overview-layout") === "overview" &&
-        get(conflictsPanelOpen) === false,
+      check(
+        "switching repository closes manual #work-conflicts and resets conflictsPanelOpen",
+        () =>
+          closedOnSwitch &&
+          stage.querySelector("[data-overview-layout]")?.getAttribute("data-overview-layout") === "overview" &&
+          get(conflictsPanelOpen) === false,
       );
 
       if (conflictsBtn) {
@@ -312,9 +310,7 @@ try {
       }
       await settle(20);
       dataSummary.panelOpenAfterUnmount = get(conflictsPanelOpen);
-      check("unmounting WorkOverviewPane resets conflictsPanelOpen to false", () =>
-        get(conflictsPanelOpen) === false,
-      );
+      check("unmounting WorkOverviewPane resets conflictsPanelOpen to false", () => get(conflictsPanelOpen) === false);
     } else {
       const hideBtn = findHideConflictsButton();
       dataSummary.hasHideButton = Boolean(hideBtn);
@@ -325,10 +321,12 @@ try {
       dataSummary.layoutAfterClose =
         stage.querySelector("[data-overview-layout]")?.getAttribute("data-overview-layout") ?? null;
 
-      check("closing clean #work-conflicts returns to overview layout without unmounting WorkView", () =>
-        Boolean(hideBtn) &&
-        !stage.querySelector("#work-conflicts") &&
-        stage.querySelector(".work-overview") === initialWorkView,
+      check(
+        "closing clean #work-conflicts returns to overview layout without unmounting WorkView",
+        () =>
+          Boolean(hideBtn) &&
+          !stage.querySelector("#work-conflicts") &&
+          stage.querySelector(".work-overview") === initialWorkView,
       );
 
       if (scenario === "transition") {
@@ -339,15 +337,17 @@ try {
           "live conflict arrival",
           3000,
         );
-        check("live conflict transition reveals #work-conflicts without remounting WorkView", () =>
-          liveArrived && stage.querySelector(".work-overview") === initialWorkView,
+        check(
+          "live conflict transition reveals #work-conflicts without remounting WorkView",
+          () => liveArrived && stage.querySelector(".work-overview") === initialWorkView,
         );
 
         activeMode = "clean";
         await repoStore.refresh();
         const cleared = await until(() => !stage.querySelector("#work-conflicts"), "live conflict cleared", 3000);
-        check("resolving live conflict restores overview without remounting WorkView", () =>
-          cleared && stage.querySelector(".work-overview") === initialWorkView,
+        check(
+          "resolving live conflict restores overview without remounting WorkView",
+          () => cleared && stage.querySelector(".work-overview") === initialWorkView,
         );
       }
     }
@@ -383,8 +383,9 @@ const payload = {
   diagnostics: JSON.stringify(dataSummary),
 };
 
-document.getElementById("verdict")!.textContent =
-  results.map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`).join("\n");
+document.getElementById("verdict")!.textContent = results
+  .map((r) => `${r.pass ? "PASS" : "FAIL"} ${r.name}`)
+  .join("\n");
 document.documentElement.setAttribute("data-gp-result", encodeURIComponent(JSON.stringify(payload)));
 const report = params.get("report");
 if (report?.startsWith("/__gp_result/")) {

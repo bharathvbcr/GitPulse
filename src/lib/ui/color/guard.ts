@@ -8,14 +8,7 @@
  * until the WCAG ratio reaches the minimum. It refuses, rather than returning a
  * colour that failed, when it runs out of range at L 5% or L 95%.
  */
-import {
-  clampToGamut,
-  contrastRatio,
-  oklchToRgb,
-  relativeLuminance,
-  rgbToOklch,
-  type Rgb,
-} from "./oklch";
+import { clampToGamut, contrastRatio, oklchToRgb, relativeLuminance, rgbToOklch, type Rgb } from "./oklch";
 
 /** WCAG 2 AA for text, including accent-as-text and status-as-text. */
 export const TEXT_MIN = 4.5;

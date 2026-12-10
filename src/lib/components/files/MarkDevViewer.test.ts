@@ -128,7 +128,7 @@ describe("MarkDevViewer", () => {
     // keeps a minimum width and the row scrolls sideways.
     expect(rawTag).toContain("'w-full min-w-0 min-h-0'");
     expect(rawTag).toContain("min-w-[260px]");
-    expect(rawTag).toContain("layout.splitDirection === 'vertical'");
+    expect(rawTag.replace(/\s+/g, " ")).toContain("layout.splitDirection === 'vertical'");
     // Mutually exclusive min-* branches: static class before the split expression must not set min-h-0 or min-w-0.
     expect(rawTag.slice(rawTag.indexOf('class="'), rawTag.indexOf("{layout.splitDirection"))).not.toMatch(
       /\bmin-[hw]-0\b/,
@@ -150,7 +150,7 @@ describe("MarkDevViewer", () => {
   });
 
   it("provides inline search and go-to-line in rendered markdown mode", () => {
-    expect(source).toContain("import FindField from \"../FindField.svelte\"");
+    expect(source).toContain('import FindField from "../FindField.svelte"');
     expect(source).toContain("applyDomHighlights");
     expect(source).toContain("mdFindFieldRef");
     expect(source).toContain("handleMarkDevKeydown");

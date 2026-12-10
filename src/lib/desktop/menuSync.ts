@@ -31,12 +31,17 @@ export function createMenuSync<T = MenuState>(send: (state: T) => Promise<void>,
           // Retry transient startup failures twice. New state supersedes the retry.
           if (++attempts <= 2) {
             pending ??= state;
-            retry = setTimeout(() => { retry = null; void drain(); }, 500 * attempts);
+            retry = setTimeout(() => {
+              retry = null;
+              void drain();
+            }, 500 * attempts);
           }
           return;
         }
       }
-    } finally { running = false; }
+    } finally {
+      running = false;
+    }
   }
   return {
     update(state: T) {

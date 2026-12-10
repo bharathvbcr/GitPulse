@@ -4,14 +4,39 @@ import { readFileSync } from "node:fs";
 
 const wave = vi.hoisted(() => ({ record: null as unknown }));
 vi.mock("../workbench/waveHost", () => ({
-  beginWave: vi.fn(), resumeActiveWave: vi.fn(async () => ({ runner: null, complete: true })),
-  currentWave: () => (wave.record ? { record: () => wave.record, finished: new Promise(() => {}), cancel: async () => {} } : null),
+  beginWave: vi.fn(),
+  resumeActiveWave: vi.fn(async () => ({ runner: null, complete: true })),
+  currentWave: () =>
+    wave.record ? { record: () => wave.record, finished: new Promise(() => {}), cancel: async () => {} } : null,
 }));
 const { default: WavePanel } = await import("./WavePanel.svelte");
 
 const html = (repositoryId: string | null) => render(WavePanel, { props: { repositoryId } }).body;
-const running = (members: unknown[], over: Record<string, unknown> = {}) => ({ v: 1, id: "w", repositoryId: "repo-1", n: 3, batchesLeft: 1, batch: 1, state: "running", members, attempted: [], note: "", seq: 1, ...over });
-const member = (phase: string, detail = "") => ({ taskId: "a", title: "Fix the crash", phase, runId: "r", requestId: "q", cwd: null, head: null, detail, startedAt: 1 });
+const running = (members: unknown[], over: Record<string, unknown> = {}) => ({
+  v: 1,
+  id: "w",
+  repositoryId: "repo-1",
+  n: 3,
+  batchesLeft: 1,
+  batch: 1,
+  state: "running",
+  members,
+  attempted: [],
+  note: "",
+  seq: 1,
+  ...over,
+});
+const member = (phase: string, detail = "") => ({
+  taskId: "a",
+  title: "Fix the crash",
+  phase,
+  runId: "r",
+  requestId: "q",
+  cwd: null,
+  head: null,
+  detail,
+  startedAt: 1,
+});
 
 describe("WavePanel", () => {
   it("offers Start with the default size, bounded, and says why it is off without a repository board", () => {
@@ -34,7 +59,9 @@ describe("WavePanel", () => {
   });
 
   it("shows a held task with its reason, so a degraded verdict or a conflict is never hidden", () => {
-    wave.record = running([member("held", "Verification degraded; this is not a pass, so it is left for review.")], { state: "done" });
+    wave.record = running([member("held", "Verification degraded; this is not a pass, so it is left for review.")], {
+      state: "done",
+    });
     const body = html("repo-1");
     expect(body).toContain('data-phase="held"');
     expect(body).toContain("Held for review");
@@ -57,7 +84,11 @@ describe("WavePanel", () => {
   });
 
   it("shows why a wave refused to start from a partial board, and offers the unchecked-ranking opt-in", () => {
-    wave.record = running([], { state: "refused", batch: 0, note: "Nothing was launched: 385 open tasks' links were not read, so a blocker may be among what was not read." });
+    wave.record = running([], {
+      state: "refused",
+      batch: 0,
+      note: "Nothing was launched: 385 open tasks' links were not read, so a blocker may be among what was not read.",
+    });
     const body = html("repo-1");
     expect(body).toContain("Refused to start from a partial ranking");
     expect(body).toMatch(/385 open tasks(&#39;|') links were not read/);
@@ -67,7 +98,12 @@ describe("WavePanel", () => {
   });
 
   it("does not call a wave that refused its second batch one that never started", () => {
-    wave.record = running([member("merged")], { state: "refused", batch: 1, batchesLeft: 1, note: "Nothing was launched: the board was only partly read." });
+    wave.record = running([member("merged")], {
+      state: "refused",
+      batch: 1,
+      batchesLeft: 1,
+      note: "Nothing was launched: the board was only partly read.",
+    });
     const body = html("repo-1");
     expect(body).not.toContain("Not started");
     expect(body).toContain("Refused to start from a partial ranking: batch 1");
@@ -85,6 +121,8 @@ describe("WavePanel", () => {
   it("is mounted on the board beside Suggest next, scoped to the repository board only", () => {
     const board = readFileSync(new URL("./TaskBoard.svelte", import.meta.url), "utf8");
     // And bounded by the priority ceiling Suggest next is set to, which its note and its asks read.
-    expect(board).toContain('<WavePanel repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />');
+    expect(board).toContain(
+      '<WavePanel repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />',
+    );
   });
 });

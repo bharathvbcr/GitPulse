@@ -81,10 +81,7 @@ export function anchorDownload(fileName: string, blob: Blob, doc: Document = doc
 export async function saveExport(request: SaveRequest, deps: SaveDeps = {}): Promise<SaveOutcome> {
   const native = deps.native ?? isTauri();
   if (!native) {
-    (deps.download ?? anchorDownload)(
-      request.fileName,
-      new Blob([request.data], { type: MEDIA_TYPES[request.kind] }),
-    );
+    (deps.download ?? anchorDownload)(request.fileName, new Blob([request.data], { type: MEDIA_TYPES[request.kind] }));
     return { status: "requested", fileName: request.fileName };
   }
   const saved = await (deps.saveNative ?? saveThroughApp)(request);

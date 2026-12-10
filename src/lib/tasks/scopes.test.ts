@@ -3,12 +3,22 @@ import { describe, expect, it, vi } from "vitest";
 import { loadTaskScopes, MAX_SCOPE_IDS } from "./scopes";
 
 function scopesFor(ids: string[]) {
-  return ids.map((id) => ({ id, title: `title of ${id}`, status: "in_progress", planned_files: [], agent_appended_files: [], forbidden_changes: [], allowed_commands: [] }));
+  return ids.map((id) => ({
+    id,
+    title: `title of ${id}`,
+    status: "in_progress",
+    planned_files: [],
+    agent_appended_files: [],
+    forbidden_changes: [],
+    allowed_commands: [],
+  }));
 }
 
 describe("loadTaskScopes", () => {
   it("reads a set in one request, once per distinct id, and leaves unknown ids absent", async () => {
-    const call = vi.fn(async (_cmd: string, args: { taskIds: string[] }) => scopesFor(args.taskIds.filter((id) => id !== "GONE")));
+    const call = vi.fn(async (_cmd: string, args: { taskIds: string[] }) =>
+      scopesFor(args.taskIds.filter((id) => id !== "GONE")),
+    );
     const scopes = await loadTaskScopes(call as never, "/repo", ["A", "B", "A", "GONE"]);
 
     expect(call).toHaveBeenCalledTimes(1);

@@ -1,13 +1,7 @@
 import { invoke } from "../ipc/invoke";
 import type { PolicyVerdict } from "../stores/harnessStore";
 
-export type ConsoleScriptKind =
-  | "verify"
-  | "test"
-  | "build"
-  | "lint"
-  | "dev"
-  | "script";
+export type ConsoleScriptKind = "verify" | "test" | "build" | "lint" | "dev" | "script";
 
 /** Wire shape of `crate::terminal::console_context::ConsoleScriptSuggestion`. */
 export interface ConsoleScriptSuggestion {
@@ -69,10 +63,7 @@ export async function getConsoleContext(repoPath: string): Promise<ConsoleContex
  * Requests a read-only Manvi policy preview for a tokenized Console command.
  * Returns `null` for empty input, non-git commands, or IPC errors.
  */
-export async function previewConsolePolicy(
-  repoPath: string,
-  args: string[],
-): Promise<PolicyVerdict | null> {
+export async function previewConsolePolicy(repoPath: string, args: string[]): Promise<PolicyVerdict | null> {
   if (!repoPath || !repoPath.trim() || args.length === 0) return null;
   try {
     return await invoke<PolicyVerdict | null>("cmd_terminal_policy_preview", {

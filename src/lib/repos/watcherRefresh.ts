@@ -255,10 +255,7 @@ export function createWatcherRefreshPolicy(deps: WatcherRefreshDeps): WatcherRef
     },
     owed() {
       return [...entries.entries()]
-        .filter(
-          ([, entry]) =>
-            entry.timer !== null || entry.owedWhileHidden || entry.owedAfterInflight,
-        )
+        .filter(([, entry]) => entry.timer !== null || entry.owedWhileHidden || entry.owedAfterInflight)
         .map(([key]) => key);
     },
   };

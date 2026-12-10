@@ -3,11 +3,7 @@ import { invoke } from "../ipc/invoke";
 import { formatError, formatErrorRaw } from "../ui/formatError";
 import { diagnostics, type DiagnosticsStore } from "../diagnostics/diagnostics";
 import type { VisualCommitRow, LaneConnection } from "../canvas/GraphRenderer";
-import {
-  DEFAULT_MAX_COMMITS,
-  GRAPH_CACHE_LIMIT,
-  nextLoadLimit,
-} from "./graphLimits";
+import { DEFAULT_MAX_COMMITS, GRAPH_CACHE_LIMIT, nextLoadLimit } from "./graphLimits";
 import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
 import { isRefScope, type RefScope } from "../graph/refScope";
 import { interfaceStore } from "./interfaceStore";
@@ -89,9 +85,7 @@ export interface GraphDiffPayload {
 }
 
 function coerceCount(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? value
-    : 0;
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
 function coerceSkippedFiles(value: unknown): SkippedFileStat[] {
@@ -362,11 +356,7 @@ function offGraphRow(id: string, summary: string): VisualCommitRow {
   };
 }
 
-function emptyVisible(
-  path: string | null,
-  maxCommits: number,
-  loading: boolean
-): GraphState {
+function emptyVisible(path: string | null, maxCommits: number, loading: boolean): GraphState {
   return {
     rows: [],
     commits: [],
@@ -463,11 +453,9 @@ function graphSignatureFrom(
     mainline_id?: string | null;
     mainline_name?: string | null;
   },
-  rows: string
+  rows: string,
 ): string {
-  const refs = (payload.refs ?? [])
-    .map((r) => `${r.name}#${r.kind}@${r.commit_id}${r.is_head ? "*" : ""}`)
-    .join(";");
+  const refs = (payload.refs ?? []).map((r) => `${r.name}#${r.kind}@${r.commit_id}${r.is_head ? "*" : ""}`).join(";");
   const mainline = `${payload.mainline_id ?? ""}#${payload.mainline_name ?? ""}`;
   // Notices are part of the signature because they are RENDERED. Warnings are
   // not: they go to the diagnostics ring, which is why they are reported
@@ -506,7 +494,7 @@ export function createGraphStore(
     refScope?: () => RefScope;
     /** How many repositories keep their rows; see {@link GRAPH_CACHE_LIMIT}. */
     cacheLimit?: number;
-  } = {}
+  } = {},
 ) {
   let cacheLimit = Math.max(1, Math.floor(deps.cacheLimit ?? GRAPH_CACHE_LIMIT));
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
@@ -589,9 +577,7 @@ export function createGraphStore(
   let selectionSource = 0;
   let visiblePath: string | null = null;
 
-  const { subscribe, update, set } = writable<GraphState>(
-    emptyVisible(null, DEFAULT_MAX_COMMITS, false)
-  );
+  const { subscribe, update, set } = writable<GraphState>(emptyVisible(null, DEFAULT_MAX_COMMITS, false));
   /**
    * Mirror of the current state for guards that must decide whether an
    * update is worth emitting — writable notifies on EVERY set, so a
@@ -677,14 +663,8 @@ export function createGraphStore(
     }
   }
 
-  async function fetchDetails(
-    repoPath: string,
-    token: number,
-    commitId: string,
-    seq?: number
-  ) {
-    const stillWanted = () =>
-      isCurrent(repoPath, token) && (seq === undefined || selectionCurrent(repoPath, seq));
+  async function fetchDetails(repoPath: string, token: number, commitId: string, seq?: number) {
+    const stillWanted = () => isCurrent(repoPath, token) && (seq === undefined || selectionCurrent(repoPath, seq));
     // Every write goes through the same ordering guards as the result, so a
     // slower read for an older selection can never flip the pane to "loading"
     // or "error" for the commit now on screen.
@@ -738,20 +718,16 @@ export function createGraphStore(
   }
 
   /** Attaches the selected commit's signature verification to its details. */
-  async function verifySignature(
-    repoPath: string,
-    token: number,
-    commitId: string,
-    seq?: number
-  ) {
+  async function verifySignature(repoPath: string, token: number, commitId: string, seq?: number) {
     let check: CommitSignatureCheck | null;
     try {
       // A reply with no verdict in it is a check that did not happen, the same
       // as a failure: `null`, never left pending.
-      check = (await invokeFn<CommitSignatureCheck | undefined>("cmd_verify_commit_signature", {
-        repoPath,
-        commitId,
-      })) ?? null;
+      check =
+        (await invokeFn<CommitSignatureCheck | undefined>("cmd_verify_commit_signature", {
+          repoPath,
+          commitId,
+        })) ?? null;
     } catch (err) {
       // Not a verdict: the pane says the signature was not checked, never
       // that the commit is unsigned.
@@ -768,9 +744,7 @@ export function createGraphStore(
     }
     if (visiblePath === repoPath) {
       update((s) =>
-        s.selectedCommit?.id === commitId
-          ? { ...s, selectedCommitDetails: attach(s.selectedCommitDetails) }
-          : s
+        s.selectedCommit?.id === commitId ? { ...s, selectedCommitDetails: attach(s.selectedCommitDetails) } : s,
       );
     }
   }
@@ -886,7 +860,7 @@ export function createGraphStore(
       repoPath: string,
       query = "",
       revision: string | null = null,
-      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {}
+      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {},
     ): Promise<void> => {
       if (!repoPath) return;
       query = normalizeGraphQuery(query);
@@ -901,9 +875,7 @@ export function createGraphStore(
       const cached = cache.get(repoPath);
       const refining =
         cached !== undefined &&
-        (cached.query !== query ||
-          cached.revision !== revision ||
-          cached.refScope !== refScope);
+        (cached.query !== query || cached.revision !== revision || cached.refScope !== refScope);
       if ((!cached || refining) && visiblePath === repoPath) {
         update((s) => ({
           ...s,
@@ -920,11 +892,7 @@ export function createGraphStore(
       // reload of that very page: same query, branch, scope and window. A
       // "load more" raises the window and so never sends one.
       const knownToken =
-        !opts.withoutToken &&
-        cached !== undefined &&
-        !refining &&
-        cached.maxCommits === max &&
-        !revision
+        !opts.withoutToken && cached !== undefined && !refining && cached.maxCommits === max && !revision
           ? cached.graphToken
           : null;
       try {
@@ -1034,7 +1002,7 @@ export function createGraphStore(
                 mainline_id: previous.mainlineId,
                 mainline_name: previous.mainlineName,
               },
-              previous.rowsSignature
+              previous.rowsSignature,
             );
             if (visiblePath === repoPath) {
               update((s) => ({
@@ -1106,13 +1074,10 @@ export function createGraphStore(
             !previous.rows.some((row) => row.id === previous.selectedCommit?.id))
             ? previous.selectedCommit
             : undefined;
-        const selectedCommit =
-          kept ?? offGraph ?? (payload.rows.length > 0 ? (payload.rows[0] ?? null) : null);
+        const selectedCommit = kept ?? offGraph ?? (payload.rows.length > 0 ? (payload.rows[0] ?? null) : null);
         if (selectedCommit?.id !== pinned.get(repoPath)) pinned.delete(repoPath);
         const keepDetails =
-          previous &&
-          selectedCommit &&
-          previous.selectedCommitDetails?.id === selectedCommit.id
+          previous && selectedCommit && previous.selectedCommitDetails?.id === selectedCommit.id
             ? previous.selectedCommitDetails
             : null;
         const next: CachedGraph = {
@@ -1236,11 +1201,7 @@ export function createGraphStore(
      * `hint.pin` is for lists other than the graph: it keeps the selection
      * across a reload that stops drawing it (see `pinned`).
      */
-    selectCommitById: async (
-      commitId: string,
-      hint: { summary?: string; pin?: boolean } = {},
-      repoPath?: string
-    ) => {
+    selectCommitById: async (commitId: string, hint: { summary?: string; pin?: boolean } = {}, repoPath?: string) => {
       if (!commitId) return;
       const path = repoPath ?? visiblePath;
       const rows = (path ? cache.get(path)?.rows : undefined) ?? latestState?.rows ?? [];

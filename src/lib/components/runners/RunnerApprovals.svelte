@@ -114,11 +114,17 @@
                 <div class="text-xs font-medium text-textPrimary truncate">
                   {approval.runner_label}
                   <span class="gp-chip ml-1" data-tone="neutral">{approval.tier === "host" ? "Host" : "Folder"}</span>
-                  <span class="gp-chip ml-1" data-tone={approval.status === "valid" ? "ok" : "warn"} data-testid="approval-status">
+                  <span
+                    class="gp-chip ml-1"
+                    data-tone={approval.status === "valid" ? "ok" : "warn"}
+                    data-testid="approval-status"
+                  >
                     {approval.status === "valid" ? "valid" : "unverified (host not readable just now)"}
                   </span>
                   {#if approval.mac_signin_label}
-                    <span class="gp-chip ml-1" data-tone="warn" data-testid="approval-signin-label">{approval.mac_signin_label}</span>
+                    <span class="gp-chip ml-1" data-tone="warn" data-testid="approval-signin-label"
+                      >{approval.mac_signin_label}</span
+                    >
                   {/if}
                 </div>
                 <div class="text-micro text-textMuted font-mono truncate">
@@ -184,7 +190,12 @@
   >
     <div class="gp-label">Approve a host or folder</div>
     <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-      <select class="gp-select" bind:value={grantRunnerId} aria-label="Runner to approve" data-testid="approval-runner-select">
+      <select
+        class="gp-select"
+        bind:value={grantRunnerId}
+        aria-label="Runner to approve"
+        data-testid="approval-runner-select"
+      >
         {#each runners as runner (runner.id)}
           <option value={runner.id}>{runner.label} ({runner.alias})</option>
         {/each}
@@ -215,11 +226,11 @@
   <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={submitToken} data-testid="signin-token-form">
     <div class="gp-label">Mac sign-in token</div>
     <p class="text-micro text-textMuted">
-      Run <code class="font-mono">claude setup-token</code> in your own terminal and paste the result here. For a host
-      with the switch above on, Waylode hands that token to the Claude agent it starts there, once, through a pipe,
-      never on a command line. Claude Code can strip it from the commands the agent runs (its subprocess scrub, one
-      layer and not a guarantee), but other processes running as you on that host, or a compromised host, can still
-      take it. It lasts a year and the provider documents no way to revoke it.
+      Run <code class="font-mono">claude setup-token</code> in your own terminal and paste the result here. For a host with
+      the switch above on, Waylode hands that token to the Claude agent it starts there, once, through a pipe, never on a
+      command line. Claude Code can strip it from the commands the agent runs (its subprocess scrub, one layer and not a guarantee),
+      but other processes running as you on that host, or a compromised host, can still take it. It lasts a year and the provider
+      documents no way to revoke it.
     </p>
     <p class="text-micro text-textMuted">
       On a Mac the token is an app-owned login-Keychain item that Waylode creates and reads itself, not through
@@ -264,8 +275,8 @@
     {/if}
     <p class="text-micro text-textMuted">
       Give each Claude account its own name (for example <code class="font-mono">work</code>) to keep several; leave the
-      name blank for the unnamed token. Each host above uses the account picked beside its switch; a session can
-      pick another saved account when it starts, and Waylode asks you to confirm it each time.
+      name blank for the unnamed token. Each host above uses the account picked beside its switch; a session can pick
+      another saved account when it starts, and Waylode asks you to confirm it each time.
     </p>
     <ul class="flex flex-col gap-1" data-testid="signin-accounts">
       <li class="flex items-center justify-between gap-2">

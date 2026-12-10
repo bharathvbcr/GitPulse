@@ -4,22 +4,11 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import {
-    AlertTriangle,
-    CheckCircle2,
-    ChevronRight,
-    GitBranch,
-    Tag,
-    Trash2,
-  } from "@lucide/svelte";
+  import { AlertTriangle, CheckCircle2, ChevronRight, GitBranch, Tag, Trash2 } from "@lucide/svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { askConfirm } from "../stores/modalStore";
   import { offerBranchUndo } from "../repos/branchUndo";
-  import {
-    splitBranchCleanup,
-    type BranchCleanupPlan,
-    type TagCleanupPlan,
-  } from "../ops/model";
+  import { splitBranchCleanup, type BranchCleanupPlan, type TagCleanupPlan } from "../ops/model";
   import { manviSectionId } from "../ui/manviFocus";
 
   /**
@@ -54,10 +43,7 @@
   // Same shape as cleanupInvariant: every tag must land in exactly one bucket,
   // or the split is not describing the repository and deletion is unsafe.
   let tagInvariant = $derived(
-    tagPlan
-      ? tagPlan.uncompared_tags + tagPlan.retained_count + tagPlan.deletable_count ===
-          tagPlan.total_tags
-      : true,
+    tagPlan ? tagPlan.uncompared_tags + tagPlan.retained_count + tagPlan.deletable_count === tagPlan.total_tags : true,
   );
 
   let cleanupInvariant = $derived(
@@ -114,9 +100,7 @@
   }
 
   function toggleTag(name: string) {
-    selectedTags = selectedTags.includes(name)
-      ? selectedTags.filter((item) => item !== name)
-      : [...selectedTags, name];
+    selectedTags = selectedTags.includes(name) ? selectedTags.filter((item) => item !== name) : [...selectedTags, name];
   }
 
   async function cleanTags() {
@@ -288,13 +272,25 @@
     <!-- Only after a scan has run: a count before then would claim a check
          nobody made. Zero after a scan is a real answer and is shown. -->
     {#if cleanup}
-      <span class="gp-chip ml-auto" data-tone="neutral" data-kind="count" title="Merged local branches the last scan found eligible">
-        {cleanup.candidates.length} {cleanup.candidates.length === 1 ? "branch" : "branches"}
+      <span
+        class="gp-chip ml-auto"
+        data-tone="neutral"
+        data-kind="count"
+        title="Merged local branches the last scan found eligible"
+      >
+        {cleanup.candidates.length}
+        {cleanup.candidates.length === 1 ? "branch" : "branches"}
       </span>
     {/if}
     {#if tagPlan}
-      <span class="gp-chip {cleanup ? '' : 'ml-auto'}" data-tone="neutral" data-kind="count" title="Tags the last scan found redundant with {tagPlan.compared_to ?? 'the base'}">
-        {tagPlan.deletable_count} {tagPlan.deletable_count === 1 ? "tag" : "tags"}
+      <span
+        class="gp-chip {cleanup ? '' : 'ml-auto'}"
+        data-tone="neutral"
+        data-kind="count"
+        title="Tags the last scan found redundant with {tagPlan.compared_to ?? 'the base'}"
+      >
+        {tagPlan.deletable_count}
+        {tagPlan.deletable_count === 1 ? "tag" : "tags"}
       </span>
     {/if}
   </button>
@@ -305,9 +301,7 @@
         <button type="button" class="gp-btn" data-size="sm" onclick={scanBranches} disabled={busy !== null}>
           <GitBranch size={13} /> Scan branches
         </button>
-        <button type="button" class="gp-btn" data-size="sm" onclick={openStaleBranches}>
-          Stale branches…
-        </button>
+        <button type="button" class="gp-btn" data-size="sm" onclick={openStaleBranches}> Stale branches… </button>
       </div>
 
       {#if notice}
@@ -319,29 +313,45 @@
           <div class="mb-3 flex items-center justify-between">
             <div>
               <h3 class="font-semibold">Branch cleanup</h3>
-              <p class="text-textMuted">Dry-run first; current, default, worktree, and unmerged branches stay protected.</p>
+              <p class="text-textMuted"
+                >Dry-run first; current, default, worktree, and unmerged branches stay protected.</p
+              >
             </div>
-            {#if cleanup}<span class="gp-chip" data-tone="neutral" data-kind="label">{cleanup.candidates.length} eligible / {cleanup.total_local_branches} local</span>{/if}
+            {#if cleanup}<span class="gp-chip" data-tone="neutral" data-kind="label"
+                >{cleanup.candidates.length} eligible / {cleanup.total_local_branches} local</span
+              >{/if}
           </div>
           {#if busy === "branches" || busy === "clean"}
             <div class="py-3" aria-label="Inspecting Git refs"><Skeleton variant="text" count={3} /></div>
           {:else if cleanup}
             {#if !cleanupInvariant}
-              <div class="gp-notice mb-2" data-tone="danger" role="alert"><AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" /> Cleanup coverage is inconsistent; deletion is disabled.</div>
+              <div class="gp-notice mb-2" data-tone="danger" role="alert"
+                ><AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" /> Cleanup coverage is inconsistent;
+                deletion is disabled.</div
+              >
             {/if}
             <div class="max-h-52 space-y-1 overflow-auto">
               {#each cleanup.candidates as branch, i (`${branch.name}#${i}`)}
                 <div class="gp-row">
-                  <Checkbox checked={isSelected(branch.name)} ariaLabel="Select {branch.name}" onchange={() => toggleSelected(branch.name)} />
+                  <Checkbox
+                    checked={isSelected(branch.name)}
+                    ariaLabel="Select {branch.name}"
+                    onchange={() => toggleSelected(branch.name)}
+                  />
                   <span class="min-w-0 flex-1">
                     <span class="font-mono">{branch.name}</span>
-                    <span class="ml-2 font-mono text-textMuted" title={branch.tip_commit_id}>{branch.tip_commit_id.slice(0, 7)}</span>
+                    <span class="ml-2 font-mono text-textMuted" title={branch.tip_commit_id}
+                      >{branch.tip_commit_id.slice(0, 7)}</span
+                    >
                     <span class="ml-2 truncate text-textMuted">{branch.last_summary}</span>
                   </span>
-                  {#if branch.upstream_gone}<span class="gp-chip" data-tone="warn" data-kind="label">upstream gone</span>{/if}
+                  {#if branch.upstream_gone}<span class="gp-chip" data-tone="warn" data-kind="label">upstream gone</span
+                    >{/if}
                 </div>
               {:else}
-                <div class="flex items-center gap-2 py-5 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> No merged local branches need cleanup.</div>
+                <div class="flex items-center gap-2 py-5 text-textMuted"
+                  ><CheckCircle2 size={15} class="text-ok" /> No merged local branches need cleanup.</div
+                >
               {/each}
             </div>
             <div class="gp-separator" aria-hidden="true"></div>
@@ -349,10 +359,18 @@
               <span>{cleanup.protected_branches} protected · {cleanup.unmerged_branches} unmerged</span>
               {#if cleanup.unchecked_branches > 0}
                 <span class="text-warn" title={cleanup.unchecked_reason ?? ""}>
-                  {cleanup.unchecked_branches} not checked for squash merges{cleanup.unchecked_reason ? `: ${cleanup.unchecked_reason}` : ""}
+                  {cleanup.unchecked_branches} not checked for squash merges{cleanup.unchecked_reason
+                    ? `: ${cleanup.unchecked_reason}`
+                    : ""}
                 </span>
               {/if}
-              <button class="gp-btn" data-variant="danger" data-size="sm" onclick={cleanBranches} disabled={!cleanupInvariant || selectedBranches.length === 0 || busy !== null}>
+              <button
+                class="gp-btn"
+                data-variant="danger"
+                data-size="sm"
+                onclick={cleanBranches}
+                disabled={!cleanupInvariant || selectedBranches.length === 0 || busy !== null}
+              >
                 <Trash2 size={13} /> Delete {selectedBranches.length} selected
               </button>
             </div>
@@ -365,50 +383,86 @@
           <div class="mb-3 flex items-center justify-between">
             <div>
               <h3 class="font-semibold">Tag retention</h3>
-              <p class="text-textMuted">A commit held by a tag alone is on no branch, so branch cleanup counts it nowhere.</p>
+              <p class="text-textMuted"
+                >A commit held by a tag alone is on no branch, so branch cleanup counts it nowhere.</p
+              >
             </div>
-            {#if tagPlan}<span class="gp-chip" data-tone="neutral" data-kind="label">{tagPlan.retained_count} holding work / {tagPlan.total_tags} tags</span>{/if}
+            {#if tagPlan}<span class="gp-chip" data-tone="neutral" data-kind="label"
+                >{tagPlan.retained_count} holding work / {tagPlan.total_tags} tags</span
+              >{/if}
           </div>
           {#if busy === "tags" || busy === "tag-clean"}
             <div class="py-3" aria-label="Measuring tags against the base"><Skeleton variant="text" count={3} /></div>
           {:else if tagPlan}
             {#if !tagInvariant}
-              <div class="gp-notice mb-2" data-tone="danger" role="alert"><AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" /> Tag coverage is inconsistent; deletion is disabled.</div>
+              <div class="gp-notice mb-2" data-tone="danger" role="alert"
+                ><AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" /> Tag coverage is inconsistent;
+                deletion is disabled.</div
+              >
             {/if}
             {#if tagPlan.truncated}
-              <div class="gp-notice mb-2" data-tone="warn" role="status">The tag listing was capped, so these counts describe a sample of this repository's tags, not all of them.</div>
+              <div class="gp-notice mb-2" data-tone="warn" role="status"
+                >The tag listing was capped, so these counts describe a sample of this repository's tags, not all of
+                them.</div
+              >
             {/if}
             {#if tagPlan.total_tags === 0}
-              <div class="flex items-center gap-2 py-5 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> This repository has no tags.</div>
+              <div class="flex items-center gap-2 py-5 text-textMuted"
+                ><CheckCircle2 size={15} class="text-ok" /> This repository has no tags.</div
+              >
             {:else}
               {#if tagPlan.retained_count > 0}
-                <p class="mb-1 text-textSecondary">Holding work {tagPlan.compared_to ?? "the base"} does not have — kept, not deletable.</p>
+                <p class="mb-1 text-textSecondary"
+                  >Holding work {tagPlan.compared_to ?? "the base"} does not have — kept, not deletable.</p
+                >
                 <div class="max-h-40 space-y-1 overflow-auto">
                   {#each tagPlan.retained as tag, i (`${tag.name}#${i}`)}
                     <div class="flex items-center gap-2 rounded-lg px-2 py-1.5">
                       <Tag size={13} class="shrink-0 text-warn" />
                       <span class="min-w-0 flex-1 truncate font-mono">{tag.name}</span>
-                      <span class="gp-chip" data-tone="warn" data-kind="count" title="{tag.commits_ahead_of_base} commits not in {tagPlan.compared_to ?? 'the base'}">+{tag.commits_ahead_of_base}</span>
+                      <span
+                        class="gp-chip"
+                        data-tone="warn"
+                        data-kind="count"
+                        title="{tag.commits_ahead_of_base} commits not in {tagPlan.compared_to ?? 'the base'}"
+                        >+{tag.commits_ahead_of_base}</span
+                      >
                     </div>
                   {/each}
                 </div>
                 {#if tagPlan.retained.length < tagPlan.retained_count}
-                  <div class="mt-1 text-warn">Showing {tagPlan.retained.length} of {tagPlan.retained_count} tags holding work.</div>
+                  <div class="mt-1 text-warn"
+                    >Showing {tagPlan.retained.length} of {tagPlan.retained_count} tags holding work.</div
+                  >
                 {/if}
               {/if}
-              <p class="mt-3 mb-1 text-textSecondary">Every commit already in {tagPlan.compared_to ?? "the base"} — safe to delete.</p>
+              <p class="mt-3 mb-1 text-textSecondary"
+                >Every commit already in {tagPlan.compared_to ?? "the base"} — safe to delete.</p
+              >
               <div class="max-h-40 space-y-1 overflow-auto">
                 {#each tagPlan.candidates as tag, i (`${tag.name}#${i}`)}
                   <div class="gp-row">
-                    <Checkbox checked={selectedTags.includes(tag.name)} ariaLabel="Select {tag.name}" onchange={() => toggleTag(tag.name)} />
-                    <span class="min-w-0 flex-1 truncate"><span class="font-mono">{tag.name}</span><span class="ml-2 text-textMuted">{tag.summary}</span></span>
+                    <Checkbox
+                      checked={selectedTags.includes(tag.name)}
+                      ariaLabel="Select {tag.name}"
+                      onchange={() => toggleTag(tag.name)}
+                    />
+                    <span class="min-w-0 flex-1 truncate"
+                      ><span class="font-mono">{tag.name}</span><span class="ml-2 text-textMuted">{tag.summary}</span
+                      ></span
+                    >
                   </div>
                 {:else}
-                  <div class="flex items-center gap-2 py-4 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> No tags are redundant with {tagPlan.compared_to ?? "the base"}.</div>
+                  <div class="flex items-center gap-2 py-4 text-textMuted"
+                    ><CheckCircle2 size={15} class="text-ok" /> No tags are redundant with {tagPlan.compared_to ??
+                      "the base"}.</div
+                  >
                 {/each}
               </div>
               {#if tagPlan.candidates.length < tagPlan.deletable_count}
-                <div class="mt-1 text-warn">Showing {tagPlan.candidates.length} of {tagPlan.deletable_count} deletable tags.</div>
+                <div class="mt-1 text-warn"
+                  >Showing {tagPlan.candidates.length} of {tagPlan.deletable_count} deletable tags.</div
+                >
               {/if}
             {/if}
             <div class="gp-separator" aria-hidden="true"></div>
@@ -423,7 +477,13 @@
                   no base to compare against
                 {/if}
               </span>
-              <button class="gp-btn" data-variant="danger" data-size="sm" onclick={cleanTags} disabled={!tagInvariant || selectedTags.length === 0 || busy !== null}>
+              <button
+                class="gp-btn"
+                data-variant="danger"
+                data-size="sm"
+                onclick={cleanTags}
+                disabled={!tagInvariant || selectedTags.length === 0 || busy !== null}
+              >
                 <Trash2 size={13} /> Delete {selectedTags.length} selected
               </button>
             </div>

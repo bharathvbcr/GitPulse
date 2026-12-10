@@ -68,14 +68,9 @@ export type UiScaleMode = "webview-zoom" | "css-fallback";
  * is exactly the failure this module exists to end, so a caller that wants to
  * surface or log the outcome can.
  */
-export async function applyUiScale(
-  scale: number,
-  targets: UiScaleTargets = {},
-): Promise<UiScaleMode> {
+export async function applyUiScale(scale: number, targets: UiScaleTargets = {}): Promise<UiScaleMode> {
   const value = normalizeUiScale(scale);
-  const root =
-    targets.root ??
-    (typeof document !== "undefined" ? document.documentElement : null);
+  const root = targets.root ?? (typeof document !== "undefined" ? document.documentElement : null);
 
   if (targets.setZoom) {
     try {
@@ -102,9 +97,7 @@ export async function applyUiScale(
  * Imported dynamically so a browser or test context never pulls the Tauri
  * webview module, matching how `windowChrome` reaches the window API.
  */
-export async function nativeZoomSetter(
-  isTauriHost: boolean,
-): Promise<((scale: number) => Promise<void>) | null> {
+export async function nativeZoomSetter(isTauriHost: boolean): Promise<((scale: number) => Promise<void>) | null> {
   if (!isTauriHost) return null;
   try {
     const { getCurrentWebview } = await import("@tauri-apps/api/webview");

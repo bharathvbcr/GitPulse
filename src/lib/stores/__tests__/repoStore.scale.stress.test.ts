@@ -74,7 +74,12 @@ function storeWith(count: number) {
   savePersistedWorkspace(storage, {
     version: WORKSPACE_VERSION,
     tabs: Array.from({ length: count }, (_, i) => ({
-      path: `/code/r${i}`, pinned: false, viewTab: "work" as const, terminalOpen: false, searchQuery: "", selectedBranch: null,
+      path: `/code/r${i}`,
+      pinned: false,
+      viewTab: "work" as const,
+      terminalOpen: false,
+      searchQuery: "",
+      selectedBranch: null,
     })),
     activePath: "/code/r0",
     recents: [],
@@ -85,7 +90,12 @@ function storeWith(count: number) {
     storage,
     caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
-    filter: { subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    filter: {
+      subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+      setSearch: () => {},
+      selectBranch: () => {},
+      clear: () => {},
+    },
   });
 }
 
@@ -101,26 +111,32 @@ async function restoreMs(count: number): Promise<number> {
 }
 
 describe("restore at scale", () => {
-  it("grows linearly from 250 to 1000 repositories", async () => {
-    let small = Number.POSITIVE_INFINITY;
-    let large = Number.POSITIVE_INFINITY;
-    await restoreMs(250);
-    await restoreMs(1000);
-    // Interleaved, so a slow stretch of the machine lands on both sizes.
-    for (let run = 0; run < 7; run += 1) {
-      small = Math.min(small, await restoreMs(250));
-      large = Math.min(large, await restoreMs(1000));
-    }
-    // A batch the clock could not resolve reads 0; one tick's share is the
-    // smallest honest figure for it (header).
-    const ratio = large / Math.max(small, CPU_TICK_MS / BATCH);
-    if (process.env.GITPULSE_PERF_REPORT) {
-      // eslint-disable-next-line no-console
-      console.log(`PERF restore 250=${small.toFixed(1)}ms 1000=${large.toFixed(1)}ms ratio=${ratio.toFixed(2)}`);
-    }
-    // Four times the repositories is linear at 4 and quadratic at 16. Windows
-    // CI measured 8.33 against a 15ms baseline, which is timer noise under 8
-    // and still well short of a quadratic curve.
-    expect(ratio, `restore of 1000 took ${large.toFixed(0)}ms CPU, 250 took ${small.toFixed(0)}ms CPU`).toBeLessThan(12);
-  }, STRESS_TIMEOUT_MS);
+  it(
+    "grows linearly from 250 to 1000 repositories",
+    async () => {
+      let small = Number.POSITIVE_INFINITY;
+      let large = Number.POSITIVE_INFINITY;
+      await restoreMs(250);
+      await restoreMs(1000);
+      // Interleaved, so a slow stretch of the machine lands on both sizes.
+      for (let run = 0; run < 7; run += 1) {
+        small = Math.min(small, await restoreMs(250));
+        large = Math.min(large, await restoreMs(1000));
+      }
+      // A batch the clock could not resolve reads 0; one tick's share is the
+      // smallest honest figure for it (header).
+      const ratio = large / Math.max(small, CPU_TICK_MS / BATCH);
+      if (process.env.GITPULSE_PERF_REPORT) {
+        // eslint-disable-next-line no-console
+        console.log(`PERF restore 250=${small.toFixed(1)}ms 1000=${large.toFixed(1)}ms ratio=${ratio.toFixed(2)}`);
+      }
+      // Four times the repositories is linear at 4 and quadratic at 16. Windows
+      // CI measured 8.33 against a 15ms baseline, which is timer noise under 8
+      // and still well short of a quadratic curve.
+      expect(ratio, `restore of 1000 took ${large.toFixed(0)}ms CPU, 250 took ${small.toFixed(0)}ms CPU`).toBeLessThan(
+        12,
+      );
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });

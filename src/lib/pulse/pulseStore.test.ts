@@ -14,7 +14,7 @@ function createMockReport(overrides: Partial<PulseReport> = {}): PulseReport {
     total_commits_scanned: 0,
     truncated: false,
     payload_truncated: false,
-  payload_truncation_reason: null,
+    payload_truncation_reason: null,
     duration_ms: 12,
     ...overrides,
   };
@@ -344,10 +344,8 @@ describe("pulseStore failure reporting", () => {
       let fail = false;
       const store = createPulseStore({
         fetchReport: ok,
-        fetchKnowledge: () =>
-          fail ? Promise.reject(new Error("blame timed out")) : Promise.resolve(knowledgeValue),
-        fetchDora: () =>
-          fail ? Promise.reject(new Error("no such ref")) : Promise.resolve(doraValue),
+        fetchKnowledge: () => (fail ? Promise.reject(new Error("blame timed out")) : Promise.resolve(knowledgeValue)),
+        fetchDora: () => (fail ? Promise.reject(new Error("no such ref")) : Promise.resolve(doraValue)),
         fetchSnapshots: () => Promise.resolve([]),
         cache: createRepoPanelCache(),
       });

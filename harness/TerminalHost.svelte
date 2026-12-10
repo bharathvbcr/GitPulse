@@ -24,10 +24,15 @@
   const fixtureContent = Array.from({ length: 400 }, (_, i) => `line ${i + 1} of the fixture file`).join("\n");
 </script>
 
-<div class="flex flex-col h-screen p-4 gap-3 bg-background text-textPrimary" style:max-width={narrow ? "460px" : "100%"}>
+<div
+  class="flex flex-col h-screen p-4 gap-3 bg-background text-textPrimary"
+  style:max-width={narrow ? "460px" : "100%"}
+>
   <div class="flex gap-2 flex-wrap shrink-0">
     <button class="gp-btn" onclick={() => (narrow = !narrow)}>Toggle narrow layout</button>
-    <button class="gp-btn" onclick={() => themeStore.setTheme($themeStore === "dark" ? "light" : "dark")}>Toggle theme</button>
+    <button class="gp-btn" onclick={() => themeStore.setTheme($themeStore === "dark" ? "light" : "dark")}
+      >Toggle theme</button
+    >
     <button class="gp-btn" onclick={() => repoStore.setTerminalOpen(true)}>Show terminal</button>
     {#each $repoStore.openTabs as tab (tab.id)}
       <button class="gp-btn" onclick={() => repoStore.activateTab(tab.id)}>Repository {tab.name}</button>
@@ -38,7 +43,12 @@
          Work's 36px section bar and the surface under it. An expanded dock
          leaves this no room, and what is positioned inside it must not show
          over the dock. -->
-    <div class="flex-1 min-h-0 flex flex-col" data-view-host style:visibility={covered ? "hidden" : null} inert={covered}>
+    <div
+      class="flex-1 min-h-0 flex flex-col"
+      data-view-host
+      style:visibility={covered ? "hidden" : null}
+      inert={covered}
+    >
       <div class="h-9 shrink-0 border-b border-border/60"></div>
       <div class="relative flex-1 min-h-0 flex flex-col">
         {#if selectedPath}
@@ -46,10 +56,17 @@
             <CodeViewer filePath={selectedPath} content={fixtureContent} readOnly />
           </div>
         {:else}
-          <div class="flex-1 min-h-0 overflow-hidden p-4 text-textMuted">Terminal verification · Simulated PTY transport, real components and xterm. No commands execute.</div>
+          <div class="flex-1 min-h-0 overflow-hidden p-4 text-textMuted"
+            >Terminal verification · Simulated PTY transport, real components and xterm. No commands execute.</div
+          >
         {/if}
       </div>
     </div>
-    <TerminalDock bind:expanded open={$repoStore.terminalOpen} onClose={() => repoStore.setTerminalOpen(false)} {load} />
+    <TerminalDock
+      bind:expanded
+      open={$repoStore.terminalOpen}
+      onClose={() => repoStore.setTerminalOpen(false)}
+      {load}
+    />
   </div>
 </div>

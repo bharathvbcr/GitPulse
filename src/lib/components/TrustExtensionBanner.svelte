@@ -53,7 +53,12 @@
       if (!granted || granted.count === seenGrant) return;
       seenGrant = granted.count;
       const repo = $currentRepoPath;
-      if (!repo || identityKey(granted.path, { caseInsensitive: isCaseInsensitiveFs() }) !== identityKey(repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
+      if (
+        !repo ||
+        identityKey(granted.path, { caseInsensitive: isCaseInsensitiveFs() }) !==
+          identityKey(repo, { caseInsensitive: isCaseInsensitiveFs() })
+      )
+        return;
       const wasOffering = notice !== "none";
       void loadTrustScope(repo);
       if (wasOffering) void repoStore.hydrateFacet(repo, "all");
@@ -111,13 +116,9 @@
     <ShieldCheck size={11} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
     <div class="min-w-0 flex-1">
       <p class="text-meta leading-snug">{INERT_BANNER_TEXT}</p>
-      <button
-        type="button"
-        onclick={trustInert}
-        class="gp-btn mt-1"
-        data-variant="ghost"
-        data-size="sm"
-      >Trust this repository</button>
+      <button type="button" onclick={trustInert} class="gp-btn mt-1" data-variant="ghost" data-size="sm"
+        >Trust this repository</button
+      >
     </div>
   </div>
 {:else if notice === "extend"}
@@ -129,13 +130,8 @@
         This repository was approved before Waylode covered worktrees, so only its main
         checkout can be read. The others are left out of comparisons and collision checks.
       </p>
-      <button
-        type="button"
-        onclick={extendTrust}
-        class="gp-btn mt-1"
-        data-variant="ghost"
-        data-size="sm"
-      >Extend trust to every worktree</button>
+      <!-- prettier-ignore -->
+      <button type="button" onclick={extendTrust} class="gp-btn mt-1" data-variant="ghost" data-size="sm">Extend trust to every worktree</button>
     </div>
   </div>
 {/if}

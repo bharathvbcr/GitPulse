@@ -1,4 +1,14 @@
-import type { HostLoadSettings, HostLoadStatus, IdleReport, LeaseStatus, PreviousBoot, ProcView, Reading, TracePeaks, TraceRecord } from "../src/lib/stores/hostLoadStore";
+import type {
+  HostLoadSettings,
+  HostLoadStatus,
+  IdleReport,
+  LeaseStatus,
+  PreviousBoot,
+  ProcView,
+  Reading,
+  TracePeaks,
+  TraceRecord,
+} from "../src/lib/stores/hostLoadStore";
 
 /**
  * What `cmd_host_load_status` returns on a calm Mac where another GitPulse
@@ -11,7 +21,12 @@ import type { HostLoadSettings, HostLoadStatus, IdleReport, LeaseStatus, Previou
  */
 export function hostLoadStatusFixture(): HostLoadStatus {
   const value = <T>(v: T): Reading<T> => ({ status: "value", value: v });
-  const writer = { pid: 4321, start_us: 1_760_000_000_000_000, version: "fixture", path: "/Applications/GitPulse.app/Contents/MacOS/gitpulse" };
+  const writer = {
+    pid: 4321,
+    start_us: 1_760_000_000_000_000,
+    version: "fixture",
+    path: "/Applications/GitPulse.app/Contents/MacOS/gitpulse",
+  };
   const tick = { ticks: 120, overruns: 0, missed: 0, last_us: 2_400, max_us: 9_800, cpu_ns: 310_000_000 };
   return {
     platform: "governed",
@@ -58,7 +73,12 @@ export function hostLoadStatusFixture(): HostLoadStatus {
         pressure: value("normal"),
         swap_used: value(512 << 20),
         swap_total: value(2048 << 20),
-        compressor: value({ thrashing_detected: 0, free_below_reserved: 0, swapouts_pressure: 0, major_compaction_segments_freed: 0 }),
+        compressor: value({
+          thrashing_detected: 0,
+          free_below_reserved: 0,
+          swapouts_pressure: 0,
+          major_compaction_segments_freed: 0,
+        }),
         compressed_bytes: value(1_200_000_000),
         compressor_segments: value({ total: 254_515, limit: 1_677_721 }),
         load: value([3.1, 2.8, 2.5]),
@@ -70,7 +90,13 @@ export function hostLoadStatusFixture(): HostLoadStatus {
         thermal: value("nominal"),
         power: value("ac"),
         cpu_usage: value({ total_pct: 24.5, user_pct: 18.2, system_pct: 6.3 }),
-        gpu: value({ utilization_pct: 12.0, renderer_pct: 9.5, tiler_pct: 4.0, memory_in_use: 1_200_000_000, memory_allocated: 3_000_000_000 }),
+        gpu: value({
+          utilization_pct: 12.0,
+          renderer_pct: 9.5,
+          tiler_pct: 4.0,
+          memory_in_use: 1_200_000_000,
+          memory_allocated: 3_000_000_000,
+        }),
         memory: value({
           used_bytes: 18 * 2 ** 30,
           app_bytes: 12 * 2 ** 30,
@@ -81,7 +107,12 @@ export function hostLoadStatusFixture(): HostLoadStatus {
         total_disk: value(926 * 2 ** 30),
         thermal_temp_c: value(54.2),
       },
-      compressor_delta: value({ thrashing_detected: 0, free_below_reserved: 0, swapouts_pressure: 0, major_compaction_segments_freed: 0 }),
+      compressor_delta: value({
+        thrashing_detected: 0,
+        free_below_reserved: 0,
+        swapouts_pressure: 0,
+        major_compaction_segments_freed: 0,
+      }),
       compressor_thrash: false,
       processes: value(640),
       unreadable_processes: 0,
@@ -210,7 +241,10 @@ function traceRecordFixture(i: number): TraceRecord {
  * write rate in bytes per second. `rates` is one reading per session, in pid
  * order, so a scenario can say "no baseline yet" or "nobody is writing".
  */
-export function procViewFixture(rates: [Reading<number>, Reading<number>, Reading<number>], truncated = false): ProcView {
+export function procViewFixture(
+  rates: [Reading<number>, Reading<number>, Reading<number>],
+  truncated = false,
+): ProcView {
   const value = <T>(v: T): Reading<T> => ({ status: "value", value: v });
   const session = (pid: number, cwd: string | null, tree: string | null, rate: Reading<number>) => ({
     kind: "claude" as const,

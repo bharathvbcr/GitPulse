@@ -1,17 +1,10 @@
 import { describe, expect, it } from "vitest";
-import {
-  SETTINGS_CATALOG,
-  matchSettings,
-  unsupportedSettingIds,
-  type SettingRequirement,
-} from "./settingsCatalog";
+import { SETTINGS_CATALOG, matchSettings, unsupportedSettingIds, type SettingRequirement } from "./settingsCatalog";
 import { SETTINGS_SECTION_IDS, SETTINGS_SECTIONS } from "./settingsSections";
 
 describe("the settings catalog", () => {
   it("gives every entry a unique id, a label and a real section", () => {
-    expect(new Set(SETTINGS_CATALOG.map((entry) => entry.id)).size).toBe(
-      SETTINGS_CATALOG.length,
-    );
+    expect(new Set(SETTINGS_CATALOG.map((entry) => entry.id)).size).toBe(SETTINGS_CATALOG.length);
     for (const entry of SETTINGS_CATALOG) {
       expect(entry.label.trim(), `${entry.id} has no label`).not.toBe("");
       expect(
@@ -31,10 +24,7 @@ describe("the settings catalog", () => {
 
   it("finds every entry by its own label", () => {
     for (const entry of SETTINGS_CATALOG) {
-      expect(
-        matchSettings(entry.label).settings,
-        `${entry.id} cannot be found by its label`,
-      ).toContain(entry.id);
+      expect(matchSettings(entry.label).settings, `${entry.id} cannot be found by its label`).toContain(entry.id);
     }
   });
 });
@@ -75,9 +65,7 @@ describe("matchSettings", () => {
     // Searching "graph" should hand back the Graph panel intact, not just the
     // rows that happen to repeat the word.
     const graph = SETTINGS_CATALOG.filter((entry) => entry.section === "graph");
-    expect(matchSettings("graph").settings).toEqual(
-      expect.arrayContaining(graph.map((entry) => entry.id)),
-    );
+    expect(matchSettings("graph").settings).toEqual(expect.arrayContaining(graph.map((entry) => entry.id)));
   });
 
   it("returns nothing, and no sections, when nothing matches", () => {
@@ -91,18 +79,14 @@ describe("matchSettings", () => {
     // A filter that reshuffled the categories would move them under the
     // reader's cursor as they typed.
     const result = matchSettings("default");
-    const railOrder = SETTINGS_SECTIONS.map((entry) => entry.id).filter((id) =>
-      result.sections.includes(id),
-    );
+    const railOrder = SETTINGS_SECTIONS.map((entry) => entry.id).filter((id) => result.sections.includes(id));
     expect(result.sections).toEqual(railOrder);
   });
 
   it("names only sections that actually kept a control", () => {
     const result = matchSettings("whitespace");
     const sectionsWithHits = new Set(
-      SETTINGS_CATALOG.filter((entry) => result.settings.includes(entry.id)).map(
-        (entry) => entry.section,
-      ),
+      SETTINGS_CATALOG.filter((entry) => result.settings.includes(entry.id)).map((entry) => entry.section),
     );
     expect(new Set(result.sections)).toEqual(sectionsWithHits);
   });
@@ -110,11 +94,7 @@ describe("matchSettings", () => {
 
 describe("host-gated settings", () => {
   /** Every capability named by an entry, derived so a new one is covered. */
-  const REQUIREMENTS = [
-    ...new Set(
-      SETTINGS_CATALOG.flatMap((entry) => (entry.requires ? [entry.requires] : [])),
-    ),
-  ];
+  const REQUIREMENTS = [...new Set(SETTINGS_CATALOG.flatMap((entry) => (entry.requires ? [entry.requires] : [])))];
 
   /**
    * Every requirement the catalog names, all set to `value`.
@@ -123,10 +103,7 @@ describe("host-gated settings", () => {
    * cannot leave these cases silently exercising a stale subset.
    */
   function capabilities(value: boolean): Readonly<Record<SettingRequirement, boolean>> {
-    return Object.fromEntries(REQUIREMENTS.map((name) => [name, value])) as Record<
-      SettingRequirement,
-      boolean
-    >;
+    return Object.fromEntries(REQUIREMENTS.map((name) => [name, value])) as Record<SettingRequirement, boolean>;
   }
 
   it("gates the Dock toggle and on-device drafting on host capabilities", () => {
@@ -140,9 +117,7 @@ describe("host-gated settings", () => {
 
   it("reports exactly the entries whose requirement is unmet", () => {
     const unsupported = unsupportedSettingIds(capabilities(false));
-    const expected = SETTINGS_CATALOG.filter((entry) => entry.requires !== undefined).map(
-      (entry) => entry.id,
-    );
+    const expected = SETTINGS_CATALOG.filter((entry) => entry.requires !== undefined).map((entry) => entry.id);
     expect([...unsupported].sort()).toEqual([...expected].sort());
     expect(unsupported.has("hide-dock")).toBe(true);
     expect(unsupported.has("apple-intelligence")).toBe(true);

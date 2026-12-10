@@ -287,12 +287,7 @@ function encodePngRgba(width, height, rgba) {
     Buffer.from(rgba.buffer, rgba.byteOffset + y * stride, stride).copy(raw, rowStart + 1);
   }
   const idat = deflateSync(raw, { level: 9 });
-  return Buffer.concat([
-    signature,
-    pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", idat),
-    pngChunk("IEND", Buffer.alloc(0)),
-  ]);
+  return Buffer.concat([signature, pngChunk("IHDR", ihdr), pngChunk("IDAT", idat), pngChunk("IEND", Buffer.alloc(0))]);
 }
 
 /**
@@ -348,7 +343,15 @@ function rasterizeBadge(spec, size, opts) {
 
           // Plate containment in global 32x32 viewBox (supports Apple HIG squircle padding)
           if (opts.rounded || inset > 0) {
-            const dPlate = sdfRoundedRect(svgX, svgY, plateOriginSvg, plateOriginSvg, plateSpanSvg, plateSpanSvg, rxSvg);
+            const dPlate = sdfRoundedRect(
+              svgX,
+              svgY,
+              plateOriginSvg,
+              plateOriginSvg,
+              plateSpanSvg,
+              plateSpanSvg,
+              rxSvg,
+            );
             if (dPlate > 0) continue;
           }
 
@@ -365,15 +368,7 @@ function rasterizeBadge(spec, size, opts) {
           }
 
           if (opts.border) {
-            const dBorder = sdfRoundedRect(
-              localX,
-              localY,
-              border.x,
-              border.y,
-              border.width,
-              border.height,
-              border.rx,
-            );
+            const dBorder = sdfRoundedRect(localX, localY, border.x, border.y, border.width, border.height, border.rx);
             if (Math.abs(dBorder) <= border.strokeWidth / 2) {
               const ba = border.strokeOpacity;
               r = borderRgb[0] * ba + r * (1 - ba);
@@ -661,10 +656,7 @@ function updateIndexHtml(existingHtml, spec) {
           <circle cx="${fmtCoord(c.cx)}" cy="${fmtCoord(c.cy)}" r="${fmtCoord(c.r)}" fill="url(#gp-boot-stroke)" />
         </g>
       </svg>`;
-  return faviconUpdated.replace(
-    /<svg class="gp-boot-logo"[\s\S]*?<\/svg>/,
-    bootSvgBlock,
-  );
+  return faviconUpdated.replace(/<svg class="gp-boot-logo"[\s\S]*?<\/svg>/, bootSvgBlock);
 }
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -813,10 +805,7 @@ function main() {
   // Desktop square icons (16, 24, 32, 48, 64, 128, 256, 512)
   const squarePngs = new Map();
   for (const sz of [16, 24, 32, 48, 64, 128, 256, 512]) {
-    squarePngs.set(
-      sz,
-      encodePngRgba(sz, sz, rasterizeBadge(spec, sz, { rounded: false, border: false })),
-    );
+    squarePngs.set(sz, encodePngRgba(sz, sz, rasterizeBadge(spec, sz, { rounded: false, border: false })));
   }
   const icoBuf = encodeIco([16, 24, 32, 48, 64, 256].map((size) => ({ size, png: squarePngs.get(size) })));
 

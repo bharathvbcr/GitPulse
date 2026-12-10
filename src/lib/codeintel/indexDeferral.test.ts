@@ -61,7 +61,9 @@ describe("a deferred devmap status", () => {
     const none = deferredStripText({ last_good: null });
     expect(none.detail).toContain("No earlier reading");
     expect(none.detail).not.toMatch(/generation/);
-    expect(lastGoodText({ generation_id: null, age_ms: 0, fresh: null, fresh_reason: "" })).toContain("generation unknown");
+    expect(lastGoodText({ generation_id: null, age_ms: 0, fresh: null, fresh_reason: "" })).toContain(
+      "generation unknown",
+    );
   });
 
   it("formats an age without rounding up", () => {

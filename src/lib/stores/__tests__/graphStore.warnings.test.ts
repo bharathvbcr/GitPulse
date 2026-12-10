@@ -1,11 +1,7 @@
 import { get } from "svelte/store";
 import { describe, expect, it } from "vitest";
 import type { VisualCommitRow } from "../../canvas/GraphRenderer";
-import {
-  createGraphStore,
-  type CommitGraphPayload,
-  type InvokeFn,
-} from "../graphStore";
+import { createGraphStore, type CommitGraphPayload, type InvokeFn } from "../graphStore";
 
 function row(id: string): VisualCommitRow {
   return {
@@ -116,8 +112,7 @@ describe("graphStore graph payload warnings", () => {
   it("never files a notice as a diagnostic", async () => {
     const { calls, diagnostics } = sinkFactory();
     const invoke: InvokeFn = ((cmd: string) => {
-      if (cmd === "cmd_get_commit_graph")
-        return Promise.resolve({ ...graphPayload(false), notices: [NOTICE] });
+      if (cmd === "cmd_get_commit_graph") return Promise.resolve({ ...graphPayload(false), notices: [NOTICE] });
       return Promise.resolve({ id: "a", summary: "d", changed_files: [] });
     }) as InvokeFn;
     const store = createGraphStore({ invoke, diagnostics });
@@ -142,8 +137,7 @@ describe("graphStore graph payload warnings", () => {
     const { diagnostics } = sinkFactory();
     let notice = NOTICE;
     const invoke: InvokeFn = ((cmd: string) => {
-      if (cmd === "cmd_get_commit_graph")
-        return Promise.resolve({ ...graphPayload(false), notices: [notice] });
+      if (cmd === "cmd_get_commit_graph") return Promise.resolve({ ...graphPayload(false), notices: [notice] });
       return Promise.resolve({ id: "a", summary: "d", changed_files: [] });
     }) as InvokeFn;
     const store = createGraphStore({ invoke, diagnostics });
@@ -170,8 +164,6 @@ describe("graphStore graph payload warnings", () => {
 
     await store.loadGraph("/repo");
 
-    expect(calls).toEqual([
-      ["graph-details", "/repo/a: details traversal failed"],
-    ]);
+    expect(calls).toEqual([["graph-details", "/repo/a: details traversal failed"]]);
   });
 });

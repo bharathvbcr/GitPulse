@@ -1,13 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  checkTable,
-  findHooks,
-  summary,
-  testFacts,
-  type Hook,
-  type Row,
-  type Table,
-} from "./crash-windows";
+import { checkTable, findHooks, summary, testFacts, type Hook, type Row, type Table } from "./crash-windows";
 
 /**
  * The guard's checking logic, as pure functions over strings. No file is read
@@ -214,7 +206,9 @@ fn remove_with(path: &str, delete: &mut dyn FnMut(&Path) -> std::io::Result<()>)
 fn sum_with(a: u32, b: u32) -> u32 { a + b }
 fn merge_and_teardown_with_seams(repo: &str, sleep: &mut dyn FnMut(Duration)) {}
 `;
-    const names = findHooks(OWNER, source).map((hook) => hook.name).sort();
+    const names = findHooks(OWNER, source)
+      .map((hook) => hook.name)
+      .sort();
     expect(names).toEqual(["merge_and_teardown_with_seams", "remove_with"]);
   });
 
@@ -241,7 +235,7 @@ describe("a row that names a hook that is gone", () => {
   });
 
   it("fails when the only trace left is a comment", () => {
-    const commented = "// fn crash_point() { }\n// \"GITPULSE_TEST_KILL_AFTER\"\n";
+    const commented = '// fn crash_point() { }\n// "GITPULSE_TEST_KILL_AFTER"\n';
     const found = errors(table([covered("LEDGER-A")]), { ...SOURCES, [OWNER]: commented });
     expect(found.join("\n")).toMatch(/crash_point.*no longer exists/s);
     expect(found.join("\n")).toMatch(/GITPULSE_TEST_KILL_AFTER.*no longer exists/s);

@@ -85,10 +85,7 @@ export function syncBrowseFolderWithRepo(currentRepo: string | null): void {
 }
 
 /** Resolve a user-supplied filesystem path to its target kind, parent folder, and enclosing git root. */
-export function resolvePathTarget(
-  path: string,
-  baseDir?: string | null,
-): Promise<ResolvedPathTarget> {
+export function resolvePathTarget(path: string, baseDir?: string | null): Promise<ResolvedPathTarget> {
   return invoke<ResolvedPathTarget>("cmd_resolve_path_target", {
     path,
     baseDir: baseDir ?? null,
@@ -96,11 +93,7 @@ export function resolvePathTarget(
 }
 
 /** Read a single file from a registered read-only browse folder. */
-export function getFolderFileBlob(
-  folderPath: string,
-  filePath: string,
-  withDigest?: boolean,
-): Promise<FileBlob> {
+export function getFolderFileBlob(folderPath: string, filePath: string, withDigest?: boolean): Promise<FileBlob> {
   return invoke<FileBlob>("cmd_get_folder_file_blob", {
     folderPath,
     filePath,

@@ -91,9 +91,7 @@ describe("notification availability reasons", () => {
   });
 
   it("surfaces a macOS probe failure verbatim rather than restating it", () => {
-    expect(notificationUnavailableReason("macos", false, "no bundle identifier")).toContain(
-      "no bundle identifier",
-    );
+    expect(notificationUnavailableReason("macos", false, "no bundle identifier")).toContain("no bundle identifier");
   });
 
   it("sends only macOS readers to a permission screen", () => {
@@ -202,17 +200,13 @@ describe("compact shortcut and prose labels", () => {
   });
 
   it("maps a glyph embedded in a sentence", () => {
-    expect(shortcutTextLabel("Next match (⇧F3 for previous)", "windows")).toBe(
-      "Next match (Shift+F3 for previous)",
-    );
+    expect(shortcutTextLabel("Next match (⇧F3 for previous)", "windows")).toBe("Next match (Shift+F3 for previous)");
   });
 
   it("leaves text with no glyph unchanged", () => {
     for (const os of EVERY_OS) {
       expect(shortcutTextLabel("Ctrl+Tab", os)).toBe("Ctrl+Tab");
-      expect(shortcutTextLabel("Stage all changes and commit", os)).toBe(
-        "Stage all changes and commit",
-      );
+      expect(shortcutTextLabel("Stage all changes and commit", os)).toBe("Stage all changes and commit");
     }
   });
 
@@ -295,7 +289,6 @@ describe("whether the desktop-notification controls may be shown", () => {
     }
   });
 });
-
 
 describe("repository access guidance", () => {
   it.each([

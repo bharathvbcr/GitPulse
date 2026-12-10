@@ -55,9 +55,7 @@ describe.skipIf(!hasQualification)("the Cursor rows of docs/QUALIFICATION.md", (
     // is `Write`; the hooks page lists the `preToolUse` matcher values), so
     // "not in any page read" is false of this question.
     expect(found).toBe(true);
-    expect(section).not.toMatch(
-      /whether a plugin `matcher` on `preToolUse` matches/,
-    );
+    expect(section).not.toMatch(/whether a plugin `matcher` on `preToolUse` matches/);
   });
 
   it("adv_l5_does_not_quote_not_supported_where_the_page_says_No", () => {

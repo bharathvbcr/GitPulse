@@ -26,9 +26,14 @@ export function createPacedQueue(options: {
 }) {
   const { debounceMs, maxWaitMs, restMs, capacity } = options;
   const runWhen: PacedQueueRunWhen = options.runWhen ?? "active";
-  if (![debounceMs, maxWaitMs, restMs, capacity].every(Number.isFinite) ||
-    debounceMs < 0 || maxWaitMs < debounceMs || restMs < 0 ||
-    !Number.isInteger(capacity) || capacity < 1) {
+  if (
+    ![debounceMs, maxWaitMs, restMs, capacity].every(Number.isFinite) ||
+    debounceMs < 0 ||
+    maxWaitMs < debounceMs ||
+    restMs < 0 ||
+    !Number.isInteger(capacity) ||
+    capacity < 1
+  ) {
     throw new RangeError("Invalid background queue limits");
   }
   /** `hold` is a retry's earliest start; later enqueues may not pull it in. */
@@ -60,33 +65,36 @@ export function createPacedQueue(options: {
     }
     // Hidden, closed, or (in active mode) unfocused keys need no wakeup.
     if (earliest === Infinity) return;
-    timer = setTimeout(() => {
-      timer = null;
-      const now = performance.now();
-      const ready = (key: string) => {
-        const entry = pending.get(key);
-        return entry !== undefined && entry.due <= now && eligible(key);
-      };
-      // The focused repository goes first. Insertion order alone put it
-      // behind every tab restored before it, so at launch the one map the user
-      // is looking at waited on all the others.
-      const activeKey = scope?.visible ? scope.activeKey : null;
-      let next = activeKey !== null && ready(activeKey) ? activeKey : null;
-      if (next === null) {
-        for (const key of pending.keys()) {
-          if (ready(key)) {
-            next = key;
-            break;
+    timer = setTimeout(
+      () => {
+        timer = null;
+        const now = performance.now();
+        const ready = (key: string) => {
+          const entry = pending.get(key);
+          return entry !== undefined && entry.due <= now && eligible(key);
+        };
+        // The focused repository goes first. Insertion order alone put it
+        // behind every tab restored before it, so at launch the one map the user
+        // is looking at waited on all the others.
+        const activeKey = scope?.visible ? scope.activeKey : null;
+        let next = activeKey !== null && ready(activeKey) ? activeKey : null;
+        if (next === null) {
+          for (const key of pending.keys()) {
+            if (ready(key)) {
+              next = key;
+              break;
+            }
           }
         }
-      }
-      if (next !== null) {
-        pending.delete(next);
-        void run(next);
-        return;
-      }
-      schedule();
-    }, Math.max(0, Math.ceil(Math.max(earliest, nextStart) - performance.now())));
+        if (next !== null) {
+          pending.delete(next);
+          void run(next);
+          return;
+        }
+        schedule();
+      },
+      Math.max(0, Math.ceil(Math.max(earliest, nextStart) - performance.now())),
+    );
   }
 
   async function run(key: string): Promise<void> {
@@ -129,8 +137,12 @@ export function createPacedQueue(options: {
       schedule();
       return true;
     },
-    has(key: string): boolean { return running === key || pending.has(key); },
-    isPending(key: string): boolean { return pending.has(key); },
+    has(key: string): boolean {
+      return running === key || pending.has(key);
+    },
+    isPending(key: string): boolean {
+      return pending.has(key);
+    },
     setScope(next: BackgroundScope | null): void {
       const previousKey = scope?.visible ? scope.activeKey : null;
       scope = next ? copyScope(next) : null;

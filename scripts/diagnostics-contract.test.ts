@@ -42,9 +42,10 @@ function production(source: string): string {
 
 /** Every `[[bin]]` in Cargo.toml, as declared — not as remembered here. */
 function declaredBinaries(): Array<{ name: string; path: string }> {
-  return [...CARGO.matchAll(/\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"\s*\npath\s*=\s*"([^"]+)"/g)].map(
-    (match) => ({ name: match[1], path: match[2] }),
-  );
+  return [...CARGO.matchAll(/\[\[bin\]\]\s*\nname\s*=\s*"([^"]+)"\s*\npath\s*=\s*"([^"]+)"/g)].map((match) => ({
+    name: match[1],
+    path: match[2],
+  }));
 }
 
 describe("every shipped binary is wired for diagnostics", () => {
@@ -68,9 +69,7 @@ describe("every shipped binary is wired for diagnostics", () => {
       // than demanding the calls sit in a file that only forwards.
       const source = /waylode_lib::run\(\)/.test(entry) ? production(LIB_RS) : entry;
       expect(source, `${name} never calls logging::init()`).toMatch(/logging::init\(\)/);
-      expect(source, `${name} never installs a panic hook`).toMatch(
-        /logging::install_panic_hook\(\)/,
-      );
+      expect(source, `${name} never installs a panic hook`).toMatch(/logging::install_panic_hook\(\)/);
     });
   }
 
@@ -91,9 +90,7 @@ describe("the panic hook can actually record", () => {
     const hook = source.indexOf("logging::install_panic_hook()");
     expect(init, "logging::init() must be called in run()").toBeGreaterThan(-1);
     expect(hook, "the panic hook must be installed in run()").toBeGreaterThan(-1);
-    expect(init, "a hook installed before init() binds a logger nobody can read").toBeLessThan(
-      hook,
-    );
+    expect(init, "a hook installed before init() binds a logger nobody can read").toBeLessThan(hook);
   });
 
   it("routes panics through the same seam as every other entry", () => {
@@ -108,9 +105,7 @@ describe("the panic hook can actually record", () => {
   it("keeps write_entry writing to the durable sink", () => {
     const writeEntry = /fn write_entry\([\s\S]*?\n    }/.exec(production(LOGGING));
     expect(writeEntry, "write_entry must be findable").toBeTruthy();
-    expect(writeEntry?.[0], "entries must reach the file, not only the ring").toMatch(
-      /sink\.write_line\(/,
-    );
+    expect(writeEntry?.[0], "entries must reach the file, not only the ring").toMatch(/sink\.write_line\(/);
   });
 
   it("never lets the sink panic while a panic is being handled", () => {
@@ -147,9 +142,7 @@ describe("every declared panel source actually reports", () => {
    * here and forgetting one still fails.
    */
   const declared = (): string[] => {
-    const union = /export type PanelSource =([\s\S]*?);/.exec(
-      repo("src/lib/diagnostics/report.ts"),
-    );
+    const union = /export type PanelSource =([\s\S]*?);/.exec(repo("src/lib/diagnostics/report.ts"));
     expect(union, "PanelSource must be findable").toBeTruthy();
     return [...(union?.[1] ?? "").matchAll(/"([a-z-]+)"/g)].map((m) => m[1]);
   };
@@ -177,9 +170,7 @@ describe("every declared panel source actually reports", () => {
         }
         if (name.endsWith(".test.ts") || name.endsWith(".spec.ts")) continue;
         if (!name.endsWith(".svelte") && !name.endsWith(".ts")) continue;
-        for (const call of readFileSync(full, "utf8").matchAll(
-          /reportPanelError\(\s*"([a-z-]+)"/g,
-        )) {
+        for (const call of readFileSync(full, "utf8").matchAll(/reportPanelError\(\s*"([a-z-]+)"/g)) {
           found.add(call[1]);
         }
       }
@@ -214,7 +205,6 @@ describe("every declared panel source actually reports", () => {
   });
 });
 
-
 /**
  * The two credential-name tables are the same table written twice — once for
  * the ledger's write path (Rust, protects what reaches disk) and once for the
@@ -230,9 +220,7 @@ describe("every declared panel source actually reports", () => {
  * a third hand-written copy is one more thing to drift.
  */
 function rustList(name: string): string[] {
-  const match = REDACT_RS.match(
-    new RegExp(`const ${name}: \\[&str; (\\d+)\\] = \\[([^\\]]*)\\];`),
-  );
+  const match = REDACT_RS.match(new RegExp(`const ${name}: \\[&str; (\\d+)\\] = \\[([^\\]]*)\\];`));
   if (!match) return [];
   const entries = [...match[2].matchAll(/"([^"]+)"/g)].map((entry) => entry[1]);
   // A declared length that disagrees with the entries is its own drift: the
@@ -243,9 +231,7 @@ function rustList(name: string): string[] {
 }
 
 function tsList(name: string): string[] {
-  const match = DIAGNOSTICS_TS.match(
-    new RegExp(`export const ${name}: readonly string\\[\\] = \\[([^\\]]*)\\];`),
-  );
+  const match = DIAGNOSTICS_TS.match(new RegExp(`export const ${name}: readonly string\\[\\] = \\[([^\\]]*)\\];`));
   return match ? [...match[1].matchAll(/"([^"]+)"/g)].map((entry) => entry[1]) : [];
 }
 
@@ -278,20 +264,14 @@ describe("the two credential-name tables cannot drift apart", () => {
     // what they name nor scanned for what they contain, so a token used as a
     // map key was written through in full.
     expect(REDACT_RS, "redact.rs never scans its keys").toMatch(/fn redact_object_keys\(/);
-    expect(DIAGNOSTICS_TS, "diagnostics.ts never scans its keys").toMatch(
-      /function redactObjectKeys\(/,
-    );
+    expect(DIAGNOSTICS_TS, "diagnostics.ts never scans its keys").toMatch(/function redactObjectKeys\(/);
   });
 
   it("consults the object key on both sides of the seam", () => {
     // The defect was structural, not a missing table entry: both `Object`
     // branches iterated values and discarded keys.
-    expect(REDACT_RS, "redact.rs object branch ignores its keys").toMatch(
-      /for \(key, value\) in values\.iter_mut\(\)/,
-    );
+    expect(REDACT_RS, "redact.rs object branch ignores its keys").toMatch(/for \(key, value\) in values\.iter_mut\(\)/);
     expect(REDACT_RS).toMatch(/is_secret_field_name\(key\)/);
-    expect(DIAGNOSTICS_TS, "diagnostics.ts object branch ignores its keys").toMatch(
-      /isSecretFieldName\(key\)/,
-    );
+    expect(DIAGNOSTICS_TS, "diagnostics.ts object branch ignores its keys").toMatch(/isSecretFieldName\(key\)/);
   });
 });

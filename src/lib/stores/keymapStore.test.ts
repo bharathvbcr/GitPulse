@@ -40,9 +40,7 @@ describe("keymapStore (Primary, decoupled)", () => {
       kind: "action",
       action: "agent.prev",
     });
-    expect(
-      keymapStore.resolve(ev({ key: "U", metaKey: true, shiftKey: true }), "global", true),
-    ).toEqual({
+    expect(keymapStore.resolve(ev({ key: "U", metaKey: true, shiftKey: true }), "global", true)).toEqual({
       kind: "action",
       action: "agent.next_urgent",
     });
@@ -73,9 +71,7 @@ describe("keymapStore (Primary, decoupled)", () => {
     });
 
     keymapStore.rebindAction("global", "focus.toggle", "Alt+Shift+Z");
-    expect(
-      keymapStore.resolve(ev({ key: "z", code: "KeyZ", altKey: true, shiftKey: true }), "global", true),
-    ).toEqual({
+    expect(keymapStore.resolve(ev({ key: "z", code: "KeyZ", altKey: true, shiftKey: true }), "global", true)).toEqual({
       kind: "action",
       action: "focus.toggle",
     });
@@ -132,9 +128,7 @@ describe("keymapStore (Primary, decoupled)", () => {
 
     expect(normalizeChord("ctrl-alt-shift-escape", true)).toBe("alt+ctrl+shift+escape");
     expect(chordToKeyTokens("CmdOrCtrl+Shift+U", "macos")).toEqual(["⇧", "⌘", "U"]);
-    expect(eventToConfigChord(ev({ key: "k", metaKey: true, shiftKey: true }), true)).toBe(
-      "CmdOrCtrl+Shift+K",
-    );
+    expect(eventToConfigChord(ev({ key: "k", metaKey: true, shiftKey: true }), true)).toBe("CmdOrCtrl+Shift+K");
   });
 
   it("resolves two-key sequences, Vim Triage j/k diff hunks, and unbound chords", () => {

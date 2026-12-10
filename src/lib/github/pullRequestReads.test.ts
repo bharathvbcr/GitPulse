@@ -3,15 +3,37 @@ import { describe, expect, it } from "vitest";
 import type { GitHubContext, PullRequestInfo } from "./types";
 import { MAX_REMEMBERED_REPOSITORIES, notePullRequests, pullRequestReads } from "./pullRequestReads";
 
-const prs: PullRequestInfo[] = [{
-  number: 7, title: "t", state: "OPEN", head_ref: "feat", base_ref: "main", url: "u", is_draft: false,
-  ci_status: "success", created_at: "", updated_at: "", review_decision: "", first_review_at: "",
-}];
+const prs: PullRequestInfo[] = [
+  {
+    number: 7,
+    title: "t",
+    state: "OPEN",
+    head_ref: "feat",
+    base_ref: "main",
+    url: "u",
+    is_draft: false,
+    ci_status: "success",
+    created_at: "",
+    updated_at: "",
+    review_decision: "",
+    first_review_at: "",
+  },
+];
 
 function context(over: Partial<GitHubContext> = {}): GitHubContext {
   return {
-    available: true, owner: "o", repo: "r", workflow_runs: [], releases: [], cli_present: true, host: "github.com",
-    html_url: "", pull_requests: prs, issues: [], issues_truncated: false, ...over,
+    available: true,
+    owner: "o",
+    repo: "r",
+    workflow_runs: [],
+    releases: [],
+    cli_present: true,
+    host: "github.com",
+    html_url: "",
+    pull_requests: prs,
+    issues: [],
+    issues_truncated: false,
+    ...over,
   };
 }
 

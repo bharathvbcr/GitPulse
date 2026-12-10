@@ -43,8 +43,7 @@ export const FILE_HISTORY_REVISION = "HEAD";
 /** Most commits one read will ask for. */
 export const MAX_FILE_HISTORY = 50;
 
-export const WHITESPACE_PATH_REASON =
-  "History can't be listed for a path that contains spaces yet.";
+export const WHITESPACE_PATH_REASON = "History can't be listed for a path that contains spaces yet.";
 
 /** The graph query for `path`'s history, or null when the grammar cannot express it. */
 export function fileHistoryQuery(path: string): string | null {

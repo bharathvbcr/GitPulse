@@ -51,9 +51,7 @@ describe("the full launcher x mode grid", () => {
     // both numbers rather than one total: "6 resolved" and "6 resolved, 6
     // ignored" are different facts about this grid.
     expect(resolved).toBe(PERMISSION_LAUNCHERS.length * PERMISSION_MODES.length);
-    expect(ignored).toBe(
-      (ALL_LAUNCHERS.length - PERMISSION_LAUNCHERS.length) * PERMISSION_MODES.length,
-    );
+    expect(ignored).toBe((ALL_LAUNCHERS.length - PERMISSION_LAUNCHERS.length) * PERMISSION_MODES.length);
     expect(ignored).toBeGreaterThan(0);
   });
 

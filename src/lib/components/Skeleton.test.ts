@@ -47,7 +47,8 @@ describe("Skeleton", () => {
           for (const tag of text.matchAll(/<Skeleton\b[^>]*?\/>/gs)) {
             seen += 1;
             const holds = /\bhold\b(?!=\{false\})/.test(tag[0]);
-            if (holds && !HOLD_KEPT[relative(root, full)]) offenders.push(`${relative(root, full)}: ${tag[0].replace(/\s+/g, " ")}`);
+            if (holds && !HOLD_KEPT[relative(root, full)])
+              offenders.push(`${relative(root, full)}: ${tag[0].replace(/\s+/g, " ")}`);
           }
         }
       }

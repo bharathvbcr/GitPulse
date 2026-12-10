@@ -209,7 +209,9 @@ describe("SvgPreviewViewer contracts", () => {
   });
 
   it("renders legacy base64-backed SVGs in read-only mode and reports NUL bytes cleanly", () => {
-    const validB64 = btoa('<svg width="24" height="24"><desc>Legacy base64 icon</desc><g><rect width="24" height="24"/></g></svg>');
+    const validB64 = btoa(
+      '<svg width="24" height="24"><desc>Legacy base64 icon</desc><g><rect width="24" height="24"/></g></svg>',
+    );
     const fromB64 = render(SvgPreviewViewer, {
       props: {
         filePath: "legacy/icon.svg",

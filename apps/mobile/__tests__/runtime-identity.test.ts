@@ -16,8 +16,7 @@ const RUNTIME_BY_EXPO_SDK_MAJOR: Readonly<Record<number, string>> = {
 };
 
 const mobileRoot = path.resolve(__dirname, "..");
-const readJson = <T>(rel: string): T =>
-  JSON.parse(readFileSync(path.join(mobileRoot, rel), "utf8")) as T;
+const readJson = <T>(rel: string): T => JSON.parse(readFileSync(path.join(mobileRoot, rel), "utf8")) as T;
 
 function expoSdkMajor(): number {
   const pkg = readJson<{ dependencies: Record<string, string> }>("package.json");
@@ -50,8 +49,6 @@ describe("OTA runtime identity tracks the Expo SDK", () => {
   it("keeps package.json and the notification extension on the same version", () => {
     expect(readJson<{ version: string }>("package.json").version).toBe(config.version);
     const plist = readFileSync(path.join(mobileRoot, "plugins/templates/ios/Info.plist"), "utf8");
-    expect(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/.exec(plist)?.[1]).toBe(
-      config.version,
-    );
+    expect(/<key>CFBundleShortVersionString<\/key>\s*<string>([^<]*)<\/string>/.exec(plist)?.[1]).toBe(config.version);
   });
 });

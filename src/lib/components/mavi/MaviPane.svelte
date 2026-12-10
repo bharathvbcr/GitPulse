@@ -37,7 +37,13 @@
     SquareTerminal,
     X,
   } from "@lucide/svelte";
-  import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
+  import {
+    bringBackToMavi,
+    canContinueInTerminal,
+    continueInTerminal,
+    openShellHere,
+    terminalHolding,
+  } from "../../mavi/handoff";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
@@ -530,8 +536,9 @@
   function reviewApproval() {
     if (!paneEl) return;
     const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find(
+        (el) => !onScreen.has(el.dataset.request ?? ""),
+      ) ?? paneEl.querySelector<HTMLElement>(".mavi-approval");
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
   }
@@ -578,322 +585,370 @@
   ondragleave={handleMainDragLeave}
   ondrop={handleMainDrop}
 >
-    {#if osDropActive || inAppDropActive}
-      <div
-        class="mavi-drop-overlay pointer-events-none absolute inset-2 flex items-center justify-center rounded-xl"
-        style:z-index={LAYERS.DROP_OVERLAY}
-        aria-hidden="true"
+  {#if osDropActive || inAppDropActive}
+    <div
+      class="mavi-drop-overlay pointer-events-none absolute inset-2 flex items-center justify-center rounded-xl"
+      style:z-index={LAYERS.DROP_OVERLAY}
+      aria-hidden="true"
+    >
+      <div class="mavi-drop-card gp-card flex items-center gap-2 px-4 py-2.5 shadow-float">
+        <Paperclip size={16} class="text-accent shrink-0" aria-hidden="true" />
+        <span class="text-xs font-medium text-textPrimary">
+          {showNew || (record && running) ? "Drop files to attach" : "Resume this thread to attach files"}
+        </span>
+      </div>
+    </div>
+  {/if}
+  <header class="mavi-head flex items-center gap-2.5">
+    {#if showRailToggle}
+      <button
+        class="gp-icon-btn shrink-0"
+        aria-label={railOpen ? "Hide threads" : "Show threads"}
+        title={railOpen ? "Hide threads" : "Show threads"}
+        onclick={onToggleRail}
       >
-        <div class="mavi-drop-card gp-card flex items-center gap-2 px-4 py-2.5 shadow-float">
-          <Paperclip size={16} class="text-accent shrink-0" aria-hidden="true" />
-          <span class="text-xs font-medium text-textPrimary">
-            {showNew || (record && running) ? "Drop files to attach" : "Resume this thread to attach files"}
-          </span>
+        {#if railOpen}<PanelLeftClose size={14} aria-hidden="true" />{:else}<PanelLeftOpen
+            size={14}
+            aria-hidden="true"
+          />{/if}
+      </button>
+    {/if}
+    {#if record && !showNew}
+      <div class="min-w-0 flex-1">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
+          {#if status}
+            {@const tone = statusTone(status)}
+            <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
+              {STATUS_LABEL[status]}
+            </span>
+          {/if}
+        </div>
+        <div
+          class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden"
+        >
+          {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop
+              size={10}
+              aria-hidden="true"
+            />{/if}
+          <span
+            class="truncate font-mono min-w-0"
+            title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}
+            >{targetLabel(record.target)}</span
+          >
+          {#if thread?.model}<span>· {thread.model}</span>{/if}
+          {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
         </div>
       </div>
-    {/if}
-    <header class="mavi-head flex items-center gap-2.5">
-      {#if showRailToggle}
-        <button
-          class="gp-icon-btn shrink-0"
-          aria-label={railOpen ? "Hide threads" : "Show threads"}
-          title={railOpen ? "Hide threads" : "Show threads"}
-          onclick={onToggleRail}
-        >
-          {#if railOpen}<PanelLeftClose size={14} aria-hidden="true" />{:else}<PanelLeftOpen size={14} aria-hidden="true" />{/if}
-        </button>
-      {/if}
-      {#if record && !showNew}
-        <div class="min-w-0 flex-1">
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
-            {#if status}
-              {@const tone = statusTone(status)}
-              <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
-                {STATUS_LABEL[status]}
-              </span>
-            {/if}
-          </div>
-          <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
-            {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
-            <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
-            {#if thread?.model}<span>· {thread.model}</span>{/if}
-            {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
-          </div>
-        </div>
-        <div class="flex items-center gap-1.5 shrink-0">
-          {#if record.target.kind === "local"}
-            <button class="gp-icon-btn" aria-label="Open a terminal here" title="Open a shell in this thread's worktree, in the terminal dock" onclick={shellHere}>
-              <SquareTerminal size={14} aria-hidden="true" />
-            </button>
-            {#if !moved}
-              <button
-                class="gp-btn"
-                data-variant="ghost"
-                data-size="sm"
-                disabled={!movable.ok || moving}
-                aria-label="Continue in terminal"
-                title={movable.ok ? "Move this conversation to a Claude Code tab in the terminal dock" : movable.reason}
-                onclick={moveToTerminal}
-              >
-                <ArrowRightLeft size={11} aria-hidden="true" /> <span class="mavi-head-label">Continue in terminal</span>
-              </button>
-            {/if}
-          {/if}
-          {#if running}
-            <button
-              class="gp-btn"
-              data-variant="ghost"
-              data-size="sm"
-              aria-label="End agent"
-              title="End this thread's agent process; the conversation can be resumed"
-              onclick={openEndDialog}
-            >
-              <Square size={11} aria-hidden="true" /> <span class="mavi-head-label">End agent</span>
-            </button>
-          {/if}
-        </div>
-      {:else}
-        <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
-      {/if}
       <div class="flex items-center gap-1.5 shrink-0">
-        {#if focused && !changesOpen && record && !showNew}
-          {#if changedFileCount > 0}
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="ghost"
-              data-size="sm"
-              aria-label={`Show changes (${changedFileCount})`}
-              title={`Show ${changedFileCount} changed ${changedFileCount === 1 ? "file" : "files"}`}
-              onclick={onShowChanges}
-            >
-              <PanelRightOpen size={14} aria-hidden="true" />
-              <span class="gp-chip" data-kind="count" data-tone="accent">{changedFileCount}</span>
-            </button>
-          {:else}
-            <button class="gp-icon-btn" aria-label="Show changes" title="Show changes" onclick={onShowChanges}>
-              <PanelRightOpen size={14} aria-hidden="true" />
-            </button>
-          {/if}
-        {/if}
-        {#if record && !showNew}
-          <MaviShareContext targetKey={record.key} disabledReason={running ? null : "Resume this thread to share context into it."} />
-        {/if}
-        <button
-          class="gp-icon-btn"
-          aria-label="Split: open another conversation beside this one"
-          title={paneCount >= MAX_MAVI_PANES ? `At most ${MAX_MAVI_PANES} conversations side by side` : "Split: open another conversation beside this one"}
-          disabled={paneCount >= MAX_MAVI_PANES}
-          data-testid="mavi-split-btn"
-          onclick={onSplit}
-        >
-          <Columns2 size={14} aria-hidden="true" />
-        </button>
-        {#if paneCount > 1}
+        {#if record.target.kind === "local"}
           <button
             class="gp-icon-btn"
-            aria-label="Close this pane"
-            title="Close this pane (its agent keeps running)"
-            data-testid="mavi-close-pane-btn"
-            onclick={onClose}
+            aria-label="Open a terminal here"
+            title="Open a shell in this thread's worktree, in the terminal dock"
+            onclick={shellHere}
           >
-            <X size={14} aria-hidden="true" />
+            <SquareTerminal size={14} aria-hidden="true" />
+          </button>
+          {#if !moved}
+            <button
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              disabled={!movable.ok || moving}
+              aria-label="Continue in terminal"
+              title={movable.ok ? "Move this conversation to a Claude Code tab in the terminal dock" : movable.reason}
+              onclick={moveToTerminal}
+            >
+              <ArrowRightLeft size={11} aria-hidden="true" /> <span class="mavi-head-label">Continue in terminal</span>
+            </button>
+          {/if}
+        {/if}
+        {#if running}
+          <button
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            aria-label="End agent"
+            title="End this thread's agent process; the conversation can be resumed"
+            onclick={openEndDialog}
+          >
+            <Square size={11} aria-hidden="true" /> <span class="mavi-head-label">End agent</span>
           </button>
         {/if}
-        {@render headerExtra?.()}
       </div>
-    </header>
-
-    {#if showNew}
-      <div class="flex-1 overflow-y-auto flex justify-center items-start mavi-new-wrap">
-        <div class="mavi-new-inner w-full flex flex-col items-center gap-6">
-          {#if maviStore.records.length === 0}
-            <div class="mavi-intro text-center flex flex-col items-center">
-              <div class="flex h-11 w-11 items-center justify-center rounded-2xl bg-accent/10 ring-1 ring-accent/25 text-accent mb-3">
-                <MessagesSquare size={20} aria-hidden="true" />
-              </div>
-              <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
-              <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
-              </p>
-            </div>
-          {:else}
-            <h1 class="text-sm font-semibold text-textPrimary">Start a new thread</h1>
-          {/if}
-          {#key composeId}
-            <MaviNewThread
-              bind:this={newThreadRef}
-              {prefill}
-              {preferWorktree}
-              {initialAgent}
-              {initialModel}
-              initialAttachments={handoffAttachments}
-              dropActive={osDropActive || inAppDropActive}
-              {onOpenCustomize}
-              onStarted={(key) => open(key)}
-              onCancel={record ? () => (composing = false) : undefined}
-            />
-          {/key}
-        </div>
-      </div>
-    {:else if record && !thread}
-      <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
-    {:else if record && thread}
-      {#key record.key}
-        <MaviTimeline
-          {thread}
-          {root}
-          {working}
-          autoScroll={maviPrefs.autoScroll}
-          showThinking={maviPrefs.showThinking}
-          expandTools={maviPrefs.expandTools}
-          showTurnMeta={maviPrefs.showTurnMeta}
-          textSize={maviPrefs.textSize}
-          messageStyle={maviPrefs.messageStyle}
-          workSummary={record.workSummary ?? null}
-          summarizing={!!maviStore.summarizing[record.key]}
-          summaryError={maviStore.summaryErrors[record.key] ?? null}
-          onRegenerateSummary={() =>
-            void maviStore.summarize(record.key, {
-              engine: maviPrefs.summaryEngine,
-              model: maviPrefs.summaryModel,
-            })}
-          onDismissSummary={() => maviStore.clearSummary(record.key)}
-          onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
-          onShowTurn={showTurn}
-          onOpenFile={showFile}
-          onOpenAttachment={openAttachmentFile}
+    {:else}
+      <div class="flex-1 text-xs font-medium text-textPrimary">Mavi</div>
+    {/if}
+    <div class="flex items-center gap-1.5 shrink-0">
+      {#if focused && !changesOpen && record && !showNew}
+        {#if changedFileCount > 0}
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            aria-label={`Show changes (${changedFileCount})`}
+            title={`Show ${changedFileCount} changed ${changedFileCount === 1 ? "file" : "files"}`}
+            onclick={onShowChanges}
+          >
+            <PanelRightOpen size={14} aria-hidden="true" />
+            <span class="gp-chip" data-kind="count" data-tone="accent">{changedFileCount}</span>
+          </button>
+        {:else}
+          <button class="gp-icon-btn" aria-label="Show changes" title="Show changes" onclick={onShowChanges}>
+            <PanelRightOpen size={14} aria-hidden="true" />
+          </button>
+        {/if}
+      {/if}
+      {#if record && !showNew}
+        <MaviShareContext
+          targetKey={record.key}
+          disabledReason={running ? null : "Resume this thread to share context into it."}
         />
-      {/key}
-      {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
       {/if}
-      {#if thread}
-        <MaviProgress {thread} />
+      <button
+        class="gp-icon-btn"
+        aria-label="Split: open another conversation beside this one"
+        title={paneCount >= MAX_MAVI_PANES
+          ? `At most ${MAX_MAVI_PANES} conversations side by side`
+          : "Split: open another conversation beside this one"}
+        disabled={paneCount >= MAX_MAVI_PANES}
+        data-testid="mavi-split-btn"
+        onclick={onSplit}
+      >
+        <Columns2 size={14} aria-hidden="true" />
+      </button>
+      {#if paneCount > 1}
+        <button
+          class="gp-icon-btn"
+          aria-label="Close this pane"
+          title="Close this pane (its agent keeps running)"
+          data-testid="mavi-close-pane-btn"
+          onclick={onClose}
+        >
+          <X size={14} aria-hidden="true" />
+        </button>
       {/if}
-      <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
-      {#if running}
-        <MaviSharedContextBar threadKey={record.key} />
-        {#key record.key}
-          <MaviComposer
-            bind:this={composerRef}
-            {working}
-            queue={maviStore.queues[record.key] ?? []}
-            queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
-            pendingApprovals={offScreenApprovals}
-            draft={maviStore.drafts[record.key] ?? ""}
-            attachments={maviStore.draftAttachments[record.key] ?? []}
+      {@render headerExtra?.()}
+    </div>
+  </header>
+
+  {#if showNew}
+    <div class="flex-1 overflow-y-auto flex justify-center items-start mavi-new-wrap">
+      <div class="mavi-new-inner w-full flex flex-col items-center gap-6">
+        {#if maviStore.records.length === 0}
+          <div class="mavi-intro text-center flex flex-col items-center">
+            <div
+              class="flex h-11 w-11 items-center justify-center rounded-2xl bg-accent/10 ring-1 ring-accent/25 text-accent mb-3"
+            >
+              <MessagesSquare size={20} aria-hidden="true" />
+            </div>
+            <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
+            <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
+              Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline
+              permission requests alongside every changed file.
+            </p>
+          </div>
+        {:else}
+          <h1 class="text-sm font-semibold text-textPrimary">Start a new thread</h1>
+        {/if}
+        {#key composeId}
+          <MaviNewThread
+            bind:this={newThreadRef}
+            {prefill}
+            {preferWorktree}
+            {initialAgent}
+            {initialModel}
+            initialAttachments={handoffAttachments}
             dropActive={osDropActive || inAppDropActive}
-            onDraft={(text) => maviStore.setDraft(record.key, text)}
-            onAttachmentsChange={(next) => maviStore.setDraftAttachments(record.key, next)}
-            onPickFiles={() => pickFilesForThread(record.key)}
-            onDropPaths={(paths) => attachPathsToThread(record.key, paths)}
-            onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
-            mode={record.mode as MaviModeId}
-            remote={record.target.kind === "ssh"}
-            onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
-            sendKey={maviPrefs.sendKey}
-            textSize={maviPrefs.textSize}
-            repoPath={root ?? $currentRepoPath}
-            touchedFiles={summary?.touched ?? []}
-            {pendingHandoff}
-            onConfirmHandoff={confirmHandoff}
-            onDismissHandoff={() => (pendingHandoff = null)}
-            onSlashAction={handleSlashAction}
-            onPickAgentModel={handlePickAgentModel}
-            onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
-            onStop={() => maviStore.interrupt(record.key)}
-            onUnqueue={(i) => maviStore.unqueue(record.key, i)}
-            onReviewApproval={reviewApproval}
+            {onOpenCustomize}
+            onStarted={(key) => open(key)}
+            onCancel={record ? () => (composing = false) : undefined}
           />
         {/key}
-      {:else if moved}
-        {#key record.key}
-          <div class="mavi-resume-wrap">
-            <div class="mavi-lane">
-              <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
-                <span>This conversation continues in a terminal tab.</span>
-                <MaviModePicker
-                  mode={record.mode as MaviModeId}
-                  place="above"
-                  requireBypassAck={false}
-                  remote={record.target.kind === "ssh"}
-                  disabled={moving || resuming}
-                  testId="mavi-moved-mode-pill"
-                  onSelect={(next) => {
-                    resumeAck = false;
-                    resumeError = null;
-                    return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
-                    });
-                  }}
-                />
-                <button class="gp-btn" onclick={showTerminalTab}><SquareTerminal size={12} aria-hidden="true" /> Show the tab</button>
-                {#if record.mode === "bypass" && record.target.kind !== "ssh"}
-                  <Checkbox label="Bypass: run everything without asking" checked={resumeAck} onchange={(next) => (resumeAck = next)} />
-                {/if}
-                <button class="gp-btn" data-variant="primary" disabled={moving || (record.mode === "bypass" && !resumeAck)} onclick={bringBack}>
-                  <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Mavi
-                </button>
-                {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
-              </div>
-            </div>
-          </div>
-        {/key}
-      {:else}
-        {#key record.key}
-          <div class="mavi-resume-wrap">
-            <div class="mavi-lane">
-              <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
-                <span>{record.conversationId ? "This thread's agent is not running." : "This thread's agent ended before it saved a conversation."}</span>
-                <MaviModePicker
-                  mode={record.mode as MaviModeId}
-                  place="above"
-                  requireBypassAck={false}
-                  remote={record.target.kind === "ssh"}
-                  disabled={moving || resuming}
-                  testId="mavi-resume-mode-pill"
-                  onSelect={(next) => {
-                    resumeAck = false;
-                    resumeError = null;
-                    return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
-                    });
-                  }}
-                />
-                {#if record.mode === "bypass" && record.target.kind !== "ssh"}
-                  <Checkbox
-                    label="Bypass: run everything without asking"
-                    checked={resumeAck}
-                    onchange={(next) => (resumeAck = next)}
-                  />
-                {/if}
-                {#if canSummarizeEnded}
-                  <button
-                    type="button"
-                    class="gp-btn"
-                    data-variant="secondary"
-                    disabled={!!maviStore.summarizing[record.key]}
-                    onclick={() =>
-                      void maviStore.summarize(record.key, {
-                        engine: maviPrefs.summaryEngine,
-                        model: maviPrefs.summaryModel,
-                      })}
-                  >
-                    <Sparkles size={12} aria-hidden="true" /> Summarize work
-                  </button>
-                {/if}
-                <button class="gp-btn" data-variant="primary" disabled={resuming || (record.mode === "bypass" && !resumeAck)} onclick={resume}>
-                  {#if record.conversationId}<RotateCcw size={12} aria-hidden="true" /> Resume{:else}<Play size={12} aria-hidden="true" /> Start again{/if}
-                </button>
-                {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
-              </div>
-            </div>
-          </div>
-        {/key}
-      {/if}
+      </div>
+    </div>
+  {:else if record && !thread}
+    <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+  {:else if record && thread}
+    {#key record.key}
+      <MaviTimeline
+        {thread}
+        {root}
+        {working}
+        autoScroll={maviPrefs.autoScroll}
+        showThinking={maviPrefs.showThinking}
+        expandTools={maviPrefs.expandTools}
+        showTurnMeta={maviPrefs.showTurnMeta}
+        textSize={maviPrefs.textSize}
+        messageStyle={maviPrefs.messageStyle}
+        workSummary={record.workSummary ?? null}
+        summarizing={!!maviStore.summarizing[record.key]}
+        summaryError={maviStore.summaryErrors[record.key] ?? null}
+        onRegenerateSummary={() =>
+          void maviStore.summarize(record.key, {
+            engine: maviPrefs.summaryEngine,
+            model: maviPrefs.summaryModel,
+          })}
+        onDismissSummary={() => maviStore.clearSummary(record.key)}
+        onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
+        onShowTurn={showTurn}
+        onOpenFile={showFile}
+        onOpenAttachment={openAttachmentFile}
+      />
+    {/key}
+    {#if maviStore.errors[record.key]}
+      <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
     {/if}
+    {#if thread}
+      <MaviProgress {thread} />
+    {/if}
+    <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
+    {#if running}
+      <MaviSharedContextBar threadKey={record.key} />
+      {#key record.key}
+        <MaviComposer
+          bind:this={composerRef}
+          {working}
+          queue={maviStore.queues[record.key] ?? []}
+          queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
+          pendingApprovals={offScreenApprovals}
+          draft={maviStore.drafts[record.key] ?? ""}
+          attachments={maviStore.draftAttachments[record.key] ?? []}
+          dropActive={osDropActive || inAppDropActive}
+          onDraft={(text) => maviStore.setDraft(record.key, text)}
+          onAttachmentsChange={(next) => maviStore.setDraftAttachments(record.key, next)}
+          onPickFiles={() => pickFilesForThread(record.key)}
+          onDropPaths={(paths) => attachPathsToThread(record.key, paths)}
+          onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
+          mode={record.mode as MaviModeId}
+          remote={record.target.kind === "ssh"}
+          onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+          sendKey={maviPrefs.sendKey}
+          textSize={maviPrefs.textSize}
+          repoPath={root ?? $currentRepoPath}
+          touchedFiles={summary?.touched ?? []}
+          {pendingHandoff}
+          onConfirmHandoff={confirmHandoff}
+          onDismissHandoff={() => (pendingHandoff = null)}
+          onSlashAction={handleSlashAction}
+          onPickAgentModel={handlePickAgentModel}
+          onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
+          onStop={() => maviStore.interrupt(record.key)}
+          onUnqueue={(i) => maviStore.unqueue(record.key, i)}
+          onReviewApproval={reviewApproval}
+        />
+      {/key}
+    {:else if moved}
+      {#key record.key}
+        <div class="mavi-resume-wrap">
+          <div class="mavi-lane">
+            <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
+              <span>This conversation continues in a terminal tab.</span>
+              <MaviModePicker
+                mode={record.mode as MaviModeId}
+                place="above"
+                requireBypassAck={false}
+                remote={record.target.kind === "ssh"}
+                disabled={moving || resuming}
+                testId="mavi-moved-mode-pill"
+                onSelect={(next) => {
+                  resumeAck = false;
+                  resumeError = null;
+                  return maviStore.setMode(record.key, next, false).catch((e) => {
+                    resumeError = e instanceof Error ? e.message : String(e);
+                  });
+                }}
+              />
+              <button class="gp-btn" onclick={showTerminalTab}
+                ><SquareTerminal size={12} aria-hidden="true" /> Show the tab</button
+              >
+              {#if record.mode === "bypass" && record.target.kind !== "ssh"}
+                <Checkbox
+                  label="Bypass: run everything without asking"
+                  checked={resumeAck}
+                  onchange={(next) => (resumeAck = next)}
+                />
+              {/if}
+              <button
+                class="gp-btn"
+                data-variant="primary"
+                disabled={moving || (record.mode === "bypass" && !resumeAck)}
+                onclick={bringBack}
+              >
+                <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Mavi
+              </button>
+              {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
+            </div>
+          </div>
+        </div>
+      {/key}
+    {:else}
+      {#key record.key}
+        <div class="mavi-resume-wrap">
+          <div class="mavi-lane">
+            <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
+              <span
+                >{record.conversationId
+                  ? "This thread's agent is not running."
+                  : "This thread's agent ended before it saved a conversation."}</span
+              >
+              <MaviModePicker
+                mode={record.mode as MaviModeId}
+                place="above"
+                requireBypassAck={false}
+                remote={record.target.kind === "ssh"}
+                disabled={moving || resuming}
+                testId="mavi-resume-mode-pill"
+                onSelect={(next) => {
+                  resumeAck = false;
+                  resumeError = null;
+                  return maviStore.setMode(record.key, next, false).catch((e) => {
+                    resumeError = e instanceof Error ? e.message : String(e);
+                  });
+                }}
+              />
+              {#if record.mode === "bypass" && record.target.kind !== "ssh"}
+                <Checkbox
+                  label="Bypass: run everything without asking"
+                  checked={resumeAck}
+                  onchange={(next) => (resumeAck = next)}
+                />
+              {/if}
+              {#if canSummarizeEnded}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="secondary"
+                  disabled={!!maviStore.summarizing[record.key]}
+                  onclick={() =>
+                    void maviStore.summarize(record.key, {
+                      engine: maviPrefs.summaryEngine,
+                      model: maviPrefs.summaryModel,
+                    })}
+                >
+                  <Sparkles size={12} aria-hidden="true" /> Summarize work
+                </button>
+              {/if}
+              <button
+                class="gp-btn"
+                data-variant="primary"
+                disabled={resuming || (record.mode === "bypass" && !resumeAck)}
+                onclick={resume}
+              >
+                {#if record.conversationId}<RotateCcw size={12} aria-hidden="true" /> Resume{:else}<Play
+                    size={12}
+                    aria-hidden="true"
+                  /> Start again{/if}
+              </button>
+              {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
+            </div>
+          </div>
+        </div>
+      {/key}
+    {/if}
+  {/if}
 </section>
 
 <style>

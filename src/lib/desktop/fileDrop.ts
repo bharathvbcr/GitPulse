@@ -32,10 +32,7 @@ export function firstDroppedPath(paths: string[] | undefined): string | null {
   return paths.find((path) => path.length > 0) ?? null;
 }
 
-export function reduceFileDrop(
-  payload: NativeDragPayload,
-  gesture: FileDropGesture,
-): FileDropDecision {
+export function reduceFileDrop(payload: NativeDragPayload, gesture: FileDropGesture): FileDropDecision {
   switch (payload.type) {
     case "enter": {
       const sawFiles = hasFilePaths(payload.paths);

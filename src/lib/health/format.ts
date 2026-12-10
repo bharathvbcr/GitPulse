@@ -43,9 +43,7 @@ interface ParsedSemver {
 }
 
 function parseSemver(raw: string): ParsedSemver | null {
-  const match = raw.trim().match(
-    /^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/,
-  );
+  const match = raw.trim().match(/^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/);
   if (!match) return null;
   return {
     core: [Number(match[1]), Number(match[2] ?? "0"), Number(match[3] ?? "0")],
@@ -77,17 +75,14 @@ export function updateKind(current: string, latest: string): UpdateKind {
   if (!a || !b) return "unknown";
   if (b.core[0] > a.core[0]) return "major";
   if (b.core[0] === a.core[0] && b.core[1] > a.core[1]) return "minor";
-  if (
-    b.core[0] === a.core[0] &&
-    b.core[1] === a.core[1] &&
-    b.core[2] > a.core[2]
-  ) return "patch";
+  if (b.core[0] === a.core[0] && b.core[1] === a.core[1] && b.core[2] > a.core[2]) return "patch";
   if (
     b.core[0] === a.core[0] &&
     b.core[1] === a.core[1] &&
     b.core[2] === a.core[2] &&
     comparePrerelease(a.prerelease, b.prerelease) < 0
-  ) return "prerelease";
+  )
+    return "prerelease";
   return "same";
 }
 
@@ -144,10 +139,7 @@ export function formatAuditCoverage(coverage: AuditCoverage | undefined): string
   return `${head}; not audited: ${shown}${more}`;
 }
 
-export function formatAuditCounts(
-  summary: AuditCountSummary,
-  options?: { complete?: boolean; ran?: boolean },
-): string {
+export function formatAuditCounts(summary: AuditCountSummary, options?: { complete?: boolean; ran?: boolean }): string {
   if (summary.total === 0) {
     if (options?.complete === true) return "No known vulnerabilities";
     if (options?.ran === true) return "Audit incomplete";

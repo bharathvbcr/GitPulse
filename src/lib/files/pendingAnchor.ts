@@ -22,12 +22,7 @@ interface Pending {
 
 let pending: Pending | null = null;
 
-export function requestAnchor(
-  repoPath: string,
-  path: string,
-  fragment: string | null,
-  now: number = Date.now(),
-): void {
+export function requestAnchor(repoPath: string, path: string, fragment: string | null, now: number = Date.now()): void {
   pending = fragment ? { repoPath, path, fragment, expiresAt: now + PENDING_ANCHOR_TTL_MS } : null;
 }
 

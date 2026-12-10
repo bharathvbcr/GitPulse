@@ -43,7 +43,7 @@
     if (diffDays === 1) return "yesterday";
     if (diffDays < 30) return `${diffDays} days ago`;
     const months = Math.floor(diffDays / 30);
-    return `${months} ${months === 1 ? 'month' : 'months'} ago`;
+    return `${months} ${months === 1 ? "month" : "months"} ago`;
   }
 </script>
 
@@ -55,9 +55,7 @@
         <Users size={18} class="text-accent" />
         <h3 class="text-sm font-semibold text-textPrimary">Knowledge distribution and bus factor</h3>
       </div>
-      <p class="text-xs text-textMuted mt-0.5">
-        Line ownership and team concentration, from git blame analysis.
-      </p>
+      <p class="text-xs text-textMuted mt-0.5"> Line ownership and team concentration, from git blame analysis. </p>
     </div>
 
     {#if onRefresh}
@@ -115,10 +113,16 @@
           {/if}
         </div>
         <div class="flex items-baseline gap-2 mt-2">
-          <span class="text-display font-semibold {knowledge.bus_factor === 1 ? 'text-danger' : knowledge.bus_factor === 2 ? 'text-warn' : 'text-ok'}">
+          <span
+            class="text-display font-semibold {knowledge.bus_factor === 1
+              ? 'text-danger'
+              : knowledge.bus_factor === 2
+                ? 'text-warn'
+                : 'text-ok'}"
+          >
             {knowledge.bus_factor}
           </span>
-          <span class="text-xs text-textMuted font-medium">key contributor{knowledge.bus_factor === 1 ? '' : 's'}</span>
+          <span class="text-xs text-textMuted font-medium">key contributor{knowledge.bus_factor === 1 ? "" : "s"}</span>
         </div>
         <p class="text-meta text-textMuted mt-1">
           {knowledge.bus_factor === 1
@@ -154,9 +158,7 @@
           </span>
           <span class="text-xs text-textMuted">stale files</span>
         </div>
-        <p class="text-meta text-textMuted mt-1">
-          Primary author inactive in this repository for over 6 months
-        </p>
+        <p class="text-meta text-textMuted mt-1"> Primary author inactive in this repository for over 6 months </p>
       </div>
     </div>
 
@@ -178,10 +180,7 @@
             </div>
             <!-- Progress Bar -->
             <div class="w-full h-1.5 bg-surfaceHover rounded-full overflow-hidden">
-              <div
-                class="h-full bg-accent rounded-full"
-                style="width: {Math.min(100, author.percentage)}%;"
-              ></div>
+              <div class="h-full bg-accent rounded-full" style="width: {Math.min(100, author.percentage)}%;"></div>
             </div>
           </div>
         {/each}
@@ -228,8 +227,8 @@
     {#if knowledge.truncated}
       <div class="gp-notice" data-tone="info" role="note">
         <div class="min-w-0 flex-1 text-meta">
-          Sampled {knowledge.scanned_files} of {knowledge.candidate_files} files at HEAD, highest
-          churn first in each of {knowledge.areas_total} areas.
+          Sampled {knowledge.scanned_files} of {knowledge.candidate_files} files at HEAD, highest churn first in each of {knowledge.areas_total}
+          areas.
           {#if unsampledAreas.length > 0}
             Not sampled: {unsampledAreas.join(", ")}{knowledge.areas_total > knowledge.areas.length
               ? ` and ${knowledge.areas_total - knowledge.areas.length} more`

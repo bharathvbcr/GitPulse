@@ -131,7 +131,10 @@ describe("OSC 133 block chip", () => {
     expect(chipOf(ok).attrs["aria-label"]).toBe("Command succeeded in 3.9s");
     expect(chipOf(ok).classes.has("gp-block-chip--ok")).toBe(true);
     const bad = new FakeEl();
-    renderBlockChip(asEl(bad), { exitCode: 1, durationMs: 3900 }, [{ ...action("ask"), ariaLabel: "Ask the agent" }, action("copy")]);
+    renderBlockChip(asEl(bad), { exitCode: 1, durationMs: 3900 }, [
+      { ...action("ask"), ariaLabel: "Ask the agent" },
+      action("copy"),
+    ]);
     expect(chipOf(bad).attrs["aria-label"]).toBe("Command failed with exit code 1 after 3.9s");
     expect(chipOf(bad).classes.has("gp-block-chip--fail")).toBe(true);
     expect(buttonsOf(bad)[0].attrs["aria-label"]).toBe("Ask the agent");
@@ -147,8 +150,12 @@ describe("OSC 133 block chip", () => {
     expect(chipOf(el).children[0].classes.has("gp-block-chip__actions")).toBe(true);
     expect(chipOf(el).children.at(-1)!.classes.has("gp-block-chip__badge")).toBe(true);
     const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
-    expect(css).toMatch(/\.gp-block-chip:hover \.gp-block-chip__actions,\s*\.gp-block-chip:focus-within \.gp-block-chip__actions/);
-    expect(css).toMatch(/@media \(prefers-reduced-motion: no-preference\) \{\s*\.gp-block-chip__actions \{\s*transition/);
+    expect(css).toMatch(
+      /\.gp-block-chip:hover \.gp-block-chip__actions,\s*\.gp-block-chip:focus-within \.gp-block-chip__actions/,
+    );
+    expect(css).toMatch(
+      /@media \(prefers-reduced-motion: no-preference\) \{\s*\.gp-block-chip__actions \{\s*transition/,
+    );
     expect(css).toMatch(/\.gp-block-chip__btn:focus-visible/);
   });
 });

@@ -1,11 +1,7 @@
 import { writable } from "svelte/store";
 
 export type UIExtensionSlotId =
-  | "statusbar:left"
-  | "statusbar:center"
-  | "statusbar:right"
-  | "titlebar:right"
-  | "sidebar:footer";
+  "statusbar:left" | "statusbar:center" | "statusbar:right" | "titlebar:right" | "sidebar:footer";
 
 export type SlotTone = "neutral" | "accent" | "ok" | "warn" | "danger";
 

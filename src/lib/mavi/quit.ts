@@ -31,16 +31,10 @@ export function maviQuitRisks(
     .map((record) => {
       const queued = queuedOf(record);
       // Queued messages are not sent by a quit; they come back as the draft.
-      const note =
-        queued > 0
-          ? ` (${queued} queued ${queued === 1 ? "message" : "messages"}, kept as a draft)`
-          : "";
+      const note = queued > 0 ? ` (${queued} queued ${queued === 1 ? "message" : "messages"}, kept as a draft)` : "";
       return {
         label: `Mavi: ${record.title}${note}`,
-        repoPath:
-          record.target.kind === "local"
-            ? record.target.root
-            : `${record.target.host}:${record.target.dir}`,
+        repoPath: record.target.kind === "local" ? record.target.root : `${record.target.host}:${record.target.dir}`,
         resumable: !!record.conversationId,
       };
     });

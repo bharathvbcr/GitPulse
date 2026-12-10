@@ -106,11 +106,7 @@ describe("velocity summary", () => {
 
   it("uses the median so one ancient pull request does not swamp the number", () => {
     const summary = summarizeVelocity(
-      [
-        pr({ created_at: hoursAgo(1) }),
-        pr({ created_at: hoursAgo(2) }),
-        pr({ created_at: hoursAgo(24 * 365) }),
-      ],
+      [pr({ created_at: hoursAgo(1) }), pr({ created_at: hoursAgo(2) }), pr({ created_at: hoursAgo(24 * 365) })],
       NOW,
     );
     expect(summary.medianOpenHours).toBeCloseTo(2);

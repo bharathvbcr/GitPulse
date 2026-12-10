@@ -92,13 +92,7 @@ export type ReclaimConfidence = "measured" | "estimated";
 export type ReclaimSafety = "safe" | "needs_review";
 
 export type ReclaimCategory =
-  | "build_output"
-  | "cache"
-  | "git_objects"
-  | "reflog"
-  | "orphaned_worktree_admin"
-  | "merged_branches"
-  | "large_file";
+  "build_output" | "cache" | "git_objects" | "reflog" | "orphaned_worktree_admin" | "merged_branches" | "large_file";
 
 export interface ReclaimItem {
   category: ReclaimCategory;
@@ -144,13 +138,7 @@ export interface ScanStats {
 }
 
 /** Mirrors the Rust `CommitGraphState`; `unknown` is "could not check", never "missing". */
-export type CommitGraphState =
-  | "present"
-  | "no_bloom"
-  | "stale"
-  | "missing"
-  | "no_history"
-  | "unknown";
+export type CommitGraphState = "present" | "no_bloom" | "stale" | "missing" | "no_history" | "unknown";
 
 /** Mirrors the Rust `CommitGraphLayout`. */
 export type CommitGraphLayout = "none" | "single" | "split";

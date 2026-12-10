@@ -1,12 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  disambiguateLabels,
-  displayName,
-  identityKey,
-  isPathAmong,
-  normalizeRepoPath,
-  sameRepo,
-} from "./paths";
+import { disambiguateLabels, displayName, identityKey, isPathAmong, normalizeRepoPath, sameRepo } from "./paths";
 
 describe("normalizeRepoPath", () => {
   it("rejects empty, control, and whitespace-only input", () => {
@@ -61,11 +54,7 @@ describe("display names", () => {
   });
 
   it("disambiguates duplicate folder names with the parent", () => {
-    const labels = disambiguateLabels([
-      "/Users/acme/code/gitpulse",
-      "/Users/acme/oss/gitpulse",
-      "/tmp/unique",
-    ]);
+    const labels = disambiguateLabels(["/Users/acme/code/gitpulse", "/Users/acme/oss/gitpulse", "/tmp/unique"]);
     expect(labels.get("/Users/acme/code/gitpulse")).toBe("code/gitpulse");
     expect(labels.get("/Users/acme/oss/gitpulse")).toBe("oss/gitpulse");
     expect(labels.get("/tmp/unique")).toBe("unique");
@@ -78,11 +67,7 @@ describe("display names", () => {
   });
 
   it("widens each colliding member only as far as needed", () => {
-    const labels = disambiguateLabels([
-      "/work/a/x/y",
-      "/work/b/x/y",
-      "/work/unique",
-    ]);
+    const labels = disambiguateLabels(["/work/a/x/y", "/work/b/x/y", "/work/unique"]);
     expect(labels.get("/work/a/x/y")).toBe("a/x/y");
     expect(labels.get("/work/b/x/y")).toBe("b/x/y");
     expect(labels.get("/work/unique")).toBe("unique");
@@ -235,7 +220,17 @@ describe("dot segments", () => {
   });
 
   it("leaves the absolute paths callers persist and compare exactly as they were", () => {
-    for (const same of ["/Users/me/Code/repo", "/Users/me/Code/repo/.claude/worktrees/x", "/a", "C:/Users/me/repo", "//server/share/repo", "/Users/me/.hidden/repo", "/Users/me/a..b/repo", "/Users/me/...", "relative/dir"]) {
+    for (const same of [
+      "/Users/me/Code/repo",
+      "/Users/me/Code/repo/.claude/worktrees/x",
+      "/a",
+      "C:/Users/me/repo",
+      "//server/share/repo",
+      "/Users/me/.hidden/repo",
+      "/Users/me/a..b/repo",
+      "/Users/me/...",
+      "relative/dir",
+    ]) {
       expect(normalizeRepoPath(same), same).toBe(same);
     }
     expect(normalizeRepoPath("/Users/me/Code/repo/")).toBe("/Users/me/Code/repo");

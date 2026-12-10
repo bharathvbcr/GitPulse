@@ -143,11 +143,7 @@ function isSummaryEngine(value: unknown): value is MaviSummaryEngine {
 
 export function isValidSummaryModel(value: unknown): value is string {
   return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    value.length <= 120 &&
-    !/\s/.test(value) &&
-    !value.startsWith("-")
+    typeof value === "string" && value.length > 0 && value.length <= 120 && !/\s/.test(value) && !value.startsWith("-")
   );
 }
 

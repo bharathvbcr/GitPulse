@@ -18,12 +18,7 @@ import {
   type SubmoduleState,
 } from "./submodules";
 
-const ALL_STATES: SubmoduleState[] = [
-  "Uninitialized",
-  "UpToDate",
-  "CommitDiffers",
-  "Conflicted",
-];
+const ALL_STATES: SubmoduleState[] = ["Uninitialized", "UpToDate", "CommitDiffers", "Conflicted"];
 
 function sub(extra: Partial<SubmoduleInfo> = {}): SubmoduleInfo {
   return {
@@ -183,9 +178,7 @@ describe("describeSubmodules", () => {
   });
 
   it("uses the singular for a lone broken submodule", () => {
-    expect(describeSubmodules([sub({ state: "Uninitialized" })])).toBe(
-      "1 of 1 submodule not initialized.",
-    );
+    expect(describeSubmodules([sub({ state: "Uninitialized" })])).toBe("1 of 1 submodule not initialized.");
   });
 });
 
@@ -201,10 +194,7 @@ describe("sortSubmodules", () => {
   });
 
   it("orders by path within one state, for a stable list", () => {
-    const list = [
-      sub({ path: "z", state: "Uninitialized" }),
-      sub({ path: "a", state: "Uninitialized" }),
-    ];
+    const list = [sub({ path: "z", state: "Uninitialized" }), sub({ path: "a", state: "Uninitialized" })];
     expect(sortSubmodules(list).map((s) => s.path)).toEqual(["a", "z"]);
   });
 

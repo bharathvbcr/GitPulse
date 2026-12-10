@@ -5,7 +5,16 @@
    * treegrid on purpose: a thread is neither a PTY nor a worktree, and the
    * plane's projection is about those (see `mavi/agentsRows.ts`).
    */
-  import { MessagesSquare, Square, ArrowUpRight, Loader2, Plus, AlertCircle, ShieldAlert, CheckCircle2 } from "@lucide/svelte";
+  import {
+    MessagesSquare,
+    Square,
+    ArrowUpRight,
+    Loader2,
+    Plus,
+    AlertCircle,
+    ShieldAlert,
+    CheckCircle2,
+  } from "@lucide/svelte";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
   import { maviStore } from "../../mavi/store.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
@@ -76,14 +85,23 @@
         <tr class="hover:bg-surfaceHover/60" data-testid="agents-mavi-row" data-thread={row.key}>
           <th scope="row" class="{cellPad} pl-4 pr-4 font-normal text-left align-top">
             <div class="flex items-center gap-2 min-w-0">
-              <span class="mavi-status-dot shrink-0" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
+              <span
+                class="mavi-status-dot shrink-0"
+                class:animate-pulse={tone === "accent"}
+                data-tone={tone}
+                aria-hidden="true"
+              ></span>
               <span class="font-medium text-textPrimary truncate">{row.title}</span>
             </div>
             <div class="mt-1 flex items-center gap-1.5 text-textMuted min-w-0 pl-4">
               {#if row.root}
                 <RepoLogo path={row.root} name={row.where} size={14} />
               {/if}
-              <span class="truncate">Mavi thread{row.ssh ? " · SSH host" : ""}{!columnVisible("checkout") && row.where ? ` · ${row.where}` : ""}</span>
+              <span class="truncate"
+                >Mavi thread{row.ssh ? " · SSH host" : ""}{!columnVisible("checkout") && row.where
+                  ? ` · ${row.where}`
+                  : ""}</span
+              >
             </div>
             <div class="mt-1.5 flex flex-wrap items-center gap-1.5 pl-4">
               <button
@@ -116,7 +134,10 @@
           {#if columnVisible("presence")}
             <td class="px-3 {cellPad} align-top">
               {#if row.presence === "Working" || row.status === "working"}
-                <span class="inline-flex items-center gap-1.5 text-accent font-medium" data-testid="mavi-running-indicator">
+                <span
+                  class="inline-flex items-center gap-1.5 text-accent font-medium"
+                  data-testid="mavi-running-indicator"
+                >
                   <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
                   <span>{row.presence}</span>
                 </span>
@@ -145,10 +166,18 @@
             </td>
           {/if}
           {#if columnVisible("parallel")}
-            <td class="px-3 {cellPad} align-top text-textMuted" title="Mavi runs one thread per worktree, so a thread never shares its checkout">—</td>
+            <td
+              class="px-3 {cellPad} align-top text-textMuted"
+              title="Mavi runs one thread per worktree, so a thread never shares its checkout">—</td
+            >
           {/if}
           {#if columnVisible("changes")}
-            <td class="px-3 {cellPad} align-top tabular-nums {row.edited === null ? 'text-textMuted' : 'text-textSecondary'}" title="Files the agent edited with its own tools">
+            <td
+              class="px-3 {cellPad} align-top tabular-nums {row.edited === null
+                ? 'text-textMuted'
+                : 'text-textSecondary'}"
+              title="Files the agent edited with its own tools"
+            >
               {row.edited === null ? "Not read" : `${row.edited} edited`}
             </td>
           {/if}

@@ -15,12 +15,7 @@
  * tokenizer when no document-level result is available.
  */
 
-import {
-  tokenizeLine,
-  type SupportedLanguage,
-  type SyntaxToken,
-  type TokenType,
-} from "../files/syntaxHighlight";
+import { tokenizeLine, type SupportedLanguage, type SyntaxToken, type TokenType } from "../files/syntaxHighlight";
 import { syntaxHighlight, type TreeSitterSpan } from "../syntax/client";
 import type { DiffChunkKind, DiffSegment } from "./wordDiff";
 
@@ -197,9 +192,7 @@ export function tokensFromSpans(code: string, spans: readonly TreeSitterSpan[]):
   if (code.length === 0) return [];
   if (spans.length === 0) return [{ text: code, type: "text" }];
 
-  const ordered = [...spans]
-    .filter((span) => span.end > span.start)
-    .sort((a, b) => a.start - b.start || a.end - b.end);
+  const ordered = [...spans].filter((span) => span.end > span.start).sort((a, b) => a.start - b.start || a.end - b.end);
 
   const tokens: SyntaxToken[] = [];
   let cursor = 0;
@@ -289,8 +282,7 @@ export function resolveLineTokens(
   options: { syntax?: boolean; documentTokens?: readonly SyntaxToken[] } = {},
 ): SyntaxToken[] {
   if (text.length === 0) return [];
-  const wantSyntax =
-    options.syntax !== false && language !== "plaintext" && text.length <= MAX_HIGHLIGHT_CHARS;
+  const wantSyntax = options.syntax !== false && language !== "plaintext" && text.length <= MAX_HIGHLIGHT_CHARS;
   if (!wantSyntax) return [{ text, type: "text" }];
   if (options.documentTokens) {
     const joined = options.documentTokens.map((t) => t.text).join("");
@@ -386,13 +378,7 @@ export function composeLineSpans(
   matches: readonly Range[] = [],
   options: { syntax?: boolean; documentTokens?: readonly SyntaxToken[] } = {},
 ): DiffSpan[] {
-  return composeSpans(
-    text,
-    resolveLineTokens(text, language, options),
-    segments,
-    changedKind,
-    matches,
-  );
+  return composeSpans(text, resolveLineTokens(text, language, options), segments, changedKind, matches);
 }
 
 /**
@@ -404,10 +390,7 @@ export function composeLineSpans(
  * or the IPC call fails — callers then keep the regex tokenizer. Never invents
  * an empty success: failure is `null`.
  */
-export async function highlightDocument(
-  language: SupportedLanguage,
-  code: string,
-): Promise<SyntaxToken[][] | null> {
+export async function highlightDocument(language: SupportedLanguage, code: string): Promise<SyntaxToken[][] | null> {
   if (!usesBackendHighlight(language) || code.length === 0) return null;
   if (exceedsUtf8Bytes(code, MAX_HIGHLIGHT_DOCUMENT_BYTES)) return null;
   try {

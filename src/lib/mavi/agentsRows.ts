@@ -86,7 +86,8 @@ export function maviAgentRows(
     });
   }
   return rows.sort(
-    (a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status) || b.lastActivityAt - a.lastActivityAt,
+    (a, b) =>
+      STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status) || b.lastActivityAt - a.lastActivityAt,
   );
 }
 

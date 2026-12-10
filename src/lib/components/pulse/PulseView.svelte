@@ -23,16 +23,7 @@
   import { computeCommitWindow, computeHygiene } from "../../pulse/metrics";
   import { coverageMetric, locMetric, totalCodeLines } from "../../metrics/repoMetrics";
   import type { MetricSnapshot } from "../../metrics/freshness";
-  import {
-    AlertCircle,
-    Download,
-    Flame,
-    GitCommit,
-    Mail,
-    RefreshCw,
-    Rocket,
-    Users,
-  } from "@lucide/svelte";
+  import { AlertCircle, Download, Flame, GitCommit, Mail, RefreshCw, Rocket, Users } from "@lucide/svelte";
 
   type LocState =
     | { status: "idle" | "loading" }
@@ -54,12 +45,8 @@
   // .map() on every status poll (~6s), so an effect that depends on the array
   // itself re-runs on every emission and tore down and rebuilt every LOC
   // subscription each time. The joined key changes only when the tabs do.
-  const workspaceTabs = $derived(
-    $repoStore.openTabs.map((tab) => ({ path: tab.path, name: tab.label || tab.name })),
-  );
-  const workspaceKey = $derived(
-    workspaceTabs.map((tab) => `${tab.path}\u0000${tab.name}`).join("\u001f"),
-  );
+  const workspaceTabs = $derived($repoStore.openTabs.map((tab) => ({ path: tab.path, name: tab.label || tab.name })));
+  const workspaceKey = $derived(workspaceTabs.map((tab) => `${tab.path}\u0000${tab.name}`).join("\u001f"));
 
   /** Identifies the live workspace-LOC run. A plain `let`, never $state:
    *  the subscription callback reads it, and a reactive read there would
@@ -69,9 +56,7 @@
   /** Maps a LOC metric snapshot onto this view's display state. */
   function toLocState(snap: MetricSnapshot<LanguageStatsReport>): LocState {
     if (snap.value === null) {
-      return snap.state === "failed"
-        ? { status: "failed" }
-        : { status: snap.state === "loading" ? "loading" : "idle" };
+      return snap.state === "failed" ? { status: "failed" } : { status: snap.state === "loading" ? "loading" : "idle" };
     }
     const value = totalCodeLines(snap.value) ?? 0;
     // `partial` covers both halves of "this is a floor, not a total": the
@@ -104,14 +89,16 @@
       locState = { status: "idle" };
       return;
     }
-    return untrack(() => locMetric.subscribe(path, (snap) => {
-      locState = toLocState(snap);
-      // Only a complete, current measurement is worth recording as a history
-      // point; a truncated or stale one would put a false dip in the trend.
-      if (snap.value && snap.stale === null && snap.value.truncated !== true) {
-        void pulseStore.recordSnapshot(totalCodeLines(snap.value) ?? 0);
-      }
-    }));
+    return untrack(() =>
+      locMetric.subscribe(path, (snap) => {
+        locState = toLocState(snap);
+        // Only a complete, current measurement is worth recording as a history
+        // point; a truncated or stale one would put a false dip in the trend.
+        if (snap.value && snap.stale === null && snap.value.truncated !== true) {
+          void pulseStore.recordSnapshot(totalCodeLines(snap.value) ?? 0);
+        }
+      }),
+    );
   });
 
   // One shared coverage measurement. This view and CoverageViewer used to
@@ -200,9 +187,7 @@
   const doraLoading = $derived($pulseStore.doraLoading);
   const error = $derived($pulseStore.error);
   const knowledgeError = $derived($pulseStore.knowledgeError);
-  const pulseFailure = $derived(
-    describeFailure({ verb: "generate", object: "repository pulse metrics" }, error),
-  );
+  const pulseFailure = $derived(describeFailure({ verb: "generate", object: "repository pulse metrics" }, error));
   const doraError = $derived($pulseStore.doraError);
   const knowledgeMeasuredAt = $derived($pulseStore.knowledgeMeasuredAt);
   const doraMeasuredAt = $derived($pulseStore.doraMeasuredAt);
@@ -239,9 +224,7 @@
   const cardWindow = $derived(computeCommitWindow(visibleCommits));
   const blameMeasured = $derived(Boolean(knowledge) && (knowledge?.scanned_files ?? 0) > 0);
   const scopedAuthor = $derived(
-    authorFilter === "all"
-      ? null
-      : (authors.find(([email]) => email === authorFilter)?.[1] ?? authorFilter),
+    authorFilter === "all" ? null : (authors.find(([email]) => email === authorFilter)?.[1] ?? authorFilter),
   );
 
   const repoName = $derived(
@@ -249,9 +232,7 @@
   );
 
   const canDeepen = $derived(
-    Boolean(report?.truncated) &&
-      !report?.payload_truncated &&
-      $pulseStore.maxCommits < 25_000,
+    Boolean(report?.truncated) && !report?.payload_truncated && $pulseStore.maxCommits < 25_000,
   );
 </script>
 
@@ -262,31 +243,31 @@
     description="Local cadence, churn, hotspots, knowledge concentration, and tag-based delivery. All branches, computed on this machine."
   >
     {#snippet meta()}
-          {#if report}
-            <span class="gp-chip font-mono" data-kind="label" data-tone="neutral">
-              {report.total_commits_scanned.toLocaleString()} commits
-            </span>
-          {/if}
-          {#if report?.has_mailmap}
-            <span
-              class="gp-chip"
-              data-kind="label"
-              data-tone="ok"
-              title=".mailmap active: author aliases are canonicalized."
-            >
-              <Mail size={10} />
-              <span>.mailmap</span>
-            </span>
-          {:else if report}
-            <span
-              class="gp-chip"
-              data-kind="label"
-              data-tone="neutral"
-              title="No .mailmap. The same person with work and personal emails counts as two contributors."
-            >
-              no .mailmap
-            </span>
-          {/if}
+      {#if report}
+        <span class="gp-chip font-mono" data-kind="label" data-tone="neutral">
+          {report.total_commits_scanned.toLocaleString()} commits
+        </span>
+      {/if}
+      {#if report?.has_mailmap}
+        <span
+          class="gp-chip"
+          data-kind="label"
+          data-tone="ok"
+          title=".mailmap active: author aliases are canonicalized."
+        >
+          <Mail size={10} />
+          <span>.mailmap</span>
+        </span>
+      {:else if report}
+        <span
+          class="gp-chip"
+          data-kind="label"
+          data-tone="neutral"
+          title="No .mailmap. The same person with work and personal emails counts as two contributors."
+        >
+          no .mailmap
+        </span>
+      {/if}
     {/snippet}
     {#snippet actions()}
       <div class="gp-segmented" role="group" aria-label="Pulse section">
@@ -352,194 +333,195 @@
         data-variant="secondary"
         data-size="md"
       >
-        <RefreshCw size={12} class={loading ? 'animate-spin text-accent' : ''} />
-        <span>{loading ? 'Refreshing…' : 'Refresh'}</span>
+        <RefreshCw size={12} class={loading ? "animate-spin text-accent" : ""} />
+        <span>{loading ? "Refreshing…" : "Refresh"}</span>
       </button>
     {/snippet}
   </PageHeader>
 
   <div class="gp-page flex flex-col">
-  {#if report?.truncated}
-    <div class="mx-6 mt-4">
-      <div class="gp-notice" data-tone="warn" role="status">
-        <AlertCircle size={15} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
-        <div class="min-w-0 flex-1 flex flex-wrap items-center gap-x-2">
-          {#if report.payload_truncated}
-            <!-- Named, not assumed: the flag is also set by a stream we could
+    {#if report?.truncated}
+      <div class="mx-6 mt-4">
+        <div class="gp-notice" data-tone="warn" role="status">
+          <AlertCircle size={15} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
+          <div class="min-w-0 flex-1 flex flex-wrap items-center gap-x-2">
+            {#if report.payload_truncated}
+              <!-- Named, not assumed: the flag is also set by a stream we could
                  not read to the end, which is not a budget problem. -->
-            <span class="font-medium"
-              >Log output {report.payload_truncation_reason ?? "is incomplete"}.</span
+              <span class="font-medium">Log output {report.payload_truncation_reason ?? "is incomplete"}.</span>
+              <span class="text-textMuted hidden @xl:inline"
+                >Tiles below are a prefix, not the full history. Raising the commit cap would make this worse.</span
+              >
+            {:else}
+              <span class="font-medium"
+                >History bounded at {report.total_commits_scanned.toLocaleString()} commits.</span
+              >
+              <span class="text-textMuted hidden @xl:inline"
+                >Older commits exist in this repository. Longest-gap is only as old as this scan.</span
+              >
+            {/if}
+          </div>
+          {#if canDeepen}
+            <button
+              type="button"
+              onclick={handleDeepenScan}
+              disabled={loading}
+              class="gp-btn shrink-0"
+              data-variant="secondary"
+              data-size="sm"
             >
-            <span class="text-textMuted hidden @xl:inline">Tiles below are a prefix, not the full history. Raising the commit cap would make this worse.</span>
-          {:else}
-            <span class="font-medium">History bounded at {report.total_commits_scanned.toLocaleString()} commits.</span>
-            <span class="text-textMuted hidden @xl:inline">Older commits exist in this repository. Longest-gap is only as old as this scan.</span>
+              Scan deeper (25k)
+            </button>
           {/if}
         </div>
-        {#if canDeepen}
-          <button
-            type="button"
-            onclick={handleDeepenScan}
-            disabled={loading}
-            class="gp-btn shrink-0"
-            data-variant="secondary"
-            data-size="sm"
-          >
-            Scan deeper (25k)
-          </button>
-        {/if}
       </div>
-    </div>
-  {/if}
+    {/if}
 
-  {#if error}
-    <div class="m-6">
-      <div class="gp-notice" data-tone="danger" role="alert">
-        <AlertCircle size={16} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
-        <div class="flex-1 min-w-0">
-          <p class="font-semibold text-danger">{pulseFailure.headline}</p>
-          <p class="mt-1 font-mono text-meta wrap-break-word">{error}</p>
-          <p class="mt-2 text-meta text-textMuted">
-            Recorded under <span class="font-mono">pulse</span> in Diagnostics, which carries the
-            backend log tail — where a backend crash writes its location and backtrace.
-          </p>
-          <div class="flex items-center gap-2 mt-3">
-            <button
-              type="button"
-              onclick={() => pulseStore.reload()}
-              class="gp-btn"
-              data-variant="secondary"
-              data-size="sm"
-            >
-              Try again
-            </button>
-            <button
-              type="button"
-              onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:diagnostics"))}
-              class="gp-btn"
-              data-variant="secondary"
-              data-size="sm"
-            >
-              Open Diagnostics
-            </button>
+    {#if error}
+      <div class="m-6">
+        <div class="gp-notice" data-tone="danger" role="alert">
+          <AlertCircle size={16} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+          <div class="flex-1 min-w-0">
+            <p class="font-semibold text-danger">{pulseFailure.headline}</p>
+            <p class="mt-1 font-mono text-meta wrap-break-word">{error}</p>
+            <p class="mt-2 text-meta text-textMuted">
+              Recorded under <span class="font-mono">pulse</span> in Diagnostics, which carries the backend log tail — where
+              a backend crash writes its location and backtrace.
+            </p>
+            <div class="flex items-center gap-2 mt-3">
+              <button
+                type="button"
+                onclick={() => pulseStore.reload()}
+                class="gp-btn"
+                data-variant="secondary"
+                data-size="sm"
+              >
+                Try again
+              </button>
+              <button
+                type="button"
+                onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:diagnostics"))}
+                class="gp-btn"
+                data-variant="secondary"
+                data-size="sm"
+              >
+                Open Diagnostics
+              </button>
+            </div>
           </div>
         </div>
       </div>
-    </div>
-  {:else if loading && !report}
-    <div class="p-6 space-y-4">
-      <div class="grid grid-cols-2 @xl:grid-cols-4 gap-3">
-        {#each [1, 2, 3, 4] as n (n)}
-          <Skeleton variant="rect" height="5rem" />
-        {/each}
-      </div>
-      <Skeleton variant="rect" height="11rem" />
-      <Skeleton variant="rect" height="12rem" />
-    </div>
-  {:else if report && report.commits.length === 0}
-    <div class="flex-1 flex items-center justify-center p-8">
-      <EmptyState
-        icon={GitCommit}
-        title="No commit activity found"
-        hint="This repository does not have any commits yet, or the history couldn't be reached."
-        action={{
-          label: "Refresh",
-          onClick: () => pulseStore.reload(),
-          icon: RefreshCw,
-        }}
-      />
-    </div>
-  {:else if report}
-    <div class="p-6 space-y-5">
-      {#if workspaceLoc.length > 1}
-        <div class="gp-card p-3 flex flex-wrap items-center gap-3 text-xs">
-          <span class="gp-label">Open repositories</span>
-          {#each workspaceLoc as row (row.path)}
-            <span
-              class="gp-chip"
-              data-kind="label"
-              data-tone={row.path === $repoStore.currentPath ? "accent" : "neutral"}
-              title={row.path}
-            >
-              <span class="font-medium">{row.name}</span>
-              {#if row.failed}
-                <span class="font-mono text-unknown">LOC unknown</span>
-              {:else if row.value !== null}
-                <span class="font-mono">{row.value.toLocaleString()} LOC{row.truncated ? '*' : ''}</span>
-              {/if}
-            </span>
+    {:else if loading && !report}
+      <div class="p-6 space-y-4">
+        <div class="grid grid-cols-2 @xl:grid-cols-4 gap-3">
+          {#each [1, 2, 3, 4] as n (n)}
+            <Skeleton variant="rect" height="5rem" />
           {/each}
         </div>
-      {/if}
-
-      {#if activeTab === "overview"}
-        <div class="flex items-center justify-between gap-3 flex-wrap">
-          <label class="text-meta text-textMuted flex items-center gap-2">
-            <span>Author scope</span>
-            <select class="gp-select" bind:value={authorFilter}>
-              <option value="all">All contributors (every local and remote branch)</option>
-              {#each authors as [email, name] (email)}
-                <option value={email}>{name} &lt;{email}&gt;</option>
-              {/each}
-            </select>
-          </label>
-          {#if locState.status === "partial"}
-            <span class="text-meta text-warn">LOC is a partial language scan, not a complete count.</span>
-          {:else if locState.status === "failed"}
-            <span class="text-meta text-danger">Couldn't scan languages. LOC is not shown as zero.</span>
-          {/if}
-        </div>
-
-        <PulsePeriodCompare commits={visibleCommits} truncated={report.truncated} />
-        <PulseRhythm commits={visibleCommits} truncated={report.truncated} />
-        <PulseHeatmap commits={visibleCommits} />
-        <PulseLineTrend
-          commits={visibleCommits}
-          totalLoc={locKnown ? locValue : 0}
-          locStatus={locState.status}
-          scoped={authorFilter !== "all"}
+        <Skeleton variant="rect" height="11rem" />
+        <Skeleton variant="rect" height="12rem" />
+      </div>
+    {:else if report && report.commits.length === 0}
+      <div class="flex-1 flex items-center justify-center p-8">
+        <EmptyState
+          icon={GitCommit}
+          title="No commit activity found"
+          hint="This repository does not have any commits yet, or the history couldn't be reached."
+          action={{
+            label: "Refresh",
+            onClick: () => pulseStore.reload(),
+            icon: RefreshCw,
+          }}
         />
-        <PulseExtensionChurn extensions={report.extensions} />
-        <PulsePunchCard commits={visibleCommits} scoped={authorFilter !== "all"} />
-        <PulseHygiene commits={visibleCommits} />
+      </div>
+    {:else if report}
+      <div class="p-6 space-y-5">
+        {#if workspaceLoc.length > 1}
+          <div class="gp-card p-3 flex flex-wrap items-center gap-3 text-xs">
+            <span class="gp-label">Open repositories</span>
+            {#each workspaceLoc as row (row.path)}
+              <span
+                class="gp-chip"
+                data-kind="label"
+                data-tone={row.path === $repoStore.currentPath ? "accent" : "neutral"}
+                title={row.path}
+              >
+                <span class="font-medium">{row.name}</span>
+                {#if row.failed}
+                  <span class="font-mono text-unknown">LOC unknown</span>
+                {:else if row.value !== null}
+                  <span class="font-mono">{row.value.toLocaleString()} LOC{row.truncated ? "*" : ""}</span>
+                {/if}
+              </span>
+            {/each}
+          </div>
+        {/if}
 
-      {:else if activeTab === "hotspots"}
-        <PulseHotspotMap
-          topFiles={report.top_files_by_churn}
-          {coverageReport}
-          coverageFailed={coverageFailed}
-          coveragePending={coverageRequested && coverageReport === null && !coverageFailed}
-          onRescanCoverage={rescanCoverage}
-        />
+        {#if activeTab === "overview"}
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <label class="text-meta text-textMuted flex items-center gap-2">
+              <span>Author scope</span>
+              <select class="gp-select" bind:value={authorFilter}>
+                <option value="all">All contributors (every local and remote branch)</option>
+                {#each authors as [email, name] (email)}
+                  <option value={email}>{name} &lt;{email}&gt;</option>
+                {/each}
+              </select>
+            </label>
+            {#if locState.status === "partial"}
+              <span class="text-meta text-warn">LOC is a partial language scan, not a complete count.</span>
+            {:else if locState.status === "failed"}
+              <span class="text-meta text-danger">Couldn't scan languages. LOC is not shown as zero.</span>
+            {/if}
+          </div>
 
-      {:else if activeTab === "knowledge"}
-        <PulseKnowledgeMap
-          {knowledge}
-          error={knowledgeError}
-          loading={knowledgeLoading}
-          measuredAt={knowledgeMeasuredAt}
-          onRefresh={() => pulseStore.loadKnowledge()}
-        />
-        <PulseCodeAge
-          {knowledge}
-          error={knowledgeError}
-          loading={knowledgeLoading}
-          measuredAt={knowledgeMeasuredAt}
-          staleNotice={false}
-          onRefresh={() => pulseStore.loadKnowledge()}
-        />
-
-      {:else if activeTab === "dora"}
-        <PulseDora
-          {dora}
-          error={doraError}
-          loading={doraLoading}
-          measuredAt={doraMeasuredAt}
-          onRefresh={() => pulseStore.loadDora()}
-        />
-      {/if}
-    </div>
-  {/if}
+          <PulsePeriodCompare commits={visibleCommits} truncated={report.truncated} />
+          <PulseRhythm commits={visibleCommits} truncated={report.truncated} />
+          <PulseHeatmap commits={visibleCommits} />
+          <PulseLineTrend
+            commits={visibleCommits}
+            totalLoc={locKnown ? locValue : 0}
+            locStatus={locState.status}
+            scoped={authorFilter !== "all"}
+          />
+          <PulseExtensionChurn extensions={report.extensions} />
+          <PulsePunchCard commits={visibleCommits} scoped={authorFilter !== "all"} />
+          <PulseHygiene commits={visibleCommits} />
+        {:else if activeTab === "hotspots"}
+          <PulseHotspotMap
+            topFiles={report.top_files_by_churn}
+            {coverageReport}
+            {coverageFailed}
+            coveragePending={coverageRequested && coverageReport === null && !coverageFailed}
+            onRescanCoverage={rescanCoverage}
+          />
+        {:else if activeTab === "knowledge"}
+          <PulseKnowledgeMap
+            {knowledge}
+            error={knowledgeError}
+            loading={knowledgeLoading}
+            measuredAt={knowledgeMeasuredAt}
+            onRefresh={() => pulseStore.loadKnowledge()}
+          />
+          <PulseCodeAge
+            {knowledge}
+            error={knowledgeError}
+            loading={knowledgeLoading}
+            measuredAt={knowledgeMeasuredAt}
+            staleNotice={false}
+            onRefresh={() => pulseStore.loadKnowledge()}
+          />
+        {:else if activeTab === "dora"}
+          <PulseDora
+            {dora}
+            error={doraError}
+            loading={doraLoading}
+            measuredAt={doraMeasuredAt}
+            onRefresh={() => pulseStore.loadDora()}
+          />
+        {/if}
+      </div>
+    {/if}
   </div>
 
   {#if report}

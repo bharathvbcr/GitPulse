@@ -135,9 +135,7 @@ describe("the stress harness stands in for the real IPC layer", () => {
     [terminalTypes, "TerminalSpawned"],
   ] as const) {
     it(`supplies every ${name} field Health/Coverage/Terminal may read`, () => {
-      const missing = fieldsOf(source, name).filter(
-        (field) => !new RegExp(`\\b${field}\\s*[:,}]`).test(fixtures),
-      );
+      const missing = fieldsOf(source, name).filter((field) => !new RegExp(`\\b${field}\\s*[:,}]`).test(fixtures));
       expect(missing, `harness fixture is missing ${name}: ${missing.join(", ")}`).toEqual([]);
     });
   }
@@ -159,9 +157,9 @@ describe("the stress harness stands in for the real IPC layer", () => {
  * Both axes are derived: the commands from the client that parses them, the
  * files from the harness directory.
  */
-const parsedResponseCommands = [
-  ...src("../src/lib/codeintel/client.ts").matchAll(/asResponse\("(cmd_\w+)"\)/g),
-].map((match) => match[1]);
+const parsedResponseCommands = [...src("../src/lib/codeintel/client.ts").matchAll(/asResponse\("(cmd_\w+)"\)/g)].map(
+  (match) => match[1],
+);
 
 const harnessDir = fileURLToPath(new URL("../harness", import.meta.url));
 const harnessFixtureFiles = readdirSync(harnessDir).filter((name) => /\.(html|js|ts|svelte)$/.test(name));
@@ -185,8 +183,9 @@ describe("harness fixtures speak the CodeintelResponse wire shape", () => {
     it(`${file} carries a freshness object for ${mocked.join(", ")}`, () => {
       // `fresh: null` plus a reason is a legitimate answer; a missing object and
       // a bare boolean are both rejected by parseSourceFreshness.
-      expect(body, `${file} mocks ${mocked.join(", ")} without a source_freshness object`)
-        .toMatch(/source_freshness\s*:\s*\{/);
+      expect(body, `${file} mocks ${mocked.join(", ")} without a source_freshness object`).toMatch(
+        /source_freshness\s*:\s*\{/,
+      );
     });
   }
 });
@@ -235,16 +234,23 @@ describe("the stress harness can arm what it claims to stress", () => {
 describe("harness pages fake host values only through hostOverrides.js", () => {
   const dir = fileURLToPath(new URL("../harness/", import.meta.url));
   const files = readdirSync(dir).filter((name) => /\.(html|js|ts)$/.test(name) && name !== "hostOverrides.js");
-  const code = (name: string) => readFileSync(dir + name, "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/[^\n]*/g, "$1");
+  const code = (name: string) =>
+    readFileSync(dir + name, "utf8")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/(^|[^:"'`])\/\/[^\n]*/g, "$1");
   const users = files.filter((name) => code(name).includes("__gpStubs"));
 
   it("finds the pages that fake a host value", () => {
     // A rename that emptied this list would leave the checks below checking nothing.
-    expect(users).toEqual(expect.arrayContaining(["terminal.html", "tasksChecks.js", "settings.html", "svg-preview.html"]));
+    expect(users).toEqual(
+      expect.arrayContaining(["terminal.html", "tasksChecks.js", "settings.html", "svg-preview.html"]),
+    );
   });
 
   it("redefines no navigator, window or document property mid-run", () => {
-    const offenders = files.filter((name) => /Object\.defineProperty\(\s*(?:window\.)?(?:navigator|window|document)\s*,/.test(code(name)));
+    const offenders = files.filter((name) =>
+      /Object\.defineProperty\(\s*(?:window\.)?(?:navigator|window|document)\s*,/.test(code(name)),
+    );
     expect(offenders).toEqual([]);
   });
 
@@ -265,10 +271,23 @@ describe("harness pages fake host values only through hostOverrides.js", () => {
 
   it("wraps each property it is asked to fake, and refuses a key it does not know", () => {
     const shared = readFileSync(dir + "hostOverrides.js", "utf8");
-    for (const [target, name] of [["window", "innerWidth"], ["window", "innerHeight"], ["document", "hidden"], ["navigator", "clipboard"], ["window", "ClipboardItem"]]) {
+    for (const [target, name] of [
+      ["window", "innerWidth"],
+      ["window", "innerHeight"],
+      ["document", "hidden"],
+      ["navigator", "clipboard"],
+      ["window", "ClipboardItem"],
+    ]) {
       expect(shared).toContain(`wrap(${target}, "${name}", "${name}")`);
     }
-    const keys = new Set([...files.map(code).join("\n").matchAll(/__gpStubs\.(?:set|clear)\("(\w+)"/g)].map((m) => m[1]));
+    const keys = new Set(
+      [
+        ...files
+          .map(code)
+          .join("\n")
+          .matchAll(/__gpStubs\.(?:set|clear)\("(\w+)"/g),
+      ].map((m) => m[1]),
+    );
     const unknown = [...keys].filter((key) => !shared.includes(`"${key}")`));
     expect(unknown).toEqual([]);
   });

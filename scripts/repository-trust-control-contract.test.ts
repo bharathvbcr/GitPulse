@@ -112,13 +112,8 @@ describe("the trust refusal names a real control", () => {
     // The fix for the wrong control name made the message longer; a second
     // sentence restating "one approval covers them all" was the cost, and a
     // refusal nobody finishes reading helps nobody.
-    const restatements = [
-      ...rust.matchAll(/covers (all of them|the whole repository and every other worktree)/g),
-    ];
-    expect(
-      restatements.length,
-      `the coverage rule is stated ${restatements.length} times; say it once`,
-    ).toBe(1);
+    const restatements = [...rust.matchAll(/covers (all of them|the whole repository and every other worktree)/g)];
+    expect(restatements.length, `the coverage rule is stated ${restatements.length} times; say it once`).toBe(1);
   });
 
   it("puts the control where the refusal says it is", () => {

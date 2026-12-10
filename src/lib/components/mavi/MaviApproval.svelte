@@ -143,7 +143,11 @@
   <header class="mavi-approval-head flex items-center gap-2 bg-warn/10 text-xs">
     <ShieldQuestion size={14} class="text-warn shrink-0" aria-hidden="true" />
     <span class="font-medium text-textPrimary truncate">
-      {tool.name === "Bash" ? "Run a command?" : isEditTool(tool.name) ? `${tool.name === "Write" ? "Write" : "Edit"} ${subject}?` : `Use ${tool.name}?`}
+      {tool.name === "Bash"
+        ? "Run a command?"
+        : isEditTool(tool.name)
+          ? `${tool.name === "Write" ? "Write" : "Edit"} ${subject}?`
+          : `Use ${tool.name}?`}
     </span>
     {#if tool.parentId}
       <span class="gp-chip shrink-0" data-tone="warn" title="Asked by a subagent the agent started">Subagent</span>
@@ -156,12 +160,14 @@
   <div class="mavi-approval-body">
     {#if bypass && tool.name !== "AskUserQuestion"}
       <p class="text-meta text-textMuted mb-2" data-bypass-note>
-        This thread is in Bypass, and Claude Code still asked: some of its own safety checks stay on in Bypass. Read it before you allow it.
+        This thread is in Bypass, and Claude Code still asked: some of its own safety checks stay on in Bypass. Read it
+        before you allow it.
       </p>
     {/if}
     {#if tool.approval?.hiddenBytes !== undefined}
       <p class="text-meta text-warn">
-        This request's input ({tool.approval.hiddenBytes.toLocaleString()} bytes) was too large to show safely. Allowing runs it exactly as the agent sent it; deny it if you can't tell what it does.
+        This request's input ({tool.approval.hiddenBytes.toLocaleString()} bytes) was too large to show safely. Allowing runs
+        it exactly as the agent sent it; deny it if you can't tell what it does.
       </p>
     {:else if command}
       {#if why}<p class="text-meta text-textMuted mb-2">{why}</p>{/if}
@@ -189,7 +195,9 @@
         <MaviHunks {hunks} numbered={false} maxLines={compact ? 40 : 200} />
       </div>
     {:else if !isEditTool(tool.name)}
-      <pre class="mavi-command font-mono text-meta select-text">{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>
+      <pre class="mavi-command font-mono text-meta select-text"
+        >{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre
+      >
     {/if}
 
     {#if denying}
@@ -200,14 +208,19 @@
           class="gp-field gp-field-multi w-full mt-1.5"
           rows="2"
           bind:value={note}
-          placeholder="Not that file; edit the test instead"
-        ></textarea>
+          placeholder="Not that file; edit the test instead"></textarea>
       </label>
     {/if}
 
     <footer class="flex items-center gap-2 mt-3.5">
       {#if denying}
-        <button class="gp-btn" data-variant="danger" disabled={busy} onclick={() => answer("deny")} title="Confirm deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
+        <button
+          class="gp-btn"
+          data-variant="danger"
+          disabled={busy}
+          onclick={() => answer("deny")}
+          title="Confirm deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})"
+        >
           {#if busy && pendingDecision === "deny"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {:else}
@@ -218,7 +231,13 @@
         </button>
         <button class="gp-btn" data-variant="ghost" disabled={busy} onclick={() => (denying = false)}>Back</button>
       {:else}
-        <button class="gp-btn" data-variant="primary" disabled={busy} onclick={() => answer("allow")} title="Allow ({shortcutTextLabel('⌘↵', $hostPlatform.os)})">
+        <button
+          class="gp-btn"
+          data-variant="primary"
+          disabled={busy}
+          onclick={() => answer("allow")}
+          title="Allow ({shortcutTextLabel('⌘↵', $hostPlatform.os)})"
+        >
           {#if busy && pendingDecision === "allow"}
             <LoaderCircle size={12} class="animate-spin" aria-hidden="true" />
           {:else}
@@ -227,7 +246,15 @@
           Allow
           <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘↵", $hostPlatform.os)}</span>
         </button>
-        <button class="gp-btn" disabled={busy} onclick={() => { denying = true; void tick().then(() => denyNoteEl?.focus()); }} title="Deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})">
+        <button
+          class="gp-btn"
+          disabled={busy}
+          onclick={() => {
+            denying = true;
+            void tick().then(() => denyNoteEl?.focus());
+          }}
+          title="Deny ({shortcutTextLabel('⌘⌫', $hostPlatform.os)})"
+        >
           Deny
           <span class="gp-keycap ml-0.5 text-micro">{shortcutTextLabel("⌘⌫", $hostPlatform.os)}</span>
         </button>

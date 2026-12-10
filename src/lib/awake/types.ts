@@ -7,9 +7,7 @@
 export type Thermal = "nominal" | "fair" | "serious" | "critical";
 
 /** Mirrors `AwakeSessionMode` (`#[serde(tag = "kind", rename_all = "camelCase")]`). */
-export type AwakeSessionMode =
-  | { kind: "timed" }
-  | { kind: "autoAgents"; maxCapSecs: number; idleGraceSecs: number };
+export type AwakeSessionMode = { kind: "timed" } | { kind: "autoAgents"; maxCapSecs: number; idleGraceSecs: number };
 
 /** Mirrors `AwakeTier` (`#[serde(rename_all = "camelCase")]`). */
 export type AwakeTier = "lidClosedPmset" | "unprivilegedAssertion";

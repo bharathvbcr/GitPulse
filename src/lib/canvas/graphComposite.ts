@@ -81,51 +81,30 @@ export function paintGraphFrame(
   // geometry crossing a strip edge would clip mid-fade and show alpha seams at
   // each tile boundary. Visible stubs are few (bounded by lookback), so
   // drawing them whole on this single surface costs nothing measurable.
-  renderer.drawDanglingStubs(
-    ctx,
-    req.rows,
-    req.startIndex,
-    req.endIndex,
-    req.scrollTop,
-    req.heightCss,
-  );
+  renderer.drawDanglingStubs(ctx, req.rows, req.startIndex, req.endIndex, req.scrollTop, req.heightCss);
 
   // Long connectors are likewise overlay-owned: a span beyond LOOKBACK_ROWS
   // cannot be baked into tiles without its middle landing on no strip seam
   // contract, so when strips covered the frame the overlay supplies those
   // edges whole here (the bypass path below draws everything itself).
   if (staticBlitted) {
-    renderer.drawLongConnectors(
-      ctx,
-      req.rows,
-      req.startIndex,
-      req.endIndex,
-      req.scrollTop,
-      req.heightCss,
-      { theme: req.theme },
-    );
+    renderer.drawLongConnectors(ctx, req.rows, req.startIndex, req.endIndex, req.scrollTop, req.heightCss, {
+      theme: req.theme,
+    });
   }
 
-  renderer.render(
-    ctx,
-    req.rows,
-    req.startIndex,
-    req.endIndex,
-    req.scrollTop,
-    req.selectedCommitId ?? undefined,
-    {
-      theme: req.theme,
-      headCommitId: req.headCommitId,
-      hoveredCommitId: req.hoveredCommitId,
-      hoverStrength: req.hoverStrength,
-      selectionStrength: req.selectionStrength,
-      viewportHeight: req.heightCss,
-      emphasisOnly: staticBlitted,
-      showAvatars: req.showAvatars === true,
-      avatarX: req.showAvatars ? (req.avatarX ?? null) : null,
-      avatarImageFor: req.avatarImageFor,
-    },
-  );
+  renderer.render(ctx, req.rows, req.startIndex, req.endIndex, req.scrollTop, req.selectedCommitId ?? undefined, {
+    theme: req.theme,
+    headCommitId: req.headCommitId,
+    hoveredCommitId: req.hoveredCommitId,
+    hoverStrength: req.hoverStrength,
+    selectionStrength: req.selectionStrength,
+    viewportHeight: req.heightCss,
+    emphasisOnly: staticBlitted,
+    showAvatars: req.showAvatars === true,
+    avatarX: req.showAvatars ? (req.avatarX ?? null) : null,
+    avatarImageFor: req.avatarImageFor,
+  });
 
   return staticBlitted;
 }

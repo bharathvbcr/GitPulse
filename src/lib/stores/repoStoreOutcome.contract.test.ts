@@ -2,7 +2,16 @@ import { readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { directMutatingInvokes, directMutatingInvokesSvelte, discardedMutations, mutatingCommands, mutationNames, scanSvelte, scanTypeScript, untargetedAfterPrompt } from "./mutationScan";
+import {
+  directMutatingInvokes,
+  directMutatingInvokesSvelte,
+  discardedMutations,
+  mutatingCommands,
+  mutationNames,
+  scanSvelte,
+  scanTypeScript,
+  untargetedAfterPrompt,
+} from "./mutationScan";
 import { svelteFiles, tsSourceFiles } from "./sourceScan";
 
 /**
@@ -75,7 +84,8 @@ describe("discarded mutation outcomes", () => {
   });
 
   it("flags a bare awaited statement in markup", () => {
-    const component = "<script>\n</script>\n<button onclick={async () => { await repoStore.createBranch(n); }}>x</button>";
+    const component =
+      "<script>\n</script>\n<button onclick={async () => { await repoStore.createBranch(n); }}>x</button>";
     expect(scanSvelte(component, FIXTURE_NAMES).discarded).toEqual([3]);
   });
 
@@ -131,20 +141,52 @@ describe("discarded mutation outcomes", () => {
 
 describe("a mutation after a prompt names its repository", () => {
   it("flags a post-prompt call with no target, and a target that is explicitly undefined", () => {
-    expect(untargetedAfterPrompt("async function f() {\n  const n = await askText({});\n  await repoStore.createBranch(n, sha);\n}")).toEqual([3]);
-    expect(untargetedAfterPrompt("async function f() {\n  await askConfirm({});\n  const o = await repoStore.discardChanges(path, undefined);\n}")).toEqual([3]);
-    expect(untargetedAfterPrompt("toastStore.action('x', 'Undo', async () => {\n  await repoStore.createBranch(n, sha);\n});")).toEqual([2]);
+    expect(
+      untargetedAfterPrompt(
+        "async function f() {\n  const n = await askText({});\n  await repoStore.createBranch(n, sha);\n}",
+      ),
+    ).toEqual([3]);
+    expect(
+      untargetedAfterPrompt(
+        "async function f() {\n  await askConfirm({});\n  const o = await repoStore.discardChanges(path, undefined);\n}",
+      ),
+    ).toEqual([3]);
+    expect(
+      untargetedAfterPrompt(
+        "toastStore.action('x', 'Undo', async () => {\n  await repoStore.createBranch(n, sha);\n});",
+      ),
+    ).toEqual([2]);
   });
 
   it("sees through an aliased store, a destructured method and an aliased prompt", () => {
-    expect(untargetedAfterPrompt("async function f() {\n  const s = repoStore;\n  await askConfirm({});\n  await s.discardChanges(path);\n}")).toEqual([4]);
-    expect(untargetedAfterPrompt("async function f() {\n  const { deleteBranch: del } = repoStore;\n  await askConfirm({});\n  await del(name);\n}")).toEqual([4]);
-    expect(untargetedAfterPrompt("import { askConfirm as ask } from './modalStore';\nasync function f() {\n  await ask({});\n  await repoStore.discardChanges(path);\n}")).toEqual([4]);
-    expect(untargetedAfterPrompt("async function f(target) {\n  const s = repoStore;\n  await askConfirm({});\n  await s.discardChanges(path, target);\n}")).toEqual([]);
+    expect(
+      untargetedAfterPrompt(
+        "async function f() {\n  const s = repoStore;\n  await askConfirm({});\n  await s.discardChanges(path);\n}",
+      ),
+    ).toEqual([4]);
+    expect(
+      untargetedAfterPrompt(
+        "async function f() {\n  const { deleteBranch: del } = repoStore;\n  await askConfirm({});\n  await del(name);\n}",
+      ),
+    ).toEqual([4]);
+    expect(
+      untargetedAfterPrompt(
+        "import { askConfirm as ask } from './modalStore';\nasync function f() {\n  await ask({});\n  await repoStore.discardChanges(path);\n}",
+      ),
+    ).toEqual([4]);
+    expect(
+      untargetedAfterPrompt(
+        "async function f(target) {\n  const s = repoStore;\n  await askConfirm({});\n  await s.discardChanges(path, target);\n}",
+      ),
+    ).toEqual([]);
   });
 
   it("accepts a captured target, and a call that follows no prompt", () => {
-    expect(untargetedAfterPrompt("async function f() {\n  const target = repoStore.captureTarget();\n  await askConfirm({});\n  await repoStore.discardChanges(path, target);\n}")).toEqual([]);
+    expect(
+      untargetedAfterPrompt(
+        "async function f() {\n  const target = repoStore.captureTarget();\n  await askConfirm({});\n  await repoStore.discardChanges(path, target);\n}",
+      ),
+    ).toEqual([]);
     expect(untargetedAfterPrompt("async function f() {\n  await repoStore.createBranch(name);\n}")).toEqual([]);
   });
 });
@@ -190,24 +232,39 @@ describe("components never send a mutating command themselves", () => {
 
   it("flags a planted direct invoke, however it is spelled", () => {
     expect(directMutatingInvokes('await invoke("cmd_prune_worktree", { repoPath });', commands)).toEqual([1]);
-    expect(directMutatingInvokes('const r = await invoke<Guarded<null>>("cmd_move_path", { repoPath, from, to });', commands)).toEqual([1]);
-    expect(directMutatingInvokes("const go = safeInvoke;\nawait go(`cmd_delete_path`, { repoPath, path });", commands)).toEqual([2]);
+    expect(
+      directMutatingInvokes(
+        'const r = await invoke<Guarded<null>>("cmd_move_path", { repoPath, from, to });',
+        commands,
+      ),
+    ).toEqual([1]);
+    expect(
+      directMutatingInvokes("const go = safeInvoke;\nawait go(`cmd_delete_path`, { repoPath, path });", commands),
+    ).toEqual([2]);
     expect(directMutatingInvokes('await tauri.core.invoke("cmd_create_file", {});', commands)).toEqual([1]);
     expect(directMutatingInvokes('await invoke("cmd_list_worktrees", { repoPath });', commands)).toEqual([]);
-    expect(directMutatingInvokes('// await invoke("cmd_prune_worktree");\nconst s = "cmd_prune_worktree";', commands)).toEqual([]);
+    expect(
+      directMutatingInvokes('// await invoke("cmd_prune_worktree");\nconst s = "cmd_prune_worktree";', commands),
+    ).toEqual([]);
   });
 
   it("flags a planted direct invoke in a component's script and in its markup", () => {
-    const script = '<script lang="ts">\n  import { invoke } from "../ipc/invoke";\n  async function prune() {\n    await invoke("cmd_prune_worktree", { repoPath: "/r" });\n  }\n</script>\n<button onclick={prune}>Prune</button>';
+    const script =
+      '<script lang="ts">\n  import { invoke } from "../ipc/invoke";\n  async function prune() {\n    await invoke("cmd_prune_worktree", { repoPath: "/r" });\n  }\n</script>\n<button onclick={prune}>Prune</button>';
     expect(directMutatingInvokesSvelte(script, commands)).toEqual([4]);
-    const markup = '<script lang="ts">\n  import { invoke } from "../ipc/invoke";\n</script>\n<button onclick={() => invoke("cmd_delete_path", { repoPath: "/r", path: "a" })}>Delete</button>';
+    const markup =
+      '<script lang="ts">\n  import { invoke } from "../ipc/invoke";\n</script>\n<button onclick={() => invoke("cmd_delete_path", { repoPath: "/r", path: "a" })}>Delete</button>';
     expect(directMutatingInvokesSvelte(markup, commands)).toEqual([4]);
     expect(directMutatingInvokesSvelte('<script lang="ts">\n  const n = 1;\n</script>', commands)).toEqual([]);
   });
 
   it("reads a command name held in a same-file constant, or built from a cmd_ prefix", () => {
-    expect(directMutatingInvokes('const PRUNE = "cmd_prune_worktree";\nawait invoke(PRUNE, { repoPath });', commands)).toEqual([2]);
-    expect(directMutatingInvokes('const PRUNE = `cmd_prune_worktree` as const;\nawait invoke(PRUNE);', commands)).toEqual([2]);
+    expect(
+      directMutatingInvokes('const PRUNE = "cmd_prune_worktree";\nawait invoke(PRUNE, { repoPath });', commands),
+    ).toEqual([2]);
+    expect(
+      directMutatingInvokes("const PRUNE = `cmd_prune_worktree` as const;\nawait invoke(PRUNE);", commands),
+    ).toEqual([2]);
     expect(directMutatingInvokes('await invoke("cmd_" + verb, { repoPath });', commands)).toEqual([1]);
     expect(directMutatingInvokes("await invoke(`cmd_${verb}`, { repoPath });", commands)).toEqual([1]);
     expect(directMutatingInvokes('await invoke("cmd_list_" + what, { repoPath });', commands)).toEqual([]);
@@ -215,23 +272,46 @@ describe("components never send a mutating command themselves", () => {
   });
 
   it("flags an invoke whose command cannot be read, through every spelling of the bridge", () => {
-    expect(directMutatingInvokes('import { invoke as call } from "@tauri-apps/api/core";\nawait call(cmdName, {});', commands)).toEqual([2]);
-    expect(directMutatingInvokes('import { invoke } from "../ipc/invoke";\nawait invoke(cmdName, {});', commands)).toEqual([2]);
+    expect(
+      directMutatingInvokes(
+        'import { invoke as call } from "@tauri-apps/api/core";\nawait call(cmdName, {});',
+        commands,
+      ),
+    ).toEqual([2]);
+    expect(
+      directMutatingInvokes('import { invoke } from "../ipc/invoke";\nawait invoke(cmdName, {});', commands),
+    ).toEqual([2]);
     expect(directMutatingInvokes("await window.__TAURI__.core.invoke(cmdName, {});", commands)).toEqual([1]);
     expect(directMutatingInvokes('await window.__TAURI__.core["invoke"](cmdName, {});', commands)).toEqual([1]);
-    expect(directMutatingInvokes('const { invoke: go } = await import("@tauri-apps/api/core");\nawait go(cmdName);', commands)).toEqual([2]);
-    expect(directMutatingInvokes('const m = await import("../ipc/invoke");\nawait m.invoke(cmdName);', commands)).toEqual([2]);
-    expect(directMutatingInvokes("const call = window.__TAURI__.core.invoke;\nawait call(cmdName);", commands)).toEqual([2]);
+    expect(
+      directMutatingInvokes(
+        'const { invoke: go } = await import("@tauri-apps/api/core");\nawait go(cmdName);',
+        commands,
+      ),
+    ).toEqual([2]);
+    expect(
+      directMutatingInvokes('const m = await import("../ipc/invoke");\nawait m.invoke(cmdName);', commands),
+    ).toEqual([2]);
+    expect(directMutatingInvokes("const call = window.__TAURI__.core.invoke;\nawait call(cmdName);", commands)).toEqual(
+      [2],
+    );
     // A call that is not the bridge is not read for a command it cannot name.
     expect(directMutatingInvokes("await save(fileName, {});", commands)).toEqual([]);
   });
 
   it("reads a component whose script holds the command and whose markup sends it", () => {
-    const held = '<script lang="ts">\n  import { invoke as call } from "../ipc/invoke";\n  const PRUNE = "cmd_prune_worktree";\n</script>\n<button onclick={() => call(PRUNE, {})}>Prune</button>';
+    const held =
+      '<script lang="ts">\n  import { invoke as call } from "../ipc/invoke";\n  const PRUNE = "cmd_prune_worktree";\n</script>\n<button onclick={() => call(PRUNE, {})}>Prune</button>';
     expect(directMutatingInvokesSvelte(held, commands)).toEqual([5]);
-    const unread = '<script lang="ts">\n  import { invoke } from "../ipc/invoke";\n  let name = $state("x");\n</script>\n<button onclick={() => invoke(name)}>Go</button>';
+    const unread =
+      '<script lang="ts">\n  import { invoke } from "../ipc/invoke";\n  let name = $state("x");\n</script>\n<button onclick={() => invoke(name)}>Go</button>';
     expect(directMutatingInvokesSvelte(unread, commands)).toEqual([5]);
-    expect(directMutatingInvokesSvelte('<script lang="ts">\n  import { listen } from "@tauri-apps/api/event";\n  listen(EVENT, () => {});\n</script>', commands)).toEqual([]);
+    expect(
+      directMutatingInvokesSvelte(
+        '<script lang="ts">\n  import { listen } from "@tauri-apps/api/event";\n  listen(EVENT, () => {});\n</script>',
+        commands,
+      ),
+    ).toEqual([]);
   });
 
   it("reads a command named in any argument, not only the first", () => {
@@ -239,11 +319,30 @@ describe("components never send a mutating command themselves", () => {
   });
 
   it("covers the six worktree and branch commands the store now owns, planted in a component or a module", () => {
-    const six = ["cmd_add_worktree", "cmd_remove_worktree", "cmd_lock_worktree", "cmd_unlock_worktree", "cmd_worktree_merge_teardown", "cmd_delete_branch"];
+    const six = [
+      "cmd_add_worktree",
+      "cmd_remove_worktree",
+      "cmd_lock_worktree",
+      "cmd_unlock_worktree",
+      "cmd_worktree_merge_teardown",
+      "cmd_delete_branch",
+    ];
     for (const command of six) {
       expect(commands.has(command), command).toBe(true);
-      expect(directMutatingInvokes(`import { invoke } from "../ipc/invoke";\nawait invoke("${command}", { repoPath });`, commands), command).toEqual([2]);
-      expect(directMutatingInvokesSvelte(`<script lang="ts">\n  import { invoke } from "../ipc/invoke";\n  const go = () => invoke("${command}", {});\n</script>\n<button onclick={go}>x</button>`, commands), command).toEqual([3]);
+      expect(
+        directMutatingInvokes(
+          `import { invoke } from "../ipc/invoke";\nawait invoke("${command}", { repoPath });`,
+          commands,
+        ),
+        command,
+      ).toEqual([2]);
+      expect(
+        directMutatingInvokesSvelte(
+          `<script lang="ts">\n  import { invoke } from "../ipc/invoke";\n  const go = () => invoke("${command}", {});\n</script>\n<button onclick={go}>x</button>`,
+          commands,
+        ),
+        command,
+      ).toEqual([3]);
     }
   });
 
@@ -261,13 +360,18 @@ describe("components never send a mutating command themselves", () => {
     const owners = new Set([join(SRC, "lib", "stores", "repoStore.ts")]);
     const hits = tsSourceFiles(join(SRC, "lib"))
       .filter((file) => !owners.has(file))
-      .flatMap((file) => directMutatingInvokes(readFileSync(file, "utf8"), commands).map((line) => `${relative(SRC, file)}:${line}`));
+      .flatMap((file) =>
+        directMutatingInvokes(readFileSync(file, "utf8"), commands).map((line) => `${relative(SRC, file)}:${line}`),
+      );
     expect(hits).toEqual([]);
   }, 60_000);
 
   it("holds for every component and palette module", () => {
     const files = [
-      ...svelteFiles(SRC).map((file) => ({ file, lines: directMutatingInvokesSvelte(readFileSync(file, "utf8"), commands) })),
+      ...svelteFiles(SRC).map((file) => ({
+        file,
+        lines: directMutatingInvokesSvelte(readFileSync(file, "utf8"), commands),
+      })),
       ...[join(SRC, "lib", "components"), join(SRC, "lib", "palette")]
         .flatMap(tsSourceFiles)
         .map((file) => ({ file, lines: directMutatingInvokes(readFileSync(file, "utf8"), commands) })),

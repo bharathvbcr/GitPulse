@@ -1,8 +1,19 @@
 import { mergeTerminalNotice, type PtyBus, type TerminalExitEvent } from "./ptyBus";
 import type { TerminalSpawned } from "./runResult";
 import {
-  CLOSE_SLOW_NOTICE, CONTEXT_READ_MS, CONTROL_QUICK_MS, INPUT_HARD_MS, KEEP_MS, KILL_HARD_MS, KILL_SOFT_MS, RENDERER_DRAIN_MS,
-  TerminalTimeoutError, createTerminalInput, sessionIsGone, terminalDeadline, type DeadlineClock,
+  CLOSE_SLOW_NOTICE,
+  CONTEXT_READ_MS,
+  CONTROL_QUICK_MS,
+  INPUT_HARD_MS,
+  KEEP_MS,
+  KILL_HARD_MS,
+  KILL_SOFT_MS,
+  RENDERER_DRAIN_MS,
+  TerminalTimeoutError,
+  createTerminalInput,
+  sessionIsGone,
+  terminalDeadline,
+  type DeadlineClock,
 } from "./inputQueue";
 import { SessionCapacityError, type createSessionRegistry } from "./sessionRegistry";
 import { TASK_TERMINAL_STARTING } from "./sessionMessages";
@@ -182,9 +193,12 @@ export function createSessionLifecycle(options: {
     if (!disposed) hooks.state(status, published ?? undefined);
   }
   function release() {
-    input?.dispose(); input = null;
-    subscription?.(); subscription = null;
-    slot?.release(); slot = null;
+    input?.dispose();
+    input = null;
+    subscription?.();
+    subscription = null;
+    slot?.release();
+    slot = null;
     id = null;
     resizeWarned = false;
   }
@@ -205,15 +219,27 @@ export function createSessionLifecycle(options: {
   }
   /** The input queue for the live process `sessionId`; one owner, so a refused close can put it back. */
   function openInput(sessionId: string) {
-    return createTerminalInput((data, binary) => transport.write(sessionId, data, binary), (message, fatal) => {
-      if (fatal) fail(message);
-      else if (!disposed) hooks.warning(message);
-    }, { clock: options.clock, onSlow: (message) => { if (!disposed || message === null) hooks.slow?.(message); } });
+    return createTerminalInput(
+      (data, binary) => transport.write(sessionId, data, binary),
+      (message, fatal) => {
+        if (fatal) fail(message);
+        else if (!disposed) hooks.warning(message);
+      },
+      {
+        clock: options.clock,
+        onSlow: (message) => {
+          if (!disposed || message === null) hooks.slow?.(message);
+        },
+      },
+    );
   }
   async function closeCurrent(origin?: KillOrigin) {
     if (closing) return closing;
     const target = id;
-    if (!target) { release(); return; }
+    if (!target) {
+      release();
+      return;
+    }
     input?.dispose();
     const notice = mergeTerminalNotice(shownError, lossNotice);
     slot?.update(notice ?? "closing");
@@ -222,40 +248,50 @@ export function createSessionLifecycle(options: {
     // the view and in Sessions, and retracted when it settles. A window nobody
     // can see does not count against it: the failure it would report, "Close
     // failed", could not be seen either, and the kill lands regardless.
-    closing = terminalDeadline(origin ? transport.kill(target, origin) : transport.kill(target), KILL_HARD_MS, "Closing terminal", {
-      clock: options.clock,
-      pauseWhileHidden: true,
-      softMs: KILL_SOFT_MS,
-      onSlow: (slow) => {
-        if (id === target) slot?.update(slow ? CLOSE_SLOW_NOTICE : notice ?? "closing");
-        if (!disposed || !slow) hooks.slow?.(slow ? CLOSE_SLOW_NOTICE : null);
+    closing = terminalDeadline(
+      origin ? transport.kill(target, origin) : transport.kill(target),
+      KILL_HARD_MS,
+      "Closing terminal",
+      {
+        clock: options.clock,
+        pauseWhileHidden: true,
+        softMs: KILL_SOFT_MS,
+        onSlow: (slow) => {
+          if (id === target) slot?.update(slow ? CLOSE_SLOW_NOTICE : (notice ?? "closing"));
+          if (!disposed || !slow) hooks.slow?.(slow ? CLOSE_SLOW_NOTICE : null);
+        },
       },
-    }).then(() => {
-      if (id === target) {
-        attemptEnded = true;
-        release();
-        hooks.closed?.();
-        // Kill can finish without a terminal-exit event. A bare "exited"
-        // would replace the loss the reader already saw.
-        if (!disposed) {
-          if (notice) state("error", notice);
-          else hooks.state("exited");
+    )
+      .then(() => {
+        if (id === target) {
+          attemptEnded = true;
+          release();
+          hooks.closed?.();
+          // Kill can finish without a terminal-exit event. A bare "exited"
+          // would replace the loss the reader already saw.
+          if (!disposed) {
+            if (notice) state("error", notice);
+            else hooks.state("exited");
+          }
         }
-      }
-    }).catch((error: unknown) => {
-      // A protected session spared by a batch route is not a failed close: the
-      // process runs on, so the tab keeps its input and says nothing is wrong.
-      if (protectedSkipOf(error) !== null) {
-        if (id === target && !disposed) {
-          input = openInput(target);
-          slot?.update(notice ?? "running");
+      })
+      .catch((error: unknown) => {
+        // A protected session spared by a batch route is not a failed close: the
+        // process runs on, so the tab keeps its input and says nothing is wrong.
+        if (protectedSkipOf(error) !== null) {
+          if (id === target && !disposed) {
+            input = openInput(target);
+            slot?.update(notice ?? "running");
+          }
+          throw error;
         }
+        // Keep the slot and process id: a failed kill is not a closed process.
+        state("error", `Close failed; use Sessions to try again. ${describeError(error, "terminal")}`);
         throw error;
-      }
-      // Keep the slot and process id: a failed kill is not a closed process.
-      state("error", `Close failed; use Sessions to try again. ${describeError(error, "terminal")}`);
-      throw error;
-    }).finally(() => { closing = null; });
+      })
+      .finally(() => {
+        closing = null;
+      });
     return closing;
   }
   /** `origin` is the route that asked (`killOrigin.ts`); a caller that names none is a direct close. */
@@ -273,26 +309,49 @@ export function createSessionLifecycle(options: {
    */
   async function leave() {
     if (starting) await starting;
-    if (closing) { await closing; return; }
+    if (closing) {
+      await closing;
+      return;
+    }
     const target = id;
-    if (!target) { release(); return; }
+    if (!target) {
+      release();
+      return;
+    }
     let idle = false;
     try {
-      idle = options.idle ? await terminalDeadline(options.idle(target), CONTEXT_READ_MS, "Reading terminal context", { clock: options.clock }) : false;
-    } catch { idle = false; }
+      idle = options.idle
+        ? await terminalDeadline(options.idle(target), CONTEXT_READ_MS, "Reading terminal context", {
+            clock: options.clock,
+          })
+        : false;
+    } catch {
+      idle = false;
+    }
     if (id !== target) return;
-    if (idle) { await closeCurrent(); return; }
+    if (idle) {
+      await closeCurrent();
+      return;
+    }
     let adopt: ((slot: Slot) => void) | null = null;
     try {
-      adopt = options.keep ? await terminalDeadline(options.keep(target), KEEP_MS, "Listing terminal", { clock: options.clock }) : null;
-    } catch { adopt = null; }
+      adopt = options.keep
+        ? await terminalDeadline(options.keep(target), KEEP_MS, "Listing terminal", { clock: options.clock })
+        : null;
+    } catch {
+      adopt = null;
+    }
     if (id !== target) return;
     input?.dispose();
     let kept = false;
     try {
-      kept = await terminalDeadline(transport.detach(target), CONTROL_QUICK_MS, "Detaching terminal", { clock: options.clock, pauseWhileHidden: true });
+      kept = await terminalDeadline(transport.detach(target), CONTROL_QUICK_MS, "Detaching terminal", {
+        clock: options.clock,
+        pauseWhileHidden: true,
+      });
     } catch (error) {
-      if (id === target) slot?.update(`Still running; its view closed but it couldn't be detached. ${describeError(error, "terminal")}`);
+      if (id === target)
+        slot?.update(`Still running; its view closed but it couldn't be detached. ${describeError(error, "terminal")}`);
       throw error;
     }
     // Not kept: it had already ended, and its exit (still subscribed) releases.
@@ -304,7 +363,9 @@ export function createSessionLifecycle(options: {
         slot = null;
         release();
         return;
-      } catch { /* the slot was not taken; this lifecycle keeps it below */ }
+      } catch {
+        /* the slot was not taken; this lifecycle keeps it below */
+      }
     }
     slot?.setPlacement({ isActive: false, splitSlot: null, attention: null });
     slot?.update("Still running — its tab was closed");
@@ -318,10 +379,15 @@ export function createSessionLifecycle(options: {
     try {
       if (!slot) {
         const record = {
-          key: options.key, repoPath: options.repoPath, label: options.label, status: "starting", close,
+          key: options.key,
+          repoPath: options.repoPath,
+          label: options.label,
+          status: "starting",
+          close,
           ...(options.checkout ? { checkout: options.checkout } : {}),
           ...(options.launcher ? { launcher: options.launcher } : {}),
-          reveal: options.reveal, confirmClose: options.confirmClose,
+          reveal: options.reveal,
+          confirmClose: options.confirmClose,
           ...(currentTitle ? { title: currentTitle } : {}),
           ...(currentPlacement.isActive ? { isActive: true } : {}),
           ...(currentPlacement.splitSlot != null ? { splitSlot: currentPlacement.splitSlot } : {}),
@@ -347,20 +413,26 @@ export function createSessionLifecycle(options: {
       }
       state("starting");
       ready = await bus.prepare();
-      if (disposed) { release(); return; }
+      if (disposed) {
+        release();
+        return;
+      }
       // A timeout is visible, but an unresolved spawn still owns its slot. A
       // retry must not spawn a duplicate, and a late success must be reclaimed.
       watchdog = setTimeout(() => {
         timedOut = !options.singleAttempt;
-        state("error", options.singleAttempt
-          ? TASK_TERMINAL_STARTING
-          : "Starting terminal timed out; awaiting native cleanup");
+        state(
+          "error",
+          options.singleAttempt ? TASK_TERMINAL_STARTING : "Starting terminal timed out; awaiting native cleanup",
+        );
       }, 15000);
       // Asked before the spawn, which is what takes the pending attach.
       const takingOver = Boolean(options.adopting?.());
       const spawned = await transport.spawn();
-      clearTimeout(watchdog); watchdog = null;
-      if (id && id !== spawned.id) throw new Error("Reconnect returned a different terminal. The existing session remains owned.");
+      clearTimeout(watchdog);
+      watchdog = null;
+      if (id && id !== spawned.id)
+        throw new Error("Reconnect returned a different terminal. The existing session remains owned.");
       const reattached = id === spawned.id;
       id = spawned.id;
       // Published before the session can produce anything: a notification that
@@ -373,7 +445,8 @@ export function createSessionLifecycle(options: {
         return;
       }
       input?.dispose();
-      subscription?.(); subscription = null;
+      subscription?.();
+      subscription = null;
       // The view went away mid-spawn. `dispose` waits for this launch and
       // then decides, so the new process is left for it, not killed here —
       // and it is not shown, typed into or journaled. It is still watched
@@ -422,13 +495,18 @@ export function createSessionLifecycle(options: {
           const error = mergeTerminalNotice(mergeTerminalNotice(event.error, shownError), lossNotice);
           const delivered = error && error !== event.error ? { ...event, error } : event;
           release();
-          if (!disposed) { hooks.exit(delivered); hooks.state(error ? "error" : "exited", error ?? undefined); }
+          if (!disposed) {
+            hooks.exit(delivered);
+            hooks.state(error ? "error" : "exited", error ?? undefined);
+          }
         },
       });
       replaying = false;
       // An exit may have been replayed synchronously by subscribe().
-      if (!id) { subscription(); subscription = null; }
-      else if (!disposed) void resizeLatest();
+      if (!id) {
+        subscription();
+        subscription = null;
+      } else if (!disposed) void resizeLatest();
     } catch (error) {
       state("error", describeError(error, "terminal"));
       noteTrustRefusal(error);
@@ -445,7 +523,9 @@ export function createSessionLifecycle(options: {
       state("error", "This run ended. Start another run from the task details.");
       return Promise.resolve();
     }
-    starting = launch(reconnect).finally(() => { starting = null; });
+    starting = launch(reconnect).finally(() => {
+      starting = null;
+    });
     return starting;
   }
   /**
@@ -464,7 +544,8 @@ export function createSessionLifecycle(options: {
     resizing = true;
     try {
       while (pendingSize && id && !disposed) {
-        const size = pendingSize, target = id;
+        const size = pendingSize,
+          target = id;
         pendingSize = null;
         resizeLog.resize({
           sessionId: target,
@@ -475,18 +556,25 @@ export function createSessionLifecycle(options: {
         });
         sentSize = { rows: size.rows, cols: size.cols };
         try {
-          await terminalDeadline(transport.resize(target, size.rows, size.cols), INPUT_HARD_MS, "Terminal resize", { clock: options.clock, pauseWhileHidden: true });
+          await terminalDeadline(transport.resize(target, size.rows, size.cols), INPUT_HARD_MS, "Terminal resize", {
+            clock: options.clock,
+            pauseWhileHidden: true,
+          });
           resizeWarned = false;
         } catch (error) {
           if (!disposed && id === target && !sessionIsGone(error) && !resizeWarned) {
             resizeWarned = true;
-            hooks.warning(error instanceof TerminalTimeoutError
-              ? `Resize failed: no answer from the terminal backend for ${Math.round(error.ms / 1000)} s; the host may be overloaded.`
-              : `Resize failed: ${describeError(error, "terminal")}`);
+            hooks.warning(
+              error instanceof TerminalTimeoutError
+                ? `Resize failed: no answer from the terminal backend for ${Math.round(error.ms / 1000)} s; the host may be overloaded.`
+                : `Resize failed: ${describeError(error, "terminal")}`,
+            );
           }
         }
       }
-    } finally { resizing = false; }
+    } finally {
+      resizing = false;
+    }
   }
   return {
     start,
@@ -512,16 +600,26 @@ export function createSessionLifecycle(options: {
         if (starting) await starting;
         if (disposed) return "failed";
         lastLaunch = "failed";
-        if (options.singleAttempt) { await start(true); return lastLaunch; }
+        if (options.singleAttempt) {
+          await start(true);
+          return lastLaunch;
+        }
         await closeCurrent();
-        await terminalDeadline(Promise.resolve(hooks.reset()), RENDERER_DRAIN_MS, "Draining terminal renderer", { clock: options.clock, pauseWhileHidden: true });
+        await terminalDeadline(Promise.resolve(hooks.reset()), RENDERER_DRAIN_MS, "Draining terminal renderer", {
+          clock: options.clock,
+          pauseWhileHidden: true,
+        });
         await start();
         return lastLaunch;
-      })().catch((error: unknown): LaunchOutcome => {
-        state("error", describeError(error, "terminal"));
-        noteTrustRefusal(error);
-        return "failed";
-      }).finally(() => { restarting = null; });
+      })()
+        .catch((error: unknown): LaunchOutcome => {
+          state("error", describeError(error, "terminal"));
+          noteTrustRefusal(error);
+          return "failed";
+        })
+        .finally(() => {
+          restarting = null;
+        });
       return restarting;
     },
     write: (data: string, binary = false) => input?.write(data, binary) ?? false,
@@ -535,11 +633,7 @@ export function createSessionLifecycle(options: {
       currentTitle = nextTitle;
       slot?.retitle(nextTitle);
     },
-    setPlacement(placement: {
-      isActive?: boolean;
-      splitSlot?: number | null;
-      attention?: string | null;
-    }) {
+    setPlacement(placement: { isActive?: boolean; splitSlot?: number | null; attention?: string | null }) {
       currentPlacement = {
         isActive: placement.isActive ?? false,
         splitSlot: placement.splitSlot ?? null,
@@ -555,7 +649,9 @@ export function createSessionLifecycle(options: {
       input?.dispose();
       pendingSize = null;
       // Failures keep the slot in the global registry, with an explicit Try again.
-      void leave().catch(() => { /* leave/closeCurrent retained and reported ownership */ });
+      void leave().catch(() => {
+        /* leave/closeCurrent retained and reported ownership */
+      });
     },
   };
 }

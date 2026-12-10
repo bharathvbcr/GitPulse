@@ -5,15 +5,8 @@ import {
   type NativeApprovalSheetOutcome,
   type NativeSteeringSheetOutcome,
 } from "@waylode/crypto";
-import {
-  ControlPlaneClient,
-  type ControlPlaneState,
-} from "../client/ControlPlaneClient";
-import {
-  assertSecureRelayUrl,
-  createNoiseRelayTransport,
-  type PairedRelayHost,
-} from "../client/noiseRelayTransport";
+import { ControlPlaneClient, type ControlPlaneState } from "../client/ControlPlaneClient";
+import { assertSecureRelayUrl, createNoiseRelayTransport, type PairedRelayHost } from "../client/noiseRelayTransport";
 import {
   type ApprovalTicket,
   type SessionSnapshot,
@@ -22,7 +15,10 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
-import { registerApprovalNotificationPresentation, type ApprovalNotificationsModule } from "../notifications/approvalPresentation";
+import {
+  registerApprovalNotificationPresentation,
+  type ApprovalNotificationsModule,
+} from "../notifications/approvalPresentation";
 import {
   ACTION_DENY_AND_INTERRUPT_ID,
   ACTION_DENY_ID,
@@ -34,9 +30,7 @@ export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
   readonly client: ControlPlaneClient;
-  readonly launchNativeApprovalSheet: (
-    ticket: ApprovalTicket,
-  ) => Promise<NativeApprovalSheetOutcome>;
+  readonly launchNativeApprovalSheet: (ticket: ApprovalTicket) => Promise<NativeApprovalSheetOutcome>;
   readonly launchNativeSteeringConfirmSheet: (
     session: SessionSnapshot,
     preview: SteeringPreviewResp,
@@ -47,11 +41,7 @@ export interface ControlPlaneContextValue {
   }>;
   readonly previewSteering: (req: SteeringPreviewReq) => Promise<SteeringPreviewResp>;
   readonly confirmSteering: (req: SteeringConfirmReq) => Promise<SteeringConfirmResp>;
-  readonly sendPtyInput: (
-    sessionKey: string,
-    dataB64: string,
-    biometricAttestedAtMs: number | null,
-  ) => void;
+  readonly sendPtyInput: (sessionKey: string, dataB64: string, biometricAttestedAtMs: number | null) => void;
   readonly revokeDevice: (deviceId: string) => Promise<void>;
   readonly dismissBanner: (bannerId: string) => void;
   readonly resyncNow: () => void;
@@ -159,10 +149,7 @@ export function ControlPlaneProvider({
         const ticketId = typeof data.ticket_id === "string" ? data.ticket_id : "";
         const hostId = typeof data.host_id === "string" ? data.host_id : "";
         const inputSha256 = typeof data.input_sha256 === "string" ? data.input_sha256 : "";
-        const expiresAt =
-          typeof data.expires_at === "number"
-            ? data.expires_at
-            : Math.floor(Date.now() / 1000) + 300;
+        const expiresAt = typeof data.expires_at === "number" ? data.expires_at : Math.floor(Date.now() / 1000) + 300;
         if (!ticketId || !hostId || !inputSha256) return;
 
         const decision = actionId === ACTION_DENY_AND_INTERRUPT_ID ? "deny_and_interrupt" : "deny";
@@ -197,9 +184,7 @@ export function ControlPlaneProvider({
           ticket_id: ticket.ticket_id,
           tool_name: ticket.tool_name,
           tool_input_json:
-            typeof ticket.tool_input === "string"
-              ? ticket.tool_input
-              : JSON.stringify(ticket.tool_input),
+            typeof ticket.tool_input === "string" ? ticket.tool_input : JSON.stringify(ticket.tool_input),
           cwd: ticket.cwd,
           expected_input_sha256: ticket.input_sha256,
           repo_label: ticket.repo_label ?? ticket.cwd,
@@ -211,11 +196,7 @@ export function ControlPlaneProvider({
         }
         return outcome;
       },
-      async launchNativeSteeringConfirmSheet(
-        session: SessionSnapshot,
-        preview: SteeringPreviewResp,
-        text: string,
-      ) {
+      async launchNativeSteeringConfirmSheet(session: SessionSnapshot, preview: SteeringPreviewResp, text: string) {
         const sheet = await WaylodeCrypto.presentSteeringConfirmSheet({
           host_id: session.host_id ?? "local-host",
           session_key: preview.session_key,

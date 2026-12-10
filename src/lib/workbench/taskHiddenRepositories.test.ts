@@ -12,7 +12,10 @@ import { emptyFacet } from "./taskOrganize";
 import { parseTaskQuery } from "./taskQuery";
 import { planSearch } from "./taskSearchPlan";
 
-const card = (primary: string, ...links: string[]) => ({ primary_repository_id: primary, repository_ids: links.length ? links : [primary] });
+const card = (primary: string, ...links: string[]) => ({
+  primary_repository_id: primary,
+  repository_ids: links.length ? links : [primary],
+});
 
 describe("sanitizeHiddenRepositories", () => {
   it("keeps distinct trimmed ids in their stored order", () => {
@@ -24,7 +27,8 @@ describe("sanitizeHiddenRepositories", () => {
   });
 
   it("reads anything that is not an array as nothing hidden", () => {
-    for (const value of [undefined, null, "repo-0", 3, { 0: "repo-0" }]) expect(sanitizeHiddenRepositories(value)).toEqual([]);
+    for (const value of [undefined, null, "repo-0", 3, { 0: "repo-0" }])
+      expect(sanitizeHiddenRepositories(value)).toEqual([]);
   });
 
   it("is bounded, keeping the first ids", () => {
@@ -96,19 +100,33 @@ describe("hiddenRepositoryPhrase", () => {
 
 describe("hiddenRepositoryNote", () => {
   it("names the tasks and repositories kept off the board", () => {
-    expect(hiddenRepositoryNote({ tasks: 3, repositories: 1, complete: true })).toBe("3 tasks from 1 hidden repository are not on this board.");
-    expect(hiddenRepositoryNote({ tasks: 3, repositories: 1, complete: true }, ["Manvi"])).toBe("3 tasks from Manvi are not on this board.");
-    expect(hiddenRepositoryNote({ tasks: 1, repositories: 2, complete: true }, ["Manvi", "GitPulse"])).toBe("1 task from Manvi and GitPulse is not on this board.");
+    expect(hiddenRepositoryNote({ tasks: 3, repositories: 1, complete: true })).toBe(
+      "3 tasks from 1 hidden repository are not on this board.",
+    );
+    expect(hiddenRepositoryNote({ tasks: 3, repositories: 1, complete: true }, ["Manvi"])).toBe(
+      "3 tasks from Manvi are not on this board.",
+    );
+    expect(hiddenRepositoryNote({ tasks: 1, repositories: 2, complete: true }, ["Manvi", "GitPulse"])).toBe(
+      "1 task from Manvi and GitPulse is not on this board.",
+    );
   });
 
   it("says when the count covers only the tasks loaded so far", () => {
-    expect(hiddenRepositoryNote({ tasks: 1, repositories: 2, complete: false })).toBe("1 task from 2 hidden repositories is not on this board, counting only the tasks loaded so far.");
+    expect(hiddenRepositoryNote({ tasks: 1, repositories: 2, complete: false })).toBe(
+      "1 task from 2 hidden repositories is not on this board, counting only the tasks loaded so far.",
+    );
   });
 
   it("still says repositories are hidden when no loaded task belongs to them", () => {
-    expect(hiddenRepositoryNote({ tasks: 0, repositories: 2, complete: true })).toBe("2 repositories are hidden; none of this board's tasks belong to them.");
-    expect(hiddenRepositoryNote({ tasks: 0, repositories: 1, complete: true }, ["Manvi"])).toBe("Manvi is hidden; none of this board's tasks belong to it.");
-    expect(hiddenRepositoryNote({ tasks: 0, repositories: 2, complete: false }, ["Manvi", "GitPulse"])).toBe("Manvi and GitPulse are hidden; none of this board's loaded tasks belong to them.");
+    expect(hiddenRepositoryNote({ tasks: 0, repositories: 2, complete: true })).toBe(
+      "2 repositories are hidden; none of this board's tasks belong to them.",
+    );
+    expect(hiddenRepositoryNote({ tasks: 0, repositories: 1, complete: true }, ["Manvi"])).toBe(
+      "Manvi is hidden; none of this board's tasks belong to it.",
+    );
+    expect(hiddenRepositoryNote({ tasks: 0, repositories: 2, complete: false }, ["Manvi", "GitPulse"])).toBe(
+      "Manvi and GitPulse are hidden; none of this board's loaded tasks belong to them.",
+    );
   });
 });
 

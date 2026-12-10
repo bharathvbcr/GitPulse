@@ -57,9 +57,13 @@ describe("motion variables mirror src/lib/motion/tokens.ts", () => {
   });
 
   it("keeps the durations at 80 / 140 / 220 / 320 / 480 ms", () => {
-    expect(DURATION_TOKENS.map((token) => theme.get(durationVariable(token)))).toEqual(
-      ["80ms", "140ms", "220ms", "320ms", "480ms"],
-    );
+    expect(DURATION_TOKENS.map((token) => theme.get(durationVariable(token)))).toEqual([
+      "80ms",
+      "140ms",
+      "220ms",
+      "320ms",
+      "480ms",
+    ]);
     for (const token of DURATION_TOKENS) expect(theme.get(durationVariable(token))).toBe(`${DURATION_MS[token]}ms`);
   });
 
@@ -67,7 +71,9 @@ describe("motion variables mirror src/lib/motion/tokens.ts", () => {
     const baked = declarations(cssSpringOverrides());
     const supports = declarations(blockOf("@supports (transition-timing-function: linear(0, 1))"));
     expect([...supports.keys()].sort()).toEqual(
-      EASING_TOKENS.filter((token) => token !== "exit").map(easingVariable).sort(),
+      EASING_TOKENS.filter((token) => token !== "exit")
+        .map(easingVariable)
+        .sort(),
     );
     for (const [name, value] of baked) {
       expect(value).toMatch(/^linear\(/);
@@ -82,25 +88,40 @@ describe("shape, space, density and edge tokens", () => {
   const theme = declarations(blockOf("@theme static"));
 
   it("declares the radius ladder of design language §5", () => {
-    expect(["xs", "sm", "md", "lg", "xl", "full"].map((step) => theme.get(`--gp-r-${step}`))).toEqual(
-      ["4px", "8px", "12px", "16px", "20px", "9999px"],
-    );
+    expect(["xs", "sm", "md", "lg", "xl", "full"].map((step) => theme.get(`--gp-r-${step}`))).toEqual([
+      "4px",
+      "8px",
+      "12px",
+      "16px",
+      "20px",
+      "9999px",
+    ]);
     // The pane radius is the macOS one that already exists, with its own 14 as the fallback.
     expect(theme.get("--gp-r-pane")).toBe("var(--gp-pane-radius, 14px)");
     expect(css).toMatch(/html\.macos \{\s*--gp-pane-gutter:\s*6px;\s*--gp-pane-radius:\s*14px;/);
   });
 
   it("declares the 4px space steps", () => {
-    expect([1, 2, 3, 4, 5, 6, 7, 8].map((step) => theme.get(`--gp-space-${step}`))).toEqual(
-      ["4px", "8px", "12px", "16px", "20px", "24px", "32px", "40px"],
-    );
+    expect([1, 2, 3, 4, 5, 6, 7, 8].map((step) => theme.get(`--gp-space-${step}`))).toEqual([
+      "4px",
+      "8px",
+      "12px",
+      "16px",
+      "20px",
+      "24px",
+      "32px",
+      "40px",
+    ]);
   });
 
   it("declares density per §7: comfortable by default, compact and spacious on html[data-density]", () => {
     const root = declarations(blockOf("\n  :root {\n    /* The three border-opacity"));
-    expect(["--gp-row-h", "--gp-header-h", "--gp-pad", "--gp-density"].map((name) => root.get(name))).toEqual(
-      ["28px", "32px", "12px", "1"],
-    );
+    expect(["--gp-row-h", "--gp-header-h", "--gp-pad", "--gp-density"].map((name) => root.get(name))).toEqual([
+      "28px",
+      "32px",
+      "12px",
+      "1",
+    ]);
     const table = {
       compact: ["24px", "28px", "8px", "0.85"],
       comfortable: ["28px", "32px", "12px", "1"],
@@ -108,7 +129,10 @@ describe("shape, space, density and edge tokens", () => {
     } as const;
     for (const [name, want] of Object.entries(table)) {
       const found = declarations(blockOf(`html[data-density="${name}"]`));
-      expect(["--gp-row-h", "--gp-header-h", "--gp-pad", "--gp-density"].map((key) => found.get(key)), name).toEqual([...want]);
+      expect(
+        ["--gp-row-h", "--gp-header-h", "--gp-pad", "--gp-density"].map((key) => found.get(key)),
+        name,
+      ).toEqual([...want]);
     }
   });
 
@@ -122,7 +146,20 @@ describe("shape, space, density and edge tokens", () => {
 
   it("publishes Tailwind colors for every role and edge, so components write text-ok / bg-warn/10 / border-edge", () => {
     const themeBlock = declarations(blockOf("@theme {"));
-    for (const role of ["faint", "onAccent", "ok", "onOk", "warn", "onWarn", "danger", "onDanger", "info", "onInfo", "unknown", "onUnknown"]) {
+    for (const role of [
+      "faint",
+      "onAccent",
+      "ok",
+      "onOk",
+      "warn",
+      "onWarn",
+      "danger",
+      "onDanger",
+      "info",
+      "onInfo",
+      "unknown",
+      "onUnknown",
+    ]) {
       expect(themeBlock.has(`--color-${role}`), `--color-${role}`).toBe(true);
     }
     expect(themeBlock.get("--color-faint")).toBe("rgb(var(--c-text-faint))");
@@ -202,15 +239,23 @@ describe("the vocabulary utilities", () => {
     expect(css).not.toMatch(/^@utility gp-slide-docked\b/m);
     const all = [...css.matchAll(/^@utility ([\w-]+) \{/gm)].map((match) => match[1]);
     for (const name of all) {
-      expect(blockOf(`@utility ${name} {`), name).not.toMatch(/transition(?:-property)?:[^;]*\b(?:width|height|margin|padding|top|left|filter|box-shadow|backdrop-filter)\b/);
+      expect(blockOf(`@utility ${name} {`), name).not.toMatch(
+        /transition(?:-property)?:[^;]*\b(?:width|height|margin|padding|top|left|filter|box-shadow|backdrop-filter)\b/,
+      );
     }
   });
 
   it("zeroes every animated vocabulary class under reduced motion, in both lists", () => {
     // The pairing itself is pinned by motionPreference.test.ts; this names the classes this wave added.
     for (const name of ["gp-btn", "gp-chip", "gp-row"]) {
-      expect(css, name).toMatch(new RegExp(`html :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*transition: none !important;`));
-      expect(css, name).toMatch(new RegExp(`html\\[data-motion="reduced"\\] :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*transition: none !important;`));
+      expect(css, name).toMatch(
+        new RegExp(`html :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*transition: none !important;`),
+      );
+      expect(css, name).toMatch(
+        new RegExp(
+          `html\\[data-motion="reduced"\\] :is\\([^)]*\\.${name}\\b[^)]*\\) \\{\\s*transition: none !important;`,
+        ),
+      );
     }
   });
 });
@@ -223,9 +268,14 @@ describe("LAYERS", () => {
   });
 
   it("keeps the existing tiers where they were", () => {
-    expect({ DROP_OVERLAY: LAYERS.DROP_OVERLAY, TOUR: LAYERS.TOUR, MENU: LAYERS.MENU, MODAL: LAYERS.MODAL, PROMPT: LAYERS.PROMPT, TOOLTIP: LAYERS.TOOLTIP }).toEqual(
-      { DROP_OVERLAY: 40, TOUR: 45, MENU: 50, MODAL: 50, PROMPT: 60, TOOLTIP: 70 },
-    );
+    expect({
+      DROP_OVERLAY: LAYERS.DROP_OVERLAY,
+      TOUR: LAYERS.TOUR,
+      MENU: LAYERS.MENU,
+      MODAL: LAYERS.MODAL,
+      PROMPT: LAYERS.PROMPT,
+      TOOLTIP: LAYERS.TOOLTIP,
+    }).toEqual({ DROP_OVERLAY: 40, TOUR: 45, MENU: 50, MODAL: 50, PROMPT: 60, TOOLTIP: 70 });
   });
 
   it("orders the new tiers without crossing an existing one", () => {
@@ -253,11 +303,37 @@ describe("LAYERS", () => {
 describe("nothing the sheet defined before the vocabulary was lost", () => {
   /** Every `@utility` at the Wave 1 base (overhaul/wave-1 = 13127387). */
   const BASE_UTILITIES = [
-    "gp-btn", "gp-btn-primary", "gp-btn-danger", "gp-icon-btn", "gp-pill", "gp-card", "gp-scrim",
-    "gp-scroll-cue", "gp-scroll-cue-start", "gp-scroll-cue-end", "gp-scroll-cue-y", "gp-scroll-cue-top",
-    "gp-scroll-cue-bottom", "gp-scroll-cue-btn", "gp-menu", "gp-menu-item", "gp-separator", "gp-menu-sep",
-    "gp-section-edge", "gp-segmented", "gp-surface-title", "gp-notice", "gp-notice-error",
-    "gp-notice-warn", "gp-seg-btn", "gp-field", "gp-field-multi", "gp-chip", "gp-floor", "gp-select", "gp-keycap",
+    "gp-btn",
+    "gp-btn-primary",
+    "gp-btn-danger",
+    "gp-icon-btn",
+    "gp-pill",
+    "gp-card",
+    "gp-scrim",
+    "gp-scroll-cue",
+    "gp-scroll-cue-start",
+    "gp-scroll-cue-end",
+    "gp-scroll-cue-y",
+    "gp-scroll-cue-top",
+    "gp-scroll-cue-bottom",
+    "gp-scroll-cue-btn",
+    "gp-menu",
+    "gp-menu-item",
+    "gp-separator",
+    "gp-menu-sep",
+    "gp-section-edge",
+    "gp-segmented",
+    "gp-surface-title",
+    "gp-notice",
+    "gp-notice-error",
+    "gp-notice-warn",
+    "gp-seg-btn",
+    "gp-field",
+    "gp-field-multi",
+    "gp-chip",
+    "gp-floor",
+    "gp-select",
+    "gp-keycap",
   ];
 
   it.each(BASE_UTILITIES)("still defines @utility %s", (name) => {

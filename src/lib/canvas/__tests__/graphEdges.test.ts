@@ -8,10 +8,7 @@ import {
   isLongConnection,
 } from "../graphEdges";
 
-function row(
-  id: string,
-  connections: Array<{ to_row_offset: number }> = [],
-): VisualCommitRow {
+function row(id: string, connections: Array<{ to_row_offset: number }> = []): VisualCommitRow {
   return {
     id,
     parent_ids: [],
@@ -38,17 +35,9 @@ function row(
 describe("buildIncomingEdgeIndex", () => {
   it("inverts child-owned connections into per-target child lists", () => {
     // child at row 0 -> parent row 3 (offset 3); child row 1 -> parent 2.
-    const rows = [
-      row("a", [{ to_row_offset: 3 }]),
-      row("b", [{ to_row_offset: 1 }]),
-      row("c"),
-      row("d"),
-    ];
+    const rows = [row("a", [{ to_row_offset: 3 }]), row("b", [{ to_row_offset: 1 }]), row("c"), row("d")];
     const index = buildIncomingEdgeIndex(rows);
-    const list = (t: number) =>
-      Array.from(
-        index.children.subarray(index.starts[t], index.starts[t + 1]),
-      );
+    const list = (t: number) => Array.from(index.children.subarray(index.starts[t], index.starts[t + 1]));
     expect(list(2)).toEqual([1]);
     expect(list(3)).toEqual([0]);
     expect(list(0)).toEqual([]);
@@ -63,29 +52,20 @@ describe("buildIncomingEdgeIndex", () => {
 
   it("ignores hostile offsets: negative, self, and past-the-end targets", () => {
     const rows = [
-      row("a", [
-        { to_row_offset: -5 },
-        { to_row_offset: Number.NaN },
-        { to_row_offset: 99 },
-        { to_row_offset: 1 },
-      ]),
+      row("a", [{ to_row_offset: -5 }, { to_row_offset: Number.NaN }, { to_row_offset: 99 }, { to_row_offset: 1 }]),
       row("b"),
     ];
     const index = buildIncomingEdgeIndex(rows);
     // Only the offset-1 edge lands inside; NaN must not corrupt the CSR fill
     // by advancing a cursor without a counted slot.
-    const list = Array.from(
-      index.children.subarray(index.starts[1], index.starts[2]),
-    );
+    const list = Array.from(index.children.subarray(index.starts[1], index.starts[2]));
     expect(list).toEqual([0]);
   });
 
   it("preserves duplicate edges from repeated parents", () => {
     const rows = [row("a", [{ to_row_offset: 1 }, { to_row_offset: 1 }]), row("b")];
     const index = buildIncomingEdgeIndex(rows);
-    const list = Array.from(
-      index.children.subarray(index.starts[1], index.starts[2]),
-    );
+    const list = Array.from(index.children.subarray(index.starts[1], index.starts[2]));
     expect(list).toEqual([0, 0]);
   });
 });
@@ -143,10 +123,7 @@ describe("collectLongEdges", () => {
     color_index: 2,
     ...over,
   });
-  const rowsWith = (
-    connections: VisualCommitRow["connections"],
-    length = 200,
-  ): VisualCommitRow[] => {
+  const rowsWith = (connections: VisualCommitRow["connections"], length = 200): VisualCommitRow[] => {
     const rows = Array.from({ length }, (_, i) => row(`c${i}`));
     rows[3] = { ...rows[3], connections };
     return rows;
@@ -162,9 +139,7 @@ describe("collectLongEdges", () => {
       conn({ to_row_offset: 100, to_lane: Number.NaN }), // unusable geometry
     ]);
     const edges = collectLongEdges(rows, 60);
-    expect(edges).toEqual([
-      { child: 3, target: 103, fromLane: 0, toLane: 1, colorIndex: 2, isMerge: false },
-    ]);
+    expect(edges).toEqual([{ child: 3, target: 103, fromLane: 0, toLane: 1, colorIndex: 2, isMerge: false }]);
   });
 
   it("falls back to the row's own lane when from_lane is hostile", () => {

@@ -11,10 +11,7 @@ import { createHydrateFlight } from "./hydrateFlight";
  * session that opened and closed many repositories grew them without bound.
  * `forget` is what every close route calls.
  */
-export function createSessionBook(
-  sameRepo: (a: string, b: string) => boolean,
-  now: () => number = () => Date.now(),
-) {
+export function createSessionBook(sameRepo: (a: string, b: string) => boolean, now: () => number = () => Date.now()) {
   /**
    * Tab ids whose family is unknown because no resolve has succeeded for them
    * yet (restored untrusted, or unreachable at restore). A resolve that

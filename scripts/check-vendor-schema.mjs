@@ -18,14 +18,7 @@ import { fileURLToPath } from "node:url";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SCHEMA_RS = path.join(
-  REPO,
-  "src-tauri",
-  "vendored",
-  "devmap-store",
-  "src",
-  "schema.rs",
-);
+const SCHEMA_RS = path.join(REPO, "src-tauri", "vendored", "devmap-store", "src", "schema.rs");
 
 function usage() {
   return formatUsage({
@@ -64,7 +57,9 @@ export function readVendoredSchema() {
  */
 export function versionToken(line, label) {
   const found = new Set(
-    [...line.matchAll(new RegExp(String.raw`(?<![\w./\\~-])${label} (\d+)(?=$|[\s,;)])`, "gi"))].map((match) => Number(match[1])),
+    [...line.matchAll(new RegExp(String.raw`(?<![\w./\\~-])${label} (\d+)(?=$|[\s,;)])`, "gi"))].map((match) =>
+      Number(match[1]),
+    ),
   );
   return found.size === 1 ? [...found][0] : null;
 }
@@ -143,9 +138,7 @@ export function main(argv = process.argv.slice(2)) {
   }
   const allowMissing = argv.includes("--allow-missing-cli");
   const asJson = argv.includes("--json");
-  const unknown = argv.find(
-    (a) => a !== "--allow-missing-cli" && a !== "--json" && a !== "--help" && a !== "-h",
-  );
+  const unknown = argv.find((a) => a !== "--allow-missing-cli" && a !== "--json" && a !== "--help" && a !== "-h");
   if (unknown) {
     console.error(`FAIL: unknown option ${JSON.stringify(unknown)}\n`);
     console.error(usage());
@@ -187,9 +180,7 @@ export function main(argv = process.argv.slice(2)) {
   } else if (result.ok) {
     console.log(`OK: vendored schema ${vendored} matches CLI (${cli.versionLine})`);
   } else {
-    console.error(
-      `FAIL: vendored schema ${vendored} != CLI expected ${cli.expected} (${cli.versionLine})`,
-    );
+    console.error(`FAIL: vendored schema ${vendored} != CLI expected ${cli.expected} (${cli.versionLine})`);
     console.error("Re-vendor from DevCouncil: GITPULSE_DEVCOUNCIL_ROOT=… bun run vendor");
   }
   return result.ok ? 0 : 1;

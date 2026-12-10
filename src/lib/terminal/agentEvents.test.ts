@@ -194,7 +194,9 @@ describe("dispatchTouchedFile", () => {
     const seen: string[] = [];
     const stop = bus.subscribePanelEvents({ onTouchedFile: (p) => seen.push(`${p.repo_path}:${p.path}`) });
     expect(bus.dispatchTouchedFile({ id: "mavi:k", repo_path: "/r", path: "src/a.ts", artifact: false })).toBe(true);
-    expect(bus.dispatchTouchedFile({ id: "mavi:k", repo_path: "/r", path: "../etc/passwd", artifact: false })).toBe(false);
+    expect(bus.dispatchTouchedFile({ id: "mavi:k", repo_path: "/r", path: "../etc/passwd", artifact: false })).toBe(
+      false,
+    );
     expect(bus.dispatchTouchedFile({ id: "mavi:k", repo_path: "relative", path: "a", artifact: false })).toBe(false);
     stop();
     expect(seen).toEqual(["/r:src/a.ts"]);
@@ -206,7 +208,14 @@ describe("pendingChildSpawns boot listener", () => {
     resetPendingChildSpawnsForTests();
     const harness = makeHarness();
     const stop = await installChildSpawnListener(harness.listenFn);
-    const base = { parent_session_id: "p1", repo_path: "/repo/s", cwd: "/repo/s", shell: "/bin/zsh", launcher: "shell", split: true };
+    const base = {
+      parent_session_id: "p1",
+      repo_path: "/repo/s",
+      cwd: "/repo/s",
+      shell: "/bin/zsh",
+      launcher: "shell",
+      split: true,
+    };
     harness.emit("terminal-child-spawned", { ...base, id: "s1", split_grid_seq: 3 });
     harness.emit("terminal-child-spawned", { ...base, id: "s2", split_grid_seq: -1 });
     harness.emit("terminal-child-spawned", { ...base, id: "s3", split_grid_seq: "4" });

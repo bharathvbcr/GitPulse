@@ -51,12 +51,8 @@ export function isForkPr(pr: { is_cross_repository?: boolean }): boolean {
 /** Every revision a batch should carry for these pull requests, deduplicated.
  *  Fork heads are skipped: asking about `origin/<their branch>` would answer
  *  for an unrelated branch of ours. */
-export function prRevisions(
-  prs: readonly { head_ref: string; is_cross_repository?: boolean }[],
-): string[] {
-  return [
-    ...new Set(prs.filter((pr) => !isForkPr(pr)).flatMap((pr) => prRevisionCandidates(pr.head_ref))),
-  ];
+export function prRevisions(prs: readonly { head_ref: string; is_cross_repository?: boolean }[]): string[] {
+  return [...new Set(prs.filter((pr) => !isForkPr(pr)).flatMap((pr) => prRevisionCandidates(pr.head_ref)))];
 }
 
 /**

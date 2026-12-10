@@ -4,7 +4,21 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, harnessQuery, nativeRunnerBinary, nativeRunnerEnv, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
+import {
+  BROWSER_HARNESSES,
+  DEFAULT_DEADLINE_SECONDS,
+  HARNESS_DEADLINE_SECONDS,
+  chromeBinary,
+  engineDisplayName,
+  harnessDeadlineSeconds,
+  harnessQuery,
+  nativeRunnerBinary,
+  nativeRunnerEnv,
+  readBrowserVerdict,
+  resolveEngine,
+  verdictRowFloor,
+  waitForProcessClose,
+} from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
@@ -15,27 +29,39 @@ describe("browser regression gate", () => {
     expect(harnessQuery("webview", {}, "linux")).toBe("");
     expect(harnessQuery("webview", software, "win32")).toBe("");
     expect(harnessQuery("chrome", software, "linux")).toBe("");
-    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "only=stress" }, "linux")).toBe("&only=stress&render=software");
+    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "only=stress" }, "linux")).toBe(
+      "&only=stress&render=software",
+    );
     expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "theme=light" }, "darwin")).toBe("&theme=light");
     // A caller's own render value never reaches the page: only the gate's detection does.
-    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "render=software&theme=light" }, "linux")).toBe("&theme=light");
-    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "render=gpu" }, "linux")).toBe("&render=software");
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "render=software&theme=light" }, "linux")).toBe(
+      "&theme=light",
+    );
+    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "render=gpu" }, "linux")).toBe(
+      "&render=software",
+    );
     expect(harnessQuery("webview", { GITPULSE_HARNESS_QUERY: "only=stress&render" }, "linux")).toBe("&only=stress");
     // Percent-encoded keys decode to `render` on the page, so they are dropped too.
-    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "%72ender=software&theme=light" }, "linux")).toBe("&theme=light");
-    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "%72ender=gpu" }, "linux")).toBe("&render=software");
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "%72ender=software&theme=light" }, "linux")).toBe(
+      "&theme=light",
+    );
+    expect(harnessQuery("webview", { ...software, GITPULSE_HARNESS_QUERY: "%72ender=gpu" }, "linux")).toBe(
+      "&render=software",
+    );
     // The URL parser strips tabs and newlines, so a key split by one is still `render` on the page.
-    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "ren\tder=software&theme=li\nght" }, "linux")).toBe("&theme=light");
+    expect(harnessQuery("chrome", { GITPULSE_HARNESS_QUERY: "ren\tder=software&theme=li\nght" }, "linux")).toBe(
+      "&theme=light",
+    );
   });
 
   it("keeps the native WebKit entrypoint aligned with every supported harness", () => {
     const native = readFileSync(new URL("./webkit-regressions.swift", import.meta.url), "utf8");
-    const paths = [...native.matchAll(/"\/harness\/([^"/]+)\.html"/g)].map(match => match[1]);
+    const paths = [...native.matchAll(/"\/harness\/([^"/]+)\.html"/g)].map((match) => match[1]);
     expect(paths.sort()).toEqual([...BROWSER_HARNESSES].sort());
   });
   it("keeps the cross-platform Rust tao/wry runner aligned with every supported harness", () => {
     const runner = readFileSync(new URL("../src-tauri/examples/webview_regressions.rs", import.meta.url), "utf8");
-    const paths = [...runner.matchAll(/"\/harness\/([^"/]+)\.html"/g)].map(match => match[1]);
+    const paths = [...runner.matchAll(/"\/harness\/([^"/]+)\.html"/g)].map((match) => match[1]);
     expect(paths.sort()).toEqual([...BROWSER_HARNESSES].sort());
     expect(runner).toContain("http://127.0.0.1:");
     expect(runner).toContain("1.0..=600.0");
@@ -59,18 +85,27 @@ describe("browser regression gate", () => {
     expect(engineDisplayName("webkit", "darwin")).toBe("WebKit");
     expect(engineDisplayName("chrome", "linux")).toBe("Chrome");
 
-    expect(nativeRunnerBinary("linux", {}, "/repo")).toBe(path.join("/repo", "src-tauri", "target", "debug", "examples", "webview_regressions"));
-    expect(nativeRunnerBinary("win32", {}, "/repo")).toBe(path.join("/repo", "src-tauri", "target", "debug", "examples", "webview_regressions.exe"));
-    expect(nativeRunnerBinary("linux", { CARGO_TARGET_DIR: "/custom-target" }, "/repo")).toBe(path.resolve("/custom-target", "debug", "examples", "webview_regressions"));
-    expect(nativeRunnerBinary("linux", { GITPULSE_WEBVIEW_RUNNER_BIN: "/opt/bin/runner" }, "/repo")).toBe(path.resolve("/opt/bin/runner"));
+    expect(nativeRunnerBinary("linux", {}, "/repo")).toBe(
+      path.join("/repo", "src-tauri", "target", "debug", "examples", "webview_regressions"),
+    );
+    expect(nativeRunnerBinary("win32", {}, "/repo")).toBe(
+      path.join("/repo", "src-tauri", "target", "debug", "examples", "webview_regressions.exe"),
+    );
+    expect(nativeRunnerBinary("linux", { CARGO_TARGET_DIR: "/custom-target" }, "/repo")).toBe(
+      path.resolve("/custom-target", "debug", "examples", "webview_regressions"),
+    );
+    expect(nativeRunnerBinary("linux", { GITPULSE_WEBVIEW_RUNNER_BIN: "/opt/bin/runner" }, "/repo")).toBe(
+      path.resolve("/opt/bin/runner"),
+    );
   });
   it("gives a long page its own deadline and keeps the minute for every other page", () => {
     expect(harnessDeadlineSeconds("tasks")).toBe(360);
     expect(harnessDeadlineSeconds("health")).toBe(120);
-    for (const harness of BROWSER_HARNESSES.filter(name => !(name in HARNESS_DEADLINE_SECONDS))) expect(harnessDeadlineSeconds(harness)).toBe(DEFAULT_DEADLINE_SECONDS);
+    for (const harness of BROWSER_HARNESSES.filter((name) => !(name in HARNESS_DEADLINE_SECONDS)))
+      expect(harnessDeadlineSeconds(harness)).toBe(DEFAULT_DEADLINE_SECONDS);
     expect(DEFAULT_DEADLINE_SECONDS).toBe(60);
     // Every override names a real page, and the WebKit runner is told the number.
-    expect(Object.keys(HARNESS_DEADLINE_SECONDS).every(name => BROWSER_HARNESSES.includes(name))).toBe(true);
+    expect(Object.keys(HARNESS_DEADLINE_SECONDS).every((name) => BROWSER_HARNESSES.includes(name))).toBe(true);
     const runner = readFileSync(new URL("./browser-regressions.mjs", import.meta.url), "utf8");
     expect(runner).toContain("url, String(seconds + 5)");
     const native = readFileSync(new URL("./webkit-regressions.swift", import.meta.url), "utf8");
@@ -103,7 +138,11 @@ describe("browser regression gate", () => {
       expect(Date.now() - t0).toBeLessThan(budget);
     } finally {
       if (grandchildPid > 1) {
-        try { process.kill(grandchildPid, "SIGKILL"); } catch { /* already gone */ }
+        try {
+          process.kill(grandchildPid, "SIGKILL");
+        } catch {
+          /* already gone */
+        }
       }
     }
   });
@@ -127,13 +166,17 @@ describe("browser regression gate", () => {
     expect(verdictRowFloor("")).toBe(24);
     expect(verdictRowFloor(undefined)).toBe(24);
     expect(verdictRowFloor("onlyx=1")).toBe(24);
-    expect(readBrowserVerdict(html(rows), verdictRowFloor("only=warm"))).toBe("13/13 browser regressions passed (filtered run, not the gate)");
+    expect(readBrowserVerdict(html(rows), verdictRowFloor("only=warm"))).toBe(
+      "13/13 browser regressions passed (filtered run, not the gate)",
+    );
     // A filter never excuses an empty or failing verdict.
     expect(() => readBrowserVerdict(html([]), verdictRowFloor("only=warm"))).toThrow();
     expect(() => readBrowserVerdict(html([...rows, { pass: false }]), verdictRowFloor("only=warm"))).toThrow();
   });
   it("accepts the completed real-browser assertion set", () => {
-    expect(readBrowserVerdict(html(Array.from({ length: 24 }, () => ({ pass: true }))))).toBe("24/24 browser regressions passed");
+    expect(readBrowserVerdict(html(Array.from({ length: 24 }, () => ({ pass: true }))))).toBe(
+      "24/24 browser regressions passed",
+    );
   });
 });
 
@@ -151,10 +194,12 @@ describe("failure reporting a CI reader can see", () => {
 
   it("says why a browser runner exited before its verdict, not just its exit code", async () => {
     const { browserExitMessage } = await import("./browser-regressions.mjs");
-    expect(browserExitMessage("WebKit", 3, "This Mac has Reduce Motion on, so ...\n"))
-      .toBe("WebKit exited before the verdict (3): This Mac has Reduce Motion on, so ...");
-    expect(browserExitMessage("WebKitGTK", null, "", "SIGSEGV"))
-      .toBe("WebKitGTK exited before the verdict (signal SIGSEGV)");
+    expect(browserExitMessage("WebKit", 3, "This Mac has Reduce Motion on, so ...\n")).toBe(
+      "WebKit exited before the verdict (3): This Mac has Reduce Motion on, so ...",
+    );
+    expect(browserExitMessage("WebKitGTK", null, "", "SIGSEGV")).toBe(
+      "WebKitGTK exited before the verdict (signal SIGSEGV)",
+    );
     expect(browserExitMessage("Chrome", 1, "  \n")).toBe("Chrome exited before the verdict (1)");
   });
 
@@ -206,15 +251,25 @@ describe("failure reporting a CI reader can see", () => {
   // and the tests of that refusal run in CI.
   it("runs the Linux webview in the locale the checks are written for and refuses a host without it", () => {
     const linux = nativeRunnerEnv("/profile", { LANG: "C.UTF-8", LC_ALL: "C", PATH: "/usr/bin" }, "linux");
-    expect(linux).toEqual({ LANG: "en_US.UTF-8", LC_ALL: "en_US.UTF-8", PATH: "/usr/bin", GITPULSE_WEBVIEW_PROFILE: "/profile" });
+    expect(linux).toEqual({
+      LANG: "en_US.UTF-8",
+      LC_ALL: "en_US.UTF-8",
+      PATH: "/usr/bin",
+      GITPULSE_WEBVIEW_PROFILE: "/profile",
+    });
     // WebView2 takes its locale from Windows, so the caller's variables pass through.
-    expect(nativeRunnerEnv("/profile", { LANG: "de_DE.UTF-8" }, "win32")).toEqual({ LANG: "de_DE.UTF-8", GITPULSE_WEBVIEW_PROFILE: "/profile" });
+    expect(nativeRunnerEnv("/profile", { LANG: "de_DE.UTF-8" }, "win32")).toEqual({
+      LANG: "de_DE.UTF-8",
+      GITPULSE_WEBVIEW_PROFILE: "/profile",
+    });
     const here = path.dirname(fileURLToPath(import.meta.url));
     const gate = readFileSync(path.join(here, "browser-regressions.mjs"), "utf8");
     expect(gate).toContain('env: nativeRunnerEnv(path.join(profile, "webview-profile"))');
     const runner = readFileSync(path.join(here, "..", "src-tauri", "examples", "webview_regressions.rs"), "utf8");
     expect(runner).toContain("locale: new Intl.NumberFormat().resolvedOptions().locale");
-    expect(runner).toContain("Some(locale) if writes_english(locale) => grouping_refusal(&value, locale, engine, probe)");
+    expect(runner).toContain(
+      "Some(locale) if writes_english(locale) => grouping_refusal(&value, locale, engine, probe)",
+    );
     expect(runner).toContain("reported its host without a locale");
     // An English tag is not enough (en-IN groups in lakhs): the page writes a number and the runner reads it.
     expect(runner).toContain("grouped: new Intl.NumberFormat().format(1234567.5)");
@@ -247,10 +302,25 @@ describe("failure reporting a CI reader can see", () => {
     expect(recorder.indexOf("addEventListener")).toBeLessThan(recorder.indexOf("pillSearch.focus()"));
     // The dismissal came at a different step on different runs (the search, then Shift+Enter), so the
     // recorder spans all of G5b and the Shift+Enter failure reads it too.
-    const launch = page.slice(page.indexOf("G5b: expected claude launch on Shift+Enter") - 400, page.indexOf("G5b: expected claude launch on Shift+Enter"));
+    const launch = page.slice(
+      page.indexOf("G5b: expected claude launch on Shift+Enter") - 400,
+      page.indexOf("G5b: expected claude launch on Shift+Enter"),
+    );
     expect(launch).toContain("events: pillEvents");
     expect(page.indexOf('markPill("before Shift+Enter")')).toBeGreaterThan(at);
-    for (const field of ["menuShown", "menusInDom", "menuConnected", "liveMenuIsCapturedMenu", "searchConnected", "searchValue", "liveSearchValue", "cards", "liveCards", "hasFocus", "events"]) {
+    for (const field of [
+      "menuShown",
+      "menusInDom",
+      "menuConnected",
+      "liveMenuIsCapturedMenu",
+      "searchConnected",
+      "searchValue",
+      "liveSearchValue",
+      "cards",
+      "liveCards",
+      "hasFocus",
+      "events",
+    ]) {
       expect(state).toContain(field);
     }
   });
@@ -266,7 +336,10 @@ describe("failure reporting a CI reader can see", () => {
     expect(runner.indexOf("makeKeyAndOrderFront")).toBeGreaterThan(gate);
     expect(runner.slice(0, gate)).not.toMatch(/activate\(|makeKey/);
     const ci = readFileSync(path.join(here, "..", ".github", "workflows", "ci.yml"), "utf8");
-    const step = ci.slice(ci.indexOf("name: Native Renderer Regressions (WKWebView)"), ci.indexOf("run: bun run test:webkit:all"));
+    const step = ci.slice(
+      ci.indexOf("name: Native Renderer Regressions (WKWebView)"),
+      ci.indexOf("run: bun run test:webkit:all"),
+    );
     expect(step).toContain('GITPULSE_WEBKIT_TAKE_FOCUS: "1"');
   });
 
@@ -294,8 +367,12 @@ describe("the watchdog only ever signals the Chrome it launched", () => {
   it("refuses a recycled pid: gone, not a group leader, or not this run's Chrome", async () => {
     const { chromeVictim } = await import("./browser-regressions.mjs");
     expect(chromeVictim(4242, profile, "darwin", 7, () => null)).toBeNull();
-    expect(chromeVictim(4242, profile, "darwin", 7, () => ({ pgid: 900, command: `Chrome --user-data-dir=${profile}` }))).toBeNull();
-    expect(chromeVictim(4242, profile, "darwin", 7, () => ({ pgid: 4242, command: "/usr/bin/vim notes.txt" }))).toBeNull();
+    expect(
+      chromeVictim(4242, profile, "darwin", 7, () => ({ pgid: 900, command: `Chrome --user-data-dir=${profile}` })),
+    ).toBeNull();
+    expect(
+      chromeVictim(4242, profile, "darwin", 7, () => ({ pgid: 4242, command: "/usr/bin/vim notes.txt" })),
+    ).toBeNull();
     expect(chromeVictim(4242, "", "darwin", 7, own)).toBeNull();
   });
 });
@@ -303,36 +380,55 @@ describe("the watchdog only ever signals the Chrome it launched", () => {
 describe("a browser cannot outlive its runner", () => {
   const chrome = chromeBinary();
   // Reported as skipped where there is no Chrome, never as passed.
-  it.skipIf(!existsSync(chrome))("Chrome exits when the runner is killed before its cleanup can run", async () => {
-    const profile = mkdtempSync(path.join(tmpdir(), "gitpulse-browser-orphan-"));
-    const runner = fileURLToPath(new URL("./browser-regressions.mjs", import.meta.url));
-    // A stand-in runner: launches Chrome exactly as a harness run does, then
-    // is SIGKILLed, so no `finally`, handler or `exit` hook can run.
-    const parent = spawn(process.execPath, ["--input-type=module", "-e", `
+  it.skipIf(!existsSync(chrome))(
+    "Chrome exits when the runner is killed before its cleanup can run",
+    async () => {
+      const profile = mkdtempSync(path.join(tmpdir(), "gitpulse-browser-orphan-"));
+      const runner = fileURLToPath(new URL("./browser-regressions.mjs", import.meta.url));
+      // A stand-in runner: launches Chrome exactly as a harness run does, then
+      // is SIGKILLed, so no `finally`, handler or `exit` hook can run.
+      const parent = spawn(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
       const { startChrome } = await import(${JSON.stringify(pathToFileURL(runner).href)});
       const child = startChrome(${JSON.stringify(chrome)}, ${JSON.stringify(profile)}, "about:blank");
       console.log(String(child.pid));
       setInterval(() => {}, 1000);
-    `], { stdio: ["ignore", "pipe", "inherit"] });
-    let pid = 0;
-    const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
-    try {
-      pid = await new Promise<number>((resolve, reject) => {
-        parent.stdout.once("data", (d: Buffer) => resolve(Number(String(d).trim())));
-        parent.once("exit", code => reject(new Error(`stand-in runner exited (${code})`)));
-      });
-      expect(pid).toBeGreaterThan(0);
-      // Chrome is up before the runner dies.
-      await new Promise(r => setTimeout(r, 1500));
-      expect(alive()).toBe(true);
-      parent.kill("SIGKILL");
-      const deadline = Date.now() + 10_000;
-      while (alive() && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
-      expect(alive(), `Chrome ${pid} outlived its killed runner`).toBe(false);
-    } finally {
-      if (pid && alive()) process.kill(pid, "SIGKILL");
-      parent.kill("SIGKILL");
-      rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
-    }
-  }, 30_000);
+    `,
+        ],
+        { stdio: ["ignore", "pipe", "inherit"] },
+      );
+      let pid = 0;
+      const alive = () => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      try {
+        pid = await new Promise<number>((resolve, reject) => {
+          parent.stdout.once("data", (d: Buffer) => resolve(Number(String(d).trim())));
+          parent.once("exit", (code) => reject(new Error(`stand-in runner exited (${code})`)));
+        });
+        expect(pid).toBeGreaterThan(0);
+        // Chrome is up before the runner dies.
+        await new Promise((r) => setTimeout(r, 1500));
+        expect(alive()).toBe(true);
+        parent.kill("SIGKILL");
+        const deadline = Date.now() + 10_000;
+        while (alive() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+        expect(alive(), `Chrome ${pid} outlived its killed runner`).toBe(false);
+      } finally {
+        if (pid && alive()) process.kill(pid, "SIGKILL");
+        parent.kill("SIGKILL");
+        rmSync(profile, { recursive: true, force: true, maxRetries: 3 });
+      }
+    },
+    30_000,
+  );
 });

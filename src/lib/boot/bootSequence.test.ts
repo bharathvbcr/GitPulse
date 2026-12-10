@@ -171,12 +171,7 @@ describe("runBootSequence", () => {
     await expect(runBootSequence(h.deps, [], {} as never)).resolves.toBeUndefined();
     // pending-open succeeded (it queued the intent); the other four
     // pre-listener steps each failed without stopping boot.
-    expect(h.errors.map((e) => e.step)).toEqual([
-      "native-shell",
-      "workspace-restore",
-      "open-pending",
-      "recent-menu",
-    ]);
+    expect(h.errors.map((e) => e.step)).toEqual(["native-shell", "workspace-restore", "open-pending", "recent-menu"]);
     expect(h.log).not.toContain("open-repo:/repos/external");
     expect(h.log).toContain("listen-repo-changed");
     expect(h.log).toContain("handle-repo-changed:/repos/watched");

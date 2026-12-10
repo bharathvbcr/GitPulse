@@ -1,11 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  decodeQuotedGitPath,
-  gitHeaderSides,
-  parseHeaderPath,
-  stripSidePrefix,
-  unquoteGitPath,
-} from "./gitPaths";
+import { decodeQuotedGitPath, gitHeaderSides, parseHeaderPath, stripSidePrefix, unquoteGitPath } from "./gitPaths";
 
 /**
  * This parser decides which file a hunk belongs to, and three modules used to
@@ -143,10 +137,7 @@ describe("gitHeaderSides", () => {
   it("prefers the split whose two sides name the same file", () => {
     // Git does not quote a path merely for containing spaces, so this line
     // has three ` b/`-shaped splits and one right answer.
-    expect(gitHeaderSides("diff --git a/foo b/bar.txt b/foo b/bar.txt")).toEqual([
-      "foo b/bar.txt",
-      "foo b/bar.txt",
-    ]);
+    expect(gitHeaderSides("diff --git a/foo b/bar.txt b/foo b/bar.txt")).toEqual(["foo b/bar.txt", "foo b/bar.txt"]);
   });
 
   it("falls back to the first split for a rename, which git repeats below", () => {
@@ -154,24 +145,15 @@ describe("gitHeaderSides", () => {
   });
 
   it("handles a quoted left side with a bare right side", () => {
-    expect(gitHeaderSides('diff --git "a/sp ace/\\303\\251.ts" b/plain.ts')).toEqual([
-      "sp ace/é.ts",
-      "plain.ts",
-    ]);
+    expect(gitHeaderSides('diff --git "a/sp ace/\\303\\251.ts" b/plain.ts')).toEqual(["sp ace/é.ts", "plain.ts"]);
   });
 
   it("handles a bare left side with a quoted right side", () => {
-    expect(gitHeaderSides('diff --git a/plain.ts "b/sp ace/\\303\\251.ts"')).toEqual([
-      "plain.ts",
-      "sp ace/é.ts",
-    ]);
+    expect(gitHeaderSides('diff --git a/plain.ts "b/sp ace/\\303\\251.ts"')).toEqual(["plain.ts", "sp ace/é.ts"]);
   });
 
   it("handles both sides quoted", () => {
-    expect(gitHeaderSides('diff --git "a/\\303\\251.ts" "b/\\303\\251.ts"')).toEqual([
-      "é.ts",
-      "é.ts",
-    ]);
+    expect(gitHeaderSides('diff --git "a/\\303\\251.ts" "b/\\303\\251.ts"')).toEqual(["é.ts", "é.ts"]);
   });
 
   it("survives a quoted side whose closing quote never arrives", () => {

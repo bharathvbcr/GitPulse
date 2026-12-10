@@ -11,7 +11,7 @@ describe("changedPaths", () => {
         line({ type: "user", tool_use_result: { filePath: "/elsewhere/b.ts" } }),
         line({ type: "assistant", message: { content: [] } }),
         line({ type: "mavi_turn_files", turn: 1, moved: [{ path: "package-lock.json", code: " M" }] }),
-        { line: "not json \"tool_use_result\" \"filePath\"" },
+        { line: 'not json "tool_use_result" "filePath"' },
       ]),
     ).toEqual(["src/a.ts", "package-lock.json"]);
   });

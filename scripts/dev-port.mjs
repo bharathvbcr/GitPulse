@@ -55,19 +55,13 @@ export function parseOptionalPort(raw) {
   if (raw == null || raw === "") return null;
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0 || n > 65535) {
-    throw new Error(
-      `GITPULSE_DEV_PORT must be an integer 1-65535, got ${JSON.stringify(raw)}`,
-    );
+    throw new Error(`GITPULSE_DEV_PORT must be an integer 1-65535, got ${JSON.stringify(raw)}`);
   }
   return n;
 }
 
 export function isTauriHookEnv(env = process.env) {
-  return (
-    env.TAURI_ENV_PLATFORM != null ||
-    env.TAURI_ENV_DEBUG != null ||
-    env.TAURI_ENV_ARCH != null
-  );
+  return env.TAURI_ENV_PLATFORM != null || env.TAURI_ENV_DEBUG != null || env.TAURI_ENV_ARCH != null;
 }
 
 /**
@@ -81,10 +75,7 @@ export function isDevServerCommand(command) {
   // repo-local cwd, non-self pid, and an age check before any signal.
   if (!command) return false;
   const normalized = command.replace(/\\/g, "/").toLowerCase();
-  return (
-    /(?:^|[/\s"'=])vite(?:\.js)?(?:\s|$)/.test(normalized) ||
-    normalized.includes("/vite/")
-  );
+  return /(?:^|[/\s"'=])vite(?:\.js)?(?:\s|$)/.test(normalized) || normalized.includes("/vite/");
 }
 
 /**
@@ -143,10 +134,7 @@ export function isReclaimCandidate(listener) {
   if (!isDevServerCommand(listener.command ?? "")) return false;
   const command = listener.command ?? "";
   const repoRoot = path.resolve(listener.repoRoot);
-  return (
-    isInsideRepo(listener.cwd, repoRoot) ||
-    command.replace(/\\/g, "/").includes(repoRoot.replace(/\\/g, "/"))
-  );
+  return isInsideRepo(listener.cwd, repoRoot) || command.replace(/\\/g, "/").includes(repoRoot.replace(/\\/g, "/"));
 }
 
 /**
@@ -342,8 +330,7 @@ export function tryListen(port, host, diagnostics = []) {
      * @param {Error} err
      */
     const failWith = (err) => {
-      const code =
-        /** @type {NodeJS.ErrnoException} */ (err).code ?? String(err);
+      const code = /** @type {NodeJS.ErrnoException} */ (err).code ?? String(err);
       if (code !== "EADDRINUSE") {
         diagnostics.push(`${host ?? "*"}:${port} ${code}`);
       }
@@ -395,10 +382,7 @@ export async function isPortFree(port, diagnostics = []) {
  * @param {string[]} diagnostics
  */
 export function lacksIpv6Loopback(diagnostics) {
-  return (
-    diagnostics.length > 0 &&
-    diagnostics.every((line) => / (EAFNOSUPPORT|EADDRNOTAVAIL)$/.test(line))
-  );
+  return diagnostics.length > 0 && diagnostics.every((line) => / (EAFNOSUPPORT|EADDRNOTAVAIL)$/.test(line));
 }
 
 /**
@@ -406,16 +390,8 @@ export function lacksIpv6Loopback(diagnostics) {
  * @param {number} to
  */
 export async function findFreePort(from, to) {
-  if (
-    !Number.isInteger(from) ||
-    !Number.isInteger(to) ||
-    from <= 0 ||
-    to > 65535 ||
-    from > to
-  ) {
-    throw new Error(
-      `invalid port range: from ${from} to ${to} (need 1-65535 with from <= to)`,
-    );
+  if (!Number.isInteger(from) || !Number.isInteger(to) || from <= 0 || to > 65535 || from > to) {
+    throw new Error(`invalid port range: from ${from} to ${to} (need 1-65535 with from <= to)`);
   }
   /** @type {string[]} */
   const diagnostics = [];
@@ -484,8 +460,7 @@ export async function resolveDevPort(options = {}) {
   const repoRoot = options.repoRoot ?? defaultRepoRoot();
   const io = options.io ?? createDefaultIo();
   const range = options.range ?? DEV_PORT_RANGE;
-  const allowAutoport =
-    options.allowAutoport ?? (preset == null && !isTauriHookEnv(env));
+  const allowAutoport = options.allowAutoport ?? (preset == null && !isTauriHookEnv(env));
   const reclaimAll = parseReclaimEnv(env);
 
   const listeners = await describeListeners(target, io);
@@ -496,9 +471,7 @@ export async function resolveDevPort(options = {}) {
     // reclaim candidate (repo-local Vite, not ourselves).
     const base = { ...listener, repoRoot, selfPids, reclaimAll };
     if (!isReclaimCandidate(base)) continue;
-    const startedAgoMs = reclaimAll
-      ? Number.POSITIVE_INFINITY
-      : await io.processElapsedMs(listener.pid);
+    const startedAgoMs = reclaimAll ? Number.POSITIVE_INFINITY : await io.processElapsedMs(listener.pid);
     if (shouldReclaimListener({ ...base, startedAgoMs })) {
       reclaimable.push(listener);
     }
@@ -576,9 +549,7 @@ async function describeListeners(port, io) {
 function formatBlockers(port, blockers, diagnostics = []) {
   const lines = [`Port ${port} is already in use.`];
   for (const blocker of blockers) {
-    const detail = blocker.command
-      ? summarizeCommand(blocker.command)
-      : blocker.cwd ?? "unknown process";
+    const detail = blocker.command ? summarizeCommand(blocker.command) : (blocker.cwd ?? "unknown process");
     lines.push(`  pid ${blocker.pid}: ${detail}`);
   }
   if (blockers.length === 0) {
@@ -614,12 +585,7 @@ async function listListeners(port) {
     }
   }
   try {
-    const { stdout } = await execFileAsync("lsof", [
-      "-nP",
-      `-iTCP:${port}`,
-      "-sTCP:LISTEN",
-      "-t",
-    ]);
+    const { stdout } = await execFileAsync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"]);
     return parseLsofPids(stdout).map((pid) => ({ pid }));
   } catch (err) {
     if (/** @type {NodeJS.ErrnoException} */ (err).code === "ENOENT") return [];
@@ -663,14 +629,7 @@ async function processCwd(pid) {
   }
   if (process.platform === "win32") return undefined;
   try {
-    const { stdout } = await execFileAsync("lsof", [
-      "-a",
-      "-p",
-      String(pid),
-      "-d",
-      "cwd",
-      "-Fn",
-    ]);
+    const { stdout } = await execFileAsync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"]);
     const line = stdout.split(/\r?\n/).find((entry) => entry.startsWith("n"));
     return line ? line.slice(1) : undefined;
   } catch {
@@ -688,12 +647,7 @@ async function processCwd(pid) {
 async function processElapsedMs(pid) {
   if (process.platform === "win32") return null;
   try {
-    const { stdout } = await execFileAsync("ps", [
-      "-o",
-      "etime=",
-      "-p",
-      String(pid),
-    ]);
+    const { stdout } = await execFileAsync("ps", ["-o", "etime=", "-p", String(pid)]);
     return parseEtimeToMs(stdout.trim());
   } catch {
     return null;

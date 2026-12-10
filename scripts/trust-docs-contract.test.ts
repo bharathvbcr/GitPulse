@@ -60,7 +60,13 @@ describe("who can grant trust", () => {
   });
 
   it("no text calls trust desktop-only: the headless build has `waylode-mcp trust`", () => {
-    for (const file of [...PUBLIC_DOCS, "AGENTS.md", "CLAUDE.md", "scripts/cloud/setup.sh", "scripts/cloud/session-start.sh"]) {
+    for (const file of [
+      ...PUBLIC_DOCS,
+      "AGENTS.md",
+      "CLAUDE.md",
+      "scripts/cloud/setup.sh",
+      "scripts/cloud/session-start.sh",
+    ]) {
       const text = read(file);
       expect(text, file).not.toMatch(/desktop-only[^.|\n]{0,60}trust/i);
       expect(text, file).not.toMatch(/desktop-only authority/i);
@@ -72,7 +78,8 @@ describe("who can grant trust", () => {
 
   it("AGENTS.md and CLAUDE.md carry the same trust sentence and name every way in", () => {
     // Not whole-file equality: either file may carry unrelated edits of its own.
-    const sentence = (text: string) => /`waylode-mcp` refuses a repository[\s\S]*?Never run `waylode-mcp trust` yourself\./.exec(text)?.[0];
+    const sentence = (text: string) =>
+      /`waylode-mcp` refuses a repository[\s\S]*?Never run `waylode-mcp trust` yourself\./.exec(text)?.[0];
     const agents = read("AGENTS.md");
     expect(sentence(agents), "AGENTS.md trust sentence").toBeDefined();
     expect(sentence(read("CLAUDE.md"))).toBe(sentence(agents));
@@ -210,7 +217,9 @@ describe("cloud and SSH text", () => {
 
   it("documents the headless host path, marked manual and unpublished", () => {
     expect(cloud).toMatch(/Headless host \(build from source, unpublished\)/);
-    expect(cloud).toMatch(/--no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd/);
+    expect(cloud).toMatch(
+      /--no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd/,
+    );
     expect(cloud).toMatch(/waylode-mcp trust/);
     expect(cloud).toMatch(/GITPULSE_SESSION_BOOTSTRAP=1/);
   });
@@ -218,9 +227,9 @@ describe("cloud and SSH text", () => {
   it("the documented build line names every Cargo.toml bin that does not require the gui feature", () => {
     // The document lists the four binaries that do not require the `gui` feature.
     const manifest = read("src-tauri/Cargo.toml");
-    const gated = [...manifest.matchAll(/\[\[bin\]\]\s*name = "([^"]+)"(?:(?!\[\[bin\]\])[\s\S])*?required-features = \["gui"\]/g)].map(
-      (match) => match[1],
-    );
+    const gated = [
+      ...manifest.matchAll(/\[\[bin\]\]\s*name = "([^"]+)"(?:(?!\[\[bin\]\])[\s\S])*?required-features = \["gui"\]/g),
+    ].map((match) => match[1]);
     const bins = [...manifest.matchAll(/\[\[bin\]\]\s*name = "([^"]+)"/g)].map((match) => match[1]);
     for (const bin of bins.filter((name) => !gated.includes(name))) expect(cloud, bin).toContain(`--bin ${bin}`);
   });
@@ -229,13 +238,16 @@ describe("cloud and SSH text", () => {
 describe("specification 004", () => {
   const tasks = raw("specs/004-remote-agents-and-session-posture/tasks.md");
   const research = read("specs/004-remote-agents-and-session-posture/research.md");
-  const line = (id: string) => tasks.split("\n").find((l) => l.startsWith(`- [ ] [${id}]`) || l.startsWith(`- [x] [${id}]`)) ?? "";
+  const line = (id: string) =>
+    tasks.split("\n").find((l) => l.startsWith(`- [ ] [${id}]`) || l.startsWith(`- [x] [${id}]`)) ?? "";
 
   it("the tasks the integration landed are ticked and say they are on main", () => {
     for (const id of ["T-25", "T-26", "T-49", "T-52", "T-53", "T-56", "T-57"]) {
       expect(line(id), id).toMatch(/^- \[x\]/);
       expect(line(id), id).toMatch(/on `main` via 5fbfccf65/);
-      expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|fix\/l\d|\(base:|lane `remote|remote\/p\d/);
+      expect(line(id), id).not.toMatch(
+        /not on `main`|not merged|integrate\/remote-1129|cce033718|fix\/l\d|\(base:|lane `remote|remote\/p\d/,
+      );
     }
     expect(line("T-25")).toContain("waylode-ptyd");
     // T-55 is held by the owner; landing the integration does not deliver it.
@@ -261,8 +273,23 @@ describe("specification 004", () => {
   // The audited set (2026-11-30, every T-01..T-58 checked against main). Ticking another
   // task means adding it here with the evidence, so a tick cannot slip in unaudited.
   const onMain = [
-    "T-01", "T-02", "T-03", "T-04", "T-05", "T-06", "T-21", "T-25", "T-26", "T-30", "T-36", "T-41",
-    "T-49", "T-52", "T-53", "T-56", "T-57",
+    "T-01",
+    "T-02",
+    "T-03",
+    "T-04",
+    "T-05",
+    "T-06",
+    "T-21",
+    "T-25",
+    "T-26",
+    "T-30",
+    "T-36",
+    "T-41",
+    "T-49",
+    "T-52",
+    "T-53",
+    "T-56",
+    "T-57",
   ];
 
   it("exactly the audited tasks are ticked, each with a sha and no lane-branch wording", () => {
@@ -271,18 +298,24 @@ describe("specification 004", () => {
     for (const id of onMain) {
       expect(line(id), id).toMatch(/^- \[x\] \[T-\d+\] \[US\d\] \(on `main` via [0-9a-f]{9}\b/);
       expect(line(id), id).not.toMatch(/\(blocked:/);
-      expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|\(base:|lane `remote|remote\/p\d/);
+      expect(line(id), id).not.toMatch(
+        /not on `main`|not merged|integrate\/remote-1129|cce033718|\(base:|lane `remote|remote\/p\d/,
+      );
     }
     // Held, owner-blocked or runner tasks stay open until each is re-audited against the landed
     // runner source: a tick needs the commit that put the task on main.
-    for (const id of ["T-12", "T-14", "T-22", "T-27", "T-42", "T-54", "T-55", "T-58"]) expect(line(id), id).toMatch(/^- \[ \]/);
+    for (const id of ["T-12", "T-14", "T-22", "T-27", "T-42", "T-54", "T-55", "T-58"])
+      expect(line(id), id).toMatch(/^- \[ \]/);
   });
 
   it("the index and spec.md say the runner source lands with the train, not that it is absent", () => {
     for (const file of ["src-tauri/src/runner/mod.rs", "src-tauri/src/commands/runners.rs"]) {
       expect(existsSync(path.join(root, file)), `${file} moved: update this test`).toBe(true);
     }
-    const cell = raw("specs/README.md").split("\n").find((l) => l.startsWith("| [004 ")) ?? "";
+    const cell =
+      raw("specs/README.md")
+        .split("\n")
+        .find((l) => l.startsWith("| [004 ")) ?? "";
     expect(cell).not.toMatch(/SSH runner[^|]*not on main/);
     expect(cell).toContain("`src-tauri/src/runner/`");
     const spec = raw("specs/004-remote-agents-and-session-posture/spec.md");
@@ -297,7 +330,10 @@ describe("specification 004", () => {
     expect(status).not.toMatch(/Nothing here has shipped|\bOnly\b/);
     expect(status).toContain(`${onMain.length} of 58`);
     for (const id of onMain) expect(status, id).toContain(id);
-    const cell = raw("specs/README.md").split("\n").find((l) => l.startsWith("| [004 ")) ?? "";
+    const cell =
+      raw("specs/README.md")
+        .split("\n")
+        .find((l) => l.startsWith("| [004 ")) ?? "";
     expect(cell).toContain(`${onMain.length} of 58`);
   });
 
@@ -329,7 +365,9 @@ describe("user-facing coverage of the new trust behaviour", () => {
   });
 
   it("the trust command's own help still exists for the docs to point at", () => {
-    expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
+    expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(
+      true,
+    );
     expect(read("docs/AGENTS_GUIDE.md")).toMatch(/waylode-mcp trust --folder <dir>/);
   });
 });

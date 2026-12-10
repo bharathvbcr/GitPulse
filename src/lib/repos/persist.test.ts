@@ -205,9 +205,14 @@ describe("persist workspace migrations", () => {
 
   it("passes a current-version blob through migration unchanged (validated, not trusted)", () => {
     const migrated = loadMigrated(structuredClone(v1Blob), opts);
-    expect(migrated).toEqual(loadPersistedWorkspace(memoryStorage({
-      [STORAGE_KEY_WORKSPACE]: JSON.stringify(v1Blob),
-    }), opts));
+    expect(migrated).toEqual(
+      loadPersistedWorkspace(
+        memoryStorage({
+          [STORAGE_KEY_WORKSPACE]: JSON.stringify(v1Blob),
+        }),
+        opts,
+      ),
+    );
     // The fixture's `viewTab` is a retired id, so "unchanged" means the blob
     // is not rewritten by a migration step — not that a retired view survives
     // validation, which is exactly what sanitizing is for.
@@ -393,7 +398,14 @@ describe("retired views", () => {
         version: 1,
         epoch: 1,
         tabs: [
-          { path: "/r/one", pinned: false, group: "__proto__", color: "blue;background:url(javascript:alert(1))", viewTab: "work", searchQuery: "" },
+          {
+            path: "/r/one",
+            pinned: false,
+            group: "__proto__",
+            color: "blue;background:url(javascript:alert(1))",
+            viewTab: "work",
+            searchQuery: "",
+          },
           { path: "/r/two", pinned: false, group: "__proto__", color: "PINK", viewTab: "work", searchQuery: "" },
         ],
         activePath: "/r/one",

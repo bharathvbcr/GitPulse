@@ -308,9 +308,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
 
   const base = parsed("base", inputs.base);
   const accent = parsed("accent", inputs.accent);
-  const optional = (
-    key: "ok" | "warn" | "danger" | "info" | "text" | "textMuted",
-  ): Rgb | undefined => {
+  const optional = (key: "ok" | "warn" | "danger" | "info" | "text" | "textMuted"): Rgb | undefined => {
     const value: unknown = inputs[key];
     if (value === undefined) return undefined;
     return parsed(key, value) ?? undefined;
@@ -323,7 +321,12 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     text: optional("text"),
     textMuted: optional("textMuted"),
   };
-  if (typeof inputs.contrast !== "number" || !Number.isFinite(inputs.contrast) || inputs.contrast < 0 || inputs.contrast > 1) {
+  if (
+    typeof inputs.contrast !== "number" ||
+    !Number.isFinite(inputs.contrast) ||
+    inputs.contrast < 0 ||
+    inputs.contrast > 1
+  ) {
     failures.push({ key: "contrast", message: "must be a number from 0 to 1" });
   }
   if (!base || !accent || failures.length > 0) return { ok: false, failures };
@@ -348,12 +351,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   const report: GuardReportEntry[] = [];
 
   /** Runs `requested` through the guard against the worst of `against`. */
-  const guard = (
-    key: TokenKey | SyntaxKey,
-    requested: Rgb,
-    against: readonly Rgb[],
-    minimum: number,
-  ): Rgb => {
+  const guard = (key: TokenKey | SyntaxKey, requested: Rgb, against: readonly Rgb[], minimum: number): Rgb => {
     const result = ensureContrast(requested, worstSurface(requested, against), minimum);
     if (!result.ok) {
       failures.push({

@@ -1,14 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { REPO_ROOT, TempDirManager } from "./helpers/env";
@@ -60,14 +52,10 @@ function runRunner(sandbox: Sandbox, args: string[]): Promise<RunnerOutput> {
 
 function assertSandboxClean(sandbox: Sandbox): void {
   for (const filePath of sandbox.sentinelFiles) {
-    expect(sha256File(filePath), `Test file modified on disk: ${filePath}`).toBe(
-      sandbox.hashes.get(filePath),
-    );
+    expect(sha256File(filePath), `Test file modified on disk: ${filePath}`).toBe(sandbox.hashes.get(filePath));
   }
   expect(existsSync(path.join(sandbox.tmpRoot, "true"))).toBe(false);
-  const leftoverTempDirs = readdirSync(sandbox.childTmpDir).filter((name) =>
-    name.startsWith("gp-e2e-json-"),
-  );
+  const leftoverTempDirs = readdirSync(sandbox.childTmpDir).filter((name) => name.startsWith("gp-e2e-json-"));
   expect(leftoverTempDirs).toEqual([]);
 }
 
@@ -166,23 +154,14 @@ describe(${JSON.stringify(suiteName)}, () => {
   });
 
   it("supports positional file filters and --json=true without mutating disk or creating ./true", async () => {
-    const afterSep = await runRunner(sandbox, [
-      "--list",
-      "--json",
-      "--",
-      "tests/e2e-r1-r4/tier1-a.test.ts",
-    ]);
+    const afterSep = await runRunner(sandbox, ["--list", "--json", "--", "tests/e2e-r1-r4/tier1-a.test.ts"]);
     expect(afterSep.exitCode, afterSep.stderr).toBe(0);
     const parsedAfterSep = JSON.parse(afterSep.stdout) as Array<{ file: string }>;
     expect(parsedAfterSep).toHaveLength(1);
     expect(path.basename(parsedAfterSep[0]!.file)).toBe("tier1-a.test.ts");
     assertSandboxClean(sandbox);
 
-    const beforeFlags = await runRunner(sandbox, [
-      "tests/e2e-r1-r4/tier2-a.test.ts",
-      "--list",
-      "--json",
-    ]);
+    const beforeFlags = await runRunner(sandbox, ["tests/e2e-r1-r4/tier2-a.test.ts", "--list", "--json"]);
     expect(beforeFlags.exitCode, beforeFlags.stderr).toBe(0);
     const parsedBeforeFlags = JSON.parse(beforeFlags.stdout) as Array<{ file: string }>;
     expect(parsedBeforeFlags).toHaveLength(1);
@@ -197,33 +176,16 @@ describe(${JSON.stringify(suiteName)}, () => {
   });
 
   it("returns [] on unmatched -t in --list --json and fails closed on --json, --output-file, and --reporter bypasses", async () => {
-    const emptyMatch = await runRunner(sandbox, [
-      "--tier",
-      "1",
-      "--list",
-      "--json",
-      "-t",
-      "NO_SUCH_TEST_XYZ",
-    ]);
+    const emptyMatch = await runRunner(sandbox, ["--tier", "1", "--list", "--json", "-t", "NO_SUCH_TEST_XYZ"]);
     expect(emptyMatch.exitCode, emptyMatch.stderr).toBe(0);
     expect(JSON.parse(emptyMatch.stdout)).toEqual([]);
     assertSandboxClean(sandbox);
 
-    const bypassAfterSep = await runRunner(sandbox, [
-      "--list",
-      "--",
-      "--json",
-      "tests/e2e-r1-r4/tier1-a.test.ts",
-    ]);
+    const bypassAfterSep = await runRunner(sandbox, ["--list", "--", "--json", "tests/e2e-r1-r4/tier1-a.test.ts"]);
     expect(bypassAfterSep.exitCode).not.toBe(0);
     assertSandboxClean(sandbox);
 
-    const badJsonArg = await runRunner(sandbox, [
-      "--tier",
-      "1",
-      "--list",
-      "--json=tests/e2e-r1-r4/tier1-a.test.ts",
-    ]);
+    const badJsonArg = await runRunner(sandbox, ["--tier", "1", "--list", "--json=tests/e2e-r1-r4/tier1-a.test.ts"]);
     expect(badJsonArg.exitCode).not.toBe(0);
     assertSandboxClean(sandbox);
 

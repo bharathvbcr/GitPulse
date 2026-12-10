@@ -3,13 +3,7 @@ import { identityKey, normalizeRepoPath, type PathIdentityOptions } from "./path
 // module, which the compiler erases, so the two do not form a runtime cycle.
 import { resolveSection } from "../views/viewRegistry";
 import { restoredHistoryList, type HistoryList } from "../views/historyList";
-import {
-  MAX_LAST_CLOSED,
-  MAX_OPEN_TABS,
-  MAX_RECENT_REPOS,
-  emptyWorkspace,
-  type WorkspaceTabs,
-} from "./tabModel";
+import { MAX_LAST_CLOSED, MAX_OPEN_TABS, MAX_RECENT_REPOS, emptyWorkspace, type WorkspaceTabs } from "./tabModel";
 
 export const STORAGE_KEY_WORKSPACE = "gitpulse_workspace_v1";
 /** Previous good blob. Used only when the primary value does not parse. */
@@ -229,10 +223,7 @@ export function migrateViewTab(value: unknown): ViewTab {
  * renamed or dropped since the blob was written falls back to the view's
  * default rather than selecting a pane that no longer exists.
  */
-export function sanitizeViewSections(
-  raw: unknown,
-  persistedViewTab?: unknown,
-): Record<string, string> {
+export function sanitizeViewSections(raw: unknown, persistedViewTab?: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     for (const [view, section] of Object.entries(raw as Record<string, unknown>)) {
@@ -307,9 +298,7 @@ export function loadMigrated(
 
 export function workspaceEpoch(data: { epoch?: number } | null | undefined): number {
   const epoch = data?.epoch;
-  return typeof epoch === "number" && Number.isInteger(epoch) && epoch >= 0 && epoch <= 1_000_000_000
-    ? epoch
-    : 0;
+  return typeof epoch === "number" && Number.isInteger(epoch) && epoch >= 0 && epoch <= 1_000_000_000 ? epoch : 0;
 }
 
 function tabIdentity(path: string, options: PathIdentityOptions): string {
@@ -349,9 +338,7 @@ export function coalescePersistedWorkspace(
 
   const epochAdvanced = workspaceEpoch(incoming) > workspaceEpoch(existing);
   const dropped = new Set(
-    (epochAdvanced ? droppedPaths : [])
-      .map((path) => tabIdentity(path, options))
-      .filter((id) => id.length > 0),
+    (epochAdvanced ? droppedPaths : []).map((path) => tabIdentity(path, options)).filter((id) => id.length > 0),
   );
   const incomingById = new Map<string, PersistedTab>();
   for (const tab of incoming.tabs) {
@@ -364,8 +351,7 @@ export function coalescePersistedWorkspace(
     if (id) existingById.set(id, tab);
   }
 
-  const shrunkWithoutAuthority =
-    !epochAdvanced && incoming.tabs.length < existing.tabs.length;
+  const shrunkWithoutAuthority = !epochAdvanced && incoming.tabs.length < existing.tabs.length;
 
   const merged: PersistedTab[] = [];
   const seen = new Set<string>();
@@ -376,8 +362,8 @@ export function coalescePersistedWorkspace(
     seen.add(id);
     const group = epochAdvanced ? tab.group : (tab.group ?? prior?.group);
     const color = epochAdvanced
-      ? normalizeTabColor(tab.color) ?? undefined
-      : normalizeTabColor(tab.color) ?? normalizeTabColor(prior?.color) ?? undefined;
+      ? (normalizeTabColor(tab.color) ?? undefined)
+      : (normalizeTabColor(tab.color) ?? normalizeTabColor(prior?.color) ?? undefined);
     const next: PersistedTab = { ...tab, group };
     if (color) next.color = color;
     else delete next.color;
@@ -400,11 +386,13 @@ export function coalescePersistedWorkspace(
     }
   }
 
-  const activePath = merged.some((tab) => tabIdentity(tab.path, options) === tabIdentity(incoming.activePath ?? "", options))
+  const activePath = merged.some(
+    (tab) => tabIdentity(tab.path, options) === tabIdentity(incoming.activePath ?? "", options),
+  )
     ? incoming.activePath
     : merged.some((tab) => tabIdentity(tab.path, options) === tabIdentity(existing.activePath ?? "", options))
       ? existing.activePath
-      : merged[0]?.path ?? null;
+      : (merged[0]?.path ?? null);
 
   const forgotTab = existing.tabs.some((tab) => {
     const id = tabIdentity(tab.path, options);
@@ -453,10 +441,7 @@ function readStoredWorkspace(
   return loadMigrated(parsed, options);
 }
 
-export function loadPersistedWorkspace(
-  storage: StorageLike | null,
-  options: PathIdentityOptions,
-): PersistedWorkspace {
+export function loadPersistedWorkspace(storage: StorageLike | null, options: PathIdentityOptions): PersistedWorkspace {
   const empty: PersistedWorkspace = {
     version: WORKSPACE_VERSION,
     epoch: 0,
@@ -484,7 +469,9 @@ export function loadPersistedWorkspace(
     epoch: 0,
     tabs,
     activePath: last,
-    recents: last ? [last, ...recents.filter((path) => identityKey(path, options) !== identityKey(last, options))] : recents,
+    recents: last
+      ? [last, ...recents.filter((path) => identityKey(path, options) !== identityKey(last, options))]
+      : recents,
     lastClosed: [],
     collapsedGroups: [],
     groupColors: [],
@@ -501,12 +488,8 @@ export function savePersistedWorkspace(
   try {
     const storedVersion = readStoredWorkspaceVersion(storage, STORAGE_KEY_WORKSPACE);
     const hasFutureBlob = storedVersion !== null && storedVersion > WORKSPACE_VERSION;
-    const existing = hasFutureBlob
-      ? null
-      : readStoredWorkspace(storage, STORAGE_KEY_WORKSPACE, options);
-    const next = existing
-      ? coalescePersistedWorkspace(existing, data, options, droppedPaths)
-      : data;
+    const existing = hasFutureBlob ? null : readStoredWorkspace(storage, STORAGE_KEY_WORKSPACE, options);
+    const next = existing ? coalescePersistedWorkspace(existing, data, options, droppedPaths) : data;
     // Legacy keys first, workspace blob LAST: the loader prefers the blob, so
     // a quota failure mid-write can leave stale legacy keys but never a
     // half-written newer blob contradicting them. The backup is best-effort
@@ -569,9 +552,7 @@ export function workspaceToPersisted(
         viewTab: migrateViewTab(session?.activeTab),
         viewSections: sanitizeViewSections(session?.viewSections),
         terminalOpen: session?.terminalOpen === true,
-        ...(session?.historyList && session.historyList !== "commits"
-          ? { historyList: session.historyList }
-          : {}),
+        ...(session?.historyList && session.historyList !== "commits" ? { historyList: session.historyList } : {}),
         searchQuery: session?.searchQuery ?? "",
         selectedBranch: session?.selectedBranch ?? null,
       };
@@ -624,12 +605,13 @@ function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOp
   const recents = sanitizePathList(raw.recents, options, MAX_RECENT_REPOS);
   const lastClosed = sanitizePathList(raw.lastClosed, options, MAX_LAST_CLOSED);
   const activePath = normalizeRepoPath(typeof raw.activePath === "string" ? raw.activePath : "");
-  const activeExists = activePath && tabs.some((tab) => identityKey(tab.path, options) === identityKey(activePath, options));
+  const activeExists =
+    activePath && tabs.some((tab) => identityKey(tab.path, options) === identityKey(activePath, options));
   return {
     version: WORKSPACE_VERSION,
     epoch: workspaceEpoch(raw),
     tabs,
-    activePath: activeExists ? activePath : tabs[0]?.path ?? null,
+    activePath: activeExists ? activePath : (tabs[0]?.path ?? null),
     recents,
     lastClosed,
     collapsedGroups: sanitizeGroupList(raw.collapsedGroups),

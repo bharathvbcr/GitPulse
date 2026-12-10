@@ -10,18 +10,8 @@ import type { MatchChunk } from "../branches/groupBranches";
 import { displayName, identityKey, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { describeCheckout, groupSessionsByRepository, type CheckoutTab } from "./checkoutLabel";
 import type { PillSessionView } from "./statusPill";
-import {
-  fieldSearchRank,
-  normalizeTerminalSearchQuery,
-  terminalSearchRank,
-} from "./tabSearch";
-import {
-  cleanTabName,
-  isHandoffCapableLauncher,
-  offeredSessionKind,
-  sessionTypesFor,
-  type SessionKind,
-} from "./tabs";
+import { fieldSearchRank, normalizeTerminalSearchQuery, terminalSearchRank } from "./tabSearch";
+import { cleanTabName, isHandoffCapableLauncher, offeredSessionKind, sessionTypesFor, type SessionKind } from "./tabs";
 
 const NAME_LIMIT = 28;
 
@@ -117,9 +107,7 @@ export function pillFilterCounts(sessions: readonly PillSessionView[]): PillFilt
     if (session.isCurrentRepo) current += 1;
   }
   const total = safe.length;
-  const showBar =
-    total > 1 &&
-    (attention > 0 || (agents > 0 && agents < total) || (current > 0 && current < total));
+  const showBar = total > 1 && (attention > 0 || (agents > 0 && agents < total) || (current > 0 && current < total));
   return { total, agents, attention, current, showBar };
 }
 
@@ -140,14 +128,8 @@ export function filterPillSessions(
   }
 }
 
-function launcherTokenRank(
-  tokenLower: string,
-  launcher: { kind: SessionKind; label: string },
-): number {
-  return Math.max(
-    fieldSearchRank(tokenLower, launcher.label),
-    fieldSearchRank(tokenLower, launcher.kind),
-  );
+function launcherTokenRank(tokenLower: string, launcher: { kind: SessionKind; label: string }): number {
+  return Math.max(fieldSearchRank(tokenLower, launcher.label), fieldSearchRank(tokenLower, launcher.kind));
 }
 
 /**
@@ -217,8 +199,9 @@ function resolveLaunchRepos(
     }
     // Deliberately exclude raw filesystem paths so `.claude/worktrees/…` does
     // not falsely match a search for the `"claude"` agent.
-    const searchFields = [desc.repository, desc.checkout, tab.label, tab.currentBranch, group]
-      .filter((value): value is string => typeof value === "string" && value.trim().length > 0);
+    const searchFields = [desc.repository, desc.checkout, tab.label, tab.currentBranch, group].filter(
+      (value): value is string => typeof value === "string" && value.trim().length > 0,
+    );
     repos.push({
       idKey,
       repoPath: path,
@@ -273,16 +256,9 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
   const browserSessions = input.browserSessions === true;
   const availableLaunchers = sessionTypesFor(browserSessions);
   const defaultKind = offeredSessionKind(input.defaultLauncher, browserSessions);
-  const defaultLauncherEntry =
-    availableLaunchers.find((entry) => entry.kind === defaultKind) ?? availableLaunchers[0];
-  const { repos, groupByPathKey } = resolveLaunchRepos(
-    tabs,
-    recents,
-    input.currentRepoPath,
-    identity,
-  );
-  const currentRepo =
-    repos.find((repo) => repo.isCurrentRepo) ?? repos.find((repo) => repo.source === "open") ?? null;
+  const defaultLauncherEntry = availableLaunchers.find((entry) => entry.kind === defaultKind) ?? availableLaunchers[0];
+  const { repos, groupByPathKey } = resolveLaunchRepos(tabs, recents, input.currentRepoPath, identity);
+  const currentRepo = repos.find((repo) => repo.isCurrentRepo) ?? repos.find((repo) => repo.source === "open") ?? null;
 
   const rankedSessions = baseSessions
     .map((session, index) => {
@@ -322,11 +298,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
   const candidates = new Map<string, { launch: PillQuickLaunch; score: number; order: number }>();
   let nextOrder = 0;
 
-  const addCandidate = (
-    repo: ResolvedLaunchRepo,
-    launcher: { kind: SessionKind; label: string },
-    score: number,
-  ) => {
+  const addCandidate = (repo: ResolvedLaunchRepo, launcher: { kind: SessionKind; label: string }, score: number) => {
     const key = `${repo.idKey}::${launcher.kind}`;
     const adjustedScore = score + (repo.source === "open" ? 6 : 0);
     const existing = candidates.get(key);
@@ -334,9 +306,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
       if (adjustedScore > existing.score) existing.score = adjustedScore;
       return;
     }
-    const targetName = repo.checkoutName
-      ? `${repo.repository}/${repo.checkoutName}`
-      : repo.repository;
+    const targetName = repo.checkoutName ? `${repo.repository}/${repo.checkoutName}` : repo.repository;
     candidates.set(key, {
       launch: {
         key,
@@ -349,9 +319,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
         group: repo.group,
         launcher: launcher.kind,
         launcherLabel: launcher.label,
-        label: repo.isCurrentRepo
-          ? `New ${launcher.label} session`
-          : `New ${launcher.label} in ${targetName}`,
+        label: repo.isCurrentRepo ? `New ${launcher.label} session` : `New ${launcher.label} in ${targetName}`,
       },
       score: adjustedScore,
       order: nextOrder++,
@@ -368,8 +336,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
     }
   }
 
-  const tokenSets =
-    hasLeadingVerb && strippedTokens.length > 0 ? [rawTokens, strippedTokens] : [rawTokens];
+  const tokenSets = hasLeadingVerb && strippedTokens.length > 0 ? [rawTokens, strippedTokens] : [rawTokens];
 
   for (const tokens of tokenSets) {
     if (tokens.length === 1) {
@@ -378,11 +345,7 @@ export function searchTerminalPill(input: PillSearchInput): PillSearchResults {
         for (const launcher of availableLaunchers) {
           const rank = launcherTokenRank(token, launcher);
           if (rank >= 1) {
-            addCandidate(
-              currentRepo,
-              launcher,
-              rank * 10 + (launcher.kind === defaultKind ? 2 : 0) + 1,
-            );
+            addCandidate(currentRepo, launcher, rank * 10 + (launcher.kind === defaultKind ? 2 : 0) + 1);
           }
         }
       }
@@ -497,14 +460,7 @@ export function resolvePillActionIndex(
 
 function isBoundarySep(code: number): boolean {
   return (
-    code === 32 ||
-    code === 9 ||
-    code === 45 ||
-    code === 95 ||
-    code === 47 ||
-    code === 92 ||
-    code === 46 ||
-    code === 58
+    code === 32 || code === 9 || code === 45 || code === 95 || code === 47 || code === 92 || code === 46 || code === 58
   );
 }
 

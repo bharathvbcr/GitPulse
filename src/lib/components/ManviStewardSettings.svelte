@@ -46,7 +46,11 @@
 
   const SCOPE_CHOICES: readonly { value: "global" | "custom"; label: string; title: string }[] = [
     { value: "global", label: "Use global", title: "Follow the global Manvi steward settings for this repository" },
-    { value: "custom", label: "Override repository", title: "Set custom steward switches for this repository and all its worktrees" },
+    {
+      value: "custom",
+      label: "Override repository",
+      title: "Set custom steward switches for this repository and all its worktrees",
+    },
   ];
 
   let busy = $state(false);
@@ -212,7 +216,12 @@
   });
 </script>
 
-<section id={manviSectionId("steward")} tabindex="-1" class="gp-card p-4 space-y-3 text-meta" data-testid="manvi-steward-settings">
+<section
+  id={manviSectionId("steward")}
+  tabindex="-1"
+  class="gp-card p-4 space-y-3 text-meta"
+  data-testid="manvi-steward-settings"
+>
   <div class="flex items-center justify-between gap-2">
     <div class="flex items-center gap-2 min-w-0">
       <BrandMark mark="manvi" size={16} class="shrink-0" />
@@ -233,11 +242,10 @@
   </div>
 
   <p class="text-textMuted text-micro leading-snug">
-    Uses your configured Manvi model (cloud or local) every few minutes to watch memory pressure,
-    CPU load, thermal state and free disk space. When agent sessions ignore normal guards, the
-    steward messages active sessions. Slowing agents under critical load and reclaiming leftover
-    build caches when disk space is critical stay off until you switch them on below, and apply
-    only in trusted repositories.
+    Uses your configured Manvi model (cloud or local) every few minutes to watch memory pressure, CPU load, thermal
+    state and free disk space. When agent sessions ignore normal guards, the steward messages active sessions. Slowing
+    agents under critical load and reclaiming leftover build caches when disk space is critical stay off until you
+    switch them on below, and apply only in trusted repositories.
   </p>
 
   {#if view.manvi_state === "ready"}
@@ -442,7 +450,10 @@
   {/if}
 
   {#if latestTick}
-    <div class="rounded-xl border border-edge bg-surfaceHover/40 p-2.5 space-y-1 text-micro" data-testid="manvi-steward-last-tick">
+    <div
+      class="rounded-xl border border-edge bg-surfaceHover/40 p-2.5 space-y-1 text-micro"
+      data-testid="manvi-steward-last-tick"
+    >
       <div class="flex flex-wrap items-center justify-between gap-2 text-textPrimary font-medium">
         <span>
           Last check: {formatTimestamp(latestTick.ran_at_ms)} · {humanizeToken(latestTick.outcome)}
@@ -462,7 +473,8 @@
       {/if}
       {#if latestTick.messaged_sessions > 0 || latestTick.throttled_processes > 0}
         <p class="text-textMuted">
-          Messaged {latestTick.messaged_sessions} sessions across {latestTick.messaged_repositories} repositories · Throttled {latestTick.throttled_processes} worker processes
+          Messaged {latestTick.messaged_sessions} sessions across {latestTick.messaged_repositories} repositories · Throttled
+          {latestTick.throttled_processes} worker processes
         </p>
       {/if}
       {#if latestTick.cleaned_items.length > 0}
@@ -495,12 +507,7 @@
 
   {#if error}
     <p class="text-warn" role="alert">{redactDiagnosticText(error)}</p>
-    <button
-      type="button"
-      class="gp-btn text-meta px-2 py-0.5"
-      disabled={busy}
-      onclick={() => loader.retry()}
-    >
+    <button type="button" class="gp-btn text-meta px-2 py-0.5" disabled={busy} onclick={() => loader.retry()}>
       Try again
     </button>
   {/if}

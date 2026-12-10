@@ -46,9 +46,7 @@ describe("createOpener", () => {
     const open = createOpener(async () => {
       throw new Error("opener permission denied");
     });
-    await expect(open("https://github.com/example/repo")).rejects.toThrow(
-      "opener permission denied",
-    );
+    await expect(open("https://github.com/example/repo")).rejects.toThrow("opener permission denied");
   });
 
   it("fails loud on blank URLs without touching the opener", async () => {

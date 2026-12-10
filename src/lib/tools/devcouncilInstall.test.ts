@@ -54,9 +54,7 @@ describe("buildDevcouncilInstallCommand", () => {
       preset: "devmap",
       sourceCheckout: null,
     });
-    expect(got.command).toBe(
-      `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force devmap-cli`,
-    );
+    expect(got.command).toBe(`cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force devmap-cli`);
   });
 
   it("wraps a remote bulk install so Console can run it as one argv", () => {

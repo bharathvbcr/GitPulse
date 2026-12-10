@@ -21,13 +21,7 @@
   import { probeFor } from "../agents/repoAttention";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { pullRequestReads } from "../github/pullRequestReads";
-  import {
-    branchPullRequest,
-    fetchGlance,
-    overlapGlance,
-    pullRequestGlance,
-    stashGlance,
-  } from "../ui/viewBarGlance";
+  import { branchPullRequest, fetchGlance, overlapGlance, pullRequestGlance, stashGlance } from "../ui/viewBarGlance";
 
   let { onOpenAgents }: { onOpenAgents: () => void } = $props();
 

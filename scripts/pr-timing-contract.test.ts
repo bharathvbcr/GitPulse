@@ -49,10 +49,7 @@ describe("pull-request timing contract", () => {
 
   it("keeps 'not reviewed' distinct from 'reviewed instantly' on both sides", () => {
     expect(rust).toContain("fn earliest_review");
-    const velocity = readFileSync(
-      new URL("../src/lib/github/prVelocity.ts", import.meta.url),
-      "utf8",
-    );
+    const velocity = readFileSync(new URL("../src/lib/github/prVelocity.ts", import.meta.url), "utf8");
     expect(velocity).toContain("return null");
     expect(velocity).toContain("isAwaitingFirstReview");
   });

@@ -27,13 +27,28 @@
  * is exactly the change a preference must not be able to make on its own.
  */
 
-import { asAgentProvider, PERMISSION_MODES, PROVIDER_LABELS, supportsManaged, type AgentProvider, type PermissionMode, type RunKind } from "./vocabulary";
+import {
+  asAgentProvider,
+  PERMISSION_MODES,
+  PROVIDER_LABELS,
+  supportsManaged,
+  type AgentProvider,
+  type PermissionMode,
+  type RunKind,
+} from "./vocabulary";
 import { identityCommonDir, tabMatchesRegistered, type OpenTabRef, type RegisteredRef } from "./openMembership";
 import { identityKey, normalizeRepoPath, type PathIdentityOptions } from "../repos/paths";
 import { writable, type Readable } from "svelte/store";
 import { describeFailure } from "../ui/copy/describeFailure";
 import type { RunPreparation } from "./client";
-import { HANDOFF_MODEL_CHOICES, MODEL_FIELDS, MODEL_FIELDS_BY_LAUNCHER, isEffortLevel, isModelId, type ModelChoice } from "../terminal/agentDefaults";
+import {
+  HANDOFF_MODEL_CHOICES,
+  MODEL_FIELDS,
+  MODEL_FIELDS_BY_LAUNCHER,
+  isEffortLevel,
+  isModelId,
+  type ModelChoice,
+} from "../terminal/agentDefaults";
 
 export type { AgentProvider };
 
@@ -94,9 +109,10 @@ export function sanitizeHandoff(value: unknown): HandoffSettings {
   const raw = value as Partial<HandoffSettings>;
   const provider = isAgentProvider(raw.provider) ? raw.provider : base.provider;
   const kind = isRunKind(raw.kind) && supportsManaged(provider) ? raw.kind : "external_terminal";
-  const permission = PERMISSION_MODES.includes(raw.permission as PermissionMode) && raw.permission !== "bypass"
-    ? (raw.permission as PermissionMode)
-    : base.permission;
+  const permission =
+    PERMISSION_MODES.includes(raw.permission as PermissionMode) && raw.permission !== "bypass"
+      ? (raw.permission as PermissionMode)
+      : base.permission;
   return {
     provider,
     kind,
@@ -287,15 +303,22 @@ export function handoffGate(input: {
 export function modelChoiceLabel(choice: Readonly<Record<string, string>>): string {
   // The record's key order is the JSON object's (alphabetical from the host),
   // so it is put in the order a settings row shows them.
-  const rank = (field: string) => { const at = (MODEL_FIELDS as readonly string[]).indexOf(field); return at < 0 ? MODEL_FIELDS.length : at; };
+  const rank = (field: string) => {
+    const at = (MODEL_FIELDS as readonly string[]).indexOf(field);
+    return at < 0 ? MODEL_FIELDS.length : at;
+  };
   return Object.entries(choice)
     .sort(([a], [b]) => rank(a) - rank(b))
-    .map(([field, value]) => field === "model" ? value : field === "effort" ? `${value} effort` : `${field} ${value}`)
+    .map(([field, value]) => (field === "model" ? value : field === "effort" ? `${value} effort` : `${field} ${value}`))
     .join(" · ");
 }
 
 /** The model fields a reader may set for one launch; "" keeps the saved default's. */
-export interface ModelOverride { model: string; effort: string; advisor: string }
+export interface ModelOverride {
+  model: string;
+  effort: string;
+  advisor: string;
+}
 export const NO_MODEL_OVERRIDE: ModelOverride = { model: "", effort: "", advisor: "" };
 
 /** Which of {@link ModelOverride}'s fields this provider's launcher takes. */
@@ -334,7 +357,10 @@ export function launchModelOverride(
   }
   if (!Object.keys(typed).length) return { ok: true, choice: undefined };
   if (settings.kind === "managed") {
-    return { ok: false, reason: "A managed agent uses Manvi's model. Clear this launch's model, or start it in a terminal." };
+    return {
+      ok: false,
+      reason: "A managed agent uses Manvi's model. Clear this launch's model, or start it in a terminal.",
+    };
   }
   const choice: ModelChoice = {};
   if (typed.model !== undefined) {
@@ -467,13 +493,15 @@ export function attemptHolding<T extends { state: string; expires_at: number; cw
   const key = identityKey(normalizeCheckout(target.path), options);
   if (!key) return null;
   const gitKey = target.git_dir ? identityKey(target.git_dir, options) : "";
-  return runs.find((run) => {
-    if (!runHoldsCheckout(run, now)) return false;
-    // The store's key where both sides have it: an attempt in a subfolder
-    // holds the checkout, one in a worktree nested inside it does not.
-    if (gitKey && run.git_dir) return identityKey(run.git_dir, options) === gitKey;
-    return identityKey(run.cwd, options) === key;
-  }) ?? null;
+  return (
+    runs.find((run) => {
+      if (!runHoldsCheckout(run, now)) return false;
+      // The store's key where both sides have it: an attempt in a subfolder
+      // holds the checkout, one in a worktree nested inside it does not.
+      if (gitKey && run.git_dir) return identityKey(run.git_dir, options) === gitKey;
+      return identityKey(run.cwd, options) === key;
+    }) ?? null
+  );
 }
 
 /**
@@ -484,10 +512,7 @@ export function attemptHolding<T extends { state: string; expires_at: number; cw
  * into a checkout that already had one. `reads` is the list of holding runs
  * as read, or null while it is not known.
  */
-export type CheckoutHolder<T> =
-  | { kind: "free" }
-  | { kind: "held"; run: T }
-  | { kind: "unknown"; reason: string };
+export type CheckoutHolder<T> = { kind: "free" } | { kind: "held"; run: T } | { kind: "unknown"; reason: string };
 
 export function checkoutHolder<T extends { state: string; expires_at: number; cwd: string; git_dir?: string }>(
   reads: readonly T[] | null,
@@ -497,7 +522,10 @@ export function checkoutHolder<T extends { state: string; expires_at: number; cw
   now: number = Date.now(),
 ): CheckoutHolder<T> {
   if (reads === null) {
-    return { kind: "unknown", reason: readError ? `reading the checkout's agents failed (${readError})` : "still reading the checkout's agents" };
+    return {
+      kind: "unknown",
+      reason: readError ? `reading the checkout's agents failed (${readError})` : "still reading the checkout's agents",
+    };
   }
   const run = attemptHolding(reads, target, options, now);
   return run ? { kind: "held", run } : { kind: "free" };
@@ -508,7 +536,10 @@ export function checkoutHolder<T extends { state: string; expires_at: number; cw
  * directory once the host has said (`checkoutIdentity`); null or absent while
  * unknown, when the comparison falls back to the directory itself.
  */
-export interface CheckoutTarget { path: string; git_dir?: string | null }
+export interface CheckoutTarget {
+  path: string;
+  git_dir?: string | null;
+}
 
 /**
  * Whether "Release" applies: the attempt holds its checkout and only the host
@@ -541,17 +572,28 @@ export function runStatusLabel(
  * ("Couldn't start the run.") without its stop, because it fills a status chip
  * whose siblings are "Running" and "Exited". The reason is shown beside it.
  */
-export const RUN_START_FAILED_LABEL: string = describeFailure({ verb: "start", object: "the run" }, "").headline.replace(/\.$/, "");
+export const RUN_START_FAILED_LABEL: string = describeFailure(
+  { verb: "start", object: "the run" },
+  "",
+).headline.replace(/\.$/, "");
 
 export function runStateLabel(state: string): string {
   switch (state) {
-    case "prepared": return "Prepared";
-    case "starting": return "Starting";
-    case "running": return "Running";
-    case "exited": return "Exited";
-    case "failed": return RUN_START_FAILED_LABEL;
-    case "cancelled": return "Canceled";
-    case "unresolved": return "Unresolved";
-    default: return state;
+    case "prepared":
+      return "Prepared";
+    case "starting":
+      return "Starting";
+    case "running":
+      return "Running";
+    case "exited":
+      return "Exited";
+    case "failed":
+      return RUN_START_FAILED_LABEL;
+    case "cancelled":
+      return "Canceled";
+    case "unresolved":
+      return "Unresolved";
+    default:
+      return state;
   }
 }

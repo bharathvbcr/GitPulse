@@ -1,10 +1,7 @@
 import { useMemo } from "react";
 import { StyleSheet, Text, View } from "react-native";
 import { FlashList } from "@shopify/flash-list";
-import {
-  parseUnifiedDiffToFlatLines,
-  type AnnotatedDiffLine,
-} from "../diff/mobileDiff";
+import { parseUnifiedDiffToFlatLines, type AnnotatedDiffLine } from "../diff/mobileDiff";
 import type { DiffHunkFile } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
 
@@ -64,13 +61,7 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
           ? line.segments.map((seg, idx) => (
               <Text
                 key={idx}
-                style={
-                  seg.kind === "Added"
-                    ? styles.wordAdd
-                    : seg.kind === "Removed"
-                      ? styles.wordDel
-                      : undefined
-                }
+                style={seg.kind === "Added" ? styles.wordAdd : seg.kind === "Removed" ? styles.wordDel : undefined}
               >
                 {seg.text}
               </Text>

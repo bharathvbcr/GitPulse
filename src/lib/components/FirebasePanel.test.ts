@@ -5,10 +5,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import FirebasePanel from "./FirebasePanel.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "FirebasePanel.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "FirebasePanel.svelte"), "utf8");
 
 describe("FirebasePanel", () => {
   it("renders its heading without a repository", () => {
@@ -76,7 +73,10 @@ describe("FirebasePanel", () => {
 
   it("hands the rollout timeline the panel's own listing as its Rescan", () => {
     // Behavior is proven in harness/firebase.html (one click, one more listing).
-    const timeline = source.slice(source.indexOf("<DeliveryTimeline"), source.indexOf("/>", source.indexOf("<DeliveryTimeline")));
+    const timeline = source.slice(
+      source.indexOf("<DeliveryTimeline"),
+      source.indexOf("/>", source.indexOf("<DeliveryTimeline")),
+    );
     expect(timeline).toContain("onRescan={() => void loadRollouts()}");
     expect(source).toContain("onclick={() => void loadRollouts()}");
   });

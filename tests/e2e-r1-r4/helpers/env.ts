@@ -18,12 +18,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(HERE, "../../..");
-export const DEFAULT_CARGO_TARGET_DIR = path.join(
-  REPO_ROOT,
-  ".gitpulse",
-  "scratch",
-  "target-e2e",
-);
+export const DEFAULT_CARGO_TARGET_DIR = path.join(REPO_ROOT, ".gitpulse", "scratch", "target-e2e");
 
 export function cargoTargetDir(): string {
   return process.env.CARGO_TARGET_DIR || DEFAULT_CARGO_TARGET_DIR;
@@ -34,9 +29,7 @@ export function defaultCargoBuildJobs(): string {
   return String(Math.max(1, Math.min(4, Math.floor(cpus / 2))));
 }
 
-export function buildCargoEnv(
-  overrides: Record<string, string | undefined> = {},
-): NodeJS.ProcessEnv {
+export function buildCargoEnv(overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     CARGO_TARGET_DIR: cargoTargetDir(),
@@ -151,14 +144,7 @@ export async function ensureGitPulseHookBinary(): Promise<string> {
       const targetDir = cargoTargetDir();
       const res = await runProcess(
         "cargo",
-        [
-          "build",
-          "--manifest-path",
-          "src-tauri/Cargo.toml",
-          "--locked",
-          "--bin",
-          "gitpulse-hook",
-        ],
+        ["build", "--manifest-path", "src-tauri/Cargo.toml", "--locked", "--bin", "gitpulse-hook"],
         {
           env: buildCargoEnv({ CARGO_TARGET_DIR: targetDir }),
           timeoutMs: 300_000,
@@ -166,9 +152,7 @@ export async function ensureGitPulseHookBinary(): Promise<string> {
       );
       if (res.exitCode !== 0) {
         cachedHookBinaryPromise = null;
-        throw new Error(
-          `Failed to build gitpulse-hook (exit ${res.exitCode}):\n${res.stderr || res.stdout}`,
-        );
+        throw new Error(`Failed to build gitpulse-hook (exit ${res.exitCode}):\n${res.stderr || res.stdout}`);
       }
       const ext = process.platform === "win32" ? ".exe" : "";
       const binPath = path.join(targetDir, "debug", `gitpulse-hook${ext}`);
@@ -220,9 +204,7 @@ function collectFilesRecursive(dir: string): HookDropFile[] {
   return results;
 }
 
-export async function runGitPulseHookWithSocket(
-  options: HookSocketRunOptions,
-): Promise<HookSocketRunResult> {
+export async function runGitPulseHookWithSocket(options: HookSocketRunOptions): Promise<HookSocketRunResult> {
   const binPath = await ensureGitPulseHookBinary();
   const temps = new TempDirManager();
   const dir = temps.createShortSocketDir("gph-");
@@ -323,15 +305,11 @@ export async function execCargoSuite(
   args: string[],
   options: { timeoutMs?: number; env?: Record<string, string | undefined> } = {},
 ): Promise<CargoTestResult> {
-  const res = await runProcess(
-    "cargo",
-    ["test", "--manifest-path", "src-tauri/Cargo.toml", "--locked", ...args],
-    {
-      cwd: REPO_ROOT,
-      env: buildCargoEnv(options.env),
-      timeoutMs: options.timeoutMs ?? 180_000,
-    },
-  );
+  const res = await runProcess("cargo", ["test", "--manifest-path", "src-tauri/Cargo.toml", "--locked", ...args], {
+    cwd: REPO_ROOT,
+    env: buildCargoEnv(options.env),
+    timeoutMs: options.timeoutMs ?? 180_000,
+  });
   return {
     ok: res.exitCode === 0,
     exitCode: res.exitCode,
@@ -345,9 +323,7 @@ export function assertCargoPassed(res: CargoTestResult, label: string): void {
   if (!res.ok || res.exitCode !== 0) {
     throw new Error(`${label} failed (exit ${res.exitCode}):\n${combined}`);
   }
-  const summaries = [
-    ...combined.matchAll(/test result:\s*(\w+)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;/g),
-  ];
+  const summaries = [...combined.matchAll(/test result:\s*(\w+)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;/g)];
   if (summaries.length === 0) {
     throw new Error(`${label} produced no Cargo "test result:" summary:\n${combined}`);
   }
@@ -493,11 +469,9 @@ export function collectPulseIconScope(prodCode: string): string {
     topLevelRanges.push([start, end]);
   }
 
-  const isInsideFn = (idx: number) =>
-    topLevelRanges.some(([start, end]) => idx >= start && idx < end);
+  const isInsideFn = (idx: number) => topLevelRanges.some(([start, end]) => idx >= start && idx < end);
 
-  const constDeclRe =
-    /\b(?:const|static(?:\s+mut)?)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g;
+  const constDeclRe = /\b(?:const|static(?:\s+mut)?)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:/g;
   for (const match of prodCode.matchAll(constDeclRe)) {
     const name = match[1];
     const start = match.index;
@@ -573,8 +547,7 @@ export function assertTrayPulseIconUpdated(trayRs: string): void {
   // Non-vacuous Concept 2 Way-Arc + lodestar node rasterization signal in pulse_icon.
   const wayArcCodeRe =
     /(?:\.|::)(?:cos|sin|sin_cos|atan2|sqrt|hypot|to_radians)\s*\(|\b(?:atan2|sin_cos|to_radians|TAU|PI|FRAC_PI_2)\b|\b(?:23\.8|9\.0|10\.5|26\.5|21\.0|16\.2|11\.6|11\.4|18\.8)\b/;
-  const wayArcIdentifierRe =
-    /(?:^|[^a-zA-Z0-9])(?:way[-_ ]?arc|way_crest|lodestar|ring_arc)(?:[^a-zA-Z0-9]|$)/i;
+  const wayArcIdentifierRe = /(?:^|[^a-zA-Z0-9])(?:way[-_ ]?arc|way_crest|lodestar|ring_arc)(?:[^a-zA-Z0-9]|$)/i;
   if (!wayArcCodeRe.test(pulseScope) && !wayArcIdentifierRe.test(pulseScope)) {
     throw new Error("tray.rs pulse_icon lacks Concept 2 Way-Arc + lodestar code after comment stripping");
   }

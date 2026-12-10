@@ -103,9 +103,7 @@
   let titles = $state<Record<string, string | null>>({});
 
   // Linear-style subtask breakdown & kickoff state
-  let childSubtasks = $state<TaskCard[]>(
-    untrack(() => (initialSubtasks ? [...initialSubtasks] : []))
-  );
+  let childSubtasks = $state<TaskCard[]>(untrack(() => (initialSubtasks ? [...initialSubtasks] : [])));
   let breakdownText = $state("");
   let subtaskKickoffMode = $state<KickoffMode>("managed");
   let breakdownBusy = $state(false);
@@ -113,11 +111,9 @@
   let collabError = $state("");
 
   // Task-linked Agent Inbox threads
-  let linkedThreads = $state<AgentInboxThread[]>(
-    untrack(() => (initialInboxThreads ? [...initialInboxThreads] : []))
-  );
+  let linkedThreads = $state<AgentInboxThread[]>(untrack(() => (initialInboxThreads ? [...initialInboxThreads] : [])));
   let readiness = $state<TaskReadiness | null>(
-    untrack(() => (initialReadiness !== undefined ? initialReadiness : null))
+    untrack(() => (initialReadiness !== undefined ? initialReadiness : null)),
   );
   let threadReplyText = $state<Record<string, string>>({});
   let askTargetAgent = $state<KickoffProvider>("claude");
@@ -135,12 +131,10 @@
   const splitCandidates = $derived(
     splitCriteriaIntoSubtasks(
       acceptanceCriteria,
-      childSubtasks.map((sub) => sub.title)
-    )
+      childSubtasks.map((sub) => sub.title),
+    ),
   );
-  const childRollup = $derived(
-    calculateSubtaskRollup(childSubtasks.map((sub) => sub.status))
-  );
+  const childRollup = $derived(calculateSubtaskRollup(childSubtasks.map((sub) => sub.status)));
 
   /** Ids already asked for, so a lookup in flight is not asked for again. Not state: nothing renders it. */
   const requested = new Set<string>();
@@ -152,8 +146,7 @@
     void getTask(id).then(
       (found) => name(id, found.title),
       // A deleted target is named as one; any other failure leaves the id on screen.
-      (cause) =>
-        name(id, cause instanceof WorkbenchError && cause.code === "not_found" ? null : id)
+      (cause) => name(id, cause instanceof WorkbenchError && cause.code === "not_found" ? null : id),
     );
   }
   // Resolve titles for links whose target this sheet has not asked about yet.
@@ -392,18 +385,16 @@
     if (!text) return "";
     // Said, not skipped: a silent refusal let Save report "Saved" while the
     // item stayed typed, and Close then asked to discard edits.
-    if (checklist.length >= MAX_CHECKLIST) return `The checklist holds ${MAX_CHECKLIST} items, so the one you typed was not added. Remove one first.`;
-    if (new TextEncoder().encode(text).length > MAX_CHECKLIST_TEXT) return `The checklist item you typed is longer than ${MAX_CHECKLIST_TEXT} bytes. Shorten it before saving.`;
+    if (checklist.length >= MAX_CHECKLIST)
+      return `The checklist holds ${MAX_CHECKLIST} items, so the one you typed was not added. Remove one first.`;
+    if (new TextEncoder().encode(text).length > MAX_CHECKLIST_TEXT)
+      return `The checklist item you typed is longer than ${MAX_CHECKLIST_TEXT} bytes. Shorten it before saving.`;
     addEntry();
     return "";
   }
   function addEntry() {
     const text = entry.trim();
-    if (
-      !text ||
-      checklist.length >= MAX_CHECKLIST ||
-      new TextEncoder().encode(text).length > MAX_CHECKLIST_TEXT
-    ) {
+    if (!text || checklist.length >= MAX_CHECKLIST || new TextEncoder().encode(text).length > MAX_CHECKLIST_TEXT) {
       return;
     }
     checklist = [...checklist, { text, done: false }];
@@ -530,7 +521,11 @@
       {#if links.length}<span class="count">{links.length}</span>{/if}
     </div>
     {#if taskId && readiness}
-      <div class="readiness-row" data-testid="task-readiness" data-ready={String(readiness.ready && readiness.ready_with_subtasks)}>
+      <div
+        class="readiness-row"
+        data-testid="task-readiness"
+        data-ready={String(readiness.ready && readiness.ready_with_subtasks)}
+      >
         {#if readiness.ready && readiness.ready_with_subtasks}
           <span class="gp-chip" data-tone="ok">Ready</span>
           <span class="hint">No open blockers or subtasks.</span>
@@ -540,13 +535,14 @@
             <span class="hint">
               Blocked by
               {#each readiness.blocked_by as blocker, i (blocker.id)}
-                {#if i > 0}, {/if}<button
+                {#if i > 0},
+                {/if}<button
                   type="button"
                   class="gp-btn"
                   data-variant="ghost"
                   data-size="inline"
-                  onclick={() => requestTaskOpen(blocker.id)}
-                >{blocker.title || blocker.id}</button>
+                  onclick={() => requestTaskOpen(blocker.id)}>{blocker.title || blocker.id}</button
+                >
               {/each}
             </span>
           {:else}
@@ -569,7 +565,7 @@
             <span class="title" class:gone={titles[entry_.item_id] === null}>
               {titles[entry_.item_id] === null
                 ? `${entry_.item_id} (deleted)`
-                : titles[entry_.item_id] ?? entry_.item_id}
+                : (titles[entry_.item_id] ?? entry_.item_id)}
             </span>
             <button
               type="button"
@@ -636,21 +632,23 @@
        A draft has nothing to split yet, so it draws nothing rather than a dead
        block saying so. -->
   {#if task}
-  <div
-    class="block collab-block"
-    data-testid="task-breakdown-section"
-    oninput={(e) => e.stopPropagation()}
-    onchange={(e) => e.stopPropagation()}
-  >
-    <div class="head">
-      <span class="head-with-icon gp-label"><Layers size={12} /> Break down into subtasks</span>
-      {#if childSubtasks.length > 0}
-        <span class="count" data-testid="task-subtasks-rollup">
-          {formatSubtaskProgress(childRollup)}
-        </span>
-      {/if}
-    </div>
-    <p class="hint" data-testid="task-breakdown-hint">Separate cards on the board, each one an agent can take on its own.</p>
+    <div
+      class="block collab-block"
+      data-testid="task-breakdown-section"
+      oninput={(e) => e.stopPropagation()}
+      onchange={(e) => e.stopPropagation()}
+    >
+      <div class="head">
+        <span class="head-with-icon gp-label"><Layers size={12} /> Break down into subtasks</span>
+        {#if childSubtasks.length > 0}
+          <span class="count" data-testid="task-subtasks-rollup">
+            {formatSubtaskProgress(childRollup)}
+          </span>
+        {/if}
+      </div>
+      <p class="hint" data-testid="task-breakdown-hint"
+        >Separate cards on the board, each one an agent can take on its own.</p
+      >
 
       {#if childSubtasks.length > 0}
         <div class="kickoff-mode-row">
@@ -692,7 +690,8 @@
                     onclick={() => void handleKickOffSubtask(sub.id, provider.id)}
                     aria-label="Kick off {provider.label} on {sub.title}"
                   >
-                    <Bot size={11} /> {provider.label}
+                    <Bot size={11} />
+                    {provider.label}
                   </button>
                 {/each}
               </div>
@@ -708,8 +707,7 @@
         aria-label="Break down into subtasks"
         bind:value={breakdownText}
         disabled={disabled || breakdownBusy}
-        placeholder="Paste or enter subtasks, one per line…"
-      ></textarea>
+        placeholder="Paste or enter subtasks, one per line…"></textarea>
       <div class="breakdown-actions">
         <button
           type="button"
@@ -727,13 +725,17 @@
           disabled={disabled || breakdownBusy || splitCandidates.length === 0}
           onclick={() => void handleSplitCriteria()}
         >
-          <Layers size={12} /> Split acceptance criteria into subtasks{splitCandidates.length > 0 ? ` (${splitCandidates.length})` : ""}
+          <Layers size={12} /> Split acceptance criteria into subtasks{splitCandidates.length > 0
+            ? ` (${splitCandidates.length})`
+            : ""}
         </button>
       </div>
       {#if criteriaUnsaved}
-        <p class="hint" data-testid="task-split-unsaved">Split uses the saved acceptance criteria. Save your edits first to split what is on screen.</p>
+        <p class="hint" data-testid="task-split-unsaved"
+          >Split uses the saved acceptance criteria. Save your edits first to split what is on screen.</p
+        >
       {/if}
-  </div>
+    </div>
   {/if}
 
   <!-- Linked Inbox Thread & Agent Collaboration -->
@@ -842,30 +844,139 @@
 </section>
 
 <style>
-  .relations{display:flex;flex-direction:column;gap:12px;margin-bottom:13px}
-  .block{display:flex;flex-direction:column;gap:6px}
-  .collab-block{padding-top:12px}
-  .head{display:flex;align-items:baseline;justify-content:space-between;font-weight:500}
-  .head-with-icon{display:inline-flex;align-items:center;gap:5px}
-  .count,.hint{font-weight:400;color:rgb(var(--c-text-muted));font-size:var(--text-meta);margin:0}
-  ul{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:180px;overflow-y:auto}
-  li{display:flex;align-items:center;gap:8px;padding:4px 8px;border-radius:var(--gp-r-sm);border:1px solid var(--gp-edge-soft);font-size:var(--text-meta)}
-  .subtask-card,.linked-thread-item{flex-direction:column;align-items:stretch;gap:6px;padding:6px 8px}
-  .subtask-row-top{display:flex;align-items:center;gap:6px;min-width:0}
-  .subtask-title{flex:1;min-width:0;color:inherit}
-  .kickoff-mode-row,.kickoff-pills,.breakdown-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-  .compact-select{width:auto}
-  .breakdown-area{font-size:var(--text-meta)}
-  .item-text,.title{overflow-wrap:anywhere;flex:1;min-width:0}
-  .done{text-decoration:line-through;color:rgb(var(--c-text-muted))}
-  .gone{color:rgb(var(--c-text-muted));font-style:italic}
-  .kind{color:rgb(var(--c-text-muted));flex-shrink:0}
+  .relations {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    margin-bottom: 13px;
+  }
+  .block {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .collab-block {
+    padding-top: 12px;
+  }
+  .head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    font-weight: 500;
+  }
+  .head-with-icon {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .count,
+  .hint {
+    font-weight: 400;
+    color: rgb(var(--c-text-muted));
+    font-size: var(--text-meta);
+    margin: 0;
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+  li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+    border-radius: var(--gp-r-sm);
+    border: 1px solid var(--gp-edge-soft);
+    font-size: var(--text-meta);
+  }
+  .subtask-card,
+  .linked-thread-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding: 6px 8px;
+  }
+  .subtask-row-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .subtask-title {
+    flex: 1;
+    min-width: 0;
+    color: inherit;
+  }
+  .kickoff-mode-row,
+  .kickoff-pills,
+  .breakdown-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .compact-select {
+    width: auto;
+  }
+  .breakdown-area {
+    font-size: var(--text-meta);
+  }
+  .item-text,
+  .title {
+    overflow-wrap: anywhere;
+    flex: 1;
+    min-width: 0;
+  }
+  .done {
+    text-decoration: line-through;
+    color: rgb(var(--c-text-muted));
+  }
+  .gone {
+    color: rgb(var(--c-text-muted));
+    font-style: italic;
+  }
+  .kind {
+    color: rgb(var(--c-text-muted));
+    flex-shrink: 0;
+  }
   /* A sender is often a bare session uuid: it gives way to the summary, cut
      with an ellipsis, instead of pushing the row past the sheet's column. */
-  .thread-sender{flex:0 1 auto;min-width:0;max-width:40%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .add{display:flex;gap:6px;align-items:center}
-  .add input{flex:1}
-  .add button,.add select{flex-shrink:0}
-  .results .pick{cursor:pointer;text-align:left;width:100%}
-  .readiness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 0}
+  .thread-sender {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 40%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .add {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .add input {
+    flex: 1;
+  }
+  .add button,
+  .add select {
+    flex-shrink: 0;
+  }
+  .results .pick {
+    cursor: pointer;
+    text-align: left;
+    width: 100%;
+  }
+  .readiness-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 4px 0;
+  }
 </style>

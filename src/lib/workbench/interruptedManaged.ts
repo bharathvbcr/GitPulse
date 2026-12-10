@@ -67,7 +67,10 @@ export function interruptedManagedText(count: number): string {
 }
 
 /** Opens the task of the newest interrupted run: the board shows it, and the rest are a click away there. */
-export function openInterruptedManaged(runs: readonly TaskRun[], open: (taskId: string) => void = requestTaskOpen): void {
+export function openInterruptedManaged(
+  runs: readonly TaskRun[],
+  open: (taskId: string) => void = requestTaskOpen,
+): void {
   const first = runs[0];
   if (first) open(first.task_id);
 }

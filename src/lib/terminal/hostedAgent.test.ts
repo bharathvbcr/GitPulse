@@ -274,7 +274,9 @@ describe("settleConversation and exit handling", () => {
     expect(endedFromOutside(exit())).toBe(false);
     expect(endedFromOutside(exit({ ended_by_gitpulse: true }))).toBe(false);
     // GitPulse ended due to failure/error: should be resumable
-    expect(endedFromOutside(exit({ signal: "Hangup: 1", ended_by_gitpulse: true, error: "Stalled output" }))).toBe(true);
+    expect(endedFromOutside(exit({ signal: "Hangup: 1", ended_by_gitpulse: true, error: "Stalled output" }))).toBe(
+      true,
+    );
   });
 
   it("forgets on clean close and preserves on outside signal", () => {

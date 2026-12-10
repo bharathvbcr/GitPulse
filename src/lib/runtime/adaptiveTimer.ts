@@ -3,11 +3,7 @@
  * stops while the page is in the background.
  */
 
-import {
-  addForegroundListener,
-  readBackgroundDocument,
-  removeForegroundListener,
-} from "./foreground";
+import { addForegroundListener, readBackgroundDocument, removeForegroundListener } from "./foreground";
 import { decideCadence, readEventLoopDelay } from "./loadCadence";
 
 export interface AdaptiveHost {

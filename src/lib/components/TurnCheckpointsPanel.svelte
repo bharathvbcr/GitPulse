@@ -289,13 +289,19 @@
           >
             <div class="flex items-start justify-between gap-1.5">
               <span class="text-micro font-medium text-text line-clamp-2">{entry.label || entry.id}</span>
-              <span class="shrink-0 font-mono text-micro text-textMuted">{formatRelativeTurnTime(entry.created_at)}</span>
+              <span class="shrink-0 font-mono text-micro text-textMuted"
+                >{formatRelativeTurnTime(entry.created_at)}</span
+              >
             </div>
             <div class="flex items-center justify-between gap-1.5 text-micro font-mono text-textMuted">
               <span class="truncate">
-                {entry.files} {entry.files === 1 ? "file" : "files"}{entry.branch ? ` · ${entry.branch}` : ""}
+                {entry.files}
+                {entry.files === 1 ? "file" : "files"}{entry.branch ? ` · ${entry.branch}` : ""}
               </span>
-              <span class="shrink-0 flex items-center gap-1.5" title={entry.stats_complete ? undefined : "Stats truncated at capture limit"}>
+              <span
+                class="shrink-0 flex items-center gap-1.5"
+                title={entry.stats_complete ? undefined : "Stats truncated at capture limit"}
+              >
                 {#if omitted > 0}
                   <span class="text-warn" title="{omitted} omitted files">!{omitted}</span>
                 {/if}

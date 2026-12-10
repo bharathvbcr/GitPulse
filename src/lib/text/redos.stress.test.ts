@@ -36,15 +36,13 @@ const ATOMS = ["a", "b", "ab", "aa", "[a-z]", "[a-b]", "[0-9]", "\\d", "\\w", "\
 const QUANTS = ["*", "+", "{1,}", "{2,}", "{2,4}", "{3}", "{1}", "?", ""];
 
 function generatePattern(next: () => number): string {
-  const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)];
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)];
   const branches: string[] = [];
   for (let b = 0; b < 1 + Math.floor(next() * 4); b += 1) {
     let piece = "";
     for (let k = 0; k < 1 + Math.floor(next() * 3); k += 1) {
       piece +=
-        next() < 0.18
-          ? `(${next() < 0.4 ? "?:" : ""}${pick(ATOMS)}${next() < 0.6 ? pick(QUANTS) : ""})`
-          : pick(ATOMS);
+        next() < 0.18 ? `(${next() < 0.4 ? "?:" : ""}${pick(ATOMS)}${next() < 0.6 ? pick(QUANTS) : ""})` : pick(ATOMS);
       if (next() < 0.45) piece += pick(QUANTS);
     }
     branches.push(piece);

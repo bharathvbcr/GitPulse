@@ -5,9 +5,7 @@
 <button aria-label="Show lanes">x</button>
 <Field label="Open in MANVI" />
 <span data-tip="Run devmap again">x</span>
-<p>
-  Options
-</p>
+<p> Options </p>
 <p>{busy ? "Retry attempt" : "Done"}</p>
 <button title={open ? "Open repo" : "Close"}>x</button>
 <p>The log could not be read</p>

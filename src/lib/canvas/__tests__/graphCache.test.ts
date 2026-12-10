@@ -10,13 +10,7 @@ import {
   type StripPaintRequest,
   type SurfaceFactory,
 } from "../graphCache";
-import {
-  DEFAULT_THEME,
-  GraphRenderer,
-  LOOKBACK_ROWS,
-  primedRowRange,
-  type VisualCommitRow,
-} from "../GraphRenderer";
+import { DEFAULT_THEME, GraphRenderer, LOOKBACK_ROWS, primedRowRange, type VisualCommitRow } from "../GraphRenderer";
 
 const BASE_INPUTS: GraphCacheInputs = {
   dataVersion: 1,
@@ -340,10 +334,7 @@ describe("invalidation matrix", () => {
     const target = recordingTarget();
     const current = inputs();
 
-    const renderDelta = (
-      mutate?: (i: GraphCacheInputs) => void,
-      geometry = { rowHeight: 10, totalRows: 5 },
-    ) => {
+    const renderDelta = (mutate?: (i: GraphCacheInputs) => void, geometry = { rowHeight: 10, totalRows: 5 }) => {
       if (mutate) mutate(current);
       const before = surfaces.length;
       cache.sync(current, geometry);
@@ -354,11 +345,31 @@ describe("invalidation matrix", () => {
     expect(renderDelta()).toBe(1); // fresh cache renders once
     expect(renderDelta()).toBe(0); // unchanged: reused
 
-    expect(renderDelta((i) => { i.dataVersion += 1; })).toBe(1);
-    expect(renderDelta((i) => { i.cssWidth += 10; })).toBe(1);
-    expect(renderDelta((i) => { i.densitySignature = "compact"; })).toBe(1);
-    expect(renderDelta((i) => { i.themeSignature = "light"; })).toBe(1);
-    expect(renderDelta((i) => { i.dpr = 1.5; })).toBe(1);
+    expect(
+      renderDelta((i) => {
+        i.dataVersion += 1;
+      }),
+    ).toBe(1);
+    expect(
+      renderDelta((i) => {
+        i.cssWidth += 10;
+      }),
+    ).toBe(1);
+    expect(
+      renderDelta((i) => {
+        i.densitySignature = "compact";
+      }),
+    ).toBe(1);
+    expect(
+      renderDelta((i) => {
+        i.themeSignature = "light";
+      }),
+    ).toBe(1);
+    expect(
+      renderDelta((i) => {
+        i.dpr = 1.5;
+      }),
+    ).toBe(1);
 
     // Growing history appends rows below; existing strips stay valid.
     expect(renderDelta(undefined, { rowHeight: 10, totalRows: 8 })).toBe(0);
@@ -592,14 +603,18 @@ describe("static layer carries no dangling-stub ops", () => {
   function stubbyRows(): VisualCommitRow[] {
     return [
       graphRow("a", {
-        connections: [{ from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0, is_dangling: true }],
+        connections: [
+          { from_lane: 0, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 0, is_dangling: true },
+        ],
       }),
       graphRow("b", {
         lane: 1,
         color_index: 1,
         active_lanes: [0, 1],
         active_lane_colors: [0, 1],
-        connections: [{ from_lane: 1, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 1, is_dangling: true }],
+        connections: [
+          { from_lane: 1, to_lane: 0, to_row_offset: 1, is_merge: false, color_index: 1, is_dangling: true },
+        ],
       }),
       graphRow("c"),
       graphRow("d"),
@@ -741,10 +756,7 @@ describe("graphCache strip background fill", () => {
   it("fills the strip with the theme background before painting geometry", () => {
     const { factory, surfaces, ops } = bgSurfaceFactory();
     const cache = createGraphStaticCache(painter, factory);
-    cache.sync(
-      inputs({ backgroundCssColor: "rgb(243 244 250)" }),
-      { rowHeight: 10, totalRows: 5 },
-    );
+    cache.sync(inputs({ backgroundCssColor: "rgb(243 244 250)" }), { rowHeight: 10, totalRows: 5 });
     cache.paint(recordingTarget().ctx, paintReq(0, 50));
 
     expect(surfaces.length).toBeGreaterThan(0);
@@ -753,7 +765,7 @@ describe("graphCache strip background fill", () => {
     // theme banding). The fill must precede any geometry.
     expect(ops[0]).toBe("fill");
     expect(ops.indexOf("fill")).toBeLessThan(ops.indexOf("begin"));
-    expect((surfaces[0].ctx.fillStyle as unknown)).toBe("rgb(243 244 250)");
+    expect(surfaces[0].ctx.fillStyle as unknown).toBe("rgb(243 244 250)");
   });
 
   it("does not fill when no background color is provided", () => {

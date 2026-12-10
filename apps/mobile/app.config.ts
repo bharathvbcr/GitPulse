@@ -25,7 +25,8 @@ export interface WaylodeMobileConfig extends ExpoConfig {
 export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): WaylodeMobileConfig {
   const base = context.config ?? {};
   const updatesUrl =
-    envCompat("WAYLODE_UPDATES_URL", "GITPULSE_UPDATES_URL") ?? "https://u.expo.dev/00000000-0000-0000-0000-000000000000";
+    envCompat("WAYLODE_UPDATES_URL", "GITPULSE_UPDATES_URL") ??
+    "https://u.expo.dev/00000000-0000-0000-0000-000000000000";
   const codeSigningCert =
     envCompat("WAYLODE_CODE_SIGNING_CERT", "GITPULSE_CODE_SIGNING_CERT") ?? WAYLODE_CODE_SIGNING_CERT_PATH;
 
@@ -105,8 +106,7 @@ export function buildMobileAppConfig(context: Partial<ConfigContext> = {}): Wayl
       [
         "expo-camera",
         {
-          cameraPermission:
-            "Waylode uses the camera to scan desktop QR pairing codes.",
+          cameraPermission: "Waylode uses the camera to scan desktop QR pairing codes.",
         },
       ],
       [
@@ -141,16 +141,12 @@ export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): v
 
   const updates = config.updates;
   if (!updates?.codeSigningCertificate || updates.codeSigningCertificate.trim().length === 0) {
-    throw new Error(
-      "SECURITY VIOLATION (Opus M3): expo-updates codeSigningCertificate is mandatory.",
-    );
+    throw new Error("SECURITY VIOLATION (Opus M3): expo-updates codeSigningCertificate is mandatory.");
   }
 
   const certLower = updates.codeSigningCertificate.toLowerCase();
   if (certLower.includes("private") || certLower.endsWith(".key")) {
-    throw new Error(
-      "SECURITY VIOLATION (Opus M3): Private signing keys MUST NEVER be referenced in app.config.ts.",
-    );
+    throw new Error("SECURITY VIOLATION (Opus M3): Private signing keys MUST NEVER be referenced in app.config.ts.");
   }
 
   if (
@@ -163,20 +159,16 @@ export function validateMobileAppConfig(config: Partial<WaylodeMobileConfig>): v
     );
   }
 
-  const iosGroups = (
-    config.ios?.entitlements as Record<string, unknown> | undefined
-  )?.["com.apple.security.application-groups"];
+  const iosGroups = (config.ios?.entitlements as Record<string, unknown> | undefined)?.[
+    "com.apple.security.application-groups"
+  ];
   if (!Array.isArray(iosGroups) || !iosGroups.includes(WAYLODE_IOS_APP_GROUP)) {
-    throw new Error(
-      `SECURITY VIOLATION (Opus M2): iOS entitlements must include App Group ${WAYLODE_IOS_APP_GROUP}.`,
-    );
+    throw new Error(`SECURITY VIOLATION (Opus M2): iOS entitlements must include App Group ${WAYLODE_IOS_APP_GROUP}.`);
   }
 
   const androidPerms = config.android?.permissions ?? [];
   if (androidPerms.includes("android.permission.USE_FULL_SCREEN_INTENT")) {
-    throw new Error(
-      "SECURITY VIOLATION (Opus M5): Android USE_FULL_SCREEN_INTENT is forbidden.",
-    );
+    throw new Error("SECURITY VIOLATION (Opus M5): Android USE_FULL_SCREEN_INTENT is forbidden.");
   }
 }
 

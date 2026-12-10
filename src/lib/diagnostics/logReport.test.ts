@@ -85,7 +85,12 @@ describe("logFilesNotices", () => {
       logs({
         capped_short: true,
         degraded: "could not list the directory",
-        last_prune: { at_utc: "x", removed_files: 0, removed_bytes: 0, errors: ["a.log: busy", "b.log: busy", "c.log: busy", "d.log: busy"] },
+        last_prune: {
+          at_utc: "x",
+          removed_files: 0,
+          removed_bytes: 0,
+          errors: ["a.log: busy", "b.log: busy", "c.log: busy", "d.log: busy"],
+        },
       }),
     );
     const text = notices.map((n) => n.text).join("\n");
@@ -120,7 +125,8 @@ describe("buildIssueReport", () => {
     const text = buildIssueReport({
       ...base,
       logs: logs(),
-      report: "Waylode diagnostics\n[x] ERROR (ipc)\n  failed to open /Users/ann/Code/secret-repo\nDurable backend log (1 line(s) from /Users/ann/Library/Logs/Waylode/waylode.log)",
+      report:
+        "Waylode diagnostics\n[x] ERROR (ipc)\n  failed to open /Users/ann/Code/secret-repo\nDurable backend log (1 line(s) from /Users/ann/Library/Logs/Waylode/waylode.log)",
     });
     expect(text.startsWith("Waylode issue report\n")).toBe(true);
     expect(text).toContain("App version: 0.0.9");

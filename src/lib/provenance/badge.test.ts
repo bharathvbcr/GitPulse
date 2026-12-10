@@ -83,13 +83,9 @@ describe("freshnessBadge", () => {
       freshnessBadge(fresh({ verification: note("failed") })).kind,
       freshnessBadge(fresh({ verification: note("passed-affected") })).kind,
       freshnessBadge(fresh({ verification: note("pending-review") })).kind,
-      freshnessBadge(
-        fresh({ verification: note("passed"), distance: null, confidence: null, is_fresh: false }),
-      ).kind,
+      freshnessBadge(fresh({ verification: note("passed"), distance: null, confidence: null, is_fresh: false })).kind,
       freshnessBadge(fresh({ verification: note("passed") })).kind,
-      freshnessBadge(
-        fresh({ verification: note("passed"), distance: 3, confidence: 0.769, is_fresh: false }),
-      ).kind,
+      freshnessBadge(fresh({ verification: note("passed"), distance: 3, confidence: 0.769, is_fresh: false })).kind,
       freshnessBadge(fresh({ session: session() })).kind,
       freshnessBadge(fresh()).kind,
     ]);
@@ -126,9 +122,7 @@ describe("freshnessBadge", () => {
       // Ordering: `unknown` is tested before anything else, so a payload that
       // somehow carries both an unreadable flag and a note still reports that
       // we could not establish the state.
-      const b = freshnessBadge(
-        fresh({ notes_readable: false, verification: note("passed"), distance: 0 }),
-      );
+      const b = freshnessBadge(fresh({ notes_readable: false, verification: note("passed"), distance: 0 }));
       expect(b.kind).toBe("unknown");
     });
 
@@ -156,9 +150,7 @@ describe("freshnessBadge", () => {
 
     it("keeps a recorded failure a failure however stale it is", () => {
       for (const distance of [0, 1, 900, null]) {
-        const b = freshnessBadge(
-          fresh({ verification: note("failed"), distance, is_fresh: distance === 0 }),
-        );
+        const b = freshnessBadge(fresh({ verification: note("failed"), distance, is_fresh: distance === 0 }));
         expect(b.kind, `distance ${distance}`).toBe("failed");
         expect(b.tone).toBe("bad");
       }
@@ -171,9 +163,7 @@ describe("freshnessBadge", () => {
     // actually honour would make that comparison meaningless.
     for (const verdict of PASS_VERDICTS) {
       expect(freshnessBadge(fresh({ verification: note(verdict) })).kind).toBe("fresh");
-      expect(freshnessBadge(fresh({ verification: note(verdict.toUpperCase()) })).kind).toBe(
-        "fresh",
-      );
+      expect(freshnessBadge(fresh({ verification: note(verdict.toUpperCase()) })).kind).toBe("fresh");
     }
     for (const verdict of FAIL_VERDICTS) {
       expect(freshnessBadge(fresh({ verification: note(verdict) })).kind).toBe("failed");
@@ -183,16 +173,12 @@ describe("freshnessBadge", () => {
 
   it("reads a narrowed pass as its own warning, never a pass and never a failure", () => {
     for (const distance of [0, 3, null]) {
-      const b = freshnessBadge(
-        fresh({ verification: note("passed-affected"), distance, is_fresh: distance === 0 }),
-      );
+      const b = freshnessBadge(fresh({ verification: note("passed-affected"), distance, is_fresh: distance === 0 }));
       expect(b.kind, `distance ${distance}`).toBe("narrowed");
       expect(b.tone).toBe("warn");
       expect(b.label).toContain("affected tests only");
     }
-    expect(freshnessBadge(fresh({ verification: note(" PASSED-AFFECTED ") })).kind).toBe(
-      "narrowed",
-    );
+    expect(freshnessBadge(fresh({ verification: note(" PASSED-AFFECTED ") })).kind).toBe("narrowed");
     expect(freshnessBadge(fresh({ verification: note("passed") })).kind).toBe("fresh");
   });
 
@@ -211,9 +197,7 @@ describe("freshnessBadge", () => {
   });
 
   it("names the distance and the decayed confidence when it is stale", () => {
-    const b = freshnessBadge(
-      fresh({ verification: note("passed"), distance: 3, confidence: 0.769, is_fresh: false }),
-    );
+    const b = freshnessBadge(fresh({ verification: note("passed"), distance: 3, confidence: 0.769, is_fresh: false }));
     expect(b.kind).toBe("stale");
     expect(b.label).toBe("verified · 3 behind");
     expect(b.detail).toContain("3 commits");
@@ -222,9 +206,7 @@ describe("freshnessBadge", () => {
   });
 
   it("says one commit rather than 1 commits", () => {
-    const b = freshnessBadge(
-      fresh({ verification: note("passed"), distance: 1, confidence: 0.909, is_fresh: false }),
-    );
+    const b = freshnessBadge(fresh({ verification: note("passed"), distance: 1, confidence: 0.909, is_fresh: false }));
     expect(b.detail).toContain("1 commit since");
   });
 
@@ -259,9 +241,7 @@ describe("freshnessBadge", () => {
   });
 
   it("names no session when two could fit, and says that is why", () => {
-    const b = freshnessBadge(
-      fresh({ session_basis: "ambiguous_sessions", session_ambiguous: true }),
-    );
+    const b = freshnessBadge(fresh({ session_basis: "ambiguous_sessions", session_ambiguous: true }));
     expect(b.kind).toBe("unverified");
     expect(b.detail).toContain("more than one agent session");
   });

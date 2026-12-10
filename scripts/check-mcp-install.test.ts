@@ -57,7 +57,9 @@ async function fakeServer(prefix: string, body: string) {
 }
 
 async function identityServer(prefix: string, schema: number, extra: Record<string, unknown> = {}) {
-  return fakeServer(prefix, `
+  return fakeServer(
+    prefix,
+    `
     let input = "";
     process.stdin.on("data", chunk => {
       input += chunk;
@@ -72,7 +74,8 @@ async function identityServer(prefix: string, schema: number, extra: Record<stri
         }
       }
     });
-  `);
+  `,
+  );
 }
 
 describe("resolveOnPath", () => {
@@ -122,15 +125,13 @@ describe("appConfigDir", () => {
     expect(appConfigDir({ home: "/Users/dev", platform: "darwin" })).toBe(
       path.join("/Users/dev", "Library", "Application Support", "Waylode"),
     );
-    expect(appConfigDir({ home: "C:\\Users\\dev", platform: "win32", appData: "C:\\Users\\dev\\AppData\\Roaming" })).toBe(
-      path.join("C:\\Users\\dev\\AppData\\Roaming", "Waylode"),
-    );
+    expect(
+      appConfigDir({ home: "C:\\Users\\dev", platform: "win32", appData: "C:\\Users\\dev\\AppData\\Roaming" }),
+    ).toBe(path.join("C:\\Users\\dev\\AppData\\Roaming", "Waylode"));
     expect(appConfigDir({ home: "C:\\Users\\dev", platform: "win32", appData: "" })).toBe(
       path.join("C:\\Users\\dev", "AppData", "Roaming", "Waylode"),
     );
-    expect(appConfigDir({ home: "/home/dev", platform: "linux", xdg: "/xdg" })).toBe(
-      path.join("/xdg", "waylode"),
-    );
+    expect(appConfigDir({ home: "/home/dev", platform: "linux", xdg: "/xdg" })).toBe(path.join("/xdg", "waylode"));
     expect(appConfigDir({ home: "/home/dev", platform: "linux", xdg: "" })).toBe(
       path.join("/home/dev", ".config", "waylode"),
     );
@@ -168,24 +169,47 @@ describe("classify", () => {
   const identity = { storeSchema: 20, expectedSchema: 20 };
 
   it("rejects an older embedded schema even when the application version matches", () => {
-    const observed = { binPath: "/x/waylode-mcp", version: expected, error: null, expected, storeSchema: 19, expectedSchema: 20 };
+    const observed = {
+      binPath: "/x/waylode-mcp",
+      version: expected,
+      error: null,
+      expected,
+      storeSchema: 19,
+      expectedSchema: 20,
+    };
     expect(classify(observed).status).toBe("stale");
   });
 
   it("does not approve a schema check that the server could not answer", () => {
-    const observed = { binPath: "/x/waylode-mcp", version: expected, error: null, expected, storeSchema: null, expectedSchema: 20 };
+    const observed = {
+      binPath: "/x/waylode-mcp",
+      version: expected,
+      error: null,
+      expected,
+      storeSchema: null,
+      expectedSchema: 20,
+    };
     expect(classify(observed).status).not.toBe("ok");
   });
 
   it("reports ok when version, schema and the one-shot commands match", () => {
     const commands = [...SERVER_COMMANDS];
-    expect(classify({ binPath: "/x/waylode-mcp", version: "0.0.5", error: null, expected, ...identity, commands }).status).toBe("ok");
+    expect(
+      classify({ binPath: "/x/waylode-mcp", version: "0.0.5", error: null, expected, ...identity, commands }).status,
+    ).toBe("ok");
   });
 
   it("marks a server that lists no one-shot commands stale, not ok", () => {
     // An install from before the commands prints the same version and schema.
     for (const commands of [null, undefined]) {
-      const old = classify({ binPath: "/x/waylode-mcp", version: expected, error: null, expected, ...identity, commands });
+      const old = classify({
+        binPath: "/x/waylode-mcp",
+        version: expected,
+        error: null,
+        expected,
+        ...identity,
+        commands,
+      });
       expect(old.status).toBe("stale");
       expect(old.violations.join(" ")).toContain("`waylode-mcp call`");
       expect(old.violations.join(" ")).toContain("bun run mcp:install");
@@ -193,14 +217,29 @@ describe("classify", () => {
   });
 
   it("names the one-shot command an installed server lacks", () => {
-    const partial = classify({ binPath: "/x/waylode-mcp", version: expected, error: null, expected, ...identity, commands: ["call", "describe", "tools"] });
+    const partial = classify({
+      binPath: "/x/waylode-mcp",
+      version: expected,
+      error: null,
+      expected,
+      ...identity,
+      commands: ["call", "describe", "tools"],
+    });
     expect(partial.status).toBe("stale");
     expect(partial.violations.join(" ")).toContain("`waylode-mcp read`");
     expect(partial.violations.join(" ")).not.toContain("`waylode-mcp call`");
   });
 
   it("does not call a --version that never answered stale", () => {
-    const silent = classify({ binPath: "/x/waylode-mcp", version: expected, error: null, expected, ...identity, commands: null, commandsError: "no identity response within 10ms" });
+    const silent = classify({
+      binPath: "/x/waylode-mcp",
+      version: expected,
+      error: null,
+      expected,
+      ...identity,
+      commands: null,
+      commandsError: "no identity response within 10ms",
+    });
     expect(silent.status).toBe("unresponsive");
     expect(silent.violations.join(" ")).toContain("within 10ms");
   });
@@ -227,36 +266,84 @@ describe("classify", () => {
 
 describe("parseServerManifest", () => {
   function response(schema: unknown, mimeType = "application/json", id = 2, extra: Record<string, unknown> = {}) {
-    return JSON.stringify({ jsonrpc: "2.0", id, result: { contents: [{ uri: "waylode://server/manifest", mimeType, text: JSON.stringify({ storeSchemaVersion: schema, ...extra }) }] } });
+    return JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      result: {
+        contents: [
+          {
+            uri: "waylode://server/manifest",
+            mimeType,
+            text: JSON.stringify({ storeSchemaVersion: schema, ...extra }),
+          },
+        ],
+      },
+    });
   }
 
   it("requires the requested resource and response id", () => {
-    expect(parseServerManifest(response(20), 2)).toEqual({ storeSchema: 20, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: null });
+    expect(parseServerManifest(response(20), 2)).toEqual({
+      storeSchema: 20,
+      dcStoreSchema: null,
+      workbenchSchema: null,
+      extractSchema: null,
+      leaseSchema: null,
+      error: null,
+    });
     expect(parseServerManifest(response(20, "application/json", 3), 2)).toBeNull();
     expect(parseServerManifest(response(20).replace("server/manifest", "server/health"), 2)?.storeSchema).toBeNull();
   });
 
-  it.each([null, "20", 0, -1, 0.5, true, [], {}, Number.MAX_SAFE_INTEGER + 1])("refuses invalid schema %j", schema => {
-    const result = parseServerManifest(response(schema), 2);
-    expect(result?.storeSchema).toBeNull();
-    expect(result?.error).toBeTruthy();
-  });
+  it.each([null, "20", 0, -1, 0.5, true, [], {}, Number.MAX_SAFE_INTEGER + 1])(
+    "refuses invalid schema %j",
+    (schema) => {
+      const result = parseServerManifest(response(schema), 2);
+      expect(result?.storeSchema).toBeNull();
+      expect(result?.error).toBeTruthy();
+    },
+  );
 
   it("reads the dc-store and workbench schemas a newer server declares", () => {
-    const declared = response(27, "application/json", 2, { dcStoreSchemaVersion: 9, workbenchSchemaVersion: 13, extractionSchemaVersion: 94, stackLeaseFormatVersion: 2 });
-    expect(parseServerManifest(declared, 2)).toEqual({ storeSchema: 27, dcStoreSchema: 9, workbenchSchema: 13, extractSchema: 94, leaseSchema: 2, error: null });
+    const declared = response(27, "application/json", 2, {
+      dcStoreSchemaVersion: 9,
+      workbenchSchemaVersion: 13,
+      extractionSchemaVersion: 94,
+      stackLeaseFormatVersion: 2,
+    });
+    expect(parseServerManifest(declared, 2)).toEqual({
+      storeSchema: 27,
+      dcStoreSchema: 9,
+      workbenchSchema: 13,
+      extractSchema: 94,
+      leaseSchema: 2,
+      error: null,
+    });
   });
 
   it("reports an older server's missing or invalid dc-store schemas as unknown, never as a number", () => {
-    const invalid = response(27, "application/json", 2, { dcStoreSchemaVersion: 0, workbenchSchemaVersion: "13", extractionSchemaVersion: "94" });
-    expect(parseServerManifest(invalid, 2)).toEqual({ storeSchema: 27, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: null });
+    const invalid = response(27, "application/json", 2, {
+      dcStoreSchemaVersion: 0,
+      workbenchSchemaVersion: "13",
+      extractionSchemaVersion: "94",
+    });
+    expect(parseServerManifest(invalid, 2)).toEqual({
+      storeSchema: 27,
+      dcStoreSchema: null,
+      workbenchSchema: null,
+      extractSchema: null,
+      leaseSchema: null,
+      error: null,
+    });
   });
 
-  it.each([-1, 0, 94.5, "94", null, true, Number.MAX_SAFE_INTEGER + 1])("reports extractionSchemaVersion %j as unknown, never as a number", extract => {
-    const result = parseServerManifest(response(27, "application/json", 2, { extractionSchemaVersion: extract }), 2);
-    expect(result?.extractSchema).toBeNull();
-    expect(result?.storeSchema).toBe(27);
-  });
+  it.each([-1, 0, 94.5, "94", null, true, Number.MAX_SAFE_INTEGER + 1])(
+    "reports extractionSchemaVersion %j as unknown, never as a number",
+    (extract) => {
+      const result = parseServerManifest(response(27, "application/json", 2, { extractionSchemaVersion: extract }), 2);
+      expect(result?.extractSchema).toBeNull();
+      expect(result?.storeSchema).toBe(27);
+    },
+  );
 
   it("distinguishes missing replies, failed replies, and truncated content", () => {
     expect(parseServerManifest("{partial", 2)).toBeNull();
@@ -276,18 +363,42 @@ const onPosix = it.runIf(process.platform !== "win32");
 
 describe("probeServer", () => {
   onPosix("reads version and schema through the handshake and manifest", async () => {
-    const server = await identityServer("ok", 20, { dcStoreSchemaVersion: 9, workbenchSchemaVersion: 13, extractionSchemaVersion: 94, stackLeaseFormatVersion: 2 });
+    const server = await identityServer("ok", 20, {
+      dcStoreSchemaVersion: 9,
+      workbenchSchemaVersion: 13,
+      extractionSchemaVersion: 94,
+      stackLeaseFormatVersion: 2,
+    });
     const result = await probeServer(server, 8000);
-    expect(result).toEqual({ version: "1.2.3", storeSchema: 20, dcStoreSchema: 9, workbenchSchema: 13, extractSchema: 94, leaseSchema: 2, error: null });
+    expect(result).toEqual({
+      version: "1.2.3",
+      storeSchema: 20,
+      dcStoreSchema: 9,
+      workbenchSchema: 13,
+      extractSchema: 94,
+      leaseSchema: 2,
+      error: null,
+    });
   });
 
   onPosix("observes an older schema instead of inferring it from the version", async () => {
     const result = await probeServer(await identityServer("older", 19), 8000);
-    expect(result).toEqual({ version: "1.2.3", storeSchema: 19, dcStoreSchema: null, workbenchSchema: null, extractSchema: null, leaseSchema: null, error: null });
+    expect(result).toEqual({
+      version: "1.2.3",
+      storeSchema: 19,
+      dcStoreSchema: null,
+      workbenchSchema: null,
+      extractSchema: null,
+      leaseSchema: null,
+      error: null,
+    });
   });
 
   onPosix("bounds a server that floods stdout without a response", async () => {
-    const server = await fakeServer("flood", `process.stdout.write("x".repeat(2_000_000)); setInterval(() => {}, 1000);`);
+    const server = await fakeServer(
+      "flood",
+      `process.stdout.write("x".repeat(2_000_000)); setInterval(() => {}, 1000);`,
+    );
     const result = await probeServer(server, 8000);
     expect(result.storeSchema).toBeNull();
     expect(result.error).toMatch(/exceeded .* bytes/);
@@ -353,9 +464,10 @@ describe("parseHookIdentity", () => {
   });
 
   it("survives log noise on stderr-shaped lines without throwing", () => {
-    expect(
-      parseHookIdentity("warning: something\nwaylode-hook 2.0.0\nsubcommands: only-one\n"),
-    ).toEqual({ version: "2.0.0", subcommands: ["only-one"] });
+    expect(parseHookIdentity("warning: something\nwaylode-hook 2.0.0\nsubcommands: only-one\n")).toEqual({
+      version: "2.0.0",
+      subcommands: ["only-one"],
+    });
   });
 
   it("keeps a half-answer half, rather than inventing the missing side", () => {
@@ -404,18 +516,34 @@ describe("classifyHook", () => {
     expect(absent.violations.join(" ")).toContain("silently disabled");
 
     expect(
-      classifyHook({ ...base, binPath: "/usr/bin/waylode-hook", version: "1.0.1", subcommands: ["collision-guard", "command-gate"] }).status,
+      classifyHook({
+        ...base,
+        binPath: "/usr/bin/waylode-hook",
+        version: "1.0.1",
+        subcommands: ["collision-guard", "command-gate"],
+      }).status,
     ).toBe("ok");
   });
 
   it("reports a binary that answered nothing as unresponsive, not absent", () => {
     expect(
-      classifyHook({ ...base, binPath: "/usr/bin/waylode-hook", version: null, subcommands: null, error: "no identity" }).status,
+      classifyHook({
+        ...base,
+        binPath: "/usr/bin/waylode-hook",
+        version: null,
+        subcommands: null,
+        error: "no identity",
+      }).status,
     ).toBe("unresponsive");
   });
 
   it("names both versions when the installed hook is stale", () => {
-    const stale = classifyHook({ ...base, binPath: "/usr/bin/waylode-hook", version: "0.9.0", subcommands: ["collision-guard", "command-gate"] });
+    const stale = classifyHook({
+      ...base,
+      binPath: "/usr/bin/waylode-hook",
+      version: "0.9.0",
+      subcommands: ["collision-guard", "command-gate"],
+    });
     expect(stale.status).toBe("stale");
     expect(stale.violations[0]).toContain("0.9.0");
     expect(stale.violations[0]).toContain("1.0.1");
@@ -425,14 +553,24 @@ describe("classifyHook", () => {
     // The drift a source-only contract test cannot see: the manifest a client
     // reads asks for a subcommand the executable on PATH does not implement,
     // and an unknown subcommand answers with silence by design.
-    const drifted = classifyHook({ ...base, binPath: "/usr/bin/waylode-hook", version: "1.0.1", subcommands: ["collision-guard"] });
+    const drifted = classifyHook({
+      ...base,
+      binPath: "/usr/bin/waylode-hook",
+      version: "1.0.1",
+      subcommands: ["collision-guard"],
+    });
     expect(drifted.status).toBe("stale");
     expect(drifted.violations[0]).toContain("command-gate");
   });
 
   it("ignores extra subcommands the manifest does not ask for", () => {
     expect(
-      classifyHook({ ...base, binPath: "/usr/bin/waylode-hook", version: "1.0.1", subcommands: ["collision-guard", "command-gate", "future-hook"] }).status,
+      classifyHook({
+        ...base,
+        binPath: "/usr/bin/waylode-hook",
+        version: "1.0.1",
+        subcommands: ["collision-guard", "command-gate", "future-hook"],
+      }).status,
     ).toBe("ok");
   });
 });
@@ -530,11 +668,12 @@ describe("the doctor covers both executables the package spawns", () => {
   });
 });
 
-
 describe("the installed plugin cache", () => {
   const shipped = {
     hooks: {
-      PreToolUse: [{ matcher: "^Bash$", hooks: [{ type: "command", command: "waylode-hook command-gate", timeout: 10 }] }],
+      PreToolUse: [
+        { matcher: "^Bash$", hooks: [{ type: "command", command: "waylode-hook command-gate", timeout: 10 }] },
+      ],
       SessionStart: [{ hooks: [{ type: "command", command: "waylode-hook session-brief", timeout: 10 }] }],
       PostToolUse: [{ hooks: [{ type: "command", command: "waylode-hook notify post_tool_use", async: true }] }],
       Stop: [{ hooks: [{ type: "command", command: "waylode-hook notify stop", async: true }] }],
@@ -560,7 +699,9 @@ describe("the installed plugin cache", () => {
   it("names the hooks the installed copy lacks, the ones declared differently, and the ones only it has", () => {
     const stale = {
       hooks: {
-        PreToolUse: [{ matcher: "^Bash$", hooks: [{ type: "command", command: "waylode-hook command-gate", timeout: 5 }] }],
+        PreToolUse: [
+          { matcher: "^Bash$", hooks: [{ type: "command", command: "waylode-hook command-gate", timeout: 5 }] },
+        ],
         SessionStart: shipped.hooks.SessionStart,
         Elicitation: [{ hooks: [{ type: "command", command: "waylode-hook notify elicitation" }] }],
       },
@@ -596,9 +737,9 @@ describe("the installed plugin cache", () => {
     };
     const unread = classifyPluginCache(unreadable, shipped);
     expect(unread.status).toBe("unverifiable");
-    expect(classifyPluginCache({ registry: "unreadable", registryError: "bad json", installs: [] }, shipped).status).toBe(
-      "unverifiable",
-    );
+    expect(
+      classifyPluginCache({ registry: "unreadable", registryError: "bad json", installs: [] }, shipped).status,
+    ).toBe("unverifiable");
     expect(classifyPluginCache(install(shipped), { nothing: true }).status).toBe("unverifiable");
   });
 
@@ -617,14 +758,19 @@ describe("the installed plugin cache", () => {
     await writeFile(path.join(installPath, "hooks", "hooks.json"), JSON.stringify({ hooks: { Stop: [] } }));
     await writeFile(
       path.join(config, "plugins", "installed_plugins.json"),
-      JSON.stringify({ version: 2, plugins: { [PLUGIN_ID]: [{ scope: "user", installPath }], "other@x": [{ installPath: "/nope" }] } }),
+      JSON.stringify({
+        version: 2,
+        plugins: { [PLUGIN_ID]: [{ scope: "user", installPath }], "other@x": [{ installPath: "/nope" }] },
+      }),
     );
     const before = JSON.stringify(
       await Promise.all(
-        [path.join(config, "plugins", "installed_plugins.json"), path.join(installPath, "hooks", "hooks.json")].map(async (file) => {
-          const info = await stat(file);
-          return [file, info.mtimeMs, info.size, await readFile(file, "utf8")];
-        }),
+        [path.join(config, "plugins", "installed_plugins.json"), path.join(installPath, "hooks", "hooks.json")].map(
+          async (file) => {
+            const info = await stat(file);
+            return [file, info.mtimeMs, info.size, await readFile(file, "utf8")];
+          },
+        ),
       ),
     );
     const read = readInstalledPluginHooks(config);
@@ -635,10 +781,12 @@ describe("the installed plugin cache", () => {
     expect(verdict.violations.join("\n")).toMatch(/missing from the installed cache[^\n]*PreToolUse/);
     const after = JSON.stringify(
       await Promise.all(
-        [path.join(config, "plugins", "installed_plugins.json"), path.join(installPath, "hooks", "hooks.json")].map(async (file) => {
-          const info = await stat(file);
-          return [file, info.mtimeMs, info.size, await readFile(file, "utf8")];
-        }),
+        [path.join(config, "plugins", "installed_plugins.json"), path.join(installPath, "hooks", "hooks.json")].map(
+          async (file) => {
+            const info = await stat(file);
+            return [file, info.mtimeMs, info.size, await readFile(file, "utf8")];
+          },
+        ),
       ),
     );
     expect(after).toBe(before);
@@ -668,15 +816,29 @@ describe("the lease row", () => {
   const link = path.join(binDir, "cargo");
 
   it("passes only when a login shell finds the wrapper's own link first", () => {
-    expect(classifyLease({ binDir, linkTarget: "/app/waylode-hook", servesLease: true, resolved: link, error: null }).status).toBe("gated");
+    expect(
+      classifyLease({ binDir, linkTarget: "/app/waylode-hook", servesLease: true, resolved: link, error: null }).status,
+    ).toBe("gated");
   });
 
   it("never prints ok for a cargo that shadows the link", () => {
-    const verdict = classifyLease({ binDir, linkTarget: "/app/waylode-hook", servesLease: true, resolved: "/home/u/.claude-bin/cargo", error: null });
+    const verdict = classifyLease({
+      binDir,
+      linkTarget: "/app/waylode-hook",
+      servesLease: true,
+      resolved: "/home/u/.claude-bin/cargo",
+      error: null,
+    });
     expect(verdict.status).toBe("shadowed");
     expect(verdict.detail).toContain("/home/u/.claude-bin/cargo");
     const report = formatReport({
-      binPath: null, version: null, storeSchema: null, expected: "1", expectedSchema: 1, status: "absent", violations: [],
+      binPath: null,
+      version: null,
+      storeSchema: null,
+      expected: "1",
+      expectedSchema: 1,
+      status: "absent",
+      violations: [],
       lease: { ...verdict, resolved: "/home/u/.claude-bin/cargo", ok: false },
     } as never);
     expect(report).toContain("shadowed by /home/u/.claude-bin/cargo");
@@ -686,71 +848,87 @@ describe("the lease row", () => {
 
   it("says absent when the app made no links, and unverifiable when the shell could not be asked", () => {
     expect(classifyLease({ binDir, linkTarget: null, resolved: null, error: null }).status).toBe("absent");
-    expect(classifyLease({ binDir, linkTarget: "/x", servesLease: true, resolved: null, error: "exit 1" }).status).toBe("unverifiable");
+    expect(classifyLease({ binDir, linkTarget: "/x", servesLease: true, resolved: null, error: "exit 1" }).status).toBe(
+      "unverifiable",
+    );
     // A link target that could not be asked what it is is not a pass either.
-    expect(classifyLease({ binDir, linkTarget: "/x", servesLease: null, resolved: link, error: null }).status).toBe("unverifiable");
+    expect(classifyLease({ binDir, linkTarget: "/x", servesLease: null, resolved: link, error: null }).status).toBe(
+      "unverifiable",
+    );
   });
 
   // POSIX-only: runs sh scripts as the login shell and makes a symlink to a shebang script.
-  it.skipIf(process.platform === "win32")("asks a real login shell, and sees a profile that puts another cargo first", async () => {
-    const root = await scratchDir("lease");
-    const bin = path.join(root, "lease-bin");
-    const other = path.join(root, "other");
-    await mkdir(bin);
-    await mkdir(other);
-    const hook = path.join(root, "waylode-hook");
-    await writeFile(hook, "#!/bin/sh\nprintf 'waylode-hook 9.9.9\\nsubcommands: collision-guard, lease\\n'\n");
-    await chmod(hook, 0o755);
-    const { symlink } = await import("node:fs/promises");
-    await symlink(hook, path.join(bin, "cargo"));
-    const shim = path.join(other, "cargo");
-    await writeFile(shim, "#!/bin/sh\n");
-    await chmod(shim, 0o755);
-    // A shell whose "profile" prepends the other folder, as the owner's does.
-    const shell = path.join(root, "fakeshell");
-    await writeFile(shell, `#!/bin/sh\nPATH="${other}:$PATH"\nexec /bin/sh -c "$2"\n`);
-    await chmod(shell, 0o755);
-    const shadowed = probeLease(bin, { shell });
-    expect(classifyLease(shadowed).status).toBe("shadowed");
-    expect(shadowed.resolved).toBe(shim);
-    // And a shell that leaves PATH alone finds the link first.
-    const plain = path.join(root, "plainshell");
-    await writeFile(plain, '#!/bin/sh\nexec /bin/sh -c "$2"\n');
-    await chmod(plain, 0o755);
-    expect(classifyLease(probeLease(bin, { shell: plain })).status).toBe("gated");
-    // No link: absent, and the shell is never run.
-    expect(classifyLease(probeLease(path.join(root, "nowhere"), { shell })).status).toBe("absent");
-  });
+  it.skipIf(process.platform === "win32")(
+    "asks a real login shell, and sees a profile that puts another cargo first",
+    async () => {
+      const root = await scratchDir("lease");
+      const bin = path.join(root, "lease-bin");
+      const other = path.join(root, "other");
+      await mkdir(bin);
+      await mkdir(other);
+      const hook = path.join(root, "waylode-hook");
+      await writeFile(hook, "#!/bin/sh\nprintf 'waylode-hook 9.9.9\\nsubcommands: collision-guard, lease\\n'\n");
+      await chmod(hook, 0o755);
+      const { symlink } = await import("node:fs/promises");
+      await symlink(hook, path.join(bin, "cargo"));
+      const shim = path.join(other, "cargo");
+      await writeFile(shim, "#!/bin/sh\n");
+      await chmod(shim, 0o755);
+      // A shell whose "profile" prepends the other folder, as the owner's does.
+      const shell = path.join(root, "fakeshell");
+      await writeFile(shell, `#!/bin/sh\nPATH="${other}:$PATH"\nexec /bin/sh -c "$2"\n`);
+      await chmod(shell, 0o755);
+      const shadowed = probeLease(bin, { shell });
+      expect(classifyLease(shadowed).status).toBe("shadowed");
+      expect(shadowed.resolved).toBe(shim);
+      // And a shell that leaves PATH alone finds the link first.
+      const plain = path.join(root, "plainshell");
+      await writeFile(plain, '#!/bin/sh\nexec /bin/sh -c "$2"\n');
+      await chmod(plain, 0o755);
+      expect(classifyLease(probeLease(bin, { shell: plain })).status).toBe("gated");
+      // No link: absent, and the shell is never run.
+      expect(classifyLease(probeLease(path.join(root, "nowhere"), { shell })).status).toBe("absent");
+    },
+  );
 });
 
 describe("the lease row's link target", () => {
   // POSIX-only: a symlink to a shebang script, run through `sh -lc`.
-  it.skipIf(process.platform === "win32")("fails a link to a waylode-hook that cannot be the lease wrapper, however the shell resolves cargo", async () => {
-    const root = await scratchDir("lease-stale");
-    const bin = path.join(root, "lease-bin");
-    await mkdir(bin);
-    // waylode-hook from before build leases: run as cargo, it exits 0 and builds nothing.
-    const stale = path.join(root, "waylode-hook");
-    await writeFile(
-      stale,
-      "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'waylode-hook 0.4.0\\nsubcommands: collision-guard, command-gate\\n'; fi\nexit 0\n",
-    );
-    await chmod(stale, 0o755);
-    const { symlink } = await import("node:fs/promises");
-    await symlink(stale, path.join(bin, "cargo"));
-    const plain = path.join(root, "plainshell");
-    await writeFile(plain, '#!/bin/sh\nexec /bin/sh -c "$2"\n');
-    await chmod(plain, 0o755);
-    const verdict = classifyLease(probeLease(bin, { shell: plain }));
-    expect(verdict.status).toBe("stale");
-    expect(verdict.detail).toContain("lease");
-    const report = formatReport({
-      binPath: null, version: null, storeSchema: null, expected: "1", expectedSchema: 1, status: "absent", violations: [],
-      lease: { ...verdict, resolved: path.join(bin, "cargo"), ok: false },
-    } as never);
-    expect(report).toContain("FAIL (stale)");
-    expect(report).not.toContain("a login shell runs Waylode's lease wrapper");
-  });
+  it.skipIf(process.platform === "win32")(
+    "fails a link to a waylode-hook that cannot be the lease wrapper, however the shell resolves cargo",
+    async () => {
+      const root = await scratchDir("lease-stale");
+      const bin = path.join(root, "lease-bin");
+      await mkdir(bin);
+      // waylode-hook from before build leases: run as cargo, it exits 0 and builds nothing.
+      const stale = path.join(root, "waylode-hook");
+      await writeFile(
+        stale,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then printf 'waylode-hook 0.4.0\\nsubcommands: collision-guard, command-gate\\n'; fi\nexit 0\n",
+      );
+      await chmod(stale, 0o755);
+      const { symlink } = await import("node:fs/promises");
+      await symlink(stale, path.join(bin, "cargo"));
+      const plain = path.join(root, "plainshell");
+      await writeFile(plain, '#!/bin/sh\nexec /bin/sh -c "$2"\n');
+      await chmod(plain, 0o755);
+      const verdict = classifyLease(probeLease(bin, { shell: plain }));
+      expect(verdict.status).toBe("stale");
+      expect(verdict.detail).toContain("lease");
+      const report = formatReport({
+        binPath: null,
+        version: null,
+        storeSchema: null,
+        expected: "1",
+        expectedSchema: 1,
+        status: "absent",
+        violations: [],
+        lease: { ...verdict, resolved: path.join(bin, "cargo"), ok: false },
+      } as never);
+      expect(report).toContain("FAIL (stale)");
+      expect(report).not.toContain("a login shell runs Waylode's lease wrapper");
+    },
+  );
 });
 
 describe("auditHostRegistrations", () => {
@@ -781,10 +959,7 @@ describe("auditHostRegistrations", () => {
     );
     // Codex legacy config.toml
     await mkdir(path.join(home, ".codex"), { recursive: true });
-    await writeFile(
-      path.join(home, ".codex", "config.toml"),
-      "[mcp_servers.gitpulse]\ncommand = \"gitpulse-mcp\"\n",
-    );
+    await writeFile(path.join(home, ".codex", "config.toml"), '[mcp_servers.gitpulse]\ncommand = "gitpulse-mcp"\n');
     // OpenCode legacy opencode.json
     await mkdir(path.join(home, ".config", "opencode"), { recursive: true });
     await writeFile(
@@ -807,10 +982,7 @@ describe("auditHostRegistrations", () => {
       JSON.stringify({ version: 2, plugins: { [PLUGIN_ID]: [{ installPath: "/new" }] } }),
     );
     await mkdir(path.join(cleanHome, ".codex"), { recursive: true });
-    await writeFile(
-      path.join(cleanHome, ".codex", "config.toml"),
-      "[mcp_servers.waylode]\ncommand = \"waylode-mcp\"\n",
-    );
+    await writeFile(path.join(cleanHome, ".codex", "config.toml"), '[mcp_servers.waylode]\ncommand = "waylode-mcp"\n');
     const clean = auditHostRegistrations({ home: cleanHome, env: { HOME: cleanHome } });
     expect(clean.status).toBe("ok");
     expect(clean.findings).toEqual([]);

@@ -1,12 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { STRESS_TIMEOUT_MS, expectWithinBudget } from "../__tests__/perfBudget";
-import {
-  branchLeafName,
-  filterBranchSections,
-  fuzzyMatch,
-  groupBranches,
-  isStaleBranch,
-} from "./groupBranches";
+import { branchLeafName, filterBranchSections, fuzzyMatch, groupBranches, isStaleBranch } from "./groupBranches";
 import type { BranchInfo } from "./types";
 
 function branch(partial: Partial<BranchInfo> & Pick<BranchInfo, "name">): BranchInfo {
@@ -34,43 +28,47 @@ function branch(partial: Partial<BranchInfo> & Pick<BranchInfo, "name">): Branch
 const STALE_SECONDS = 90 * 24 * 60 * 60;
 
 describe("groupBranches stress: 5,000 branches across 50 namespaces", () => {
-  it("groups and filters without blowup, with deterministic ordering", () => {
-    const branches: BranchInfo[] = [];
-    for (let i = 0; i < 5_000; i += 1) {
-      const ns = `ns${String(i % 50).padStart(2, "0")}`;
-      branches.push(branch({ name: `${ns}/br-${i}` }));
-    }
+  it(
+    "groups and filters without blowup, with deterministic ordering",
+    () => {
+      const branches: BranchInfo[] = [];
+      for (let i = 0; i < 5_000; i += 1) {
+        const ns = `ns${String(i % 50).padStart(2, "0")}`;
+        branches.push(branch({ name: `${ns}/br-${i}` }));
+      }
 
-    const startedAt = performance.now();
-    const sections = groupBranches(branches);
-    // Query keeps exactly the one namespace folder: "ns07/" can only
-    // include-match the folder label, and the subsequence scan cannot spell
-    // it out of any other namespace (the "/" pins everything before it to
-    // the two-digit "07").
-    const filtered = filterBranchSections(sections, "ns07/");
-    const elapsedMs = performance.now() - startedAt;
+      const startedAt = performance.now();
+      const sections = groupBranches(branches);
+      // Query keeps exactly the one namespace folder: "ns07/" can only
+      // include-match the folder label, and the subsequence scan cannot spell
+      // it out of any other namespace (the "/" pins everything before it to
+      // the two-digit "07").
+      const filtered = filterBranchSections(sections, "ns07/");
+      const elapsedMs = performance.now() - startedAt;
 
-    expectWithinBudget(elapsedMs, 400, "groupBranches stress");
+      expectWithinBudget(elapsedMs, 400, "groupBranches stress");
 
-    // Correctness spot checks.
-    const local = sections.find((s) => s.id === "local")!;
-    expect(sections).toHaveLength(1);
-    expect(local.branchCount).toBe(5_000);
-    expect(local.folders).toHaveLength(50);
-    const ns07 = local.folders.find((f) => f.label === "ns07")!;
-    expect(ns07.branches).toHaveLength(100);
-    expect(ns07.branches.map((b) => b.name)).toContain("ns07/br-7");
+      // Correctness spot checks.
+      const local = sections.find((s) => s.id === "local")!;
+      expect(sections).toHaveLength(1);
+      expect(local.branchCount).toBe(5_000);
+      expect(local.folders).toHaveLength(50);
+      const ns07 = local.folders.find((f) => f.label === "ns07")!;
+      expect(ns07.branches).toHaveLength(100);
+      expect(ns07.branches.map((b) => b.name)).toContain("ns07/br-7");
 
-    // Query keeps exactly the one namespace folder, with all its branches.
-    expect(filtered).toHaveLength(1);
-    expect(filtered[0].folders).toHaveLength(1);
-    expect(filtered[0].branchCount).toBe(100);
+      // Query keeps exactly the one namespace folder, with all its branches.
+      expect(filtered).toHaveLength(1);
+      expect(filtered[0].folders).toHaveLength(1);
+      expect(filtered[0].branchCount).toBe(100);
 
-    // Determinism: folder labels sorted, and a second run is identical.
-    const labels = local.folders.map((f) => f.label);
-    expect([...labels].sort((a, b) => a.localeCompare(b))).toEqual(labels);
-    expect(JSON.stringify(groupBranches(branches))).toBe(JSON.stringify(sections));
-  }, STRESS_TIMEOUT_MS);
+      // Determinism: folder labels sorted, and a second run is identical.
+      const labels = local.folders.map((f) => f.label);
+      expect([...labels].sort((a, b) => a.localeCompare(b))).toEqual(labels);
+      expect(JSON.stringify(groupBranches(branches))).toBe(JSON.stringify(sections));
+    },
+    STRESS_TIMEOUT_MS,
+  );
 });
 
 describe("groupBranches stress: pathological names", () => {
@@ -78,7 +76,8 @@ describe("groupBranches stress: pathological names", () => {
     const sections = groupBranches([branch({ name: "a/b/c/d/e/f/g/h/i/j" })]);
     const local = sections[0];
     expect(local.branches).toHaveLength(0);
-    let cursor: ReturnType<typeof groupBranches>[number] | ReturnType<typeof groupBranches>[number]["folders"][number] = local;
+    let cursor: ReturnType<typeof groupBranches>[number] | ReturnType<typeof groupBranches>[number]["folders"][number] =
+      local;
     const labels = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
     for (const label of labels) {
       expect(cursor.folders).toHaveLength(1);
@@ -190,7 +189,7 @@ describe("filterBranchSections stress: ordering determinism", () => {
       [
         { name: "v2.0", commit_id: "a", commits_ahead_of_base: 0, commits_behind_base: 0 },
         { name: "v1.0", commit_id: "b", commits_ahead_of_base: 0, commits_behind_base: 0 },
-      ]
+      ],
     );
     expect(grouped.map((s) => s.id)).toEqual(["local", "remote:origin", "remote:upstream", "tags"]);
 

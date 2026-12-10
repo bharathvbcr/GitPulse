@@ -40,11 +40,7 @@
   import { debounce } from "../../async/debounce";
   import { SEARCH_DEBOUNCE_MS } from "../../files/searchLimits";
   import { EMPTY_SEARCH, matchLabel, stepMatch, type SearchResult } from "../../text/lineSearch";
-  import {
-    applyDomHighlights,
-    clearDomHighlights,
-    setActiveDomHighlight,
-  } from "../../files/domSearch";
+  import { applyDomHighlights, clearDomHighlights, setActiveDomHighlight } from "../../files/domSearch";
   import { extractSelectionSeed } from "../../files/fileSearchTarget";
   import FindField from "../FindField.svelte";
   import CodeViewer from "./CodeViewer.svelte";
@@ -125,9 +121,7 @@
    * and refetched the backlinks on every publish.
    */
   const repoPath = $derived(repoPathOverride ?? $currentRepoPath);
-  let note = $derived<MarkdownNote | null>(
-    repoPath && filePath ? { repoPath, path: filePath } : null,
-  );
+  let note = $derived<MarkdownNote | null>(repoPath && filePath ? { repoPath, path: filePath } : null);
 
   /**
    * How long typing must pause before the preview re-renders. A render reads
@@ -454,125 +448,134 @@
   <!-- MarkDev Integrated Header Toolbar -->
   <div class="relative shrink-0 select-none" data-tip-place="above">
     <div bind:this={markdevBar} class="gp-header-scroll">
-      <div class="flex items-center justify-between gap-1.5 @md/markdev:gap-2 px-2 @md/markdev:px-3 py-1.5 min-w-max w-full">
-    <!-- Left: MarkDev Brand & Outline Toggle -->
-    <div class="flex items-center gap-1.5 @md/markdev:gap-2 shrink-0">
-      <div class="hidden @3xs/markdev:flex items-center gap-1.5 py-0.5 px-2 rounded-full bg-surface border border-edge shadow-xs">
-        <MarkDevLogo size={15} />
-        <span class="hidden @2xl/markdev:inline font-semibold text-textPrimary text-meta">MarkDev</span>
-        <span class="hidden @3xl/markdev:inline-flex gp-chip font-mono" data-tone="accent" data-kind="count">.MD</span>
-      </div>
+      <div
+        class="flex items-center justify-between gap-1.5 @md/markdev:gap-2 px-2 @md/markdev:px-3 py-1.5 min-w-max w-full"
+      >
+        <!-- Left: MarkDev Brand & Outline Toggle -->
+        <div class="flex items-center gap-1.5 @md/markdev:gap-2 shrink-0">
+          <div
+            class="hidden @3xs/markdev:flex items-center gap-1.5 py-0.5 px-2 rounded-full bg-surface border border-edge shadow-xs"
+          >
+            <MarkDevLogo size={15} />
+            <span class="hidden @2xl/markdev:inline font-semibold text-textPrimary text-meta">MarkDev</span>
+            <span class="hidden @3xl/markdev:inline-flex gp-chip font-mono" data-tone="accent" data-kind="count"
+              >.MD</span
+            >
+          </div>
 
-      {#if outline.length > 0}
-        <button
-          type="button"
-          onclick={() => (showOutline = !showOutline)}
-          aria-pressed={showOutline}
-          aria-label="{showOutline ? 'Hide' : 'Show'} table of contents"
-          title="{showOutline ? 'Hide' : 'Show'} table of contents"
-          class="gp-btn text-meta {showOutline ? 'border-accent/65 bg-accent/15 text-accent font-semibold' : ''}"
-          data-size="sm"
-        >
-          <ListTree size={12} />
-          <span class="hidden @xl/markdev:inline">Outline</span>
-          <span class="hidden @3xs/markdev:inline text-micro text-faint font-mono">({outline.length})</span>
-        </button>
-      {/if}
+          {#if outline.length > 0}
+            <button
+              type="button"
+              onclick={() => (showOutline = !showOutline)}
+              aria-pressed={showOutline}
+              aria-label="{showOutline ? 'Hide' : 'Show'} table of contents"
+              title="{showOutline ? 'Hide' : 'Show'} table of contents"
+              class="gp-btn text-meta {showOutline ? 'border-accent/65 bg-accent/15 text-accent font-semibold' : ''}"
+              data-size="sm"
+            >
+              <ListTree size={12} />
+              <span class="hidden @xl/markdev:inline">Outline</span>
+              <span class="hidden @3xs/markdev:inline text-micro text-faint font-mono">({outline.length})</span>
+            </button>
+          {/if}
 
-      {#if viewMode === "rendered"}
-        <div class="flex min-w-0 items-center gap-1">
-          <FindField
-            bind:this={mdFindFieldRef}
-            bind:open={mdSearchOpen}
-            bind:mode={mdSearchMode}
-            bind:query={mdSearchQuery}
-            bind:caseSensitive={mdCaseSensitive}
-            bind:regex={mdRegex}
-            bind:input={mdSearchInputEl}
-            registerControl
-            label="Find in document"
-            placeholder="Find in document…"
-            shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
-            goToShortcut={shortcutTextLabel("⌘G", $hostPlatform.os)}
-            lineCount={stats.lineCount}
-            status={matchLabel(rendered.omittedBytes > 0 ? { ...mdSearchResult, truncated: true } : mdSearchResult, mdCurrentMatchIdx)}
-            invalid={mdSearchResult.invalid}
-            hasMatches={mdMarks.length > 0}
-            onstep={stepMdMatch}
-            ongotoline={handleRenderedGoToLine}
-          />
+          {#if viewMode === "rendered"}
+            <div class="flex min-w-0 items-center gap-1">
+              <FindField
+                bind:this={mdFindFieldRef}
+                bind:open={mdSearchOpen}
+                bind:mode={mdSearchMode}
+                bind:query={mdSearchQuery}
+                bind:caseSensitive={mdCaseSensitive}
+                bind:regex={mdRegex}
+                bind:input={mdSearchInputEl}
+                registerControl
+                label="Find in document"
+                placeholder="Find in document…"
+                shortcut={shortcutTextLabel("⌘F", $hostPlatform.os)}
+                goToShortcut={shortcutTextLabel("⌘G", $hostPlatform.os)}
+                lineCount={stats.lineCount}
+                status={matchLabel(
+                  rendered.omittedBytes > 0 ? { ...mdSearchResult, truncated: true } : mdSearchResult,
+                  mdCurrentMatchIdx,
+                )}
+                invalid={mdSearchResult.invalid}
+                hasMatches={mdMarks.length > 0}
+                onstep={stepMdMatch}
+                ongotoline={handleRenderedGoToLine}
+              />
+            </div>
+          {/if}
         </div>
-      {/if}
-    </div>
 
-    <!-- Center: the mode switcher, while the row has room for it -->
-    {#if layout.toolbar === "inline"}
-      {@render modeSwitch()}
-    {/if}
-
-    <!-- Right: Stats Pill & Open in MarkDev / Actions -->
-    <div class="flex items-center gap-1 @md/markdev:gap-1.5 shrink-0">
-      <!-- Reading Stats Pill -->
-      <div class="hidden @5xl/markdev:block select-none">
-        <span class="gp-chip gap-2 font-mono" data-tone="neutral">
-          <span class="flex items-center gap-1">
-            <BookOpen size={10} class="text-accent" />
-            <span>{stats.wordCount} words</span>
-          </span>
-          <span class="text-faint">•</span>
-          <span class="flex items-center gap-1">
-            <Clock size={10} class="text-warn" />
-            <span>~{stats.readingTimeMinutes} min</span>
-          </span>
-        </span>
-      </div>
-
-      {#if viewMode !== "raw"}
-        <button
-          type="button"
-          onclick={() => (wordWrap = !wordWrap)}
-          aria-pressed={wordWrap}
-          aria-label="Toggle word wrap"
-          class="gp-icon-btn {wordWrap ? 'text-accent bg-accent/15' : ''}"
-          data-size="sm"
-          title="Toggle word wrap"
-        >
-          <WrapText size={12} />
-        </button>
-      {/if}
-
-      <button
-        type="button"
-        onclick={handleCopySource}
-        aria-label="Copy raw Markdown text"
-        class="gp-btn text-meta"
-        data-size="sm"
-        title="Copy raw Markdown text"
-      >
-        {#if copiedSource}
-          <Check size={11} class="text-ok" />
-          <span class="hidden @xl/markdev:inline text-ok font-semibold">Copied</span>
-        {:else}
-          <Copy size={11} />
-          <span class="hidden @xl/markdev:inline">Copy</span>
+        <!-- Center: the mode switcher, while the row has room for it -->
+        {#if layout.toolbar === "inline"}
+          {@render modeSwitch()}
         {/if}
-      </button>
 
-      {#if !readOnly}
-      <button
-        type="button"
-        onclick={openInMarkDev}
-        aria-label="Open in MarkDev"
-        class="gp-btn text-meta"
-        data-variant="primary"
-        data-size="sm"
-        title="Open in MarkDev desktop application or default editor"
-      >
-        <ExternalLink size={11} />
-        <span class="hidden @4xl/markdev:inline">Open in MarkDev</span>
-      </button>
-      {/if}
-    </div>
+        <!-- Right: Stats Pill & Open in MarkDev / Actions -->
+        <div class="flex items-center gap-1 @md/markdev:gap-1.5 shrink-0">
+          <!-- Reading Stats Pill -->
+          <div class="hidden @5xl/markdev:block select-none">
+            <span class="gp-chip gap-2 font-mono" data-tone="neutral">
+              <span class="flex items-center gap-1">
+                <BookOpen size={10} class="text-accent" />
+                <span>{stats.wordCount} words</span>
+              </span>
+              <span class="text-faint">•</span>
+              <span class="flex items-center gap-1">
+                <Clock size={10} class="text-warn" />
+                <span>~{stats.readingTimeMinutes} min</span>
+              </span>
+            </span>
+          </div>
+
+          {#if viewMode !== "raw"}
+            <button
+              type="button"
+              onclick={() => (wordWrap = !wordWrap)}
+              aria-pressed={wordWrap}
+              aria-label="Toggle word wrap"
+              class="gp-icon-btn {wordWrap ? 'text-accent bg-accent/15' : ''}"
+              data-size="sm"
+              title="Toggle word wrap"
+            >
+              <WrapText size={12} />
+            </button>
+          {/if}
+
+          <button
+            type="button"
+            onclick={handleCopySource}
+            aria-label="Copy raw Markdown text"
+            class="gp-btn text-meta"
+            data-size="sm"
+            title="Copy raw Markdown text"
+          >
+            {#if copiedSource}
+              <Check size={11} class="text-ok" />
+              <span class="hidden @xl/markdev:inline text-ok font-semibold">Copied</span>
+            {:else}
+              <Copy size={11} />
+              <span class="hidden @xl/markdev:inline">Copy</span>
+            {/if}
+          </button>
+
+          {#if !readOnly}
+            <button
+              type="button"
+              onclick={openInMarkDev}
+              aria-label="Open in MarkDev"
+              class="gp-btn text-meta"
+              data-variant="primary"
+              data-size="sm"
+              title="Open in MarkDev desktop application or default editor"
+            >
+              <ExternalLink size={11} />
+              <span class="hidden @4xl/markdev:inline">Open in MarkDev</span>
+            </button>
+          {/if}
+        </div>
       </div>
     </div>
     <ScrollCue target={markdevBar} axis="x" />
@@ -586,35 +589,39 @@
   <!-- Main Viewport Surface -->
   <div
     bind:this={viewportEl}
-    class="flex-1 flex {layout.outlineVisible && layout.outlineLayout === 'sheet' ? 'flex-col' : 'flex-row'} min-h-0 min-w-0 overflow-hidden relative"
+    class="flex-1 flex {layout.outlineVisible && layout.outlineLayout === 'sheet'
+      ? 'flex-col'
+      : 'flex-row'} min-h-0 min-w-0 overflow-hidden relative"
     data-outline-layout={layout.outlineVisible ? layout.outlineLayout : undefined}
   >
     <!-- Outline / TOC Drawer -->
     {#if showOutline && outline.length > 0}
       <div
-        class="gp-float-card {layout.outlineLayout === 'sheet' ? 'max-h-40' : 'w-56'} shrink-0 flex flex-col select-none"
+        class="gp-float-card {layout.outlineLayout === 'sheet'
+          ? 'max-h-40'
+          : 'w-56'} shrink-0 flex flex-col select-none"
         data-markdev-outline-card
       >
-      <div class="flex-1 min-h-0 p-3 overflow-y-auto gp-scroll">
-        <div class="gp-label mb-2 flex items-center gap-1.5">
-          <Sparkles size={11} class="text-accent" />
-          <span>Document outline</span>
+        <div class="flex-1 min-h-0 p-3 overflow-y-auto gp-scroll">
+          <div class="gp-label mb-2 flex items-center gap-1.5">
+            <Sparkles size={11} class="text-accent" />
+            <span>Document outline</span>
+          </div>
+          <div class="space-y-1">
+            {#each outline as h}
+              <button
+                type="button"
+                onclick={() => scrollToHeading(h.id)}
+                class="w-full text-left truncate rounded-lg py-1 px-1.5 text-xs text-textMuted hover:text-textPrimary hover:bg-surface transition-colors cursor-pointer block"
+                style="padding-left: {(h.level - 1) * 12 + 6}px;"
+                title={h.title}
+              >
+                <span class="text-micro font-mono text-accent mr-1">{"#".repeat(h.level)}</span>
+                <span>{h.title}</span>
+              </button>
+            {/each}
+          </div>
         </div>
-        <div class="space-y-1">
-          {#each outline as h}
-            <button
-              type="button"
-              onclick={() => scrollToHeading(h.id)}
-              class="w-full text-left truncate rounded-lg py-1 px-1.5 text-xs text-textMuted hover:text-textPrimary hover:bg-surface transition-colors cursor-pointer block"
-              style="padding-left: {(h.level - 1) * 12 + 6}px;"
-              title={h.title}
-            >
-              <span class="text-micro font-mono text-accent mr-1">{"#".repeat(h.level)}</span>
-              <span>{h.title}</span>
-            </button>
-          {/each}
-        </div>
-      </div>
       </div>
     {/if}
 
@@ -623,7 +630,9 @@
       <!-- Fully Rendered View -->
       <div
         bind:this={previewContainerEl}
-        class="@container/md-preview flex-1 min-h-0 min-w-0 p-3 @md/md-preview:p-5 @2xl/md-preview:p-8 overflow-auto gp-scroll bg-background select-text {wordWrap ? 'wrap-break-word' : ''}"
+        class="@container/md-preview flex-1 min-h-0 min-w-0 p-3 @md/md-preview:p-5 @2xl/md-preview:p-8 overflow-auto gp-scroll bg-background select-text {wordWrap
+          ? 'wrap-break-word'
+          : ''}"
       >
         <div class="gp-card min-w-0 p-3.5 @md/md-preview:p-6 @2xl/md-preview:p-8 max-w-4xl mx-auto shadow-card">
           {@render page()}
@@ -633,7 +642,7 @@
                 Backlinks ({backlinks.length})
               </div>
               <ul class="space-y-1.5">
-                {#each keyedList(backlinks, (link) => JSON.stringify([link.path, link.line, link.offset])) as { item: link, key: renderKey } (renderKey)}
+                {#each keyedList( backlinks, (link) => JSON.stringify( [link.path, link.line, link.offset] ) ) as { item: link, key: renderKey } (renderKey)}
                   <li class="text-meta">
                     <span class="font-mono text-accent">{link.path}</span>
                     <span class="text-textMuted"> — {link.context}</span>
@@ -677,7 +686,8 @@
       >
         <!-- Raw Editor Pane -->
         <div
-          class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] flex-1 basis-0 overflow-hidden {layout.splitDirection === 'vertical'
+          class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] flex-1 basis-0 overflow-hidden {layout.splitDirection ===
+          'vertical'
             ? 'w-full min-w-0 min-h-0'
             : 'h-full min-h-0 min-w-[260px]'}"
           data-markdev-split-raw
@@ -705,7 +715,9 @@
           bind:this={previewContainerEl}
           class="@container/md-preview flex-1 basis-0 {layout.splitDirection === 'vertical'
             ? 'w-full min-w-0 min-h-0'
-            : 'h-full min-h-0 min-w-[260px]'} p-2.5 @md/md-preview:p-4 @xl/md-preview:p-6 overflow-auto gp-scroll bg-background/60 select-text {wordWrap ? 'wrap-break-word' : ''}"
+            : 'h-full min-h-0 min-w-[260px]'} p-2.5 @md/md-preview:p-4 @xl/md-preview:p-6 overflow-auto gp-scroll bg-background/60 select-text {wordWrap
+            ? 'wrap-break-word'
+            : ''}"
           data-markdev-split-preview
         >
           <div class="gp-card min-w-0 p-3 @md/md-preview:p-5 @xl/md-preview:p-6 max-w-2xl mx-auto shadow-card">

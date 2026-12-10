@@ -76,10 +76,7 @@ async function scratchTree(
   await mkdir(path.join(dir, "plugins", "waylode", ".claude-plugin"), { recursive: true });
   await mkdir(path.join(dir, "plugins", "waylode", ".codex-plugin"), { recursive: true });
 
-  await writeFile(
-    path.join(dir, "package.json"),
-    JSON.stringify({ name: CRATE_NAME, version: v.pkg }, null, 2),
-  );
+  await writeFile(path.join(dir, "package.json"), JSON.stringify({ name: CRATE_NAME, version: v.pkg }, null, 2));
   const bundle: Record<string, unknown> = {};
   if (v.wix !== undefined) bundle.windows = { wix: { version: v.wix } };
   if (v.targets !== undefined) bundle.targets = v.targets;
@@ -264,7 +261,9 @@ describe("release version gate", () => {
     );
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
-    expect(stdout).toMatch(/internal crate lock drift: src-tauri\/crates\/waylode-protocol\/Cargo\.lock \(waylode-protocol\) = "0\.1\.0"/);
+    expect(stdout).toMatch(
+      /internal crate lock drift: src-tauri\/crates\/waylode-protocol\/Cargo\.lock \(waylode-protocol\) = "0\.1\.0"/,
+    );
   });
 
   it("checks optional version fields in root marketplace manifests when present", async () => {
@@ -432,7 +431,9 @@ describe("release version gate", () => {
     };
     const missing = await runScript(["--root", await scratchTree("beta-no-wix", all)]);
     expect(missing.code).toBe(1);
-    expect(missing.stdout).toMatch(/beta 0\.2\.0-beta\.3 needs bundle\.windows\.wix\.version = "0\.2\.0\.3".*found null/);
+    expect(missing.stdout).toMatch(
+      /beta 0\.2\.0-beta\.3 needs bundle\.windows\.wix\.version = "0\.2\.0\.3".*found null/,
+    );
     const stale = await runScript(["--root", await scratchTree("beta-stale-wix", { ...all, wix: "0.2.0.2" })]);
     expect(stale.code).toBe(1);
     expect(stale.stdout).toMatch(/found "0\.2\.0\.2"/);
@@ -450,13 +451,22 @@ describe("release version gate", () => {
       pluginCodex: beta,
       wix: "0.2.0.3",
     };
-    const allTargets = await runScript(["--root", await scratchTree("beta-all-targets", { ...betaBase, targets: "all" })]);
+    const allTargets = await runScript([
+      "--root",
+      await scratchTree("beta-all-targets", { ...betaBase, targets: "all" }),
+    ]);
     expect(allTargets.code).toBe(1);
     expect(allTargets.stdout).toMatch(/beta 0\.2\.0-beta\.3 needs bundle\.targets.*RPM/);
-    const withRpm = await runScript(["--root", await scratchTree("beta-rpm-targets", { ...betaBase, targets: [...BETA_BUNDLE_TARGETS, "rpm"] })]);
+    const withRpm = await runScript([
+      "--root",
+      await scratchTree("beta-rpm-targets", { ...betaBase, targets: [...BETA_BUNDLE_TARGETS, "rpm"] }),
+    ]);
     expect(withRpm.code).toBe(1);
     expect(withRpm.stdout).toMatch(/RPM/);
-    const stableBetaTargets = await runScript(["--root", await scratchTree("stable-beta-targets", { targets: BETA_BUNDLE_TARGETS })]);
+    const stableBetaTargets = await runScript([
+      "--root",
+      await scratchTree("stable-beta-targets", { targets: BETA_BUNDLE_TARGETS }),
+    ]);
     expect(stableBetaTargets.code).toBe(1);
     expect(stableBetaTargets.stdout).toMatch(/stable 0\.4\.2 must set bundle\.targets = "all"/);
   });
@@ -471,7 +481,13 @@ describe("release version gate", () => {
   it("fails a manifest version that is neither release shape, even with no tag", async () => {
     const odd = "0.4.2-rc.1";
     const dir = await scratchTree("odd-suffix", {
-      pkg: odd, tauri: odd, cargoToml: odd, cargoLock: odd, plugin: odd, pluginClaude: odd, pluginCodex: odd,
+      pkg: odd,
+      tauri: odd,
+      cargoToml: odd,
+      cargoLock: odd,
+      plugin: odd,
+      pluginClaude: odd,
+      pluginCodex: odd,
     });
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
@@ -561,7 +577,7 @@ describe("manifest parsers", () => {
   });
 
   it("ignores a commented-out Cargo.toml version", () => {
-    const toml = ['[package]', '# version = "9.9.9"', 'version = "1.2.3"'].join("\n");
+    const toml = ["[package]", '# version = "9.9.9"', 'version = "1.2.3"'].join("\n");
     expect(parseCargoTomlVersion(toml)).toBe("1.2.3");
   });
 
@@ -609,7 +625,6 @@ describe("manifest parsers", () => {
   });
 });
 
-
 it("maps a beta to its MSI version and a stable to none", () => {
   expect(msiVersion("0.2.0-beta.1")).toBe("0.2.0.1");
   expect(msiVersion("1.4.12-beta.65535")).toBe("1.4.12.65535");
@@ -617,6 +632,9 @@ it("maps a beta to its MSI version and a stable to none", () => {
   expect(msiVersion("0.2.0-rc.1")).toBeNull();
 });
 
-it.each(["v01.2.3", "v1.02.3", "v1.2.03", "v9007199254740992.0.0"])("rejects noncanonical or unsafe release tag %s", tag => {
-  expect(parseTag(tag).ok).toBe(false);
-});
+it.each(["v01.2.3", "v1.02.3", "v1.2.03", "v9007199254740992.0.0"])(
+  "rejects noncanonical or unsafe release tag %s",
+  (tag) => {
+    expect(parseTag(tag).ok).toBe(false);
+  },
+);

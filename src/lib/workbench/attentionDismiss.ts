@@ -4,7 +4,15 @@
  * them), so this module only sends the write and folds its receipt into the page
  * the reader is looking at, without re-reading and losing their place.
  */
-import { attentionWrite, updateAttention, WorkbenchError, type AttentionFilter, type AttentionRow, type AttentionWrite, type Page } from "./client";
+import {
+  attentionWrite,
+  updateAttention,
+  WorkbenchError,
+  type AttentionFilter,
+  type AttentionRow,
+  type AttentionWrite,
+  type Page,
+} from "./client";
 
 export type DismissAction = "dismiss" | "restore";
 
@@ -47,10 +55,16 @@ function listed(row: AttentionRow, filter: AttentionFilter, now: number): boolea
  * The page with `updated` in place of its row, or without it when the write took
  * it out of this filter. Counts move with the rows so the page stays truthful.
  */
-export function withAttentionUpdate(page: Page<AttentionRow>, updated: AttentionRow, filter: AttentionFilter, now = Date.now()): Page<AttentionRow> {
+export function withAttentionUpdate(
+  page: Page<AttentionRow>,
+  updated: AttentionRow,
+  filter: AttentionFilter,
+  now = Date.now(),
+): Page<AttentionRow> {
   const index = page.items.findIndex((row) => row.id === updated.id);
   if (index < 0) return page;
-  if (listed(updated, filter, now)) return { ...page, items: page.items.map((row, at) => (at === index ? updated : row)) };
+  if (listed(updated, filter, now))
+    return { ...page, items: page.items.map((row, at) => (at === index ? updated : row)) };
   const items = page.items.filter((_, at) => at !== index);
   return { ...page, items, shown: items.length, total: Math.max(items.length, page.total - 1) };
 }

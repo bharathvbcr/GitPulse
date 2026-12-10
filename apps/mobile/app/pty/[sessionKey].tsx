@@ -106,9 +106,7 @@ export default function PtyDrawerScreen() {
 
   const handleBiometricUnlock = async () => {
     setStepUpError(null);
-    const result = await WaylodeCrypto.authenticateBiometricStepUp(
-      `Unlock time-boxed PTY input for ${decodedKey}`,
-    );
+    const result = await WaylodeCrypto.authenticateBiometricStepUp(`Unlock time-boxed PTY input for ${decodedKey}`);
     if (result.ok && result.attested_at_ms) {
       setBiometricAttestedAtMs(result.attested_at_ms);
     } else {
@@ -116,19 +114,14 @@ export default function PtyDrawerScreen() {
     }
   };
 
-  const remainingSec =
-    grant && grant.expires_at_ms > nowMs
-      ? Math.ceil((grant.expires_at_ms - nowMs) / 1000)
-      : 0;
+  const remainingSec = grant && grant.expires_at_ms > nowMs ? Math.ceil((grant.expires_at_ms - nowMs) / 1000) : 0;
 
   return (
     <View style={styles.screen}>
       {/* Opus P0-7 Read-Only / Consent Status Banner */}
       <View style={[styles.banner, inputUnlocked ? styles.bannerUnlocked : styles.bannerLocked]}>
         <Text style={styles.bannerTitle}>
-          {inputUnlocked
-            ? `PTY INPUT UNLOCKED (${remainingSec}s left) • AUDITED`
-            : "READ-ONLY PTY STREAM (Opus P0-7)"}
+          {inputUnlocked ? `PTY INPUT UNLOCKED (${remainingSec}s left) • AUDITED` : "READ-ONLY PTY STREAM (Opus P0-7)"}
         </Text>
         <Text style={styles.bannerBody}>
           {!grant || remainingSec <= 0
@@ -144,10 +137,7 @@ export default function PtyDrawerScreen() {
           </Pressable>
         )}
         {inputUnlocked && (
-          <Pressable
-            style={styles.relockBtn}
-            onPress={() => setBiometricAttestedAtMs(null)}
-          >
+          <Pressable style={styles.relockBtn} onPress={() => setBiometricAttestedAtMs(null)}>
             <Text style={styles.unlockBtnText}>Lock Back to Read-Only</Text>
           </Pressable>
         )}

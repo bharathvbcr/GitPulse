@@ -1,27 +1,50 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { copyText } from "../desktop/clipboard";
-import { copyDevmapLogs, DEVMAP_LOG_READ_TIMEOUT_MS, formatDevmapLogs, type DevmapDiagnosticContext } from "./diagnostics";
+import {
+  copyDevmapLogs,
+  DEVMAP_LOG_READ_TIMEOUT_MS,
+  formatDevmapLogs,
+  type DevmapDiagnosticContext,
+} from "./diagnostics";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 vi.mock("../desktop/clipboard", () => ({ copyText: vi.fn() }));
 
 const context: DevmapDiagnosticContext = {
-  repository: "/repo", view: "navigator", building: true,
+  repository: "/repo",
+  view: "navigator",
+  building: true,
   cli: { available: false, reason: "devmap binary missing" },
   map: { available: false, reason: "map missing", path: "/repo/.devmap/repo_map.json" },
   graph: null,
-  liveIndex: { phase: "failed", decision: null, reason: "store locked", updatedAt: 0, revision: 0, refreshing: false, stage: null },
+  liveIndex: {
+    phase: "failed",
+    decision: null,
+    reason: "store locked",
+    updatedAt: 0,
+    revision: 0,
+    refreshing: false,
+    stage: null,
+  },
   errors: ["build refused"],
 };
 
 describe("DevMap diagnostic export", () => {
-  beforeEach(() => { vi.resetAllMocks(); vi.mocked(copyText).mockResolvedValue(true); });
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.mocked(copyText).mockResolvedValue(true);
+  });
   afterEach(() => vi.useRealTimers());
 
   it("copies context and DevMap-only native logs through the shared clipboard", async () => {
-    vi.mocked(invoke).mockResolvedValueOnce(["now INFO [devmap] run=1 started", "now INFO [git] unrelated"])
-      .mockResolvedValueOnce({ path: "/logs/gitpulse.log", lines: ["then INFO [devmap] last failure"], degraded: "older entries omitted" });
+    vi.mocked(invoke)
+      .mockResolvedValueOnce(["now INFO [devmap] run=1 started", "now INFO [git] unrelated"])
+      .mockResolvedValueOnce({
+        path: "/logs/gitpulse.log",
+        lines: ["then INFO [devmap] last failure"],
+        degraded: "older entries omitted",
+      });
     expect(await copyDevmapLogs(context, () => true)).toBe("copied");
     const text = vi.mocked(copyText).mock.calls[0][0];
     expect(text).toContain("devmap binary missing");
@@ -42,7 +65,8 @@ describe("DevMap diagnostic export", () => {
 
   it("bounds stalled IPC reads and does not erase a successful source", async () => {
     vi.useFakeTimers();
-    vi.mocked(invoke).mockImplementationOnce(() => new Promise(() => {}))
+    vi.mocked(invoke)
+      .mockImplementationOnce(() => new Promise(() => {}))
       .mockResolvedValueOnce({ path: "/logs", lines: ["now INFO [devmap] retained"], degraded: null });
     const copy = copyDevmapLogs(context, () => true);
     await vi.advanceTimersByTimeAsync(DEVMAP_LOG_READ_TIMEOUT_MS);
@@ -68,8 +92,11 @@ describe("DevMap diagnostic export", () => {
   it("redacts credentials and reports truncation on oversized diagnostic sections", () => {
     const secret = `ghp_${"A".repeat(36)}`;
     const line = `now INFO [devmap] ${secret} ${"x".repeat(200_000)} final failure`;
-    const text = formatDevmapLogs(context, { status: "fulfilled", value: [line] },
-      { status: "fulfilled", value: { path: "", lines: [], degraded: "logging unavailable" } });
+    const text = formatDevmapLogs(
+      context,
+      { status: "fulfilled", value: [line] },
+      { status: "fulfilled", value: { path: "", lines: [], degraded: "logging unavailable" } },
+    );
     expect(text).not.toContain(secret);
     expect(text).toContain("section truncated");
     expect(text).toContain("final failure");
@@ -80,8 +107,11 @@ describe("DevMap diagnostic export", () => {
   it("keeps URL credential redaction with numeric and punctuation prefixes", () => {
     for (const prefix of ["", "9", "1.-", "prefix_", "x-"]) {
       const line = `now INFO [devmap] ${prefix}https://user:opaque-password@example.test`;
-      const text = formatDevmapLogs(context, { status: "fulfilled", value: [line] },
-        { status: "fulfilled", value: { path: "", lines: [], degraded: null } });
+      const text = formatDevmapLogs(
+        context,
+        { status: "fulfilled", value: [line] },
+        { status: "fulfilled", value: { path: "", lines: [], degraded: null } },
+      );
       expect(text).not.toContain("opaque-password");
       expect(text).toContain(`${prefix}https://user:<redacted>@example.test`);
     }

@@ -18,15 +18,7 @@ export type SandboxOwner =
   | "remote_container";
 
 export type ContainerRuntimeKind =
-  | "auto"
-  | "docker"
-  | "podman"
-  | "kiri"
-  | "orbstack"
-  | "colima"
-  | "rancher"
-  | "apple_container"
-  | "remote_ssh";
+  "auto" | "docker" | "podman" | "kiri" | "orbstack" | "colima" | "rancher" | "apple_container" | "remote_ssh";
 
 export type EgressMode = "open" | "allowlist" | "deny_all";
 

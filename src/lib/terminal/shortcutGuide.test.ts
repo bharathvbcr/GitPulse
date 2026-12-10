@@ -26,7 +26,10 @@ describe("terminal guide shortcuts", () => {
   });
 
   it("prints find and text size the way each host is actually bound", () => {
-    expect(terminalGuideShortcuts("macos").find((row) => row.description === "Find in the terminal")?.keys).toEqual(["⌘", "F"]);
+    expect(terminalGuideShortcuts("macos").find((row) => row.description === "Find in the terminal")?.keys).toEqual([
+      "⌘",
+      "F",
+    ]);
     expect(terminalGuideShortcuts("windows").find((row) => row.description === "Find in the terminal")?.keys).toEqual([
       "Ctrl",
       "Shift",
@@ -57,7 +60,9 @@ describe("terminal guide shortcuts", () => {
 
   it("lists the dock section chords for every host", () => {
     const row = (os: "macos" | "windows" | "linux") =>
-      terminalGuideShortcuts(os).find((entry) => entry.description === "Dock: Shell, Agents, Explorer (toggle) or Console");
+      terminalGuideShortcuts(os).find(
+        (entry) => entry.description === "Dock: Shell, Agents, Explorer (toggle) or Console",
+      );
     expect(row("macos")?.keys).toEqual(["⌘", "⌥", "⇧", "1–4"]);
     expect(row("windows")?.keys).toEqual(["Ctrl", "Alt", "Shift", "1–4"]);
     expect(row("linux")?.keys).toEqual(["Ctrl", "Alt", "Shift", "1–4"]);
@@ -77,13 +82,25 @@ describe("terminal guide shortcuts", () => {
     expect(mac.find((r) => r.description === "Previous / next visible split pane")?.keys).toEqual(["⌘", "⌥", "[ / ]"]);
     expect(mac.find((r) => r.description === "Previous / next terminal pair")?.keys).toEqual(["⌘", "⌥", "⇧", "[ / ]"]);
     expect(mac.find((r) => r.description === "Jump directly to split pane 1–8")?.keys).toEqual(["⌘", "⌥", "1–8"]);
-    expect(mac.find((r) => r.description === "Close split view and keep active session")?.keys).toEqual(["⌘", "⌥", "0"]);
+    expect(mac.find((r) => r.description === "Close split view and keep active session")?.keys).toEqual([
+      "⌘",
+      "⌥",
+      "0",
+    ]);
 
     const win = terminalGuideShortcuts("windows");
     expect(win.find((r) => r.description === "Split terminal right")?.keys).toEqual(["Ctrl", "Shift", "D"]);
     expect(win.find((r) => r.description === "Zoom or restore split pane")?.keys).toEqual(["Ctrl", "Shift", "Enter"]);
-    expect(win.find((r) => r.description === "Previous / next visible split pane")?.keys).toEqual(["Ctrl", "Alt", "[ / ]"]);
+    expect(win.find((r) => r.description === "Previous / next visible split pane")?.keys).toEqual([
+      "Ctrl",
+      "Alt",
+      "[ / ]",
+    ]);
     expect(win.find((r) => r.description === "Jump directly to split pane 1–8")?.keys).toEqual(["Ctrl", "Alt", "1–8"]);
-    expect(win.find((r) => r.description === "Close split view and keep active session")?.keys).toEqual(["Ctrl", "Alt", "0"]);
+    expect(win.find((r) => r.description === "Close split view and keep active session")?.keys).toEqual([
+      "Ctrl",
+      "Alt",
+      "0",
+    ]);
   });
 });

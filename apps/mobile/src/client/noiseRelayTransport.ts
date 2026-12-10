@@ -1,12 +1,6 @@
-import {
-  WaylodeCrypto,
-  assertNoRawKeyMaterial,
-} from "@waylode/crypto";
+import { WaylodeCrypto, assertNoRawKeyMaterial } from "@waylode/crypto";
 import type { OuterFrame, SignedRevocationList } from "../protocol/types";
-import type {
-  ControlPlaneTransport,
-  EncryptedTunnelSocket,
-} from "./ControlPlaneClient";
+import type { ControlPlaneTransport, EncryptedTunnelSocket } from "./ControlPlaneClient";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -47,10 +41,7 @@ export interface NoiseRelayTransportOptions {
   readonly getDeviceId: () => string;
   readonly getPairedHost: () => PairedRelayHost | null;
   readonly getHostEpoch: () => number;
-  readonly createRawSocket?: (
-    url: string,
-    headers: Record<string, string>,
-  ) => RawCarrierSocketLike;
+  readonly createRawSocket?: (url: string, headers: Record<string, string>) => RawCarrierSocketLike;
   readonly fetchImpl?: RelayFetchImpl;
   readonly crypto?: NoiseRelayCryptoFacade;
   readonly now?: () => number;
@@ -106,9 +97,7 @@ export function assertSecureRelayUrl(rawUrl: string): URL {
     );
   }
 
-  throw new Error(
-    `SECURITY VIOLATION: Unsupported relay URL scheme "${parsed.protocol}". Use https:// or wss://.`,
-  );
+  throw new Error(`SECURITY VIOLATION: Unsupported relay URL scheme "${parsed.protocol}". Use https:// or wss://.`);
 }
 
 export function toHttpBaseUrl(wsOrHttpUrl: string): string {
@@ -173,18 +162,17 @@ export function base64ToUtf8(inputB64: string): string {
   throw new Error("Base64 decoder unavailable in current runtime.");
 }
 
-function defaultCreateRawSocket(
-  url: string,
-  headers: Record<string, string>,
-): RawCarrierSocketLike {
+function defaultCreateRawSocket(url: string, headers: Record<string, string>): RawCarrierSocketLike {
   assertSecureRelayUrl(url);
-  const RnWs = (globalThis as unknown as {
-    WebSocket?: new (
-      u: string,
-      protocols?: string | string[],
-      options?: { headers?: Record<string, string> },
-    ) => RawCarrierSocketLike;
-  }).WebSocket;
+  const RnWs = (
+    globalThis as unknown as {
+      WebSocket?: new (
+        u: string,
+        protocols?: string | string[],
+        options?: { headers?: Record<string, string> },
+      ) => RawCarrierSocketLike;
+    }
+  ).WebSocket;
   if (!RnWs) {
     throw new Error("WebSocket carrier unavailable in current runtime.");
   }
@@ -197,11 +185,7 @@ function classifyOutboundFrame(rawJson: string): OuterFrame["class"] {
     if (parsed.type === "approval_decide" || parsed.type === "approval_created") {
       return "approval";
     }
-    if (
-      parsed.type === "pty_input" ||
-      parsed.type === "pty_output" ||
-      parsed.type === "pty_resize"
-    ) {
+    if (parsed.type === "pty_input" || parsed.type === "pty_output" || parsed.type === "pty_resize") {
       return "pty";
     }
   } catch {
@@ -234,9 +218,7 @@ function assertCryptoFacadeAvailable(crypto: NoiseRelayCryptoFacade): void {
   ];
   for (const fnName of required) {
     if (typeof crypto[fnName] !== "function") {
-      throw new Error(
-        `Fail-closed: Native WaylodeCrypto.${fnName} is unavailable. Plaintext fallback is forbidden.`,
-      );
+      throw new Error(`Fail-closed: Native WaylodeCrypto.${fnName} is unavailable. Plaintext fallback is forbidden.`);
     }
   }
 }
@@ -262,9 +244,7 @@ function normalizeRequestUri(urlOrPath: string): string {
  *   and a 1024-bit sliding replay window in Rust `TunnelSession`.
  * - Never sends or accepts unencrypted `ControlPlaneEvent` JSON on the wire.
  */
-export function createNoiseRelayTransport(
-  options: NoiseRelayTransportOptions,
-): ControlPlaneTransport {
+export function createNoiseRelayTransport(options: NoiseRelayTransportOptions): ControlPlaneTransport {
   const crypto = (options.crypto ?? WaylodeCrypto) as NoiseRelayCryptoFacade;
   const createRawSocket = options.createRawSocket ?? defaultCreateRawSocket;
   const now = options.now ?? (() => Date.now());
@@ -290,8 +270,7 @@ export function createNoiseRelayTransport(
     const authHeaders: Record<string, string> = { ...signed, ...(extraHeaders ?? {}) };
 
     const fetchFn =
-      options.fetchImpl ??
-      ((globalThis as unknown as { fetch?: RelayFetchImpl }).fetch as RelayFetchImpl | undefined);
+      options.fetchImpl ?? ((globalThis as unknown as { fetch?: RelayFetchImpl }).fetch as RelayFetchImpl | undefined);
     if (!fetchFn) {
       throw new Error("Fetch API unavailable in current runtime.");
     }
@@ -413,9 +392,7 @@ export function createNoiseRelayTransport(
           failClosedClose(
             1008,
             "unpaired_no_remote_cert",
-            new Error(
-              "Fail-closed: Cannot open Noise IK tunnel without a paired host DeviceCertificate v2.",
-            ),
+            new Error("Fail-closed: Cannot open Noise IK tunnel without a paired host DeviceCertificate v2."),
           );
           return;
         }
@@ -457,19 +434,12 @@ export function createNoiseRelayTransport(
           const activeHost = options.getPairedHost();
           const setupTunnel = async () => {
             if (!activeHost?.remoteCertJson) {
-              throw new Error(
-                "Fail-closed: Missing paired host DeviceCertificate v2 during Noise IK setup.",
-              );
+              throw new Error("Fail-closed: Missing paired host DeviceCertificate v2 during Noise IK setup.");
             }
 
-            const revocations = await fetchJson<SignedRevocationList>(
-              "GET",
-              "/v1/identity/revocations",
-            );
+            const revocations = await fetchJson<SignedRevocationList>("GET", "/v1/identity/revocations");
             if (!isValidSignedRevocationList(revocations)) {
-              throw new Error(
-                "Fail-closed: Relay returned invalid or unsigned SignedRevocationList.",
-              );
+              throw new Error("Fail-closed: Relay returned invalid or unsigned SignedRevocationList.");
             }
 
             const hostEpoch = options.getHostEpoch();
@@ -529,12 +499,7 @@ export function createNoiseRelayTransport(
                 : typeof rec.msg2_b64 === "string"
                   ? rec.msg2_b64
                   : "";
-            if (
-              !tunnelSessionId ||
-              tunnelReady ||
-              (respStreamId && respStreamId !== activeStreamId) ||
-              !msg2B64
-            ) {
+            if (!tunnelSessionId || tunnelReady || (respStreamId && respStreamId !== activeStreamId) || !msg2B64) {
               failClosedClose(
                 1011,
                 "noise_ik_resp_invalid",
@@ -560,9 +525,7 @@ export function createNoiseRelayTransport(
           if (rec.v === 1 && typeof rec.ciphertext_b64 === "string") {
             const frame = parsed as OuterFrame;
             if (!tunnelSessionId || !tunnelReady) {
-              errorHandler?.(
-                new Error("Fail-closed: Received GPTF OuterFrame before Noise IK completed."),
-              );
+              errorHandler?.(new Error("Fail-closed: Received GPTF OuterFrame before Noise IK completed."));
               return;
             }
             if (frame.stream_id !== activeStreamId) {

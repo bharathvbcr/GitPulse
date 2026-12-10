@@ -25,8 +25,7 @@ function escapeRegExp(value: string): string {
  * backslashes a Rust `{:?}` prints). The name ends at a separator, a quote or
  * whitespace.
  */
-const GENERIC_HOME =
-  /(?:[A-Za-z]:[\\/]+Users[\\/]+|\/Users\/|\/home\/)[^\\/\s"'`:;,)\]}<>|]+/gi;
+const GENERIC_HOME = /(?:[A-Za-z]:[\\/]+Users[\\/]+|\/Users\/|\/home\/)[^\\/\s"'`:;,)\]}<>|]+/gi;
 
 /** A home that is spelled the Windows way, so a log may use any letter case. */
 function isWindowsHome(home: string): boolean {
@@ -137,7 +136,9 @@ export function buildIssueReport(input: IssueReportInput): string {
       ? [
           `Log files: ${logs.files.length}, ${formatLogBytes(logs.total_bytes)}${logs.oldest_retained_utc ? `, oldest ${logs.oldest_retained_utc}` : ""}`,
           `Detailed logging: ${logs.detailed ? "on" : "off"}`,
-          ...logFilesNotices(logs).filter((n) => n.tone === "warn").map((n) => `Log note: ${n.text}`),
+          ...logFilesNotices(logs)
+            .filter((n) => n.tone === "warn")
+            .map((n) => `Log note: ${n.text}`),
         ]
       : []),
     "",

@@ -132,20 +132,24 @@
   {@const View = view}
   <View {...props} />
 {:else if failure}
-  <div
-    class="flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center font-sans"
-    role="alert"
-  >
+  <div class="flex-1 flex flex-col items-center justify-center gap-2 p-6 text-center font-sans" role="alert">
     <span class="text-sm text-textPrimary">{name} couldn't be loaded.</span>
     <span class="text-meta text-textMuted max-w-md">{failure}</span>
     <span class="text-meta text-textMuted max-w-md">
-      This view ships as its own chunk, so a failed load means the install is
-      incomplete — not that the view has nothing to show.
+      This view ships as its own chunk, so a failed load means the install is incomplete — not that the view has nothing
+      to show.
     </span>
     <!-- A button, rather than telling the user to reopen the window: a
          transient fetch failure is the common case, and retrying in place
          keeps the rest of the session (open tabs, terminal, selection). -->
-    <button type="button" class="gp-btn mt-1" onclick={() => { failure = null; attempt += 1; }}>
+    <button
+      type="button"
+      class="gp-btn mt-1"
+      onclick={() => {
+        failure = null;
+        attempt += 1;
+      }}
+    >
       Try again
     </button>
   </div>
@@ -153,12 +157,7 @@
   <!-- A skeleton rather than a line of centred text: the pane is about to be
        filled, and a placeholder that occupies roughly the same space does not
        jump when it is. The accessible name still says what is arriving. -->
-  <div
-    class="flex-1 flex flex-col gap-3 p-4 font-sans"
-    role="status"
-    aria-busy="true"
-    aria-label="Loading {name}"
-  >
+  <div class="flex-1 flex flex-col gap-3 p-4 font-sans" role="status" aria-busy="true" aria-label="Loading {name}">
     <Skeleton variant="text" width="35%" height="1rem" />
     <Skeleton variant="card" />
     <Skeleton variant="text" count={4} />

@@ -36,11 +36,7 @@ export interface SnippetPart {
   highlighted: boolean;
 }
 
-export function searchTranscriptFts(
-  repoPath: string,
-  query: string,
-  limit = 25,
-): Promise<TranscriptFtsHit[]> {
+export function searchTranscriptFts(repoPath: string, query: string, limit = 25): Promise<TranscriptFtsHit[]> {
   return invoke<TranscriptFtsHit[]>("cmd_transcript_fts_search", {
     repoPath,
     query,
@@ -48,10 +44,7 @@ export function searchTranscriptFts(
   });
 }
 
-export function getMcpInspectorRecent(
-  toolFilter?: string | null,
-  limit = 100,
-): Promise<McpInspectorSnapshot> {
+export function getMcpInspectorRecent(toolFilter?: string | null, limit = 100): Promise<McpInspectorSnapshot> {
   return invoke<McpInspectorSnapshot>("cmd_mcp_inspector_recent", {
     toolFilter: toolFilter?.trim() ? toolFilter.trim() : null,
     limit,

@@ -22,9 +22,9 @@ function functionSource(name: string): string {
  * the right thing to enumerate from.
  */
 function guardedCommands(): string[] {
-  const found = [
-    ...source.matchAll(/pub async fn (cmd_\w+)\([^)]*\)\s*->\s*Result<Guarded</gs),
-  ].map((match) => match[1]);
+  const found = [...source.matchAll(/pub async fn (cmd_\w+)\([^)]*\)\s*->\s*Result<Guarded</gs)].map(
+    (match) => match[1],
+  );
   return [...new Set(found)];
 }
 
@@ -53,8 +53,10 @@ describe("native mutation policy contract", () => {
         body = source.slice(start, source.indexOf("\n}\n", start));
         // Each rewritten path is judged on its own path: one at a time, or as
         // one batch of per-path verdicts (`guard_files`), every one recorded.
-        const perPath = body.includes('guard_file(repo_path, path, "modify")')
-          || (body.includes('guard_files(repo_path, &rewrites, "modify")') && /for verdict in guard_files\([^)]*\)\?\s*\{\s*fold\.record\(verdict\)/.test(body));
+        const perPath =
+          body.includes('guard_file(repo_path, path, "modify")') ||
+          (body.includes('guard_files(repo_path, &rewrites, "modify")') &&
+            /for verdict in guard_files\([^)]*\)\?\s*\{\s*fold\.record\(verdict\)/.test(body));
         expect(perPath, `${delegate} must judge each path it rewrites`).toBe(true);
       }
       // `guard` judges a rendered command line; `guard_file` judges a path.
@@ -64,8 +66,11 @@ describe("native mutation policy contract", () => {
       // those two, which the next test pins so it cannot become a bypass.
       // `guard_background` is the same gate for a command nobody clicked (the
       // auto-fetch timer); the next-but-one test pins that it is a real call.
-      const judged = body.includes("guard(") || body.includes("guard_file(") || body.includes("guard_move(")
-        || body.includes("guard_background(");
+      const judged =
+        body.includes("guard(") ||
+        body.includes("guard_file(") ||
+        body.includes("guard_move(") ||
+        body.includes("guard_background(");
       expect(judged, `${name} returns Guarded<..> but never calls the write gate`).toBe(true);
     }
   });
@@ -90,12 +95,7 @@ describe("native mutation policy contract", () => {
     // Regression guard for the derivation itself: these were the whole
     // contract before it was derived, so losing them means the regex broke.
     const commands = guardedCommands();
-    for (const name of [
-      "cmd_stage_file",
-      "cmd_unstage_file",
-      "cmd_fetch",
-      "cmd_stash_save",
-    ]) {
+    for (const name of ["cmd_stage_file", "cmd_unstage_file", "cmd_fetch", "cmd_stash_save"]) {
       expect(commands).toContain(name);
       expect(functionSource(name)).toContain("guard(");
     }

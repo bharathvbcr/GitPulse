@@ -17,7 +17,7 @@ describe("QuickEnhanceSheet", () => {
     expect(source).toContain("TaskManviAssist");
     expect(source).toContain("quick");
     expect(source).toContain("quick-enhance-title");
-    expect(source).toContain("aria-labelledby=\"quick-enhance-title\"");
+    expect(source).toContain('aria-labelledby="quick-enhance-title"');
     expect(source).not.toMatch(/\bbackdrop-blur-/);
     expect(source).toContain("onBusy=");
     expect(source).toContain("Open full editor");

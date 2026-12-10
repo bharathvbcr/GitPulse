@@ -58,19 +58,13 @@ let userReduced = false;
 /** The system's last answer, so a change of the user's choice can re-stamp. */
 let systemState: Transparency = "standard";
 
-export function setUserTransparencyReduced(
-  reduced: boolean,
-  target?: TransparencyTarget | null,
-): void {
+export function setUserTransparencyReduced(reduced: boolean, target?: TransparencyTarget | null): void {
   userReduced = reduced;
   applyTransparency(systemState, target);
 }
 
 /** Stamps `reduced` or `unknown`; clears the attribute for `standard`. */
-export function applyTransparency(
-  state: Transparency,
-  target?: TransparencyTarget | null,
-): void {
+export function applyTransparency(state: Transparency, target?: TransparencyTarget | null): void {
   systemState = state;
   const root = target ?? documentRoot();
   if (!root) return;
@@ -93,8 +87,7 @@ export interface TransparencySource {
 function nativeSource(): TransparencySource {
   return {
     read: () => invoke<AccessibilityDisplay>(ACCESSIBILITY_COMMAND),
-    subscribe: (receive) =>
-      listen<AccessibilityDisplay>(ACCESSIBILITY_EVENT, ({ payload }) => receive(payload)),
+    subscribe: (receive) => listen<AccessibilityDisplay>(ACCESSIBILITY_EVENT, ({ payload }) => receive(payload)),
     onRecheck: (recheck) => {
       if (typeof window === "undefined") return () => {};
       window.addEventListener("focus", recheck);
@@ -109,9 +102,7 @@ function isDisplay(value: unknown): value is AccessibilityDisplay {
   if (typeof value !== "object" || value === null) return false;
   const v = value as Record<string, unknown>;
   return (
-    (v.reduceTransparency === "reduced" ||
-      v.reduceTransparency === "standard" ||
-      v.reduceTransparency === "unknown") &&
+    (v.reduceTransparency === "reduced" || v.reduceTransparency === "standard" || v.reduceTransparency === "unknown") &&
     typeof v.seq === "number"
   );
 }

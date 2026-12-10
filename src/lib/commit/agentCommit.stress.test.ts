@@ -91,10 +91,7 @@ describe("agentCommit stress testing & hardening", () => {
       for (const name of ["agy", "claude"]) {
         const script = join(bin, name);
         // NUL-separated argv, plus the directory the shell actually reached.
-        writeFileSync(
-          script,
-          '#!/bin/sh\nout="$GP_ARGV_OUT"\npwd > "$out.cwd"\nprintf \'%s\\0\' "$@" > "$out"\n',
-        );
+        writeFileSync(script, '#!/bin/sh\nout="$GP_ARGV_OUT"\npwd > "$out.cwd"\nprintf \'%s\\0\' "$@" > "$out"\n');
         chmodSync(script, 0o755);
       }
     });
@@ -142,59 +139,67 @@ describe("agentCommit stress testing & hardening", () => {
       return { status: result.status, stderr: `${ended}${result.stderr}`, argv, cwd };
     }
 
-    it("hands every hostile prompt to the agent byte-for-byte and executes none of it", {
-      timeout: shells.length * payloads().length * 2 * SHELL_CASE_BUDGET_MS,
-    }, () => {
-      expect(shells.length).toBeGreaterThan(0);
-      const repo = join(sandbox, `repo $(touch ${marker()}) \`touch ${marker()}\` it's`);
-      mkdirSync(repo, { recursive: true });
-      const realRepo = realpathSync(repo);
-      let runs = 0;
-      for (const shell of shells) {
-        for (const prompt of payloads()) {
-          for (const launcher of ["agy", "claude"] as const) {
-            const label = `${shell} ${launcher} ${JSON.stringify(prompt)}`;
+    it(
+      "hands every hostile prompt to the agent byte-for-byte and executes none of it",
+      {
+        timeout: shells.length * payloads().length * 2 * SHELL_CASE_BUDGET_MS,
+      },
+      () => {
+        expect(shells.length).toBeGreaterThan(0);
+        const repo = join(sandbox, `repo $(touch ${marker()}) \`touch ${marker()}\` it's`);
+        mkdirSync(repo, { recursive: true });
+        const realRepo = realpathSync(repo);
+        let runs = 0;
+        for (const shell of shells) {
+          for (const prompt of payloads()) {
+            for (const launcher of ["agy", "claude"] as const) {
+              const label = `${shell} ${launcher} ${JSON.stringify(prompt)}`;
+              const outcome = run(shell, getAgentCommitCliCommand(launcher, prompt, repo));
+              runs += 1;
+              expect(outcome.status, `${label}: ${outcome.stderr}`).toBe(0);
+              const expected = launcher === "agy" ? ["--prompt-interactive", prompt] : ["--", prompt];
+              expect(outcome.argv, label).toEqual(expected);
+              expect(outcome.cwd && realpathSync(outcome.cwd), label).toBe(realRepo);
+              expect(existsSync(marker()), `${label} executed its payload`).toBe(false);
+            }
+          }
+        }
+        expect(runs).toBe(shells.length * payloads().length * 2);
+      },
+    );
+
+    it(
+      "survives a seeded fuzz of shell metacharacters without executing or altering a byte",
+      {
+        timeout: shells.length * FUZZ_CASES_PER_SHELL * SHELL_CASE_BUDGET_MS,
+      },
+      () => {
+        const alphabet = [..."'\"$`\\!;&|<>(){}[]*?~#%^=,. \t\n\rab-_/:@", "🚀", "é", "\u202e"];
+        let seed = 0x9e3779b9;
+        const next = () => {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed;
+        };
+        const repo = join(sandbox, "fuzz repo 'x' $(y)");
+        mkdirSync(repo, { recursive: true });
+        let runs = 0;
+        for (const shell of shells) {
+          for (let i = 0; i < FUZZ_CASES_PER_SHELL; i += 1) {
+            const length = next() % 40;
+            let prompt = "";
+            for (let c = 0; c < length; c += 1) prompt += alphabet[next() % alphabet.length];
+            const launcher = i % 2 === 0 ? "agy" : "claude";
+            const label = `${shell} ${JSON.stringify(prompt)}`;
             const outcome = run(shell, getAgentCommitCliCommand(launcher, prompt, repo));
             runs += 1;
             expect(outcome.status, `${label}: ${outcome.stderr}`).toBe(0);
-            const expected = launcher === "agy" ? ["--prompt-interactive", prompt] : ["--", prompt];
-            expect(outcome.argv, label).toEqual(expected);
-            expect(outcome.cwd && realpathSync(outcome.cwd), label).toBe(realRepo);
-            expect(existsSync(marker()), `${label} executed its payload`).toBe(false);
+            expect(outcome.argv?.at(-1), label).toBe(prompt);
+            expect(existsSync(marker()), label).toBe(false);
           }
         }
-      }
-      expect(runs).toBe(shells.length * payloads().length * 2);
-    });
-
-    it("survives a seeded fuzz of shell metacharacters without executing or altering a byte", {
-      timeout: shells.length * FUZZ_CASES_PER_SHELL * SHELL_CASE_BUDGET_MS,
-    }, () => {
-      const alphabet = [..."'\"$`\\!;&|<>(){}[]*?~#%^=,. \t\n\rab-_/:@", "🚀", "é", "\u202e"];
-      let seed = 0x9e3779b9;
-      const next = () => {
-        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-        return seed;
-      };
-      const repo = join(sandbox, "fuzz repo 'x' $(y)");
-      mkdirSync(repo, { recursive: true });
-      let runs = 0;
-      for (const shell of shells) {
-        for (let i = 0; i < FUZZ_CASES_PER_SHELL; i += 1) {
-          const length = next() % 40;
-          let prompt = "";
-          for (let c = 0; c < length; c += 1) prompt += alphabet[next() % alphabet.length];
-          const launcher = i % 2 === 0 ? "agy" : "claude";
-          const label = `${shell} ${JSON.stringify(prompt)}`;
-          const outcome = run(shell, getAgentCommitCliCommand(launcher, prompt, repo));
-          runs += 1;
-          expect(outcome.status, `${label}: ${outcome.stderr}`).toBe(0);
-          expect(outcome.argv?.at(-1), label).toBe(prompt);
-          expect(existsSync(marker()), label).toBe(false);
-        }
-      }
-      expect(runs).toBe(shells.length * FUZZ_CASES_PER_SHELL);
-    });
+        expect(runs).toBe(shells.length * FUZZ_CASES_PER_SHELL);
+      },
+    );
   });
 
   it("prevents Python code injection in getAgentCommitSdkSnippet across hostile inputs", () => {
@@ -207,7 +212,7 @@ describe("agentCommit stress testing & hardening", () => {
 
     for (const prompt of hostilePrompts) {
       const snippet = getAgentCommitSdkSnippet("agy", prompt, '/repo/with"quote');
-      expect(snippet).toContain('from google_antigravity import Agent');
+      expect(snippet).toContain("from google_antigravity import Agent");
       // The snippet must safely stringify prompt and path
       expect(snippet).toContain(JSON.stringify(prompt));
       expect(snippet).toContain(JSON.stringify('/repo/with"quote'));
@@ -272,7 +277,7 @@ describe("agentCommit stress testing & hardening", () => {
     const byteLength = new TextEncoder().encode(prompt).byteLength;
     expect(byteLength).toBeLessThanOrEqual(AGENT_PROMPT_MAX_BYTES);
 
-    // Decoding must succeed cleanly without replacement character 
+    // Decoding must succeed cleanly without replacement character
     const decoded = new TextDecoder("utf-8", { fatal: true }).decode(new TextEncoder().encode(prompt));
     expect(decoded).toBe(prompt);
   });

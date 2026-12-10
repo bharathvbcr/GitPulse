@@ -1,17 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type {
-  TuningAdvice,
-  TuningChange,
-  TuningOutcome,
-  TuningPlan,
-  TuningStep,
-} from "../storage/types";
-import {
-  createTuningApplyFlow,
-  offersTuning,
-  runnableArgv,
-  type TuningApplyStep,
-} from "./tuningApply";
+import type { TuningAdvice, TuningChange, TuningOutcome, TuningPlan, TuningStep } from "../storage/types";
+import { createTuningApplyFlow, offersTuning, runnableArgv, type TuningApplyStep } from "./tuningApply";
 
 function advice(over: Partial<TuningAdvice> = {}): TuningAdvice {
   return {
@@ -19,7 +8,15 @@ function advice(over: Partial<TuningAdvice> = {}): TuningAdvice {
       maintenance: { registered: false, strategy: null, auto: null },
       midx: false,
       objects: { packs: 40, loose_objects: 10, loose_exact: true, gc_auto: 6700, loose_over_gc_auto: false },
-      index: { state: "present", version: 2, entries: 50_000, entries_exact: true, skip_hash: false, split_index: false, note: null },
+      index: {
+        state: "present",
+        version: 2,
+        entries: 50_000,
+        entries_exact: true,
+        skip_hash: false,
+        split_index: false,
+        note: null,
+      },
       partial_clone: false,
       sparse_checkout: false,
       keys: [],

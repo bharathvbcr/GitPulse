@@ -40,15 +40,28 @@ const records = [
   { key: "c", label: "Shell", status: "running", repoPath: "/repo", sessionId: "s-c" },
   { key: "d", label: "Codex", status: "exited", repoPath: "/repo", sessionId: "s-d" },
 ];
-const directories = new Map([["s-b", "/repo/.codex/worktrees/b/src"], ["s-c", "/repo"]]);
+const directories = new Map([
+  ["s-b", "/repo/.codex/worktrees/b/src"],
+  ["s-c", "/repo"],
+]);
 
 function facet(): FleetRepoFacet {
   return {
-    repo_path: "/repo", ok: true, error: "", worktrees_ok: true, worktrees_error: "",
+    repo_path: "/repo",
+    ok: true,
+    error: "",
+    worktrees_ok: true,
+    worktrees_error: "",
     worktrees: items.length,
     agents: { ...snapshot().agents, sessions: facetSessions },
-    last_commit_ok: true, last_commit_epoch: 1, commits_ok: false, commits_error: "", commits: null,
-    metrics_ok: false, metrics_error: "", metrics: null,
+    last_commit_ok: true,
+    last_commit_epoch: 1,
+    commits_ok: false,
+    commits_error: "",
+    commits: null,
+    metrics_ok: false,
+    metrics_error: "",
+    metrics: null,
   };
 }
 
@@ -56,14 +69,16 @@ describe("one definition of each agent count", () => {
   it("Fleet, the Work view, the plane and the tab chip agree on one fixture", () => {
     const plane = project({
       probes: [probe({ snapshot: snapshot({ worktrees: listing(items) }) })],
-      terminals: records.map((record) => terminal({
-        key: record.key,
-        label: record.label,
-        status: record.status,
-        repoPath: record.repoPath,
-        sessionId: record.sessionId,
-        cwd: directories.get(record.sessionId) ?? null,
-      })),
+      terminals: records.map((record) =>
+        terminal({
+          key: record.key,
+          label: record.label,
+          status: record.status,
+          repoPath: record.repoPath,
+          sessionId: record.sessionId,
+          cwd: directories.get(record.sessionId) ?? null,
+        }),
+      ),
     });
     const [fleet] = buildFleetRows({
       open: [{ ...unknownFacts("/repo", "repo"), hydrated: true, watch: WATCH_ACTIVE, branch: "main" }],
@@ -104,15 +119,18 @@ describe("P7: the headline says what the rows are", () => {
       terminals: [terminal({ cwd: "/repo/.claude/worktrees/alpha" })],
       tasks: tasks({ tasks: [task(), task({ runId: "run-2", cwd: "/nowhere", tone: "needs-you" })] }),
     });
-    expect(planeHeadline(watched, watched.rows.length))
-      .toBe("1 agent checkout · 1 live terminal · 2 task runs · 1 need attention");
+    expect(planeHeadline(watched, watched.rows.length)).toBe(
+      "1 agent checkout · 1 live terminal · 2 task runs · 1 need attention",
+    );
     expect(planeHeadline(watched, watched.rows.length)).not.toMatch(/session/);
   });
 
   it("says a task list that was not read is not zero attempts", () => {
     const unread = project({ tasks: tasks({ ok: false, unread: true }) });
     expect(planeHeadline(unread, unread.rows.length)).toContain("task runs not read");
-    const capped = project({ tasks: tasks({ complete: false, tasks: [task({ cwd: "/nowhere", tone: "needs-you" })] }) });
+    const capped = project({
+      tasks: tasks({ complete: false, tasks: [task({ cwd: "/nowhere", tone: "needs-you" })] }),
+    });
     expect(planeHeadline(capped, capped.rows.length)).toContain("at least 1 task run");
   });
 });
@@ -120,17 +138,24 @@ describe("P7: the headline says what the rows are", () => {
 describe("the attention filter and the headline", () => {
   it("count unread rows apart from rows that need the reader, and the filter holds both", () => {
     const plane = project({
-      probes: [probe({
-        snapshot: snapshot({
-          worktrees: listing([
-            worktree(),
-            worktree({ path: "/repo/.claude/worktrees/beta", session_slug: "beta", name: "beta" }),
-            worktree({ path: "/repo/.claude/worktrees/gamma", session_slug: "gamma", name: "gamma", operation_ok: false }),
-          ]),
-          // A partial collision scan marks every checkout `unscanned`.
-          collisions: { ...snapshot().collisions, scanned_worktrees: 2, unscanned_worktrees: 1 },
+      probes: [
+        probe({
+          snapshot: snapshot({
+            worktrees: listing([
+              worktree(),
+              worktree({ path: "/repo/.claude/worktrees/beta", session_slug: "beta", name: "beta" }),
+              worktree({
+                path: "/repo/.claude/worktrees/gamma",
+                session_slug: "gamma",
+                name: "gamma",
+                operation_ok: false,
+              }),
+            ]),
+            // A partial collision scan marks every checkout `unscanned`.
+            collisions: { ...snapshot().collisions, scanned_worktrees: 2, unscanned_worktrees: 1 },
+          }),
         }),
-      })],
+      ],
       terminals: [terminal({ cwd: "/repo/.claude/worktrees/alpha", attention: "needs-you" })],
     });
     const headline = planeHeadline(plane, plane.rows.length);
@@ -152,8 +177,13 @@ describe("the bell setting and the Agents headline", () => {
   afterEach(() => setSignalledAsksForReader(false));
 
   it("does not count a bell as needing attention by default, and counts it when opted in", () => {
-    const bell = { lastOutputAt: null, title: null, attention: { kind: "signalled", label: "Signalled", detail: null, at: 1 } } as const;
-    const plane = () => project({ terminals: [terminal({ cwd: "/repo/.claude/worktrees/alpha", attention: "signalled" })] });
+    const bell = {
+      lastOutputAt: null,
+      title: null,
+      attention: { kind: "signalled", label: "Signalled", detail: null, at: 1 },
+    } as const;
+    const plane = () =>
+      project({ terminals: [terminal({ cwd: "/repo/.claude/worktrees/alpha", attention: "signalled" })] });
 
     expect(countAgentsWaiting(new Map([["s1", bell]]))).toBe(0);
     expect(plane().attention.needing).toBe(0);

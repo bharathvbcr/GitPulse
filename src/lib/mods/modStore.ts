@@ -147,9 +147,7 @@ function createModStore() {
       });
     },
     install: (source: string) =>
-      latest(() =>
-        invoke<ModsSnapshot>("cmd_mods_install", { source, disabledFeatures: disabled() }),
-      ),
+      latest(() => invoke<ModsSnapshot>("cmd_mods_install", { source, disabledFeatures: disabled() })),
     /**
      * Turning a mod on carries the content hash the person was shown; the app
      * refuses it when the files have changed since.
@@ -164,9 +162,7 @@ function createModStore() {
         }),
       ),
     uninstall: (modId: string) =>
-      latest(() =>
-        invoke<ModsSnapshot>("cmd_mods_uninstall", { modId, disabledFeatures: disabled() }),
-      ),
+      latest(() => invoke<ModsSnapshot>("cmd_mods_uninstall", { modId, disabledFeatures: disabled() })),
     approveConsent: (modId: string, sha256: string) =>
       latest(() =>
         invoke<ModsSnapshot>("cmd_mods_approve_consent", {

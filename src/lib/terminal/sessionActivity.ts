@@ -216,9 +216,7 @@ export function activityToAgentStatus(
  * Concise cross-surface attention badge phrase ("Needs input" / "Failed") for
  * native hook attention when no OSC 7501 label overrides it.
  */
-export function activityAttentionLabel(
-  activity: SessionActivity | null | undefined,
-): string | null {
+export function activityAttentionLabel(activity: SessionActivity | null | undefined): string | null {
   const mapped = activityToAgentStatus(activity);
   if (!mapped) return null;
   if (mapped.state === "blocked") return "Needs input";
@@ -396,7 +394,7 @@ let pastCap = 0;
 let lastSummaryAt = -Infinity;
 
 function logUnknownEvent(event: unknown, now: number): void {
-  const name = typeof event === "string" ? clean(event, 64) ?? "" : `<${typeof event}>`;
+  const name = typeof event === "string" ? (clean(event, 64) ?? "") : `<${typeof event}>`;
   if (loggedUnknown.has(name)) return;
   if (loggedUnknown.size < MAX_LOGGED_UNKNOWN) {
     loggedUnknown.add(name);
@@ -416,7 +414,10 @@ function logUnknownEvent(event: unknown, now: number): void {
  * announcement: it came over IPC, from a native side that may be newer.
  * `attention: null` is a valid announcement: whatever stood was answered.
  */
-export function parseAttention(raw: unknown, now: number): { session: string; attention: SessionAttention | null } | null {
+export function parseAttention(
+  raw: unknown,
+  now: number,
+): { session: string; attention: SessionAttention | null } | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const row = raw as Record<string, unknown>;
   if (typeof row.session !== "string" || !SESSION_ID.test(row.session)) return null;
@@ -425,9 +426,7 @@ export function parseAttention(raw: unknown, now: number): { session: string; at
   const detail = clean(row.detail, MAX_DETAIL);
   const MAX_DATE_MS = 8.64e15;
   const at =
-    typeof row.at === "number" && Number.isFinite(row.at) && row.at > 0 && row.at <= MAX_DATE_MS
-      ? row.at
-      : now;
+    typeof row.at === "number" && Number.isFinite(row.at) && row.at > 0 && row.at <= MAX_DATE_MS ? row.at : now;
   // No event is a bell or an OSC notice: it says only that the program wanted
   // attention. An event this table does not name is a native side newer than
   // this window; counting it as a bell would put an unknown meaning on the
@@ -564,7 +563,10 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
   let pending: ReturnType<typeof setTimeout> | null = null;
 
   const publish = () => {
-    if (pending) { clearTimeout(pending); pending = null; }
+    if (pending) {
+      clearTimeout(pending);
+      pending = null;
+    }
     store.set(new Map(entries));
   };
   /**
@@ -578,7 +580,14 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
       lastThrottled = now;
       publish();
     } else if (!pending) {
-      pending = setTimeout(() => { pending = null; lastThrottled = clock(); store.set(new Map(entries)); }, ACTIVITY_PUBLISH_MS - (now - lastThrottled));
+      pending = setTimeout(
+        () => {
+          pending = null;
+          lastThrottled = clock();
+          store.set(new Map(entries));
+        },
+        ACTIVITY_PUBLISH_MS - (now - lastThrottled),
+      );
     }
   };
   const update = (session: string, change: (current: SessionActivity) => SessionActivity): boolean => {
@@ -590,9 +599,15 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
       let oldestAt = Infinity;
       for (const [key, value] of entries) {
         const at = Math.max(value.lastOutputAt ?? 0, value.lastInputAt ?? 0, value.attention?.at ?? 0);
-        if (at < oldestAt) { oldest = key; oldestAt = at; }
+        if (at < oldestAt) {
+          oldest = key;
+          oldestAt = at;
+        }
       }
-      if (oldest) { entries.delete(oldest); changed.delete(oldest); }
+      if (oldest) {
+        entries.delete(oldest);
+        changed.delete(oldest);
+      }
     }
     entries.set(session, change(current));
     return true;
@@ -609,7 +624,10 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
     subscribeStructural(run: (value: ReadonlyMap<string, SessionActivity>) => void): () => void {
       let last: ReadonlyMap<string, SessionActivity> | null = null;
       return store.subscribe((value) => {
-        if (last && sameApartFromOutput(last, value)) { last = value; return; }
+        if (last && sameApartFromOutput(last, value)) {
+          last = value;
+          return;
+        }
         last = value;
         run(value);
       });
@@ -623,9 +641,14 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
     title(session: string, value: string) {
       const now = clock();
       const rawClean = clean(value, MAX_TITLE);
-      const title = rawClean ? (stripTitleSpinner(rawClean) || null) : null;
+      const title = rawClean ? stripTitleSpinner(rawClean) || null : null;
       const existing = entries.get(session);
-      if (existing && existing.title === title && existing.lastOutputAt !== null && now - existing.lastOutputAt < ACTIVITY_PUBLISH_MS) {
+      if (
+        existing &&
+        existing.title === title &&
+        existing.lastOutputAt !== null &&
+        now - existing.lastOutputAt < ACTIVITY_PUBLISH_MS
+      ) {
         return;
       }
       if (update(session, (current) => ({ ...current, title, lastOutputAt: now }))) publishThrottled(now);
@@ -681,13 +704,9 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
       const currentEntry = entries.get(parsed.session);
       const current = currentEntry?.attention ?? null;
       const nextDirtyPrompt =
-        rawEvent === "prompt_submitted" || rawEvent === "session_ended"
-          ? false
-          : (currentEntry?.dirtyPrompt ?? false);
+        rawEvent === "prompt_submitted" || rawEvent === "session_ended" ? false : (currentEntry?.dirtyPrompt ?? false);
       const nextFullyIdle =
-        rawEvent === "turn_finished" || rawEvent === "agent_completed"
-          ? rawFullyIdle === true
-          : false;
+        rawEvent === "turn_finished" || rawEvent === "agent_completed" ? rawFullyIdle === true : false;
       const nextPromptSubmittedAt =
         rawEvent === "prompt_submitted" ? now : (currentEntry?.lastPromptSubmittedAt ?? null);
       const nextProviderSessionId = rawProviderSessionId ?? currentEntry?.providerSessionId ?? null;
@@ -727,9 +746,8 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
         if ((changed.get(parsed.session) ?? -Infinity) >= since) continue;
         const rec = row && typeof row === "object" ? (row as Record<string, unknown>) : undefined;
         const age = rec?.age_ms;
-        const at = typeof age === "number" && Number.isFinite(age) && age >= 0
-          ? now - Math.min(age, MAX_REPLAY_AGE_MS)
-          : now;
+        const at =
+          typeof age === "number" && Number.isFinite(age) && age >= 0 ? now - Math.min(age, MAX_REPLAY_AGE_MS) : now;
         const rawEvent = typeof rec?.event === "string" ? rec.event : null;
         const rawFullyIdle = typeof rec?.fully_idle === "boolean" ? rec.fully_idle : undefined;
         const rawProviderSessionId =
@@ -742,9 +760,7 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
             ...entry,
             attention,
             fullyIdle:
-              rawEvent === "turn_finished" || rawEvent === "agent_completed"
-                ? rawFullyIdle === true
-                : entry.fullyIdle,
+              rawEvent === "turn_finished" || rawEvent === "agent_completed" ? rawFullyIdle === true : entry.fullyIdle,
             providerSessionId: rawProviderSessionId ?? entry.providerSessionId,
           }))
         ) {
@@ -803,7 +819,9 @@ export async function bindAttention(
   clock: () => number = Date.now,
 ): Promise<() => void> {
   const since = clock();
-  const unlisten = await listen(ATTENTION_EVENT, (event) => { activity.announce(event.payload); });
+  const unlisten = await listen(ATTENTION_EVENT, (event) => {
+    activity.announce(event.payload);
+  });
   if (standing) {
     try {
       activity.replay(await standing(), since);

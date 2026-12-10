@@ -66,9 +66,7 @@ export function resolveOverflowHint(
   const view = finiteNonNegative(viewport);
   const size = finiteNonNegative(content);
   const max = Math.max(0, size - view);
-  const pos = Number.isFinite(scrollPos)
-    ? Math.min(max, Math.max(0, scrollPos))
-    : 0;
+  const pos = Number.isFinite(scrollPos) ? Math.min(max, Math.max(0, scrollPos)) : 0;
   if (!(max > SCROLL_EPS)) return EMPTY_OVERFLOW_HINT;
   // What is past each edge, less the padding that sits there: an edge that
   // hides only padding hides nothing. Padding at the other edge is in view
@@ -110,7 +108,14 @@ export const OVERFLOW_ROUNDING_SLACK = 0.5;
 
 type InsetStyle = Pick<
   CSSStyleDeclaration,
-  "paddingLeft" | "paddingRight" | "paddingTop" | "paddingBottom" | "borderLeftWidth" | "borderRightWidth" | "borderTopWidth" | "borderBottomWidth"
+  | "paddingLeft"
+  | "paddingRight"
+  | "paddingTop"
+  | "paddingBottom"
+  | "borderLeftWidth"
+  | "borderRightWidth"
+  | "borderTopWidth"
+  | "borderBottomWidth"
 >;
 
 function px(value: string): number {
@@ -155,10 +160,7 @@ export function readOverflowInsets(
  */
 export type OverflowFadeToken = `${OverflowAxis}-${"start" | "end" | "both"}`;
 
-export function overflowFadeToken(
-  axis: OverflowAxis,
-  hint: OverflowHint,
-): OverflowFadeToken | null {
+export function overflowFadeToken(axis: OverflowAxis, hint: OverflowHint): OverflowFadeToken | null {
   if (!hint.canScroll) return null;
   if (hint.showStart && hint.showEnd) return `${axis}-both`;
   if (hint.showStart) return `${axis}-start`;
@@ -167,10 +169,7 @@ export function overflowFadeToken(
 }
 
 /** Write (or clear) the fade token; a repeated token leaves the DOM alone. */
-export function setOverflowFade(
-  el: { dataset: DOMStringMap },
-  token: OverflowFadeToken | null,
-): void {
+export function setOverflowFade(el: { dataset: DOMStringMap }, token: OverflowFadeToken | null): void {
   if (token === null) {
     if ("gpFade" in el.dataset) delete el.dataset.gpFade;
   } else if (el.dataset.gpFade !== token) {
@@ -211,10 +210,7 @@ export function scrollOverflowBy(
  * row that only scrolls on X. Returning null leaves the event to the browser
  * (already-horizontal wheels, or a strip that does not overflow).
  */
-export function verticalWheelToHorizontalDelta(event: {
-  deltaX: number;
-  deltaY: number;
-}): number | null {
+export function verticalWheelToHorizontalDelta(event: { deltaX: number; deltaY: number }): number | null {
   if (!Number.isFinite(event.deltaX) || !Number.isFinite(event.deltaY)) return null;
   if (Math.abs(event.deltaX) >= Math.abs(event.deltaY)) return null;
   if (event.deltaY === 0) return null;

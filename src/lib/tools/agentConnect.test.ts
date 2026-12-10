@@ -82,10 +82,7 @@ describe("connect client", () => {
     invoke.mockResolvedValueOnce(plan()).mockResolvedValueOnce({ results: [], plan: plan() });
     await getAgentConnectPlan();
     await applyAgentConnect();
-    expect(invoke.mock.calls.map((c) => c[0])).toEqual([
-      "cmd_agent_connect_plan",
-      "cmd_agent_connect_apply",
-    ]);
+    expect(invoke.mock.calls.map((c) => c[0])).toEqual(["cmd_agent_connect_plan", "cmd_agent_connect_apply"]);
   });
 });
 

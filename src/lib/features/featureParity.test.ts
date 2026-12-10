@@ -15,10 +15,7 @@ import {
  * other lacks fails here.
  */
 describe("background feature parity with Rust", () => {
-  const source = readFileSync(
-    new URL("../../../src-tauri/src/tool_config.rs", import.meta.url),
-    "utf8",
-  );
+  const source = readFileSync(new URL("../../../src-tauri/src/tool_config.rs", import.meta.url), "utf8");
   const literal = /pub const KNOWN_BACKGROUND_FEATURES:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]/.exec(source);
 
   it("finds the Rust constant", () => {
@@ -49,10 +46,7 @@ describe("background feature parity with Rust", () => {
 
 /** The id list Rust declares as `pub const <name>: &[&str]`, or null when it is missing. */
 function rustIds(name: string): string[] | null {
-  const source = readFileSync(
-    new URL("../../../src-tauri/src/tool_config.rs", import.meta.url),
-    "utf8",
-  );
+  const source = readFileSync(new URL("../../../src-tauri/src/tool_config.rs", import.meta.url), "utf8");
   const found = new RegExp(`pub const ${name}:\\s*&\\[&str\\]\\s*=\\s*&\\[([^\\]]*)\\]`).exec(source);
   return found === null ? null : [...found[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
 }

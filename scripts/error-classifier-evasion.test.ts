@@ -11,8 +11,14 @@ import { classifierMatches } from "./error-classifier-scan";
  * when the scan learns it, that case flips red, which is the prompt to move it.
  */
 const caught: Array<[string, string]> = [
-  ["renamed variable (stderr), by the phrase", "const f = (stderr: string) => stderr.includes('Refresh the stash list');"],
-  ["renamed variable (out), by the phrase", "const f = (out: string) => out.startsWith('Git does not know who you are');"],
+  [
+    "renamed variable (stderr), by the phrase",
+    "const f = (stderr: string) => stderr.includes('Refresh the stash list');",
+  ],
+  [
+    "renamed variable (out), by the phrase",
+    "const f = (out: string) => out.startsWith('Git does not know who you are');",
+  ],
   ["renamed variable (body), by the phrase", "const f = (body: string) => body.indexOf('deferred under load') >= 0;"],
   ["cast receiver, by the marker", "const f = (x: unknown) => (x as string).includes('REPOSITORY_TRUST_REQUIRED');"],
   ["String(e) receiver", "const f = (e: unknown) => String(e).includes('REPOSITORY_TRUST_REQUIRED');"],
@@ -25,20 +31,47 @@ const caught: Array<[string, string]> = [
   ["slice compare", "const f = (message: string) => message.slice(0, 25) === 'REPOSITORY_TRUST_REQUIRED';"],
   ["template literal compare", "const f = (message: string) => message === `Git does not know who you are`;"],
   ["equality on a message", "const f = (error: string) => error === 'Refresh the stash list and try again.';"],
-  ["switch on a message", "const f = (message: string) => { switch (message) { case 'x': return 1; default: return 0; } };"],
+  [
+    "switch on a message",
+    "const f = (message: string) => { switch (message) { case 'x': return 1; default: return 0; } };",
+  ],
   ["computed method name", "const f = (message: string) => message['includes']('stash');"],
   ["Function.call", "const f = (message: string) => String.prototype.includes.call(message, 'stash');"],
-  ["destructured alias", "const f = (e: { message: string }) => { const { message: m } = e; return m.includes('stash'); };"],
+  [
+    "destructured alias",
+    "const f = (e: { message: string }) => { const { message: m } = e; return m.includes('stash'); };",
+  ],
   ["replace-then-compare", "const f = (message: string) => message.replace('x', '') === '';"],
   // Derived from a catch binding or `.message`, under any name.
-  ["catch binding under any name", "async function f() { try { await g(); } catch (boom) { return boom.includes('stash'); } }"],
-  ["String() of a catch binding", "async function f() { try { await g(); } catch (z) { return String(z).startsWith('nope'); } }"],
-  ["catch binding's .message in a variable", "async function f() { try { await g(); } catch (z) { const t = z.message; return t.endsWith('later'); } }"],
-  ["a chain of derived variables", "const f = (res: { message: string }) => { const a = res.message; const b = a.trim(); const c = b.toLowerCase(); return c.includes('x'); };"],
+  [
+    "catch binding under any name",
+    "async function f() { try { await g(); } catch (boom) { return boom.includes('stash'); } }",
+  ],
+  [
+    "String() of a catch binding",
+    "async function f() { try { await g(); } catch (z) { return String(z).startsWith('nope'); } }",
+  ],
+  [
+    "catch binding's .message in a variable",
+    "async function f() { try { await g(); } catch (z) { const t = z.message; return t.endsWith('later'); } }",
+  ],
+  [
+    "a chain of derived variables",
+    "const f = (res: { message: string }) => { const a = res.message; const b = a.trim(); const c = b.toLowerCase(); return c.includes('x'); };",
+  ],
   [".message of anything", "const f = (res: { message: string }) => res.message.includes('nope');"],
-  ["catch binding compared with a literal", "async function f() { try { await g(); } catch (z) { return z === 'busy'; } }"],
-  ["destructured catch binding", "async function f() { try { await g(); } catch ({ message: m }) { return m.includes('x'); } }"],
-  ["a derived value compared in a switch", "async function f() { try { await g(); } catch (z) { switch (String(z)) { case 'a': return 1; default: return 0; } } }"],
+  [
+    "catch binding compared with a literal",
+    "async function f() { try { await g(); } catch (z) { return z === 'busy'; } }",
+  ],
+  [
+    "destructured catch binding",
+    "async function f() { try { await g(); } catch ({ message: m }) { return m.includes('x'); } }",
+  ],
+  [
+    "a derived value compared in a switch",
+    "async function f() { try { await g(); } catch (z) { switch (String(z)) { case 'a': return 1; default: return 0; } } }",
+  ],
   ["a regex that is a sentence, on any value", "const f = (v: string) => /Refresh the stash list/i.test(v);"],
 ];
 
@@ -49,7 +82,10 @@ const quiet: Array<[string, string]> = [
   ["a typeof check", "const f = (error: unknown) => typeof error === 'string';"],
   ["an instanceof check", "const f = (error: unknown) => error instanceof Error;"],
   ["a kind read from the guard", "const f = (error: unknown) => ipcErrorKind(error) === 'stale_stash';"],
-  ["text that never came from an error", "const f = (path: string) => path.startsWith('src/') && path.endsWith('.ts');"],
+  [
+    "text that never came from an error",
+    "const f = (path: string) => path.startsWith('src/') && path.endsWith('.ts');",
+  ],
 ];
 
 /**
@@ -81,7 +117,11 @@ describe("error-classifier scan evasions", () => {
   }
 
   it("reads a Svelte component's script", () => {
-    expect(classifierMatches("x.svelte", `<script lang="ts">const f = (error: unknown) => String(error).includes("a stale list");</script>`))
-      .toHaveLength(1);
+    expect(
+      classifierMatches(
+        "x.svelte",
+        `<script lang="ts">const f = (error: unknown) => String(error).includes("a stale list");</script>`,
+      ),
+    ).toHaveLength(1);
   });
 });

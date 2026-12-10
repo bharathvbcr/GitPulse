@@ -44,9 +44,7 @@ export function planStackPrChain(
   const byName = new Map(nodes.map((n) => [n.branch_name, n]));
   const branchInfoByName = new Map(branches.map((b) => [b.name, b]));
   const prByHead = new Map(
-    existingPrs
-      .filter((pr) => pr.state.toUpperCase() === "OPEN")
-      .map((pr) => [pr.head_ref, pr]),
+    existingPrs.filter((pr) => pr.state.toUpperCase() === "OPEN").map((pr) => [pr.head_ref, pr]),
   );
 
   // Determine the ordered chain from root downward.
@@ -83,8 +81,7 @@ export function planStackPrChain(
     }
   }
 
-  const rootBranch =
-    orderedNodes[0]?.parent_branch_name || defaultBranch || "main";
+  const rootBranch = orderedNodes[0]?.parent_branch_name || defaultBranch || "main";
 
   const items: StackPrPlanItem[] = orderedNodes.map((node, index) => {
     const baseBranch = node.parent_branch_name || rootBranch;
@@ -134,9 +131,7 @@ export function buildStackNavigationTable(
       : item.branch === currentBranch
         ? "_this PR_"
         : "_pending_";
-    lines.push(
-      `| ${item.depth} | ${marker}\`${item.branch}\` | \`${item.baseBranch}\` | ${prCell} |`,
-    );
+    lines.push(`| ${item.depth} | ${marker}\`${item.branch}\` | \`${item.baseBranch}\` | ${prCell} |`);
   }
   lines.push(STACK_NAV_END);
   return lines.join("\n");

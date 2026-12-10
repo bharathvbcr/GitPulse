@@ -34,8 +34,7 @@ const COMPONENT_ROOT = fileURLToPath(new URL("../src/", import.meta.url));
  */
 const ALLOWED = new Map<string, string>();
 
-const DECLARATION =
-  /(?:^|\n)\s*(?:export\s+)?(?:interface|type)\s+(\w+)\s*(?:extends\s+[\w,\s]+)?[={]/g;
+const DECLARATION = /(?:^|\n)\s*(?:export\s+)?(?:interface|type)\s+(\w+)\s*(?:extends\s+[\w,\s]+)?[={]/g;
 
 function svelteFiles(dir: string): string[] {
   const out: string[] = [];
@@ -49,8 +48,9 @@ function svelteFiles(dir: string): string[] {
 
 /** Balanced `{...}` body starting at or after `from`, or "" if unbalanced. */
 function body(source: string, from: number): string {
+  const semi = source.indexOf(";", from);
   const open = source.indexOf("{", from);
-  if (open === -1) return "";
+  if (open === -1 || (semi !== -1 && semi < open)) return "";
   let depth = 0;
   for (let i = open; i < source.length; i += 1) {
     if (source[i] === "{") depth += 1;
@@ -65,9 +65,7 @@ function body(source: string, from: number): string {
 function wireShapedTypesIn(source: string): string[] {
   const found: string[] = [];
   for (const match of source.matchAll(DECLARATION)) {
-    const fields = new Set(
-      [...body(source, match.index ?? 0).matchAll(/^\s*(\w+_\w+)\s*\??\s*:/gm)].map((f) => f[1]),
-    );
+    const fields = new Set([...body(source, match.index ?? 0).matchAll(/^\s*(\w+_\w+)\s*\??\s*:/gm)].map((f) => f[1]));
     if (fields.size >= 1) found.push(match[1]);
   }
   return found;
@@ -109,10 +107,7 @@ describe("IPC and event payloads are named, not inlined", () => {
         offenders.push(`${path.relative(COMPONENT_ROOT, file)}:${line}`);
       }
     }
-    expect(
-      offenders,
-      "name the payload in a types module so check:types can compare it",
-    ).toEqual([]);
+    expect(offenders, "name the payload in a types module so check:types can compare it").toEqual([]);
   });
 
   it("detects an inline payload when there is one", () => {
@@ -155,10 +150,7 @@ describe("a wire type has one declaring module", () => {
 
   it("has no wire-shaped type declared in two frontend files", () => {
     const sources = new Map(
-      frontendFiles(COMPONENT_ROOT).map((file) => [
-        path.relative(COMPONENT_ROOT, file),
-        readFileSync(file, "utf8"),
-      ]),
+      frontendFiles(COMPONENT_ROOT).map((file) => [path.relative(COMPONENT_ROOT, file), readFileSync(file, "utf8")]),
     );
     expect(sources.size).toBeGreaterThan(100);
     expect(
@@ -178,17 +170,17 @@ describe("wire types live in modules, not components", () => {
   it("detects a wire-shaped declaration when there is one", () => {
     // Guards the heuristic itself: without this, a broken regex would report
     // a clean tree forever.
-    expect(
-      wireShapedTypesIn("<script>\n  interface P {\n    a_b: string;\n    c_d: number;\n  }\n</script>"),
-    ).toEqual(["P"]);
+    expect(wireShapedTypesIn("<script>\n  interface P {\n    a_b: string;\n    c_d: number;\n  }\n</script>")).toEqual([
+      "P",
+    ]);
     // A single snake_case field is enough, as RebaseStep would have.
     expect(
       wireShapedTypesIn("<script>\n  interface R {\n    commit_id: string;\n    action: string;\n  }\n</script>"),
     ).toEqual(["R"]);
     // camelCase is the frontend's own vocabulary and must not trip it.
-    expect(
-      wireShapedTypesIn("<script>\n  interface Q {\n    aB: string;\n    cD: number;\n  }\n</script>"),
-    ).toEqual([]);
+    expect(wireShapedTypesIn("<script>\n  interface Q {\n    aB: string;\n    cD: number;\n  }\n</script>")).toEqual(
+      [],
+    );
   });
 
   it("has no component declaring a serde payload shape", () => {
@@ -200,10 +192,7 @@ describe("wire types live in modules, not components", () => {
         offenders.push(`${rel}: ${name}`);
       }
     }
-    expect(
-      offenders,
-      "move these into a types module and add them to check:types' CONTRACTS",
-    ).toEqual([]);
+    expect(offenders, "move these into a types module and add them to check:types' CONTRACTS").toEqual([]);
   });
 
   it("keeps the exemption list from outliving its components", () => {

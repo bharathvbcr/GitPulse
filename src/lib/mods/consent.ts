@@ -27,7 +27,5 @@ export function describeSlotNode(node: Readonly<Record<string, unknown>>): strin
  * holds now. A mod that is gone, or whose content hash differs, is not.
  */
 export function unchangedSinceShown(shown: InstalledModView, fresh: ModsSnapshot): boolean {
-  return fresh.mods.some(
-    (m) => m.manifest.id === shown.manifest.id && m.contentSha256 === shown.contentSha256,
-  );
+  return fresh.mods.some((m) => m.manifest.id === shown.manifest.id && m.contentSha256 === shown.contentSha256);
 }

@@ -82,12 +82,17 @@ export function stashGlance(stash: { entries: number; truncated: boolean; failed
 }
 
 /** The open pull request whose head is this branch of this repository. */
-export function branchPullRequest(
-  prs: readonly PullRequestInfo[],
-  branch: string | null,
-): PullRequestInfo | null {
+export function branchPullRequest(prs: readonly PullRequestInfo[], branch: string | null): PullRequestInfo | null {
   if (!branch) return null;
-  return prs.find((pr) => pr.head_ref === branch && !pr.is_cross_repository && pr.state.toUpperCase() !== "CLOSED" && pr.state.toUpperCase() !== "MERGED") ?? null;
+  return (
+    prs.find(
+      (pr) =>
+        pr.head_ref === branch &&
+        !pr.is_cross_repository &&
+        pr.state.toUpperCase() !== "CLOSED" &&
+        pr.state.toUpperCase() !== "MERGED",
+    ) ?? null
+  );
 }
 
 const CI: Record<string, { tone: GlanceTone; words: string }> = {
@@ -97,11 +102,7 @@ const CI: Record<string, { tone: GlanceTone; words: string }> = {
   none: { tone: "neutral", words: "no checks" },
 };
 
-export function pullRequestGlance(
-  pr: PullRequestInfo | null,
-  readAt: number,
-  now: number,
-): Glance | null {
+export function pullRequestGlance(pr: PullRequestInfo | null, readAt: number, now: number): Glance | null {
   if (!pr) return null;
   const ci = CI[pr.ci_status.toLowerCase()] ?? { tone: "neutral" as const, words: "checks unknown" };
   const draft = pr.is_draft ? "Draft pull request" : "Pull request";

@@ -45,10 +45,7 @@ const WHY_LABEL: Record<Why, string> = {
 };
 
 /** A reading in words: its value formatted, or why there is none. */
-export function describeReading<T>(
-  reading: Reading<T> | null | undefined,
-  format: (value: T) => string,
-): string {
+export function describeReading<T>(reading: Reading<T> | null | undefined, format: (value: T) => string): string {
   if (!reading) return WHY_LABEL.failed;
   return reading.status === "value" ? format(reading.value) : WHY_LABEL[reading.value];
 }
@@ -105,10 +102,7 @@ export interface StatusChip {
  * is meant to run. A sensor the user switched off is their choice, and
  * Settings already says so.
  */
-export function statusChip(
-  pulse: HostLoadPulse | null,
-  relief: ReliefChipInput = NO_RELIEF_CHIP,
-): StatusChip | null {
+export function statusChip(pulse: HostLoadPulse | null, relief: ReliefChipInput = NO_RELIEF_CHIP): StatusChip | null {
   const base = pressureChip(pulse);
   if (relief.paused === 0 && !relief.unverified) return base;
   // The relief supervisor's word, appended to whatever the bar already says,
@@ -194,10 +188,9 @@ export function governorLine(report: GovernorReport): string {
     case "healthy":
       return `Nothing is shed. ${capitalise(verdict.message)}.`;
     default: {
-      const shed = [
-        verdict.shed.background ? "background" : null,
-        verdict.shed.reactive ? "reactive" : null,
-      ].filter((name): name is string => name !== null);
+      const shed = [verdict.shed.background ? "background" : null, verdict.shed.reactive ? "reactive" : null].filter(
+        (name): name is string => name !== null,
+      );
       const stale = verdict.warnings.length > 0 ? ` (${verdict.warnings.join("; ")})` : "";
       return `Shedding ${shed.join(" and ")} work: ${verdict.message}${stale}.`;
     }
@@ -259,8 +252,7 @@ function admissionVerdictLine(report: GovernorReport): string {
     return `Launches are admitted for ${report.override_remaining_s} s more, on your say-so.`;
   }
   if (!verdict.admit) {
-    const since =
-      report.refusing_for_s === null ? "" : ` for ${formatAge(report.refusing_for_s * 1000)}`;
+    const since = report.refusing_for_s === null ? "" : ` for ${formatAge(report.refusing_for_s * 1000)}`;
     return `Agent launches are refused${since}: ${verdict.message}.`;
   }
   if (verdict.reason === "launch_gate_off") return "Agent launches are admitted: refusal is switched off in Settings.";
@@ -460,8 +452,7 @@ export function execLatencyLine(report: GovernorReport): string {
   if (latency === null || latency === undefined) {
     return "Process start-up time: unknown (no probe reading).";
   }
-  const took =
-    latency.median_ms < 1000 ? `${latency.median_ms} ms` : `${(latency.median_ms / 1000).toFixed(1)} s`;
+  const took = latency.median_ms < 1000 ? `${latency.median_ms} ms` : `${(latency.median_ms / 1000).toFixed(1)} s`;
   return `Process start-up time: median ${took} over ${latency.n} probe${latency.n === 1 ? "" : "s"}${latency.slow ? " (slow: background work is shed)" : ""}.`;
 }
 

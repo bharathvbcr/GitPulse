@@ -39,8 +39,7 @@ export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
   {
     id: "bg:devmap-live-refresh",
     label: "Code map live refresh",
-    summary:
-      "Rebuilds the code map when files change. Manual builds and worktree seeding still run.",
+    summary: "Rebuilds the code map when files change. Manual builds and worktree seeding still run.",
   },
 ];
 
@@ -81,14 +80,12 @@ export const HIDE_FEATURES: readonly NamedFeature[] = [
   {
     id: "hide:manvi",
     label: "Hide the Manvi badge",
-    summary:
-      "Removes the Manvi status badge. The policy gate is not turned off: it keeps judging every agent command.",
+    summary: "Removes the Manvi status badge. The policy gate is not turned off: it keeps judging every agent command.",
   },
   {
     id: "hide:host-load",
     label: "Hide the host-load gauge",
-    summary:
-      "Removes the status-bar gauge. Host-load sampling and the protections built on it keep running.",
+    summary: "Removes the status-bar gauge. Host-load sampling and the protections built on it keep running.",
   },
 ];
 
@@ -136,11 +133,7 @@ export const PINNED_FEATURES: readonly PinnedFeature[] = [
 ];
 
 /** Surfaces that have no id because nothing can switch them off. */
-export const PINNED_SURFACES: readonly string[] = [
-  "Settings",
-  "The command palette",
-  "The status-bar alert strip",
-];
+export const PINNED_SURFACES: readonly string[] = ["Settings", "The command palette", "The status-bar alert strip"];
 
 const PINNED_IDS: ReadonlySet<string> = new Set(PINNED_FEATURES.map((entry) => entry.id));
 

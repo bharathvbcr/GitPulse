@@ -32,14 +32,7 @@ import { isTerminalSessionLimit } from "./sessionLimit";
  * Permission modes, least authority first, so the dangerous end of the range
  * is the far end rather than a neighbour of the safe default.
  */
-export const PERMISSION_MODES = [
-  "inspect",
-  "ask",
-  "edit",
-  "auto_review",
-  "preapproved",
-  "bypass",
-] as const;
+export const PERMISSION_MODES = ["inspect", "ask", "edit", "auto_review", "preapproved", "bypass"] as const;
 
 export type PermissionMode = (typeof PERMISSION_MODES)[number];
 
@@ -186,7 +179,9 @@ export const MODEL_FIELDS_BY_LAUNCHER: Readonly<Partial<Record<LauncherKind, rea
  * suggestions come from the CLI's catalog (`agentModelCatalog.ts`), which owns
  * Claude Code's aliases; a second copy here would be the one that drifts.
  */
-export const MODEL_SUGGESTIONS: Readonly<Partial<Record<LauncherKind, Partial<Record<ModelField, readonly string[]>>>>> = {
+export const MODEL_SUGGESTIONS: Readonly<
+  Partial<Record<LauncherKind, Partial<Record<ModelField, readonly string[]>>>>
+> = {
   claude: { advisor: ["fable", "opus", "sonnet"] },
 };
 
@@ -197,7 +192,9 @@ export const MODEL_SUGGESTIONS: Readonly<Partial<Record<LauncherKind, Partial<Re
  * model ids change; the advisor offers the three names above. A launcher or
  * field absent here keeps a free-text field.
  */
-export const HANDOFF_MODEL_CHOICES: Readonly<Partial<Record<LauncherKind, Partial<Record<"model" | "advisor", readonly string[]>>>>> = {
+export const HANDOFF_MODEL_CHOICES: Readonly<
+  Partial<Record<LauncherKind, Partial<Record<"model" | "advisor", readonly string[]>>>>
+> = {
   claude: { model: ["fable", "opus", "sonnet", "haiku"], advisor: MODEL_SUGGESTIONS.claude?.advisor },
 };
 
@@ -358,7 +355,11 @@ export function sanitizeAgentDefaults(
 }
 
 /** The stored model choice for `launcher` in `slot` (the main one by default), or an empty one. */
-export function modelChoiceOf(defaults: AgentDefaults, launcher: LauncherKind, slot: ModelSlot = "models"): ModelChoice {
+export function modelChoiceOf(
+  defaults: AgentDefaults,
+  launcher: LauncherKind,
+  slot: ModelSlot = "models",
+): ModelChoice {
   return defaults[slot]?.[launcher] ?? {};
 }
 
@@ -374,7 +375,9 @@ export function withModelChoice(
 ): AgentDefaults {
   const models = { ...(defaults[slot] ?? {}) };
   const kept = Object.fromEntries(
-    Object.entries(choice).filter(([, value]) => value !== undefined && value !== "" && !(Array.isArray(value) && value.length === 0)),
+    Object.entries(choice).filter(
+      ([, value]) => value !== undefined && value !== "" && !(Array.isArray(value) && value.length === 0),
+    ),
   ) as ModelChoice;
   if (Object.keys(kept).length) models[launcher] = kept;
   else delete models[launcher];

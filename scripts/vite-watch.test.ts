@@ -16,7 +16,7 @@ const servers: ViteDevServer[] = [];
 const dirs: string[] = [];
 
 afterEach(async () => {
-  await Promise.all(servers.splice(0).map(server => server.close()));
+  await Promise.all(servers.splice(0).map((server) => server.close()));
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -30,7 +30,8 @@ describe("isNestedAgentWorktree", () => {
       "/repo/.codex/worktrees/x/src/App.svelte",
       "/repo/.cursor/worktrees/y",
       "/repo/.gitpulse/worktrees/import-0b7d4e2a/package.json",
-    ]) expect(isNestedAgentWorktree(root, file), file).toBe(true);
+    ])
+      expect(isNestedAgentWorktree(root, file), file).toBe(true);
   });
 
   it("leaves the checkout's own files, git metadata and outside paths alone", () => {
@@ -44,7 +45,8 @@ describe("isNestedAgentWorktree", () => {
       "/repo/.git/worktrees/merge-tasks/HEAD",
       "/elsewhere/.claude/worktrees/x/tsconfig.json",
       "/repo-sibling/.claude/worktrees/x",
-    ]) expect(isNestedAgentWorktree(root, file), file).toBe(false);
+    ])
+      expect(isNestedAgentWorktree(root, file), file).toBe(false);
   });
 
   it("reads the layout below the root, not in the root's own path", () => {
@@ -63,7 +65,7 @@ describe("isNestedAgentWorktree", () => {
 // watcher whose only filter is `server.watch.ignored`, so these tests start
 // the real configs and watch for the reload itself rather than reading the
 // ignore list back.
-describe.each(["vite.config.ts", "vite.harness.config.ts"])("%s file watcher", configName => {
+describe.each(["vite.config.ts", "vite.harness.config.ts"])("%s file watcher", (configName) => {
   it("does not reload when a nested agent worktree gains a tsconfig.json", async () => {
     // `.native`: Windows runners hand out an 8.3 short temp path
     // (`RUNNER~1`), which only the native realpath expands to the long name
@@ -84,12 +86,12 @@ describe.each(["vite.config.ts", "vite.harness.config.ts"])("%s file watcher", c
     // timeout is the only deadline.
     const pending = new Set<() => void>();
     const logger = createLogger("info", { allowClearScreen: false });
-    logger.info = message => {
+    logger.info = (message) => {
       lines.push(message);
       for (const check of pending) check();
     };
     const until = (seen: () => boolean) =>
-      new Promise<void>(resolve => {
+      new Promise<void>((resolve) => {
         const check = () => {
           if (!seen()) return;
           pending.delete(check);
@@ -108,10 +110,10 @@ describe.each(["vite.config.ts", "vite.harness.config.ts"])("%s file watcher", c
     servers.push(server);
     // The plugin adds to the config's own list; it must not replace it.
     const ignored = [server.config.server.watch?.ignored ?? []].flat();
-    expect(ignored.some(entry => typeof entry === "function")).toBe(true);
+    expect(ignored.some((entry) => typeof entry === "function")).toBe(true);
     if (configName === "vite.config.ts") expect(ignored).toContain("**/src-tauri/**");
     const reloadsFor = (file: string) =>
-      lines.filter(line => line.includes(TSCONFIG_RELOAD) && line.includes(posix(file))).length;
+      lines.filter((line) => line.includes(TSCONFIG_RELOAD) && line.includes(posix(file))).length;
 
     // Positive control: the watcher is live and reaches tsconfig detection.
     // Rewritten until seen, because chokidar's `ready` can fire before
@@ -120,10 +122,12 @@ describe.each(["vite.config.ts", "vite.harness.config.ts"])("%s file watcher", c
     const control = join(root, "tsconfig.json");
     const controlSeen = until(() => reloadsFor(control) > 0);
     let controlObserved = false;
-    void controlSeen.then(() => { controlObserved = true; });
+    void controlSeen.then(() => {
+      controlObserved = true;
+    });
     for (let attempt = 0; !controlObserved; attempt += 1) {
       writeFileSync(control, JSON.stringify({ attempt }));
-      await Promise.race([controlSeen, new Promise(resolve => setTimeout(resolve, 250))]);
+      await Promise.race([controlSeen, new Promise((resolve) => setTimeout(resolve, 250))]);
     }
 
     // What the sibling session did: a fresh worktree directory, created after
@@ -142,10 +146,10 @@ describe.each(["vite.config.ts", "vite.harness.config.ts"])("%s file watcher", c
     const laterWritten = Date.now();
     writeFileSync(later, "{}");
     await until(() => reloadsFor(later) > 0);
-    await new Promise(resolve => setTimeout(resolve, Math.max(500, Date.now() - laterWritten)));
+    await new Promise((resolve) => setTimeout(resolve, Math.max(500, Date.now() - laterWritten)));
 
     expect(reloadsFor(nested), JSON.stringify(lines)).toBe(0);
     const watchedDirs = Object.keys(server.watcher.getWatched());
-    expect(watchedDirs.filter(dir => posix(dir).startsWith(posix(join(root, ".claude", "worktrees"))))).toEqual([]);
+    expect(watchedDirs.filter((dir) => posix(dir).startsWith(posix(join(root, ".claude", "worktrees"))))).toEqual([]);
   }, 30_000);
 });

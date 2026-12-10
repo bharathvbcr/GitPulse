@@ -103,14 +103,11 @@ export interface GraphFetchScheduler {
   readonly armed: boolean;
 }
 
-export function createGraphFetchScheduler(
-  options: GraphFetchSchedulerOptions
-): GraphFetchScheduler {
+export function createGraphFetchScheduler(options: GraphFetchSchedulerOptions): GraphFetchScheduler {
   const debounceMs = options.debounceMs ?? GRAPH_FETCH_DEBOUNCE_MS;
   // Default adapters adapt the ambient timer types to the scheduler's opaque
   // handle; injected fakes (tests) pass their own job objects straight through.
-  const setTimeoutFn: SetTimeoutFn =
-    options.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
+  const setTimeoutFn: SetTimeoutFn = options.setTimeoutFn ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimeoutFn: ClearTimeoutFn =
     options.clearTimeoutFn ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
 

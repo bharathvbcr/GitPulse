@@ -242,15 +242,14 @@ describe("loadPersistedWorkspace fuzz", () => {
           tabs: Array.from({ length: 50 }, () => ({ path: "/same" })),
         }),
       }),
-      opts
+      opts,
     );
     expect(duped.tabs).toHaveLength(1);
   });
 
   it("lands missing, empty, null, and legacy repo viewTabs on Work", () => {
     for (const viewTab of [undefined, null, "", "repo", "DROP TABLE", 12]) {
-      const tab =
-        viewTab === undefined ? { path: "/a" } : { path: "/a", viewTab };
+      const tab = viewTab === undefined ? { path: "/a" } : { path: "/a", viewTab };
       const loaded = loadPersistedWorkspace(
         memoryStorage({
           [STORAGE_KEY_WORKSPACE]: payload({

@@ -100,18 +100,14 @@ export function initialSuspectsState(repoPath: string | null): SuspectsQueryStat
 }
 
 /** Folds the backend payload into what the surfaces render. */
-export function answerFromPayload(
-  payload: CodeintelSuspectsPayload,
-  symptom: string,
-  since: string,
-): SuspectsAnswer {
+export function answerFromPayload(payload: CodeintelSuspectsPayload, symptom: string, since: string): SuspectsAnswer {
   const response = payload.response;
   const available = response.available;
   return {
     symptom,
     since,
     available,
-    reason: available ? null : (response.reason?.trim() || "the suspects walk did not run"),
+    reason: available ? null : response.reason?.trim() || "the suspects walk did not run",
     items: available ? response.items : [],
     // `total` counts what the walk saw; `items` is what fitted in the budget.
     // Never below the row count, so a heading cannot claim fewer than it lists.
@@ -140,10 +136,7 @@ export function canRunSuspects(state: SuspectsQueryState, repoPath: string | nul
  * unless the answer is this repository's and the walk ran: a refused answer
  * ranks nothing, and another repository's ranks are not this one's.
  */
-export function suspectMarks(
-  state: SuspectsQueryState,
-  repoPath: string | null,
-): ReadonlyMap<string, SuspectMark> {
+export function suspectMarks(state: SuspectsQueryState, repoPath: string | null): ReadonlyMap<string, SuspectMark> {
   const marks = new Map<string, SuspectMark>();
   const answer = state.answer;
   if (!answer || !answer.available || !repoPath || state.repoPath !== repoPath) return marks;
@@ -175,8 +168,7 @@ export function evidenceTone(evidence: string): "danger" | "warn" | "unknown" {
 }
 
 export function evidenceTitle(evidence: string): string {
-  if (evidence === "body_changed")
-    return "The commit changed the body of a symbol the symptom reaches.";
+  if (evidence === "body_changed") return "The commit changed the body of a symbol the symptom reaches.";
   if (evidence === "moved_only")
     return "The commit moved these lines without changing the body — a reformat or a move, not a behavior change on its own.";
   return "Whether the body changed couldn't be established. Not the same as unchanged.";
@@ -326,8 +318,7 @@ export function createSuspectsQuery(deps: SuspectsQueryDeps = {}) {
     /** Asks the symptom field for focus, once it is on screen. */
     requestFocus: () => store.update((s) => ({ ...s, focusPending: true })),
     /** The symptom field took focus. */
-    consumeFocus: () =>
-      store.update((s) => (s.focusPending ? { ...s, focusPending: false } : s)),
+    consumeFocus: () => store.update((s) => (s.focusPending ? { ...s, focusPending: false } : s)),
   };
 }
 

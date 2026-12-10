@@ -18,14 +18,7 @@ import { describeDestination } from "../views/viewRegistry";
 
 /** Mirrors the Rust `OperationKind`; serde emits unit variants as their names. */
 export type OperationKind =
-  | "Merge"
-  | "SquashMerge"
-  | "Rebase"
-  | "RebaseApply"
-  | "ApplyMailbox"
-  | "CherryPick"
-  | "Revert"
-  | "Bisect";
+  "Merge" | "SquashMerge" | "Rebase" | "RebaseApply" | "ApplyMailbox" | "CherryPick" | "Revert" | "Bisect";
 
 /** Mirrors the Rust `OperationAction` under `rename_all = "lowercase"`. */
 export type OperationAction = "abort" | "continue" | "skip";
@@ -175,10 +168,7 @@ export function actionLabel(kind: OperationKind, action: OperationAction): strin
  * What the action will do, in the words of consequence rather than mechanism.
  * Rendered as the button's tooltip and as the confirmation body.
  */
-export function actionConsequence(
-  kind: OperationKind,
-  action: OperationAction,
-): string {
+export function actionConsequence(kind: OperationKind, action: OperationAction): string {
   const label = kindLabel(kind);
   switch (action) {
     case "abort":
@@ -228,9 +218,7 @@ export function tabMarker(state: OperationState): string | null {
   if (!state.operation) return null;
   const op = state.operation;
   const progress = progressLabel(op);
-  return progress
-    ? `${kindTitle(op.kind)} ${op.current_step}/${op.total_steps}`
-    : kindTitle(op.kind);
+  return progress ? `${kindTitle(op.kind)} ${op.current_step}/${op.total_steps}` : kindTitle(op.kind);
 }
 
 /**

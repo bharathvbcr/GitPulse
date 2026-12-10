@@ -41,20 +41,14 @@ describe("describeResetPreview", () => {
   });
 
   it("says nothing is left behind when every leaving commit is reachable elsewhere", () => {
-    const { message } = describeResetPreview(
-      { ...base, leaving: [commit("c", "x")], leaving_total: 1 },
-      "HEAD@{1}",
-    );
+    const { message } = describeResetPreview({ ...base, leaving: [commit("c", "x")], leaving_total: 1 }, "HEAD@{1}");
     expect(message).toContain("1 commit would leave the branch:");
     expect(message).toContain("still reachable from another branch");
     expect(message).not.toContain("…and");
   });
 
   it("states a pure forward move and a detached HEAD plainly", () => {
-    const { title, message } = describeResetPreview(
-      { ...base, branch: null, gaining_total: 2 },
-      "HEAD@{0}",
-    );
+    const { title, message } = describeResetPreview({ ...base, branch: null, gaining_total: 2 }, "HEAD@{0}");
     expect(title).toBe("Move Detached HEAD Here");
     expect(message).toContain("Move detached HEAD from");
     expect(message).toContain("No commits leave the branch.");
@@ -63,9 +57,15 @@ describe("describeResetPreview", () => {
   });
 
   it("omits the label when the commit has none", () => {
-    const { message } = describeResetPreview(
-      { head: "a".repeat(40), target: "b".repeat(40), branch: "main", leaving: [], leaving_total: 0, unreachable_total: 0, gaining_total: 0 } as never,
-    );
+    const { message } = describeResetPreview({
+      head: "a".repeat(40),
+      target: "b".repeat(40),
+      branch: "main",
+      leaving: [],
+      leaving_total: 0,
+      unreachable_total: 0,
+      gaining_total: 0,
+    } as never);
     expect(message.split("\n")[0]).toBe(`Move branch "main" from aaaaaaa to bbbbbbb.`);
   });
 });

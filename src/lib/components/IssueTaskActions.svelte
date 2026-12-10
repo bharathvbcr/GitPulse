@@ -94,7 +94,10 @@
     reporting = true;
     notice = null;
     try {
-      const labels = issueLabels.split(",").map((label) => label.trim()).filter(Boolean);
+      const labels = issueLabels
+        .split(",")
+        .map((label) => label.trim())
+        .filter(Boolean);
       const outcome = await repoStore.reportIssue(title, issueBody, labels);
       if (!outcome.ok) {
         say(outcome.error ?? "Couldn't report the issue.", { tone: "danger" });
@@ -130,9 +133,13 @@
       const repo = $repoStore.currentPath;
       if (repo) await loadRepoTasks(repo);
     },
-    onError: (cause) => { repoTasksError = failure("read", "the task list", cause); },
+    onError: (cause) => {
+      repoTasksError = failure("read", "the task list", cause);
+    },
   });
-  function scheduleRefreshRepoTasks() { repoTaskLoader.schedule(); }
+  function scheduleRefreshRepoTasks() {
+    repoTaskLoader.schedule();
+  }
 
   async function loadRepoTasks(repoPath: string = $repoStore.currentPath ?? "") {
     if (!repoPath) {
@@ -216,10 +223,16 @@
           toastStore.success(
             `Created ${result.created.length} task${result.created.length === 1 ? "" : "s"} from GitHub issues`,
           );
-          say(`Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.`, { tasks: true });
+          say(
+            `Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.`,
+            { tasks: true },
+          );
         }
         if (result.errors.length > 0) {
-          say(`Added ${result.created.length} tasks. Couldn't add ${result.errors.length}. ${result.errors[0].error}`, { tone: "danger", tasks: result.created.length > 0 });
+          say(`Added ${result.created.length} tasks. Couldn't add ${result.errors.length}. ${result.errors[0].error}`, {
+            tone: "danger",
+            tasks: result.created.length > 0,
+          });
         }
       }
     } catch (err) {
@@ -236,17 +249,20 @@
       // list, so it is made only while the subscription stands; a failed one
       // says so and the task list keeps following the issue list.
       tasksFollowChanges = true;
-      listeners.track(subscribeWorkbenchChanges({
-        changed: scheduleRefreshRepoTasks,
-        unavailable: (message) => {
-          tasksFollowChanges = false;
-          say(`Live updates unavailable: ${message}. Tasks refresh when the issue list does.`);
-        },
-      }));
+      listeners.track(
+        subscribeWorkbenchChanges({
+          changed: scheduleRefreshRepoTasks,
+          unavailable: (message) => {
+            tasksFollowChanges = false;
+            say(`Live updates unavailable: ${message}. Tasks refresh when the issue list does.`);
+          },
+        }),
+      );
     }
     const returned = createLiveReturn();
     const onForeground = () => {
-      const visible = liveOnScreen(), back = returned(visible);
+      const visible = liveOnScreen(),
+        back = returned(visible);
       if (!visible) {
         repoTaskLoader.reset();
         return;
@@ -359,7 +375,8 @@
         {:else}
           <ListPlus size={12} class="text-accent" />
           <span>Add all to tasks</span>
-          {#if unimportedCount > 0}<span class="gp-chip" data-tone="neutral" data-kind="count">{unimportedCount}</span>{/if}
+          {#if unimportedCount > 0}<span class="gp-chip" data-tone="neutral" data-kind="count">{unimportedCount}</span
+            >{/if}
         {/if}
       </button>
     {/if}
@@ -367,17 +384,33 @@
 
   {#if reportOpen}
     <div class="gp-card mb-3 space-y-2 p-3">
-      <input class="gp-field w-full" maxlength="256" placeholder="Issue title" aria-label="Issue title" bind:value={issueTitle} />
+      <input
+        class="gp-field w-full"
+        maxlength="256"
+        placeholder="Issue title"
+        aria-label="Issue title"
+        bind:value={issueTitle}
+      />
       <textarea
         class="gp-field gp-field-multi min-h-20 w-full"
         maxlength="65536"
         placeholder="What happened, what you expected, and how to reproduce it"
         aria-label="Issue description"
-        bind:value={issueBody}
-      ></textarea>
+        bind:value={issueBody}></textarea>
       <div class="flex gap-2">
-        <input class="gp-field min-w-0 flex-1" placeholder="Labels, comma-separated" aria-label="Issue labels" bind:value={issueLabels} />
-        <button type="button" class="gp-btn" data-variant="primary" onclick={reportIssue} disabled={!issueTitle.trim() || working}>
+        <input
+          class="gp-field min-w-0 flex-1"
+          placeholder="Labels, comma-separated"
+          aria-label="Issue labels"
+          bind:value={issueLabels}
+        />
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          onclick={reportIssue}
+          disabled={!issueTitle.trim() || working}
+        >
           {#if reporting}<LoaderCircle size={13} class="animate-spin" />{:else}<Bug size={13} />{/if} Report issue
         </button>
         <button type="button" class="gp-btn" onclick={() => (reportOpen = false)} disabled={reporting}>Cancel</button>
@@ -388,7 +421,10 @@
   {#if importPaused && repoTasksError}
     <div class="gp-notice mb-2" data-tone="unknown" role="status">
       <AlertTriangle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
-      <span class="min-w-0 flex-1">Task import paused. Couldn't read the existing task list ({repoTasksError}), so issues are not checked against it.</span>
+      <span class="min-w-0 flex-1"
+        >Task import paused. Couldn't read the existing task list ({repoTasksError}), so issues are not checked against
+        it.</span
+      >
     </div>
   {/if}
 

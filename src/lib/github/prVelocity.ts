@@ -95,17 +95,10 @@ function median(values: number[]): number | null {
  * a queue look worse than it is. The median is used rather than the mean so one
  * PR left open for a year does not swamp the number.
  */
-export function summarizeVelocity(
-  pullRequests: readonly PullRequestTiming[],
-  nowMs: number,
-): VelocitySummary {
+export function summarizeVelocity(pullRequests: readonly PullRequestTiming[], nowMs: number): VelocitySummary {
   const active = pullRequests.filter((pr) => !pr.is_draft);
-  const ages = active
-    .map((pr) => openHours(pr, nowMs))
-    .filter((hours): hours is number => hours !== null);
-  const reviewWaits = active
-    .map((pr) => hoursToFirstReview(pr))
-    .filter((hours): hours is number => hours !== null);
+  const ages = active.map((pr) => openHours(pr, nowMs)).filter((hours): hours is number => hours !== null);
+  const reviewWaits = active.map((pr) => hoursToFirstReview(pr)).filter((hours): hours is number => hours !== null);
 
   return {
     considered: active.length,

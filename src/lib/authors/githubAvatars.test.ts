@@ -39,7 +39,16 @@ beforeEach(() => {
   interfaceStore.reset();
   mocked.mockReset();
   remotes = {
-    remotes: [{ name: "origin", fetch_url: "https://github.com/acme/repo.git", push_url: null, has_credentials: false, tracking_branches: 1, is_default: true }],
+    remotes: [
+      {
+        name: "origin",
+        fetch_url: "https://github.com/acme/repo.git",
+        push_url: null,
+        has_credentials: false,
+        tracking_branches: 1,
+        is_default: true,
+      },
+    ],
     truncated: false,
   };
   avatarHandler = () => report();
@@ -83,11 +92,22 @@ describe("noreplyAvatarUrl", () => {
 
 describe("parseAuthorAvatarReport", () => {
   it("accepts a well-formed report", () => {
-    const r = report({ avatars: [{ email: "a@b.c", login: "a", avatar_url: "https://avatars.githubusercontent.com/u/1" }] });
+    const r = report({
+      avatars: [{ email: "a@b.c", login: "a", avatar_url: "https://avatars.githubusercontent.com/u/1" }],
+    });
     expect(parseAuthorAvatarReport(r)).toEqual(r);
   });
   it("fails closed to unavailable on anything malformed", () => {
-    for (const bad of [null, [], "x", {}, { ...report(), available: "yes" }, { ...report(), avatars: [{ email: 1 }] }, { ...report(), no_account: [1] }, { ...report(), error: 5 }]) {
+    for (const bad of [
+      null,
+      [],
+      "x",
+      {},
+      { ...report(), available: "yes" },
+      { ...report(), avatars: [{ email: 1 }] },
+      { ...report(), no_account: [1] },
+      { ...report(), error: 5 },
+    ]) {
       const parsed = parseAuthorAvatarReport(bad);
       expect(parsed.available).toBe(false);
       expect(parsed.avatars).toEqual([]);
@@ -137,7 +157,19 @@ describe("requestAuthorAvatars", () => {
   });
 
   it("never touches the lookup for a repository without a GitHub remote", async () => {
-    remotes = { remotes: [{ name: "origin", fetch_url: "https://gitlab.com/a/b.git", push_url: null, has_credentials: false, tracking_branches: 0, is_default: true }], truncated: false };
+    remotes = {
+      remotes: [
+        {
+          name: "origin",
+          fetch_url: "https://gitlab.com/a/b.git",
+          push_url: null,
+          has_credentials: false,
+          tracking_branches: 0,
+          is_default: true,
+        },
+      ],
+      truncated: false,
+    };
     await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "ada@example.com" }]);
     expect(avatarCalls()).toHaveLength(0);
   });
@@ -159,7 +191,11 @@ describe("requestAuthorAvatars", () => {
       expect(avatarCalls()).toHaveLength(1);
       now.mockReturnValue(1_000_000 + LOOKUP_RETRY_AFTER_MS);
       avatarHandler = () =>
-        report({ avatars: [{ email: "a@example.com", login: "a", avatar_url: "https://avatars.githubusercontent.com/u/1?s=64" }] });
+        report({
+          avatars: [
+            { email: "a@example.com", login: "a", avatar_url: "https://avatars.githubusercontent.com/u/1?s=64" },
+          ],
+        });
       await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "a@example.com" }]);
       expect(avatarCalls()).toHaveLength(2);
       expect(avatarUrlFor("a@example.com")).toBe("https://avatars.githubusercontent.com/u/1?s=64");
@@ -190,7 +226,9 @@ describe("requestAuthorAvatars", () => {
     try {
       avatarHandler = () =>
         report({
-          avatars: [{ email: "a@example.com", login: "a", avatar_url: "https://avatars.githubusercontent.com/u/1?s=64" }],
+          avatars: [
+            { email: "a@example.com", login: "a", avatar_url: "https://avatars.githubusercontent.com/u/1?s=64" },
+          ],
           error: "Avatar lookup was partial: HTTP 502",
         });
       await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "a@example.com" }]);
@@ -224,7 +262,10 @@ describe("requestAuthorAvatars", () => {
     const p1 = requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "a@example.com" }]);
     await vi.waitFor(() => expect(avatarCalls()).toHaveLength(1));
     const p2 = requestAuthorAvatars(REPO, [{ id: oid(2), author_email: "b@example.com" }]);
-    const p3 = requestAuthorAvatars(REPO, [{ id: oid(3), author_email: "c@example.com" }, { id: oid(4), author_email: "b@example.com" }]);
+    const p3 = requestAuthorAvatars(REPO, [
+      { id: oid(3), author_email: "c@example.com" },
+      { id: oid(4), author_email: "b@example.com" },
+    ]);
     await Promise.all([p2, p3]);
     expect(avatarCalls()).toHaveLength(1);
     release();
@@ -238,7 +279,11 @@ describe("requestAuthorAvatars", () => {
 
   it("caches results for avatarUrlFor and bumps the version", async () => {
     avatarHandler = () =>
-      report({ avatars: [{ email: "ada@example.com", login: "ada", avatar_url: "https://avatars.githubusercontent.com/u/9?v=4" }] });
+      report({
+        avatars: [
+          { email: "ada@example.com", login: "ada", avatar_url: "https://avatars.githubusercontent.com/u/9?v=4" },
+        ],
+      });
     const before = get(githubAvatarsVersion);
     expect(avatarUrlFor("ada@example.com")).toBeNull();
     await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "ada@example.com" }]);
@@ -257,14 +302,19 @@ describe("requestAuthorAvatars", () => {
           { email: "b@example.com", login: "b", avatar_url: "http://avatars.githubusercontent.com/u/1" },
         ],
       });
-    await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "a@example.com" }, { id: oid(2), author_email: "b@example.com" }]);
+    await requestAuthorAvatars(REPO, [
+      { id: oid(1), author_email: "a@example.com" },
+      { id: oid(2), author_email: "b@example.com" },
+    ]);
     expect(avatarUrlFor("a@example.com")).toBeNull();
     expect(avatarUrlFor("b@example.com")).toBeNull();
   });
 
   it("avatarUrlFor is null with the setting off, even for noreply and cached emails", async () => {
     avatarHandler = () =>
-      report({ avatars: [{ email: "ada@example.com", login: "ada", avatar_url: "https://avatars.githubusercontent.com/u/9" }] });
+      report({
+        avatars: [{ email: "ada@example.com", login: "ada", avatar_url: "https://avatars.githubusercontent.com/u/9" }],
+      });
     await requestAuthorAvatars(REPO, [{ id: oid(1), author_email: "ada@example.com" }]);
     expect(avatarUrlFor("ada@example.com")).not.toBeNull();
     expect(avatarUrlFor("1+x@users.noreply.github.com")).not.toBeNull();
@@ -277,7 +327,13 @@ describe("requestAuthorAvatars", () => {
     const total = MAX_CACHED_AVATARS + 20;
     for (let start = 0; start < total; start += MAX_EMAILS_PER_REQUEST) {
       avatarHandler = ({ authors }) =>
-        report({ avatars: authors.map((a) => ({ email: a.email, login: "x", avatar_url: "https://avatars.githubusercontent.com/u/1" })) });
+        report({
+          avatars: authors.map((a) => ({
+            email: a.email,
+            login: "x",
+            avatar_url: "https://avatars.githubusercontent.com/u/1",
+          })),
+        });
       const rows = Array.from({ length: Math.min(MAX_EMAILS_PER_REQUEST, total - start) }, (_, i) => ({
         id: oid(start + i + 1),
         author_email: `u${start + i}@example.com`,

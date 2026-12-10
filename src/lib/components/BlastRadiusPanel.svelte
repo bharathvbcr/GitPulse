@@ -43,20 +43,12 @@
   const glance = $derived(blastGlance(blast));
 
   /** Degraded, not merely bounded. Only these earn amber. */
-  const degraded = $derived(
-    glance.confidence === "unavailable" || glance.confidence === "partial",
-  );
+  const degraded = $derived(glance.confidence === "unavailable" || glance.confidence === "partial");
 
-  const refusedSeeds = $derived(
-    blast ? blast.unavailable_seeds.filter((s) => !isCancelledReason(s.reason)) : [],
-  );
-  const cancelledSeeds = $derived(
-    blast ? blast.unavailable_seeds.filter((s) => isCancelledReason(s.reason)) : [],
-  );
+  const refusedSeeds = $derived(blast ? blast.unavailable_seeds.filter((s) => !isCancelledReason(s.reason)) : []);
+  const cancelledSeeds = $derived(blast ? blast.unavailable_seeds.filter((s) => isCancelledReason(s.reason)) : []);
 
-  const summaryTitle = $derived(
-    [glance.headline, ...glance.caveats].join(" · "),
-  );
+  const summaryTitle = $derived([glance.headline, ...glance.caveats].join(" · "));
 </script>
 
 {#if loading}
@@ -67,11 +59,7 @@
     <span>Measuring what this change reaches…</span>
   </div>
 {:else if blast}
-  <div
-    class="overflow-hidden rounded-lg border bg-background/50 {degraded
-      ? 'border-warn'
-      : 'border-edge'}"
-  >
+  <div class="overflow-hidden rounded-lg border bg-background/50 {degraded ? 'border-warn' : 'border-edge'}">
     <!-- The summary row is the whole panel for most readers. -->
     <button
       type="button"
@@ -111,12 +99,7 @@
          reader can fix from here, so it gets the fix and not only the
          headline. Any other cause adds nothing: the headline already says it. -->
     {#if !blast.available}
-      <MissingToolNotice
-        inset
-        repoPath={$currentRepoPath}
-        reason={blast.reason}
-        feature="impact for this change"
-      />
+      <MissingToolNotice inset repoPath={$currentRepoPath} reason={blast.reason} feature="impact for this change" />
     {/if}
 
     {#if open}
@@ -186,8 +169,7 @@
 
         {#if blast.unmatched_targets.length > 0}
           <p class="text-micro text-textMuted" title={boundedJoin(blast.unmatched_targets, 12)}>
-            Not in the index: {blast.unmatched_targets.slice(0, 4).join(", ")}{blast
-              .unmatched_targets.length > 4
+            Not in the index: {blast.unmatched_targets.slice(0, 4).join(", ")}{blast.unmatched_targets.length > 4
               ? "…"
               : ""}
           </p>
@@ -196,17 +178,23 @@
         {#if cancelledSeeds.length > 0}
           <p
             class="text-micro text-warn"
-            title={boundedJoin(cancelledSeeds.map((s) => s.seed), 12)}
+            title={boundedJoin(
+              cancelledSeeds.map((s) => s.seed),
+              12,
+            )}
           >
-            {cancelledSeeds.length} file(s) canceled before the walk finished — the hops above are a
-            partial answer, not an unindexed map.
+            {cancelledSeeds.length} file(s) canceled before the walk finished — the hops above are a partial answer, not an
+            unindexed map.
           </p>
         {/if}
 
         {#if refusedSeeds.length > 0}
           <p
             class="text-micro text-textMuted"
-            title={boundedJoin(refusedSeeds.map((s) => `${s.seed}: ${s.reason}`), 8)}
+            title={boundedJoin(
+              refusedSeeds.map((s) => `${s.seed}: ${s.reason}`),
+              8,
+            )}
           >
             {refusedSeeds.length} file(s) refused layered impact
           </p>
@@ -217,10 +205,7 @@
         {#if glance.detail}
           {@const detailTitle = tooltipWalkIncomplete([blast.walk_incomplete, blast.reason])}
           <details class="pt-1.5">
-            <summary
-              class="cursor-pointer text-micro text-textMuted hover:text-textPrimary"
-              title={detailTitle}
-            >
+            <summary class="cursor-pointer text-micro text-textMuted hover:text-textPrimary" title={detailTitle}>
               What the engine reported
             </summary>
             <p class="mt-1 font-mono text-micro leading-relaxed text-textMuted">

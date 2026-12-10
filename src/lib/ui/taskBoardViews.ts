@@ -156,12 +156,13 @@ export function sanitizeFacet(value: unknown): TaskFacet {
     severity: facetText(raw.severity),
     due: DUE_FILTERS.find((due) => due === raw.due) ?? "all",
     // A view saved before this facet existed has none, and shows every repository.
-    repository: typeof raw.repository === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(raw.repository) ? raw.repository : "all",
+    repository:
+      typeof raw.repository === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(raw.repository) ? raw.repository : "all",
   };
 }
 
 export function sanitizeSnapshot(value: unknown): TaskViewSnapshot {
-  const raw = value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const raw = value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
   return {
     layout: isBoardLayout(raw.layout) ? raw.layout : "board",
     density: isTaskDensity(raw.density) ? raw.density : "comfortable",
@@ -199,11 +200,13 @@ export function sanitizeBoardPrefs(value: unknown): BoardPrefs {
   if (!value || typeof value !== "object" || Array.isArray(value)) return emptyBoardPrefs();
   const raw = value as Record<string, unknown>;
   const views: SavedTaskView[] = [];
-  const ids = new Set<string>(), names = new Set<string>();
+  const ids = new Set<string>(),
+    names = new Set<string>();
   for (const entry of Array.isArray(raw.views) ? raw.views : []) {
     const view = sanitizeSavedView(entry);
     if (!view || ids.has(view.id) || names.has(view.name.toLowerCase())) continue;
-    ids.add(view.id); names.add(view.name.toLowerCase());
+    ids.add(view.id);
+    names.add(view.name.toLowerCase());
     views.push(view);
     if (views.length >= MAX_VIEWS_PER_BOARD) break;
   }
@@ -274,9 +277,19 @@ export function saveView(
   if (!existing && prefs.views.length >= MAX_VIEWS_PER_BOARD) {
     return { ok: false, reason: `A board keeps at most ${MAX_VIEWS_PER_BOARD} saved views. Delete one first.` };
   }
-  const view: SavedTaskView = { id: existing?.id ?? newId().replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64), name: clean, ...sanitizeSnapshot(snapshot) };
+  const view: SavedTaskView = {
+    id:
+      existing?.id ??
+      newId()
+        .replace(/[^A-Za-z0-9_-]/g, "")
+        .slice(0, 64),
+    name: clean,
+    ...sanitizeSnapshot(snapshot),
+  };
   if (!view.id) return { ok: false, reason: "Couldn't name the view." };
-  const views = existing ? prefs.views.map((entry) => entry.id === existing.id ? view : entry) : [...prefs.views, view];
+  const views = existing
+    ? prefs.views.map((entry) => (entry.id === existing.id ? view : entry))
+    : [...prefs.views, view];
   return { ok: true, boards: withBoard(boards, key, { ...prefs, views }), view, replaced: Boolean(existing) };
 }
 
@@ -285,7 +298,12 @@ export function deleteView(boards: Record<string, BoardPrefs>, key: string, id: 
   return withBoard(boards, key, { ...prefs, views: prefs.views.filter((view) => view.id !== id) });
 }
 
-export function setWipLimit(boards: Record<string, BoardPrefs>, key: string, status: TaskStatus, limit: unknown): Record<string, BoardPrefs> {
+export function setWipLimit(
+  boards: Record<string, BoardPrefs>,
+  key: string,
+  status: TaskStatus,
+  limit: unknown,
+): Record<string, BoardPrefs> {
   if (!isBoardKey(key) || !STATUSES.includes(status)) return boards;
   const prefs = boardPrefs(boards, key);
   const wip = { ...prefs.wip };

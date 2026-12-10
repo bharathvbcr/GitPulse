@@ -50,10 +50,7 @@ export interface FolderToggle {
  * collapseAll write, through the list's own collapsed lookup. Any closed
  * node means Expand; every node open means Collapse.
  */
-export function folderToggleAction(
-  sections: readonly BranchSection[],
-  isCollapsed: CollapsedLookup,
-): FolderToggle {
+export function folderToggleAction(sections: readonly BranchSection[], isCollapsed: CollapsedLookup): FolderToggle {
   let nodes = 0;
   let anyCollapsed = false;
   const visit = (id: string, kind: BranchSection["kind"]) => {

@@ -34,8 +34,7 @@ const MENU_VIEWS = REGISTERED_VIEWS;
 
 describe("native section menus match the frontend registry", () => {
   it("lists every destination exactly once, with the same label", () => {
-    const entries = [...actions.matchAll(/\("(section:[^"]+)", "([^"]+)"\)/g)]
-      .map((match) => [match[1], match[2]]);
+    const entries = [...actions.matchAll(/\("(section:[^"]+)", "([^"]+)"\)/g)].map((match) => [match[1], match[2]]);
     const expected = REGISTERED_VIEWS.flatMap((view) =>
       (view.sections ?? []).map((section) => [`section:${view.id}:${section.id}`, section.label]),
     );
@@ -52,8 +51,19 @@ describe("native section menus match the frontend registry", () => {
   });
 
   it("exposes all Help and zoom actions in the built menu", () => {
-    for (const name of ["SHORTCUTS", "DIAGNOSTICS", "DOCUMENTATION", "RELEASE_NOTES",
-      "REPORT_ISSUE", "SETUP_TOOLS", "WALKTHROUGH", "PERMISSIONS", "ZOOM_IN", "ZOOM_OUT", "RESET_ZOOM"]) {
+    for (const name of [
+      "SHORTCUTS",
+      "DIAGNOSTICS",
+      "DOCUMENTATION",
+      "RELEASE_NOTES",
+      "REPORT_ISSUE",
+      "SETUP_TOOLS",
+      "WALKTHROUGH",
+      "PERMISSIONS",
+      "ZOOM_IN",
+      "ZOOM_OUT",
+      "RESET_ZOOM",
+    ]) {
       expect(menu).toContain(`actions::${name}`);
       expect(actions).toContain(`${name} => Self::`);
     }
@@ -89,17 +99,10 @@ describe("every actionable native id has a frontend handler", () => {
   // The other direction of the same contract. A menu item whose id the
   // dispatcher does not recognise is inert: it appears, it can be clicked, and
   // nothing happens — with no error anywhere to notice.
-  const dispatcher = readFileSync(
-    new URL("../src/lib/desktop/nativeActions.ts", import.meta.url),
-    "utf8",
-  );
+  const dispatcher = readFileSync(new URL("../src/lib/desktop/nativeActions.ts", import.meta.url), "utf8");
 
-  const rustIds = [...actions.matchAll(/pub const [A-Z0-9_]+: &str = "([a-z0-9-]+)"/g)].map(
-    (m) => m[1],
-  );
-  const handled = new Set(
-    [...dispatcher.matchAll(/case "([a-z0-9-]+)":/g)].map((m) => m[1]),
-  );
+  const rustIds = [...actions.matchAll(/pub const [A-Z0-9_]+: &str = "([a-z0-9-]+)"/g)].map((m) => m[1]);
+  const handled = new Set([...dispatcher.matchAll(/case "([a-z0-9-]+)":/g)].map((m) => m[1]));
   const viewIds = new Set(REGISTERED_VIEWS.map((view) => nativeTabMenuId(view.id)));
 
   /**
@@ -115,9 +118,7 @@ describe("every actionable native id has a frontend handler", () => {
   });
 
   it("leaves no clickable id without a handler", () => {
-    const orphans = rustIds.filter(
-      (id) => !handled.has(id) && !viewIds.has(id) && !INERT.has(id),
-    );
+    const orphans = rustIds.filter((id) => !handled.has(id) && !viewIds.has(id) && !INERT.has(id));
     expect(orphans).toEqual([]);
   });
 
@@ -130,7 +131,6 @@ describe("every actionable native id has a frontend handler", () => {
     }
   });
 });
-
 
 /**
  * No two native menu items may claim the same accelerator.
@@ -249,9 +249,7 @@ describe("no two native menu items claim the same accelerator", () => {
     expect(accelerators.length, "no accelerators parsed from menu.rs").toBeGreaterThanOrEqual(12);
     const values = accelerators.map((a) => a.value);
     expect(values, "the Open Repository accelerator went missing").toContain("CmdOrCtrl+O");
-    expect(values, "a constant-declared accelerator was not resolved").toContain(
-      "CmdOrCtrl+Shift+W",
-    );
+    expect(values, "a constant-declared accelerator was not resolved").toContain("CmdOrCtrl+Shift+W");
   });
 
   it("sees both sides of the deliberate platform split", () => {

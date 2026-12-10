@@ -26,7 +26,18 @@ export type ResizeCause =
   | "unknown";
 
 export const RESIZE_CAUSES: readonly ResizeCause[] = [
-  "reveal", "observer", "font", "dpr", "swap", "drag-settle", "window-resize", "spawn", "zoom", "unzoom", "notice", "unknown",
+  "reveal",
+  "observer",
+  "font",
+  "dpr",
+  "swap",
+  "drag-settle",
+  "window-resize",
+  "spawn",
+  "zoom",
+  "unzoom",
+  "notice",
+  "unknown",
 ];
 
 /** Entries kept; the oldest is dropped first and counted. */
@@ -40,7 +51,15 @@ export interface GridSize {
 }
 
 export type ResizeLogEntry =
-  | { kind: "resize"; at: number; sessionId: string; cause: ResizeCause; from: GridSize | null; to: GridSize; renderer: string }
+  | {
+      kind: "resize";
+      at: number;
+      sessionId: string;
+      cause: ResizeCause;
+      from: GridSize | null;
+      to: GridSize;
+      renderer: string;
+    }
   | { kind: "renderer"; at: number; sessionId: string; from: string; to: string; reason: string }
   | { kind: "context-loss"; at: number; sessionId: string; renderer: string }
   | { kind: "flicker"; at: number; note: string };
@@ -98,7 +117,11 @@ export function createResizeLog(deps: ResizeLogDeps = {}): ResizeLog {
       dropped += 1;
     }
     if (entry.kind !== "flicker") {
-      try { deps.sink?.(formatEntry(entry, null)); } catch { /* the log never fails its caller */ }
+      try {
+        deps.sink?.(formatEntry(entry, null));
+      } catch {
+        /* the log never fails its caller */
+      }
     }
   }
 
@@ -108,8 +131,11 @@ export function createResizeLog(deps: ResizeLogDeps = {}): ResizeLog {
     const window = ring.filter((entry) => entry.at >= from);
     const lines = window.map((entry) => formatEntry(entry, end));
     const resizes = window.filter((entry) => entry.kind === "resize").length;
-    const head = `Terminal resize log: ${resizes} resize(s), ${window.length} event(s) in the last ${Math.round(windowMs / 1000)} s (times relative to now)` +
-      (dropped > 0 ? `; ${dropped} older entr${dropped === 1 ? "y" : "ies"} dropped from a ${capacity}-entry ring` : "");
+    const head =
+      `Terminal resize log: ${resizes} resize(s), ${window.length} event(s) in the last ${Math.round(windowMs / 1000)} s (times relative to now)` +
+      (dropped > 0
+        ? `; ${dropped} older entr${dropped === 1 ? "y" : "ies"} dropped from a ${capacity}-entry ring`
+        : "");
     return [head, ...lines].join("\n");
   }
 
@@ -124,7 +150,10 @@ export function createResizeLog(deps: ResizeLogDeps = {}): ResizeLog {
     entries: () => ring,
     dropped: () => dropped,
     report,
-    clear() { ring = []; dropped = 0; },
+    clear() {
+      ring = [];
+      dropped = 0;
+    },
   };
 }
 

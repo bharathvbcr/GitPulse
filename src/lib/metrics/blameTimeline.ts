@@ -54,13 +54,7 @@ export const MAX_PERIODS = 48;
 export type BlameGranularity = "day" | "week" | "month" | "quarter" | "year";
 
 /** Finest first: the axis takes the first that fits {@link MAX_PERIODS}. */
-const GRANULARITIES: readonly BlameGranularity[] = [
-  "day",
-  "week",
-  "month",
-  "quarter",
-  "year",
-];
+const GRANULARITIES: readonly BlameGranularity[] = ["day", "week", "month", "quarter", "year"];
 
 /**
  * The age scale, declared once for the row tint, the column fill and the
@@ -253,20 +247,7 @@ const EMPTY_TIMELINE: BlameTimeline = {
   medianAgeDays: null,
 };
 
-const MONTHS = [
-  "Jan",
-  "Feb",
-  "Mar",
-  "Apr",
-  "May",
-  "Jun",
-  "Jul",
-  "Aug",
-  "Sep",
-  "Oct",
-  "Nov",
-  "Dec",
-];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
 /**
  * Whether two blame answers draw the same page. A background revalidation that
@@ -375,12 +356,7 @@ function labelForPeriod(start: number, granularity: BlameGranularity): string {
  * million-element array. A step that fails to advance also returns null — a
  * calendar edge must not spin this forever.
  */
-function buildAxis(
-  firstMs: number,
-  lastMs: number,
-  granularity: BlameGranularity,
-  max: number,
-): number[] | null {
+function buildAxis(firstMs: number, lastMs: number, granularity: BlameGranularity, max: number): number[] | null {
   const end = startOfPeriod(lastMs, granularity);
   let cursor = startOfPeriod(firstMs, granularity);
   const starts: number[] = [];
@@ -461,15 +437,10 @@ export function blameBucketKey(line: BlameLine, timeline: BlameTimeline): string
  * what each selects, so all three are checked by the same test.
  */
 export type BlameSelection =
-  | { readonly kind: "bucket"; readonly key: string }
-  | { readonly kind: "band"; readonly id: AgeBand["id"] };
+  { readonly kind: "bucket"; readonly key: string } | { readonly kind: "band"; readonly id: AgeBand["id"] };
 
 /** Whether `line` belongs to the current selection. */
-export function selectionMatches(
-  line: BlameLine,
-  selection: BlameSelection,
-  timeline: BlameTimeline,
-): boolean {
+export function selectionMatches(line: BlameLine, selection: BlameSelection, timeline: BlameTimeline): boolean {
   return selection.kind === "band"
     ? bandOfLine(line, timeline.nowMs)?.id === selection.id
     : blameBucketKey(line, timeline) === selection.key;
@@ -490,10 +461,7 @@ export function sameSelection(a: BlameSelection | null, b: BlameSelection | null
  * this file does not have resolves to null and the caller shows the whole file
  * rather than filtering to nothing.
  */
-export function selectionLabel(
-  selection: BlameSelection | null,
-  timeline: BlameTimeline,
-): string | null {
+export function selectionLabel(selection: BlameSelection | null, timeline: BlameTimeline): string | null {
   if (selection === null) return null;
   if (selection.kind === "band") {
     const share = timeline.bands.find((entry) => entry.band.id === selection.id);
@@ -505,14 +473,10 @@ export function selectionLabel(
   return extra ? extra.label : null;
 }
 
-const EXTRA_META: Record<
-  BlameExtra["key"],
-  { label: string; explanation: string }
-> = {
+const EXTRA_META: Record<BlameExtra["key"], { label: string; explanation: string }> = {
   uncommitted: {
     label: "Uncommitted",
-    explanation:
-      "Worktree-only lines. They have no commit, so no commit date to place on the axis.",
+    explanation: "Worktree-only lines. They have no commit, so no commit date to place on the axis.",
   },
   future: {
     label: "Future-dated",
@@ -521,8 +485,7 @@ const EXTRA_META: Record<
   },
   undated: {
     label: "Undated",
-    explanation:
-      "Committed lines whose author timestamp is missing or unusable, so their age is unknown.",
+    explanation: "Committed lines whose author timestamp is missing or unusable, so their age is unknown.",
   },
 };
 
@@ -536,10 +499,7 @@ const EXTRA_ORDER: readonly BlameExtra["key"][] = ["uncommitted", "future", "und
  * @param nowMs The instant to measure ages against. Injected so this is pure
  *   and so the picture, the row tints and the filter all agree on "now".
  */
-export function buildBlameTimeline(
-  lines: readonly BlameLine[],
-  nowMs: number,
-): BlameTimeline {
+export function buildBlameTimeline(lines: readonly BlameLine[], nowMs: number): BlameTimeline {
   if (!Number.isFinite(nowMs) || lines.length === 0) {
     return { ...EMPTY_TIMELINE, nowMs: Number.isFinite(nowMs) ? nowMs : 0 };
   }
@@ -582,9 +542,7 @@ export function buildBlameTimeline(
   const clamped = hasAxis && starts === null;
   // Bound to a const before it is read inside a closure: a narrowed `let` does
   // not stay narrowed across one.
-  const axis: readonly number[] = hasAxis
-    ? (starts ?? clampedYearAxis(axisEnd, MAX_PERIODS))
-    : [];
+  const axis: readonly number[] = hasAxis ? (starts ?? clampedYearAxis(axisEnd, MAX_PERIODS)) : [];
   const step = granularity;
 
   const bounds = axis.map((start, index) => ({
@@ -671,10 +629,7 @@ export function buildBlameTimeline(
     authors: allAuthors.size,
     newestTimestamp: Number.isFinite(newestMs) ? Math.floor(newestMs / 1000) : null,
     oldestTimestamp: Number.isFinite(oldestMs) ? Math.floor(oldestMs / 1000) : null,
-    medianAgeDays:
-      medianSeconds === null
-        ? null
-        : Math.max(0, Math.floor((nowMs - medianSeconds * 1000) / MS_PER_DAY)),
+    medianAgeDays: medianSeconds === null ? null : Math.max(0, Math.floor((nowMs - medianSeconds * 1000) / MS_PER_DAY)),
   };
 }
 
@@ -766,11 +721,7 @@ export interface AgeTick {
 }
 
 /** Freshest first. A worktree edit outranks every commit: it is the newest. */
-const TONE_ORDER: readonly AgeTone[] = [
-  "uncommitted",
-  ...AGE_BANDS.map((band) => band.id),
-  "undated",
-];
+const TONE_ORDER: readonly AgeTone[] = ["uncommitted", ...AGE_BANDS.map((band) => band.id), "undated"];
 
 /**
  * Colour for a rail tick.
@@ -800,11 +751,7 @@ function toneOfLine(line: BlameLine, nowMs: number): AgeTone {
  * @param maxTicks Upper bound on marks. A few hundred pixels of rail cannot
  *   show more, and fewer would lose a single fresh line in a large file.
  */
-export function buildAgeTicks(
-  lines: readonly BlameLine[],
-  nowMs: number,
-  maxTicks = MAX_TICKS,
-): AgeTick[] {
+export function buildAgeTicks(lines: readonly BlameLine[], nowMs: number, maxTicks = MAX_TICKS): AgeTick[] {
   const total = lines.length;
   if (total === 0 || !(maxTicks > 0) || !Number.isFinite(nowMs)) return [];
   const step = Math.max(1, Math.ceil(total / maxTicks));

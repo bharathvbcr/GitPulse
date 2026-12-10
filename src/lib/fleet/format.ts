@@ -62,11 +62,12 @@ export function deltaTone(delta: CellDelta, goal: DeltaGoal): string {
  * older than a storage one on the same row.
  */
 export function describeDelta(delta: CellDelta, unit: DeltaUnit, label: string): string {
-  const from = unit === "bytes"
-    ? humanBytes(delta.from)
-    : unit === "percent"
-      ? `${delta.from.toFixed(1)}%`
-      : delta.from.toLocaleString();
+  const from =
+    unit === "bytes"
+      ? humanBytes(delta.from)
+      : unit === "percent"
+        ? `${delta.from.toFixed(1)}%`
+        : delta.from.toLocaleString();
   if (!Number.isFinite(delta.change) || delta.change === 0) {
     return `${label} is unchanged since ${delta.day}, when it was ${from}.`;
   }

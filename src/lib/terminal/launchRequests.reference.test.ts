@@ -45,7 +45,9 @@ describe("requestReference: text for the recipient session, from outside the pan
   it("refuses empty text and text past the message bound before asking a panel", async () => {
     const requests = createTerminalLaunchRequests();
     await expect(requests.requestReference("/repo", "  ", "/repo")).rejects.toThrow("nothing to send");
-    await expect(requests.requestReference("/repo", "x".repeat(AGENT_MESSAGE_MAX_BYTES + 1), "/repo")).rejects.toThrow("longer than");
+    await expect(requests.requestReference("/repo", "x".repeat(AGENT_MESSAGE_MAX_BYTES + 1), "/repo")).rejects.toThrow(
+      "longer than",
+    );
     expect(requests.busy).toBe(false);
   });
 

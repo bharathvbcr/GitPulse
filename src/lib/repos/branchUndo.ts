@@ -26,7 +26,11 @@ const described = (tip: DeletedBranchTip) => `${tip.name} at ${tip.tip}`;
  * listed) is the one offered; the other is reported by name and sha as not
  * restorable, and the offer never waits on it.
  */
-export function offerBranchUndo(message: string, tips: readonly DeletedBranchTip[], target: MutationTarget | null): void {
+export function offerBranchUndo(
+  message: string,
+  tips: readonly DeletedBranchTip[],
+  target: MutationTarget | null,
+): void {
   if (tips.length === 0) {
     toastStore.success(message);
     return;

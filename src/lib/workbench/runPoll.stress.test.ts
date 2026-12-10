@@ -18,20 +18,24 @@ describe("nextTaskRunPollDelay", () => {
   });
 
   it("stretches a live run when the event loop is hard-late and refuses a spin", () => {
-    expect(nextTaskRunPollDelay({
-      baseMs: TASK_RUN_POLL_MS,
-      lagMs: LAG_HARD_MS + 50,
-      background: false,
-      live: true,
-      active: true,
-    })).toBe(TASK_RUN_POLL_MS * 4);
-    expect(nextTaskRunPollDelay({
-      baseMs: 0,
-      lagMs: 0,
-      background: false,
-      live: true,
-      active: true,
-    })).toBeNull();
+    expect(
+      nextTaskRunPollDelay({
+        baseMs: TASK_RUN_POLL_MS,
+        lagMs: LAG_HARD_MS + 50,
+        background: false,
+        live: true,
+        active: true,
+      }),
+    ).toBe(TASK_RUN_POLL_MS * 4);
+    expect(
+      nextTaskRunPollDelay({
+        baseMs: 0,
+        lagMs: 0,
+        background: false,
+        live: true,
+        active: true,
+      }),
+    ).toBeNull();
   });
 
   it("stays null or finite across 20,000 hostile inputs", () => {
@@ -48,7 +52,9 @@ describe("nextTaskRunPollDelay", () => {
         active: pick(flags) as boolean,
       };
       let delay: number | null = 0;
-      expect(() => { delay = nextTaskRunPollDelay(input); }, `step ${i}`).not.toThrow();
+      expect(() => {
+        delay = nextTaskRunPollDelay(input);
+      }, `step ${i}`).not.toThrow();
       const running = input.active === true && input.background === false && input.live === true;
       if (!running) {
         expect(delay, `refused step ${i}`).toBeNull();

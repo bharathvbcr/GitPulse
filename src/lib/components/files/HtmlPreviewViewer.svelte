@@ -35,11 +35,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { describeError } from "../../ui/copy/describeFailure";
   import { consumeReveal, REVEAL_TTL_MS, revealRequest } from "../../files/revealRequests";
-  import {
-    fileSearchControl,
-    triggerFileSearch,
-    type FileSearchController,
-  } from "../../files/fileSearchTarget";
+  import { fileSearchControl, triggerFileSearch, type FileSearchController } from "../../files/fileSearchTarget";
   import type { FileBlob, LineEnding } from "../../files/types";
   import {
     clearHtmlViewModeIfMatches,
@@ -120,10 +116,7 @@
 
   let lastHandledModeNonce = 0;
 
-  function resolveInitialMode(
-    repo: string | null,
-    path: string,
-  ): { mode: HtmlViewMode; explicit: boolean } {
+  function resolveInitialMode(repo: string | null, path: string): { mode: HtmlViewMode; explicit: boolean } {
     const matched = matchHtmlViewMode(get(htmlViewModeRequest), repo, path);
     if (matched) {
       lastHandledModeNonce = matched.nonce;
@@ -214,8 +207,7 @@
       const choice = resolveInitialMode(repo, file);
       viewMode = choice.mode;
       rememberHtmlViewMode(repo, file, choice.mode);
-      lastHandledRevealSeq =
-        choice.explicit && choice.mode === "preview" ? (revealTarget?.seq ?? 0) : 0;
+      lastHandledRevealSeq = choice.explicit && choice.mode === "preview" ? (revealTarget?.seq ?? 0) : 0;
     });
   });
 
@@ -228,8 +220,7 @@
     const target = revealTarget;
     const file = filePath;
     untrack(() => {
-      const hasFreshTarget =
-        target !== null && target.line !== null && target.seq > lastHandledRevealSeq;
+      const hasFreshTarget = target !== null && target.line !== null && target.seq > lastHandledRevealSeq;
       const now = Date.now();
       const isStoreRevealExpired = req !== null && now - req.at > REVEAL_TTL_MS;
       if (isStoreRevealExpired) {
@@ -298,8 +289,7 @@
     const file = filePath;
     const html = previewedContent;
     const useFolderBlob = folderMode;
-    const hasLocalRefs =
-      prepared.stats.localStylesheetRefs.length > 0 || prepared.stats.localImageRefs.length > 0;
+    const hasLocalRefs = prepared.stats.localStylesheetRefs.length > 0 || prepared.stats.localImageRefs.length > 0;
     if (!hasLocalRefs || !repo || !file || prepared.tooLarge) {
       assetGuard?.cancel();
       if (lastAssetKey !== sig) {
@@ -315,25 +305,21 @@
     const guard = createAsyncGuard();
     assetGuard = guard;
     isRefreshing = true;
-    void inlineLocalHtmlAssets(
-      html,
-      { repoPath: repo, filePath: file },
-      async (r, p) => {
-        try {
-          if (useFolderBlob || isExplorerBrowseFolder(r)) {
-            return await getFolderFileBlob(r, p, false);
-          }
-          return await invoke<FileBlob>("cmd_get_file_blob", {
-            repoPath: r,
-            filePath: p,
-            commitId: null,
-            withDigest: false,
-          });
-        } catch {
-          return null;
+    void inlineLocalHtmlAssets(html, { repoPath: repo, filePath: file }, async (r, p) => {
+      try {
+        if (useFolderBlob || isExplorerBrowseFolder(r)) {
+          return await getFolderFileBlob(r, p, false);
         }
-      },
-    ).then((result) => {
+        return await invoke<FileBlob>("cmd_get_file_blob", {
+          repoPath: r,
+          filePath: p,
+          commitId: null,
+          withDigest: false,
+        });
+      } catch {
+        return null;
+      }
+    }).then((result) => {
       if (!guard.isLive()) return;
       inlinedAssets = result;
       isRefreshing = false;
@@ -415,9 +401,7 @@
     return Math.max(240, bodyHeight - 96);
   });
 
-  const totalInlinedImages = $derived(
-    Math.max(prepared.inlinedImageCount, inlinedAssets.inlinedImageCount),
-  );
+  const totalInlinedImages = $derived(Math.max(prepared.inlinedImageCount, inlinedAssets.inlinedImageCount));
 
   const sandboxNoticeCount = $derived(
     prepared.stats.scriptCount +
@@ -605,10 +589,7 @@
 {/snippet}
 
 {#snippet previewFrame()}
-  <div
-    class="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden bg-background relative"
-    data-html-preview-pane
-  >
+  <div class="flex-1 flex flex-col min-h-0 min-w-0 overflow-hidden bg-background relative" data-html-preview-pane>
     <!-- Compact Preview Controls Bar (viewport, zoom, canvas surface) -->
     <div class="relative shrink-0 select-none" data-tip-place="above" data-html-controls-bar>
       <div bind:this={subBar} class="gp-header-scroll">
@@ -624,7 +605,9 @@
                 }}
                 aria-pressed={viewportPreset === preset.id}
                 aria-label={`${preset.label} viewport${preset.width ? ` (${preset.width}px)` : ""}`}
-                title={preset.width ? `${preset.label} (${preset.width} × ${preset.height})` : "Fit available pane width"}
+                title={preset.width
+                  ? `${preset.label} (${preset.width} × ${preset.height})`
+                  : "Fit available pane width"}
                 data-testid={`html-viewport-${preset.id}`}
                 class="gp-btn px-1.5! py-0.5! text-micro flex items-center gap-1 {viewportPreset === preset.id
                   ? 'border-accent/65 bg-accent/15 text-accent font-medium'
@@ -675,7 +658,11 @@
 
           <!-- Right: Zoom, Surface, Sandbox Badge -->
           <div class="flex items-center gap-1.5 shrink-0">
-            <div class="flex items-center rounded-full border border-edge bg-surface px-1 gap-0.5" role="group" aria-label="Preview zoom">
+            <div
+              class="flex items-center rounded-full border border-edge bg-surface px-1 gap-0.5"
+              role="group"
+              aria-label="Preview zoom"
+            >
               <button
                 type="button"
                 onclick={() => stepZoom(-HTML_ZOOM_STEP)}
@@ -684,8 +671,8 @@
                 title="Zoom out"
                 data-testid="html-zoom-out"
                 class="gp-icon-btn text-xs"
-                data-size="sm"
-              >−</button>
+                data-size="sm">−</button
+              >
               <button
                 type="button"
                 onclick={() => (zoom = 100)}
@@ -693,7 +680,8 @@
                 title="Reset zoom to 100%"
                 data-testid="html-zoom-reset"
                 class="text-micro font-mono text-textMuted hover:text-textPrimary min-w-9 text-center tabular-nums"
-              >{zoom}%</button>
+                >{zoom}%</button
+              >
               <button
                 type="button"
                 onclick={() => stepZoom(HTML_ZOOM_STEP)}
@@ -702,11 +690,15 @@
                 title="Zoom in"
                 data-testid="html-zoom-in"
                 class="gp-icon-btn text-xs"
-                data-size="sm"
-              >+</button>
+                data-size="sm">+</button
+              >
             </div>
 
-            <div class="flex items-center rounded-full border border-edge bg-surface p-0.5 gap-0.5" role="group" aria-label="Preview canvas surface">
+            <div
+              class="flex items-center rounded-full border border-edge bg-surface p-0.5 gap-0.5"
+              role="group"
+              aria-label="Preview canvas surface"
+            >
               <button
                 type="button"
                 onclick={() => (canvasSurface = "light")}
@@ -765,13 +757,31 @@
     </div>
 
     {#if hasPendingPausedEdit}
-      <div class="shrink-0 mx-2.5 mb-1.5 gp-notice text-meta flex items-center justify-between gap-2" data-tone="warn" role="status" data-testid="html-paused-banner">
+      <div
+        class="shrink-0 mx-2.5 mb-1.5 gp-notice text-meta flex items-center justify-between gap-2"
+        data-tone="warn"
+        role="status"
+        data-testid="html-paused-banner"
+      >
         <span>Live preview is paused — edits are not yet reflected.</span>
         <div class="flex items-center gap-1 shrink-0">
-          <button type="button" class="gp-btn text-micro" data-size="sm" data-testid="html-paused-refresh" onclick={refreshPreview}>
+          <button
+            type="button"
+            class="gp-btn text-micro"
+            data-size="sm"
+            data-testid="html-paused-refresh"
+            onclick={refreshPreview}
+          >
             Refresh now
           </button>
-          <button type="button" class="gp-btn text-micro" data-variant="primary" data-size="sm" data-testid="html-paused-resume" onclick={toggleLiveUpdates}>
+          <button
+            type="button"
+            class="gp-btn text-micro"
+            data-variant="primary"
+            data-size="sm"
+            data-testid="html-paused-resume"
+            onclick={toggleLiveUpdates}
+          >
             Resume live
           </button>
         </div>
@@ -785,8 +795,8 @@
         <div class="space-y-1 max-w-md">
           <p class="text-sm font-semibold text-textPrimary">This HTML file is too large for inline live preview</p>
           <p class="text-meta text-textMuted">
-            File size is {formatBytes(prepared.stats.byteCount)} (limit {formatBytes(MAX_HTML_PREVIEW_BYTES)}).
-            Inspect it in Code view or open it in your browser.
+            File size is {formatBytes(prepared.stats.byteCount)} (limit {formatBytes(MAX_HTML_PREVIEW_BYTES)}). Inspect
+            it in Code view or open it in your browser.
           </p>
         </div>
         <div class="flex items-center gap-2">
@@ -795,21 +805,25 @@
             <span>Open Code</span>
           </button>
           {#if !readOnly}
-          <button type="button" class="gp-btn text-meta" data-variant="primary" data-size="sm" onclick={openInBrowser}>
-            <ExternalLink size={12} />
-            <span>Open in browser</span>
-          </button>
+            <button
+              type="button"
+              class="gp-btn text-meta"
+              data-variant="primary"
+              data-size="sm"
+              onclick={openInBrowser}
+            >
+              <ExternalLink size={12} />
+              <span>Open in browser</span>
+            </button>
           {/if}
         </div>
       </div>
     {:else if !frameDimensions && zoom === 100}
       <!-- Full-bleed Responsive Fit Stage -->
-      <div
-        class="flex-1 min-h-0 min-w-0 p-2 overflow-hidden flex flex-col"
-        data-html-stage="responsive"
-      >
+      <div class="flex-1 min-h-0 min-w-0 p-2 overflow-hidden flex flex-col" data-html-stage="responsive">
         <div
-          class="flex-1 min-h-0 min-w-0 rounded-xl border border-edgeStrong shadow-card overflow-hidden {canvasSurface === 'grid'
+          class="flex-1 min-h-0 min-w-0 rounded-xl border border-edgeStrong shadow-card overflow-hidden {canvasSurface ===
+          'grid'
             ? 'html-grid-surface'
             : ''}"
           data-html-canvas={canvasSurface}
@@ -831,15 +845,28 @@
       <!-- Framed / Zoomed Viewport Stage: `mx-auto` on the card (not `items-center` on
            the scroll container) centers when it fits and keeps `scrollLeft = 0` at the
            card's left edge when a wide preset overflows a narrow pane. -->
-      {@const targetW = frameDimensions ? frameDimensions.width : (availablePreviewWidth > 0 ? availablePreviewWidth : 960)}
-      {@const targetH = frameDimensions ? frameDimensions.height : (availablePreviewHeight > 0 ? availablePreviewHeight : 640)}
+      {@const targetW = frameDimensions
+        ? frameDimensions.width
+        : availablePreviewWidth > 0
+          ? availablePreviewWidth
+          : 960}
+      {@const targetH = frameDimensions
+        ? frameDimensions.height
+        : availablePreviewHeight > 0
+          ? availablePreviewHeight
+          : 640}
       {@const scale = zoom / 100}
       <div
         class="flex-1 min-h-0 min-w-0 overflow-auto gp-scroll p-4 flex flex-col bg-background/80"
         data-html-stage="framed"
       >
-        <div class="mx-auto rounded-xl border border-edgeStrong shadow-card overflow-hidden shrink-0" data-testid="html-device-frame">
-          <div class="flex items-center justify-between gap-3 px-3 py-1.5 text-micro font-mono text-textMuted select-none bg-surface">
+        <div
+          class="mx-auto rounded-xl border border-edgeStrong shadow-card overflow-hidden shrink-0"
+          data-testid="html-device-frame"
+        >
+          <div
+            class="flex items-center justify-between gap-3 px-3 py-1.5 text-micro font-mono text-textMuted select-none bg-surface"
+          >
             <span class="font-medium text-textPrimary">
               {frameDimensions ? `${activePresetSpec.label}${landscape ? " (landscape)" : ""}` : "Responsive"}
             </span>
@@ -879,13 +906,19 @@
   <!-- Top Toolbar (sits on page ground, matches MarkDevViewer) -->
   <div class="relative shrink-0 select-none" data-tip-place="above" data-html-toolbar>
     <div bind:this={htmlBar} class="gp-header-scroll">
-      <div class="flex items-center justify-between gap-1.5 @md/htmlview:gap-2 px-2 @md/htmlview:px-3 py-1.5 min-w-max w-full">
+      <div
+        class="flex items-center justify-between gap-1.5 @md/htmlview:gap-2 px-2 @md/htmlview:px-3 py-1.5 min-w-max w-full"
+      >
         <!-- Left: HTML Live Brand, Document Title & Inspector Toggle -->
         <div class="flex items-center gap-1.5 @md/htmlview:gap-2 shrink-0">
-          <div class="hidden @3xs/htmlview:flex items-center gap-1.5 py-0.5 px-2 rounded-full bg-surface border border-edge shadow-xs">
+          <div
+            class="hidden @3xs/htmlview:flex items-center gap-1.5 py-0.5 px-2 rounded-full bg-surface border border-edge shadow-xs"
+          >
             <Globe size={13} class="text-accent shrink-0" />
             <span class="hidden @2xl/htmlview:inline font-semibold text-textPrimary text-meta">HTML Preview</span>
-            <span class="hidden @3xl/htmlview:inline-flex gp-chip font-mono" data-tone="accent" data-kind="count">.HTML</span>
+            <span class="hidden @3xl/htmlview:inline-flex gp-chip font-mono" data-tone="accent" data-kind="count"
+              >.HTML</span
+            >
             {#if viewMode !== "code"}
               <span
                 class="w-1.5 h-1.5 rounded-full shrink-0 {liveAutoUpdate ? 'bg-ok' : 'bg-warn'}"
@@ -898,8 +931,8 @@
           {#if prepared.stats.title}
             <span
               class="hidden @4xl/htmlview:inline text-meta text-textMuted max-w-44 truncate"
-              title={`Document title: ${prepared.stats.title}`}
-            >{prepared.stats.title}</span>
+              title={`Document title: ${prepared.stats.title}`}>{prepared.stats.title}</span
+            >
           {/if}
 
           <button
@@ -935,8 +968,7 @@
             <button
               type="button"
               onclick={() =>
-                (preferredSplitDirection =
-                  preferredSplitDirection === "horizontal" ? "vertical" : "horizontal")}
+                (preferredSplitDirection = preferredSplitDirection === "horizontal" ? "vertical" : "horizontal")}
               aria-pressed={effectiveSplitDirection === "vertical"}
               aria-label={effectiveSplitDirection === "horizontal"
                 ? "Stack split panes vertically (code above preview)"
@@ -1005,19 +1037,19 @@
           </button>
 
           {#if !readOnly}
-          <button
-            type="button"
-            onclick={openInBrowser}
-            aria-label="Open in browser"
-            title="Open HTML file in your default web browser"
-            data-testid="html-open-browser"
-            class="gp-btn text-meta"
-            data-variant="primary"
-            data-size="sm"
-          >
-            <ExternalLink size={11} />
-            <span class="hidden @3xl/htmlview:inline">Open in browser</span>
-          </button>
+            <button
+              type="button"
+              onclick={openInBrowser}
+              aria-label="Open in browser"
+              title="Open HTML file in your default web browser"
+              data-testid="html-open-browser"
+              class="gp-btn text-meta"
+              data-variant="primary"
+              data-size="sm"
+            >
+              <ExternalLink size={11} />
+              <span class="hidden @3xl/htmlview:inline">Open in browser</span>
+            </button>
           {/if}
         </div>
       </div>
@@ -1046,10 +1078,16 @@
           <span class="gp-chip font-mono" data-tone="accent">{prepared.inlinedStylesheetCount} local CSS inlined</span>
         {/if}
         {#if totalInlinedImages > 0}
-          <span class="gp-chip font-mono" data-tone="accent">{totalInlinedImages} local {totalInlinedImages === 1 ? "image" : "images"} inlined</span>
+          <span class="gp-chip font-mono" data-tone="accent"
+            >{totalInlinedImages} local {totalInlinedImages === 1 ? "image" : "images"} inlined</span
+          >
         {/if}
         {#if prepared.stats.inlineStyleCount > 0}
-          <span class="gp-chip font-mono" data-tone="neutral">{prepared.stats.inlineStyleCount} inline style {prepared.stats.inlineStyleCount === 1 ? "block" : "blocks"}</span>
+          <span class="gp-chip font-mono" data-tone="neutral"
+            >{prepared.stats.inlineStyleCount} inline style {prepared.stats.inlineStyleCount === 1
+              ? "block"
+              : "blocks"}</span
+          >
         {/if}
       </div>
 
@@ -1057,38 +1095,46 @@
         <p class="text-micro text-warn flex items-center gap-1.5">
           <Shield size={11} class="shrink-0" />
           <span>
-            {prepared.stats.scriptCount} {prepared.stats.scriptCount === 1 ? "script" : "scripts"} disabled in the sandboxed preview for security.
-            Use <strong>Open in browser</strong> to run interactive JavaScript.
+            {prepared.stats.scriptCount}
+            {prepared.stats.scriptCount === 1 ? "script" : "scripts"} disabled in the sandboxed preview for security. Use
+            <strong>Open in browser</strong> to run interactive JavaScript.
           </span>
         </p>
       {/if}
 
       {#if prepared.stats.externalStylesheetCount > 0}
         <p class="text-micro text-textMuted">
-          {prepared.stats.externalStylesheetCount} external stylesheet {prepared.stats.externalStylesheetCount === 1 ? "link is" : "links are"} blocked in offline sandboxed preview.
+          {prepared.stats.externalStylesheetCount} external stylesheet {prepared.stats.externalStylesheetCount === 1
+            ? "link is"
+            : "links are"} blocked in offline sandboxed preview.
         </p>
       {/if}
 
       {#if inlinedAssets.missingAssets.length > 0}
         <p class="text-micro text-warn">
-          Couldn't inline {inlinedAssets.missingAssets.length} local {inlinedAssets.missingAssets.length === 1 ? "asset" : "assets"}:
-          <span class="font-mono">{inlinedAssets.missingAssets.slice(0, 4).join(", ")}{inlinedAssets.missingAssets.length > 4 ? "…" : ""}</span>
+          Couldn't inline {inlinedAssets.missingAssets.length} local {inlinedAssets.missingAssets.length === 1
+            ? "asset"
+            : "assets"}:
+          <span class="font-mono"
+            >{inlinedAssets.missingAssets.slice(0, 4).join(", ")}{inlinedAssets.missingAssets.length > 4
+              ? "…"
+              : ""}</span
+          >
         </p>
       {/if}
 
       {#if inlinedAssets.skippedCapCount > 0}
         <p class="text-micro text-textMuted">
-          {inlinedAssets.skippedCapCount} additional local {inlinedAssets.skippedCapCount === 1 ? "asset exceeded" : "assets exceeded"} the inline preview cap.
+          {inlinedAssets.skippedCapCount} additional local {inlinedAssets.skippedCapCount === 1
+            ? "asset exceeded"
+            : "assets exceeded"} the inline preview cap.
         </p>
       {/if}
     </div>
   {/if}
 
   <!-- Main Workspace -->
-  <div
-    bind:this={viewportEl}
-    class="flex-1 flex flex-row min-h-0 min-w-0 overflow-hidden relative"
-  >
+  <div bind:this={viewportEl} class="flex-1 flex flex-row min-h-0 min-w-0 overflow-hidden relative">
     {#if viewMode === "preview"}
       {@render previewFrame()}
     {:else if viewMode === "code"}
@@ -1119,7 +1165,8 @@
         data-html-split={effectiveSplitDirection}
       >
         <div
-          class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] overflow-hidden {effectiveSplitDirection === 'vertical'
+          class="grid grid-rows-[minmax(0,1fr)] grid-cols-[minmax(0,1fr)] overflow-hidden {effectiveSplitDirection ===
+          'vertical'
             ? 'w-full min-w-0 min-h-0 shrink-0'
             : 'h-full min-h-0 min-w-0 shrink-0'}"
           style={effectiveSplitDirection === "horizontal"
@@ -1162,7 +1209,9 @@
             ondblclick={() => (splitRatio = 50)}
             onkeydown={(e) => handleSplitSashKeydown(e, "horizontal")}
           >
-            <span class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"></span>
+            <span
+              class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"
+            ></span>
           </div>
         {:else}
           <!-- Justified: WAI-ARIA 1.2 Window Splitter pattern requires a focusable separator with arrow-key resizing. -->
@@ -1182,7 +1231,9 @@
             ondblclick={() => (splitVerticalRatio = 50)}
             onkeydown={(e) => handleSplitSashKeydown(e, "vertical")}
           >
-            <span class="pointer-events-none h-px w-full transition-colors bg-border group-hover:bg-accent/70 group-hover:h-0.5 group-focus-visible:bg-accent"></span>
+            <span
+              class="pointer-events-none h-px w-full transition-colors bg-border group-hover:bg-accent/70 group-hover:h-0.5 group-focus-visible:bg-accent"
+            ></span>
           </div>
         {/if}
 

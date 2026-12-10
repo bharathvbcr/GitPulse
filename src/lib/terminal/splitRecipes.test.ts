@@ -68,7 +68,13 @@ describe("splitRecipes", () => {
       {
         id: "r1",
         name: "Pair",
-        tree: { kind: "branch", direction: "row", ratio: 0.5, a: { kind: "leaf", slot: 0 }, b: { kind: "leaf", slot: 1 } },
+        tree: {
+          kind: "branch",
+          direction: "row",
+          ratio: 0.5,
+          a: { kind: "leaf", slot: 0 },
+          b: { kind: "leaf", slot: 1 },
+        },
         panes: [
           { slot: 0, label: "Shell", launcher: "shell" },
           { slot: 1, label: "Claude", launcher: "claude" },

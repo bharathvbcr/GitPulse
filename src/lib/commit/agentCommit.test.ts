@@ -118,12 +118,12 @@ describe("agentCommit", () => {
       expect(snippet).toContain("from google_antigravity import Agent, LocalAgentConfig, Conversation");
       expect(snippet).toContain('os.chdir("/path/to/repo")');
       expect(snippet).toContain('agent_behavior="autonomous"');
-      expect(snippet).toContain('response = conversation.send_message(');
+      expect(snippet).toContain("response = conversation.send_message(");
     });
 
     it("generates Claude CLI execution snippet for claude", () => {
       const snippet = getAgentCommitSdkSnippet("claude", "Commit prompt", "/path/to/repo");
-      expect(snippet).toContain('subprocess.run(');
+      expect(snippet).toContain("subprocess.run(");
       expect(snippet).toContain('["claude", "--", prompt]');
       expect(snippet).toContain('cwd="/path/to/repo"');
     });
@@ -132,10 +132,7 @@ describe("agentCommit", () => {
   describe("launchAgentCommit", () => {
     it("refuses when repoPath is empty", async () => {
       const openTerminal = vi.fn();
-      const res = await launchAgentCommit(
-        { repoPath: "", launcher: "agy", prompt: "Commit" },
-        openTerminal,
-      );
+      const res = await launchAgentCommit({ repoPath: "", launcher: "agy", prompt: "Commit" }, openTerminal);
       expect(res.ok).toBe(false);
       expect(res.error).toBe(AGENT_COMMIT_NO_REPO);
       expect(openTerminal).not.toHaveBeenCalled();
@@ -167,9 +164,7 @@ describe("agentCommit", () => {
 
     it("successfully launches terminal session and opens dock", async () => {
       const openTerminal = vi.fn();
-      const requestSpy = vi
-        .spyOn(terminalLaunchRequests, "request")
-        .mockResolvedValueOnce();
+      const requestSpy = vi.spyOn(terminalLaunchRequests, "request").mockResolvedValueOnce();
 
       const res = await launchAgentCommit(
         { repoPath: "/repo", launcher: "agy", prompt: "Commit prompt" },

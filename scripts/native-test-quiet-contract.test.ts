@@ -37,7 +37,9 @@ const targets = readdirSync(TESTS)
   .filter((name) => name.endsWith(".rs"))
   .map((name) => ({ name, source: readFileSync(path.join(TESTS, name), "utf8") }))
   // gtk_runtime runs a real loop on Linux, where there is no activation policy.
-  .filter(({ name, source }) => runsARealLoop(source) && source.includes("target_os = \"macos\"") && name !== "gtk_runtime.rs");
+  .filter(
+    ({ name, source }) => runsARealLoop(source) && source.includes('target_os = "macos"') && name !== "gtk_runtime.rs",
+  );
 
 describe("native test quiet contract", () => {
   it("finds the native targets it is meant to guard", () => {

@@ -187,7 +187,13 @@ describe("terminal pill copy", () => {
       repoPath: "/repo/GitPulse",
       identity,
       activity: {
-        "wt-1": { process: "claude", busy: false, jobs: true, cwd: "/repo/GitPulse/.claude/worktrees/fix-sidebar", repo_dir: "" },
+        "wt-1": {
+          process: "claude",
+          busy: false,
+          jobs: true,
+          cwd: "/repo/GitPulse/.claude/worktrees/fix-sidebar",
+          repo_dir: "",
+        },
       },
       checkouts: [
         { path: "/repo/GitPulse", label: "GitPulse" },
@@ -402,7 +408,12 @@ describe("terminal pill copy", () => {
     expect(view.summary).toContain("Waiting for a build slot (2nd)");
     const unread = terminalPillView([queued], { open: true, repoPath: "/repo/app", identity });
     expect(unread.sessions[0].phrase).toBeNull();
-    const other = terminalPillView([shell({ sessionId: "term-z" })], { open: true, repoPath: "/repo/app", identity, buildQueue: queue });
+    const other = terminalPillView([shell({ sessionId: "term-z" })], {
+      open: true,
+      repoPath: "/repo/app",
+      identity,
+      buildQueue: queue,
+    });
     expect(other.sessions[0].phrase).toBeNull();
   });
 });

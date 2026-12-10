@@ -3,15 +3,15 @@ import { linkCandidatesHonesty } from "./linkCandidates";
 
 describe("linkCandidatesHonesty", () => {
   it("explains an empty registry", () => {
-    expect(
-      linkCandidatesHonesty({ links: [], count: 0, repos_considered: 0, coverage_gaps: [] }),
-    ).toContain("No repos");
+    expect(linkCandidatesHonesty({ links: [], count: 0, repos_considered: 0, coverage_gaps: [] })).toContain(
+      "No repos",
+    );
   });
 
   it("explains zero candidates with repos present", () => {
-    expect(
-      linkCandidatesHonesty({ links: [], count: 0, repos_considered: 3, coverage_gaps: [] }),
-    ).toContain("No cross-repo");
+    expect(linkCandidatesHonesty({ links: [], count: 0, repos_considered: 3, coverage_gaps: [] })).toContain(
+      "No cross-repo",
+    );
   });
 
   it("names a partial sample when links are shorter than count", () => {

@@ -7,11 +7,7 @@
  */
 
 import { matchFolded } from "../branches/groupBranches";
-import {
-  launcherLabel,
-  tabLabel,
-  type TerminalTab,
-} from "./tabs";
+import { launcherLabel, tabLabel, type TerminalTab } from "./tabs";
 import type { TerminalSessionRecord } from "./sessionRegistry";
 
 export const TERMINAL_SEARCH_QUERY_LIMIT = 128;
@@ -26,10 +22,7 @@ export function crowdedTabStrip(count: number): boolean {
 }
 
 /** Fail-closed: a non-string, empty, or hostile query matches everything. */
-export function normalizeTerminalSearchQuery(
-  query: unknown,
-  limit = TERMINAL_SEARCH_QUERY_LIMIT,
-): string {
+export function normalizeTerminalSearchQuery(query: unknown, limit = TERMINAL_SEARCH_QUERY_LIMIT): string {
   if (typeof query !== "string") return "";
   if (!Number.isFinite(limit) || limit <= 0) return "";
   return Array.from(query.replace(/[\x00-\x1f\x7f-\x9f]/g, ""))
@@ -41,14 +34,7 @@ export function normalizeTerminalSearchQuery(
 function isSeparatorCode(code: number): boolean {
   // space, tab, '-', '_', '/', '\', '.', ':'
   return (
-    code === 32 ||
-    code === 9 ||
-    code === 45 ||
-    code === 95 ||
-    code === 47 ||
-    code === 92 ||
-    code === 46 ||
-    code === 58
+    code === 32 || code === 9 || code === 45 || code === 95 || code === 47 || code === 92 || code === 46 || code === 58
   );
 }
 
@@ -88,11 +74,7 @@ export function fieldSearchRank(tokenLower: string, field: string): number {
   if (folded === tokenLower) return 5;
   if (folded.startsWith(tokenLower)) return 4;
   let hasSubstring = false;
-  for (
-    let at = folded.indexOf(tokenLower);
-    at !== -1;
-    at = folded.indexOf(tokenLower, at + 1)
-  ) {
+  for (let at = folded.indexOf(tokenLower); at !== -1; at = folded.indexOf(tokenLower, at + 1)) {
     hasSubstring = true;
     if (isWordBoundary(field, at)) return 3;
   }
@@ -108,10 +90,7 @@ export function fieldSearchRank(tokenLower: string, field: string): number {
  * matches inside a single field and multi-token queries spread across fields
  * (e.g. `"devcouncil claude"` matching repo `"DevCouncil"` + agent `"Claude"`).
  */
-export function terminalSearchRank(
-  query: unknown,
-  ...fields: Array<string | null | undefined>
-): number {
+export function terminalSearchRank(query: unknown, ...fields: Array<string | null | undefined>): number {
   const needle = normalizeTerminalSearchQuery(query).toLowerCase();
   if (!needle) return 5;
   const validFields: string[] = [];
@@ -141,10 +120,7 @@ export function terminalSearchRank(
   return Math.max(wholeBest, minTokenRank);
 }
 
-export function matchesTerminalSearch(
-  query: unknown,
-  ...fields: Array<string | null | undefined>
-): boolean {
+export function matchesTerminalSearch(query: unknown, ...fields: Array<string | null | undefined>): boolean {
   return terminalSearchRank(query, ...fields) > 0;
 }
 
@@ -180,9 +156,7 @@ export function filterLaunchers<T extends { kind: string; label: string }>(
   query: unknown,
 ): T[] {
   if (!Array.isArray(launchers)) return [];
-  return launchers.filter((launcher) =>
-    matchesTerminalSearch(query, launcher.kind, launcher.label),
-  );
+  return launchers.filter((launcher) => matchesTerminalSearch(query, launcher.kind, launcher.label));
 }
 
 export function filterSessionRecords(

@@ -19,11 +19,7 @@ import {
 import { annotateRange, parseUnifiedDiff } from "./wordDiff";
 
 const diff = (...body: string[]) =>
-  parseUnifiedDiff(
-    ["diff --git a/x.ts b/x.ts", "--- a/x.ts", "+++ b/x.ts", "@@ -1,4 +1,4 @@", ...body, ""].join(
-      "\n",
-    ),
-  );
+  parseUnifiedDiff(["diff --git a/x.ts b/x.ts", "--- a/x.ts", "+++ b/x.ts", "@@ -1,4 +1,4 @@", ...body, ""].join("\n"));
 
 const codeRows = (lines: ReturnType<typeof diff>) =>
   buildSplitRows(lines).rows.filter((row): row is SplitCodeRow => row.kind === "code");
@@ -42,7 +38,10 @@ describe("buildSplitRows alignment", () => {
   });
 
   it("collapses a balanced block to one row per pair, not two", () => {
-    const lines = diff(...Array.from({ length: 400 }, (_, i) => `-old ${i}`), ...Array.from({ length: 400 }, (_, i) => `+new ${i}`));
+    const lines = diff(
+      ...Array.from({ length: 400 }, (_, i) => `-old ${i}`),
+      ...Array.from({ length: 400 }, (_, i) => `+new ${i}`),
+    );
     expect(codeRows(lines)).toHaveLength(400);
   });
 
@@ -156,9 +155,7 @@ describe("split/unified position mapping", () => {
   it("anchors a row with no left side on its right line", () => {
     const lines = diff("-a", "+A", "+B");
     const model = buildSplitRows(lines);
-    const rightOnly = model.rows.findIndex(
-      (row) => row.kind === "code" && row.left === null && row.right !== null,
-    );
+    const rightOnly = model.rows.findIndex((row) => row.kind === "code" && row.left === null && row.right !== null);
     expect(lines[lineForSplitRow(model, rightOnly)].content).toBe("+B");
   });
 
@@ -224,9 +221,7 @@ describe("tones", () => {
 
   it("gives split chrome the same tones the unified list would", () => {
     const model = buildSplitRows(
-      parseUnifiedDiff(
-        ["diff --git a/x b/x", "index 1..2", "@@ -1 +1 @@", " ctx", ""].join("\n"),
-      ),
+      parseUnifiedDiff(["diff --git a/x b/x", "index 1..2", "@@ -1 +1 @@", " ctx", ""].join("\n")),
     );
     expect([...splitTones(model)]).toEqual([TONE_FILE, TONE_NONE, TONE_HUNK, TONE_CTX]);
   });

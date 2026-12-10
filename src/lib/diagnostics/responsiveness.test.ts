@@ -6,7 +6,11 @@ import { createActivityLog } from "./activity";
 describe("UI responsiveness diagnostics", () => {
   let stop = () => {};
   beforeEach(() => vi.useFakeTimers());
-  afterEach(() => { stop(); resetEventLoopDelay(); vi.useRealTimers(); });
+  afterEach(() => {
+    stop();
+    resetEventLoopDelay();
+    vi.useRealTimers();
+  });
 
   function probe(initial: DocumentVisibilityState = "visible") {
     const target = Object.assign(new EventTarget(), { visibilityState: initial });
@@ -15,15 +19,31 @@ describe("UI responsiveness diagnostics", () => {
     let time = 0;
     const activity = createActivityLog(() => time);
     let view = "repository/history";
-    stop = installResponsivenessDiagnostics({ warn }, {
-      document: target, window: frame, now: () => time, activity,
-      view: () => view,
-    });
+    stop = installResponsivenessDiagnostics(
+      { warn },
+      {
+        document: target,
+        window: frame,
+        now: () => time,
+        activity,
+        view: () => view,
+      },
+    );
     return {
-      target, frame, warn, activity,
-      setView(next: string) { view = next; },
-      async tick(elapsed = 500) { time += elapsed; await vi.advanceTimersByTimeAsync(500); },
-      advance(elapsed: number) { time += elapsed; },
+      target,
+      frame,
+      warn,
+      activity,
+      setView(next: string) {
+        view = next;
+      },
+      async tick(elapsed = 500) {
+        time += elapsed;
+        await vi.advanceTimersByTimeAsync(500);
+      },
+      advance(elapsed: number) {
+        time += elapsed;
+      },
     };
   }
 
@@ -85,11 +105,18 @@ describe("UI responsiveness diagnostics", () => {
     const target = Object.assign(new EventTarget(), { visibilityState: "visible" as DocumentVisibilityState });
     const warn = vi.fn();
     let time = 0;
-    stop = installResponsivenessDiagnostics({ warn }, {
-      document: target, window: new EventTarget(), now: () => time,
-      activity: createActivityLog(() => time),
-      view: () => { throw new Error("store gone"); },
-    });
+    stop = installResponsivenessDiagnostics(
+      { warn },
+      {
+        document: target,
+        window: new EventTarget(),
+        now: () => time,
+        activity: createActivityLog(() => time),
+        view: () => {
+          throw new Error("store gone");
+        },
+      },
+    );
     time += 800;
     await vi.advanceTimersByTimeAsync(500);
     expect(warn.mock.calls[0][1]).toContain("cause=view:unknown");
@@ -181,7 +208,8 @@ describe("UI responsiveness diagnostics", () => {
 
   it("teardown removes timers and listeners and is idempotent", async () => {
     const p = probe();
-    stop(); stop();
+    stop();
+    stop();
     p.target.dispatchEvent(new Event("visibilitychange"));
     p.frame.dispatchEvent(new Event("blur"));
     await p.tick(10_000);

@@ -36,10 +36,8 @@ export interface GithubAlertsCommands {
 }
 
 const defaultCommands: GithubAlertsCommands = {
-  dependabot: async (repoPath) =>
-    parseDependabotReport(await invoke(GITHUB_DEPENDABOT_COMMAND, { repoPath })),
-  codeScanning: async (repoPath) =>
-    parseCodeScanningReport(await invoke(GITHUB_CODE_SCANNING_COMMAND, { repoPath })),
+  dependabot: async (repoPath) => parseDependabotReport(await invoke(GITHUB_DEPENDABOT_COMMAND, { repoPath })),
+  codeScanning: async (repoPath) => parseCodeScanningReport(await invoke(GITHUB_CODE_SCANNING_COMMAND, { repoPath })),
 };
 
 /**
@@ -97,16 +95,11 @@ function wasDeferredUnderLoad(snapshot: GithubAlertsSnapshot): boolean {
 /** Reasons that describe this attempt rather than the repository. */
 const TRANSIENT_REASONS = new Set<string>(["transport", "unknown"]);
 
-function halfIsTransient(
-  requestFailed: boolean,
-  report: DependabotReport | CodeScanningReport,
-): boolean {
+function halfIsTransient(requestFailed: boolean, report: DependabotReport | CodeScanningReport): boolean {
   if (requestFailed) return true;
   if ((report.partial_tiers?.length ?? 0) > 0) return true;
   return (
-    !report.available &&
-    report.unavailable_reason !== undefined &&
-    TRANSIENT_REASONS.has(report.unavailable_reason)
+    !report.available && report.unavailable_reason !== undefined && TRANSIENT_REASONS.has(report.unavailable_reason)
   );
 }
 
@@ -135,13 +128,9 @@ function snapshotFromSettled(
   checkedAt: number,
 ): GithubAlertsSnapshot {
   const dependabot: DependabotReport =
-    depSettled.status === "fulfilled"
-      ? depSettled.value
-      : githubTransportFailure(formatError(depSettled.reason));
+    depSettled.status === "fulfilled" ? depSettled.value : githubTransportFailure(formatError(depSettled.reason));
   const codeScanning: CodeScanningReport =
-    csSettled.status === "fulfilled"
-      ? csSettled.value
-      : codeScanningTransportFailure(formatError(csSettled.reason));
+    csSettled.status === "fulfilled" ? csSettled.value : codeScanningTransportFailure(formatError(csSettled.reason));
   return {
     dependabot,
     dependabotRequestFailed: depSettled.status === "rejected",
@@ -175,10 +164,7 @@ export interface LoadGithubAlertsOptions {
  * while launch is still waiting) shares the promise rather than issuing a
  * second pair of `gh api` calls.
  */
-export function loadGithubAlerts(
-  repoPath: string,
-  options?: LoadGithubAlertsOptions,
-): Promise<GithubAlertsSnapshot> {
+export function loadGithubAlerts(repoPath: string, options?: LoadGithubAlertsOptions): Promise<GithubAlertsSnapshot> {
   const commands = options?.commands ?? defaultCommands;
   const now = options?.now ?? Date.now;
   const force = options?.force === true;
@@ -220,21 +206,15 @@ export function seriousGithubAlerts(snapshot: GithubAlertsSnapshot): {
 } {
   return {
     dependabot: snapshot.dependabot.available
-      ? snapshot.dependabot.alerts.filter((alert) =>
-          isSeriousGithubSeverity(alert.severity),
-        )
+      ? snapshot.dependabot.alerts.filter((alert) => isSeriousGithubSeverity(alert.severity))
       : [],
     codeScanning: snapshot.codeScanning.available
-      ? snapshot.codeScanning.alerts.filter((alert) =>
-          isSeriousGithubSeverity(alert.severity),
-        )
+      ? snapshot.codeScanning.alerts.filter((alert) => isSeriousGithubSeverity(alert.severity))
       : [],
   };
 }
 
-function countTiers(
-  alerts: { severity: string }[],
-): { critical: number; high: number } {
+function countTiers(alerts: { severity: string }[]): { critical: number; high: number } {
   let critical = 0;
   let high = 0;
   for (const alert of alerts) {
@@ -252,9 +232,7 @@ function countTiers(
  * could not run, and a local-only repository. Callers must not treat null as
  * "the repository is clean".
  */
-export function describeSeriousGithubAlerts(
-  snapshot: GithubAlertsSnapshot,
-): string | null {
+export function describeSeriousGithubAlerts(snapshot: GithubAlertsSnapshot): string | null {
   const serious = seriousGithubAlerts(snapshot);
   const all = [...serious.dependabot, ...serious.codeScanning];
   if (all.length === 0) return null;
@@ -268,23 +246,17 @@ export function describeSeriousGithubAlerts(
     (snapshot.codeScanning.available && snapshot.codeScanning.truncated);
   const total = critical + high;
   const noun = total === 1 ? "alert" : "alerts";
-  const slug =
-    snapshot.dependabot.slug || snapshot.codeScanning.slug || "";
+  const slug = snapshot.dependabot.slug || snapshot.codeScanning.slug || "";
   const where = slug ? ` on ${slug}` : "";
   const prefix = truncated ? "At least " : "";
   const sources: string[] = [];
   if (serious.dependabot.length > 0) {
-    sources.push(
-      `${serious.dependabot.length} Dependabot`,
-    );
+    sources.push(`${serious.dependabot.length} Dependabot`);
   }
   if (serious.codeScanning.length > 0) {
-    sources.push(
-      `${serious.codeScanning.length} code scanning`,
-    );
+    sources.push(`${serious.codeScanning.length} code scanning`);
   }
-  const sourceNote =
-    sources.length > 1 ? ` (${sources.join(", ")})` : "";
+  const sourceNote = sources.length > 1 ? ` (${sources.join(", ")})` : "";
   return `${prefix}${bits.join(" and ")} GitHub ${noun}${where}${sourceNote}.`;
 }
 
@@ -361,10 +333,7 @@ function checkFailureMessage(
  * A result missing severity tiers answered only in part. It is not "failed"
  * (the alerts it holds are real), but it must not read as a clean check either.
  */
-function partialFailureMessage(
-  label: string,
-  report: DependabotReport | CodeScanningReport,
-): string | null {
+function partialFailureMessage(label: string, report: DependabotReport | CodeScanningReport): string | null {
   const tiers = report.partial_tiers ?? [];
   if (!report.available || tiers.length === 0) return null;
   return `${label} alerts are incomplete: the ${tiers.join(", ")} severity ${
@@ -391,12 +360,7 @@ function githubCheckFailed(snapshot: GithubAlertsSnapshot): string | null {
   );
 }
 
-export type GithubNotifyOutcome =
-  | "skipped"
-  | "clean"
-  | "notified"
-  | "failed"
-  | "unavailable";
+export type GithubNotifyOutcome = "skipped" | "clean" | "notified" | "failed" | "unavailable";
 
 export interface GithubNotifyDeps {
   repoPath: string;
@@ -422,9 +386,7 @@ export interface GithubNotifyDeps {
  *   3. Only critical/high findings notify, and the same set stays quiet for
  *      the rest of the session.
  */
-export async function maybeNotifyGithubAlerts(
-  deps: GithubNotifyDeps,
-): Promise<GithubNotifyOutcome> {
+export async function maybeNotifyGithubAlerts(deps: GithubNotifyDeps): Promise<GithubNotifyOutcome> {
   if (!deps.enabled || !deps.repoPath) return "skipped";
 
   const snapshot = await deps.load(deps.repoPath);

@@ -1,9 +1,4 @@
-import {
-  observeOverflow,
-  overflowFadeToken,
-  setOverflowFade,
-  type OverflowAxis,
-} from "../dom/overflowHint";
+import { observeOverflow, overflowFadeToken, setOverflowFade, type OverflowAxis } from "../dom/overflowHint";
 
 /**
  * Softens the edge of a dialog body that still hides content.

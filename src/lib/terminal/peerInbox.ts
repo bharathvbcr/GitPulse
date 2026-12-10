@@ -45,8 +45,8 @@ export function peerWakeMatchesTab(wake: PeerWake, tab: PeerTab): boolean {
   if (tab.sessionId && wake.sessionId === tab.sessionId) return true;
   return Boolean(
     tab.providerSessionId &&
-      wake.providerSessionId &&
-      tab.providerSessionId.toLowerCase() === wake.providerSessionId.toLowerCase(),
+    wake.providerSessionId &&
+    tab.providerSessionId.toLowerCase() === wake.providerSessionId.toLowerCase(),
   );
 }
 

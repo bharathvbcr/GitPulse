@@ -168,7 +168,14 @@ export function validateProfileImport(
   os: HostOS = get(hostPlatform).os,
 ): ProfileImportValidation {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return { ok: false, name: "", patch: {}, disabledFeatures: null, skippedFields: [], errors: ["Profile must be a JSON object."] };
+    return {
+      ok: false,
+      name: "",
+      patch: {},
+      disabledFeatures: null,
+      skippedFields: [],
+      errors: ["Profile must be a JSON object."],
+    };
   }
   const obj = raw as Record<string, unknown>;
   if (obj.schema !== PROFILE_SCHEMA_ID) {
@@ -183,7 +190,14 @@ export function validateProfileImport(
   }
   const rawSettings = obj.settings;
   if (!rawSettings || typeof rawSettings !== "object" || Array.isArray(rawSettings)) {
-    return { ok: false, name: "", patch: {}, disabledFeatures: null, skippedFields: [], errors: ["Profile settings must be an object."] };
+    return {
+      ok: false,
+      name: "",
+      patch: {},
+      disabledFeatures: null,
+      skippedFields: [],
+      errors: ["Profile settings must be an object."],
+    };
   }
 
   const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim().slice(0, 80) : "Imported Profile";
@@ -198,7 +212,10 @@ export function validateProfileImport(
     }
     switch (key) {
       case "hiddenViews": {
-        if (!Array.isArray(val)) { skippedFields.push(key); break; }
+        if (!Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
         const valid = sanitizeHiddenViews(val);
         if (valid.length !== val.length && val.some((x) => !isViewTab(x))) {
           skippedFields.push(key);
@@ -208,9 +225,15 @@ export function validateProfileImport(
         break;
       }
       case "hiddenSections": {
-        if (!Array.isArray(val)) { skippedFields.push(key); break; }
+        if (!Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
         const cleaned = sanitizeHiddenSections(val);
-        if (cleaned.length !== val.length) { skippedFields.push(key); break; }
+        if (cleaned.length !== val.length) {
+          skippedFields.push(key);
+          break;
+        }
         patch.hiddenSections = cleaned;
         break;
       }
@@ -231,7 +254,10 @@ export function validateProfileImport(
         break;
       }
       case PROFILE_FEATURES_KEY: {
-        if (!Array.isArray(val)) { skippedFields.push(key); break; }
+        if (!Array.isArray(val)) {
+          skippedFields.push(key);
+          break;
+        }
         // Rust refuses a save that carries an id it cannot parse, so nothing
         // the catalog does not list (or that is pinned on) is passed on.
         disabledFeatures = reconcileDisabled(val);

@@ -82,18 +82,31 @@ describe("file tree array identity", () => {
   });
 
   it("a selection publish keeps the statuses array; a status change replaces it", async () => {
-    let statuses = [{ path: "a.ts", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 }];
+    let statuses = [
+      { path: "a.ts", status_code: "M", is_staged: false, is_conflicted: false, additions: 1, deletions: 0 },
+    ];
     const invoke: InvokeFn = async (cmd, args) => {
       switch (cmd) {
-        case "cmd_resolve_repo": return { path: String(args?.repoPath), name: "r", is_bare: false } as never;
-        case "cmd_list_branches": return [] as never;
-        case "cmd_get_status": return statuses as never;
-        case "cmd_list_tags": return { tags: [], truncated: false } as never;
-        case "cmd_stash_list": return { entries: [], truncated: false } as never;
-        case "cmd_repo_operation": return null as never;
-        case "cmd_watch_repo": return String(args?.repoPath) as never;
-        case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_set_recent_menu": return undefined as never;
-        default: throw new Error(`unexpected command ${cmd}`);
+        case "cmd_resolve_repo":
+          return { path: String(args?.repoPath), name: "r", is_bare: false } as never;
+        case "cmd_list_branches":
+          return [] as never;
+        case "cmd_get_status":
+          return statuses as never;
+        case "cmd_list_tags":
+          return { tags: [], truncated: false } as never;
+        case "cmd_stash_list":
+          return { entries: [], truncated: false } as never;
+        case "cmd_repo_operation":
+          return null as never;
+        case "cmd_watch_repo":
+          return String(args?.repoPath) as never;
+        case "cmd_unwatch_repo":
+        case "cmd_note_tab_activated":
+        case "cmd_set_recent_menu":
+          return undefined as never;
+        default:
+          throw new Error(`unexpected command ${cmd}`);
       }
     };
     const store = createRepoStore({
@@ -110,7 +123,10 @@ describe("file tree array identity", () => {
     expect(get(store).selectedFilePath).toBe("a.ts");
     expect(get(store).statuses).toBe(before);
 
-    statuses = [...statuses, { path: "b.ts", status_code: "??", is_staged: false, is_conflicted: false, additions: 0, deletions: 0 }];
+    statuses = [
+      ...statuses,
+      { path: "b.ts", status_code: "??", is_staged: false, is_conflicted: false, additions: 0, deletions: 0 },
+    ];
     await store.refresh("/r/identity", "status");
     expect(get(store).statuses).not.toBe(before);
     expect(get(store).statuses).toHaveLength(2);
@@ -169,7 +185,18 @@ describe("array operations on $repoStore", () => {
     expect(reads("const a = ($repoStore.tags).filter((t) => t.name);")).toBe(1);
     expect(reads("const a = $repoStore?.statuses?.map(f);")).toBe(0); // `$repoStore?.` is not a shape the store has
     expect(reads('const a = $repoStore["statuses"].map(f);')).toBe(1);
-    for (const method of ["includes", "indexOf", "lastIndexOf", "at", "join", "flat", "reduceRight", "findLast", "toSorted", "keys"]) {
+    for (const method of [
+      "includes",
+      "indexOf",
+      "lastIndexOf",
+      "at",
+      "join",
+      "flat",
+      "reduceRight",
+      "findLast",
+      "toSorted",
+      "keys",
+    ]) {
       expect(reads(`const a = $repoStore.stashEntries.${method}(x);`), method).toBe(1);
     }
     expect(reads("for (const f of $repoStore.statuses) use(f);")).toBe(1);
@@ -244,7 +271,9 @@ describe("counts come from the projection", () => {
 
   it("every count the projection takes has a consumer", () => {
     const consumers = (field: string) =>
-      svelteFiles(SRC).filter((file) => new RegExp(`\\$repoStore\\.${field}\\b|repoStore\\.${field}\\b`).test(readFileSync(file, "utf8")));
+      svelteFiles(SRC).filter((file) =>
+        new RegExp(`\\$repoStore\\.${field}\\b|repoStore\\.${field}\\b`).test(readFileSync(file, "utf8")),
+      );
     expect(consumers("conflictedCount").length).toBeGreaterThan(0);
     expect(consumers("stagedCount").length).toBeGreaterThan(0);
   });
@@ -258,7 +287,7 @@ describe("effects never read $repoStore", () => {
       "  // $effect(() => $repoStore.currentPath) in a comment",
       "  $effect(() => {",
       "    /* $repoStore.branches in a block comment */",
-      "    const label = \"$repoStore.x) in a string\";",
+      '    const label = "$repoStore.x) in a string";',
       "    const re = /\\)$/;",
       "    const tpl = `${$repoStore.generation} and $repoStore.notCode`;",
       "    if (path) void $repoStore.currentPath;",
@@ -288,9 +317,7 @@ describe("effects never read $repoStore", () => {
 
   it("holds for every component", () => {
     const offenders = svelteFiles(SRC).flatMap((file) =>
-      effectStoreReads(readFileSync(file, "utf8")).map(
-        ({ line, read }) => `${rel(file)}:${line} ${read}`,
-      ),
+      effectStoreReads(readFileSync(file, "utf8")).map(({ line, read }) => `${rel(file)}:${line} ${read}`),
     );
     expect(offenders).toEqual([]);
   });

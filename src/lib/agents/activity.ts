@@ -52,10 +52,7 @@ export function makeAgentAction(
 }
 
 /** Immutable append that keeps the newest entries past the cap. */
-export function appendAction(
-  list: AgentActionEntry[],
-  entry: AgentActionEntry
-): AgentActionEntry[] {
+export function appendAction(list: AgentActionEntry[], entry: AgentActionEntry): AgentActionEntry[] {
   const next = list.length >= MAX_AGENT_ACTIONS ? list.slice(1) : list.slice();
   next.push(entry);
   return next;
@@ -85,7 +82,5 @@ export function mergeActionEntries(
       ? timeOrder
       : a.id - b.id || a.identity.localeCompare(b.identity);
   });
-  return merged.length > displayCap
-    ? merged.slice(merged.length - displayCap)
-    : merged;
+  return merged.length > displayCap ? merged.slice(merged.length - displayCap) : merged;
 }

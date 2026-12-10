@@ -149,9 +149,7 @@ describe("view sections", () => {
       expect(section, `${id} retires to a section that does not exist`).toBeDefined();
       const door =
         section?.paletteCommand ??
-        (retired.section === defaultSectionFor(retired.tab)
-          ? VIEW_REGISTRY[retired.tab].paletteCommand
-          : undefined);
+        (retired.section === defaultSectionFor(retired.tab) ? VIEW_REGISTRY[retired.tab].paletteCommand : undefined);
       expect(
         door,
         `${id} became a section with no palette command and is not its view's default, so it lost its only door`,
@@ -184,10 +182,7 @@ describe("view sections", () => {
     for (const kind of WIP_REASON_KINDS) {
       const { tab, section } = WIP_DESTINATIONS[kind];
       expect(isViewTab(tab), `${kind} lands on an unregistered view`).toBe(true);
-      expect(
-        resolveSection(tab, section),
-        `${kind} lands on a section ${tab} does not offer`,
-      ).toBe(section);
+      expect(resolveSection(tab, section), `${kind} lands on a section ${tab} does not offer`).toBe(section);
     }
   });
 

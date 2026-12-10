@@ -2,12 +2,7 @@ import { describe, expect, it } from "vitest";
 import { shouldRunStatusPoll, type PollGateInput } from "./statusPoll";
 
 /** Same gate, but fed raw unknowns to probe JS truthiness coercion. */
-function gate(raw: {
-  hidden?: unknown;
-  hasSession?: unknown;
-  isLoading?: unknown;
-  inflight?: unknown;
-}): boolean {
+function gate(raw: { hidden?: unknown; hasSession?: unknown; isLoading?: unknown; inflight?: unknown }): boolean {
   return shouldRunStatusPoll(raw as unknown as PollGateInput);
 }
 
@@ -40,8 +35,7 @@ describe("shouldRunStatusPoll extra edges", () => {
         for (const isLoading of flags) {
           for (const inflight of flags) {
             const input = { hasSession, hidden, isLoading, inflight };
-            const expected =
-              input.hasSession && !input.hidden && !input.isLoading && !input.inflight;
+            const expected = input.hasSession && !input.hidden && !input.isLoading && !input.inflight;
             expect(shouldRunStatusPoll(input)).toBe(expected);
           }
         }

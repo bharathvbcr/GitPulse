@@ -5,12 +5,7 @@
   import { guardedDismiss } from "./modalGuard";
   import { fade, scale } from "svelte/transition";
   import { repoStore } from "../stores/repoStore";
-  import {
-    backdropFade,
-    backdropFadeOut,
-    cardScale,
-    cardScaleOut,
-  } from "../ui/transitions";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
@@ -157,11 +152,7 @@
               placeholder="/path/to/folder"
               class="gp-field flex-1 min-w-0 font-mono"
             />
-            <button
-              onclick={pickTargetDir}
-              title="Choose directory"
-              class="gp-btn px-2.5! shrink-0"
-            >
+            <button onclick={pickTargetDir} title="Choose directory" class="gp-btn px-2.5! shrink-0">
               <FolderOpen size={14} />
             </button>
           </div>
@@ -172,15 +163,41 @@
           <div class="mt-2 space-y-2">
             <div>
               <label for="clone-branch" class="block text-textMuted text-meta mb-1">Branch or tag (optional)</label>
-              <input id="clone-branch" type="text" bind:value={branch} disabled={isCloning} placeholder="Remote default" class="gp-field w-full font-mono" />
+              <input
+                id="clone-branch"
+                type="text"
+                bind:value={branch}
+                disabled={isCloning}
+                placeholder="Remote default"
+                class="gp-field w-full font-mono"
+              />
             </div>
             <div>
               <label for="clone-depth" class="block text-textMuted text-meta mb-1">History depth (optional)</label>
-              <input id="clone-depth" type="text" inputmode="numeric" bind:value={depthText} disabled={isCloning} placeholder="Full history" class="gp-field w-full font-mono" />
-              {#if depth === "invalid"}<p class="mt-1 text-micro text-warn">Enter a whole number from 1 to {MAX_CLONE_DEPTH.toLocaleString()}, or leave empty for full history.</p>
-              {:else if depth !== null}<p class="mt-1 text-micro text-textMuted">Shallow clone: only the last {depth} {depth === 1 ? "commit" : "commits"}.</p>{/if}
+              <input
+                id="clone-depth"
+                type="text"
+                inputmode="numeric"
+                bind:value={depthText}
+                disabled={isCloning}
+                placeholder="Full history"
+                class="gp-field w-full font-mono"
+              />
+              {#if depth === "invalid"}<p class="mt-1 text-micro text-warn"
+                  >Enter a whole number from 1 to {MAX_CLONE_DEPTH.toLocaleString()}, or leave empty for full history.</p
+                >
+              {:else if depth !== null}<p class="mt-1 text-micro text-textMuted"
+                  >Shallow clone: only the last {depth} {depth === 1 ? "commit" : "commits"}.</p
+                >{/if}
             </div>
-            <label class="inline-flex items-center gap-1.5"><Checkbox ariaLabel="Also clone submodules" checked={recurseSubmodules} disabled={isCloning} onchange={(next) => (recurseSubmodules = next)} />Also clone submodules</label>
+            <label class="inline-flex items-center gap-1.5"
+              ><Checkbox
+                ariaLabel="Also clone submodules"
+                checked={recurseSubmodules}
+                disabled={isCloning}
+                onchange={(next) => (recurseSubmodules = next)}
+              />Also clone submodules</label
+            >
           </div>
         </details>
 
@@ -192,7 +209,10 @@
             </div>
             <div class="h-1.5 rounded-full bg-surfaceHover overflow-hidden">
               {#if progress?.percent != null}
-                <div class="h-full w-full origin-left bg-accent transition-transform" style="transform: scaleX({progress.percent / 100})"></div>
+                <div
+                  class="h-full w-full origin-left bg-accent transition-transform"
+                  style="transform: scaleX({progress.percent / 100})"
+                ></div>
               {:else}
                 <div class="h-full w-1/3 bg-accent/60 animate-pulse"></div>
               {/if}
@@ -202,7 +222,11 @@
       </div>
 
       <div class="p-4 gp-section-edge bg-surfaceHover/30 flex justify-end gap-2">
-        <button onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
+        <button
+          onclick={requestClose}
+          disabled={isCloning}
+          class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button
+        >
         <button
           onclick={handleClone}
           disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid"}

@@ -53,7 +53,13 @@
       {/each}
     </ul>
     {#if progress.items.length > PROGRESS_ROWS}
-      <button type="button" class="gp-btn mt-1" data-variant="ghost" data-size="sm" onclick={() => (expanded = !expanded)}>
+      <button
+        type="button"
+        class="gp-btn mt-1"
+        data-variant="ghost"
+        data-size="sm"
+        onclick={() => (expanded = !expanded)}
+      >
         {expanded ? "Show fewer" : `and ${more} more`}
       </button>
     {/if}

@@ -163,28 +163,50 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
   if (parsed.help) {
-    console.log(formatUsage({
-      name: "check-ptyd-release",
-      summary: "Verify release waylode-ptyd links cleanly and carries no app-runtime symbols.",
-      flags: [
-        { flag: "--binary <path>", description: "inspect an already-built release waylode-ptyd binary without rebuilding" },
-      ],
-      exits: "0 clean; 1 link failed or forbidden symbols present; 2 check could not run",
-    }));
+    console.log(
+      formatUsage({
+        name: "check-ptyd-release",
+        summary: "Verify release waylode-ptyd links cleanly and carries no app-runtime symbols.",
+        flags: [
+          {
+            flag: "--binary <path>",
+            description: "inspect an already-built release waylode-ptyd binary without rebuilding",
+          },
+        ],
+        exits: "0 clean; 1 link failed or forbidden symbols present; 2 check could not run",
+      }),
+    );
     return 0;
   }
 
   const binaryPath = parsed.binary ?? defaultBinaryPath();
   if (!parsed.binary) {
     if (!existsSync(DIST)) {
-      console.error("check-ptyd-release: could not run: dist/ is missing; `bun run build` first (the release build embeds it)");
+      console.error(
+        "check-ptyd-release: could not run: dist/ is missing; `bun run build` first (the release build embeds it)",
+      );
       return 2;
     }
     // The bundle's own cargo invocation (scripts/tauri.mjs -> tauri build), narrowed to this binary.
     const build = spawnSync(
       "cargo",
-      ["build", "--manifest-path", MANIFEST, "--release", "--locked", "--features", "tauri/custom-protocol", "--bin", "waylode-ptyd"],
-      { stdio: ["ignore", "inherit", "pipe"], encoding: "utf8", timeout: BUILD_TIMEOUT_MS, maxBuffer: 256 * 1024 * 1024 },
+      [
+        "build",
+        "--manifest-path",
+        MANIFEST,
+        "--release",
+        "--locked",
+        "--features",
+        "tauri/custom-protocol",
+        "--bin",
+        "waylode-ptyd",
+      ],
+      {
+        stdio: ["ignore", "inherit", "pipe"],
+        encoding: "utf8",
+        timeout: BUILD_TIMEOUT_MS,
+        maxBuffer: 256 * 1024 * 1024,
+      },
     );
     if (build.error) {
       console.error(`check-ptyd-release: could not run: cargo: ${build.error.message}`);

@@ -26,7 +26,7 @@ describe("notes extraction adversarial corpus", () => {
       "Must keep E42. Do not drop the reproduction steps across both repos.",
       "1. Fix pkg/api/handler.go for #21\nNever invent a passing test.",
       "日本語の再現手順を残す. Must keep E42.",
-      "😀 Keep the original \"invalid value\" in both links.",
+      '😀 Keep the original "invalid value" in both links.',
       "# Restore https://example.com/issue/21 in the description",
       "- [x] Preserve `src/main.go` and E42",
       "A.\nSecond line holds the real work for E42.",

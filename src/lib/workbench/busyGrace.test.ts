@@ -7,7 +7,13 @@ const busy = () => new WorkbenchError("busy", "Task storage is busy");
 function setup() {
   let now = 1_000_000;
   const grace = createBusyGrace(() => now);
-  return { grace, advance: (ms: number) => { now += ms; }, now: () => now };
+  return {
+    grace,
+    advance: (ms: number) => {
+      now += ms;
+    },
+    now: () => now,
+  };
 }
 
 describe("isBusy", () => {
@@ -96,7 +102,9 @@ describe("createBusyGrace", () => {
 });
 
 describe("createBusyGrace's default clock", () => {
-  afterEach(() => { vi.restoreAllMocks(); });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   it("reads the page's wall clock when a read lands, not the one it was built with", () => {
     const grace = createBusyGrace();

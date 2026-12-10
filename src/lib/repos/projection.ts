@@ -96,8 +96,7 @@ export function createSession(
     // off, so "ignore whitespace by default" survives opening the next
     // repository. Read per session, not once at module load, so changing the
     // preference takes effect on the next repository without a restart.
-    selectedIgnoreWhitespace:
-      extras.selectedIgnoreWhitespace ?? get(interfaceStore).diffIgnoreWhitespace,
+    selectedIgnoreWhitespace: extras.selectedIgnoreWhitespace ?? get(interfaceStore).diffIgnoreWhitespace,
     selectionKind: extras.selectionKind ?? "file",
     selectedDiff: extras.selectedDiff ?? null,
     selectedDiffTruncated: extras.selectedDiffTruncated ?? false,
@@ -146,7 +145,10 @@ export function createSession(
 export interface ProjectionCache {
   tabs: readonly TabRecord[] | null;
   labels: Map<string, string>;
-  rows: Map<string, { tab: TabRecord; session: RepoSession | undefined; active: boolean; label: string; row: OpenRepoTab }>;
+  rows: Map<
+    string,
+    { tab: TabRecord; session: RepoSession | undefined; active: boolean; label: string; row: OpenRepoTab }
+  >;
   /** The array `project` returned last, handed back while no row changed or moved. */
   openTabs: OpenRepoTab[] | null;
   /** Counts for the statuses array they were taken from; recounted only for a different array. */
@@ -227,9 +229,7 @@ export function project(
       : mapped;
   cache.openTabs = openTabs;
 
-  const active = internal.workspace.activeId
-    ? internal.sessions[internal.workspace.activeId]
-    : undefined;
+  const active = internal.workspace.activeId ? internal.sessions[internal.workspace.activeId] : undefined;
   const counts = active ? countStatuses(cache, active.statuses) : null;
   return projectRest(internal, openTabs, active, counts?.conflicted ?? 0, counts?.staged ?? 0);
 }
@@ -247,33 +247,33 @@ function projectTab(
   label: string,
   options: PathIdentityOptions,
 ): OpenRepoTab {
-    const statuses = session?.statuses ?? [];
-    const family = familyFromCommonDir(session?.commonDir, options);
-    return {
-      id: tab.id,
-      path: tab.path,
-      name: session?.name ?? displayName(tab.path),
-      label,
-      pinned: tab.pinned,
-      group: tab.group ?? null,
-      color: normalizeTabColor(tab.color),
-      family: family?.key ?? null,
-      familyRoot: family?.root ?? null,
-      isActive,
-      isBare: session?.isBare ?? false,
-      isDirty: statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted),
-      isLoading: session?.isLoading ?? false,
-      error: session?.error ?? null,
-      trustRequired: session?.trustRequired === true,
-      missing: session?.missing === true,
-      currentBranch: session?.currentBranch ?? null,
-      conflictedCount: statuses.filter((file) => file.is_conflicted).length,
-      changedCount: new Set(statuses.map((file) => file.path)).size,
-      watch: session?.watch.status ?? "unknown",
-      countsKnown: session?.hasHydrated === true,
-      sync: session?.hasHydrated === true ? syncOf(session) : null,
-      fetchedAt: session?.hasHydrated === true ? session.fetchedAt : undefined,
-    };
+  const statuses = session?.statuses ?? [];
+  const family = familyFromCommonDir(session?.commonDir, options);
+  return {
+    id: tab.id,
+    path: tab.path,
+    name: session?.name ?? displayName(tab.path),
+    label,
+    pinned: tab.pinned,
+    group: tab.group ?? null,
+    color: normalizeTabColor(tab.color),
+    family: family?.key ?? null,
+    familyRoot: family?.root ?? null,
+    isActive,
+    isBare: session?.isBare ?? false,
+    isDirty: statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted),
+    isLoading: session?.isLoading ?? false,
+    error: session?.error ?? null,
+    trustRequired: session?.trustRequired === true,
+    missing: session?.missing === true,
+    currentBranch: session?.currentBranch ?? null,
+    conflictedCount: statuses.filter((file) => file.is_conflicted).length,
+    changedCount: new Set(statuses.map((file) => file.path)).size,
+    watch: session?.watch.status ?? "unknown",
+    countsKnown: session?.hasHydrated === true,
+    sync: session?.hasHydrated === true ? syncOf(session) : null,
+    fetchedAt: session?.hasHydrated === true ? session.fetchedAt : undefined,
+  };
 }
 
 /**

@@ -23,15 +23,9 @@ export function rungParam(minRung: CodeintelRung | "all" | null | undefined): Co
  * One line explaining the population before filtering — so "3 edges" is not
  * confused with "the graph only had three".
  */
-export function rungHistogramLine(
-  hist: CodeintelRungHistogram | null | undefined,
-): string | null {
+export function rungHistogramLine(hist: CodeintelRungHistogram | null | undefined): string | null {
   if (!hist) return null;
-  const parts = [
-    `${hist.deterministic} deterministic`,
-    `${hist.high} high`,
-    `${hist.speculative} speculative`,
-  ];
+  const parts = [`${hist.deterministic} deterministic`, `${hist.high} high`, `${hist.speculative} speculative`];
   if (hist.filtered_out > 0) {
     parts.push(`${hist.filtered_out} hidden by the confidence filter`);
   }

@@ -6,10 +6,7 @@ import { render } from "svelte/server";
 
 import CodeStackViewer from "./CodeStackViewer.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CodeStackViewer.svelte"),
-  "utf8"
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "CodeStackViewer.svelte"), "utf8");
 
 describe("CodeStackViewer restack safety", () => {
   it("latches exactly one restack in flight and refuses re-entry", () => {
@@ -183,7 +180,7 @@ describe("CodeStackViewer cascade contracts", () => {
     // Two of four branches rebased and then a failure leaves a repository the
     // reader has to know about; the error alone describes it as if nothing
     // had happened.
-    expect(source).toContain("Rebased: ${done.join(\", \")}");
+    expect(source).toContain('Rebased: ${done.join(", ")}');
     expect(source).toContain("Still on their old base:");
     expect(source).toContain("No branch was rebased.");
   });

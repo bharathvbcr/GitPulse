@@ -10,9 +10,7 @@ describe("parseCodeintelResponse", () => {
   });
 
   it("throws when available is true without items", () => {
-    expect(() => parseCodeintelResponse({ available: true, truncated: false })).toThrow(
-      /without items/,
-    );
+    expect(() => parseCodeintelResponse({ available: true, truncated: false })).toThrow(/without items/);
   });
 
   it("does not invent an empty success from a missing available flag", () => {
@@ -114,12 +112,8 @@ describe("parseCodeintelResponse", () => {
 
     it("refuses a malformed scope like it refuses a corrupt rung histogram", () => {
       expect(() => parseCodeintelResponse({ ...base, scope: "src" })).toThrow(/corrupt scope/);
-      expect(() => parseCodeintelResponse({ ...base, scope: { ...scope, paths: "src" } })).toThrow(
-        /corrupt scope/,
-      );
-      expect(() => parseCodeintelResponse({ ...base, scope: { ...scope, files: "3" } })).toThrow(
-        /corrupt scope/,
-      );
+      expect(() => parseCodeintelResponse({ ...base, scope: { ...scope, paths: "src" } })).toThrow(/corrupt scope/);
+      expect(() => parseCodeintelResponse({ ...base, scope: { ...scope, files: "3" } })).toThrow(/corrupt scope/);
     });
   });
 });
@@ -146,15 +140,11 @@ describe("parseCodeintelResponse folds walk_incomplete at the boundary", () => {
   it("bounds an unbounded engine essay before any panel can render it", () => {
     // Four panels read this field; three of them used to print it verbatim.
     // Folding here is what makes forgetting impossible at the fourth.
-    const repeated = Array.from({ length: 200 }, (_, i) => `${ESSAY}; ${i} edges unrecorded`).join(
-      " · ",
-    );
+    const repeated = Array.from({ length: 200 }, (_, i) => `${ESSAY}; ${i} edges unrecorded`).join(" · ");
     const parsed = ok(repeated);
     expect(parsed.walk_incomplete!.length).toBeLessThanOrEqual(720);
     // One copy of the corpus clause, not two hundred.
-    expect(parsed.walk_incomplete!.split("unresolved attribution").length - 1).toBeLessThanOrEqual(
-      1,
-    );
+    expect(parsed.walk_incomplete!.split("unresolved attribution").length - 1).toBeLessThanOrEqual(1);
   });
 
   it("NEVER folds a non-empty qualification into silence", () => {
@@ -163,8 +153,7 @@ describe("parseCodeintelResponse folds walk_incomplete at the boundary", () => {
     // which is the one thing the field exists to prevent.
     for (const odd of ["---", "···", "!!!", "…", "-;-;-"]) {
       const parsed = ok(odd);
-      expect(parsed.walk_incomplete, `dropped a qualification for ${JSON.stringify(odd)}`)
-        .toBeTruthy();
+      expect(parsed.walk_incomplete, `dropped a qualification for ${JSON.stringify(odd)}`).toBeTruthy();
     }
   });
 
@@ -188,10 +177,7 @@ describe("parseCodeintelResponse folds walk_incomplete at the boundary", () => {
 
   it("bounds an engine reason without altering a short one", () => {
     const short = "package-lock.json has no indexed traversal start";
-    expect(
-      parseCodeintelResponse({ source_freshness: FRESHNESS, available: false, reason: short })
-        .reason,
-    ).toBe(short);
+    expect(parseCodeintelResponse({ source_freshness: FRESHNESS, available: false, reason: short }).reason).toBe(short);
 
     const long = "x".repeat(5_000);
     const bounded = parseCodeintelResponse({
@@ -206,13 +192,8 @@ describe("parseCodeintelResponse folds walk_incomplete at the boundary", () => {
   });
 
   it("keeps a null reason null rather than inventing an empty one", () => {
-    expect(
-      parseCodeintelResponse({ source_freshness: FRESHNESS, available: false, reason: null })
-        .reason,
-    ).toBeNull();
-    expect(
-      parseCodeintelResponse({ source_freshness: FRESHNESS, available: false }).reason,
-    ).toBeNull();
+    expect(parseCodeintelResponse({ source_freshness: FRESHNESS, available: false, reason: null }).reason).toBeNull();
+    expect(parseCodeintelResponse({ source_freshness: FRESHNESS, available: false }).reason).toBeNull();
   });
 
   it("does not disturb the rest of the response", () => {
@@ -266,10 +247,11 @@ describe("parseCodeintelStatus", () => {
   it("keeps a real analyzer-freshness sentence intact", () => {
     const real =
       "analyzer freshness unverified: whether the stored payload is current cannot be decided " +
-      "by this build: the answer is the compiled grammar version for \"markdown\", and this " +
+      'by this build: the answer is the compiled grammar version for "markdown", and this ' +
       "binary was built without the parsing frontend. Build with `--features parse` to ask.";
-    expect(parseCodeintelStatus({ available: true, db_path: "/x", freshness_reason: real })
-      .freshness_reason).toBe(real);
+    expect(parseCodeintelStatus({ available: true, db_path: "/x", freshness_reason: real }).freshness_reason).toBe(
+      real,
+    );
   });
 
   it("does not collapse an absent freshness_reason into null", () => {
@@ -277,8 +259,7 @@ describe("parseCodeintelStatus", () => {
     // the two makes an unasked question look answered.
     expect(parseCodeintelStatus({ available: true, db_path: "/x" }).freshness_reason).toBeUndefined();
     expect(
-      parseCodeintelStatus({ available: true, db_path: "/x", freshness_reason: null })
-        .freshness_reason,
+      parseCodeintelStatus({ available: true, db_path: "/x", freshness_reason: null }).freshness_reason,
     ).toBeNull();
   });
 });

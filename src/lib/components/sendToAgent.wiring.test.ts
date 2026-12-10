@@ -24,7 +24,7 @@ describe("sending code to an agent: wiring that has no other test", () => {
 
   it("the panel's send reports a refusal to the caller, and inserts through the checked path", () => {
     expect(panel).toContain("insertChecked(reference, { focus: true })");
-    expect(panel).toContain("claimed.complete(reference ? sendReferenceToAgent(");
+    expect(panel.replace(/\s+/g, " ")).toContain("claimed.complete( reference ? sendReferenceToAgent(");
   });
 
   it("the panel picks the recipient by the shared rule and publishes its sessions for the viewers' label", () => {
@@ -49,6 +49,8 @@ describe("sending code to an agent: wiring that has no other test", () => {
   });
 
   it("the Code page hands its sends to the dock channel, which reports failure", () => {
-    expect(read("FileViewer.svelte")).toContain("onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}");
+    expect(read("FileViewer.svelte")).toContain(
+      "onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}",
+    );
   });
 });

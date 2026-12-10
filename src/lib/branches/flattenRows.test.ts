@@ -44,10 +44,7 @@ describe("flattenRows", () => {
   });
 
   it("orders nested folders DFS-first with increasing depth", () => {
-    const sections = groupBranches([
-      branch({ name: "feat/auth/oauth" }),
-      branch({ name: "feat/payments" }),
-    ]);
+    const sections = groupBranches([branch({ name: "feat/auth/oauth" }), branch({ name: "feat/payments" })]);
     const rows = flattenRows(sections, () => false);
     expect(rows.map((r) => `${r.kind}:${r.depth}`)).toEqual([
       "section-header:0",
@@ -57,10 +54,7 @@ describe("flattenRows", () => {
       "branch:1",
     ]);
     const folderIds = rows.filter((r) => r.kind === "folder-header");
-    expect(folderIds.map((r) => ("folderId" in r ? r.folderId : ""))).toEqual([
-      "local/feat",
-      "local/feat/auth",
-    ]);
+    expect(folderIds.map((r) => ("folderId" in r ? r.folderId : ""))).toEqual(["local/feat", "local/feat/auth"]);
   });
 
   it("collapses a mid-tree folder to just its header", () => {
@@ -72,13 +66,7 @@ describe("flattenRows", () => {
     // Deep collapse hides only the auth subtree; feat keeps its own header,
     // the collapsed auth header, and its other leaf payments.
     const deep = flattenRows(sections, (id) => id === "local/feat/auth");
-    expect(deep.map((r) => r.kind)).toEqual([
-      "section-header",
-      "folder-header",
-      "folder-header",
-      "branch",
-      "branch",
-    ]);
+    expect(deep.map((r) => r.kind)).toEqual(["section-header", "folder-header", "folder-header", "branch", "branch"]);
     const deepAuth = deep[2];
     expect(deepAuth.kind === "folder-header" && deepAuth.folderId).toBe("local/feat/auth");
     const deepLeaves = deep.flatMap((r) => (r.kind === "branch" ? [r.branch.name] : []));
@@ -93,15 +81,14 @@ describe("flattenRows", () => {
   it("renders collapsed sections as their header alone", () => {
     const sections = groupBranches(
       [branch({ name: "main" })],
-      [{ name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 }]
+      [{ name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 }],
     );
     const rows = flattenRows(sections, collapseMap({}));
     // Remote/tags default collapsed; here only the tags section exists.
     const kinds = rows.map((r) => r.kind);
     expect(kinds.filter((k) => k === "tag")).toHaveLength(0);
     const open = flattenRows(sections, () => false);
-    expect(open.filter((r) => r.kind === "tag").map((r) => (r.kind === "tag" ? r.tag.name : "")))
-      .toEqual(["v1.0.0"]);
+    expect(open.filter((r) => r.kind === "tag").map((r) => (r.kind === "tag" ? r.tag.name : ""))).toEqual(["v1.0.0"]);
     expect(open.filter((r) => r.kind === "tag").every((r) => r.depth === 0)).toBe(true);
   });
 
@@ -133,7 +120,7 @@ describe("flattenRows", () => {
     const sections = groupBranches(
       [branch({ name: "feat/auth" }), branch({ name: "main" })],
       [{ name: "v1.0.0", commit_id: "aaa", commits_ahead_of_base: 0, commits_behind_base: 0 }],
-      new Set(["feat/auth"])
+      new Set(["feat/auth"]),
     );
     const rows = flattenRows(sections, () => false);
     expect(rows.map((r) => r.key)).toEqual([

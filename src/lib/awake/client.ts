@@ -14,24 +14,17 @@ import {
 
 export type InvokeLike = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
-export const VENTILATION_SAFETY_NOTICE =
-  "Use on a stable, well-ventilated surface — not in a closed bag";
+export const VENTILATION_SAFETY_NOTICE = "Use on a stable, well-ventilated surface — not in a closed bag";
 
 export async function awakeStatus(invokeFn: InvokeLike = invoke): Promise<AwakeSnapshot> {
   return await invokeFn<AwakeSnapshot>("cmd_awake_status");
 }
 
-export async function awakeStart(
-  params: AwakeStartParams = {},
-  invokeFn: InvokeLike = invoke,
-): Promise<AwakeSnapshot> {
+export async function awakeStart(params: AwakeStartParams = {}, invokeFn: InvokeLike = invoke): Promise<AwakeSnapshot> {
   return await invokeFn<AwakeSnapshot>("cmd_awake_start", { ...params });
 }
 
-export async function awakeExtend(
-  addSecs: number,
-  invokeFn: InvokeLike = invoke,
-): Promise<AwakeSnapshot> {
+export async function awakeExtend(addSecs: number, invokeFn: InvokeLike = invoke): Promise<AwakeSnapshot> {
   return await invokeFn<AwakeSnapshot>("cmd_awake_extend", { addSecs });
 }
 
@@ -43,16 +36,11 @@ export async function awakeSettingsGet(invokeFn: InvokeLike = invoke): Promise<A
   return await invokeFn<AwakeConfig>("cmd_awake_settings_get");
 }
 
-export async function awakeSettingsSave(
-  config: AwakeConfig,
-  invokeFn: InvokeLike = invoke,
-): Promise<AwakeConfig> {
+export async function awakeSettingsSave(config: AwakeConfig, invokeFn: InvokeLike = invoke): Promise<AwakeConfig> {
   return await invokeFn<AwakeConfig>("cmd_awake_settings_save", { config });
 }
 
-export async function awakeSetupCommands(
-  invokeFn: InvokeLike = invoke,
-): Promise<SudoersSetupInfo> {
+export async function awakeSetupCommands(invokeFn: InvokeLike = invoke): Promise<SudoersSetupInfo> {
   return await invokeFn<SudoersSetupInfo>("cmd_awake_setup_commands");
 }
 
@@ -64,10 +52,7 @@ export async function awakeRelaunchBrowser(
   return await invokeFn<AwakeSnapshot>("cmd_awake_relaunch_browser", { pid, bundleId });
 }
 
-export async function awakeDismissAudioDevice(
-  saveId: number,
-  invokeFn: InvokeLike = invoke,
-): Promise<AwakeSnapshot> {
+export async function awakeDismissAudioDevice(saveId: number, invokeFn: InvokeLike = invoke): Promise<AwakeSnapshot> {
   return await invokeFn<AwakeSnapshot>("cmd_awake_dismiss_audio_device", { saveId });
 }
 
@@ -79,16 +64,11 @@ export async function awakeHotspotSecretSave(
   await invokeFn<void>("cmd_awake_hotspot_secret_save", { ssid, password });
 }
 
-export async function awakeHotspotSecretDelete(
-  ssid: string,
-  invokeFn: InvokeLike = invoke,
-): Promise<void> {
+export async function awakeHotspotSecretDelete(ssid: string, invokeFn: InvokeLike = invoke): Promise<void> {
   await invokeFn<void>("cmd_awake_hotspot_secret_delete", { ssid });
 }
 
-export async function awakeRunningApps(
-  invokeFn: InvokeLike = invoke,
-): Promise<RunningAppInfo[]> {
+export async function awakeRunningApps(invokeFn: InvokeLike = invoke): Promise<RunningAppInfo[]> {
   return await invokeFn<RunningAppInfo[]>("cmd_awake_running_apps");
 }
 
@@ -234,9 +214,7 @@ export function describeEndOutcome(outcome: EndOutcome | null): string {
     case "restored":
       return "All power and device state restored.";
     case "incomplete":
-      return outcome.agentArmed
-        ? "Incomplete restore; LaunchAgent backstop remains armed."
-        : "Incomplete restore.";
+      return outcome.agentArmed ? "Incomplete restore; LaunchAgent backstop remains armed." : "Incomplete restore.";
     case "locked":
       return "Recovery lock held by another process.";
     case "sessionRetained":

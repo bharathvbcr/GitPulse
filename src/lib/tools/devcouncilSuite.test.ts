@@ -1,12 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  healthSummary,
-  missingNeeded,
-  missingSummary,
-  needLabel,
-  presetSummary,
-  versionText,
-} from "./devcouncilSuite";
+import { healthSummary, missingNeeded, missingSummary, needLabel, presetSummary, versionText } from "./devcouncilSuite";
 import type { ComponentStatus, SuiteReport } from "../codeintel/types";
 
 function component(overrides: Partial<ComponentStatus> = {}): ComponentStatus {
@@ -113,9 +106,7 @@ describe("healthSummary", () => {
   it("says health was not checked rather than showing no warnings", () => {
     // The invariant: a check that could not run must never produce the same
     // output as a check that ran and found nothing.
-    const summary = healthSummary(
-      report({ doctor: null, doctor_reason: "no repository is open", warnings: [] }),
-    );
+    const summary = healthSummary(report({ doctor: null, doctor_reason: "no repository is open", warnings: [] }));
     expect(summary).toEqual({ kind: "unchecked", reason: "no repository is open" });
   });
 
@@ -138,24 +129,20 @@ describe("healthSummary", () => {
   it("prefers the unchecked reason over a warning list it cannot have earned", () => {
     // Defensive: if a backend ever sent both, the reason wins — claiming
     // warnings from a probe that did not run is the failure mode that matters.
-    const summary = healthSummary(
-      report({ doctor_reason: "devmap is not installed", warnings: ["something"] }),
-    );
+    const summary = healthSummary(report({ doctor_reason: "devmap is not installed", warnings: ["something"] }));
     expect(summary.kind).toBe("unchecked");
   });
 });
 
 describe("presetSummary", () => {
   it("names what a preset is missing", () => {
-    expect(
-      presetSummary({ id: "analysis", present: 2, total: 4, missing: ["dcgrep", "dcverify"] }),
-    ).toBe("2 of 4 installed — missing dcgrep, dcverify");
+    expect(presetSummary({ id: "analysis", present: 2, total: 4, missing: ["dcgrep", "dcverify"] })).toBe(
+      "2 of 4 installed — missing dcgrep, dcverify",
+    );
   });
 
   it("omits the missing clause when nothing is missing", () => {
-    expect(presetSummary({ id: "devmap", present: 1, total: 1, missing: [] })).toBe(
-      "1 of 1 installed",
-    );
+    expect(presetSummary({ id: "devmap", present: 1, total: 1, missing: [] })).toBe("1 of 1 installed");
   });
 });
 

@@ -89,18 +89,9 @@
           }}
         />
         {#if onUse}
-          <button
-            type="button"
-            onclick={() => onUse(branchSuggestion)}
-            class="gp-btn"
-            data-size="sm"
-          >
-            Use
-          </button>
+          <button type="button" onclick={() => onUse(branchSuggestion)} class="gp-btn" data-size="sm"> Use </button>
         {/if}
-        <button type="button" onclick={createSuggestedBranch} class="gp-btn" data-size="sm">
-          Create
-        </button>
+        <button type="button" onclick={createSuggestedBranch} class="gp-btn" data-size="sm"> Create </button>
       {/if}
     </div>
     {#if branchError}

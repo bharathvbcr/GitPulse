@@ -108,9 +108,7 @@ describe("check:types coverage contract", () => {
     expect(result.violations.join("\n")).toMatch(
       /TerminalRunResult\.stdout_tail exists in Rust but has no TS property/,
     );
-    expect(result.violations.join("\n")).toMatch(
-      /TerminalRunResult\.stdoutTail exists in TS but Rust never sends it/,
-    );
+    expect(result.violations.join("\n")).toMatch(/TerminalRunResult\.stdoutTail exists in TS but Rust never sends it/);
   });
 
   it("holds a flattened struct's fields to the outer struct's TS twin", async () => {
@@ -123,12 +121,8 @@ describe("check:types coverage contract", () => {
     const source = await readFile(freshnessCopy, "utf8");
     await writeFile(freshnessCopy, source.replace("pub stale_reason: String,", "pub stale_why: String,"));
     const drifted = runTypeCheck({ ...ledger!, flattenFrom: freshnessCopy });
-    expect(drifted.violations.join("\n")).toMatch(
-      /LedgerStatus\.stale_why exists in Rust but has no TS property/,
-    );
-    expect(drifted.violations.join("\n")).toMatch(
-      /LedgerStatus\.stale_reason exists in TS but Rust never sends it/,
-    );
+    expect(drifted.violations.join("\n")).toMatch(/LedgerStatus\.stale_why exists in Rust but has no TS property/);
+    expect(drifted.violations.join("\n")).toMatch(/LedgerStatus\.stale_reason exists in TS but Rust never sends it/);
   });
 
   it("holds ScanStats to its TS twin, so a renamed audit counter is caught", async () => {
@@ -183,9 +177,7 @@ describe("check:types coverage contract", () => {
 
     const { code, stdout } = await runScript(["--rust", rustCopy]);
     expect(code).toBe(1);
-    expect(stdout).toMatch(
-      /drift: CoverageTotals\.lines_hit type mismatch \(Rust string; TS number\)/,
-    );
+    expect(stdout).toMatch(/drift: CoverageTotals\.lines_hit type mismatch \(Rust string; TS number\)/);
   });
 
   it("fails when a shared TypeScript field changes wire type without changing its name", async () => {
@@ -197,9 +189,7 @@ describe("check:types coverage contract", () => {
 
     const { code, stdout } = await runScript(["--ts", tsCopy]);
     expect(code).toBe(1);
-    expect(stdout).toMatch(
-      /drift: CoverageTotals\.lines_hit type mismatch \(Rust number; TS string\)/,
-    );
+    expect(stdout).toMatch(/drift: CoverageTotals\.lines_hit type mismatch \(Rust number; TS string\)/);
   });
 
   it("honors per-field serde renames when matching wire names", async () => {
@@ -209,7 +199,7 @@ describe("check:types coverage contract", () => {
     // name, not the Rust ident.
     const seeded = source.replace(
       "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\npub struct CoveredLine {",
-      "#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\npub struct CoveredLine {\n    #[serde(rename = \"hit_count\")]",
+      '#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]\npub struct CoveredLine {\n    #[serde(rename = "hit_count")]',
     );
     expect(seeded).toMatch(/rename = "hit_count"/);
     await writeFile(rustCopy, seeded);
@@ -232,9 +222,7 @@ describe("check:types coverage contract", () => {
 
     const { code, stdout } = await runScript(["--ts", tsCopy]);
     expect(code).toBe(1);
-    expect(stdout).toMatch(
-      /drift: CoverageReport\.phantom_field exists in TS but Rust never sends it/,
-    );
+    expect(stdout).toMatch(/drift: CoverageReport\.phantom_field exists in TS but Rust never sends it/);
   });
 
   it("fails when TS loses a property Rust still sends", async () => {
@@ -251,9 +239,7 @@ describe("check:types coverage contract", () => {
 
     const { code, stdout } = await runScript(["--ts", tsCopy]);
     expect(code).toBe(1);
-    expect(stdout).toMatch(
-      /drift: CoverageReport\.truncated exists in Rust but has no TS property/,
-    );
+    expect(stdout).toMatch(/drift: CoverageReport\.truncated exists in Rust but has no TS property/);
   });
 
   it("defaults point at this repo's real coverage type sources", () => {
@@ -269,8 +255,7 @@ describe("check:types coverage contract", () => {
  * pin both directions.
  */
 describe("wire-shape normalization", () => {
-  const structOf = (source: string, name: string) =>
-    parseRustStructs(source, [name]).structs.get(name)?.fields;
+  const structOf = (source: string, name: string) => parseRustStructs(source, [name]).structs.get(name)?.fields;
 
   it("reads a module-qualified type as the same wire type as its bare name", () => {
     const fields = structOf(
@@ -323,7 +308,9 @@ describe("wire-shape normalization", () => {
     );
     expect(violations.join("\n")).toMatch(/PascalCase/);
     // Refused, not guessed at: no struct is reported as checked.
-    expect(parseRustStructs(`#[serde(rename_all = "PascalCase")] pub struct P { pub a: u8 }`, ["P"]).structs.size).toBe(0);
+    expect(parseRustStructs(`#[serde(rename_all = "PascalCase")] pub struct P { pub a: u8 }`, ["P"]).structs.size).toBe(
+      0,
+    );
   });
 
   /**
@@ -466,7 +453,9 @@ describe("wire-shape normalization", () => {
     expect(ts?.get("b")?.type).toBe(rust?.get("b")?.type);
     expect(ts?.get("c")?.type).toBe(rust?.get("c")?.type);
     // The value type still counts: a map of the wrong values is drift.
-    const wrong = parseTsInterfaces(`export interface V { a: Record<string, number[]>; }`, ["V"]).interfaces.get("V")?.props;
+    const wrong = parseTsInterfaces(`export interface V { a: Record<string, number[]>; }`, ["V"]).interfaces.get(
+      "V",
+    )?.props;
     expect(wrong?.get("a")?.type).not.toBe(rust?.get("a")?.type);
   });
 });
@@ -490,10 +479,19 @@ const mutations: Array<[string, (s: string) => string]> = [
   ["drop Freshness.freshness_ok", (s) => s.replace("  freshness_ok: boolean;\n", "")],
   ["rename Freshness.stale_after_secs", (s) => s.replace("  stale_after_secs: number;", "  staleAfterSecs: number;")],
   ["retype Freshness.stale to string", (s) => s.replace("  stale: boolean;", "  stale: string;")],
-  ["retype Freshness.catch_up (drop null)", (s) => s.replace("  catch_up: CatchUpSummary | null;", "  catch_up: CatchUpSummary;")],
+  [
+    "retype Freshness.catch_up (drop null)",
+    (s) => s.replace("  catch_up: CatchUpSummary | null;", "  catch_up: CatchUpSummary;"),
+  ],
   ["drop LedgerStatus.history_only_bindings", (s) => s.replace("  history_only_bindings: number;\n", "")],
-  ["drop `extends Freshness` from LedgerStatus", (s) => s.replace("export interface LedgerStatus extends Freshness {", "export interface LedgerStatus {")],
-  ["retype LedgerStatus.recording_state to number", (s) => s.replace("  recording_state: string;", "  recording_state: number;")],
+  [
+    "drop `extends Freshness` from LedgerStatus",
+    (s) => s.replace("export interface LedgerStatus extends Freshness {", "export interface LedgerStatus {"),
+  ],
+  [
+    "retype LedgerStatus.recording_state to number",
+    (s) => s.replace("  recording_state: string;", "  recording_state: number;"),
+  ],
   ["drop CatchUpSummary.stale_worktrees", (s) => s.replace("  stale_worktrees: number;\n", "")],
   ["retype CatchUpSummary.recorded", (s) => s.replace("  recorded: number;", "  recorded: string;")],
 ];

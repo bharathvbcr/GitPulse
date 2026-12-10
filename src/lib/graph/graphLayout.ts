@@ -1,7 +1,4 @@
-import {
-  resolveOverflowHint,
-  type OverflowHint,
-} from "../dom/overflowHint";
+import { resolveOverflowHint, type OverflowHint } from "../dom/overflowHint";
 
 export type GraphWidthMode = "balanced" | "wide" | "full";
 
@@ -82,10 +79,7 @@ function finiteNonNegative(value: number, fallback: number): number {
  */
 export function resolveGraphLayout(input: GraphLayoutInput): GraphLayout {
   const availableWidth = finiteNonNegative(input.availableWidth, 0);
-  const measuredLaneWidth = finiteNonNegative(
-    input.measuredLaneWidth,
-    MIN_GRAPH_CONTENT_WIDTH,
-  );
+  const measuredLaneWidth = finiteNonNegative(input.measuredLaneWidth, MIN_GRAPH_CONTENT_WIDTH);
   const avatarSlotWidth = finiteNonNegative(input.avatarSlotWidth, 0);
   const naturalWidth = measuredLaneWidth + avatarSlotWidth;
   const contentWidth = Math.min(MAX_GRAPH_CONTENT_WIDTH, naturalWidth);
@@ -108,12 +102,7 @@ export function resolveGraphLayout(input: GraphLayoutInput): GraphLayout {
   // boundary: an unexpected mode must degrade to the safe default rather than
   // letting Math.min(undefined, ...) poison the entire layout with NaN.
   const preferredLimit = MODE_LIMITS[input.widthMode] ?? MODE_LIMITS.balanced;
-  const viewportWidth = Math.min(
-    contentWidth,
-    availableWidth,
-    hardViewportLimit,
-    preferredLimit,
-  );
+  const viewportWidth = Math.min(contentWidth, availableWidth, hardViewportLimit, preferredLimit);
   const remainingWidth = Math.max(0, availableWidth - viewportWidth);
 
   return {
@@ -150,15 +139,8 @@ export function resolveGraphOverflow(
   return resolveOverflowHint(scrollLeft, viewportWidth, contentWidth);
 }
 
-export function clampGraphScrollLeft(
-  scrollLeft: number,
-  viewportWidth: number,
-  contentWidth: number,
-): number {
-  const max = Math.max(
-    0,
-    finiteNonNegative(contentWidth, 0) - finiteNonNegative(viewportWidth, 0),
-  );
+export function clampGraphScrollLeft(scrollLeft: number, viewportWidth: number, contentWidth: number): number {
+  const max = Math.max(0, finiteNonNegative(contentWidth, 0) - finiteNonNegative(viewportWidth, 0));
   const left = Number.isFinite(scrollLeft) ? scrollLeft : 0;
   return Math.min(max, Math.max(0, left));
 }

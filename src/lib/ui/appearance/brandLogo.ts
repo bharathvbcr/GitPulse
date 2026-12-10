@@ -110,8 +110,6 @@ export function brandLogoPaletteSpec(palette: BrandLogoPalette): BrandLogoPalett
 
 export function brandGradientCss(palette: BrandLogoPalette, appearance: Appearance): string {
   const stops =
-    appearance === "light"
-      ? BRAND_LOGO_PALETTE_MAP[palette].lightGrad
-      : BRAND_LOGO_PALETTE_MAP[palette].darkGrad;
+    appearance === "light" ? BRAND_LOGO_PALETTE_MAP[palette].lightGrad : BRAND_LOGO_PALETTE_MAP[palette].darkGrad;
   return `linear-gradient(135deg, ${stops[0]} 0%, ${stops[1]} 52%, ${stops[2]} 100%)`;
 }

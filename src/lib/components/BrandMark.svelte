@@ -26,8 +26,7 @@
   /** Manvi Fold M geometry on the 320x320 grid (manvi/ui/logo/svg.go, assets/manvi-mark.svg). */
   const MANVI_FOLD_OUTLINE =
     "M58 223L100 97L136 97L160 169L184 97L220 97L262 223L226 223L202 151L178 223L142 223L118 151L94 223Z";
-  const MANVI_FOLD_LIT =
-    "M58 223L94 223L136 97L100 97ZM142 223L178 223L220 97L184 97Z";
+  const MANVI_FOLD_LIT = "M58 223L94 223L136 97L100 97ZM142 223L178 223L220 97L184 97Z";
   /** Manvi's brand palette (manvi/ui/brand/brand.go). */
   const MANVI_PALETTE = {
     plateTop: "#24131b",
@@ -118,23 +117,33 @@
     </defs>
     <rect width="320" height="320" rx="100" fill={`url(#${uid}-manvi-plate)`} />
     <rect width="320" height="320" rx="100" fill={`url(#${uid}-manvi-glow)`} />
-    <rect x="3" y="3" width="314" height="314" rx="97" fill="none" stroke={MANVI_PALETTE.rim} stroke-opacity="0.1" stroke-width="6" />
+    <rect
+      x="3"
+      y="3"
+      width="314"
+      height="314"
+      rx="97"
+      fill="none"
+      stroke={MANVI_PALETTE.rim}
+      stroke-opacity="0.1"
+      stroke-width="6"
+    />
     <path d={MANVI_FOLD_OUTLINE} fill={`url(#${uid}-manvi-shade)`} />
     <path d={MANVI_FOLD_LIT} fill={`url(#${uid}-manvi-lit)`} />
   </svg>
 {:else}
-<svg
-  class={className}
-  width={size}
-  height={size}
-  viewBox="0 0 24 24"
-  fill="currentColor"
-  fill-rule={path.evenodd ? "evenodd" : undefined}
-  clip-rule={path.evenodd ? "evenodd" : undefined}
-  aria-hidden="true"
-  focusable="false"
-  data-brand-mark={mark}
->
-  <path d={path.d} />
-</svg>
+  <svg
+    class={className}
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="currentColor"
+    fill-rule={path.evenodd ? "evenodd" : undefined}
+    clip-rule={path.evenodd ? "evenodd" : undefined}
+    aria-hidden="true"
+    focusable="false"
+    data-brand-mark={mark}
+  >
+    <path d={path.d} />
+  </svg>
 {/if}

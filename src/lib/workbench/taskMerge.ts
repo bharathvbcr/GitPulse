@@ -13,19 +13,26 @@ import type { TaskCard } from "./client";
 /** The merge's bound: 25 sources (intake `MAX_MERGE_SOURCES`) and the target. Pinned by `taskMerge.test.ts`. */
 export const MAX_MERGE_CARDS = 26;
 
-export type MergeEligibility =
-  | { ok: true; repositoryId: string }
-  | { ok: false; reason: string };
+export type MergeEligibility = { ok: true; repositoryId: string } | { ok: false; reason: string };
 
 export function mergeEligibility(cards: readonly Pick<TaskCard, "repository_ids">[]): MergeEligibility {
   if (cards.length < 2) return { ok: false, reason: "Select two or more tasks to merge." };
   if (cards.length > MAX_MERGE_CARDS) return { ok: false, reason: `Merge at most ${MAX_MERGE_CARDS} tasks at once.` };
   const first = cards[0].repository_ids;
-  if (first.length !== 1) return { ok: false, reason: "A task linked to several repositories cannot be merged; it would be deleted from all of them." };
+  if (first.length !== 1)
+    return {
+      ok: false,
+      reason: "A task linked to several repositories cannot be merged; it would be deleted from all of them.",
+    };
   const repositoryId = first[0];
   for (const card of cards) {
-    if (card.repository_ids.length !== 1) return { ok: false, reason: "A task linked to several repositories cannot be merged; it would be deleted from all of them." };
-    if (card.repository_ids[0] !== repositoryId) return { ok: false, reason: "Tasks in different repositories cannot be merged." };
+    if (card.repository_ids.length !== 1)
+      return {
+        ok: false,
+        reason: "A task linked to several repositories cannot be merged; it would be deleted from all of them.",
+      };
+    if (card.repository_ids[0] !== repositoryId)
+      return { ok: false, reason: "Tasks in different repositories cannot be merged." };
   }
   return { ok: true, repositoryId };
 }

@@ -97,16 +97,26 @@
 
   function tokenClass(kind: QuickAddTokenKind): string {
     switch (kind) {
-      case "priority": return "tok-priority";
-      case "label": return "tok-label";
-      case "owner": return "tok-owner";
-      case "kind": return "tok-kind";
-      case "repository": return "tok-repo";
-      case "due": return "tok-due";
-      case "separator": return "tok-sep";
-      case "description": return "tok-desc";
-      case "unknown": return "tok-unknown";
-      default: return "";
+      case "priority":
+        return "tok-priority";
+      case "label":
+        return "tok-label";
+      case "owner":
+        return "tok-owner";
+      case "kind":
+        return "tok-kind";
+      case "repository":
+        return "tok-repo";
+      case "due":
+        return "tok-due";
+      case "separator":
+        return "tok-sep";
+      case "description":
+        return "tok-desc";
+      case "unknown":
+        return "tok-unknown";
+      default:
+        return "";
     }
   }
 </script>
@@ -129,12 +139,24 @@
       {disabled}
       readonly={busy}
       aria-busy={busy}
-      onfocus={() => { focused = true; }}
-      onblur={() => { focused = false; }}
+      onfocus={() => {
+        focused = true;
+      }}
+      onblur={() => {
+        focused = false;
+      }}
       onkeydown={onKey}
     />
     {#if text}
-      <button type="button" class="gp-icon-btn" aria-label="Clear quick add" onclick={() => { text = ""; input?.focus(); }}>
+      <button
+        type="button"
+        class="gp-icon-btn"
+        aria-label="Clear quick add"
+        onclick={() => {
+          text = "";
+          input?.focus();
+        }}
+      >
         <X size={11} />
       </button>
     {/if}
@@ -151,7 +173,9 @@
       class="gp-btn"
       disabled={disabled || busy || !parsed.usable}
       title={parsed.usable
-        ? mode === "assist" ? "Create this task, then ask for a title and description to review" : "Create this task"
+        ? mode === "assist"
+          ? "Create this task, then ask for a title and description to review"
+          : "Create this task"
         : "Type a title first"}
       onclick={() => void submit()}
     >
@@ -163,16 +187,23 @@
   {#if showPreview}
     <div class="preview" data-testid="task-quick-add-preview">
       <p class="tokens" aria-hidden="true">
-        {#each parsed.segments as segment, index (index)}<span class={tokenClass(segment.kind)}>{segment.text}</span>{/each}
+        {#each parsed.segments as segment, index (index)}<span class={tokenClass(segment.kind)}>{segment.text}</span
+          >{/each}
       </p>
       <p class="summary" role="status">
         {#if parsed.usable}
           <span class="gp-chip chip-title" data-kind="label" data-tone="neutral">{parsed.title}</span>
-          {#if parsed.priority !== null}<span class="gp-chip tok-priority" data-kind="label">{priorityLabel(parsed.priority)}</span>{/if}
+          {#if parsed.priority !== null}<span class="gp-chip tok-priority" data-kind="label"
+              >{priorityLabel(parsed.priority)}</span
+            >{/if}
           {#if parsed.kind}<span class="gp-chip tok-kind" data-kind="label">{parsed.kind}</span>{/if}
           {#if parsed.owner}<span class="gp-chip tok-owner" data-kind="label">{parsed.owner}</span>{/if}
-          {#if parsed.repositoryId}<span class="gp-chip tok-repo" data-kind="label">{repositories.find((repo) => repo.id === parsed.repositoryId)?.name ?? parsed.repositoryId}</span>{/if}
-          {#if parsed.dueAt}<span class="gp-chip tok-due" data-kind="label">{new Date(parsed.dueAt * 1000).toLocaleDateString()}</span>{/if}
+          {#if parsed.repositoryId}<span class="gp-chip tok-repo" data-kind="label"
+              >{repositories.find((repo) => repo.id === parsed.repositoryId)?.name ?? parsed.repositoryId}</span
+            >{/if}
+          {#if parsed.dueAt}<span class="gp-chip tok-due" data-kind="label"
+              >{new Date(parsed.dueAt * 1000).toLocaleDateString()}</span
+            >{/if}
           {#each parsed.labels as label (label)}<span class="gp-chip tok-label" data-kind="label">{label}</span>{/each}
           {#if parsed.description}<span class="gp-chip tok-desc" data-kind="label">notes</span>{/if}
         {:else}
@@ -188,7 +219,10 @@
       {#each parsed.warnings as warning (warning.code + warning.message)}
         <p class="warn"><TriangleAlert size={11} class="shrink-0" />{warning.message}</p>
       {/each}
-      <p id="quick-add-hint" class="hint">{QUICK_ADD_HINT}{#if onExpand} · {platformChord('⇧⏎', 'Shift+Enter', $hostPlatform.os)} opens the editor{/if}</p>
+      <p id="quick-add-hint" class="hint"
+        >{QUICK_ADD_HINT}{#if onExpand}
+          · {platformChord("⇧⏎", "Shift+Enter", $hostPlatform.os)} opens the editor{/if}</p
+      >
     </div>
   {:else}
     <p id="quick-add-hint" class="sr-only">{QUICK_ADD_HINT}</p>
@@ -196,25 +230,106 @@
 </div>
 
 <style>
-  .quick-add{display:flex;flex-direction:column;gap:6px;min-width:0}
-  .field{display:flex;align-items:center;gap:6px;min-width:0}
-  .field input{flex:1;min-width:0;font-size:var(--text-xs)}
-  .is-compact .field input{font-size:var(--text-meta)}
-  .preview{display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:var(--gp-r-md);border:1px solid var(--gp-edge)}
-  .tokens{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:var(--text-meta);line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;color:rgb(var(--c-text))}
-  .summary{display:flex;flex-wrap:wrap;gap:4px;align-items:center;margin:0}
-  .chip-title{font-weight:600;color:rgb(var(--c-text));max-width:16rem}
-  .muted,.hint{font-size:var(--text-micro);color:rgb(var(--c-text-muted));margin:0}
-  .plan{display:flex;align-items:flex-start;gap:5px;margin:0;font-size:var(--text-micro);line-height:1.45;color:rgb(var(--c-text-muted))}
-  .warn{display:flex;align-items:flex-start;gap:5px;margin:0;font-size:var(--text-micro);color:rgb(var(--c-warn));line-height:1.45}
+  .quick-add {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .field {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .field input {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--text-xs);
+  }
+  .is-compact .field input {
+    font-size: var(--text-meta);
+  }
+  .preview {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px 9px;
+    border-radius: var(--gp-r-md);
+    border: 1px solid var(--gp-edge);
+  }
+  .tokens {
+    margin: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: var(--text-meta);
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    color: rgb(var(--c-text));
+  }
+  .summary {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    align-items: center;
+    margin: 0;
+  }
+  .chip-title {
+    font-weight: 600;
+    color: rgb(var(--c-text));
+    max-width: 16rem;
+  }
+  .muted,
+  .hint {
+    font-size: var(--text-micro);
+    color: rgb(var(--c-text-muted));
+    margin: 0;
+  }
+  .plan {
+    display: flex;
+    align-items: flex-start;
+    gap: 5px;
+    margin: 0;
+    font-size: var(--text-micro);
+    line-height: 1.45;
+    color: rgb(var(--c-text-muted));
+  }
+  .warn {
+    display: flex;
+    align-items: flex-start;
+    gap: 5px;
+    margin: 0;
+    font-size: var(--text-micro);
+    color: rgb(var(--c-warn));
+    line-height: 1.45;
+  }
   /* One hue per token kind, reused by the highlighted line and its chip so a
      reader maps colour to meaning once. */
-  .tok-priority{color:rgb(var(--c-danger))}
-  .tok-label{color:rgb(var(--c-accent))}
-  .tok-owner{color:rgb(var(--c-info))}
-  .tok-kind{color:rgb(var(--c-ok))}
-  .tok-repo{color:rgb(var(--c-warn))}
-  .tok-due{color:rgb(var(--c-warn))}
-  .tok-sep,.tok-desc{color:rgb(var(--c-text-muted))}
-  .tok-unknown{color:rgb(var(--c-text-muted));text-decoration:underline wavy rgb(var(--c-danger));text-underline-offset:2px}
+  .tok-priority {
+    color: rgb(var(--c-danger));
+  }
+  .tok-label {
+    color: rgb(var(--c-accent));
+  }
+  .tok-owner {
+    color: rgb(var(--c-info));
+  }
+  .tok-kind {
+    color: rgb(var(--c-ok));
+  }
+  .tok-repo {
+    color: rgb(var(--c-warn));
+  }
+  .tok-due {
+    color: rgb(var(--c-warn));
+  }
+  .tok-sep,
+  .tok-desc {
+    color: rgb(var(--c-text-muted));
+  }
+  .tok-unknown {
+    color: rgb(var(--c-text-muted));
+    text-decoration: underline wavy rgb(var(--c-danger));
+    text-underline-offset: 2px;
+  }
 </style>

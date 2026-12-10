@@ -133,8 +133,7 @@ describe("resolveMarkDevLayout", () => {
   });
 
   it("gives the mode switcher its own row below the inline toolbar minimum", () => {
-    const at = (width: number) =>
-      resolveMarkDevLayout({ width, outlineRequested: true, hasOutline: true }).toolbar;
+    const at = (width: number) => resolveMarkDevLayout({ width, outlineRequested: true, hasOutline: true }).toolbar;
     expect(at(MARKDEV_TOOLBAR_INLINE_MIN_WIDTH - 1)).toBe("stacked");
     expect(at(MARKDEV_TOOLBAR_INLINE_MIN_WIDTH)).toBe("inline");
     // A terminal split with its explorer rail open leaves the viewer ~170px.

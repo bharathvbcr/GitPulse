@@ -21,12 +21,25 @@ const asGuarded = (term: XtermLike, element: HTMLElement): ScrollGuardTerminal =
   element,
   options: term.options,
   buffer: term.buffer,
-  get modes() { return term.modes; },
+  get modes() {
+    return term.modes;
+  },
   scrollLines: (amount) => term.scrollLines(amount),
 });
 
-function wheel(init: { deltaY: number; deltaX?: number; ctrlKey?: boolean; metaKey?: boolean; wheelDeltaY?: number }): WheelEvent {
-  return Object.assign(new Event("wheel"), { deltaX: 0, ctrlKey: false, metaKey: false, ...init }) as unknown as WheelEvent;
+function wheel(init: {
+  deltaY: number;
+  deltaX?: number;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  wheelDeltaY?: number;
+}): WheelEvent {
+  return Object.assign(new Event("wheel"), {
+    deltaX: 0,
+    ctrlKey: false,
+    metaKey: false,
+    ...init,
+  }) as unknown as WheelEvent;
 }
 
 async function guarded(scrollback = 500, rows = 10) {
@@ -115,8 +128,13 @@ describe("guard edge cases (real xterm)", () => {
     const options: { smoothScrollDuration?: number } = { smoothScrollDuration: 150 };
     const element = new EventTarget() as unknown as HTMLElement;
     attachScrollGuard({
-      element, options, modes: { mouseTrackingMode: "none" }, buffer: { active: { viewportY: 5, baseY: 5, type: "normal" } },
-      scrollLines: () => { throw new Error("boom"); },
+      element,
+      options,
+      modes: { mouseTrackingMode: "none" },
+      buffer: { active: { viewportY: 5, baseY: 5, type: "normal" } },
+      scrollLines: () => {
+        throw new Error("boom");
+      },
     });
     // dispatchEvent reports listener exceptions asynchronously; call through a listener spy instead.
     const seen: unknown[] = [];
@@ -167,7 +185,10 @@ describe("guard edge cases (real xterm)", () => {
   });
 
   it("prefers-reduced-motion must turn the glide off", () => {
-    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("prefers-reduced-motion"), media: query }));
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+    }));
     expect(scrollFeelOptions().smoothScrollDuration).toBe(0);
   });
 });

@@ -9,11 +9,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import {
-  parseInitReport,
-  parseIntegrationPlan,
-  parseSuiteReport,
-} from "./types";
+import { parseInitReport, parseIntegrationPlan, parseSuiteReport } from "./types";
 
 const MALFORMED = [null, undefined, "", 0, false, [], "ok"];
 
@@ -24,7 +20,8 @@ describe("parseInitReport", () => {
     exclude: { status: "added", file: "/a/.git/info/exclude", pattern: "/.devmap/" },
     workspace_registry: "/a/.devmap/workspace.json",
     workspace_reason: null,
-    skipped_untrusted: [], skipped_unavailable: [],
+    skipped_untrusted: [],
+    skipped_unavailable: [],
     devmap_available: true,
   };
 

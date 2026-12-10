@@ -16,7 +16,9 @@ vi.mock("./client", () => ({
     list: vi.fn(async () => []),
     start: vi.fn(async (req: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => ({
       id: "s1",
-      target: req.repoPath ? { kind: "local", root: req.repoPath } : { kind: "ssh", host: req.host ?? "h", dir: req.dir ?? "~" },
+      target: req.repoPath
+        ? { kind: "local", root: req.repoPath }
+        : { kind: "ssh", host: req.host ?? "h", dir: req.dir ?? "~" },
       mode: req.mode,
       model: null,
       phase: "ready",

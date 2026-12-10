@@ -18,13 +18,7 @@ import {
 import { canQuickEnhance, enhanceableFields } from "./taskOrganize";
 import { bounded } from "./taskActions";
 import { selectionWire } from "./taskModel";
-import {
-  APPLE_ENGINE,
-  APPLE_MODEL,
-  appleErrorCode,
-  draftWithApple,
-  explainAppleError,
-} from "../ai/appleIntelligence";
+import { APPLE_ENGINE, APPLE_MODEL, appleErrorCode, draftWithApple, explainAppleError } from "../ai/appleIntelligence";
 
 /**
  * The engines a task sheet can draft with, and the one name each is called by.
@@ -107,9 +101,13 @@ export function draftingVerb(kind: DraftingKind, quick: boolean): string {
  * own. `running` and `cancel_requested` stay live past their expiry, because
  * only the recovery that resolves the uncertain attempt ends them.
  */
-export const liveEnhancement = (proposal: Pick<Enhancement, "state" | "expires_at"> | null, now: number = Date.now() / 1000): boolean =>
-  proposal !== null && (LIVE_ENHANCEMENT_STATES as readonly string[]).includes(proposal.state)
-    && !(proposal.state === "pending" && now >= proposal.expires_at);
+export const liveEnhancement = (
+  proposal: Pick<Enhancement, "state" | "expires_at"> | null,
+  now: number = Date.now() / 1000,
+): boolean =>
+  proposal !== null &&
+  (LIVE_ENHANCEMENT_STATES as readonly string[]).includes(proposal.state) &&
+  !(proposal.state === "pending" && now >= proposal.expires_at);
 
 /**
  * Whether a re-read of a proposal says anything the last read did not.
@@ -124,11 +122,13 @@ export function enhancementMoved(
   previous: Pick<EnhancementSummary, "id" | "revision" | "updated_at" | "state"> | null,
   next: Pick<EnhancementSummary, "id" | "revision" | "updated_at" | "state">,
 ): boolean {
-  return previous === null ||
+  return (
+    previous === null ||
     previous.id !== next.id ||
     previous.revision !== next.revision ||
     previous.updated_at !== next.updated_at ||
-    previous.state !== next.state;
+    previous.state !== next.state
+  );
 }
 
 export interface LoadedHistory {
@@ -149,7 +149,10 @@ export interface LoadedHistory {
  * keyset-based (`created_at`, `id`), so a newer attempt arriving at the head
  * does not move where the older pages begin.
  */
-export function refreshedHistory(previous: LoadedHistory, head: Pick<Page<EnhancementSummary>, "items" | "next_cursor">): LoadedHistory {
+export function refreshedHistory(
+  previous: LoadedHistory,
+  head: Pick<Page<EnhancementSummary>, "items" | "next_cursor">,
+): LoadedHistory {
   if (!previous.extended) return { entries: [...head.items], cursor: head.next_cursor, extended: false };
   const fresh = new Set(head.items.map((entry) => entry.id));
   return {
@@ -160,9 +163,16 @@ export function refreshedHistory(previous: LoadedHistory, head: Pick<Page<Enhanc
 }
 
 /** The history with one more page appended, keeping the first copy of any entry seen twice. */
-export function appendedHistory(previous: LoadedHistory, next: Pick<Page<EnhancementSummary>, "items" | "next_cursor">): LoadedHistory {
+export function appendedHistory(
+  previous: LoadedHistory,
+  next: Pick<Page<EnhancementSummary>, "items" | "next_cursor">,
+): LoadedHistory {
   const seen = new Set(previous.entries.map((entry) => entry.id));
-  return { entries: [...previous.entries, ...next.items.filter((entry) => !seen.has(entry.id))], cursor: next.next_cursor, extended: true };
+  return {
+    entries: [...previous.entries, ...next.items.filter((entry) => !seen.has(entry.id))],
+    cursor: next.next_cursor,
+    extended: true,
+  };
 }
 
 /**
@@ -176,9 +186,16 @@ export function appendedHistory(previous: LoadedHistory, next: Pick<Page<Enhance
  */
 export const ENHANCEMENT_STATE_LABELS: Readonly<Record<EnhancementState, string>> = Object.freeze(
   Object.assign(Object.create(null) as Record<EnhancementState, string>, {
-    pending: "Waiting to start", running: "Generating", cancel_requested: "Cancellation requested",
-    ready: "Ready for review", failed: "Generation failed", cancelled: "Canceled",
-    interrupted: "Outcome uncertain", dismissed: "Dismissed", accepted: "Accepted", undone: "Undone",
+    pending: "Waiting to start",
+    running: "Generating",
+    cancel_requested: "Cancellation requested",
+    ready: "Ready for review",
+    failed: "Generation failed",
+    cancelled: "Canceled",
+    interrupted: "Outcome uncertain",
+    dismissed: "Dismissed",
+    accepted: "Accepted",
+    undone: "Undone",
   }),
 );
 
@@ -247,7 +264,12 @@ export function enhancementApplyBlock(
   return "";
 }
 
-type PendingEnhancement = { method: EnhancementMutation; input: Record<string, unknown>; taskID: string; result: Enhancement | null };
+type PendingEnhancement = {
+  method: EnhancementMutation;
+  input: Record<string, unknown>;
+  taskID: string;
+  result: Enhancement | null;
+};
 
 /** One receipt per action, including retries after a committed but lost reply. */
 export class EnhancementAction {
@@ -258,9 +280,18 @@ export class EnhancementAction {
     private selection: () => ModelSelection | null = () => null,
   ) {}
 
-  async run(method: EnhancementMutation, input: Record<string, unknown>, taskID: string): Promise<{ proposal: Enhancement; task: Task | null }> {
+  async run(
+    method: EnhancementMutation,
+    input: Record<string, unknown>,
+    taskID: string,
+  ): Promise<{ proposal: Enhancement; task: Task | null }> {
     if (this.running) throw new WorkbenchError("busy", "An enhancement action is already in progress.");
-    if (this.pending && (method !== this.pending.method || input.request_id !== this.pending.input.request_id || taskID !== this.pending.taskID)) {
+    if (
+      this.pending &&
+      (method !== this.pending.method ||
+        input.request_id !== this.pending.input.request_id ||
+        taskID !== this.pending.taskID)
+    ) {
       throw new WorkbenchError("busy", "Try the pending enhancement action again first.");
     }
     this.pending ??= { method, input: structuredClone(input), taskID, result: null };
@@ -271,14 +302,21 @@ export class EnhancementAction {
       for (let step = 0; step < 2; step++) {
         const action: PendingEnhancement | null = this.pending;
         if (!action) throw new WorkbenchError("protocol_error", "Missing enhancement action.");
-        const proposal: Enhancement = action.result ?? await bounded(this.io.change(action.method, action.input));
-        if (proposal.id !== action.input.id || proposal.task_id !== action.taskID ||
-            (action.method === "enhancements.create" && (proposal.task_id !== action.input.task_id || proposal.source_revision !== action.input.source_revision)) ||
-            proposal.revision <= Number(action.input.expected_revision)) {
+        const proposal: Enhancement = action.result ?? (await bounded(this.io.change(action.method, action.input)));
+        if (
+          proposal.id !== action.input.id ||
+          proposal.task_id !== action.taskID ||
+          (action.method === "enhancements.create" &&
+            (proposal.task_id !== action.input.task_id || proposal.source_revision !== action.input.source_revision)) ||
+          proposal.revision <= Number(action.input.expected_revision)
+        ) {
           throw new WorkbenchError("protocol_error", "Enhancement confirmation does not match the request.");
         }
-        if ((action.method === "enhancements.accept" && (proposal.state !== "accepted" || proposal.source_revision !== action.input.expected_task_revision)) ||
-            (action.method === "enhancements.undo" && proposal.state !== "undone")) {
+        if (
+          (action.method === "enhancements.accept" &&
+            (proposal.state !== "accepted" || proposal.source_revision !== action.input.expected_task_revision)) ||
+          (action.method === "enhancements.undo" && proposal.state !== "undone")
+        ) {
           throw new WorkbenchError("protocol_error", "Enhancement receipt did not confirm the requested action.");
         }
         action.result = proposal;
@@ -308,9 +346,16 @@ export class EnhancementAction {
       }
       throw new WorkbenchError("protocol_error", "Enhancement did not finish its start sequence.");
     } catch (cause) {
-      if (cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error", "protocol_error"].includes(cause.code) && !(cause.code === "busy" && this.pending?.method === "enhancements.generate")) this.pending = null;
+      if (
+        cause instanceof WorkbenchError &&
+        !["transport_error", "worker_error", "store_error", "protocol_error"].includes(cause.code) &&
+        !(cause.code === "busy" && this.pending?.method === "enhancements.generate")
+      )
+        this.pending = null;
       throw cause;
-    } finally { this.running = false; }
+    } finally {
+      this.running = false;
+    }
   }
 }
 
@@ -408,12 +453,14 @@ export async function runAppleEnhancement(
       description: source.description,
       context: source.context,
     });
-    const completed = await bounded(io.complete({
-      ...identity,
-      ...(draft.title !== null && requested.includes("title") ? { title: draft.title } : {}),
-      ...(draft.description !== null && requested.includes("description") ? { description: draft.description } : {}),
-      ...(draft.rationale ? { rationale: draft.rationale } : {}),
-    }));
+    const completed = await bounded(
+      io.complete({
+        ...identity,
+        ...(draft.title !== null && requested.includes("title") ? { title: draft.title } : {}),
+        ...(draft.description !== null && requested.includes("description") ? { description: draft.description } : {}),
+        ...(draft.rationale ? { rationale: draft.rationale } : {}),
+      }),
+    );
     if (completed.id !== proposal.id || completed.revision <= proposal.revision) {
       throw new WorkbenchError("protocol_error", "Enhancement completion does not match the request.");
     }
@@ -424,7 +471,9 @@ export async function runAppleEnhancement(
     // own, so a failed cleanup must not replace the real error with its own.
     try {
       await bounded(io.complete({ ...identity, request_id: newID(), failure: message.slice(0, 2048) }));
-    } catch { /* the original failure is the one worth reporting */ }
+    } catch {
+      /* the original failure is the one worth reporting */
+    }
     throw cause instanceof WorkbenchError ? cause : new WorkbenchError(appleErrorCode(cause), message);
   }
 }
@@ -435,7 +484,8 @@ export function acceptEnhancementInput(
   fields: readonly EnhancementField[],
   requestId: string,
 ): Record<string, unknown> | null {
-  if (proposal.state !== "ready" || proposal.task_id !== task.id || proposal.source_revision !== task.revision) return null;
+  if (proposal.state !== "ready" || proposal.task_id !== task.id || proposal.source_revision !== task.revision)
+    return null;
   if (typeof requestId !== "string" || !requestId || requestId.length > 128) return null;
   const allowed = enhanceableFields(task);
   const requested = [...new Set(fields)].filter((field) => proposal.fields.includes(field) && allowed.includes(field));

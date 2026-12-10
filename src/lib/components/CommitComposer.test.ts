@@ -5,10 +5,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CommitComposer from "./CommitComposer.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CommitComposer.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "CommitComposer.svelte"), "utf8");
 
 describe("CommitComposer", () => {
   it("renders the include-unstaged option and staged-only commit by default", () => {
@@ -107,9 +104,7 @@ describe("CommitComposer", () => {
     const effect = source.slice(start, source.indexOf("A3: blast radius"));
     expect(effect).toContain("void previewPathsKey");
     expect(effect).toContain("untrack(() => {");
-    expect(effect.indexOf("untrack(() => {")).toBeLessThan(
-      effect.indexOf("previewStore.refresh"),
-    );
+    expect(effect.indexOf("untrack(() => {")).toBeLessThan(effect.indexOf("previewStore.refresh"));
   });
 
   it("composes staged blast radius with layered impact (no min_rung)", () => {
@@ -203,10 +198,7 @@ describe("CommitComposer", () => {
     expect(footer).toMatch(/<AgentCommitMenu segment\b/);
     expect(footer).not.toContain("compact={true}");
 
-    const menuSource = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "AgentCommitMenu.svelte"),
-      "utf8",
-    );
+    const menuSource = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentCommitMenu.svelte"), "utf8");
     const segmentStart = menuSource.indexOf("{#if segment}");
     const segmentEnd = menuSource.indexOf("{:else if compact}");
     expect(segmentStart).toBeGreaterThan(-1);
@@ -242,7 +234,6 @@ describe("CommitComposer", () => {
       expect(standIn, `stand-in footer is missing ${label}`).toContain(label);
     }
   });
-
 
   /**
    * `$repoStore.currentPath` read in an effect tracks the whole store, and the

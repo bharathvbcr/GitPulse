@@ -48,14 +48,14 @@ describe("PulsePeriodCompare without a prior period to compare with", () => {
   const text = (props: { commits: PulseCommitSummary[]; truncated?: boolean }): string =>
     visibleMarkupText(render(PulsePeriodCompare, { props }).body);
 
-  it("shows a neutral \"new\" rather than +100% when the prior period is empty", () => {
+  it('shows a neutral "new" rather than +100% when the prior period is empty', () => {
     const rendered = text({ commits: [commit(3)] });
     expect(rendered).not.toContain("100%");
     // Commits, adds and dels all have activity now and nothing before.
     expect(rendered.match(/\bnew\b/g)).toHaveLength(3);
   });
 
-  it("explains what \"new\" means on hover", () => {
+  it('explains what "new" means on hover', () => {
     const { body } = render(PulsePeriodCompare, { props: { commits: [commit(3)] } });
     expect(body).toContain('title="No commits in the prior 30 days"');
   });

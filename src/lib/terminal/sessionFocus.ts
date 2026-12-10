@@ -54,8 +54,7 @@ export interface RepoFocusActions {
 }
 
 export type FocusOutcome =
-  | { ok: true; switchedRepo: boolean; openedDock: boolean }
-  | { ok: false; reason: "no-session" | "unavailable" };
+  { ok: true; switchedRepo: boolean; openedDock: boolean } | { ok: false; reason: "no-session" | "unavailable" };
 
 /**
  * Brings `record`'s shell on screen, wherever it is running.
@@ -82,7 +81,10 @@ export async function focusTerminalSession(
   // open a second one.
   const identity = repo.identity ?? { caseInsensitive: isCaseInsensitiveFs() };
   const target = before.openTabs.find((tab) => sameRepo(tab.path, record.repoPath, identity));
-  const host = target || !record.family ? undefined : hostTabFor({ repoPath: record.repoPath, family: record.family }, before.openTabs, identity);
+  const host =
+    target || !record.family
+      ? undefined
+      : hostTabFor({ repoPath: record.repoPath, family: record.family }, before.openTabs, identity);
   let switchedRepo = false;
 
   if (target) {

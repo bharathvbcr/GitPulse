@@ -19,7 +19,14 @@ vi.mock("@tauri-apps/api/event", () => ({
   }),
 }));
 
-import { applyChild, childTabs, closeThreadChildren, MAVI_CHILD_EVENT, MAX_CARDS, type ChildStatePayload } from "./childTabs.svelte";
+import {
+  applyChild,
+  childTabs,
+  closeThreadChildren,
+  MAVI_CHILD_EVENT,
+  MAX_CARDS,
+  type ChildStatePayload,
+} from "./childTabs.svelte";
 import { childTabNotice } from "./notify";
 
 const T = "0d235a3d-03cf-44a9-ad04-effb59321456";
@@ -46,7 +53,12 @@ describe("applyChild", () => {
   it("adds a waiting card and announces it once", () => {
     const first = applyChild([], payload(), 1);
     expect(first.cards).toHaveLength(1);
-    expect(first.cards[0]).toMatchObject({ sessionId: "c1", state: "needs_input", title: "agy audit", detail: expect.stringContaining("Run this") });
+    expect(first.cards[0]).toMatchObject({
+      sessionId: "c1",
+      state: "needs_input",
+      title: "agy audit",
+      detail: expect.stringContaining("Run this"),
+    });
     expect(first.announce).toBe(true);
     const again = applyChild(first.cards, payload({ detail: "Run this command? other" }), 2);
     expect(again.cards).toHaveLength(1);

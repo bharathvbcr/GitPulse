@@ -165,11 +165,7 @@ function isCanvasPointerTarget(el: TooltipPointerTarget): boolean {
 
 function isSelfTitled(el: TooltipPointerTarget): boolean {
   if (typeof el.hasAttribute === "function") {
-    return (
-      el.hasAttribute("title") ||
-      el.hasAttribute("data-tip-text") ||
-      el.hasAttribute("data-tip-guide")
-    );
+    return el.hasAttribute("title") || el.hasAttribute("data-tip-text") || el.hasAttribute("data-tip-guide");
   }
   return (
     el.getAttribute("title") !== null ||

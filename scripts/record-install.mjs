@@ -19,13 +19,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
-import {
-  RECORD_VERSION,
-  fileDigest,
-  isFile,
-  sourceDigest,
-  writeInstallRecord,
-} from "./install-identity.mjs";
+import { RECORD_VERSION, fileDigest, isFile, sourceDigest, writeInstallRecord } from "./install-identity.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 

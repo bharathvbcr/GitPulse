@@ -44,7 +44,10 @@ function splitTopLevel(text: string, on = ","): string[] {
 }
 
 const snakeToCamel = (s: string) =>
-  s.split("_").map((w, i) => (i === 0 ? w : w.charAt(0).toUpperCase() + w.slice(1))).join("");
+  s
+    .split("_")
+    .map((w, i) => (i === 0 ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join("");
 
 interface CommandParams {
   required: Set<string>;

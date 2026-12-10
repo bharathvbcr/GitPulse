@@ -5,10 +5,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CommitTable from "./CommitTable.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "CommitTable.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "CommitTable.svelte"), "utf8");
 
 describe("CommitTable graph node hover", () => {
   it("does not put a title on the graph viewport that would steal node tooltips", () => {
@@ -103,9 +100,7 @@ describe("CommitTable graph horizontal overflow", () => {
   });
 
   it("does not GPU-promote the scroll container (transform kills overflow in WKWebView)", () => {
-    const classMatch = source.match(
-      /bind:this=\{graphViewport\}\s+class="([^"]+)"/,
-    );
+    const classMatch = source.match(/bind:this=\{graphViewport\}\s+class="([^"]+)"/);
     expect(classMatch?.[1]).toContain("overflow-x-auto");
     expect(classMatch?.[1]).not.toContain("gp-gpu");
   });
@@ -158,10 +153,13 @@ describe("CommitTable failed and loading reloads", () => {
   it("exposes the error banner and progress bar to assistive tech", () => {
     const banner = source.slice(
       source.indexOf("{#if $graphStore.error && !$graphStore.isLoading}"),
-      source.indexOf("class=\"relative isolate flex min-w-0 shrink-0"),
+      source.indexOf('class="relative isolate flex min-w-0 shrink-0'),
     );
     expect(banner).toContain('role="alert"');
-    const bar = source.slice(source.indexOf("{#if $graphStore.isLoading}"), source.indexOf("{#if $graphStore.error && !$graphStore.isLoading}"));
+    const bar = source.slice(
+      source.indexOf("{#if $graphStore.isLoading}"),
+      source.indexOf("{#if $graphStore.error && !$graphStore.isLoading}"),
+    );
     expect(bar).toContain('role="status"');
     expect(bar).toContain('aria-label="Loading commits"');
     expect(source).toContain("aria-busy={$graphStore.isLoading}");
@@ -221,7 +219,9 @@ describe("CommitTable single current commit", () => {
     expect(source).not.toContain("planCommitReconcile(");
     expect(history).toContain("<CommitReconciler />");
     expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf('{#if list === "moves"}'));
-    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(history.indexOf("{/if}", history.indexOf('{#if list === "moves"}')));
+    expect(history.indexOf("<CommitReconciler />")).toBeGreaterThan(
+      history.indexOf("{/if}", history.indexOf('{#if list === "moves"}')),
+    );
     const start = reconciler.indexOf("let reconcileSeen");
     expect(start).toBeGreaterThan(-1);
     const effect = reconciler.slice(start, reconciler.indexOf("</script>"));

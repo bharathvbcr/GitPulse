@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  createGpuRenderer, createGpuSlots, GPU_HIDE_GRACE_MS, GPU_LOSS_BUDGET, GPU_RECOVER_DELAY_MS, gpuPolicy,
-  type GpuAddon, type GpuState,
+  createGpuRenderer,
+  createGpuSlots,
+  GPU_HIDE_GRACE_MS,
+  GPU_LOSS_BUDGET,
+  GPU_RECOVER_DELAY_MS,
+  gpuPolicy,
+  type GpuAddon,
+  type GpuState,
 } from "./gpuRenderer";
 import { fitActionForRendererChange } from "./rendererFit";
 
@@ -10,7 +16,14 @@ function addon() {
   return {
     fireLoss: () => loss?.(),
     dispose() {},
-    onContextLoss(listener: () => void) { loss = listener; return { dispose: () => { loss = null; } }; },
+    onContextLoss(listener: () => void) {
+      loss = listener;
+      return {
+        dispose: () => {
+          loss = null;
+        },
+      };
+    },
   };
 }
 
@@ -20,16 +33,23 @@ function rig() {
   const slots = createGpuSlots();
   const seen: Array<{ state: GpuState; previous: GpuState; transient: boolean; action: string }> = [];
   const renderer = createGpuRenderer({
-    attach: (): GpuAddon => { const made = addon(); addons.push(made); return made; },
+    attach: (): GpuAddon => {
+      const made = addon();
+      addons.push(made);
+      return made;
+    },
     slots,
     policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
-    onChange: (state, previous, transient) => seen.push({ state, previous, transient, action: fitActionForRendererChange(state, previous, transient) }),
+    onChange: (state, previous, transient) =>
+      seen.push({ state, previous, transient, action: fitActionForRendererChange(state, previous, transient) }),
   });
   const actions = () => seen.map((entry) => `${entry.previous}>${entry.state}:${entry.action}`);
   return { renderer, addons, slots, seen, actions };
 }
 
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 describe("which renderer changes re-fit the grid", () => {
   it("fits to WebGL when it attaches, and to nothing else about the attach", () => {

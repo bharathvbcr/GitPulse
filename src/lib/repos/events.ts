@@ -8,15 +8,7 @@
 
 /** What a settled change touched; see `ChangeKind` in `watcher/mod.rs`. */
 export type ChangeKind =
-  | "refs"
-  | "index"
-  | "config"
-  | "ignore"
-  | "objects"
-  | "git_state"
-  | "worktree"
-  | "documents"
-  | "unknown";
+  "refs" | "index" | "config" | "ignore" | "objects" | "git_state" | "worktree" | "documents" | "unknown";
 
 /**
  * Read from the same paths the watcher's noise gate admitted. On Linux and

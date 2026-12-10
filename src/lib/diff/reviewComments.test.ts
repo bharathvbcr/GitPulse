@@ -1,9 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import {
-  dispatchReviewCommentsToAgent,
-  formatReviewCommentsForAgent,
-  reviewCommentsStore,
-} from "./reviewComments";
+import { dispatchReviewCommentsToAgent, formatReviewCommentsForAgent, reviewCommentsStore } from "./reviewComments";
 
 describe("reviewCommentsStore and agent dispatch", () => {
   it("adds, updates, removes, and formats anchored multi-file review comments", () => {

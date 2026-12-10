@@ -149,19 +149,13 @@ describe("deltas", () => {
 
   it("deltaOver looks back across the requested window", () => {
     const now = Date.now();
-    const series = [
-      snap(now - 10 * 86_400_000, 100),
-      snap(now - 2 * 86_400_000, 300),
-      snap(now - 1_000, 500),
-    ];
+    const series = [snap(now - 10 * 86_400_000, 100), snap(now - 2 * 86_400_000, 300), snap(now - 1_000, 500)];
     const week = deltaOver(series, 7 * 86_400_000, now);
     expect(week?.bytes).toBe(200);
     const allTime = deltaOver(series, 365 * 86_400_000, now);
     expect(allTime?.bytes).toBe(400);
     // Stale series (newest older than the window) yields nothing.
-    expect(
-      deltaOver([snap(now - 30 * 86_400_000, 1), snap(now - 29 * 86_400_000, 2)], 86_400_000, now),
-    ).toBeNull();
+    expect(deltaOver([snap(now - 30 * 86_400_000, 1), snap(now - 29 * 86_400_000, 2)], 86_400_000, now)).toBeNull();
   });
 
   it("deltaOver rejects degenerate windows", () => {

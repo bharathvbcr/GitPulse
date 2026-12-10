@@ -1,17 +1,13 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
 
-
   // Survives the per-tab remount so revisiting the stack view renders the
   // last-known hierarchy instantly; the fetch then refreshes it in place.
   const stackCache = createRepoPanelCache<StackHierarchyPayload>();
 </script>
 
 <script lang="ts">
-  import type {
-    StackHierarchyPayload,
-    StackedBranchNode,
-  } from "../stack/types";
+  import type { StackHierarchyPayload, StackedBranchNode } from "../stack/types";
   import {
     cascadePlan,
     describeCascade,
@@ -96,9 +92,7 @@
   const stackDefaultBranch = $derived(payload?.default_branch ?? null);
   const rows = $derived(stackTreeRows(stackNodes));
   const unresolvedNotice = $derived(unresolvedStackNotice(payload));
-  const unplaced = $derived(
-    rootlessBranches(stackNodes, $repoStore.branches, stackDefaultBranch ?? ""),
-  );
+  const unplaced = $derived(rootlessBranches(stackNodes, $repoStore.branches, stackDefaultBranch ?? ""));
 
   /**
    * Branches whose base has moved under them.
@@ -127,9 +121,7 @@
   let stackPrDraft = $state(false);
   let pushBeforeCreate = $state(true);
 
-  const hasSubmittableStack = $derived(
-    stackNodes.some((node) => node.parent_branch_name !== null),
-  );
+  const hasSubmittableStack = $derived(stackNodes.some((node) => node.parent_branch_name !== null));
 
   async function openSubmitStackPreview() {
     const repoPath = $repoStore.currentPath;
@@ -215,9 +207,7 @@
           });
           createdCount += 1;
         } else if (item.action === "update_base" && item.existingPr) {
-          manualBaseUpdates.push(
-            `gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`,
-          );
+          manualBaseUpdates.push(`gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`);
         }
       }
       invalidateGitHubContext(repoPath);
@@ -226,9 +216,7 @@
       const summary = [
         pushedCount > 0 ? `Pushed ${pushedCount} branch(es)` : null,
         createdCount > 0 ? `Created ${createdCount} chained PR(s)` : null,
-        manualBaseUpdates.length > 0
-          ? `Retarget existing PR bases with: ${manualBaseUpdates.join(" && ")}`
-          : null,
+        manualBaseUpdates.length > 0 ? `Retarget existing PR bases with: ${manualBaseUpdates.join(" && ")}` : null,
       ]
         .filter(Boolean)
         .join(" · ");
@@ -485,8 +473,15 @@
 
   {#if loadError}
     <div role="alert" class="gp-notice items-center justify-between gap-3" data-tone="danger">
-      <span class="min-w-0 truncate" title={loadError}>{describeFailure({ verb: "load", object: "the stack" }, loadError).headline} {loadError}</span>
-      <button onclick={() => loadStack()} disabled={isLoading || restackingKey !== null} class="gp-btn shrink-0" data-size="sm">
+      <span class="min-w-0 truncate" title={loadError}
+        >{describeFailure({ verb: "load", object: "the stack" }, loadError).headline} {loadError}</span
+      >
+      <button
+        onclick={() => loadStack()}
+        disabled={isLoading || restackingKey !== null}
+        class="gp-btn shrink-0"
+        data-size="sm"
+      >
         <RefreshCw size={12} class={isLoading ? "animate-spin" : ""} />
         <span>Try again</span>
       </button>
@@ -504,10 +499,9 @@
     <div class="gp-notice text-meta" data-tone="warn">
       <CircleAlert size={14} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
       <span>
-        {behindRows.length} branch{behindRows.length === 1 ? "" : "es"} here {behindRows.length === 1
-          ? "is"
-          : "are"} behind {stackDefaultBranch ?? "the default branch"}. Updating a branch carries everything stacked
-        above it along; nothing below it moves.
+        {behindRows.length} branch{behindRows.length === 1 ? "" : "es"} here {behindRows.length === 1 ? "is" : "are"} behind
+        {stackDefaultBranch ?? "the default branch"}. Updating a branch carries everything stacked above it along;
+        nothing below it moves.
       </span>
     </div>
   {/if}
@@ -555,7 +549,8 @@
                       <span
                         class="gp-chip font-mono"
                         data-tone="warn"
-                        title="{facts.behindBase} commit{facts.behindBase === 1 ? '' : 's'} on {facts.comparedTo ?? 'the base'} that this branch does not have"
+                        title="{facts.behindBase} commit{facts.behindBase === 1 ? '' : 's'} on {facts.comparedTo ??
+                          'the base'} that this branch does not have"
                       >
                         {facts.behindBase} behind {facts.comparedTo ?? "base"}
                       </span>
@@ -565,17 +560,26 @@
                          branch looks like. -->
                     {#if facts?.upstream}
                       {#if facts.upstream.gone}
-                        <span class="gp-chip font-mono" data-tone="danger" title="{facts.upstream.name} no longer exists on the remote">
+                        <span
+                          class="gp-chip font-mono"
+                          data-tone="danger"
+                          title="{facts.upstream.name} no longer exists on the remote"
+                        >
                           upstream gone
                         </span>
                       {:else if facts.upstream.ahead > 0 || facts.upstream.behind > 0}
-                        <span class="text-micro font-mono text-textMuted inline-flex items-center gap-0.5" title="Against {facts.upstream.name}">
+                        <span
+                          class="text-micro font-mono text-textMuted inline-flex items-center gap-0.5"
+                          title="Against {facts.upstream.name}"
+                        >
                           {#if facts.upstream.ahead > 0}<ArrowUp size={10} />{facts.upstream.ahead}{/if}
                           {#if facts.upstream.behind > 0}<ArrowDown size={10} />{facts.upstream.behind}{/if}
                         </span>
                       {/if}
                     {:else if facts}
-                      <span class="text-micro font-mono text-textMuted" title="No tracking branch is configured">untracked</span>
+                      <span class="text-micro font-mono text-textMuted" title="No tracking branch is configured"
+                        >untracked</span
+                      >
                     {/if}
                   </div>
                   <div class="mt-0.5 text-textMuted text-meta font-mono flex flex-wrap items-center gap-x-2">
@@ -591,7 +595,9 @@
                     {#if facts && facts.lastCommitTimestamp > 0}
                       <span aria-hidden="true">·</span>
                       <span title={facts.lastSummary}>
-                        {$timestampFormat.text(facts.lastCommitTimestamp)}{facts.lastAuthor ? ` by ${facts.lastAuthor}` : ""}
+                        {$timestampFormat.text(facts.lastCommitTimestamp)}{facts.lastAuthor
+                          ? ` by ${facts.lastAuthor}`
+                          : ""}
                       </span>
                     {/if}
                   </div>
@@ -617,7 +623,9 @@
                       {#if restackingKey === node.branch_name}
                         Updating…
                       {:else if plan.length > 1}
-                        <span class="inline-flex items-center gap-1"><ArrowUpFromLine size={11} />Update {plan.length}</span>
+                        <span class="inline-flex items-center gap-1"
+                          ><ArrowUpFromLine size={11} />Update {plan.length}</span
+                        >
                       {:else}
                         Restack
                       {/if}
@@ -646,9 +654,8 @@
       <p class="mt-3 flex items-start gap-1.5 text-micro leading-relaxed text-textMuted">
         <Info size={11} class="mt-px shrink-0" />
         <span>
-          A branch appears here as a child only while it sits on its parent's current tip. Git records no
-          “cut from” link, so a branch left behind by a rebase of its parent shows up as its own root, not as a
-          stale child.
+          A branch appears here as a child only while it sits on its parent's current tip. Git records no “cut from”
+          link, so a branch left behind by a rebase of its parent shows up as its own root, not as a stale child.
         </span>
       </p>
     </div>
@@ -744,11 +751,7 @@
             onchange={(next) => (pushBeforeCreate = next)}
             label="Push unpushed branches first"
           />
-          <Checkbox
-            checked={stackPrDraft}
-            onchange={(next) => (stackPrDraft = next)}
-            label="Create new PRs as draft"
-          />
+          <Checkbox checked={stackPrDraft} onchange={(next) => (stackPrDraft = next)} label="Create new PRs as draft" />
         </div>
 
         {#if submitProgress}
@@ -762,9 +765,7 @@
         {/if}
 
         <div class="flex items-center justify-end gap-2">
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => (submitModalOpen = false)}>
-            Close
-          </button>
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => (submitModalOpen = false)}> Close </button>
           <button
             type="button"
             class="gp-btn"

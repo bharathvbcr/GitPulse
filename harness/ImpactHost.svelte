@@ -47,9 +47,7 @@
     <button class="gp-btn" onclick={() => setMode("unavailable")}>Unavailable</button>
     <button class="gp-btn" onclick={() => setMode("interrupted")}>Interrupted</button>
     <button class="gp-btn" onclick={() => setMode("narrow")}>Toggle narrow</button>
-    <button
-      class="gp-btn"
-      onclick={() => themeStore.setTheme($themeStore === "dark" ? "light" : "dark")}
+    <button class="gp-btn" onclick={() => themeStore.setTheme($themeStore === "dark" ? "light" : "dark")}
       >Toggle theme</button
     >
   </div>
@@ -70,9 +68,7 @@
       <span class="shrink-0 rounded bg-warn/15 px-1 font-mono text-[10px] text-warn">M</span>
       <span class="shrink-0 font-mono text-[10px] tabular-nums text-textMuted">+44 −3</span>
       <span class="shrink-0 text-[10px] text-textMuted">77 lines</span>
-      <span class="shrink-0 rounded-full border border-border/70 px-1.5 text-[10px] text-textMuted"
-        >unstaged</span
-      >
+      <span class="shrink-0 rounded-full border border-border/70 px-1.5 text-[10px] text-textMuted">unstaged</span>
       <span
         data-impact-chip
         class="shrink-0 rounded-full border border-accent/30 bg-accent/15 px-2 py-0.5 text-[10px] text-accent"
@@ -113,9 +109,7 @@
             <span class="min-w-0 shrink truncate font-mono text-textSecondary"
               >{formatPathParts(file.file_path).name}</span
             >
-            <span class="min-w-0 flex-1 truncate text-right text-textMuted"
-              >{fileGlance(file)}</span
-            >
+            <span class="min-w-0 flex-1 truncate text-right text-textMuted">{fileGlance(file)}</span>
           </li>
         {/each}
       </ul>

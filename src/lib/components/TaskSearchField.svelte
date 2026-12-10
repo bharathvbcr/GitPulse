@@ -11,9 +11,23 @@
    */
   import { Search } from "@lucide/svelte";
   import { LAYERS } from "../ui/layers";
-  import { MAX_QUERY_TEXT, replaceToken, suggest, tokenAtCaret, type QuerySuggestion, type SuggestionSources } from "../workbench/taskQuery";
+  import {
+    MAX_QUERY_TEXT,
+    replaceToken,
+    suggest,
+    tokenAtCaret,
+    type QuerySuggestion,
+    type SuggestionSources,
+  } from "../workbench/taskQuery";
 
-  let { id, value = $bindable(""), sources, busy = false, describedby, title }: {
+  let {
+    id,
+    value = $bindable(""),
+    sources,
+    busy = false,
+    describedby,
+    title,
+  }: {
     id: string;
     value: string;
     sources: SuggestionSources;
@@ -35,7 +49,10 @@
   const open = $derived(options.length > 0);
   const listId = $derived(`${id}-suggestions`);
   // A new list starts with nothing chosen, so Enter never takes one by accident.
-  $effect(() => { options; active = -1; });
+  $effect(() => {
+    options;
+    active = -1;
+  });
 
   function track() {
     caret = input?.selectionStart ?? value.length;
@@ -71,8 +88,15 @@
     }
     if (e.key === "Escape") {
       e.stopPropagation();
-      if (open) { dismissed = true; return; }
-      if (value) { e.preventDefault(); value = ""; return; }
+      if (open) {
+        dismissed = true;
+        return;
+      }
+      if (value) {
+        e.preventDefault();
+        value = "";
+        return;
+      }
       input?.blur();
     }
   }
@@ -101,20 +125,36 @@
     bind:value
     oninput={track}
     onclick={track}
-    onkeyup={(e) => { if (e.key.startsWith("Arrow") && !open) track(); }}
-    onfocus={() => { focused = true; track(); }}
-    onblur={() => { focused = false; }}
+    onkeyup={(e) => {
+      if (e.key.startsWith("Arrow") && !open) track();
+    }}
+    onfocus={() => {
+      focused = true;
+      track();
+    }}
+    onblur={() => {
+      focused = false;
+    }}
     {onkeydown}
   />
   {#if open}
-    <ul id={listId} class="list gp-menu gp-pop" role="listbox" aria-label="Search completions" style="z-index: {LAYERS.MENU}">
+    <ul
+      id={listId}
+      class="list gp-menu gp-pop"
+      role="listbox"
+      aria-label="Search completions"
+      style="z-index: {LAYERS.MENU}"
+    >
       {#each options as option, index (option.insert)}
         <li
           id={`${listId}-${index}`}
           role="option"
           aria-selected={index === active}
           class:active={index === active}
-          onpointerdown={(e) => { e.preventDefault(); take(option); }}
+          onpointerdown={(e) => {
+            e.preventDefault();
+            take(option);
+          }}
         >
           <span class="label">{option.label}</span>
           {#if option.detail}<span class="detail">{option.detail}</span>{/if}
@@ -125,12 +165,50 @@
 </div>
 
 <style>
-  .field{position:relative;display:flex;align-items:center;gap:6px;color:rgb(var(--c-text-muted))}
-  .field input{width:200px}
-  .list{position:absolute;top:calc(100% + 4px);left:18px;min-width:220px;max-width:320px;margin:0;padding:4px;list-style:none}
-  .list li{display:flex;justify-content:space-between;gap:12px;padding:4px 6px;border-radius:var(--gp-r-sm);font-size:var(--text-meta);cursor:pointer;color:rgb(var(--c-text))}
-  .list li:hover,.list li.active{background:rgb(var(--c-surface-hover) / 0.8)}
-  .list li.active{outline:1px solid rgb(var(--c-accent))}
-  .label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .detail{flex:none;color:rgb(var(--c-text-muted))}
+  .field {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: rgb(var(--c-text-muted));
+  }
+  .field input {
+    width: 200px;
+  }
+  .list {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 18px;
+    min-width: 220px;
+    max-width: 320px;
+    margin: 0;
+    padding: 4px;
+    list-style: none;
+  }
+  .list li {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 4px 6px;
+    border-radius: var(--gp-r-sm);
+    font-size: var(--text-meta);
+    cursor: pointer;
+    color: rgb(var(--c-text));
+  }
+  .list li:hover,
+  .list li.active {
+    background: rgb(var(--c-surface-hover) / 0.8);
+  }
+  .list li.active {
+    outline: 1px solid rgb(var(--c-accent));
+  }
+  .label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .detail {
+    flex: none;
+    color: rgb(var(--c-text-muted));
+  }
 </style>

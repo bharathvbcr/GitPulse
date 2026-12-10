@@ -28,8 +28,7 @@ const NOT_LIVE = ["exited", "cancelled", "failed", "unresolved", "starting", "ru
 
 /** The store's own predicate, restated as the oracle to test against. */
 const storeHoldsRepository = (state: string, expiresAtSeconds: number, nowMs: number) =>
-  ["starting", "running", "unresolved"].includes(state) ||
-  (state === "prepared" && expiresAtSeconds * 1000 > nowMs);
+  ["starting", "running", "unresolved"].includes(state) || (state === "prepared" && expiresAtSeconds * 1000 > nowMs);
 
 describe("prepared-attempt expiry under hostile and boundary clocks", () => {
   it("never calls a live attempt expired, nor a dead one live", () => {

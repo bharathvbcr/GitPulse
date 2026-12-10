@@ -178,15 +178,15 @@
     }
     const pruned = pruneHostedTerminalsLru(candidates, hostedOrder, activeTabId, open, pinned);
     hostedOrder = pruned.order;
-    const same =
-      pruned.hosted.size === hostedIds.size && [...pruned.hosted].every((id) => hostedIds.has(id));
-    if (!same) untrack(() => { hostedIds = pruned.hosted; });
+    const same = pruned.hosted.size === hostedIds.size && [...pruned.hosted].every((id) => hostedIds.has(id));
+    if (!same)
+      untrack(() => {
+        hostedIds = pruned.hosted;
+      });
   });
 
   const hostedTabs = $derived(
-    $repoStore.openTabs.filter(
-      (tab) => hostedIds.has(tab.id) || (open && tab.id === $repoStore.activeTabId),
-    ),
+    $repoStore.openTabs.filter((tab) => hostedIds.has(tab.id) || (open && tab.id === $repoStore.activeTabId)),
   );
 
   /**
@@ -273,7 +273,10 @@
       const active = document.activeElement;
       if (isOpen) {
         returnFocusTo =
-          active instanceof HTMLElement && active !== document.body && !host?.contains(active) && !active.closest(DOCK_TRIGGER)
+          active instanceof HTMLElement &&
+          active !== document.body &&
+          !host?.contains(active) &&
+          !active.closest(DOCK_TRIGGER)
             ? active
             : null;
         return;
@@ -433,9 +436,7 @@
   // The stored height is a request; what renders also respects the room the
   // window actually has, so a dock sized on a large display cannot swallow
   // the view when the same preference is restored on a small one.
-  let heightCeiling = $derived(
-    fitTerminalDockHeight(TERMINAL_DOCK_MAX_HEIGHT, containerHeight, expanded ? 0 : 160),
-  );
+  let heightCeiling = $derived(fitTerminalDockHeight(TERMINAL_DOCK_MAX_HEIGHT, containerHeight, expanded ? 0 : 160));
   let height = $derived(
     expanded
       ? fitTerminalDockHeight(TERMINAL_DOCK_MAX_HEIGHT, containerHeight, 0)
@@ -446,9 +447,7 @@
 
   // What the box is given: the same height as CSS, resolved against the column in
   // the layout pass, so a window resize moves its height with its width (one fit).
-  let cssHeight = $derived(
-    renderedTerminalDockCssHeight(expanded, dragHeight, $interfaceStore.terminalDockHeight),
-  );
+  let cssHeight = $derived(renderedTerminalDockCssHeight(expanded, dragHeight, $interfaceStore.terminalDockHeight));
 
   /*
    * A double-click on the page above the dock, or on the page tab bar, hides
@@ -535,96 +534,101 @@
     bind:this={host}
     use:popover={dockDismissOptions}
     class="flex flex-col {overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}"
-    class:h-full={!overlay && $interfaceStore.terminalDockPosition === 'right'}
-    class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === 'right'}
+    class:h-full={!overlay && $interfaceStore.terminalDockPosition === "right"}
+    class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === "right"}
     class:hidden={!open && !leaving}
-    style="{!overlay && $interfaceStore.terminalDockPosition === 'right' ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    style="{!overlay && $interfaceStore.terminalDockPosition === 'right'
+      ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}`
+      : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
     data-waylode-moddable="true"
     data-waylode-region="terminal-dock"
     data-terminal-dock
     data-dock-mode={overlay ? "overlay" : "docked"}
     data-dock-position={overlay ? "overlay" : $interfaceStore.terminalDockPosition}
   >
-  <div
-    bind:this={sheet}
-    class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay ? 'shadow-float' : ''}"
-    style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}
-    data-dock-sheet
-    data-phase={phase}
-  >
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: the WAI-ARIA window-splitter pattern, the same one the
+    <div
+      bind:this={sheet}
+      class="gp-dock-motion flex flex-col flex-1 min-h-0 overflow-hidden rounded-t-lg bg-surfaceHover {overlay
+        ? 'shadow-float'
+        : ''}"
+      style:--gp-dock-from={slideFrom === null ? undefined : `${slideFrom}px`}
+      data-dock-sheet
+      data-phase={phase}
+    >
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <!-- Justified: the WAI-ARIA window-splitter pattern, the same one the
          sidebar's resize handle uses — a focusable `separator` carrying
          aria-valuenow/min/max, which the spec defines as interactive
          precisely because it is focusable. The rule treats every `separator`
          as non-interactive. -->
-    <div
-      role="separator"
-      aria-orientation="horizontal"
-      aria-label="Resize the dock"
-      aria-valuenow={height}
-      aria-valuemin={TERMINAL_DOCK_MIN_HEIGHT}
-      aria-valuemax={heightCeiling}
-      title="Drag to resize · ↑/↓ to nudge"
-      tabindex="0"
-      onpointerdown={startDrag}
-      onkeydown={handleSeparatorKey}
-      class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
-        ? 'bg-accent/50'
-        : ''}"
-    ></div>
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize the dock"
+        aria-valuenow={height}
+        aria-valuemin={TERMINAL_DOCK_MIN_HEIGHT}
+        aria-valuemax={heightCeiling}
+        title="Drag to resize · ↑/↓ to nudge"
+        tabindex="0"
+        onpointerdown={startDrag}
+        onkeydown={handleSeparatorKey}
+        class="h-1.5 shrink-0 cursor-row-resize hover:bg-accent/40 focus-visible:bg-accent/50 focus-visible:outline-hidden transition-colors {dragging
+          ? 'bg-accent/50'
+          : ''}"
+      ></div>
 
-    {#if hostedTabs.length === 0}
-    <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
-      <PanelBottom size={12} class="text-accent shrink-0" />
-      <span class="text-meta font-medium text-textPrimary">Dock</span>
-      <div class="flex-1"></div>
-      <button
-        type="button"
-        onclick={onClose}
-        class="gp-icon-btn" data-size="sm"
-        title="Hide the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)}) — sessions keep running"
-        aria-label="Hide the dock"
-      >
-        <ChevronDown size={13} />
-      </button>
-    </div>
-    {/if}
-
-    <div class="flex-1 min-h-0 relative">
-      {#each hostedTabs as tab (tab.id)}
-        <!-- Absolute so a hidden sibling keeps its box: a panel laid out at
-             zero height would reflow its xterm to a 1-row grid. -->
-        <div
-          class="absolute inset-0 flex flex-col"
-          class:hidden={tab.id !== $repoStore.activeTabId}
-          data-terminal-host={tab.id}
-        >
-          <LazyView
-            {load}
-            name="the terminal"
-            props={{
-              repoPath: tab.path,
-              visible: open && tab.id === $repoStore.activeTabId,
-              dockDragging: dragging,
-              onClose,
-              expanded,
-              onToggleExpanded: () => (expanded = !expanded),
-              dockMode: overlay ? "overlay" : "docked",
-              onToggleDockMode: () => panelModes.toggle("dock"),
-              onGoToSession: goToSession,
-              onOpenInCodeView: openInCodeView,
-              onOpenExternalInCodeView: openExternalInCodeView,
-              onOpenExplorerPage: openExplorerPage,
-              onCreateAgentWorktree: (targetPath: string, newBranch: string) =>
-                addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch),
-              checkouts: $repoStore.openTabs,
-            }}
-          />
+      {#if hostedTabs.length === 0}
+        <div class="h-7 shrink-0 px-2.5 flex items-center gap-2 select-none">
+          <PanelBottom size={12} class="text-accent shrink-0" />
+          <span class="text-meta font-medium text-textPrimary">Dock</span>
+          <div class="flex-1"></div>
+          <button
+            type="button"
+            onclick={onClose}
+            class="gp-icon-btn"
+            data-size="sm"
+            title="Hide the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)}) — sessions keep running"
+            aria-label="Hide the dock"
+          >
+            <ChevronDown size={13} />
+          </button>
         </div>
-      {/each}
+      {/if}
+
+      <div class="flex-1 min-h-0 relative">
+        {#each hostedTabs as tab (tab.id)}
+          <!-- Absolute so a hidden sibling keeps its box: a panel laid out at
+             zero height would reflow its xterm to a 1-row grid. -->
+          <div
+            class="absolute inset-0 flex flex-col"
+            class:hidden={tab.id !== $repoStore.activeTabId}
+            data-terminal-host={tab.id}
+          >
+            <LazyView
+              {load}
+              name="the terminal"
+              props={{
+                repoPath: tab.path,
+                visible: open && tab.id === $repoStore.activeTabId,
+                dockDragging: dragging,
+                onClose,
+                expanded,
+                onToggleExpanded: () => (expanded = !expanded),
+                dockMode: overlay ? "overlay" : "docked",
+                onToggleDockMode: () => panelModes.toggle("dock"),
+                onGoToSession: goToSession,
+                onOpenInCodeView: openInCodeView,
+                onOpenExternalInCodeView: openExternalInCodeView,
+                onOpenExplorerPage: openExplorerPage,
+                onCreateAgentWorktree: (targetPath: string, newBranch: string) =>
+                  addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch),
+                checkouts: $repoStore.openTabs,
+              }}
+            />
+          </div>
+        {/each}
+      </div>
     </div>
-  </div>
   </div>
 {/if}

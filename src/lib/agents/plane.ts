@@ -118,11 +118,7 @@ const FILTER_ATTENTION = new Set<AttentionReason>([
 ]);
 
 /** Informational notification reasons separated from blocking action asks. */
-export const NOTIFICATION_REASONS = new Set<AttentionReason>([
-  "idle-waiting",
-  "finished",
-  "notice",
-]);
+export const NOTIFICATION_REASONS = new Set<AttentionReason>(["idle-waiting", "finished", "notice"]);
 
 const REASON_LABEL: Record<AttentionReason, string> = {
   "needs-you": "Needs you",
@@ -219,7 +215,8 @@ export interface PlaneTask {
   repoPath: string;
   cwd: string;
   provider: string;
-  tone: "needs-you" | "error" | "signalled" | "finished" | "problem" | "starting" | "active" | "quiet" | "adopted" | null;
+  tone:
+    "needs-you" | "error" | "signalled" | "finished" | "problem" | "starting" | "active" | "quiet" | "adopted" | null;
   disconnected: boolean;
   unstarted: boolean;
   pendingCount: number;
@@ -436,7 +433,10 @@ const EXITED_DETAIL = "A process this window started. It has exited.";
 export const UNREAD_REASONS = new Set<AttentionReason>(["unscanned", "unprobed", "unmeasured"]);
 
 function clean(value: string, max = MAX_TEXT): string {
-  const text = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  const text = value
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (text.length <= max) return text;
   return `${text.slice(0, max - 1)}…`;
 }
@@ -485,7 +485,7 @@ export function liveAgentCount(
   let count = 0;
   for (const record of records) {
     if (!LIVE_STATUS.has(record.status)) continue;
-    const cwd = record.sessionId ? directories.get(record.sessionId) ?? null : null;
+    const cwd = record.sessionId ? (directories.get(record.sessionId) ?? null) : null;
     if (!terminalInScope({ label: record.label, repoPath: record.repoPath, cwd })) continue;
     if (record.key) {
       if (seen.has(record.key)) continue;
@@ -527,9 +527,7 @@ function rowAttentionLabel(reasons: readonly AttentionReason[], draft: Draft): s
   if (reasons.length === 0) return "";
   const [first, ...rest] = reasons;
   const label =
-    TERMINAL_EVENT_REASONS.has(first) &&
-    first === draft.terminalPrimaryReason &&
-    draft.attentionLabel
+    TERMINAL_EVENT_REASONS.has(first) && first === draft.terminalPrimaryReason && draft.attentionLabel
       ? draft.attentionLabel
       : REASON_LABEL[first];
   return rest.length === 0 ? label : `${label} · +${rest.length}`;
@@ -593,7 +591,11 @@ function collisionPaths(snapshot: InsightsSnapshot, paths: PathIdentityOptions):
   return found;
 }
 
-function checkoutReasons(item: WorktreeSummary, collisions: Set<string> | null, paths: PathIdentityOptions): Set<AttentionReason> {
+function checkoutReasons(
+  item: WorktreeSummary,
+  collisions: Set<string> | null,
+  paths: PathIdentityOptions,
+): Set<AttentionReason> {
   const reasons = new Set<AttentionReason>();
   if (collisions === null) reasons.add("unscanned");
   else if (collisions.has(keyOf(item.path, paths))) reasons.add("collision");
@@ -718,7 +720,12 @@ function attach(draft: Draft, terminal: PlaneTerminal): void {
   else if (title && !draft.session) draft.session = title;
 }
 
-function fromCheckout(family: Family, item: WorktreeSummary, collisions: Set<string> | null, paths: PathIdentityOptions): Draft {
+function fromCheckout(
+  family: Family,
+  item: WorktreeSummary,
+  collisions: Set<string> | null,
+  paths: PathIdentityOptions,
+): Draft {
   const kind = clean(item.agent_kind, 40);
   return {
     repoPath: family.repoPath,
@@ -758,7 +765,12 @@ function fromCheckout(family: Family, item: WorktreeSummary, collisions: Set<str
   };
 }
 
-function fromTerminal(terminal: PlaneTerminal, cwd: string | null, places: ReadonlyMap<string, Place>, paths: PathIdentityOptions): Draft {
+function fromTerminal(
+  terminal: PlaneTerminal,
+  cwd: string | null,
+  places: ReadonlyMap<string, Place>,
+  paths: PathIdentityOptions,
+): Draft {
   // Kind, checkout and repository come from where the process is. The tab
   // it was opened from speaks only when that directory is unknown.
   const where = cwd ?? terminal.repoPath;
@@ -835,8 +847,8 @@ function foldTask(draft: Draft, task: PlaneTask): void {
 }
 
 function fromTask(task: PlaneTask, places: ReadonlyMap<string, Place>, paths: PathIdentityOptions): Draft {
-  const family = nearestContaining(places, task.repoPath, paths)?.family
-    ?? nearestContaining(places, task.cwd, paths)?.family;
+  const family =
+    nearestContaining(places, task.repoPath, paths)?.family ?? nearestContaining(places, task.cwd, paths)?.family;
   const repoPath = family?.repoPath || task.repoPath;
   const kind = clean(task.provider, 40);
   return {
@@ -880,15 +892,23 @@ function completeRead(snapshot: InsightsSnapshot): boolean {
   return snapshot.agents.ok && !snapshot.agents.truncated && !snapshot.worktrees.truncated;
 }
 
-const EMPTY_ROLLUP: AgentRollup = Object.freeze({ descendants: 0, live: 0, attention: [] as AttentionReason[], unobserved: 0, subagents: 0 });
+const EMPTY_ROLLUP: AgentRollup = Object.freeze({
+  descendants: 0,
+  live: 0,
+  attention: [] as AttentionReason[],
+  unobserved: 0,
+  subagents: 0,
+});
 
 /** Most urgent first, then by repository, kind and name: the order rows and a row's children are shown in. */
 function compareRows(a: AgentRow, b: AgentRow): number {
-  return urgentRank(a.attention) - urgentRank(b.attention)
-    || a.repoLabel.localeCompare(b.repoLabel)
-    || a.kind.localeCompare(b.kind)
-    || a.session.localeCompare(b.session)
-    || a.id.localeCompare(b.id);
+  return (
+    urgentRank(a.attention) - urgentRank(b.attention) ||
+    a.repoLabel.localeCompare(b.repoLabel) ||
+    a.kind.localeCompare(b.kind) ||
+    a.session.localeCompare(b.session) ||
+    a.id.localeCompare(b.id)
+  );
 }
 
 /** An agent process the process table showed, as the insights facet reports it. */
@@ -1104,9 +1124,10 @@ function settleRollups(row: AgentRow): AgentRollup {
     for (const reason of child.attention) if (asks(reason)) reasons.add(reason);
     for (const reason of below.attention) reasons.add(reason);
   }
-  row.rollup = descendants === 0 && subagents === 0
-    ? EMPTY_ROLLUP
-    : { descendants, live, attention: orderReasons(reasons), unobserved, subagents };
+  row.rollup =
+    descendants === 0 && subagents === 0
+      ? EMPTY_ROLLUP
+      : { descendants, live, attention: orderReasons(reasons), unobserved, subagents };
   return row.rollup;
 }
 
@@ -1144,9 +1165,10 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
         repoPath: probe.path,
         label,
         kind: "skipped",
-        reason: probe.skipReason === "cap"
-          ? `Not read: the sweep stops at ${MAX_AGENT_REPOS} repositories.`
-          : "Not read: the sweep ran out of time.",
+        reason:
+          probe.skipReason === "cap"
+            ? `Not read: the sweep stops at ${MAX_AGENT_REPOS} repositories.`
+            : "Not read: the sweep ran out of time.",
       });
       continue;
     }
@@ -1394,7 +1416,7 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
   // a smaller number than the checkout beside it. An attempt whose repository
   // was not resolved is a repository of its own.
   const groups = new Map<string, { size: number; disk: number | null; floor: boolean }>();
-  const groupKeys = drafts.map((draft, index) => draft.repoPath ? keyOf(draft.repoPath, paths) : `\u0000${index}`);
+  const groupKeys = drafts.map((draft, index) => (draft.repoPath ? keyOf(draft.repoPath, paths) : `\u0000${index}`));
   drafts.forEach((draft, index) => {
     const group = groups.get(groupKeys[index]) ?? { size: 0, disk: null, floor: false };
     group.size += 1;
@@ -1420,7 +1442,9 @@ export function projectAgentPlane(input: PlaneInput): AgentPlane {
     else if (wantsAttention(attention)) unread += 1;
     if (attention.some((reason) => NOTIFICATION_REASONS.has(reason))) notifications += 1;
     const id = uniqueRowId(
-      [keyOf(draft.repoPath, paths), keyOf(draft.worktreePath, paths), draft.liveKey ?? "", draft.taskRunId ?? ""].join("|"),
+      [keyOf(draft.repoPath, paths), keyOf(draft.worktreePath, paths), draft.liveKey ?? "", draft.taskRunId ?? ""].join(
+        "|",
+      ),
       used,
     );
     used.add(id);
@@ -1663,9 +1687,11 @@ export function scopeToRepository(
 ): AgentRow[] {
   const key = scope ? identityKey(scope, paths) : null;
   if (!key) return [...rows];
-  return rows.filter((row) =>
-    (row.repoPath !== "" && identityKey(row.repoPath, paths) === key) ||
-    (row.checkoutPath !== null && identityKey(row.checkoutPath, paths) === key));
+  return rows.filter(
+    (row) =>
+      (row.repoPath !== "" && identityKey(row.repoPath, paths) === key) ||
+      (row.checkoutPath !== null && identityKey(row.checkoutPath, paths) === key),
+  );
 }
 
 /** `1 agent checkout`, `2 agent checkouts` — the app's one pluralizer, re-exported for the view. */
@@ -1682,9 +1708,11 @@ export function planeHeadline(plane: AgentPlane, visible: number): string {
     plural(plane.live, "live terminal", "live terminals"),
   ];
   if (plane.tasksWatched) {
-    parts.push(plane.taskAttempts === null
-      ? "task runs not read"
-      : `${plane.tasksFloor ? "at least " : ""}${plural(plane.taskAttempts, "task run", "task runs")}`);
+    parts.push(
+      plane.taskAttempts === null
+        ? "task runs not read"
+        : `${plane.tasksFloor ? "at least " : ""}${plural(plane.taskAttempts, "task run", "task runs")}`,
+    );
   }
   if (plane.childSessions > 0) parts.push(plural(plane.childSessions, "child session", "child sessions"));
   parts.push(`${plane.attention.needing} need attention`);

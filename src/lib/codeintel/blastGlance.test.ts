@@ -60,8 +60,7 @@ const QUALIFIERS: Array<{ name: string; apply: (r: ComposedBlastRadius) => void 
 /** Words that tell the reader the number is not exact. Case is presentational. */
 const HEDGES = ["at least", "up to", "roughly", "interrupted", "incomplete", "couldn't"];
 
-const hedged = (headline: string) =>
-  HEDGES.some((h) => headline.toLowerCase().includes(h));
+const hedged = (headline: string) => HEDGES.some((h) => headline.toLowerCase().includes(h));
 
 describe("blastGlance honesty invariant", () => {
   it("a clean answer reads as a plain count with no hedge", () => {
@@ -234,14 +233,7 @@ describe("blastGlance robustness", () => {
   });
 
   it("gives every confidence a one-word label", () => {
-    const all: BlastConfidence[] = [
-      "unavailable",
-      "partial",
-      "floor",
-      "ceiling",
-      "approximate",
-      "exact",
-    ];
+    const all: BlastConfidence[] = ["unavailable", "partial", "floor", "ceiling", "approximate", "exact"];
     for (const c of all) expect(confidenceLabel(c)).toBeTruthy();
   });
 });

@@ -41,42 +41,41 @@ describe("buildFileTree + flattenFileTree stress: 100k synthetic paths", () => {
     return paths;
   }
 
-  it("builds, flattens, and stays deterministic under generous bounds", () => {
-    const corpus = syntheticCorpus();
-    expect(corpus).toHaveLength(100_000);
+  it(
+    "builds, flattens, and stays deterministic under generous bounds",
+    () => {
+      const corpus = syntheticCorpus();
+      expect(corpus).toHaveLength(100_000);
 
-    const buildStartedAt = performance.now();
-    const tree = buildFileTree(corpus);
-    const buildMs = performance.now() - buildStartedAt;
+      const buildStartedAt = performance.now();
+      const tree = buildFileTree(corpus);
+      const buildMs = performance.now() - buildStartedAt;
 
-    // Exact totals: 2220 dirs, 100k files.
-    const totals = countTree(tree);
-    expect(totals).toEqual({ dirs: 2220, files: 100_000 });
+      // Exact totals: 2220 dirs, 100k files.
+      const totals = countTree(tree);
+      expect(totals).toEqual({ dirs: 2220, files: 100_000 });
 
-    const flattenStartedAt = performance.now();
-    const rows = flattenFileTree(tree, () => false);
-    const flattenMs = performance.now() - flattenStartedAt;
+      const flattenStartedAt = performance.now();
+      const rows = flattenFileTree(tree, () => false);
+      const flattenMs = performance.now() - flattenStartedAt;
 
-    expectWithinBudget(buildMs, 1000, "buildFileTree over 10k paths");
-    expectWithinBudget(flattenMs, 1000, "flattenTree over 10k paths");
-    expect(rows).toHaveLength(totals.dirs + totals.files);
+      expectWithinBudget(buildMs, 1000, "buildFileTree over 10k paths");
+      expectWithinBudget(flattenMs, 1000, "flattenTree over 10k paths");
+      expect(rows).toHaveLength(totals.dirs + totals.files);
 
-    // Memory sanity: every row key is distinct despite the prefix scheme.
-    const keys = rows.map((r) => r.key);
-    expect(new Set(keys).size).toBe(rows.length);
+      // Memory sanity: every row key is distinct despite the prefix scheme.
+      const keys = rows.map((r) => r.key);
+      expect(new Set(keys).size).toBe(rows.length);
 
-    // Determinism: a second full pipeline run deep-equals the first.
-    const secondRows = flattenFileTree(buildFileTree(corpus), () => false);
-    expect(JSON.stringify(secondRows)).toBe(JSON.stringify(rows));
-  }, STRESS_TIMEOUT_MS);
+      // Determinism: a second full pipeline run deep-equals the first.
+      const secondRows = flattenFileTree(buildFileTree(corpus), () => false);
+      expect(JSON.stringify(secondRows)).toBe(JSON.stringify(rows));
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("keeps unicode and spaced names sorted via the shared collator", () => {
-    const tree = buildFileTree([
-      "日本語リソース/README.md",
-      "données/notes.txt",
-      "zeta/a.ts",
-      "alpha b/c.ts",
-    ]);
+    const tree = buildFileTree(["日本語リソース/README.md", "données/notes.txt", "zeta/a.ts", "alpha b/c.ts"]);
     const topNames = tree.dirs.map((d) => d.name);
     expect(new Set(topNames).size).toBe(topNames.length);
     expect(topNames).toContain("alpha b");
@@ -87,26 +86,27 @@ describe("buildFileTree + flattenFileTree stress: 100k synthetic paths", () => {
 });
 
 describe("buildFileTree stress: adversarial shapes", () => {
-  it("survives 10k paths sharing one 200-segment-deep chain under bound", () => {
-    const spine = Array.from({ length: 200 }, (_, k) => `d${String(k).padStart(3, "0")}`);
-    const paths = Array.from(
-      { length: 10_000 },
-      (_, i) => `${[...spine, `f${i}`].join("/")}`
-    );
+  it(
+    "survives 10k paths sharing one 200-segment-deep chain under bound",
+    () => {
+      const spine = Array.from({ length: 200 }, (_, k) => `d${String(k).padStart(3, "0")}`);
+      const paths = Array.from({ length: 10_000 }, (_, i) => `${[...spine, `f${i}`].join("/")}`);
 
-    const startedAt = performance.now();
-    const tree = buildFileTree(paths);
-    const rows = flattenFileTree(tree, () => false);
-    const elapsedMs = performance.now() - startedAt;
+      const startedAt = performance.now();
+      const tree = buildFileTree(paths);
+      const rows = flattenFileTree(tree, () => false);
+      const elapsedMs = performance.now() - startedAt;
 
-    expectWithinBudget(elapsedMs, 1000, "10k paths on one 200-segment chain");
-    // One chain: 200 dir headers + 10k file rows.
-    expect(countTree(tree)).toEqual({ dirs: 200, files: 10_000 });
-    expect(rows).toHaveLength(200 + 10_000);
-    const deepest = rows.filter((r) => r.kind === "dir" && r.depth === 199);
-    expect(deepest).toHaveLength(1);
-    expect(deepest[0].kind === "dir" && deepest[0].path).toBe(spine.join("/"));
-  }, STRESS_TIMEOUT_MS);
+      expectWithinBudget(elapsedMs, 1000, "10k paths on one 200-segment chain");
+      // One chain: 200 dir headers + 10k file rows.
+      expect(countTree(tree)).toEqual({ dirs: 200, files: 10_000 });
+      expect(rows).toHaveLength(200 + 10_000);
+      const deepest = rows.filter((r) => r.kind === "dir" && r.depth === 199);
+      expect(deepest).toHaveLength(1);
+      expect(deepest[0].kind === "dir" && deepest[0].path).toBe(spine.join("/"));
+    },
+    STRESS_TIMEOUT_MS,
+  );
 
   it("collapses duplicate-heavy input (same 100 paths x1000) to the unique-only tree", () => {
     const unique = Array.from({ length: 100 }, (_, i) => `mod${i % 10}/pkg${i}/file${i}.ts`);

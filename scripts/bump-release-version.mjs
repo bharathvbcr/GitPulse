@@ -177,7 +177,10 @@ export function promoteChangelog(markdown, version, date) {
       break;
     }
   }
-  const body = lines.slice(unreleasedIndex + 1, nextHeading).join("\n").trim();
+  const body = lines
+    .slice(unreleasedIndex + 1, nextHeading)
+    .join("\n")
+    .trim();
   if (!body) {
     throw new Error("CHANGELOG.md ## [Unreleased] section is empty; nothing to promote");
   }
@@ -403,10 +406,16 @@ export function bumpReleaseVersion(options) {
     const file = path.join(root, relPath);
     if (!existsSync(file)) continue;
     const raw = readFileSync(file, "utf8");
-    const parsed = /** @type {{ version?: unknown, metadata?: { version?: unknown }, plugins?: unknown }} */ (JSON.parse(raw));
+    const parsed = /** @type {{ version?: unknown, metadata?: { version?: unknown }, plugins?: unknown }} */ (
+      JSON.parse(raw)
+    );
     const hasTop = typeof parsed.version === "string";
-    const hasMeta = Boolean(parsed.metadata && typeof parsed.metadata === "object" && typeof parsed.metadata.version === "string");
-    const hasPlugin = Array.isArray(parsed.plugins) && parsed.plugins.some((p) => p && typeof p === "object" && typeof p.version === "string");
+    const hasMeta = Boolean(
+      parsed.metadata && typeof parsed.metadata === "object" && typeof parsed.metadata.version === "string",
+    );
+    const hasPlugin =
+      Array.isArray(parsed.plugins) &&
+      parsed.plugins.some((p) => p && typeof p === "object" && typeof p.version === "string");
     if (!hasTop && !hasMeta && !hasPlugin) continue;
     plan(file, (src) =>
       rewriteJson(src, (doc) => {
@@ -514,7 +523,8 @@ export function parseArgs(argv) {
 export function usage() {
   return formatUsage({
     name: "bump-release-version",
-    summary: "Bump every app, crate, lockfile, and plugin manifest to one release version and toggle beta/stable MSI & bundle targets.",
+    summary:
+      "Bump every app, crate, lockfile, and plugin manifest to one release version and toggle beta/stable MSI & bundle targets.",
     flags: [
       { flag: "<version>", description: "target version: X.Y.Z or X.Y.Z-beta.N (leading v accepted)" },
       { flag: "--dry-run", description: "compute and report planned edits without modifying files" },
@@ -524,7 +534,8 @@ export function usage() {
       { flag: "--json", description: "print machine-readable JSON result" },
       { flag: "--help, -h", description: "print this message and exit 0" },
     ],
-    exits: "0 bumped (or dry-run valid) · 1 invalid version or post-check violation · 2 bad arguments or internal error",
+    exits:
+      "0 bumped (or dry-run valid) · 1 invalid version or post-check violation · 2 bad arguments or internal error",
   });
 }
 

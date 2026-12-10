@@ -5,17 +5,59 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(
 const answer = (value: unknown) => invoke.mockResolvedValue(JSON.stringify(value));
 const sent = () => invoke.mock.calls.map(([, args]) => JSON.parse((args as { input: string }).input));
 
-import { MAX_VERDICT_BATCH, MAX_VERDICT_READS, getBoardVerdicts, getVerdicts, sameVerdicts, type CardVerdict } from "./verification";
+import {
+  MAX_VERDICT_BATCH,
+  MAX_VERDICT_READS,
+  getBoardVerdicts,
+  getVerdicts,
+  sameVerdicts,
+  type CardVerdict,
+} from "./verification";
 
 describe("sameVerdicts", () => {
   const v = (state: CardVerdict["state"], stale = false): CardVerdict => ({ state, stale });
   it("matches reads that say the same about every card, and nothing else", () => {
-    const shown = new Map([["a", v("passed")], ["b", v("failed")]]);
-    expect(sameVerdicts(shown, new Map([["b", v("failed")], ["a", v("passed")]]))).toBe(true);
-    expect(sameVerdicts(shown, new Map([["a", v("passed", true)], ["b", v("failed")]]))).toBe(false);
-    expect(sameVerdicts(shown, new Map([["a", v("passed")], ["b", v("degraded")]]))).toBe(false);
+    const shown = new Map([
+      ["a", v("passed")],
+      ["b", v("failed")],
+    ]);
+    expect(
+      sameVerdicts(
+        shown,
+        new Map([
+          ["b", v("failed")],
+          ["a", v("passed")],
+        ]),
+      ),
+    ).toBe(true);
+    expect(
+      sameVerdicts(
+        shown,
+        new Map([
+          ["a", v("passed", true)],
+          ["b", v("failed")],
+        ]),
+      ),
+    ).toBe(false);
+    expect(
+      sameVerdicts(
+        shown,
+        new Map([
+          ["a", v("passed")],
+          ["b", v("degraded")],
+        ]),
+      ),
+    ).toBe(false);
     expect(sameVerdicts(shown, new Map([["a", v("passed")]]))).toBe(false);
-    expect(sameVerdicts(shown, new Map([["a", v("passed")], ["c", v("failed")]]))).toBe(false);
+    expect(
+      sameVerdicts(
+        shown,
+        new Map([
+          ["a", v("passed")],
+          ["c", v("failed")],
+        ]),
+      ),
+    ).toBe(false);
   });
 });
 
@@ -23,12 +65,18 @@ beforeEach(() => invoke.mockReset());
 
 describe("getVerdicts", () => {
   it("reads every card in one request, deduplicated, and names only verified cards", async () => {
-    answer({ ok: true, items: { a: { ok: true, state: "failed", stale: false }, b: { ok: true, state: "passed", stale: true } } });
+    answer({
+      ok: true,
+      items: { a: { ok: true, state: "failed", stale: false }, b: { ok: true, state: "passed", stale: true } },
+    });
     const out = await getVerdicts(["a", "b", "c", "a"]);
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(invoke.mock.calls[0][1]).toMatchObject({ method: "verifications.board" });
     expect(sent()).toEqual([{ ids: ["a", "b", "c"] }]);
-    expect([...out]).toEqual([["a", { state: "failed", stale: false }], ["b", { state: "passed", stale: true }]]);
+    expect([...out]).toEqual([
+      ["a", { state: "failed", stale: false }],
+      ["b", { state: "passed", stale: true }],
+    ]);
   });
 
   it("makes no request for an empty board", async () => {
@@ -38,7 +86,10 @@ describe("getVerdicts", () => {
 
   it("fails loudly when the read fails, rather than answering none", async () => {
     invoke.mockRejectedValueOnce({ code: "store_error", message: "store unavailable" });
-    const outcome = await getVerdicts(["a"]).then(() => "resolved", (error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`);
+    const outcome = await getVerdicts(["a"]).then(
+      () => "resolved",
+      (error: unknown) => `rejected: ${error instanceof Error ? error.message : String(error)}`,
+    );
     expect(outcome).toContain("rejected");
     expect(outcome).toContain("store unavailable");
   });
@@ -60,8 +111,13 @@ describe("getVerdicts", () => {
 describe("getBoardVerdicts", () => {
   it("splits a board larger than one read into reads the host accepts, one after another", async () => {
     invoke.mockImplementation(async (_cmd: string, args?: { input: string }) => {
-      const { ids } = JSON.parse(args?.input ?? "{\"ids\":[]}") as { ids: string[] };
-      return JSON.stringify({ ok: true, items: Object.fromEntries(ids.filter((id) => id.endsWith("7")).map((id) => [id, { ok: true, state: "passed", stale: false }])) });
+      const { ids } = JSON.parse(args?.input ?? '{"ids":[]}') as { ids: string[] };
+      return JSON.stringify({
+        ok: true,
+        items: Object.fromEntries(
+          ids.filter((id) => id.endsWith("7")).map((id) => [id, { ok: true, state: "passed", stale: false }]),
+        ),
+      });
     });
     const ids = Array.from({ length: MAX_VERDICT_BATCH * 2 + 10 }, (_, n) => `i${n}`);
     const out = await getBoardVerdicts([...ids, ...ids.slice(0, 5)]);
@@ -77,12 +133,16 @@ describe("getBoardVerdicts", () => {
     invoke.mockClear();
     expect((await getBoardVerdicts([])).size).toBe(0);
     expect(invoke).not.toHaveBeenCalled();
-    await expect(getBoardVerdicts(Array.from({ length: MAX_VERDICT_BATCH * MAX_VERDICT_READS + 1 }, (_, n) => `i${n}`))).rejects.toThrow();
+    await expect(
+      getBoardVerdicts(Array.from({ length: MAX_VERDICT_BATCH * MAX_VERDICT_READS + 1 }, (_, n) => `i${n}`)),
+    ).rejects.toThrow();
     expect(invoke).not.toHaveBeenCalled();
   });
 
   it("fails the whole read when one part fails, rather than draw the rest as unverified", async () => {
-    invoke.mockResolvedValueOnce(JSON.stringify({ ok: true, items: {} })).mockRejectedValueOnce({ code: "store_error", message: "store unavailable" });
+    invoke
+      .mockResolvedValueOnce(JSON.stringify({ ok: true, items: {} }))
+      .mockRejectedValueOnce({ code: "store_error", message: "store unavailable" });
     await expect(getBoardVerdicts(Array.from({ length: MAX_VERDICT_BATCH + 1 }, (_, n) => `i${n}`))).rejects.toThrow();
   });
 });

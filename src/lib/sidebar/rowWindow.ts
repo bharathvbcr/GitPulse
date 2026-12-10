@@ -123,11 +123,7 @@ function firstOffsetAtLeast(offsets: readonly number[], value: number): number {
  * clamp round-trips through the scroll event. Every degenerate input fails
  * closed to 0.
  */
-export function clampScrollTopToOffsets(
-  scrollTop: number,
-  offsets: readonly number[],
-  viewportHeight: number
-): number {
+export function clampScrollTopToOffsets(scrollTop: number, offsets: readonly number[], viewportHeight: number): number {
   if (!Number.isFinite(scrollTop)) return 0;
   const safeScrollTop = Math.max(0, scrollTop);
   const total = totalRowHeight(offsets);
@@ -156,7 +152,7 @@ export function windowFromOffsets(
   scrollTop: number,
   viewportHeight: number,
   offsets: readonly number[],
-  overscan: number
+  overscan: number,
 ): RowWindow {
   const total = rowCount(offsets);
   if (total <= 0) return { start: 0, end: 0 };
@@ -166,11 +162,7 @@ export function windowFromOffsets(
   }
   const safeScrollTop = Math.max(0, scrollTop);
   const scan =
-    overscan === Number.POSITIVE_INFINITY
-      ? total
-      : Number.isFinite(overscan)
-        ? Math.max(0, Math.floor(overscan))
-        : 0;
+    overscan === Number.POSITIVE_INFINITY ? total : Number.isFinite(overscan) ? Math.max(0, Math.floor(overscan)) : 0;
 
   // First row whose BOTTOM is past the scroll top, i.e. the first row with
   // any pixel on screen. Zero-height rows plateau the prefix array and are
@@ -180,9 +172,7 @@ export function windowFromOffsets(
   const hasViewport = Number.isFinite(viewportHeight) && viewportHeight > 0;
   // First row starting at or after the viewport bottom: one past the last
   // row with a pixel on screen.
-  const lastVisibleExclusive = hasViewport
-    ? firstOffsetAtLeast(offsets, safeScrollTop + viewportHeight)
-    : firstVisible;
+  const lastVisibleExclusive = hasViewport ? firstOffsetAtLeast(offsets, safeScrollTop + viewportHeight) : firstVisible;
 
   const start = Math.max(0, Math.min(firstVisible - scan, total));
   const end = Math.max(start, Math.min(total, lastVisibleExclusive + scan));
@@ -216,7 +206,7 @@ export function scrollOffsetToReveal(
   index: number,
   scrollTop: number,
   viewportHeight: number,
-  inset = 0
+  inset = 0,
 ): number | null {
   if (!Number.isInteger(index) || index < 0 || index >= rowCount(offsets)) return null;
   if (!Number.isFinite(scrollTop) || !Number.isFinite(viewportHeight) || viewportHeight <= 0) {
@@ -239,11 +229,7 @@ export function scrollOffsetToReveal(
  * Clamped into the scrollable range so locating the first or last row does
  * not ask the browser for an offset it will silently refuse.
  */
-export function scrollOffsetToCenter(
-  offsets: readonly number[],
-  index: number,
-  viewportHeight: number
-): number {
+export function scrollOffsetToCenter(offsets: readonly number[], index: number, viewportHeight: number): number {
   const top = rowTop(offsets, index);
   const bias = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight / 3 : 0;
   return clampScrollTopToOffsets(Math.max(0, top - bias), offsets, viewportHeight);

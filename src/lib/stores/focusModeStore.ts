@@ -1,12 +1,7 @@
 import { get, writable } from "svelte/store";
 import { interfaceStore } from "./interfaceStore";
 import { repoStore } from "./repoStore";
-import {
-  createFocusPresetState,
-  enterAgentFocus,
-  exitAgentFocus,
-  type FocusPresetState,
-} from "../views/focusPreset";
+import { createFocusPresetState, enterAgentFocus, exitAgentFocus, type FocusPresetState } from "../views/focusPreset";
 import { VIEW_TABS, type ViewTab } from "../repos/persist";
 
 function createFocusModeStore() {

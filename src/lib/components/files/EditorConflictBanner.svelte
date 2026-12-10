@@ -32,11 +32,7 @@
   const rows = $derived(comparing ? conflictComparisonRows(diskText, draft) : null);
 </script>
 
-<div
-  class="shrink-0 bg-warn/15 px-3 py-2 text-xs"
-  role="alert"
-  data-testid="editor-conflict"
->
+<div class="shrink-0 bg-warn/15 px-3 py-2 text-xs" role="alert" data-testid="editor-conflict">
   <div class="flex flex-wrap items-center gap-2">
     <span class="font-semibold text-warn">{unbased ? "Version unknown" : "Changed on disk"}</span>
     <span class="min-w-0 flex-1 text-textMuted wrap-break-word">
@@ -89,7 +85,11 @@
           >
             {#if rows}
               {#each rows as row, index (index)}
-                <div>{#each onDisk ? row.ours : row.theirs as part, partIndex (partIndex)}<span class={part.kind !== "Equal" ? "bg-warn/25 rounded-sm" : ""}>{part.text}</span>{/each}</div>
+                <div
+                  >{#each onDisk ? row.ours : row.theirs as part, partIndex (partIndex)}<span
+                      class={part.kind !== "Equal" ? "bg-warn/25 rounded-sm" : ""}>{part.text}</span
+                    >{/each}</div
+                >
               {/each}
             {:else}
               {onDisk ? diskText : draft}

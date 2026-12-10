@@ -77,9 +77,16 @@ describe("profile repository mutes", () => {
   it("silence a repository named by the synced profile, spelled with or without a trailing slash", () => {
     const prefs = { focusDnd: false, allowBlockingInFocus: false, mutedRepos: [], mutedLanes: [] };
     expect(
-      routeNotification({ severity: "error", repoPath: "/work/app", prefs, profileMutedRepos: ["/other", "/work/app/"] }),
+      routeNotification({
+        severity: "error",
+        repoPath: "/work/app",
+        prefs,
+        profileMutedRepos: ["/other", "/work/app/"],
+      }),
     ).toEqual({ deliver: false, reason: "muted_repo" });
-    expect(routeNotification({ severity: "error", repoPath: "/work/app", prefs, profileMutedRepos: ["/other"] })).toEqual({
+    expect(
+      routeNotification({ severity: "error", repoPath: "/work/app", prefs, profileMutedRepos: ["/other"] }),
+    ).toEqual({
       deliver: true,
       reason: "ok",
     });

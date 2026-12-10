@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { createSplitPublisher, isPlainId, livePeerIdsByTerminal, messageSplitAgent, newPanelKey, reachableAgentsByGroup, splitPublishPayload } from "./splitPeers";
+import {
+  createSplitPublisher,
+  isPlainId,
+  livePeerIdsByTerminal,
+  messageSplitAgent,
+  newPanelKey,
+  reachableAgentsByGroup,
+  splitPublishPayload,
+} from "./splitPeers";
 import type { SplitBranch, SplitGroup, SplitNode } from "./splitTree";
 
 /** A right-leaning chain of branches over `panes`, in order. */
@@ -16,10 +24,15 @@ function group(id: string, panes: string[]): SplitGroup {
 
 describe("splitPublishPayload", () => {
   it("lists every session once and each group's panes in order", () => {
-    const payload = splitPublishPayload(
-      [group("g1", ["t1", "t2", "t3"]), group("g2", ["t4", "t5"])],
-      { t1: "term-1", t2: "term-2", t3: undefined, t4: "term-4", t5: "bad id", t6: "term-6", t7: "term-1" },
-    );
+    const payload = splitPublishPayload([group("g1", ["t1", "t2", "t3"]), group("g2", ["t4", "t5"])], {
+      t1: "term-1",
+      t2: "term-2",
+      t3: undefined,
+      t4: "term-4",
+      t5: "bad id",
+      t6: "term-6",
+      t7: "term-1",
+    });
     expect(payload.sessions).toEqual(["term-1", "term-2", "term-4", "term-6"]);
     expect(payload.groups).toEqual([{ groupId: "g1", members: ["term-1", "term-2"] }]);
   });
@@ -58,7 +71,9 @@ describe("reachableAgentsByGroup and livePeerIdsByTerminal", () => {
       { peer_id: "claude:e", liveness: "live" },
     ]);
     expect(byTerminal).toEqual({ "term-1": ["claude:a", "claude:b"], "term-2": ["codex:c"] });
-    expect(reachableAgentsByGroup([{ groupId: "g1", members: ["term-1", "term-2", "term-3"] }], byTerminal)).toEqual({ g1: 2 });
+    expect(reachableAgentsByGroup([{ groupId: "g1", members: ["term-1", "term-2", "term-3"] }], byTerminal)).toEqual({
+      g1: 2,
+    });
   });
 });
 

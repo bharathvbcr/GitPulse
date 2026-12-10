@@ -18,12 +18,7 @@ export interface TimestampFormatter {
  * subscription and one pair of functions, and adding a fourth timestamp
  * surface costs `$timestampFormat.text(ts)` rather than another branch.
  */
-export const timestampFormat: Readable<TimestampFormatter> = derived(
-  interfaceStore,
-  ($prefs) => ({
-    text: (timestampSec: number, nowSec?: number) =>
-      formatTimestamp(timestampSec, $prefs.timestampStyle, nowSec),
-    title: (timestampSec: number, nowSec?: number) =>
-      timestampTitle(timestampSec, $prefs.timestampStyle, nowSec),
-  }),
-);
+export const timestampFormat: Readable<TimestampFormatter> = derived(interfaceStore, ($prefs) => ({
+  text: (timestampSec: number, nowSec?: number) => formatTimestamp(timestampSec, $prefs.timestampStyle, nowSec),
+  title: (timestampSec: number, nowSec?: number) => timestampTitle(timestampSec, $prefs.timestampStyle, nowSec),
+}));

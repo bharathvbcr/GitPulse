@@ -5,11 +5,7 @@ import { formatError } from "../ui/formatError";
 import { isTauri } from "../platform";
 import { pageZoom } from "../ui/uiScale";
 import { reduceFileDrop } from "./fileDrop";
-import {
-  dispatchNativeMenu,
-  type NativeMenuHandlers,
-  type NativeEvent,
-} from "./nativeActions";
+import { dispatchNativeMenu, type NativeMenuHandlers, type NativeEvent } from "./nativeActions";
 import { createListenerTracker } from "../dom/listenerTracker";
 
 export async function takePendingOpen(): Promise<string | null> {
@@ -80,9 +76,7 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
     listeners.track(
       await appWindow.onDragDropEvent(async (event) => {
         if (event.payload.type === "enter") {
-          activePaths = Array.isArray(event.payload.paths)
-            ? event.payload.paths.filter((p) => p.length > 0)
-            : [];
+          activePaths = Array.isArray(event.payload.paths) ? event.payload.paths.filter((p) => p.length > 0) : [];
           void readScaleFactor().then((sf) => {
             scaleFactor = sf;
           });
@@ -101,11 +95,7 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
               : [decision.dropped];
           activePaths = [];
           if ("position" in event.payload && event.payload.position) {
-            const cssPoint = physicalToCssPoint(
-              event.payload.position,
-              scaleFactor,
-              get(pageZoom),
-            );
+            const cssPoint = physicalToCssPoint(event.payload.position, scaleFactor, get(pageZoom));
             if (terminalDropZones.dropAtCssPoint(cssPoint, droppedPaths)) {
               if (overlay) {
                 handlers.setDropActive?.(false);
@@ -118,17 +108,8 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
         }
 
         let wantOverlay = decision.overlay;
-        if (
-          sawFiles &&
-          decision.dropped === null &&
-          "position" in event.payload &&
-          event.payload.position
-        ) {
-          const cssPoint = physicalToCssPoint(
-            event.payload.position,
-            scaleFactor,
-            get(pageZoom),
-          );
+        if (sawFiles && decision.dropped === null && "position" in event.payload && event.payload.position) {
+          const cssPoint = physicalToCssPoint(event.payload.position, scaleFactor, get(pageZoom));
           if (terminalDropZones.hoverCssPoint(cssPoint, activePaths) !== null) {
             wantOverlay = false;
           }

@@ -104,8 +104,8 @@ function adopt(raw: Partial<AgentDefaultsView> | null | undefined): AgentDefault
   const launchers = (Array.isArray(raw?.launchers) ? raw.launchers : PERMISSION_LAUNCHERS).filter(
     (launcher): launcher is LauncherKind => PERMISSION_LAUNCHERS.includes(launcher as LauncherKind),
   );
-  const modes = (Array.isArray(raw?.modes) ? raw.modes : PERMISSION_MODES).filter(
-    (mode): mode is PermissionMode => PERMISSION_MODES.includes(mode as PermissionMode),
+  const modes = (Array.isArray(raw?.modes) ? raw.modes : PERMISSION_MODES).filter((mode): mode is PermissionMode =>
+    PERMISSION_MODES.includes(mode as PermissionMode),
   );
   const modelFields = adoptModelFields(raw?.model_fields);
   const effortLevels = (Array.isArray(raw?.effort_levels) ? raw.effort_levels : EFFORT_LEVELS).filter(isEffortLevel);

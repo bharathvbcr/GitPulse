@@ -154,7 +154,10 @@ export function createGestureClassifier(gapMs: number = GESTURE_GAP_MS): (event:
 }
 
 /** The last `limit` wheel samples, for the opt-in diagnostic. */
-export function createWheelLog(limit: number = WHEEL_LOG_LIMIT): { push(sample: WheelSample): void; samples(): WheelSample[] } {
+export function createWheelLog(limit: number = WHEEL_LOG_LIMIT): {
+  push(sample: WheelSample): void;
+  samples(): WheelSample[];
+} {
   const kept: WheelSample[] = [];
   return {
     push(sample) {
@@ -180,11 +183,13 @@ export interface ScrollGuardTerminal {
  */
 export function shouldLeaveBottom(deltaY: number, terminal: Pick<ScrollGuardTerminal, "buffer" | "modes">): boolean {
   const buffer = terminal.buffer.active;
-  return deltaY < 0
-    && buffer.type !== "alternate"
-    && terminal.modes.mouseTrackingMode === "none"
-    && buffer.baseY > 0
-    && !isScrolledBack(buffer);
+  return (
+    deltaY < 0 &&
+    buffer.type !== "alternate" &&
+    terminal.modes.mouseTrackingMode === "none" &&
+    buffer.baseY > 0 &&
+    !isScrolledBack(buffer)
+  );
 }
 
 export interface ScrollFeelConfig {

@@ -5,11 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  readCliSchema,
-  readVendoredSchema,
-  versionToken,
-} from "./check-vendor-schema.mjs";
+import { readCliSchema, readVendoredSchema, versionToken } from "./check-vendor-schema.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(REPO, "scripts", "check-vendor-schema.mjs");
@@ -62,8 +58,10 @@ describe("check-vendor-schema", () => {
     expect(versionToken("extract schema 102, extract schema 102", "extract schema")).toBe(102);
   });
 
-  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema prefers doctor --json and augments extract/lease from --version", () => {
-    const { bin } = makeFakeDevmap(`
+  test.skipIf(FAKE_BIN_UNSUPPORTED)(
+    "readCliSchema prefers doctor --json and augments extract/lease from --version",
+    () => {
+      const { bin } = makeFakeDevmap(`
 if [ "$1" = "doctor" ]; then
   echo '{"expected_schema_version": 29, "code_graph_schema_version": 4, "version": "0.9.1"}'
   exit 0
@@ -74,13 +72,14 @@ if [ "$1" = "--version" ]; then
 fi
 exit 1
 `);
-    const cli = readCliSchema(bin);
-    expect(cli.available).toBe(true);
-    expect(cli.expected).toBe(29);
-    expect(cli.extract).toBe(102);
-    expect(cli.lease).toBe(2);
-    expect(cli.source).toBe("doctor");
-  });
+      const cli = readCliSchema(bin);
+      expect(cli.available).toBe(true);
+      expect(cli.expected).toBe(29);
+      expect(cli.extract).toBe(102);
+      expect(cli.lease).toBe(2);
+      expect(cli.source).toBe("doctor");
+    },
+  );
 
   test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema falls back to --version when doctor fails", () => {
     const { bin } = makeFakeDevmap(`

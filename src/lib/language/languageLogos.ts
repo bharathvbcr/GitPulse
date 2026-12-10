@@ -345,7 +345,11 @@ function parseHex(hex: string): [number, number, number] {
 
 function toHex(rgb: readonly number[]): string {
   return `#${rgb
-    .map((channel) => Math.round(Math.min(255, Math.max(0, channel))).toString(16).padStart(2, "0"))
+    .map((channel) =>
+      Math.round(Math.min(255, Math.max(0, channel)))
+        .toString(16)
+        .padStart(2, "0"),
+    )
     .join("")}`;
 }
 
@@ -381,7 +385,7 @@ function rgbToHsl(rgb: readonly number[]): [number, number, number] {
 
 function hslToHex(hue: number, saturation: number, lightness: number): string {
   const chroma = (1 - Math.abs(2 * lightness - 1)) * saturation;
-  const sector = ((hue % 360) + 360) % 360 / 60;
+  const sector = (((hue % 360) + 360) % 360) / 60;
   const second = chroma * (1 - Math.abs((sector % 2) - 1));
   const base = lightness - chroma / 2;
   const table: readonly (readonly number[])[] = [

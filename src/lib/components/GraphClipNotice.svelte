@@ -12,11 +12,7 @@
 </script>
 
 {#if notice}
-  <p
-    role="status"
-    data-testid="graph-clip-notice"
-    class="shrink-0 px-2 py-1 text-micro leading-snug text-textMuted"
-  >
+  <p role="status" data-testid="graph-clip-notice" class="shrink-0 px-2 py-1 text-micro leading-snug text-textMuted">
     {notice}
   </p>
 {/if}

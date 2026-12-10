@@ -52,7 +52,14 @@ import {
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
-import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
+import {
+  ANSI_COLOR_KEYS,
+  RADIUS_SCALE_RANGE,
+  THEME_SYNTAX_KEYS,
+  validateTheme,
+  type AnsiColorKey,
+  type GitPulseTheme,
+} from "./themeSchema";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
   DEFAULT_BRAND_LOGO_PALETTE,
@@ -237,11 +244,7 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
     fontUi: fontUi ?? "",
     fontMono: fontMono ?? "",
     density: isDensity(raw.density) ? raw.density : APPEARANCE_DEFAULTS.density,
-    radiusScale: clamp(
-      finite(raw.radiusScale, SHIPPED_RADIUS_SCALE),
-      RADIUS_SCALE_RANGE.min,
-      RADIUS_SCALE_RANGE.max,
-    ),
+    radiusScale: clamp(finite(raw.radiusScale, SHIPPED_RADIUS_SCALE), RADIUS_SCALE_RANGE.min, RADIUS_SCALE_RANGE.max),
     materialIntensity: readIntensity(raw.materialIntensity),
     floatBlur: Math.round(clamp(finite(raw.floatBlur, FLOAT_BLUR_SHIPPED), 0, FLOAT_BLUR_MAX)),
     fieldLevel: isFieldLevel(raw.fieldLevel) ? raw.fieldLevel : APPEARANCE_DEFAULTS.fieldLevel,
@@ -256,9 +259,7 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
     wallpaperMotion: raw.wallpaperMotion === true,
     savedThemes: readSavedThemes(raw.savedThemes),
     logoStyle: isBrandLogoStyle(raw.logoStyle) ? raw.logoStyle : APPEARANCE_DEFAULTS.logoStyle,
-    logoPalette: isBrandLogoPalette(raw.logoPalette)
-      ? raw.logoPalette
-      : APPEARANCE_DEFAULTS.logoPalette,
+    logoPalette: isBrandLogoPalette(raw.logoPalette) ? raw.logoPalette : APPEARANCE_DEFAULTS.logoPalette,
   };
 }
 
@@ -370,8 +371,7 @@ export interface AppearancePlan {
 
 /** What the custom wallpaper store can say about the reader's own image. */
 export type CustomBackdrop =
-  | { readonly status: "ready"; readonly url: string }
-  | { readonly status: "loading" | "none" | "unavailable" };
+  { readonly status: "ready"; readonly url: string } | { readonly status: "loading" | "none" | "unavailable" };
 
 export interface AppearanceContext {
   readonly theme: Appearance;
@@ -752,4 +752,3 @@ export function installAppearance(sources: AppearanceSources): () => void {
     noteStore.set(plan.notes);
   });
 }
-

@@ -152,9 +152,7 @@
         <div class="flex items-baseline gap-1.5 mt-2">
           <span class="text-display font-semibold text-textPrimary">{formatHours(dora.median_lead_time_hours)}</span>
         </div>
-        <p class="text-meta text-textMuted mt-2">
-          Commit authored → release tag
-        </p>
+        <p class="text-meta text-textMuted mt-2"> Commit authored → release tag </p>
       </div>
 
       <!-- 3. Change failure rate -->
@@ -208,7 +206,9 @@
           </span>
         </div>
         <p class="text-meta text-textMuted mt-2">
-          {dora.is_mttr_approximation && dora.mttr_hours <= 0 ? "Couldn't estimate from commit patterns" : `Time to follow-up patch (heuristic)${scanCaveat}`}
+          {dora.is_mttr_approximation && dora.mttr_hours <= 0
+            ? "Couldn't estimate from commit patterns"
+            : `Time to follow-up patch (heuristic)${scanCaveat}`}
         </p>
       </div>
     </div>
@@ -217,7 +217,10 @@
     <div class="gp-notice" data-tone="info">
       <Info size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
       <span class="min-w-0 flex-1 text-meta">
-        <span class="font-semibold">Local-first measurement:</span> Deployment frequency and lead times are calculated directly from <code class="font-mono text-textPrimary">git tag</code> and <code class="font-mono text-textPrimary">git describe --contains</code>. Change failure rate and restore time are heuristic approximations derived from commit patterns.
+        <span class="font-semibold">Local-first measurement:</span> Deployment frequency and lead times are calculated
+        directly from <code class="font-mono text-textPrimary">git tag</code> and
+        <code class="font-mono text-textPrimary">git describe --contains</code>. Change failure rate and restore time
+        are heuristic approximations derived from commit patterns.
       </span>
     </div>
   {/if}

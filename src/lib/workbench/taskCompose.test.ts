@@ -95,11 +95,17 @@ describe("applyNotesToDraft", () => {
   });
 
   it("keeps numbered and constrained notes as a usable draft Manvi can rewrite", () => {
-    const numbered = applyNotesToDraft({ title: "", description: "" }, "1. Fix the auth bug in both repos\nMust keep E42.");
+    const numbered = applyNotesToDraft(
+      { title: "", description: "" },
+      "1. Fix the auth bug in both repos\nMust keep E42.",
+    );
     expect(numbered.title).toBe("1. Fix the auth bug in both repos");
     expect(numbered.description).toContain("Must keep E42.");
     expect(canAskManvi({ title: "", repository_ids: ["r"] }, "1. Fix the auth bug in both repos")).toBeNull();
-    const constrained = composeFromNotes({ title: "", description: "" }, "Must keep E42. Do not drop the reproduction steps.");
+    const constrained = composeFromNotes(
+      { title: "", description: "" },
+      "Must keep E42. Do not drop the reproduction steps.",
+    );
     expect(constrained.title).toBe("Must keep E42.");
     expect(constrained.description).toContain("Do not drop the reproduction steps.");
     expect(constrained.notes).toBe("");
@@ -192,7 +198,9 @@ describe("agent copy", () => {
     expect(withLogs).toContain("panic at 'E42'");
     expect(withLogs).toContain("src/main.rs:12");
     expect(withLogs).not.toContain("\u001b");
-    expect(formatDraftAgentCopy({ title: "Keep E42", description: "exact error: E42", logs: "" })).not.toContain("## Raw logs");
+    expect(formatDraftAgentCopy({ title: "Keep E42", description: "exact error: E42", logs: "" })).not.toContain(
+      "## Raw logs",
+    );
     expect(formatDraftAgentCopy({ title: "Keep E42", description: "exact error: E42" })).not.toContain("## Raw logs");
   });
 
@@ -209,8 +217,7 @@ describe("agent copy", () => {
     // A description that fits is passed through untouched, marker and all.
     const exact = formatDraftAgentCopy({ title: "Keep E42", description: "x".repeat(65_536) })!;
     expect(exact).not.toContain("[description truncated");
-    expect(formatDraftAgentCopy({ title: "Keep E42", description: `exact error: E42\n${tail}` }))
-      .toContain(tail);
+    expect(formatDraftAgentCopy({ title: "Keep E42", description: `exact error: E42\n${tail}` })).toContain(tail);
   });
 
   it("carries the tool guidance and the preservation rule into every packet", () => {
@@ -251,7 +258,9 @@ describe("agent copy", () => {
 
   it("joins a capped set of packets and drops empties", () => {
     expect(joinAgentCopies(["a", "", "b"])).toContain("---");
-    expect(joinAgentCopies(Array.from({ length: MAX_AGENT_COPY_TASKS + 5 }, (_, i) => `t${i}`))?.split("---")).toHaveLength(MAX_AGENT_COPY_TASKS);
+    expect(
+      joinAgentCopies(Array.from({ length: MAX_AGENT_COPY_TASKS + 5 }, (_, i) => `t${i}`))?.split("---"),
+    ).toHaveLength(MAX_AGENT_COPY_TASKS);
     expect(joinAgentCopies([])).toBeNull();
     expect(sanitizeNotes("a\u0007b")).toBe("ab");
   });
@@ -325,11 +334,7 @@ describe("subtask extraction and merging", () => {
     ].join("\n");
 
     const extracted = extractSubtasks(text);
-    expect(extracted).toEqual([
-      "Wire parser",
-      "Add test suite",
-      "Deploy fix",
-    ]);
+    expect(extracted).toEqual(["Wire parser", "Add test suite", "Deploy fix"]);
   });
 
   it("ignores empty, non-string, and placeholder criteria", () => {
@@ -343,19 +348,24 @@ describe("subtask extraction and merging", () => {
   it("merges subtasks deduplicating case-insensitively and respecting bounds", () => {
     const existing = ["Reproduce bug", "Add test"];
     const incoming = ["add test", "Verify fix", "reproduce BUG"];
-    expect(mergeSubtasks(existing, incoming)).toEqual([
-      "Reproduce bug",
-      "Add test",
-      "Verify fix",
-    ]);
+    expect(mergeSubtasks(existing, incoming)).toEqual(["Reproduce bug", "Add test", "Verify fix"]);
 
     const capped = mergeSubtasks([], ["a", "b", "c"], 2);
     expect(capped).toEqual(["a", "b"]);
-    expect(mergeSubtasks([], Array.from({ length: MAX_SUBTASKS + 10 }, (_, i) => `item ${i}`))).toHaveLength(MAX_SUBTASKS);
+    expect(
+      mergeSubtasks(
+        [],
+        Array.from({ length: MAX_SUBTASKS + 10 }, (_, i) => `item ${i}`),
+      ),
+    ).toHaveLength(MAX_SUBTASKS);
 
     // Raw pasted lines carry their markers; every shape comes out bare.
     expect(mergeSubtasks([], ["- [ ] Gamma", "* [x] Done one", "2. Delta", "3) [ ] Epsilon", "[ ] Zeta"])).toEqual([
-      "Gamma", "Done one", "Delta", "Epsilon", "Zeta",
+      "Gamma",
+      "Done one",
+      "Delta",
+      "Epsilon",
+      "Zeta",
     ]);
 
     const longItem = "x".repeat(SUBTASK_CAP + 50);
@@ -382,17 +392,28 @@ describe("subtask extraction and merging", () => {
 
 describe("checklist extraction keeps everything it does not take", () => {
   it("never reads a checklist out of a code fence", () => {
-    const text = ["Run this:", "```md", "- [ ] not a task", "Subtasks:", "- also code", "```", "- [ ] Real item"].join("\n");
+    const text = ["Run this:", "```md", "- [ ] not a task", "Subtasks:", "- also code", "```", "- [ ] Real item"].join(
+      "\n",
+    );
     const result = extractSubtasksFromContent(text);
     expect(result.subtasks).toEqual(["Real item"]);
-    expect(result.remainingText).toBe(["Run this:", "```md", "- [ ] not a task", "Subtasks:", "- also code", "```"].join("\n"));
+    expect(result.remainingText).toBe(
+      ["Run this:", "```md", "- [ ] not a task", "Subtasks:", "- also code", "```"].join("\n"),
+    );
     const tilde = extractSubtasksFromContent("~~~\n- [ ] code\n~~~");
     expect(tilde.subtasks).toEqual([]);
     expect(tilde.remainingText).toBe("~~~\n- [ ] code\n~~~");
   });
 
   it("keeps an item that wraps onto an indented line as one item, and the list going after it", () => {
-    const text = ["Subtasks:", "- Do the long thing that", "  continues on this line", "- Second", "", "Afterword."].join("\n");
+    const text = [
+      "Subtasks:",
+      "- Do the long thing that",
+      "  continues on this line",
+      "- Second",
+      "",
+      "Afterword.",
+    ].join("\n");
     const result = extractSubtasksFromContent(text);
     expect(result.subtasks).toEqual(["Do the long thing that continues on this line", "Second"]);
     expect(result.remainingText).toBe("Afterword.");
@@ -439,7 +460,10 @@ describe("checklist extraction keeps everything it does not take", () => {
   });
 
   it("knows definition-of-done sections", () => {
-    expect(extractSubtasks("Definition of done:\n- Tests pass\n- Docs updated")).toEqual(["Tests pass", "Docs updated"]);
+    expect(extractSubtasks("Definition of done:\n- Tests pass\n- Docs updated")).toEqual([
+      "Tests pass",
+      "Docs updated",
+    ]);
   });
 
   it("reads checklist headings written in bold, with a note, or with other names", () => {
@@ -453,7 +477,11 @@ describe("checklist extraction keeps everything it does not take", () => {
   });
 
   it("reads the bullets and boxes Notes, Slack and word processors paste", () => {
-    expect(extractSubtasks("Subtasks:\n• Reproduce\n– Add a test\n— Ship")).toEqual(["Reproduce", "Add a test", "Ship"]);
+    expect(extractSubtasks("Subtasks:\n• Reproduce\n– Add a test\n— Ship")).toEqual([
+      "Reproduce",
+      "Add a test",
+      "Ship",
+    ]);
     expect(extractSubtasks("☐ Open box\n☑ Ticked box")).toEqual(["Open box", "Ticked box"]);
     expect(extractSubtasks("1. [ ] Numbered checkbox")).toEqual(["Numbered checkbox"]);
   });
@@ -476,7 +504,9 @@ describe("checklist extraction keeps everything it does not take", () => {
     expect(result.subtasks).toEqual(["Retry the upload when the network drops", "Second"]);
     expect(result.remainingText).toBe("");
     // A line ending mid-clause pulls the next one in even when it is capitalised.
-    expect(extractSubtasks("Subtasks:\n- Check every size we ship,\nPNG and JPEG")).toEqual(["Check every size we ship, PNG and JPEG"]);
+    expect(extractSubtasks("Subtasks:\n- Check every size we ship,\nPNG and JPEG")).toEqual([
+      "Check every size we ship, PNG and JPEG",
+    ]);
     // A new sentence after an item is prose, not the item's tail.
     const thanks = extractSubtasksFromContent("- [ ] Ship it\nThanks");
     expect(thanks.subtasks).toEqual(["Ship it"]);
@@ -497,7 +527,9 @@ describe("checklist extraction keeps everything it does not take", () => {
     const text = ["Subtasks:", "- Run it", "  ```sh", "  make", "  - not an item", "  ```", "- Second"].join("\n");
     const result = extractSubtasksFromContent(text);
     expect(result.subtasks).toEqual(["Second"]);
-    expect(result.remainingText).toBe(["Subtasks:", "- Run it", "  ```sh", "  make", "  - not an item", "  ```"].join("\n"));
+    expect(result.remainingText).toBe(
+      ["Subtasks:", "- Run it", "  ```sh", "  make", "  - not an item", "  ```"].join("\n"),
+    );
     // Deeper than three spaces is still the item's code, not its wrapped text.
     const deep = extractSubtasksFromContent("  - [ ] Build\n      ```\n      cargo b\n      ```\n  - [ ] Test");
     expect(deep.subtasks).toEqual(["Test"]);
@@ -544,8 +576,16 @@ describe("checklist extraction keeps everything it does not take", () => {
 describe("criteriaFromPaste", () => {
   it("keeps the pasted order, drops only checklist headings, and keeps every other line", () => {
     expect(criteriaFromPaste("Subtasks:\nReproduce\nAdd test")).toEqual(["Reproduce", "Add test"]);
-    expect(criteriaFromPaste("Login works\n- [ ] Tests pass\nDocs updated")).toEqual(["Login works", "- [ ] Tests pass", "Docs updated"]);
-    expect(criteriaFromPaste("## Acceptance criteria\n- a\nHandle the admin case:\n- b")).toEqual(["- a", "Handle the admin case:", "- b"]);
+    expect(criteriaFromPaste("Login works\n- [ ] Tests pass\nDocs updated")).toEqual([
+      "Login works",
+      "- [ ] Tests pass",
+      "Docs updated",
+    ]);
+    expect(criteriaFromPaste("## Acceptance criteria\n- a\nHandle the admin case:\n- b")).toEqual([
+      "- a",
+      "Handle the admin case:",
+      "- b",
+    ]);
     expect(criteriaFromPaste("\n\n")).toEqual([]);
   });
 });
@@ -556,7 +596,10 @@ describe("appendCriteria", () => {
     expect(result.list).toEqual(["Ship it", "ship it", "N/A", "1) Deploy", "New"]);
     expect(result).toMatchObject({ added: ["New"], duplicates: 2, overflow: 0 });
     expect(describeRefusedCriteria(result)).toBe("2 not added: already listed.");
-    const full = appendCriteria(Array.from({ length: MAX_SUBTASKS }, (_, i) => `r${i}`), ["one more"]);
+    const full = appendCriteria(
+      Array.from({ length: MAX_SUBTASKS }, (_, i) => `r${i}`),
+      ["one more"],
+    );
     expect(full).toMatchObject({ added: [], overflow: 1 });
     expect(describeRefusedCriteria(full)).toBe(`1 not added: the list holds ${MAX_SUBTASKS}.`);
   });
@@ -577,14 +620,26 @@ describe("appendCriteria", () => {
   });
 
   it("is what extraction and notes append with, so existing rows survive both", () => {
-    expect(extractDraftSubtasks({ description: "- [ ] New", acceptance_criteria: ["N/A", "a", "A"] }).subtasks).toEqual(["N/A", "a", "A", "New"]);
-    expect(composeFromNotes({ title: "t", description: "", acceptance_criteria: ["N/A"] }, "- [ ] New").acceptance_criteria).toEqual(["N/A", "New"]);
+    expect(extractDraftSubtasks({ description: "- [ ] New", acceptance_criteria: ["N/A", "a", "A"] }).subtasks).toEqual(
+      ["N/A", "a", "A", "New"],
+    );
+    expect(
+      composeFromNotes({ title: "t", description: "", acceptance_criteria: ["N/A"] }, "- [ ] New").acceptance_criteria,
+    ).toEqual(["N/A", "New"]);
   });
 });
 
 describe("composeFromNotes", () => {
   it("turns a pasted brief into a title, prose description and criteria, with no second copy of the list", () => {
-    const notes = ["Login loops after token refresh", "", "Seen on Safari only.", "", "Subtasks:", "- [ ] Reproduce", "- [ ] Add a test"].join("\n");
+    const notes = [
+      "Login loops after token refresh",
+      "",
+      "Seen on Safari only.",
+      "",
+      "Subtasks:",
+      "- [ ] Reproduce",
+      "- [ ] Add a test",
+    ].join("\n");
     const result = composeFromNotes({ title: "", description: "", acceptance_criteria: ["Add a test"] }, notes);
     expect(result.title).toBe("Login loops after token refresh");
     expect(result.titleFromNotes).toBe(true);
@@ -596,7 +651,10 @@ describe("composeFromNotes", () => {
   });
 
   it("gives notes that are only a checklist a title and an untouched description", () => {
-    const result = composeFromNotes({ title: "", description: "Existing words" }, "- [ ] Keep `src/main.go` and E42\n- [ ] Second");
+    const result = composeFromNotes(
+      { title: "", description: "Existing words" },
+      "- [ ] Keep `src/main.go` and E42\n- [ ] Second",
+    );
     expect(result.title).toBe("Keep `src/main.go` and E42");
     expect(result.description).toBe("Existing words");
     expect(result.addedText).toBe("");
@@ -605,13 +663,24 @@ describe("composeFromNotes", () => {
 
   it("keeps an existing title and appends the notes after the description", () => {
     const result = composeFromNotes({ title: "Mine", description: "Old" }, "New context");
-    expect(result).toMatchObject({ title: "Mine", titleFromNotes: false, description: "Old\n\nNew context", addedText: "New context" });
+    expect(result).toMatchObject({
+      title: "Mine",
+      titleFromNotes: false,
+      description: "Old\n\nNew context",
+      addedText: "New context",
+    });
   });
 
   it("never titles a task with the heading over its list or a bare section label", () => {
-    expect(composeFromNotes({ title: "", description: "" }, "Subtasks:\n- Reproduce\n- Add a test").title).toBe("Reproduce");
-    expect(composeFromNotes({ title: "", description: "" }, "## Acceptance criteria\n- Tests pass").title).toBe("Tests pass");
-    expect(composeFromNotes({ title: "", description: "" }, "## Description\nLogin loops after refresh").title).toBe("Login loops after refresh");
+    expect(composeFromNotes({ title: "", description: "" }, "Subtasks:\n- Reproduce\n- Add a test").title).toBe(
+      "Reproduce",
+    );
+    expect(composeFromNotes({ title: "", description: "" }, "## Acceptance criteria\n- Tests pass").title).toBe(
+      "Tests pass",
+    );
+    expect(composeFromNotes({ title: "", description: "" }, "## Description\nLogin loops after refresh").title).toBe(
+      "Login loops after refresh",
+    );
     expect(titleFromNotes("Steps to reproduce:\n1. Open the app")).toBe("1. Open the app");
     // A title that merely starts with a label word is still a title.
     expect(titleFromNotes("Notes app crashes on save")).toBe("Notes app crashes on save");
@@ -619,35 +688,58 @@ describe("composeFromNotes", () => {
 
   it("moves a whole-line title out of the description, and only a whole line", () => {
     // One line of notes is a title and nothing else.
-    expect(composeFromNotes({ title: "", description: "" }, "Prepare the Seattle demo")).toMatchObject({ title: "Prepare the Seattle demo", description: "", addedText: "" });
+    expect(composeFromNotes({ title: "", description: "" }, "Prepare the Seattle demo")).toMatchObject({
+      title: "Prepare the Seattle demo",
+      description: "",
+      addedText: "",
+    });
     // A first sentence of a longer line: the line stays, it holds the rest.
-    const clause = composeFromNotes({ title: "", description: "" }, "Must keep E42. Do not drop the reproduction steps.");
+    const clause = composeFromNotes(
+      { title: "", description: "" },
+      "Must keep E42. Do not drop the reproduction steps.",
+    );
     expect(clause.title).toBe("Must keep E42.");
     expect(clause.description).toBe("Must keep E42. Do not drop the reproduction steps.");
     // Cut at the cap: the full line stays in the description.
     const long = composeFromNotes({ title: "", description: "" }, "x".repeat(400));
     expect(long.description).toBe("x".repeat(400));
     // Markup around the title line goes with it; a link before it is evidence and stays.
-    expect(composeFromNotes({ title: "", description: "" }, "# Fix the login loop\nIt loops.").description).toBe("It loops.");
-    expect(composeFromNotes({ title: "", description: "" }, "https://example.com/i/42\nFix the login loop\nIt loops.").description)
-      .toBe("https://example.com/i/42\nIt loops.");
+    expect(composeFromNotes({ title: "", description: "" }, "# Fix the login loop\nIt loops.").description).toBe(
+      "It loops.",
+    );
+    expect(
+      composeFromNotes({ title: "", description: "" }, "https://example.com/i/42\nFix the login loop\nIt loops.")
+        .description,
+    ).toBe("https://example.com/i/42\nIt loops.");
     // A bare label that only introduced the title line goes too.
-    expect(composeFromNotes({ title: "", description: "" }, "## Description\nFix the login loop\n\nIt loops.").description).toBe("It loops.");
+    expect(
+      composeFromNotes({ title: "", description: "" }, "## Description\nFix the login loop\n\nIt loops.").description,
+    ).toBe("It loops.");
     // A title the person typed keeps the notes whole.
-    expect(composeFromNotes({ title: "Mine", description: "" }, "Fix the login loop\nIt loops.").description).toBe("Fix the login loop\nIt loops.");
+    expect(composeFromNotes({ title: "Mine", description: "" }, "Fix the login loop\nIt loops.").description).toBe(
+      "Fix the login loop\nIt loops.",
+    );
   });
 
   it("never lifts a list item or the first line of a hard-wrapped paragraph out of the description", () => {
-    const steps = composeFromNotes({ title: "", description: "" }, "Steps to reproduce:\n1. Open the app\n2. Click save\n3. Crash");
+    const steps = composeFromNotes(
+      { title: "", description: "" },
+      "Steps to reproduce:\n1. Open the app\n2. Click save\n3. Crash",
+    );
     expect(steps.description).toBe("Steps to reproduce:\n1. Open the app\n2. Click save\n3. Crash");
-    const wrapped = composeFromNotes({ title: "", description: "" }, "Login loops after token\nrefresh on Safari when the\ncookie expires.");
+    const wrapped = composeFromNotes(
+      { title: "", description: "" },
+      "Login loops after token\nrefresh on Safari when the\ncookie expires.",
+    );
     expect(wrapped.description).toBe("Login loops after token\nrefresh on Safari when the\ncookie expires.");
     const bullets = composeFromNotes({ title: "", description: "" }, "- Fix A\n- Fix B");
     expect(bullets.title).toBe("Fix A");
     expect(bullets.description).toBe("- Fix A\n- Fix B");
     // A line ending mid-clause continues on the next one.
-    expect(composeFromNotes({ title: "", description: "" }, "Retry the upload when the network drops,\nThen log it.").description)
-      .toBe("Retry the upload when the network drops,\nThen log it.");
+    expect(
+      composeFromNotes({ title: "", description: "" }, "Retry the upload when the network drops,\nThen log it.")
+        .description,
+    ).toBe("Retry the upload when the network drops,\nThen log it.");
   });
 
   it("does not promise description text the save would not add", () => {
@@ -656,4 +748,3 @@ describe("composeFromNotes", () => {
     expect(same.addedText).toBe("");
   });
 });
-

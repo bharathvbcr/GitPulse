@@ -3,10 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "BranchCleanupModal.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "BranchCleanupModal.svelte"), "utf8");
 
 describe("BranchCleanupModal backups read failure", () => {
   const start = source.indexOf("async function loadBackups()");

@@ -32,8 +32,8 @@ describe("WorkspaceEditor", () => {
   });
 
   it("keeps Save workspace in unpainted sheet chrome so glass cannot composite a black bar", () => {
-    const header = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*header\{([^}]*)\}/)?.[1];
-    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\{([^}]*)\}/)?.[1];
+    const header = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*header\s*\{([^}]*)\}/)?.[1];
+    const footer = source.slice(source.indexOf("<style>")).match(/(?:^|})\s*footer\s*\{([^}]*)\}/)?.[1];
     expect(header).toBeDefined();
     expect(footer).toBeDefined();
     expect(header).not.toContain("position:sticky");

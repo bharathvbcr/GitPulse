@@ -28,8 +28,14 @@ function popoverTags(markup: string): string[] {
     let end = at;
     for (; end < source.length; end += 1) {
       const ch = source[end];
-      if (quote) { if (ch === quote) quote = ""; continue; }
-      if (depth === 0 && (ch === '"' || ch === "'")) { quote = ch; continue; }
+      if (quote) {
+        if (ch === quote) quote = "";
+        continue;
+      }
+      if (depth === 0 && (ch === '"' || ch === "'")) {
+        quote = ch;
+        continue;
+      }
       if (ch === "{") depth += 1;
       else if (ch === "}") depth -= 1;
       else if (ch === ">" && depth === 0) break;

@@ -43,4 +43,3 @@ export function getBranchColor(colorIndex: number, appearance: Appearance = "dar
   if (!Number.isFinite(colorIndex) || colorIndex < 0) return palette[0];
   return palette[colorIndex % palette.length];
 }
-

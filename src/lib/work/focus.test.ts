@@ -3,14 +3,7 @@ import type { BranchInfo, WorktreeInfo } from "../branches/types";
 import type { PullRequestInfo } from "../github/types";
 import type { FileStatus } from "../stores/repoStore";
 import { emptyTally, type WorkRow } from "./projection";
-import {
-  filterWorkRows,
-  hereSummary,
-  rowInFacet,
-  rowLastActivity,
-  rowSearchText,
-  WORK_FACETS,
-} from "./focus";
+import { filterWorkRows, hereSummary, rowInFacet, rowLastActivity, rowSearchText, WORK_FACETS } from "./focus";
 
 function worktree(path: string, extra: Partial<WorktreeInfo> = {}): WorktreeInfo {
   return {
@@ -83,7 +76,20 @@ function status(extra: Partial<FileStatus> = {}): FileStatus {
   };
 }
 
-const pr: PullRequestInfo = { number: 7, title: "add caching", head_ref: "feat-cache", base_ref: "main", state: "OPEN", url: "https://example.test/pr/7", is_draft: false, ci_status: "success", created_at: "", updated_at: "", review_decision: "", first_review_at: "" };
+const pr: PullRequestInfo = {
+  number: 7,
+  title: "add caching",
+  head_ref: "feat-cache",
+  base_ref: "main",
+  state: "OPEN",
+  url: "https://example.test/pr/7",
+  is_draft: false,
+  ci_status: "success",
+  created_at: "",
+  updated_at: "",
+  review_decision: "",
+  first_review_at: "",
+};
 
 const BLOCKED = row("blocked", {
   operation: {
@@ -245,9 +251,12 @@ describe("hereSummary", () => {
   });
 });
 
-
 it("keeps detached-checkout changes visible without inventing a branch", () => {
-  const here = hereSummary(null, [], [{ path: "a.ts", status_code: "M", is_staged: true, is_conflicted: false, additions: 1, deletions: 0 }]);
+  const here = hereSummary(
+    null,
+    [],
+    [{ path: "a.ts", status_code: "M", is_staged: true, is_conflicted: false, additions: 1, deletions: 0 }],
+  );
   expect(here?.staged).toBe(1);
   expect(here?.branch).toBeNull();
 });

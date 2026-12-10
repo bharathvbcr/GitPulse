@@ -32,20 +32,41 @@ const {
 
 describe("page events from the backend", () => {
   it("reads every kind the backend sends", () => {
-    expect(parsePageEvent({ id: "t1", kind: "loading", url: "http://localhost:3000/" })).toEqual({ id: "t1", kind: "loading", url: "http://localhost:3000/" });
-    expect(parsePageEvent({ id: "t1", kind: "loaded", url: "http://localhost:3000/a" })).toEqual({ id: "t1", kind: "loaded", url: "http://localhost:3000/a" });
-    expect(parsePageEvent({ id: "t1", kind: "title", title: "Home" })).toEqual({ id: "t1", kind: "title", title: "Home" });
-    expect(parsePageEvent({ id: "t1", kind: "refused", url: "https://example.com/" })).toEqual({ id: "t1", kind: "refused", url: "https://example.com/" });
-    expect(parsePageEvent({ id: "t1", kind: "unreachable", url: "http://localhost:5173/" })).toEqual({ id: "t1", kind: "unreachable", url: "http://localhost:5173/" });
+    expect(parsePageEvent({ id: "t1", kind: "loading", url: "http://localhost:3000/" })).toEqual({
+      id: "t1",
+      kind: "loading",
+      url: "http://localhost:3000/",
+    });
+    expect(parsePageEvent({ id: "t1", kind: "loaded", url: "http://localhost:3000/a" })).toEqual({
+      id: "t1",
+      kind: "loaded",
+      url: "http://localhost:3000/a",
+    });
+    expect(parsePageEvent({ id: "t1", kind: "title", title: "Home" })).toEqual({
+      id: "t1",
+      kind: "title",
+      title: "Home",
+    });
+    expect(parsePageEvent({ id: "t1", kind: "refused", url: "https://example.com/" })).toEqual({
+      id: "t1",
+      kind: "refused",
+      url: "https://example.com/",
+    });
+    expect(parsePageEvent({ id: "t1", kind: "unreachable", url: "http://localhost:5173/" })).toEqual({
+      id: "t1",
+      kind: "unreachable",
+      url: "http://localhost:5173/",
+    });
   });
 
   it("lets a load wait until the page-event listener is registered", async () => {
     vi.resetModules();
     let release: () => void = () => {};
     listen.mockImplementationOnce(
-      () => new Promise<() => void>((resolve) => {
-        release = () => resolve(() => {});
-      }),
+      () =>
+        new Promise<() => void>((resolve) => {
+          release = () => resolve(() => {});
+        }),
     );
     const fresh = await import("./browserSession");
     fresh.onPageEvents("late", () => {});
@@ -65,8 +86,12 @@ describe("page events from the backend", () => {
   });
 
   it("says where nothing answered, by host and port, and what to do", () => {
-    expect(unreachableMessage("http://localhost:5173/app")).toBe("Nothing is answering at localhost:5173. Start the server, then reload.");
-    expect(unreachableMessage("http://[::1]:4000/")).toBe("Nothing is answering at [::1]:4000. Start the server, then reload.");
+    expect(unreachableMessage("http://localhost:5173/app")).toBe(
+      "Nothing is answering at localhost:5173. Start the server, then reload.",
+    );
+    expect(unreachableMessage("http://[::1]:4000/")).toBe(
+      "Nothing is answering at [::1]:4000. Start the server, then reload.",
+    );
     expect(unreachableMessage("not a url")).toBe("Nothing is answering at not a url. Start the server, then reload.");
     expect(unreachableMessage("x".repeat(5_000)).length).toBeLessThan(300);
   });
@@ -141,7 +166,10 @@ describe("the commands", () => {
         "cmd_browser_inspect_point",
         { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, stackIndex: 2, ancestorDepth: 1 },
       ],
-      ["cmd_browser_inspect_point", { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, stackIndex: 0 }],
+      [
+        "cmd_browser_inspect_point",
+        { id: "t1", x: 120, y: 80, viewportWidth: 640, viewportHeight: 480, stackIndex: 0 },
+      ],
       [
         "cmd_browser_inspect_point",
         {
@@ -254,7 +282,11 @@ describe("placement", () => {
     expect(xs.at(-1)).toBe(607);
     // A 200px menu tucked 8px inside the top-right corner falls on the grid.
     const menu = { left: 10 + 600 - 208, top: 20 + 8, width: 200, height: 220 };
-    expect(grid.some((p) => p.x >= menu.left && p.x <= menu.left + menu.width && p.y >= menu.top && p.y <= menu.top + menu.height)).toBe(true);
+    expect(
+      grid.some(
+        (p) => p.x >= menu.left && p.x <= menu.left + menu.width && p.y >= menu.top && p.y <= menu.top + menu.height,
+      ),
+    ).toBe(true);
     // A huge page is sampled more coarsely, never with more than 100 points.
     expect(samplePoints({ left: 0, top: 0, width: 5000, height: 3000 })).toHaveLength(100);
     expect(samplePoints({ left: 0, top: 0, width: 4, height: 100 })).toEqual([]);
@@ -273,7 +305,10 @@ describe("placement", () => {
     const host = { contains: (el: unknown) => el === child } as unknown as Element;
     const child = {} as Element;
     const overlay = {} as Element;
-    const points = [{ x: 1, y: 1 }, { x: 2, y: 2 }];
+    const points = [
+      { x: 1, y: 1 },
+      { x: 2, y: 2 },
+    ];
 
     it("is clear when the area or what is inside it is on top everywhere", () => {
       expect(isOccluded(host, points, () => host)).toBe(false);
@@ -309,13 +344,15 @@ describe("element picker formatting and cropping", () => {
         tag: "button",
         id: "deploy",
         classes: ["cta", "primary"],
-        text: "Deploy\n  now\t\"prod\"",
+        text: 'Deploy\n  now\t"prod"',
         url: "http://localhost:5173/dashboard",
         rect: { x: 10, y: 20, width: 100, height: 36 },
         viewport_width: 800,
         viewport_height: 600,
       }),
-    ).toBe('@/tmp/captures/crop-1.png [http://localhost:5173/dashboard <button#deploy.cta.primary> "Deploy now \'prod\'"] ');
+    ).toBe(
+      "@/tmp/captures/crop-1.png [http://localhost:5173/dashboard <button#deploy.cta.primary> \"Deploy now 'prod'\"] ",
+    );
 
     expect(
       formatPickedElementReference("/tmp/with space/crop.png", {
@@ -333,24 +370,10 @@ describe("element picker formatting and cropping", () => {
   });
 
   it("scales viewport element rects to Retina image pixels with clamped padding", () => {
-    const box = computeElementCropBox(
-      { x: 350, y: 280, width: 100, height: 40 },
-      800,
-      600,
-      1600,
-      1200,
-      8,
-    );
+    const box = computeElementCropBox({ x: 350, y: 280, width: 100, height: 40 }, 800, 600, 1600, 1200, 8);
     expect(box).toEqual({ sx: 684, sy: 544, sw: 232, sh: 112 });
 
-    const edgeBox = computeElementCropBox(
-      { x: 2, y: 2, width: 50, height: 30 },
-      400,
-      300,
-      400,
-      300,
-      10,
-    );
+    const edgeBox = computeElementCropBox({ x: 2, y: 2, width: 50, height: 30 }, 400, 300, 400, 300, 10);
     expect(edgeBox).toEqual({ sx: 0, sy: 0, sw: 62, sh: 42 });
 
     expect(computeElementCropBox({ x: 0, y: 0, width: 0, height: 20 }, 400, 300, 800, 600)).toBeNull();

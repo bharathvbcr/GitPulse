@@ -183,9 +183,7 @@ function createNotificationRoutingStore() {
         const exists = prev.mutedRepos.includes(normalized);
         return {
           ...prev,
-          mutedRepos: exists
-            ? prev.mutedRepos.filter((r) => r !== normalized)
-            : [...prev.mutedRepos, normalized],
+          mutedRepos: exists ? prev.mutedRepos.filter((r) => r !== normalized) : [...prev.mutedRepos, normalized],
         };
       });
     },
@@ -196,9 +194,7 @@ function createNotificationRoutingStore() {
         const exists = prev.mutedLanes.includes(trimmed);
         return {
           ...prev,
-          mutedLanes: exists
-            ? prev.mutedLanes.filter((l) => l !== trimmed)
-            : [...prev.mutedLanes, trimmed],
+          mutedLanes: exists ? prev.mutedLanes.filter((l) => l !== trimmed) : [...prev.mutedLanes, trimmed],
         };
       });
     },

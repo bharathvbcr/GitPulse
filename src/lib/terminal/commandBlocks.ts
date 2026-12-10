@@ -204,8 +204,7 @@ function decodeBase64Utf8(raw: string): string | null {
   const normalized = trimmed.replace(/-/g, "+").replace(/_/g, "/");
   const remainder = normalized.length % 4;
   if (remainder === 1) return null;
-  const padded =
-    remainder === 0 ? normalized : normalized + "=".repeat(4 - remainder);
+  const padded = remainder === 0 ? normalized : normalized + "=".repeat(4 - remainder);
   try {
     const binary = atob(padded);
     const bytes = new Uint8Array(binary.length);
@@ -224,12 +223,7 @@ function extractHerdrKvDetail(fields: readonly string[]): string | null {
     if (eq <= 0) continue;
     const key = field.slice(0, eq).trim().toLowerCase();
     const val = field.slice(eq + 1).trim();
-    if (
-      key === "detail_b64" ||
-      key === "message_b64" ||
-      key === "msg_b64" ||
-      key === "reason_b64"
-    ) {
+    if (key === "detail_b64" || key === "message_b64" || key === "msg_b64" || key === "reason_b64") {
       const decoded = decodeBase64Utf8(val);
       if (decoded !== null) return decoded ? clean(decoded, 160) : null;
     } else if (key === "detail" || key === "message" || key === "msg" || key === "reason") {
@@ -257,11 +251,7 @@ export function parseOsc7501(payload: string): AgentOscStatus | null {
   const sep = trimmed.includes(";") ? ";" : trimmed.includes(":") ? ":" : null;
   const parts = sep ? trimmed.split(sep) : [trimmed];
   let idx = 0;
-  if (
-    parts.length > 1 &&
-    !parts[0].includes("=") &&
-    parts[0].trim().toLowerCase() === "status"
-  ) {
+  if (parts.length > 1 && !parts[0].includes("=") && parts[0].trim().toLowerCase() === "status") {
     idx = 1;
   }
 
@@ -301,8 +291,7 @@ export function parseOsc7501(payload: string): AgentOscStatus | null {
 }
 
 const ANSI_ESCAPE_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])/g;
-const LOOPBACK_URL_RE =
-  /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{1,5})(?:\/[^\s"'`<>|)\\]*)?/i;
+const LOOPBACK_URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{1,5})(?:\/[^\s"'`<>|)\\]*)?/i;
 
 /**
  * Detects a loopback HTTP(S) server readiness URL in a chunk of terminal output
@@ -370,11 +359,7 @@ export interface ServerUrlScanGate {
  * multi-byte character cut at the chunk edge becomes U+FFFD, which no URL
  * contains).
  */
-export function scanChunkForServerUrl(
-  bytes: Uint8Array,
-  gate: ServerUrlScanGate,
-  decoder: TextDecoder,
-): string | null {
+export function scanChunkForServerUrl(bytes: Uint8Array, gate: ServerUrlScanGate, decoder: TextDecoder): string | null {
   if (!gate.browserSessions || !gate.onscreen || gate.devServerUrl) return null;
   if (bytes.length === 0 || bytes.length > SERVER_URL_SCAN_MAX_BYTES) return null;
   if (!chunkMayHoldUrlScheme(bytes)) return null;
@@ -410,11 +395,7 @@ function disposeBlock(block: InternalBlock): void {
 }
 
 export interface CommandBlockTracker {
-  onMark(
-    event: ShellMarkEvent,
-    createMarker: () => BufferMarker | undefined,
-    nowMs?: number,
-  ): void;
+  onMark(event: ShellMarkEvent, createMarker: () => BufferMarker | undefined, nowMs?: number): void;
   blocks(): CommandBlockSnapshot[];
   jumpTarget(currentViewportY: number, direction: "prev" | "next"): number | null;
   lastCompletedBlock(): CommandBlockSnapshot | null;
@@ -568,11 +549,7 @@ export function createCommandBlockTracker(maxBlocks = MAX_COMMAND_BLOCKS): Comma
       pruneDisposed();
       for (let i = items.length - 1; i >= 0; i--) {
         const item = items[i];
-        if (
-          !item.running &&
-          markerAlive(item.outputStartMarker) &&
-          markerAlive(item.outputEndMarker)
-        ) {
+        if (!item.running && markerAlive(item.outputStartMarker) && markerAlive(item.outputEndMarker)) {
           return {
             promptLine: item.promptMarker.line,
             outputStartLine: item.outputStartMarker.line,
@@ -590,12 +567,8 @@ export function createCommandBlockTracker(maxBlocks = MAX_COMMAND_BLOCKS): Comma
       if (!latestFinished || !markerAlive(latestFinished.promptMarker)) return null;
       return {
         promptMarker: latestFinished.promptMarker,
-        outputStartMarker: markerAlive(latestFinished.outputStartMarker)
-          ? latestFinished.outputStartMarker
-          : null,
-        outputEndMarker: markerAlive(latestFinished.outputEndMarker)
-          ? latestFinished.outputEndMarker
-          : null,
+        outputStartMarker: markerAlive(latestFinished.outputStartMarker) ? latestFinished.outputStartMarker : null,
+        outputEndMarker: markerAlive(latestFinished.outputEndMarker) ? latestFinished.outputEndMarker : null,
         exitCode: latestFinished.exitCode,
         durationMs: latestFinished.durationMs,
       };
@@ -721,9 +694,7 @@ export interface FailedCommandAgentContext {
 export function formatFailedCommandForAgent(ctx: FailedCommandAgentContext): string {
   const statusPart = ctx.exitCode !== null ? `exit ${ctx.exitCode}` : "failed";
   const durationPart =
-    ctx.durationMs !== null && Number.isFinite(ctx.durationMs)
-      ? `, ${formatCommandDuration(ctx.durationMs)}`
-      : "";
+    ctx.durationMs !== null && Number.isFinite(ctx.durationMs) ? `, ${formatCommandDuration(ctx.durationMs)}` : "";
   const cwdPart = ctx.cwd && ctx.cwd.trim() ? ` in \`${ctx.cwd.trim()}\`` : "";
   const cmdLine = ctx.command.trim() ? `$ ${ctx.command.trim()}\n` : "";
   const trimmedOut =
@@ -751,9 +722,7 @@ const DEFAULT_MAX_DECORATIONS = 64;
  * Bounded ring of xterm `IDecoration` + `IMarker` pairs so long-running interactive
  * shells never accumulate unbounded DOM/decoration listeners.
  */
-export function createCommandDecorationRing(
-  maxDecorations = DEFAULT_MAX_DECORATIONS,
-): CommandDecorationRing {
+export function createCommandDecorationRing(maxDecorations = DEFAULT_MAX_DECORATIONS): CommandDecorationRing {
   const cap = Math.max(1, Math.floor(maxDecorations));
   const entries: DisposableDecorationEntry[] = [];
 

@@ -44,7 +44,9 @@
   const unreconciled = $derived($sessionLedgerStore.reconcile_pending === true && !pendingDismissed);
   const managedRuns = $derived($interruptedManagedStore.runs.filter((run) => !dismissedRuns.has(run.id)));
   const agentsVisible = $derived(hasUndismissedInterrupted(summary, dismissed));
-  const managedFailed = $derived($interruptedManagedStore.status === "failed" && managedRuns.length === 0 && !pendingDismissed);
+  const managedFailed = $derived(
+    $interruptedManagedStore.status === "failed" && managedRuns.length === 0 && !pendingDismissed,
+  );
   const visible = $derived(agentsVisible || unreconciled || managedFailed || managedRuns.length > 0);
 
   onMount(() => {
@@ -122,10 +124,14 @@
         </span>
       {/if}
       {#if managedFailed}
-        <span class="text-textMuted" data-tone="unknown" data-testid="interrupted-managed-unread">Waylode couldn't check whether managed agents were interrupted.</span>
+        <span class="text-textMuted" data-tone="unknown" data-testid="interrupted-managed-unread"
+          >Waylode couldn't check whether managed agents were interrupted.</span
+        >
       {/if}
       {#if unreconciled}
-        <span class="text-textMuted" data-tone="unknown" data-testid="interrupted-unreconciled-text">{LEDGER_UNRECONCILED_TEXT}</span>
+        <span class="text-textMuted" data-tone="unknown" data-testid="interrupted-unreconciled-text"
+          >{LEDGER_UNRECONCILED_TEXT}</span
+        >
       {/if}
     </div>
     <div class="flex items-center gap-1 shrink-0">
@@ -153,7 +159,13 @@
         </button>
       {/if}
       {#if agentsVisible}
-        <button type="button" class="gp-btn" data-size="sm" data-testid="interrupted-agents-review" onclick={() => void review()}>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-testid="interrupted-agents-review"
+          onclick={() => void review()}
+        >
           Review
         </button>
       {/if}

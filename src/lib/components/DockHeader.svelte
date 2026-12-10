@@ -171,7 +171,9 @@
     return `${entry.hint} (${chord})`;
   }
 
-  const contextParts = $derived([repoName ?? "No repository", checkoutLabel, branch].filter((part): part is string => Boolean(part)));
+  const contextParts = $derived(
+    [repoName ?? "No repository", checkoutLabel, branch].filter((part): part is string => Boolean(part)),
+  );
   const STATUS_TESTID = {
     conflict: "terminal-conflict-pill",
     collision: "terminal-collision-pill",
@@ -268,11 +270,25 @@
   >
     <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
     {#if entry.id === "agents" && agentAttention > 0}
-      <span class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0" aria-hidden="true" data-testid="dock-agents-attention"></span>
+      <span
+        class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0"
+        aria-hidden="true"
+        data-testid="dock-agents-attention"
+      ></span>
+      <!-- prettier-ignore -->
       <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
     {:else if entry.id === "agents" && agentsRunning > 0}
-      <Loader2 size={10} class="animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running" />
-      <span class="tabular-nums text-micro text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running-count">{agentsRunning}</span>
+      <Loader2
+        size={10}
+        class="animate-spin text-accent shrink-0"
+        aria-hidden="true"
+        data-testid="dock-agents-running"
+      />
+      <span
+        class="tabular-nums text-micro text-accent shrink-0"
+        aria-hidden="true"
+        data-testid="dock-agents-running-count">{agentsRunning}</span
+      >
       <span class="sr-only">, {agentsRunning} {agentsRunning === 1 ? "agent" : "agents"} running</span>
     {/if}
   </button>
@@ -305,8 +321,8 @@
     <span
       class="min-w-0 max-w-64 truncate font-mono text-micro text-textMuted @max-[34rem]:hidden"
       data-testid="terminal-checkout-pill"
-      title={contextTitle ?? repoPath ?? "No repository"}
-    >{contextParts.join(" · ")}</span>
+      title={contextTitle ?? repoPath ?? "No repository"}>{contextParts.join(" · ")}</span
+    >
 
     {#if status.primary}
       <span
@@ -315,7 +331,9 @@
         data-testid={STATUS_TESTID[status.primary.kind]}
         title={statusTitle}
       >
-        <span class="truncate">{status.primary.label}</span>{#if status.others.length > 0}<span class="ml-1 shrink-0 tabular-nums">+{status.others.length}</span>{/if}
+        <span class="truncate">{status.primary.label}</span>{#if status.others.length > 0}<span
+            class="ml-1 shrink-0 tabular-nums">+{status.others.length}</span
+          >{/if}
       </span>
     {/if}
 
@@ -328,8 +346,8 @@
         aria-expanded={sessionListOpen}
         aria-controls="terminal-session-list"
         title="Every session slot is in use — show all sessions to close one, or raise the limit in Settings"
-        onclick={onToggleSessionList}
-      >{sessionCountLabel}</button>
+        onclick={onToggleSessionList}>{sessionCountLabel}</button
+      >
     {/if}
 
     {#if showReturnChip && activeSession}
@@ -362,8 +380,8 @@
         disabled={findDisabled}
         aria-label="Find in terminal"
         title="Find in terminal ({platformChord('⌘F', 'Ctrl+Shift+F', os)})"
-        onclick={onFind}
-      ><Search size={13} /></button>
+        onclick={onFind}><Search size={13} /></button
+      >
     {/if}
     <button
       bind:this={overflowEl}
@@ -375,8 +393,8 @@
       data-dock-overflow
       data-testid="dock-overflow"
       title="Dock options"
-      onclick={() => (menuOpen = !menuOpen)}
-    ><Ellipsis size={13} /></button>
+      onclick={() => (menuOpen = !menuOpen)}><Ellipsis size={13} /></button
+    >
     {#if onPopout}
       <button
         type="button"
@@ -384,8 +402,8 @@
         aria-label="Pop out terminal"
         title="Pop out terminal into a separate window"
         data-testid="dock-popout-btn"
-        onclick={onPopout}
-      ><PictureInPicture2 size={13} /></button>
+        onclick={onPopout}><PictureInPicture2 size={13} /></button
+      >
     {/if}
     {#if onToggleExpanded}
       <button
@@ -404,8 +422,8 @@
         class="gp-icon-btn {FOCUS_RING}"
         aria-label="Hide the dock"
         title="Hide the dock ({shortcutTextLabel('⌃`', os)}) — sessions keep running"
-        onclick={onClose}
-      ><ChevronDown size={13} /></button>
+        onclick={onClose}><ChevronDown size={13} /></button
+      >
     {/if}
   </div>
 </div>
@@ -447,7 +465,9 @@
         data-testid="dock-menu-find-session"
         title="Find a session in this repository"
         onclick={() => runItem(onFindSession)}
-      ><ChevronsUpDown size={13} class="shrink-0 text-textMuted" /><span>Find session in this repository</span></button>
+        ><ChevronsUpDown size={13} class="shrink-0 text-textMuted" /><span>Find session in this repository</span
+        ></button
+      >
     {/if}
     {#if canTabOptions}
       <button
@@ -457,7 +477,8 @@
         aria-expanded={tabOptionsOpen}
         data-testid="dock-menu-tab-options"
         onclick={() => runItem(onTabOptions)}
-      ><Settings2 size={13} class="shrink-0 text-textMuted" /><span>Tab options</span></button>
+        ><Settings2 size={13} class="shrink-0 text-textMuted" /><span>Tab options</span></button
+      >
     {/if}
     {#if onToggleDockMode}
       <div class="gp-menu-sep" role="separator"></div>
@@ -486,7 +507,8 @@
           disabled={!canClearScrollback}
           title="Clear scrollback; keep the current prompt and session"
           onclick={() => runItem(onClearScrollback)}
-        ><Trash2 size={13} class="shrink-0 text-textMuted" /><span>Clear scrollback</span></button>
+          ><Trash2 size={13} class="shrink-0 text-textMuted" /><span>Clear scrollback</span></button
+        >
       {:else if section === "console" && canClearOutput}
         <button
           type="button"
@@ -495,7 +517,8 @@
           data-testid="dock-menu-clear-output"
           title="Clear the Console's output"
           onclick={() => runItem(onClearOutput)}
-        ><Trash2 size={13} class="shrink-0 text-textMuted" /><span>Clear output</span></button>
+          ><Trash2 size={13} class="shrink-0 text-textMuted" /><span>Clear output</span></button
+        >
       {/if}
     {/if}
   </div>

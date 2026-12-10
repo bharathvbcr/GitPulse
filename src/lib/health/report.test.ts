@@ -64,9 +64,7 @@ function dependabotReport(
   };
 }
 
-function codeScanningAlert(
-  overrides: Partial<CodeScanningAlertInfo> = {},
-): CodeScanningAlertInfo {
+function codeScanningAlert(overrides: Partial<CodeScanningAlertInfo> = {}): CodeScanningAlertInfo {
   return {
     number: 1,
     rule_id: "js/clear-text-logging",
@@ -151,9 +149,7 @@ describe("formatHealthReport", () => {
     report.bundler_audit_present = true;
     report.scanners_ran = ["cargo", "pip-audit", "govulncheck", "composer", "bundler-audit"];
     const text = formatHealthReport(report);
-    expect(text).toContain(
-      "scanners: cargo-audit, pip-audit, govulncheck, composer-audit, bundler-audit",
-    );
+    expect(text).toContain("scanners: cargo-audit, pip-audit, govulncheck, composer-audit, bundler-audit");
     report.cargo_audit_present = false;
     report.pip_audit_present = false;
     report.govulncheck_present = false;
@@ -200,9 +196,7 @@ describe("formatHealthReport", () => {
     const report = emptyReport();
     expect(formatHealthReport(report)).not.toContain("Audit coverage:");
     report.audit_coverage = { found: 3, audited: 1, unaudited: ["go:go.mod", "uv:uv.lock"] };
-    expect(formatHealthReport(report)).toContain(
-      "Audit coverage: 1 of 3 audited; not audited: go:go.mod, uv:uv.lock.",
-    );
+    expect(formatHealthReport(report)).toContain("Audit coverage: 1 of 3 audited; not audited: go:go.mod, uv:uv.lock.");
   });
 
   it("names local audits that could not run instead of letting counts read as clean", () => {
@@ -226,13 +220,9 @@ describe("formatHealthReport", () => {
       },
     ];
     const text = formatHealthReport(report);
-    expect(text).toContain(
-      "NOTE: checks that did NOT run (CLI missing): npm audit/outdated.",
-    );
+    expect(text).toContain("NOTE: checks that did NOT run (CLI missing): npm audit/outdated.");
     // A skipped check must never coexist with the explicit all-clear.
-    expect(text).not.toContain(
-      "No issues, vulnerabilities or outdated packages were reported.",
-    );
+    expect(text).not.toContain("No issues, vulnerabilities or outdated packages were reported.");
   });
 
   it("does not claim a clean audit when manifests exist but no scanner ran (field bug)", () => {
@@ -322,9 +312,7 @@ describe("formatHealthReport", () => {
     report.ecosystems = [{ family: "cargo", manifests: ["src/main.rs"], note: "" }];
     const text = formatHealthReport(report);
     expect(text).not.toContain("did NOT run");
-    expect(text).toContain(
-      "No issues, vulnerabilities or outdated packages were reported.",
-    );
+    expect(text).toContain("No issues, vulnerabilities or outdated packages were reported.");
   });
 
   it("recognizes audit artifacts in subdirectories", () => {
@@ -424,9 +412,7 @@ describe("formatHealthReport", () => {
     expect(text).toContain("scanners: npm audit, github-dependabot");
     expect(text).toContain("GitHub Dependabot: 2 open alert(s).");
     expect(text).toContain("## GitHub Dependabot alerts (2)");
-    expect(text).toContain(
-      "- [high] npm/lodash < 4.17.19 — Prototype Pollution in lodash",
-    );
+    expect(text).toContain("- [high] npm/lodash < 4.17.19 — Prototype Pollution in lodash");
     expect(text).toContain("ids: GHSA-xxxx-yyyy-zzzz, CVE-2020-8203");
     expect(text).toContain("fix available: 4.17.19");
     expect(text).toContain("alert: https://github.com/acme/repo/security/dependabot/1");
@@ -450,9 +436,7 @@ describe("formatHealthReport", () => {
   it("flags a capped Dependabot list as incomplete coverage too", () => {
     const dependabot = dependabotReport({ truncated: true });
     const text = formatHealthReport(emptyReport(), "/repo", dependabot);
-    expect(text).toContain(
-      "NOTE: the scan was capped; findings below are not complete coverage.",
-    );
+    expect(text).toContain("NOTE: the scan was capped; findings below are not complete coverage.");
     expect(text).toContain("GitHub Dependabot: at least 1 open alert(s).");
     expect(text).toContain("## GitHub Dependabot alerts (at least 1)");
   });
@@ -504,9 +488,7 @@ describe("formatHealthReport", () => {
       error: "Advanced Security must be enabled (HTTP 403)",
     });
     const text = formatHealthReport(emptyReport(), "/repo", null, codeScanning);
-    expect(text).toContain(
-      "code scanning unavailable (Advanced Security must be enabled (HTTP 403))",
-    );
+    expect(text).toContain("code scanning unavailable (Advanced Security must be enabled (HTTP 403))");
     expect(text).not.toContain("GitHub Code Scanning alerts (");
     expect(text).not.toContain("github-code-scanning");
   });
@@ -514,9 +496,7 @@ describe("formatHealthReport", () => {
   it("flags a capped code scanning list as incomplete coverage too", () => {
     const codeScanning = codeScanningReport({ truncated: true });
     const text = formatHealthReport(emptyReport(), "/repo", null, codeScanning);
-    expect(text).toContain(
-      "NOTE: the scan was capped; findings below are not complete coverage.",
-    );
+    expect(text).toContain("NOTE: the scan was capped; findings below are not complete coverage.");
     expect(text).toContain("GitHub Code Scanning: at least 1 open alert(s).");
     expect(text).toContain("## GitHub Code Scanning alerts (at least 1)");
   });
@@ -529,12 +509,7 @@ describe("formatHealthReport", () => {
   });
 
   it("lists both GitHub scanners when Dependabot and code scanning both ran", () => {
-    const text = formatHealthReport(
-      emptyReport(),
-      "/repo",
-      dependabotReport({}, []),
-      codeScanningReport({}, []),
-    );
+    const text = formatHealthReport(emptyReport(), "/repo", dependabotReport({}, []), codeScanningReport({}, []));
     expect(text).toContain("scanners: npm audit, github-dependabot, github-code-scanning");
     expect(text).toContain("GitHub Dependabot: 0 open alert(s).");
     expect(text).toContain("GitHub Code Scanning: 0 open alert(s).");
@@ -573,9 +548,11 @@ describe("formatHealthReport", () => {
   });
 
   it("separates an inventory display cap from audit coverage", () => {
-    const report = { ...emptyReport(), truncated: true, limit_notices: [
-      { resource: "cargo ecosystem artifacts", kept: 24, total: 783, inventory_only: true },
-    ] };
+    const report = {
+      ...emptyReport(),
+      truncated: true,
+      limit_notices: [{ resource: "cargo ecosystem artifacts", kept: 24, total: 783, inventory_only: true }],
+    };
     const text = formatHealthReport(report, "/repo");
     expect(text).toContain("Inventory display was capped");
     expect(text).toContain("cargo ecosystem artifacts: retained 24 of 783");
@@ -585,8 +562,11 @@ describe("formatHealthReport", () => {
 
   it("keeps coverage warnings for mixed, legacy, and unspecified caps", () => {
     const inventory = { resource: "cargo ecosystem artifacts", kept: 24, total: 783, inventory_only: true };
-    for (const notices of [[], [{ ...inventory, inventory_only: undefined }],
-      [inventory, { resource: "cargo lockfiles", kept: 6, total: 7, inventory_only: false }]]) {
+    for (const notices of [
+      [],
+      [{ ...inventory, inventory_only: undefined }],
+      [inventory, { resource: "cargo lockfiles", kept: 6, total: 7, inventory_only: false }],
+    ]) {
       const report = { ...emptyReport(), truncated: true, audit_complete: false, limit_notices: notices };
       expect(inventoryOnlyTruncation(report)).toBe(false);
       expect(formatHealthReport(report, "/repo")).toContain("findings below are not complete coverage");
@@ -633,13 +613,7 @@ describe("formatHealthReport", () => {
   });
 
   it("keeps the explicit all-clear when dead-code ran clean alongside an empty local scan", () => {
-    const text = formatHealthReport(
-      emptyReport(),
-      "/repo",
-      null,
-      null,
-      deadCodeReport({ items: [], total: 0 }),
-    );
+    const text = formatHealthReport(emptyReport(), "/repo", null, null, deadCodeReport({ items: [], total: 0 }));
     expect(text).toContain("Dead-code candidates: 0 symbol(s).");
     expect(text).toContain("No dead-code candidates in the indexed graph");
     expect(text).toContain("No issues, vulnerabilities or outdated packages were reported.");
@@ -711,9 +685,7 @@ describe("audits that ran and failed", () => {
     const report = emptyReport();
     report.cargo_audit_present = true;
     report.cargo_deny_present = false;
-    report.ecosystems = [
-      { family: "cargo", manifests: ["Cargo.lock", "deny.toml"], note: "" },
-    ];
+    report.ecosystems = [{ family: "cargo", manifests: ["Cargo.lock", "deny.toml"], note: "" }];
     expect(skippedAudits(report)).toEqual(["cargo-deny"]);
   });
 
@@ -751,9 +723,7 @@ describe("audits that ran and failed", () => {
     report.ecosystems = [{ family: "go", manifests: ["go.mod"], note: "go" }];
     report.govulncheck_present = true;
     report.audit_complete = false;
-    report.issues = [
-      { severity: "warning", code: "govulncheck_failed", message: "exited 1", path: "go.mod" },
-    ];
+    report.issues = [{ severity: "warning", code: "govulncheck_failed", message: "exited 1", path: "go.mod" }];
 
     expect(skippedAudits(report)).toEqual(["npm audit/outdated"]);
     expect(failedAudits(report)).toEqual(["govulncheck"]);
@@ -780,9 +750,7 @@ describe("audits that ran and failed", () => {
     report.cargo_audit_present = true;
     report.scanners_ran = ["npm", "cargo"];
     report.audit_complete = false;
-    report.issues = [
-      { severity: "warning", code: "cargo_audit_failed", message: "exited 101", path: null },
-    ];
+    report.issues = [{ severity: "warning", code: "cargo_audit_failed", message: "exited 101", path: null }];
     const text = formatHealthReport(report, "/repo");
     expect(text).toContain("ran and FAILED: cargo-audit");
     expect(text).toContain("not complete coverage");
@@ -791,9 +759,7 @@ describe("audits that ran and failed", () => {
   /** An issue code that is not an audit failure must not be read as one. */
   it("ignores ordinary issues", () => {
     const report = emptyReport();
-    report.issues = [
-      { severity: "warning", code: "lockfile_missing", message: "no lockfile", path: null },
-    ];
+    report.issues = [{ severity: "warning", code: "lockfile_missing", message: "no lockfile", path: null }];
     expect(failedAudits(report)).toEqual([]);
     expect(coverageGap(report)).toBeNull();
   });
@@ -821,30 +787,66 @@ describe("formatHealthReport producer-owned fields", () => {
     report.truncated = true;
     report.limit_notices = [{ resource: evil("notice"), kept: 1, total: 2 }];
     report.issues = [{ severity: evil("sev"), code: evil("code"), message: evil("message"), path: evil("path") }];
-    report.vulnerabilities = [{
-      name: evil("name"), severity: evil("vsev"), is_direct: true, title: evil("title"), url: evil("url"),
-      range: evil("range"), fix_available: evil("fix"), via: [evil("via")], ecosystem: evil("eco"),
-    }];
+    report.vulnerabilities = [
+      {
+        name: evil("name"),
+        severity: evil("vsev"),
+        is_direct: true,
+        title: evil("title"),
+        url: evil("url"),
+        range: evil("range"),
+        fix_available: evil("fix"),
+        via: [evil("via")],
+        ecosystem: evil("eco"),
+      },
+    ];
     report.audit = { info: 0, low: 0, moderate: 0, high: 1, critical: 0, total: 1 };
-    report.outdated = [{
-      name: evil("pkg"), current: evil("cur"), wanted: evil("want"), latest: evil("latest"),
-      dep_type: evil("dep"), location: evil("loc"),
-    }];
+    report.outdated = [
+      {
+        name: evil("pkg"),
+        current: evil("cur"),
+        wanted: evil("want"),
+        latest: evil("latest"),
+        dep_type: evil("dep"),
+        location: evil("loc"),
+      },
+    ];
     const text = formatHealthReport(
       report,
       evil("/repo"),
-      dependabotReport({}, [dependabotAlert({
-        package: evil("dpkg"), ecosystem: evil("deco"), severity: evil("dsev"), title: evil("dtitle"),
-        vulnerable_range: evil("drange"), advisory_id: evil("ghsa"), cve_id: evil("cve"),
-        manifest_path: evil("manifest"), first_patched: evil("patched"), url: evil("durl"),
-      })]),
-      codeScanningReport({}, [codeScanningAlert({
-        rule_id: evil("rule"), severity: evil("csev"), title: evil("ctitle"), tool: evil("tool"),
-        tool_version: evil("tv"), path: evil("cpath"), url: evil("curl"),
-      })]),
-      deadCodeReport({ walk_incomplete: evil("walk") }, [deadFinding({
-        symbol_name: evil("sym"), file_path: evil("file"), is_exempt: true, exemption_reason: evil("exempt"),
-      })]),
+      dependabotReport({}, [
+        dependabotAlert({
+          package: evil("dpkg"),
+          ecosystem: evil("deco"),
+          severity: evil("dsev"),
+          title: evil("dtitle"),
+          vulnerable_range: evil("drange"),
+          advisory_id: evil("ghsa"),
+          cve_id: evil("cve"),
+          manifest_path: evil("manifest"),
+          first_patched: evil("patched"),
+          url: evil("durl"),
+        }),
+      ]),
+      codeScanningReport({}, [
+        codeScanningAlert({
+          rule_id: evil("rule"),
+          severity: evil("csev"),
+          title: evil("ctitle"),
+          tool: evil("tool"),
+          tool_version: evil("tv"),
+          path: evil("cpath"),
+          url: evil("curl"),
+        }),
+      ]),
+      deadCodeReport({ walk_incomplete: evil("walk") }, [
+        deadFinding({
+          symbol_name: evil("sym"),
+          file_path: evil("file"),
+          is_exempt: true,
+          exemption_reason: evil("exempt"),
+        }),
+      ]),
     );
     assertContained(text);
     // Structure the formatter owns survives.

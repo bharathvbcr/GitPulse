@@ -17,12 +17,7 @@ export interface ConsoleFollowUp {
   timeoutSecs?: number;
 }
 
-export type ConsoleExecutionKind =
-  | "ok"
-  | "failed"
-  | "timed_out"
-  | "blocked"
-  | "error";
+export type ConsoleExecutionKind = "ok" | "failed" | "timed_out" | "blocked" | "error";
 
 export interface ConsoleOutputAnalysis {
   kind: ConsoleExecutionKind;
@@ -233,9 +228,7 @@ export function analyzeConsoleExecution(
   }
 
   const res = entry.result;
-  const rawCombined = [res?.stderr_tail ?? "", res?.stdout_tail ?? "", entry.error ?? ""]
-    .filter(Boolean)
-    .join("\n");
+  const rawCombined = [res?.stderr_tail ?? "", res?.stdout_tail ?? "", entry.error ?? ""].filter(Boolean).join("\n");
   const cleanOutput = stripAnsi(rawCombined);
   const fileRefs = extractFileReferences(cleanOutput, 8);
   const followUps: ConsoleFollowUp[] = [];
@@ -309,7 +302,10 @@ export function analyzeConsoleExecution(
 
   if (runPassed(res)) {
     const cmd = normalizeCmd(entry.command);
-    if (cmd.startsWith("git status") && (hasDirtyGitOutput(cleanOutput) || (context?.git && context.git.staged + context.git.unstaged > 0))) {
+    if (
+      cmd.startsWith("git status") &&
+      (hasDirtyGitOutput(cleanOutput) || (context?.git && context.git.staged + context.git.unstaged > 0))
+    ) {
       addFollowUp(followUps, seen, {
         id: "next-diff-stat",
         command: "git diff --stat",
@@ -383,7 +379,11 @@ export function analyzeConsoleExecution(
     }
   }
 
-  if (/local changes.*would be overwritten|Please commit your changes or stash them|cannot (?:pull with )?rebase: You have unstaged changes|working tree is not clean|uncommitted changes/i.test(cleanOutput)) {
+  if (
+    /local changes.*would be overwritten|Please commit your changes or stash them|cannot (?:pull with )?rebase: You have unstaged changes|working tree is not clean|uncommitted changes/i.test(
+      cleanOutput,
+    )
+  ) {
     addFollowUp(followUps, seen, {
       id: "diag-dirty-status",
       command: "git status --short",
@@ -426,7 +426,11 @@ export function analyzeConsoleExecution(
   const depFix = installCommandFor(cleanOutput, entry.command, context);
   if (depFix) addFollowUp(followUps, seen, depFix);
 
-  if (/: command not found|not recognized as an internal or external command|executable file not found|ENOENT|No such file or directory/i.test(cleanOutput)) {
+  if (
+    /: command not found|not recognized as an internal or external command|executable file not found|ENOENT|No such file or directory/i.test(
+      cleanOutput,
+    )
+  ) {
     addFollowUp(followUps, seen, {
       id: "diag-cmd-not-found-shell",
       command: entry.command,
@@ -449,10 +453,7 @@ export function analyzeConsoleExecution(
 /**
  * Formats a bounded diagnostic prompt (< 4000 chars) for Mavi from a Console run.
  */
-export function buildMaviDiagnosticPrompt(
-  entry: ConsoleExecutionLike,
-  analysis: ConsoleOutputAnalysis,
-): string {
+export function buildMaviDiagnosticPrompt(entry: ConsoleExecutionLike, analysis: ConsoleOutputAnalysis): string {
   const statusParts: string[] = [analysis.kind];
   if (entry.result) {
     if (entry.result.timed_out) statusParts.push("timed out");

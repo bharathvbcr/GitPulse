@@ -52,7 +52,7 @@ describe("restoring a session left on the reflog", () => {
     expect(load({ viewTab: "work" }).historyList).toBeUndefined();
   });
 
-  it("reads anything but the literal \"moves\" as the commit graph", () => {
+  it('reads anything but the literal "moves" as the commit graph', () => {
     for (const junk of [true, "MOVES", "commits", 1, null, {}, ["moves"], ["suspects"]]) {
       expect(load({ viewTab: "history", historyList: junk }).historyList, String(junk)).toBeUndefined();
     }
@@ -93,8 +93,12 @@ describe("restoring a session left on regression suspects", () => {
   });
 
   it("keeps a list a newer build wrote when the section is a live one", () => {
-    expect(load({ viewTab: "history", viewSections: { history: "graph" }, historyList: "moves" }).historyList).toBe("moves");
-    expect(load({ viewTab: "history", viewSections: { history: "diff" }, historyList: "suspects" }).historyList).toBe("suspects");
+    expect(load({ viewTab: "history", viewSections: { history: "graph" }, historyList: "moves" }).historyList).toBe(
+      "moves",
+    );
+    expect(load({ viewTab: "history", viewSections: { history: "diff" }, historyList: "suspects" }).historyList).toBe(
+      "suspects",
+    );
   });
 
   it("round-trips the Suspects list", () => {

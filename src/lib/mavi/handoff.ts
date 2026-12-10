@@ -51,7 +51,8 @@ export function terminalHolding(
 
 /** Whether "Continue in terminal" can be offered now, and why not when it cannot. */
 export function canContinueInTerminal(record: ThreadRecord): HandoffResult {
-  if (record.target.kind !== "local") return { ok: false, reason: "A thread on an SSH host cannot move to this computer's terminal." };
+  if (record.target.kind !== "local")
+    return { ok: false, reason: "A thread on an SSH host cannot move to this computer's terminal." };
   if (!record.conversationId) return { ok: false, reason: "The agent has not saved a conversation yet." };
   if (record.movedToTerminalAt) return { ok: false, reason: "This conversation is already in a terminal tab." };
   const summary = maviStore.summaryOf(record);
@@ -96,7 +97,10 @@ export async function continueInTerminal(key: string): Promise<HandoffResult> {
     return { ok: false, reason: "Claude Code saved no conversation for this thread yet, so there is nothing to move." };
   }
   if (transcript?.state !== "found") {
-    return { ok: false, reason: `Couldn't confirm the conversation was saved: ${transcript?.reason ?? "no answer"}. Nothing was moved.` };
+    return {
+      ok: false,
+      reason: `Couldn't confirm the conversation was saved: ${transcript?.reason ?? "no answer"}. Nothing was moved.`,
+    };
   }
   const holder = terminalHolding(conversationId);
   if (holder) {
@@ -113,7 +117,10 @@ export async function continueInTerminal(key: string): Promise<HandoffResult> {
     return { ok: true, note: "This conversation was already open in a terminal tab; showing it." };
   }
   if (get(terminalSessions).length >= get(terminalSessionLimit)) {
-    return { ok: false, reason: "The terminal dock is at its session limit. Close a session first; nothing was moved." };
+    return {
+      ok: false,
+      reason: "The terminal dock is at its session limit. Close a session first; nothing was moved.",
+    };
   }
   const tabPath = await openTab(root);
   if (!tabPath) return { ok: false, reason: "Couldn't open this repository as a tab. Nothing was moved." };
@@ -141,7 +148,10 @@ export async function continueInTerminal(key: string): Promise<HandoffResult> {
   } catch (error) {
     maviStore.markMoved(key, false);
     const why = error instanceof Error ? error.message : String(error);
-    return { ok: false, reason: `Couldn't start it in the terminal: ${why} The conversation is intact; resume it here.` };
+    return {
+      ok: false,
+      reason: `Couldn't start it in the terminal: ${why} The conversation is intact; resume it here.`,
+    };
   }
   return { ok: true };
 }
@@ -153,7 +163,10 @@ export async function bringBackToMavi(key: string, acknowledged = false): Promis
   const holder = terminalHolding(record.conversationId);
   if (holder) {
     await focusTerminalSession(holder);
-    return { ok: false, reason: "The conversation is still running in a terminal tab (shown now). End it there, then bring it back." };
+    return {
+      ok: false,
+      reason: "The conversation is still running in a terminal tab (shown now). End it there, then bring it back.",
+    };
   }
   try {
     await maviStore.resume(key, acknowledged);
@@ -167,7 +180,8 @@ export async function bringBackToMavi(key: string, acknowledged = false): Promis
 /** A plain shell in the thread's worktree, in the dock. Starts nothing in Mavi. */
 export async function openShellHere(key: string): Promise<HandoffResult> {
   const record = maviStore.record(key);
-  if (!record || record.target.kind !== "local") return { ok: false, reason: "Only a thread on this computer has a local worktree." };
+  if (!record || record.target.kind !== "local")
+    return { ok: false, reason: "Only a thread on this computer has a local worktree." };
   const tabPath = await openTab(record.target.root);
   if (!tabPath) return { ok: false, reason: "Couldn't open this repository as a tab." };
   try {
@@ -195,8 +209,11 @@ export interface TerminalConversation {
 export function terminalConversation(
   tabKey: string,
   records: readonly TerminalSessionRecord[] = get(terminalSessions),
-  byTerminal: (ptyId: string) => { sessionId: string; repoPath: string; startDir: string | null; mode: PermissionMode | null } | undefined = (id) =>
-    hostedClaude.byTerminal(id),
+  byTerminal: (
+    ptyId: string,
+  ) => { sessionId: string; repoPath: string; startDir: string | null; mode: PermissionMode | null } | undefined = (
+    id,
+  ) => hostedClaude.byTerminal(id),
 ): TerminalConversation | { reason: string } {
   const record = records.find((r) => r.key === tabKey);
   if (!record) return { reason: "That terminal tab is gone." };
@@ -204,7 +221,12 @@ export function terminalConversation(
   const hosted = record.sessionId ? byTerminal(record.sessionId) : undefined;
   if (!hosted) return { reason: "GitPulse cannot tell which Claude Code conversation this tab is running." };
   const sub = hosted.startDir?.trim();
-  const cwd = !sub || sub === "." ? hosted.repoPath : sub.startsWith("/") || /^[A-Za-z]:[\\/]/.test(sub) ? sub : `${hosted.repoPath}/${sub}`;
+  const cwd =
+    !sub || sub === "."
+      ? hosted.repoPath
+      : sub.startsWith("/") || /^[A-Za-z]:[\\/]/.test(sub)
+        ? sub
+        : `${hosted.repoPath}/${sub}`;
   return {
     tabKey,
     conversationId: hosted.sessionId.toLowerCase(),
@@ -250,7 +272,7 @@ export async function continueInMavi(
     const why =
       check.state === "elsewhere"
         ? "Claude Code saved this conversation for a subdirectory or another worktree, and resumes it only there. Keep it in the terminal."
-        : check.reason ?? "Couldn't find the conversation.";
+        : (check.reason ?? "Couldn't find the conversation.");
     return { ok: false, reason: `${why} Nothing was moved.` };
   }
   const root = check.root;
@@ -263,7 +285,10 @@ export async function continueInMavi(
   }
   const live = Object.values(maviStore.summaries).filter((s) => s.phase !== "ended").length;
   if (live >= MAX_LIVE_THREADS) {
-    return { ok: false, reason: `${MAX_LIVE_THREADS} Mavi threads are already running. End one first; nothing was moved.` };
+    return {
+      ok: false,
+      reason: `${MAX_LIVE_THREADS} Mavi threads are already running. End one first; nothing was moved.`,
+    };
   }
   const mode: MaviModeId = found.mode ?? "ask";
   if (!(await confirm({ ...found, root, mode }))) return { ok: false, reason: "" };
@@ -272,7 +297,10 @@ export async function continueInMavi(
   try {
     await record?.close();
   } catch (error) {
-    return { ok: false, reason: `Couldn't end the terminal session: ${error instanceof Error ? error.message : String(error)}` };
+    return {
+      ok: false,
+      reason: `Couldn't end the terminal session: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
   if (!(await waitForTabEnd(tabKey, found.conversationId))) {
     return {

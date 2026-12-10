@@ -1,10 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CodeintelEdge, CodeintelFileSymbol, CodeintelNeighbors } from "../codeintel/types";
-import {
-  extractDirectCallers,
-  formatSymbolLensForAgent,
-  pickEnclosingSymbol,
-} from "./symbolQuickLens";
+import { extractDirectCallers, formatSymbolLensForAgent, pickEnclosingSymbol } from "./symbolQuickLens";
 
 function edgeResponse(items: CodeintelEdge[]) {
   return {

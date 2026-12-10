@@ -76,7 +76,10 @@
       // A cancelled save panel is the person's choice, not a failure: say nothing.
       if (outcome.status === "saved") saveNote = { tone: "ok", text: `Saved ${outcome.fileName}.` };
       else if (outcome.status === "requested")
-        saveNote = { tone: "ok", text: `Requested a download of ${outcome.fileName}. If no file appears, use Copy SVG.` };
+        saveNote = {
+          tone: "ok",
+          text: `Requested a download of ${outcome.fileName}. If no file appears, use Copy SVG.`,
+        };
     } catch (error) {
       if (run !== saveRun) return;
       const copy = describeFailure({ verb: "save", object: "the card" }, error);
@@ -89,8 +92,8 @@
      click and the enter and exit transitions. -->
 <Dialog {open} size="lg" title="Export Pulse summary card" onclose={closeModal}>
   <p class="m-0 mb-3 text-xs text-textMuted">
-    Ready for GitHub READMEs, repository wikis, and documentation. Every tile carries its own
-    definition, and a scan that did not run reads as an em dash rather than a zero.
+    Ready for GitHub READMEs, repository wikis, and documentation. Every tile carries its own definition, and a scan
+    that did not run reads as an em dash rather than a zero.
   </p>
 
   <!-- The card is authored at a fixed 820px; scale it to the dialog rather than

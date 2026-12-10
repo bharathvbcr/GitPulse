@@ -4,7 +4,14 @@ import { createSessionLifecycle, type SessionTransport } from "./sessionLifecycl
 import { createSessionRegistry } from "./sessionRegistry";
 import { listingFamily } from "./detachedSessions";
 import {
-  CLOSE_SLOW_NOTICE, CONTEXT_READ_MS, CONTROL_QUICK_MS, FAMILY_LOOKUP_MS, KEEP_MS, KILL_HARD_MS, KILL_SOFT_MS, RENDERER_DRAIN_MS,
+  CLOSE_SLOW_NOTICE,
+  CONTEXT_READ_MS,
+  CONTROL_QUICK_MS,
+  FAMILY_LOOKUP_MS,
+  KEEP_MS,
+  KILL_HARD_MS,
+  KILL_SOFT_MS,
+  RENDERER_DRAIN_MS,
 } from "./inputQueue";
 
 /**
@@ -15,9 +22,20 @@ import {
  * into "Close failed; use Sessions to try again".
  */
 
-function deferred<T>() { let resolve!: (value: T) => void; const promise = new Promise<T>((r) => { resolve = r; }); return { promise, resolve }; }
-const flush = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
-const later = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); await flush(); };
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+const flush = async () => {
+  for (let i = 0; i < 30; i++) await Promise.resolve();
+};
+const later = async (ms: number) => {
+  await vi.advanceTimersByTimeAsync(ms);
+  await flush();
+};
 
 /**
  * A clock the test can stall: `block` models a blocked JS thread (wall time
@@ -46,14 +64,34 @@ function fixture(overrides: Partial<SessionTransport> = {}, extras: Extras = {})
   const registry = createSessionRegistry();
   const transport = {
     spawn: vi.fn(overrides.spawn ?? (async () => ({ id: "native-a", shell: "/bin/sh", cwd: "/repo" }))),
-    write: vi.fn(async () => {}), resize: vi.fn(async () => {}),
+    write: vi.fn(async () => {}),
+    resize: vi.fn(async () => {}),
     kill: vi.fn(overrides.kill ?? (async () => {})),
     detach: vi.fn(overrides.detach ?? (async () => true)),
   };
-  const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn(), slow: vi.fn() };
+  const hooks = {
+    state: vi.fn(),
+    started: vi.fn(),
+    output: vi.fn(),
+    exit: vi.fn(),
+    reset: vi.fn(),
+    warning: vi.fn(),
+    slow: vi.fn(),
+  };
   const owner = createSessionLifecycle({
-    key: "tab-a", repoPath: "/repo", label: "Shell", registry, transport, hooks, ...extras,
-    bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }), subscribe: () => () => {} },
+    key: "tab-a",
+    repoPath: "/repo",
+    label: "Shell",
+    registry,
+    transport,
+    hooks,
+    ...extras,
+    bus: {
+      prepare: async () => () => {},
+      pendingCount: () => 0,
+      openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+      subscribe: () => () => {},
+    },
   });
   return { owner, registry, transport, hooks };
 }
@@ -61,7 +99,14 @@ function fixture(overrides: Partial<SessionTransport> = {}, extras: Extras = {})
 function keeper() {
   const adopted: string[] = [];
   const keep = vi.fn(async (id: string) => (slot: Slot) => {
-    slot.handOver({ key: `detached:${id}`, repoPath: "/repo", label: "Shell", status: "Still running", sessionId: id, close: async () => {} });
+    slot.handOver({
+      key: `detached:${id}`,
+      repoPath: "/repo",
+      label: "Shell",
+      status: "Still running",
+      sessionId: id,
+      close: async () => {},
+    });
     adopted.push(id);
   });
   return { keep, adopted };
@@ -74,21 +119,27 @@ describe("a close on a slow host", () => {
     // ~10 s under load, and the frontend gave up at 5 s.
     vi.useFakeTimers();
     try {
-      const pending = deferred<void>(), f = fixture({ kill: () => pending.promise });
+      const pending = deferred<void>(),
+        f = fixture({ kill: () => pending.promise });
       await f.owner.start();
       const closing = f.owner.close();
       await later(6000);
-      pending.resolve(); await closing;
+      pending.resolve();
+      await closing;
       expect(f.hooks.state).not.toHaveBeenCalledWith("error", expect.stringContaining("Close failed"));
       expect(get(f.registry)).toHaveLength(0);
-      f.owner.dispose(); await flush();
-    } finally { vi.useRealTimers(); }
+      f.owner.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("says a slow close is slow, in the view and in Sessions, and retracts it when the kill answers", async () => {
     vi.useFakeTimers();
     try {
-      const pending = deferred<void>(), f = fixture({ kill: () => pending.promise });
+      const pending = deferred<void>(),
+        f = fixture({ kill: () => pending.promise });
       await f.owner.start();
       const closing = f.owner.close();
       await later(KILL_SOFT_MS - 500);
@@ -96,13 +147,17 @@ describe("a close on a slow host", () => {
       await later(1000);
       expect(f.hooks.slow).toHaveBeenCalledWith(CLOSE_SLOW_NOTICE);
       expect(get(f.registry)[0].status).toBe(CLOSE_SLOW_NOTICE);
-      pending.resolve(); await closing;
+      pending.resolve();
+      await closing;
       expect(f.hooks.slow).toHaveBeenLastCalledWith(null);
       expect(f.hooks.state).not.toHaveBeenCalledWith("error", expect.anything());
       expect(f.hooks.state).toHaveBeenLastCalledWith("exited");
       expect(get(f.registry)).toHaveLength(0);
-      f.owner.dispose(); await flush();
-    } finally { vi.useRealTimers(); }
+      f.owner.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a kill with no answer keeps the slot and the process until the hard bound, then says Close failed", async () => {
@@ -118,30 +173,40 @@ describe("a close on a slow host", () => {
       expect(f.hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("Close failed"));
       expect(get(f.registry)).toHaveLength(1);
       expect(f.hooks.slow).toHaveBeenLastCalledWith(null);
-      f.owner.dispose(); await flush();
-    } finally { vi.useRealTimers(); }
+      f.owner.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("does not charge a blocked page to the host: a 40 s page stall around a kill is not a failed close", async () => {
     vi.useFakeTimers();
     try {
-      const clock = stallableClock(), pending = deferred<void>(), f = fixture({ kill: () => pending.promise }, { clock });
+      const clock = stallableClock(),
+        pending = deferred<void>(),
+        f = fixture({ kill: () => pending.promise }, { clock });
       await f.owner.start();
       const closing = f.owner.close();
       await later(2000);
       await clock.block(40_000);
       await flush();
       expect(f.hooks.state).not.toHaveBeenCalledWith("error", expect.anything());
-      pending.resolve(); await closing;
+      pending.resolve();
+      await closing;
       expect(get(f.registry)).toHaveLength(0);
-      f.owner.dispose(); await flush();
-    } finally { vi.useRealTimers(); }
+      f.owner.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("counts no time while the window is hidden: a failure nobody can see is not reported", async () => {
     vi.useFakeTimers();
     try {
-      const clock = stallableClock(), f = fixture({ kill: () => new Promise<void>(() => {}) }, { clock });
+      const clock = stallableClock(),
+        f = fixture({ kill: () => new Promise<void>(() => {}) }, { clock });
       await f.owner.start();
       const closing = f.owner.close().catch((error: unknown) => error);
       await later(10_000);
@@ -153,8 +218,11 @@ describe("a close on a slow host", () => {
       expect(f.hooks.state).not.toHaveBeenCalledWith("error", expect.anything());
       await later(2000);
       expect(await closing).toBeInstanceOf(Error);
-      f.owner.dispose(); await flush();
-    } finally { vi.useRealTimers(); }
+      f.owner.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a restart whose renderer drains at 8 s still starts the replacement", async () => {
@@ -167,17 +235,22 @@ describe("a close on a slow host", () => {
       const restarted = f.owner.restart();
       await later(8000);
       expect(f.transport.spawn).toHaveBeenCalledTimes(1);
-      drained.resolve(); await restarted;
+      drained.resolve();
+      await restarted;
       expect(f.transport.spawn).toHaveBeenCalledTimes(2);
       expect(f.hooks.state).not.toHaveBeenCalledWith("error", expect.anything());
-      f.owner.dispose(); await flush();
-    } finally { vi.useRealTimers(); }
+      f.owner.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a renderer that never drains fails the restart at its bound, and a hidden window does not count", async () => {
     vi.useFakeTimers();
     try {
-      const clock = stallableClock(), f = fixture({}, { clock });
+      const clock = stallableClock(),
+        f = fixture({}, { clock });
       await f.owner.start();
       f.hooks.reset.mockImplementation(() => new Promise<void>(() => {}));
       const restarted = f.owner.restart();
@@ -188,11 +261,18 @@ describe("a close on a slow host", () => {
       clock.hiddenNow = false;
       await later(4000);
       expect(f.hooks.state).not.toHaveBeenCalledWith("error", expect.anything());
-      await later(2000); await restarted;
-      expect(f.hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("Draining terminal renderer timed out"));
+      await later(2000);
+      await restarted;
+      expect(f.hooks.state).toHaveBeenLastCalledWith(
+        "error",
+        expect.stringContaining("Draining terminal renderer timed out"),
+      );
       expect(f.transport.spawn).toHaveBeenCalledTimes(1);
-      f.owner.dispose(); await flush();
-    } finally { vi.useRealTimers(); }
+      f.owner.dispose();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -200,16 +280,20 @@ describe("a view going away on a slow host", () => {
   it("a detach that answers at 6 s still hands the session to Sessions", async () => {
     vi.useFakeTimers();
     try {
-      const { keep, adopted } = keeper(), pending = deferred<boolean>();
+      const { keep, adopted } = keeper(),
+        pending = deferred<boolean>();
       const f = fixture({ detach: () => pending.promise }, { keep });
       await f.owner.start();
       f.owner.dispose();
       await later(6000);
-      pending.resolve(true); await flush();
+      pending.resolve(true);
+      await flush();
       expect(adopted).toEqual(["native-a"]);
       expect(get(f.registry).map((r) => r.key)).toEqual(["detached:native-a"]);
       expect(f.transport.kill).not.toHaveBeenCalled();
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a detach with no answer keeps ownership and says so, only at its bound", async () => {
@@ -225,7 +309,9 @@ describe("a view going away on a slow host", () => {
       expect(get(f.registry)[0].status).toContain("couldn't be detached");
       expect(adopted).toEqual([]);
       expect(f.transport.kill).not.toHaveBeenCalled();
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("an idle shell whose context answers at 3 s is still ended, not left in Sessions", async () => {
@@ -240,7 +326,9 @@ describe("a view going away on a slow host", () => {
       expect(f.transport.kill).toHaveBeenCalledWith("native-a");
       expect(f.transport.detach).not.toHaveBeenCalled();
       expect(get(f.registry)).toHaveLength(0);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a context read with no answer is unknown, not idle: the process is kept, at the read bound", async () => {
@@ -255,24 +343,44 @@ describe("a view going away on a slow host", () => {
       await later(1000);
       expect(f.transport.detach).toHaveBeenCalledWith("native-a");
       expect(f.transport.kill).not.toHaveBeenCalled();
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("a session listing that answers at 8 s still lists the session in Sessions", async () => {
     vi.useFakeTimers();
     try {
       const adopted: string[] = [];
-      const keep = vi.fn((id: string) => new Promise<(slot: Slot) => void>((resolve) => setTimeout(() => resolve((slot) => {
-        slot.handOver({ key: `detached:${id}`, repoPath: "/repo", label: "Shell", status: "Still running", sessionId: id, close: async () => {} });
-        adopted.push(id);
-      }), 8000)));
+      const keep = vi.fn(
+        (id: string) =>
+          new Promise<(slot: Slot) => void>((resolve) =>
+            setTimeout(
+              () =>
+                resolve((slot) => {
+                  slot.handOver({
+                    key: `detached:${id}`,
+                    repoPath: "/repo",
+                    label: "Shell",
+                    status: "Still running",
+                    sessionId: id,
+                    close: async () => {},
+                  });
+                  adopted.push(id);
+                }),
+              8000,
+            ),
+          ),
+      );
       const f = fixture({}, { keep });
       await f.owner.start();
       f.owner.dispose();
       await later(9000);
       expect(adopted).toEqual(["native-a"]);
       expect(KEEP_MS).toBeGreaterThan(8000);
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("the family lookup alone is bounded and advisory: a lookup stuck behind git leaves the session listed with no family", async () => {
@@ -282,12 +390,16 @@ describe("a view going away on a slow host", () => {
       const answer = listingFamily({ run_id: "run-1", repo: "/repo" }, stuck);
       await later(FAMILY_LOOKUP_MS - 500);
       let settled = false;
-      void answer.then(() => { settled = true; });
+      void answer.then(() => {
+        settled = true;
+      });
       await flush();
       expect(settled).toBe(false);
       await later(1000);
       expect(await answer).toBeNull();
-    } finally { vi.useRealTimers(); }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("the family lookup keeps a real answer, skips sessions that are not task attempts, and treats a failed lookup as standing alone", async () => {
@@ -297,6 +409,10 @@ describe("a view going away on a slow host", () => {
     lookup.mockClear();
     expect(await listingFamily({ run_id: null, repo: "/repo" }, lookup)).toBeNull();
     expect(lookup).not.toHaveBeenCalled();
-    expect(await listingFamily({ run_id: "run-1", repo: "/repo" }, async () => { throw new Error("resolve failed"); })).toBeNull();
+    expect(
+      await listingFamily({ run_id: "run-1", repo: "/repo" }, async () => {
+        throw new Error("resolve failed");
+      }),
+    ).toBeNull();
   });
 });

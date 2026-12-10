@@ -144,24 +144,14 @@ export interface ApprovalTicket {
 export interface ApprovalResolvedEvent {
   readonly ticket_id: string;
   readonly host_id: string;
-  readonly outcome:
-    | "applied"
-    | "not_applied"
-    | "expired"
-    | "cancelled"
-    | "rejected"
-    | "revoked";
+  readonly outcome: "applied" | "not_applied" | "expired" | "cancelled" | "rejected" | "revoked";
   readonly applied_decision?: ApprovalDecisionKind;
   readonly resolved_by?: string;
   readonly reason?: string;
   readonly resolved_at: number;
 }
 
-export type SteeringDeliveryMode =
-  | "immediate"
-  | "queued_next_turn"
-  | "wake_resume"
-  | "unsupported";
+export type SteeringDeliveryMode = "immediate" | "queued_next_turn" | "wake_resume" | "unsupported";
 
 /** Matches `src-tauri/crates/waylode-protocol/src/wire.rs` `SteeringPreviewReq/Resp` (board #18). */
 export interface SteeringPreviewReq {
@@ -373,12 +363,7 @@ export type ControlPlaneEvent =
 export interface BannerAlert {
   readonly id: string;
   readonly severity: "info" | "warning" | "error";
-  readonly kind:
-    | "not_applied"
-    | "steering_expired"
-    | "cursor_gap"
-    | "revoked"
-    | "pty_locked";
+  readonly kind: "not_applied" | "steering_expired" | "cursor_gap" | "revoked" | "pty_locked";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;
@@ -498,20 +483,13 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   if (obj.v !== 1) {
     throw new Error(`Unsupported pairing QR version: ${String(obj.v)}`);
   }
-  const required = [
-    "host_id",
-    "relay_url",
-    "host_x25519_pub_b64",
-    "pairing_token",
-    "safety_code",
-  ] as const;
+  const required = ["host_id", "relay_url", "host_x25519_pub_b64", "pairing_token", "safety_code"] as const;
   for (const field of required) {
     if (typeof obj[field] !== "string" || (obj[field] as string).length === 0) {
       throw new Error(`Invalid pairing QR payload: missing "${field}".`);
     }
   }
-  const invalid = (field: string, why: string): Error =>
-    new Error(`Invalid pairing QR payload: "${field}" ${why}.`);
+  const invalid = (field: string, why: string): Error => new Error(`Invalid pairing QR payload: "${field}" ${why}.`);
   let relay: URL;
   try {
     relay = new URL(obj.relay_url as string);

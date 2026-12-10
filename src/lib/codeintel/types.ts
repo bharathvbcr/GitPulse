@@ -3,11 +3,7 @@
  */
 
 // walkIncomplete.ts imports nothing, so this cannot cycle back through here.
-import {
-  boundText,
-  summarizeWalkIncomplete,
-  WALK_INCOMPLETE_MAX_CHARS,
-} from "./walkIncomplete";
+import { boundText, summarizeWalkIncomplete, WALK_INCOMPLETE_MAX_CHARS } from "./walkIncomplete";
 import { isRecord } from "../record";
 
 export interface CodeintelSymbolHit {
@@ -165,9 +161,7 @@ function requiredStringList(value: unknown, command: string, field: string): str
   return value;
 }
 
-export function unverifiedSourceFreshness(
-  reason = "this query did not verify whole-tree freshness",
-): SourceFreshness {
+export function unverifiedSourceFreshness(reason = "this query did not verify whole-tree freshness"): SourceFreshness {
   return { fresh: null, reason };
 }
 
@@ -256,10 +250,7 @@ function boundStatusReason(reason: string | null | undefined): string | null | u
  * `.available` / `.length` off that and crash the pane, which tore its
  * effects down so a reactive loop looked like a clean stress run.
  */
-export function parseCodeintelResponse<T>(
-  value: unknown,
-  command = "codeintel",
-): CodeintelResponse<T> {
+export function parseCodeintelResponse<T>(value: unknown, command = "codeintel"): CodeintelResponse<T> {
   if (!isRecord(value)) {
     throw new Error(`${command} returned no payload`);
   }
@@ -426,10 +417,7 @@ export function parseCodeintelFileSymbols(
  * Unwraps `cmd_codeintel_status`. A null IPC result used to become
  * `graph.value.available` in Health and crash the pane mid-scan.
  */
-export function parseCodeintelStatus(
-  value: unknown,
-  command = "cmd_codeintel_status",
-): CodeintelStatus {
+export function parseCodeintelStatus(value: unknown, command = "cmd_codeintel_status"): CodeintelStatus {
   if (!isRecord(value)) {
     throw new Error(`${command} returned no payload`);
   }
@@ -784,8 +772,7 @@ export function parseSuiteReport(value: unknown, command = "devcouncil"): SuiteR
       complete: suite.complete === true,
     },
     doctor: isRecord(value.doctor) ? (value.doctor as unknown as DoctorReport) : null,
-    doctor_reason:
-      reason ?? (warnings === null ? `${command} returned no warning list` : null),
+    doctor_reason: reason ?? (warnings === null ? `${command} returned no warning list` : null),
     warnings: warnings ?? [],
   };
 }
@@ -801,8 +788,7 @@ export function parseIntegrationPlan(value: unknown, command = "devmap"): Integr
   if (value.available === true && !Array.isArray(value.entries)) {
     throw new Error(`${command} claimed availability without an entry list`);
   }
-  const count = (raw: unknown) =>
-    typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : 0;
+  const count = (raw: unknown) => (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : 0);
   return {
     available: value.available === true,
     host: value.host,
@@ -810,9 +796,7 @@ export function parseIntegrationPlan(value: unknown, command = "devmap"): Integr
     applied: value.applied === true,
     reason: optionalString(value.reason) ?? null,
     entries: Array.isArray(value.entries) ? (value.entries as IntegrationEntry[]) : [],
-    notes: Array.isArray(value.notes)
-      ? value.notes.filter((note): note is string => typeof note === "string")
-      : [],
+    notes: Array.isArray(value.notes) ? value.notes.filter((note): note is string => typeof note === "string") : [],
     repo_changes: count(value.repo_changes),
     outside_changes: count(value.outside_changes),
     protected: Array.isArray(value.protected)
@@ -1225,10 +1209,7 @@ export interface CodeintelSuspectsPayload {
  * a measurement, and a run refused before it started made no measurement at
  * all. Those are the two states this whole surface exists to keep separate.
  */
-export function parseSuspectsPayload(
-  value: unknown,
-  command = "cmd_codeintel_suspects",
-): CodeintelSuspectsPayload {
+export function parseSuspectsPayload(value: unknown, command = "cmd_codeintel_suspects"): CodeintelSuspectsPayload {
   if (!isRecord(value)) {
     throw new Error(`${command} returned no payload`);
   }
@@ -1251,9 +1232,7 @@ export function parseSuspectsPayload(
       since: typeof raw.since === "string" ? raw.since : "",
       cone_size: count("cone_size"),
       blamed_symbols: count("blamed_symbols"),
-      refusals: Array.isArray(raw.refusals)
-        ? raw.refusals.filter((r): r is string => typeof r === "string")
-        : [],
+      refusals: Array.isArray(raw.refusals) ? raw.refusals.filter((r): r is string => typeof r === "string") : [],
     },
   };
 }

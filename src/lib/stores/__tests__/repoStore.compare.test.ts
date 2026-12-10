@@ -11,16 +11,33 @@ function makeStore(onDiff: (cmd: string, args: Record<string, unknown>) => unkno
   const invoke: InvokeFn = async (cmd, args) => {
     const path = String(args?.repoPath ?? "");
     switch (cmd) {
-      case "cmd_resolve_repo": return { path, name: "r", is_bare: false } as never;
-      case "cmd_list_branches": return [] as never;
-      case "cmd_get_status": return [] as never;
-      case "cmd_list_tags": return { tags: [], truncated: false } as never;
-      case "cmd_repo_operation": return null as never;
-      case "cmd_stash_list": return { entries: [], truncated: false } as never;
-      case "cmd_watch_repo": return path as never;
-      case "cmd_unwatch_repo": case "cmd_note_tab_activated": case "cmd_set_recent_menu": return undefined as never;
+      case "cmd_resolve_repo":
+        return { path, name: "r", is_bare: false } as never;
+      case "cmd_list_branches":
+        return [] as never;
+      case "cmd_get_status":
+        return [] as never;
+      case "cmd_list_tags":
+        return { tags: [], truncated: false } as never;
+      case "cmd_repo_operation":
+        return null as never;
+      case "cmd_stash_list":
+        return { entries: [], truncated: false } as never;
+      case "cmd_watch_repo":
+        return path as never;
+      case "cmd_unwatch_repo":
+      case "cmd_note_tab_activated":
+      case "cmd_set_recent_menu":
+        return undefined as never;
       case "cmd_branch_stats":
-        return { compared_to: "main", updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 } as never;
+        return {
+          compared_to: "main",
+          updates: [],
+          computed: 0,
+          cached: 0,
+          capped: false,
+          compute_failures: 0,
+        } as never;
       default:
         calls.push({ cmd, args: args ?? {} });
         return onDiff(cmd, args ?? {}) as never;
@@ -28,7 +45,9 @@ function makeStore(onDiff: (cmd: string, args: Record<string, unknown>) => unkno
   };
   const filter = writable<FilterState>({ searchQuery: "", selectedBranch: null });
   const store = createRepoStore({
-    invoke, storage: memoryStorage(), caseInsensitive: true,
+    invoke,
+    storage: memoryStorage(),
+    caseInsensitive: true,
     graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
     filter: { subscribe: filter.subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
   });
@@ -109,7 +128,11 @@ describe("compare selection", () => {
   // agent's load — lands seconds later and Code view opens its file with no
   // action from the user.
   for (const [label, choose, expected] of [
-    ["a file opened in Code", (s: ReturnType<typeof makeStore>["store"]) => s.selectFilePath("src/opened.ts"), "src/opened.ts"],
+    [
+      "a file opened in Code",
+      (s: ReturnType<typeof makeStore>["store"]) => s.selectFilePath("src/opened.ts"),
+      "src/opened.ts",
+    ],
     ["the last Code tab closed", (s: ReturnType<typeof makeStore>["store"]) => s.selectFilePath(null), null],
     ["Inspect on a commit", (s: ReturnType<typeof makeStore>["store"]) => s.inspectCommitInHistory("c9"), null],
   ] as const) {

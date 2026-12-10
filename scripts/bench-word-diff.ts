@@ -47,7 +47,7 @@ function measure(label: string, n: number, run: (lines: ReturnType<typeof parseU
       runs: n,
       min_ms: Number(best.toFixed(2)),
       pairs_annotated: annotated,
-    })
+    }),
   );
 }
 

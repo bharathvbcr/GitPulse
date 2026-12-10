@@ -81,7 +81,8 @@ describe("answers", () => {
   });
 
   it("reads the answers back out of the tool result", () => {
-    const result = 'User has answered your questions: "Which scope?"="Full", "Which checks?"="lint, tests". You can now continue.';
+    const result =
+      'User has answered your questions: "Which scope?"="Full", "Which checks?"="lint, tests". You can now continue.';
     expect(answersFromResult(result)).toEqual([
       { question: "Which scope?", answer: "Full" },
       { question: "Which checks?", answer: "lint, tests" },
@@ -104,7 +105,16 @@ describe("the timeline", () => {
               type: "tool_use",
               id: "t1",
               name: "AskUserQuestion",
-              input: { questions: [{ question: "Which scope?", header: "Scope", multiSelect: false, options: [{ label: "A" }, { label: "B" }] }] },
+              input: {
+                questions: [
+                  {
+                    question: "Which scope?",
+                    header: "Scope",
+                    multiSelect: false,
+                    options: [{ label: "A" }, { label: "B" }],
+                  },
+                ],
+              },
             },
           ],
         },

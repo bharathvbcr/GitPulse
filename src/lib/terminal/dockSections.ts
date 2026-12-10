@@ -28,10 +28,26 @@ export interface DockSectionInfo {
 }
 
 export const DOCK_SECTIONS: readonly DockSectionInfo[] = [
-  { id: "shell", label: "Shell", hint: "The workspace: every session in this repository — shells, agents, files and splits" },
-  { id: "agents", label: "Agents", hint: "Every agent session, here and in other repositories; pick one to return to it in Shell" },
-  { id: "files", label: "Explorer", hint: "Show or hide the file tree beside your sessions (goes to the sidebar's tree when it is open there)" },
-  { id: "console", label: "Console", hint: "Policy-checked single commands with capped output — not a terminal; use Shell for an interactive one" },
+  {
+    id: "shell",
+    label: "Shell",
+    hint: "The workspace: every session in this repository — shells, agents, files and splits",
+  },
+  {
+    id: "agents",
+    label: "Agents",
+    hint: "Every agent session, here and in other repositories; pick one to return to it in Shell",
+  },
+  {
+    id: "files",
+    label: "Explorer",
+    hint: "Show or hide the file tree beside your sessions (goes to the sidebar's tree when it is open there)",
+  },
+  {
+    id: "console",
+    label: "Console",
+    hint: "Policy-checked single commands with capped output — not a terminal; use Shell for an interactive one",
+  },
 ];
 
 export const DOCK_SECTION_STORAGE_KEY = "gitpulse.dock.section";

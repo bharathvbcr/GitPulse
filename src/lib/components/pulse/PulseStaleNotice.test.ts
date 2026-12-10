@@ -82,9 +82,7 @@ describe.each(panels)("$name stale-on-failure notice", ({ html, stillShown }) =>
   it("says the last refresh failed and keeps the previous figures on screen", () => {
     const body = html({ error: "blame timed out", measuredAt: Date.now() - 5 * 60_000 });
     expect(body).toContain('role="status"');
-    expect(body).toContain(
-      "Couldn't refresh the scan. blame timed out. Showing the previous scan from 5m ago.",
-    );
+    expect(body).toContain("Couldn't refresh the scan. blame timed out. Showing the previous scan from 5m ago.");
     expect(body).toContain(stillShown);
   });
 

@@ -2,7 +2,16 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { check, main, MANIFEST, readToml, resolveManifest, sources, VENDOR_DIR, workspaceReference } from "./vendor-crates.mjs";
+import {
+  check,
+  main,
+  MANIFEST,
+  readToml,
+  resolveManifest,
+  sources,
+  VENDOR_DIR,
+  workspaceReference,
+} from "./vendor-crates.mjs";
 
 /**
  * GitPulse must build from a checkout of GitPulse.
@@ -110,9 +119,7 @@ describe("GitPulse builds standalone", () => {
 describe("the vendored tree matches what was recorded", CHECKER_BUDGET, () => {
   it("records every crate on disk, and no others", () => {
     const recorded = new Set(JSON.parse(readFileSync(MANIFEST, "utf8")).crates.map((c: { name: string }) => c.name));
-    const onDisk = new Set(
-      readdirSync(VENDOR_DIR).filter((e) => existsSync(path.join(VENDOR_DIR, e, "Cargo.toml"))),
-    );
+    const onDisk = new Set(readdirSync(VENDOR_DIR).filter((e) => existsSync(path.join(VENDOR_DIR, e, "Cargo.toml"))));
     expect([...onDisk].sort()).toEqual([...recorded].sort());
   });
 
@@ -262,7 +269,10 @@ unsafe_code = "forbid"
   it("inlines the workspace's lints rather than dropping them", () => {
     // `[lints] workspace = true` silently discarded would turn `unsafe_code =
     // "forbid"` into permission.
-    const { text } = resolveManifest(`[package]\nname = "a"\nversion.workspace = true\n\n[lints]\nworkspace = true\n`, workspace);
+    const { text } = resolveManifest(
+      `[package]\nname = "a"\nversion.workspace = true\n\n[lints]\nworkspace = true\n`,
+      workspace,
+    );
     expect(text).toContain("[lints.rust]");
     expect(text).toContain(`unsafe_code = "forbid"`);
   });
@@ -292,12 +302,12 @@ unsafe_code = "forbid"
   it("refuses an inheritance it does not understand", () => {
     // Passing it through would surface later as a cargo error about a manifest
     // this script reported it had already fixed.
-    expect(() =>
-      resolveManifest(`[package]\nname = "a"\nbadges.workspace = true\n`, workspace),
-    ).toThrow(/unhandled inheritance/);
-    expect(() =>
-      resolveManifest(`[package]\nname = "a"\nrust-version.workspace = true\n`, workspace),
-    ).toThrow(/does not define/);
+    expect(() => resolveManifest(`[package]\nname = "a"\nbadges.workspace = true\n`, workspace)).toThrow(
+      /unhandled inheritance/,
+    );
+    expect(() => resolveManifest(`[package]\nname = "a"\nrust-version.workspace = true\n`, workspace)).toThrow(
+      /does not define/,
+    );
     expect(() =>
       resolveManifest(`[package]\nname = "a"\n\n[dependencies]\nmissing.workspace = true\n`, workspace),
     ).toThrow(/does not declare it/);
@@ -320,7 +330,9 @@ describe("the source table", () => {
   });
 
   it("covers every crate that is vendored", () => {
-    const declared = sources().flatMap((s) => s.crates).sort();
+    const declared = sources()
+      .flatMap((s) => s.crates)
+      .sort();
     const onDisk = readdirSync(VENDOR_DIR)
       .filter((e) => existsSync(path.join(VENDOR_DIR, e, "Cargo.toml")))
       .sort();

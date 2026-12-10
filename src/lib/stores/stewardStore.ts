@@ -27,10 +27,10 @@ export function resolveEffectiveStewardPolicy(
   const ov = repoCommonDir ? settings.repositories[repoCommonDir] : undefined;
   const overridden = Boolean(
     ov &&
-      (ov.enabled !== undefined ||
-        ov.message_agents !== undefined ||
-        ov.slow_critical !== undefined ||
-        ov.clean_critical !== undefined),
+    (ov.enabled !== undefined ||
+      ov.message_agents !== undefined ||
+      ov.slow_critical !== undefined ||
+      ov.clean_critical !== undefined),
   );
   return {
     enabled: envForced ?? ov?.enabled ?? settings.enabled,
@@ -47,15 +47,9 @@ export function resolveEffectiveStewardPolicy(
  * Mirrors Rust `steward::is_master_enabled`: whether the background steward is
  * active machine-wide (respecting `GITPULSE_MANVI_STEWARD` before global/per-repo switches).
  */
-export function isMasterStewardEnabled(
-  settings: ManviStewardSettings,
-  envForced: boolean | null,
-): boolean {
+export function isMasterStewardEnabled(settings: ManviStewardSettings, envForced: boolean | null): boolean {
   if (typeof envForced === "boolean") return envForced;
-  return (
-    settings.enabled ||
-    Object.values(settings.repositories).some((ov) => ov?.enabled === true)
-  );
+  return settings.enabled || Object.values(settings.repositories).some((ov) => ov?.enabled === true);
 }
 
 export const EMPTY_MANVI_STEWARD_STATUS: ManviStewardStatus = {
@@ -85,26 +79,18 @@ function mergeIncomingStewardStatus(
   preserveRepoContext: boolean,
 ): ManviStewardStatus {
   const repoCommonDir = preserveRepoContext
-    ? incoming.repo_common_dir ?? prev.repo_common_dir
+    ? (incoming.repo_common_dir ?? prev.repo_common_dir)
     : incoming.repo_common_dir;
-  const effective = resolveEffectiveStewardPolicy(
-    incoming.settings,
-    repoCommonDir,
-    incoming.env_forced,
-  );
+  const effective = resolveEffectiveStewardPolicy(incoming.settings, repoCommonDir, incoming.env_forced);
   return {
     ...incoming,
     repo_common_dir: repoCommonDir,
     effective,
-    next_check_ms:
-      repoCommonDir !== null && !effective.enabled ? null : incoming.next_check_ms,
+    next_check_ms: repoCommonDir !== null && !effective.enabled ? null : incoming.next_check_ms,
   };
 }
 
-function applyIncomingStatus(
-  incoming: ManviStewardStatus,
-  preserveRepoContext: boolean,
-): ManviStewardStatus {
+function applyIncomingStatus(incoming: ManviStewardStatus, preserveRepoContext: boolean): ManviStewardStatus {
   let merged = incoming;
   state.update((prev) => {
     merged = mergeIncomingStewardStatus(prev, incoming, preserveRepoContext);

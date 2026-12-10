@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
-import {
-  DEFAULT_PANEL_MODES,
-  PANEL_MODE_STORAGE_KEY,
-  createPanelModeStore,
-  parsePanelModes,
-} from "./panelMode";
+import { DEFAULT_PANEL_MODES, PANEL_MODE_STORAGE_KEY, createPanelModeStore, parsePanelModes } from "./panelMode";
 
 function memoryStorage(initial: Record<string, string> = {}) {
   const data = { ...initial };

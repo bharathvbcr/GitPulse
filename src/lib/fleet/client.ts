@@ -195,9 +195,7 @@ export async function scanRepoFamily(
 ): Promise<FleetMetricsInput> {
   switch (family) {
     case "loc":
-      return metricsFromLanguages(
-        await invokeFn<LanguageStatsReport>("cmd_get_language_stats", { repoPath }),
-      );
+      return metricsFromLanguages(await invokeFn<LanguageStatsReport>("cmd_get_language_stats", { repoPath }));
     case "storage":
       return metricsFromStorage(await invokeFn<StorageReport>("cmd_storage_scan", { repoPath }));
     case "health":

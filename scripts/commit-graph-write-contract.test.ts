@@ -48,7 +48,9 @@ describe("the frontend reaches the write from one place", () => {
   it("only the write flow invokes cmd_commit_graph_write, and only the component builds the flow", () => {
     const code = (file: string) => read(file).replace(/\/\*[\s\S]*?\*\/|<!--[\s\S]*?-->|\/\/.*/g, "");
     const invokers = frontend.filter((file) => WRITE.test(code(file)));
-    expect(invokers.map((file) => relative("src", file).split(sep).join("/"))).toEqual(["lib/health/commitGraphWrite.ts"]);
+    expect(invokers.map((file) => relative("src", file).split(sep).join("/"))).toEqual([
+      "lib/health/commitGraphWrite.ts",
+    ]);
     const builders = frontend.filter((file) => read(file).includes("createCommitGraphWriteFlow("));
     expect(builders.map((file) => relative("src", file).split(sep).join("/")).sort()).toEqual([
       "lib/components/CommitGraphWrite.svelte",
@@ -130,7 +132,10 @@ describe("the backend exposes the write to the webview only", () => {
       "guard(&repo_path",
       "GitWriter::commit_graph_write(&repo_path, &argv)",
     ].map((needle) => body.indexOf(needle));
-    expect(order.every((index) => index >= 0), `missing step in ${order}`).toBe(true);
+    expect(
+      order.every((index) => index >= 0),
+      `missing step in ${order}`,
+    ).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(body).not.toMatch(/"git"|guard_background/);
   });
@@ -138,9 +143,7 @@ describe("the backend exposes the write to the webview only", () => {
   it("the writer and its argv name no git config write", () => {
     const writer = read("src-tauri/src/engine/git_writer.rs");
     const argv = /COMMIT_GRAPH_WRITE_ARGV: \[&str; \d+\] = \[([^\]]*)\]/.exec(writer);
-    expect(argv?.[1].replace(/\s+/g, "")).toBe(
-      '"git","commit-graph","write","--reachable","--changed-paths",',
-    );
+    expect(argv?.[1].replace(/\s+/g, "")).toBe('"git","commit-graph","write","--reachable","--changed-paths",');
     for (const name of [
       "commit_graph_write",
       "commit_graph_write_checked",

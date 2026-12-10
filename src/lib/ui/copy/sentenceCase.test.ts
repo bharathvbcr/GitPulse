@@ -11,7 +11,14 @@ describe("toSentenceCase", () => {
   });
 
   it("leaves a label that is already correct untouched", () => {
-    for (const label of ["Try again", "Couldn't check secrets", "Rebuild code map", "Delete branch", "3 files changed", "Open in Finder"]) {
+    for (const label of [
+      "Try again",
+      "Couldn't check secrets",
+      "Rebuild code map",
+      "Delete branch",
+      "3 files changed",
+      "Open in Finder",
+    ]) {
       expect(toSentenceCase(label), label).toBe(label);
       expect(isSentenceCase(label), label).toBe(true);
     }
@@ -199,7 +206,22 @@ describe("isSentenceCase", () => {
 
 describe("the exported lists", () => {
   it("name every proper noun the brief lists", () => {
-    for (const noun of ["Waylode", "GitPulse", "GitHub", "Manvi", "DevMap", "Git", "macOS", "Windows", "Linux", "Claude", "Codex", "Firebase", "Tauri", "MCP"]) {
+    for (const noun of [
+      "Waylode",
+      "GitPulse",
+      "GitHub",
+      "Manvi",
+      "DevMap",
+      "Git",
+      "macOS",
+      "Windows",
+      "Linux",
+      "Claude",
+      "Codex",
+      "Firebase",
+      "Tauri",
+      "MCP",
+    ]) {
       expect(PROPER_NOUNS).toContain(noun);
     }
   });

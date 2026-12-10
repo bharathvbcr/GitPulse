@@ -39,7 +39,21 @@ describe("ReleasePublish", () => {
   });
 
   it("shows the most recent workflow runs the pane already read", () => {
-    const run: WorkflowRunInfo = { outcome: asRunOutcome("success"), id: 1, name: "Release", title: "Release v1.2.3", status: "completed", conclusion: "success", url: "u", head_branch: "main", created_at: "", started_at: "", updated_at: "", head_sha: "", event: "push" };
+    const run: WorkflowRunInfo = {
+      outcome: asRunOutcome("success"),
+      id: 1,
+      name: "Release",
+      title: "Release v1.2.3",
+      status: "completed",
+      conclusion: "success",
+      url: "u",
+      head_branch: "main",
+      created_at: "",
+      started_at: "",
+      updated_at: "",
+      head_sha: "",
+      event: "push",
+    };
     const { body } = render(ReleasePublish, { props: { releases: [release], runs: [run], onPublished: () => {} } });
     expect(body).toContain("Recent workflow activity");
     expect(body).toContain("success");
@@ -51,7 +65,10 @@ describe("ReleasePublish after a repository switch", () => {
     // The old panel always reported the outcome; dropping it when the reader
     // switched tabs mid-push would leave a pushed tag with no word about it.
     const body = source.slice(source.indexOf("async function publishRelease"));
-    const switched = body.slice(body.indexOf("if ($repoStore.currentPath !== repo) {"), body.indexOf("if (!outcome.ok)"));
+    const switched = body.slice(
+      body.indexOf("if ($repoStore.currentPath !== repo) {"),
+      body.indexOf("if (!outcome.ok)"),
+    );
     expect(switched).toContain("toastStore.success(");
     expect(switched).toContain("toastStore.error(");
     expect(switched).toContain("return;");
@@ -92,7 +109,9 @@ describe("ReleasePublish contracts", () => {
   });
 
   it("states what the gate will still require", () => {
-    expect(source).toContain("Waylode will still require a clean, fully synchronized default branch and will refuse duplicate remote tags.");
+    expect(source).toContain(
+      "Waylode will still require a clean, fully synchronized default branch and will refuse duplicate remote tags.",
+    );
   });
 
   it("suggests the next tag from the tag list without overwriting one the person typed", () => {

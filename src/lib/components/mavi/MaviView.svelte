@@ -338,7 +338,6 @@
     </div>
   {/if}
 
-
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
     {#if initError}
       <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
@@ -420,7 +419,6 @@
       {/key}
     </div>
   {/if}
-
 
   <MaviEndSessionDialog
     bind:open={endDialogOpen}

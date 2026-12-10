@@ -1,10 +1,5 @@
 import { describe, expect, it } from "vitest";
-import {
-  MAX_AGENT_ACTIONS,
-  appendAction,
-  makeAgentAction,
-  type AgentActionEntry,
-} from "./activity";
+import { MAX_AGENT_ACTIONS, appendAction, makeAgentAction, type AgentActionEntry } from "./activity";
 
 function entry(i: number): AgentActionEntry {
   return {

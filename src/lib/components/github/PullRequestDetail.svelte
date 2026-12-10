@@ -124,9 +124,8 @@
       // effect's teardown then cancels this read, so it is not wasted work.
       await load();
     } catch (error) {
-      actionError = action.kind === "merge"
-        ? failure("merge", `#${number}`, error)
-        : failure("submit", "the review", error);
+      actionError =
+        action.kind === "merge" ? failure("merge", `#${number}`, error) : failure("submit", "the review", error);
     } finally {
       busy = false;
     }
@@ -255,7 +254,14 @@
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
+    if (
+      activeTab === "files" &&
+      detail &&
+      loadedDiffKey !== "" &&
+      loadedDiffKey !== key &&
+      !diffLoading &&
+      !diffError
+    ) {
       void loadDiff();
     }
   });
@@ -273,13 +279,21 @@
     <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta text-textMuted font-mono">
       <span>by {detail.author || "unknown"}</span>
       <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
-      <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
+      <span
+        ><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files}
+        files</span
+      >
       <span>CI {detail.ci_status}</span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
-    <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
+    <div
+      class="gp-segmented my-2 inline-flex p-0.5!"
+      class:gp-liquid-tabs={macos}
+      role="tablist"
+      aria-label="Pull request view"
+    >
       <button
         type="button"
         role="tab"
@@ -323,11 +337,16 @@
       {:else if diffError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
           <span>{diffError}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}
+            >Try again</button
+          >
         </div>
       {:else if diff}
         {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
+          <div
+            class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro"
+            data-testid="pr-review-comments-bar"
+          >
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
               {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
             </span>
@@ -375,70 +394,101 @@
       {/if}
     {:else}
       {#if detail.body.trim()}
-      <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
-      {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
+        <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed"
+          >{detail.body}</div
+        >
+        {#if detail.body_truncated}
+          <div class="text-meta text-warn"
+            >The description is longer than shown here; open it on GitHub for the rest.</div
+          >
+        {/if}
+      {:else}
+        <div class="text-textMuted italic">No description.</div>
       {/if}
-    {:else}
-      <div class="text-textMuted italic">No description.</div>
-    {/if}
 
-    <div class="flex flex-wrap gap-1.5">
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        disabled={busy || locked}
-        onclick={() => void openInWorktree()}
-      >Open in new worktree</button>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        disabled={busy || locked}
-        onclick={() => void checkoutInPlace()}
-      >Checkout in place</button>
-    </div>
-
-    {#if open}
-      <div class="space-y-1.5">
-        <textarea
-          class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
-          bind:value={reviewBody}
-          disabled={busy || locked}
-        ></textarea>
-        <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
-        </div>
-      </div>
-      <div class="flex flex-wrap items-center gap-2 pt-3">
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
-            <option value="squash">squash</option>
-            <option value="merge">merge commit</option>
-            <option value="rebase">rebase</option>
-          </select>
-        </label>
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
-          delete branch
-        </label>
+      <div class="flex flex-wrap gap-1.5">
         <button
           type="button"
           class="gp-btn"
-          data-variant="danger"
           data-size="sm"
-          disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
-          onclick={merge}
-        >Merge…</button>
+          disabled={busy || locked}
+          onclick={() => void openInWorktree()}>Open in new worktree</button
+        >
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy || locked}
+          onclick={() => void checkoutInPlace()}>Checkout in place</button
+        >
       </div>
-    {/if}
+
+      {#if open}
+        <div class="space-y-1.5">
+          <textarea
+            class="gp-field-multi w-full min-h-16 font-sans"
+            placeholder="Review comment (required to comment or request changes)"
+            aria-label="Review comment for #{number}"
+            bind:value={reviewBody}
+            disabled={busy || locked}></textarea>
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busy || locked}
+              onclick={() => review("approve")}>Approve…</button
+            >
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busy || locked || !reviewBody.trim()}
+              onclick={() => review("comment")}>Comment…</button
+            >
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busy || locked || !reviewBody.trim()}
+              onclick={() => review("request_changes")}>Request changes…</button
+            >
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 pt-3">
+          <label class="flex items-center gap-1.5 text-meta text-textMuted">
+            Merge as
+            <select
+              class="gp-select"
+              bind:value={mergeMethod}
+              disabled={busy || locked}
+              aria-label="Merge method for #{number}"
+            >
+              <option value="squash">squash</option>
+              <option value="merge">merge commit</option>
+              <option value="rebase">rebase</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1.5 text-meta text-textMuted">
+            <Checkbox
+              ariaLabel="Delete branch"
+              checked={deleteBranch}
+              disabled={busy || locked}
+              onchange={(next) => (deleteBranch = next)}
+            />
+            delete branch
+          </label>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="danger"
+            data-size="sm"
+            disabled={busy || locked || detail.is_draft}
+            title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
+            onclick={merge}>Merge…</button
+          >
+        </div>
+      {/if}
     {/if}
   {/if}
   {#if actionError}<div class="gp-notice" data-tone="danger" role="alert">{actionError}</div>{/if}

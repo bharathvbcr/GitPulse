@@ -44,7 +44,8 @@ export const MEMBER_DEADLINE_MS = 6 * 60 * 60_000;
 /** Most task ids a wave remembers having attempted. */
 export const MAX_ATTEMPTED = 200;
 
-export type MemberPhase = "launching" | "running" | "verifying" | "ready" | "merging" | "verifying_merge" | "merged" | "held" | "stopped";
+export type MemberPhase =
+  "launching" | "running" | "verifying" | "ready" | "merging" | "verifying_merge" | "merged" | "held" | "stopped";
 export type WaveState = "running" | "done" | "cancelled" | "halted" | "failed" | "refused";
 
 export interface WaveMember {
@@ -88,43 +89,81 @@ export interface WaveRecord {
   maxPriority?: number;
 }
 
-export interface Candidate { id: string; title: string }
+export interface Candidate {
+  id: string;
+  title: string;
+}
 /**
  * Ranked candidates and how much of the board the ranking was read from.
  * `unread` is why the ranking cannot be trusted to have seen every blocker
  * (some task's links were never read, or a bound cut the read); `unchecked` is
  * how many tasks had no verification state consulted, which only reorders.
  */
-export interface Suggestion { candidates: Candidate[]; unread: string; unchecked: number }
-export interface VerdictRead { state: string; stale: boolean; head: string | null }
-export interface RunRead { state: string; exitCode: number | null; cwd: string; reason: string }
+export interface Suggestion {
+  candidates: Candidate[];
+  unread: string;
+  unchecked: number;
+}
+export interface VerdictRead {
+  state: string;
+  stale: boolean;
+  head: string | null;
+}
+export interface RunRead {
+  state: string;
+  exitCode: number | null;
+  cwd: string;
+  reason: string;
+}
 /** What a merge did: the line to show, and the target's tip before it and after it (null when git could not say). */
-export interface MergeRead { message: string; beforeOid: string; afterOid: string | null }
+export interface MergeRead {
+  message: string;
+  beforeOid: string;
+  afterOid: string | null;
+}
 /** A verification of the merged checkout: the range from `base` (a tip before a merge) to `head` (the tip now). */
-export interface PostMerge { base: string; head: string }
+export interface PostMerge {
+  base: string;
+  head: string;
+}
 /** `dirty` null: the count could not be read. `operation`: what is parked in the checkout ("merge", "squash merge", ...), or null when nothing is. */
-export interface MainState { dirty: number | null; operation: string | null }
+export interface MainState {
+  dirty: number | null;
+  operation: string | null;
+}
 
 /** Why the main checkout is not free to launch from or merge into, or "" when it is. A state that could not be read or has a parked operation is not free; dirty-path disjointness is delegated to Rust. */
 function mainBlocker(state: MainState | null | undefined): string {
   // Block only on unreadable state or a parked operation; dirty-path disjointness is enforced in Rust.
   if (!state || typeof state !== "object") return "the main worktree couldn't be read";
-  if (typeof state.operation === "string" && state.operation) return `a ${state.operation} is in progress in the main worktree`;
+  if (typeof state.operation === "string" && state.operation)
+    return `a ${state.operation} is in progress in the main worktree`;
   const { dirty } = state;
-  if (!(typeof dirty === "number" && Number.isInteger(dirty) && dirty >= 0)) return "the main worktree's uncommitted changes couldn't be counted";
+  if (!(typeof dirty === "number" && Number.isInteger(dirty) && dirty >= 0))
+    return "the main worktree's uncommitted changes couldn't be counted";
   if (state.operation !== null) return "the main worktree's operation state couldn't be read";
   return "";
 }
 
 /** The host's `code` on a rejection that is a conflict or a parked squash, typed or not: a malformed object still says what the host said. */
 function haltingCode(cause: unknown): "conflict" | "squash_parked" | null {
-  const code = cause instanceof MergeTeardownFailure ? cause.failure.code : cause !== null && typeof cause === "object" ? (cause as { code?: unknown }).code : null;
+  const code =
+    cause instanceof MergeTeardownFailure
+      ? cause.failure.code
+      : cause !== null && typeof cause === "object"
+        ? (cause as { code?: unknown }).code
+        : null;
   return code === "conflict" || code === "squash_parked" ? code : null;
 }
 
 /** The host's typed refusal for a git older than 2.38, which the wave will not merge in the checkout for. Matched on the code, never on wording. */
 function writeTreeUnavailable(cause: unknown): boolean {
-  const code = cause instanceof MergeTeardownFailure ? cause.failure.code : cause !== null && typeof cause === "object" ? (cause as { code?: unknown }).code : null;
+  const code =
+    cause instanceof MergeTeardownFailure
+      ? cause.failure.code
+      : cause !== null && typeof cause === "object"
+        ? (cause as { code?: unknown }).code
+        : null;
   return code === "write_tree_unavailable";
 }
 
@@ -154,7 +193,9 @@ export interface WaveDeps {
    * Optional batch merge handler for multiple ready members in one wave turn.
    * When absent, or when only one ready member exists, the wave falls back to `merge`.
    */
-  mergeBatch?(targets: readonly { taskId: string; runId: string; cwd: string; head: string }[]): Promise<readonly ({ ok: true; result: MergeRead } | { ok: false; cause: unknown })[]>;
+  mergeBatch?(
+    targets: readonly { taskId: string; runId: string; cwd: string; head: string }[],
+  ): Promise<readonly ({ ok: true; result: MergeRead } | { ok: false; cause: unknown })[]>;
   /** The main checkout now: its uncommitted file count (null when it could not be counted) and the parked operation, if any. Throws when it cannot be read. */
   mainState(signal: AbortSignal): Promise<MainState>;
   /** Writes the record durably; a failure stops the wave. */
@@ -193,14 +234,20 @@ function normalizePath(path: string, options: PathIdentityOptions): string {
 const hostOptions = (): PathIdentityOptions => ({ caseInsensitive: isCaseInsensitiveFs() });
 
 /** Whether two path sets touch the same file: equal paths, or one inside a directory the other names. */
-export function scopesOverlap(a: readonly string[], b: readonly string[], options: PathIdentityOptions = hostOptions()): boolean {
+export function scopesOverlap(
+  a: readonly string[],
+  b: readonly string[],
+  options: PathIdentityOptions = hostOptions(),
+): boolean {
   if (a.length === 0 || b.length === 0) return false;
-  const left = a.map((p) => scopeKey(p, options)), right = b.map((p) => scopeKey(p, options));
+  const left = a.map((p) => scopeKey(p, options)),
+    right = b.map((p) => scopeKey(p, options));
   // An entry that cannot be read as a path inside the repository could be anywhere in it: it overlaps everything, never nothing.
   if (left.includes(null) || right.includes(null)) return true;
-  for (const x of left as string[]) for (const y of right as string[]) {
-    if (x === "." || y === "." || x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)) return true;
-  }
+  for (const x of left as string[])
+    for (const y of right as string[]) {
+      if (x === "." || y === "." || x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)) return true;
+    }
   return false;
 }
 
@@ -211,23 +258,42 @@ function scopeKey(path: string, options: PathIdentityOptions): string | null {
 }
 
 /** One path the two lists share, in the spelling of `theirs`, or null when they do not meet. */
-function overlappingPath(mine: readonly string[], theirs: readonly string[], options: PathIdentityOptions): string | null {
+function overlappingPath(
+  mine: readonly string[],
+  theirs: readonly string[],
+  options: PathIdentityOptions,
+): string | null {
   const left = mine.map((raw) => ({ raw, key: scopeKey(raw, options) }));
   const right = theirs.map((raw) => ({ raw, key: scopeKey(raw, options) }));
-  for (const x of left) for (const y of right) {
-    if (!x.key || !y.key) continue;
-    if (x.key === "." || y.key === "." || x.key === y.key || x.key.startsWith(`${y.key}/`) || y.key.startsWith(`${x.key}/`)) return y.raw;
-  }
+  for (const x of left)
+    for (const y of right) {
+      if (!x.key || !y.key) continue;
+      if (
+        x.key === "." ||
+        y.key === "." ||
+        x.key === y.key ||
+        x.key.startsWith(`${y.key}/`) ||
+        y.key.startsWith(`${x.key}/`)
+      )
+        return y.raw;
+    }
   return null;
 }
 
-export interface Held { path: string; holder: string }
+export interface Held {
+  path: string;
+  holder: string;
+}
 /**
  * Claims read for a batch. `unreadable` is why no claim could be used, so none
  * were checked; `partial` is what limited the ones that were (a list cut to its
  * newest rows, lines skipped, a claim with no holder).
  */
-export interface HeldRead { held: readonly Held[]; unreadable?: string; partial?: string }
+export interface HeldRead {
+  held: readonly Held[];
+  unreadable?: string;
+  partial?: string;
+}
 export interface BatchPlan {
   chosen: Candidate[];
   skipped: { id: string; title: string; reason: string }[];
@@ -244,8 +310,18 @@ export interface BatchPlan {
  * reason to leave it out. Whether a claim from another run or batch should hold
  * a candidate back is an owner decision, and until it is made nothing does.
  */
-export function planBatch(candidates: readonly Candidate[], scopes: ReadonlyMap<string, readonly string[]>, n: number, excluded: ReadonlySet<string>, options: PathIdentityOptions = hostOptions(), held: readonly Held[] = [], readiness?: ReadonlyMap<string, ReadinessCheck>): BatchPlan {
-  const chosen: Candidate[] = [], skipped: BatchPlan["skipped"] = [], notices: BatchPlan["notices"] = [];
+export function planBatch(
+  candidates: readonly Candidate[],
+  scopes: ReadonlyMap<string, readonly string[]>,
+  n: number,
+  excluded: ReadonlySet<string>,
+  options: PathIdentityOptions = hostOptions(),
+  held: readonly Held[] = [],
+  readiness?: ReadonlyMap<string, ReadinessCheck>,
+): BatchPlan {
+  const chosen: Candidate[] = [],
+    skipped: BatchPlan["skipped"] = [],
+    notices: BatchPlan["notices"] = [];
   // A scope with any entry that cannot be read is an unknown scope, which runs alone.
   const known = (id: string) => {
     const keys = (scopes.get(id) ?? []).map((p) => scopeKey(p, options));
@@ -263,7 +339,11 @@ export function planBatch(candidates: readonly Candidate[], scopes: ReadonlyMap<
       }
       if (!check.readiness.ready) {
         const blockers = check.readiness.blocked_by.map((b) => `"${b.title || b.id}" (${b.id})`).join(", ");
-        skipped.push({ id: candidate.id, title: candidate.title, reason: blockers ? `blocked by ${blockers}` : "blocked by open task dependencies" });
+        skipped.push({
+          id: candidate.id,
+          title: candidate.title,
+          reason: blockers ? `blocked by ${blockers}` : "blocked by open task dependencies",
+        });
         continue;
       }
     }
@@ -274,19 +354,40 @@ export function planBatch(candidates: readonly Candidate[], scopes: ReadonlyMap<
     });
     if (clash) {
       const unknown = mine.length === 0 || known(clash.id).length === 0;
-      const path = unknown ? null : overlappingPath(scopes.get(candidate.id) ?? [], scopes.get(clash.id) ?? [], options);
-      skipped.push({ id: candidate.id, title: candidate.title, reason: unknown ? `its file scope is unknown next to "${clash.title}"` : path ? `its files overlap "${clash.title}" on ${path}` : `its files overlap "${clash.title}"` });
+      const path = unknown
+        ? null
+        : overlappingPath(scopes.get(candidate.id) ?? [], scopes.get(clash.id) ?? [], options);
+      skipped.push({
+        id: candidate.id,
+        title: candidate.title,
+        reason: unknown
+          ? `its file scope is unknown next to "${clash.title}"`
+          : path
+            ? `its files overlap "${clash.title}" on ${path}`
+            : `its files overlap "${clash.title}"`,
+      });
       continue;
     }
     const claim = held.find((row) => scopesOverlap(mine, [row.path], options));
-    if (claim) notices.push({ id: candidate.id, title: candidate.title, reason: `${claim.path} is claimed by ${claim.holder}` });
+    if (claim)
+      notices.push({ id: candidate.id, title: candidate.title, reason: `${claim.path} is claimed by ${claim.holder}` });
     chosen.push(candidate);
   }
   return { chosen, skipped, notices };
 }
 
 function member(candidate: Candidate, deps: WaveDeps): WaveMember {
-  return { taskId: candidate.id, title: candidate.title.slice(0, 200), phase: "launching", runId: deps.id(), requestId: deps.id(), cwd: null, head: null, detail: "", startedAt: deps.now() };
+  return {
+    taskId: candidate.id,
+    title: candidate.title.slice(0, 200),
+    phase: "launching",
+    runId: deps.id(),
+    requestId: deps.id(),
+    cwd: null,
+    head: null,
+    detail: "",
+    startedAt: deps.now(),
+  };
 }
 
 const TERMINAL: ReadonlySet<MemberPhase> = new Set(["merged", "held", "stopped"]);
@@ -311,8 +412,14 @@ class Limiter {
   async run<T>(work: () => Promise<T>, signal: AbortSignal): Promise<T> {
     while (this.active >= this.limit) {
       await new Promise<void>((resolve, reject) => {
-        if (signal.aborted) { reject(new Error("The wave was stopped.")); return; }
-        const turn = () => { signal.removeEventListener("abort", stop); resolve(); };
+        if (signal.aborted) {
+          reject(new Error("The wave was stopped."));
+          return;
+        }
+        const turn = () => {
+          signal.removeEventListener("abort", stop);
+          resolve();
+        };
         const stop = () => {
           const at = this.waiting.indexOf(turn);
           if (at >= 0) this.waiting.splice(at, 1);
@@ -323,7 +430,12 @@ class Limiter {
       });
     }
     this.active += 1;
-    try { return await work(); } finally { this.active -= 1; this.waiting.shift()?.(); }
+    try {
+      return await work();
+    } finally {
+      this.active -= 1;
+      this.waiting.shift()?.();
+    }
   }
 }
 
@@ -333,8 +445,24 @@ function validPriority(value: unknown): value is number {
 }
 
 /** Starts a new wave and returns at once; `finished` settles when it stops running. */
-export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }, deps: WaveDeps): Promise<WaveRunner> {
-  const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true };
+export async function startWave(
+  input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number },
+  deps: WaveDeps,
+): Promise<WaveRunner> {
+  const record: WaveRecord = {
+    v: 1,
+    id: deps.id(),
+    repositoryId: input.repositoryId,
+    n: clampWaveSize(input.n),
+    batchesLeft: clampWaves(input.waves),
+    batch: 0,
+    state: "running",
+    members: [],
+    attempted: [],
+    note: "",
+    seq: 0,
+    acceptUnchecked: input.acceptUnchecked === true,
+  };
   if (validPriority(input.maxPriority)) record.maxPriority = input.maxPriority;
   return drive(record, deps, true);
 }
@@ -355,9 +483,23 @@ function gateFault(verdict: VerdictRead | null, why: string, tip: string): strin
 async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise<WaveRunner> {
   // A merge interrupted by a restart may or may not have happened; it is never repeated blind.
   // A member left in `verifying_merge` did merge: it stays there, and its gate runs again.
-  let record = fresh ? start : { ...start, members: start.members.map((m) => (m.phase === "merging" ? { ...m, phase: "held" as MemberPhase, detail: "Interrupted while merging; check the branch before merging again." } : m)) };
+  let record = fresh
+    ? start
+    : {
+        ...start,
+        members: start.members.map((m) =>
+          m.phase === "merging"
+            ? {
+                ...m,
+                phase: "held" as MemberPhase,
+                detail: "Interrupted while merging; check the branch before merging again.",
+              }
+            : m,
+        ),
+      };
   // A merge cut off by a restart may have conflicted and been rolled back, or landed: its outcome is unknown, and every member behind it was cut from the same base.
-  const interrupted = !fresh && start.state === "running" ? start.members.find((m) => m.phase === "merging") : undefined;
+  const interrupted =
+    !fresh && start.state === "running" ? start.members.find((m) => m.phase === "merging") : undefined;
   const abort = new AbortController();
   const limiter = new Limiter(Math.max(1, Math.floor(deps.verifyLimit) || 1));
   const inflight = new Map<string, Promise<void>>();
@@ -370,14 +512,19 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     record = { ...record, ...change, seq: record.seq + 1 };
     const snapshot = record;
     const turn = writing.then(() => deps.persist(snapshot));
-    writing = turn.then(() => undefined, () => undefined);
+    writing = turn.then(
+      () => undefined,
+      () => undefined,
+    );
     await turn;
   };
   /** Ends the wave in ONE write: `change` is applied to every member, and any left unfinished is stopped. */
   const settle = async (change: (m: WaveMember) => WaveMember, state: WaveState, note: string) => {
     const members = record.members.map((m) => {
       const next = change(m);
-      return TERMINAL.has(next.phase) ? next : { ...next, phase: "stopped" as MemberPhase, detail: next.detail || note };
+      return TERMINAL.has(next.phase)
+        ? next
+        : { ...next, phase: "stopped" as MemberPhase, detail: next.detail || note };
     });
     await save({ state, note, members });
   };
@@ -387,8 +534,11 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     // A parked operation or unreadable main checkout is not this wave's to build on;
     // dirty-path disjointness is checked in Rust when each member lands.
     let blocker: string;
-    try { blocker = mainBlocker(await deps.mainState(abort.signal)); }
-    catch (cause) { blocker = `the main worktree couldn't be read (${message(cause)})`; }
+    try {
+      blocker = mainBlocker(await deps.mainState(abort.signal));
+    } catch (cause) {
+      blocker = `the main worktree couldn't be read (${message(cause)})`;
+    }
     if (blocker) {
       await save({ state: "refused", note: `Nothing was launched: ${blocker}.` });
       return false;
@@ -400,33 +550,53 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       return false;
     }
     if (suggested.unchecked > 0 && record.acceptUnchecked !== true) {
-      await save({ state: "refused", note: `Nothing was launched: ${suggested.unchecked} task${suggested.unchecked === 1 ? " was" : "s were"} not checked for a failed verification, so the ranking may be wrong. Start again and allow an unchecked ranking to launch from it.` });
+      await save({
+        state: "refused",
+        note: `Nothing was launched: ${suggested.unchecked} task${suggested.unchecked === 1 ? " was" : "s were"} not checked for a failed verification, so the ranking may be wrong. Start again and allow an unchecked ranking to launch from it.`,
+      });
       return false;
     }
-    const caveat = suggested.unchecked > 0 ? `Ranked without a verification check on ${suggested.unchecked} task${suggested.unchecked === 1 ? "" : "s"} (allowed by the person). ` : "";
+    const caveat =
+      suggested.unchecked > 0
+        ? `Ranked without a verification check on ${suggested.unchecked} task${suggested.unchecked === 1 ? "" : "s"} (allowed by the person). `
+        : "";
     const ranked = suggested.candidates.slice(0, 20);
     const excluded = new Set(record.attempted);
     const open = ranked.filter((c) => !excluded.has(c.id));
-    if (open.length === 0) { await save({ state: "done", note: "No further task is ready to start." }); return false; }
+    if (open.length === 0) {
+      await save({ state: "done", note: "No further task is ready to start." });
+      return false;
+    }
     const openIds = open.map((c) => c.id);
     const scopes = await deps.scopes(openIds, abort.signal);
     const readiness = deps.readiness ? await deps.readiness(openIds, abort.signal) : undefined;
     const claimed = deps.heldPaths ? await deps.heldPaths(abort.signal) : { held: [] };
     const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness);
     const members = plan.chosen.map((c) => member(c, deps));
-    const base = caveat + (plan.skipped.length ? `Held back from this batch: ${plan.skipped.map((s) => `${s.title} (${s.reason})`).join("; ")}.` : "");
+    const base =
+      caveat +
+      (plan.skipped.length
+        ? `Held back from this batch: ${plan.skipped.map((s) => `${s.title} (${s.reason})`).join("; ")}.`
+        : "");
     const extras = [
-      plan.notices.length ? `Launched although another run or session has claimed a file: ${plan.notices.map((s) => `${s.title} (${s.reason})`).join("; ")}.` : "",
+      plan.notices.length
+        ? `Launched although another run or session has claimed a file: ${plan.notices.map((s) => `${s.title} (${s.reason})`).join("; ")}.`
+        : "",
       claimed.unreadable ? `File claims were not read (${claimed.unreadable}), so none were checked.` : "",
       claimed.partial ? `File claims were read in part (${claimed.partial}).` : "",
-    ].filter(Boolean).join(" ");
+    ]
+      .filter(Boolean)
+      .join(" ");
     const note = extras ? (base ? `${base.trimEnd()} ${extras}` : extras) : base;
     if (plan.chosen.length === 0) {
       await save({ state: "done", note: note || "No further task is ready to start." });
       return false;
     }
     await save({
-      batch: record.batch + 1, batchesLeft: record.batchesLeft - 1, members, note,
+      batch: record.batch + 1,
+      batchesLeft: record.batchesLeft - 1,
+      members,
+      note,
       attempted: [...record.attempted, ...members.map((m) => m.taskId)].slice(-MAX_ATTEMPTED),
     });
     return true;
@@ -443,25 +613,38 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       // A run recorded before a restart is adopted; only an absent one is prepared (with the same ids).
       let run = await deps.getRun(m.runId, abort.signal);
       if (!run) {
-        try { run = await deps.launch(m.taskId, { runId: m.runId, requestId: m.requestId }, abort.signal); }
-        catch (cause) {
+        try {
+          run = await deps.launch(m.taskId, { runId: m.runId, requestId: m.requestId }, abort.signal);
+        } catch (cause) {
           // A stop ends the wait, not the run it may have prepared; the member is left to be marked stopped.
           if (cancelled) return;
-          await update(m.taskId, { phase: "held", detail: `Not launched: ${message(cause)}` }); return; }
+          await update(m.taskId, { phase: "held", detail: `Not launched: ${message(cause)}` });
+          return;
+        }
       }
       await update(m.taskId, { phase: "running", cwd: run.cwd, detail: "" });
       return;
     }
     if (m.phase === "running") {
       const run = await deps.getRun(m.runId, abort.signal);
-      if (!run) { await update(m.taskId, { phase: "held", detail: "The run is no longer in the store." }); return; }
-      if (run.cwd && run.cwd !== m.cwd) { await update(m.taskId, { cwd: run.cwd }); return; }
+      if (!run) {
+        await update(m.taskId, { phase: "held", detail: "The run is no longer in the store." });
+        return;
+      }
+      if (run.cwd && run.cwd !== m.cwd) {
+        await update(m.taskId, { cwd: run.cwd });
+        return;
+      }
       if (!RUN_ENDED.has(run.state)) {
-        if (deps.now() - m.startedAt > MEMBER_DEADLINE_MS) await update(m.taskId, { phase: "held", detail: "Gave up waiting: the run did not finish in time." });
+        if (deps.now() - m.startedAt > MEMBER_DEADLINE_MS)
+          await update(m.taskId, { phase: "held", detail: "Gave up waiting: the run did not finish in time." });
         return;
       }
       if (run.state !== "exited" || run.exitCode !== 0) {
-        await update(m.taskId, { phase: "held", detail: `The run ${run.state === "exited" ? `exited with code ${String(run.exitCode)}` : run.state}${run.reason ? `: ${run.reason.slice(0, 200)}` : ""}.` });
+        await update(m.taskId, {
+          phase: "held",
+          detail: `The run ${run.state === "exited" ? `exited with code ${String(run.exitCode)}` : run.state}${run.reason ? `: ${run.reason.slice(0, 200)}` : ""}.`,
+        });
         return;
       }
       await update(m.taskId, { phase: "verifying" });
@@ -476,10 +659,21 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       head = m.cwd ? await deps.headOf(m.cwd, abort.signal) : "";
     } catch (cause) {
       if (cancelled) return;
-      await update(m.taskId, { phase: "held", detail: `Verification couldn't run: ${message(cause)}` }); return; }
-    if (verdict.state !== "passed") { await update(m.taskId, { phase: "held", detail: `Verification ${verdict.state.replace("_", " ")}; this is not a pass, so it is left for review.` }); return; }
+      await update(m.taskId, { phase: "held", detail: `Verification couldn't run: ${message(cause)}` });
+      return;
+    }
+    if (verdict.state !== "passed") {
+      await update(m.taskId, {
+        phase: "held",
+        detail: `Verification ${verdict.state.replace("_", " ")}; this is not a pass, so it is left for review.`,
+      });
+      return;
+    }
     if (verdict.stale || !verdict.head || !head || verdict.head !== head) {
-      await update(m.taskId, { phase: "held", detail: "The passing verdict is not for the commit the worktree is at, so it is left for review." });
+      await update(m.taskId, {
+        phase: "held",
+        detail: "The passing verdict is not for the commit the worktree is at, so it is left for review.",
+      });
       return;
     }
     await update(m.taskId, { phase: "ready", head });
@@ -487,8 +681,15 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
 
   const startVerification = (m: WaveMember) => {
     const settled = verifyMember(m)
-      .catch((cause: unknown) => { if (!fatal.raised) { fatal.raised = true; fatal.cause = cause; } })
-      .finally(() => { inflight.delete(m.taskId); });
+      .catch((cause: unknown) => {
+        if (!fatal.raised) {
+          fatal.raised = true;
+          fatal.cause = cause;
+        }
+      })
+      .finally(() => {
+        inflight.delete(m.taskId);
+      });
     inflight.set(m.taskId, settled);
   };
 
@@ -506,41 +707,83 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     if (pending.length === 0) return;
     const landed = pending[pending.length - 1];
     const isPending = (taskId: string) => pending.some((p) => p.taskId === taskId);
-    const held = (why: string) => (m: WaveMember): WaveMember => (isPending(m.taskId) ? { ...m, phase: "held", detail: `${m.detail} ${why}`.trim() } : m);
+    const held =
+      (why: string) =>
+      (m: WaveMember): WaveMember =>
+        isPending(m.taskId) ? { ...m, phase: "held", detail: `${m.detail} ${why}`.trim() } : m;
     // Every exit below is ONE write that carries the gate outcome with the member's move out of
     // `verifying_merge`, so no record ever holds a terminal member without it, or a halt without its member.
     if (cancelled) {
-      await settle(held("The wave was stopped before the merge was re-verified; check the main worktree."), "cancelled", cancelledNote);
+      await settle(
+        held("The wave was stopped before the merge was re-verified; check the main worktree."),
+        "cancelled",
+        cancelledNote,
+      );
       return;
     }
-    const tip = landed.mergeAfter, base = landed.mergeBefore;
+    const tip = landed.mergeAfter,
+      base = landed.mergeBefore;
     if (!tip || !base) {
       // Fail closed: without where the merge landed there is no range to judge, and nothing may read as verified.
-      await settle(held("Where the merge landed was not recorded, so it was not re-verified; check the main worktree."), "halted", `Re-verification after merging "${landed.title}" couldn't run (where the merge landed was not recorded); no further merge was made.`);
+      await settle(
+        held("Where the merge landed was not recorded, so it was not re-verified; check the main worktree."),
+        "halted",
+        `Re-verification after merging "${landed.title}" couldn't run (where the merge landed was not recorded); no further merge was made.`,
+      );
       return;
     }
     const merged = record.members.filter((m) => m.phase === "merged" || m.phase === "verifying_merge");
     const unjudged = merged.filter((m) => !m.mergeBefore);
     if (unjudged.length > 0) {
       // A member merged by a record from before the gate has no pre-merge tip to judge it over; it is never counted as judged.
-      await settle(held("An earlier member of this batch has no recorded pre-merge tip, so the merged set was not re-verified; check the main worktree."), "halted", `Re-verification after merging "${landed.title}" couldn't cover ${unjudged.map((m) => `"${m.title}"`).join(", ")} (merged by a record that kept no pre-merge tip); no further merge was made.`);
+      await settle(
+        held(
+          "An earlier member of this batch has no recorded pre-merge tip, so the merged set was not re-verified; check the main worktree.",
+        ),
+        "halted",
+        `Re-verification after merging "${landed.title}" couldn't cover ${unjudged.map((m) => `"${m.title}"`).join(", ")} (merged by a record that kept no pre-merge tip); no further merge was made.`,
+      );
       return;
     }
     const judged = merged.flatMap((m) => (m.mergeBefore ? [{ m, base: m.mergeBefore }] : []));
-    const results = await Promise.all(judged.map(async ({ m, base: from }) => {
-      try { return { m, verdict: await limiter.run(() => deps.verify(m.taskId, abort.signal, { base: from, head: tip }), abort.signal), why: "" }; }
-      catch (cause) { return { m, verdict: null, why: message(cause) }; }
-    }));
+    const results = await Promise.all(
+      judged.map(async ({ m, base: from }) => {
+        try {
+          return {
+            m,
+            verdict: await limiter.run(
+              () => deps.verify(m.taskId, abort.signal, { base: from, head: tip }),
+              abort.signal,
+            ),
+            why: "",
+          };
+        } catch (cause) {
+          return { m, verdict: null, why: message(cause) };
+        }
+      }),
+    );
     if (cancelled) {
-      await settle(held("The wave was stopped before the merge was re-verified; check the main worktree."), "cancelled", cancelledNote);
+      await settle(
+        held("The wave was stopped before the merge was re-verified; check the main worktree."),
+        "cancelled",
+        cancelledNote,
+      );
       return;
     }
-    const faults = results.flatMap((r) => { const fault = gateFault(r.verdict, r.why, tip); return fault ? [{ m: r.m, fault }] : []; });
+    const faults = results.flatMap((r) => {
+      const fault = gateFault(r.verdict, r.why, tip);
+      return fault ? [{ m: r.m, fault }] : [];
+    });
     const own = faults.find((f) => f.m.taskId === landed.taskId);
     const first = own ?? faults[0];
     const outcome = (m: WaveMember): WaveMember => {
       const f = faults.find((entry) => entry.m.taskId === m.taskId);
-      if (isPending(m.taskId)) return { ...m, phase: "merged", detail: f ? `${m.detail} Re-verification after the merge ${f.fault}.`.trim() : m.detail };
+      if (isPending(m.taskId))
+        return {
+          ...m,
+          phase: "merged",
+          detail: f ? `${m.detail} Re-verification after the merge ${f.fault}.`.trim() : m.detail,
+        };
       return f ? { ...m, detail: `${m.detail} Re-verification after merging "${landed.title}" ${f.fault}.`.trim() } : m;
     };
     if (!first) {
@@ -554,16 +797,26 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       return;
     }
     pendingHaltReason = null;
-    await settle(outcome, "halted", `Re-verification after merging "${landed.title}" ${first === own ? first.fault : `found "${first.m.title}" ${first.fault}`}; no further merge was made.`);
+    await settle(
+      outcome,
+      "halted",
+      `Re-verification after merging "${landed.title}" ${first === own ? first.fault : `found "${first.m.title}" ${first.fault}`}; no further merge was made.`,
+    );
   };
 
   /** Merges ready members: batched via `deps.mergeBatch` when multiple are ready, falling back to single-item `deps.merge` otherwise. */
   const mergeNext = async (): Promise<boolean> => {
-    const ready = record.members.filter((m): m is WaveMember & { cwd: string; head: string } => m.phase === "ready" && Boolean(m.cwd) && Boolean(m.head));
+    const ready = record.members.filter(
+      (m): m is WaveMember & { cwd: string; head: string } => m.phase === "ready" && Boolean(m.cwd) && Boolean(m.head),
+    );
     if (ready.length === 0) return false;
     let blocker: string;
-    try { blocker = mainBlocker(await deps.mainState(abort.signal)); }
-    catch (cause) { if (cancelled) return true; blocker = `the main worktree couldn't be read (${message(cause)})`; }
+    try {
+      blocker = mainBlocker(await deps.mainState(abort.signal));
+    } catch (cause) {
+      if (cancelled) return true;
+      blocker = `the main worktree couldn't be read (${message(cause)})`;
+    }
     if (blocker) {
       await update(ready[0].taskId, { phase: "held", detail: `Not merged: ${blocker}.` });
       return true;
@@ -576,7 +829,9 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       });
       let outcomes: readonly ({ ok: true; result: MergeRead } | { ok: false; cause: unknown })[];
       try {
-        outcomes = await deps.mergeBatch(ready.map((m) => ({ taskId: m.taskId, runId: m.runId, cwd: m.cwd, head: m.head })));
+        outcomes = await deps.mergeBatch(
+          ready.map((m) => ({ taskId: m.taskId, runId: m.runId, cwd: m.cwd, head: m.head })),
+        );
       } catch (cause) {
         const halting = haltingCode(cause);
         if (halting) {
@@ -588,12 +843,21 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
           return true;
         }
         await save({
-          members: record.members.map((m) => (batchIds.has(m.taskId) ? { ...m, phase: "held" as MemberPhase, detail: `Not merged: ${message(cause)}` } : m)),
+          members: record.members.map((m) =>
+            batchIds.has(m.taskId)
+              ? { ...m, phase: "held" as MemberPhase, detail: `Not merged: ${message(cause)}` }
+              : m,
+          ),
         });
         return true;
       }
 
-      const byTask = new Map(ready.map((m, i) => [m.taskId, outcomes[i] ?? { ok: false as const, cause: new Error("Batch merge omitted this member.") }]));
+      const byTask = new Map(
+        ready.map((m, i) => [
+          m.taskId,
+          outcomes[i] ?? { ok: false as const, cause: new Error("Batch merge omitted this member.") },
+        ]),
+      );
       let anyVerifying = false;
       let firstHalting: { member: WaveMember; reason: string } | null = null;
       const updated = record.members.map((m) => {
@@ -624,7 +888,11 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
         return { ...m, phase: "held" as MemberPhase, detail: `Not merged: ${message(out.cause)}` };
       });
       if (firstHalting && !anyVerifying) {
-        await settle((m) => updated.find((u) => u.taskId === m.taskId) ?? m, "halted", (firstHalting as { reason: string }).reason);
+        await settle(
+          (m) => updated.find((u) => u.taskId === m.taskId) ?? m,
+          "halted",
+          (firstHalting as { reason: string }).reason,
+        );
       } else {
         if (firstHalting) pendingHaltReason = (firstHalting as { reason: string }).reason;
         await save({ members: updated });
@@ -645,14 +913,25 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
         const pending = halting === "conflict" ? `conflict in ${next.title}` : `squash parked in main (${next.title})`;
         // One write: the refused member, the ones waiting behind it and the halt, so a restart cannot find the member held and the wave still going.
         await settle(
-          (m) => (m.taskId === next.taskId ? { ...m, phase: "held", detail: `Not merged: ${message(cause)}` } : m.phase === "ready" ? { ...m, phase: "held", detail: `not merged: ${pending} pending` } : m),
-          "halted", `Merging "${next.title}" ended in a ${halting === "conflict" ? "conflict" : "parked squash"}; no further task was launched or merged.`,
+          (m) =>
+            m.taskId === next.taskId
+              ? { ...m, phase: "held", detail: `Not merged: ${message(cause)}` }
+              : m.phase === "ready"
+                ? { ...m, phase: "held", detail: `not merged: ${pending} pending` }
+                : m,
+          "halted",
+          `Merging "${next.title}" ended in a ${halting === "conflict" ? "conflict" : "parked squash"}; no further task was launched or merged.`,
         );
         return true;
       }
       if (writeTreeUnavailable(cause)) {
         await settle(
-          (m) => (m.taskId === next.taskId ? { ...m, phase: "held", detail: `Not merged: ${message(cause)}` } : m.phase === "ready" ? { ...m, phase: "held", detail: "not merged: merge-tree --write-tree is unavailable pending" } : m),
+          (m) =>
+            m.taskId === next.taskId
+              ? { ...m, phase: "held", detail: `Not merged: ${message(cause)}` }
+              : m.phase === "ready"
+                ? { ...m, phase: "held", detail: "not merged: merge-tree --write-tree is unavailable pending" }
+                : m,
           "halted",
           `Merging "${next.title}" was refused because merge-tree --write-tree is unavailable; no further task was launched or merged.`,
         );
@@ -664,7 +943,12 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     }
     // Written before the gate runs, so a restart between the merge and its re-verify finds the member here and runs the gate.
     // Outside the try: a record that cannot be kept after a merge landed is the wave's failure, never "not merged".
-    await update(next.taskId, { phase: "verifying_merge", detail: said.message, mergeBefore: said.beforeOid || null, mergeAfter: said.afterOid || null });
+    await update(next.taskId, {
+      phase: "verifying_merge",
+      detail: said.message,
+      mergeBefore: said.beforeOid || null,
+      mergeAfter: said.afterOid || null,
+    });
     return true;
   };
 
@@ -672,14 +956,33 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     try {
       if (fresh && !(await launchBatch())) return record;
       if (interrupted) {
-        await save({ members: record.members.map((m) => (m.phase === "ready" ? { ...m, phase: "held" as MemberPhase, detail: `not merged: the merge of ${interrupted.title} was interrupted and its outcome is unknown, pending` } : m)) });
-        await stopTerminal("halted", `The merge of "${interrupted.title}" was interrupted by a restart; check the main worktree and the branch before merging anything else. Nothing was launched or merged.`);
+        await save({
+          members: record.members.map((m) =>
+            m.phase === "ready"
+              ? {
+                  ...m,
+                  phase: "held" as MemberPhase,
+                  detail: `not merged: the merge of ${interrupted.title} was interrupted and its outcome is unknown, pending`,
+                }
+              : m,
+          ),
+        });
+        await stopTerminal(
+          "halted",
+          `The merge of "${interrupted.title}" was interrupted by a restart; check the main worktree and the branch before merging anything else. Nothing was launched or merged.`,
+        );
       }
       while (record.state === "running") {
         if (fatal.raised) throw fatal.cause;
         // A merge that has no gate outcome yet comes first, after a restart as after a merge.
-        if (record.members.some((m) => m.phase === "verifying_merge")) { await gateMerge(); continue; }
-        if (cancelled) { await stopTerminal("cancelled", "Stopped by the person; no further task was launched or merged."); break; }
+        if (record.members.some((m) => m.phase === "verifying_merge")) {
+          await gateMerge();
+          continue;
+        }
+        if (cancelled) {
+          await stopTerminal("cancelled", "Stopped by the person; no further task was launched or merged.");
+          break;
+        }
         // Phases advance one member at a time so every transition is persisted before the next effect;
         // verifications are only started here and settle on their own, up to the host's limit.
         for (const m of record.members) {
@@ -690,20 +993,39 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
         if (cancelled || record.state !== "running") continue;
         if (await mergeNext()) continue;
         if (record.members.every((m) => TERMINAL.has(m.phase))) {
-          if (record.batchesLeft > 0) { if (!(await launchBatch())) break; continue; }
+          if (record.batchesLeft > 0) {
+            if (!(await launchBatch())) break;
+            continue;
+          }
           await save({ state: "done", note: record.note || "Every batch has run." });
           break;
         }
         // A run is polled; a verification says when it settles, so waiting on it alone needs no timer.
-        if (record.members.some((m) => m.phase === "launching" || m.phase === "running" || m.phase === "ready")) await Promise.race([deps.sleep(deps.pollMs, abort.signal), ...inflight.values()]);
+        if (record.members.some((m) => m.phase === "launching" || m.phase === "running" || m.phase === "ready"))
+          await Promise.race([deps.sleep(deps.pollMs, abort.signal), ...inflight.values()]);
         else if (inflight.size > 0) await Promise.race(inflight.values());
       }
     } catch (cause) {
       if (cancelled && record.state === "running") {
-        try { await stopTerminal("cancelled", "Stopped by the person; no further task was launched or merged."); } catch { /* the record below still says what happened */ }
+        try {
+          await stopTerminal("cancelled", "Stopped by the person; no further task was launched or merged.");
+        } catch {
+          /* the record below still says what happened */
+        }
       }
       if (record.state === "running") {
-        try { await save({ state: "failed", note: `The wave stopped because its state couldn't be kept or read: ${message(cause)}` }); } catch { record = { ...record, state: "failed", note: `The wave stopped and its state couldn't be saved: ${message(cause)}` }; }
+        try {
+          await save({
+            state: "failed",
+            note: `The wave stopped because its state couldn't be kept or read: ${message(cause)}`,
+          });
+        } catch {
+          record = {
+            ...record,
+            state: "failed",
+            note: `The wave stopped and its state couldn't be saved: ${message(cause)}`,
+          };
+        }
       }
     }
     // Whatever the wave ended on, no verification of it is left waiting out its deadline.
@@ -716,7 +1038,11 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     record: () => record,
     finished: loop,
     stopping: () => cancelled && record.state === "running",
-    async cancel() { cancelled = true; abort.abort(); await loop; },
+    async cancel() {
+      cancelled = true;
+      abort.abort();
+      await loop;
+    },
   };
 }
 

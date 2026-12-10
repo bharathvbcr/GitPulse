@@ -35,9 +35,7 @@ import { isViewTab, type ViewTab } from "../repos/persist";
 
 // Views and sections are derived from the registry; surfaces and hides have
 // their own door tests below, and background work has Rust's.
-const OPTIONAL = FEATURE_CATALOG.filter(
-  (entry) => entry.kind === "view" || entry.kind === "section",
-);
+const OPTIONAL = FEATURE_CATALOG.filter((entry) => entry.kind === "view" || entry.kind === "section");
 
 function viewAndSection(id: string): { view: ViewTab; section: string | null } {
   const [kind, view, section] = id.split(":");
@@ -57,9 +55,8 @@ function repoState(activeTab: ViewTab) {
 const prefs = { globalSurface: "repository" } as unknown as InterfacePrefs;
 
 function menuEnabled(disabled: string[], tab: ViewTab = "work"): string[] {
-  return buildMenuState(
-    repoState(tab), prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, disabled,
-  ).enabled;
+  return buildMenuState(repoState(tab), prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, disabled)
+    .enabled;
 }
 
 describe("every catalog id closes every door (SC-001)", () => {
@@ -119,7 +116,9 @@ describe("every catalog id closes every door (SC-001)", () => {
     const rows = viewShortcutRows("macos", disabled).map((row) => row.description);
     expect(rows.includes(`Open ${label}`)).toBe(section !== null);
     const sectionLabel = sectionsFor(view).find((s) => s.id === section)?.label;
-    const sectionRows = sectionShortcutRows(disabled).map((row) => row.description).join("\n");
+    const sectionRows = sectionShortcutRows(disabled)
+      .map((row) => row.description)
+      .join("\n");
     if (sectionLabel) expect(sectionRows).not.toContain(sectionLabel);
     if (section === null) expect(sectionRows).not.toContain(`${label} sections`);
   });
@@ -131,7 +130,10 @@ describe("pinned ids are never disableable", () => {
     expect(reconcileDisabled([id])).toEqual([]);
     const { view, section } = viewAndSection(id);
     expect(viewDisabled(view, [id])).toBe(false);
-    expect(clampView(view, section, [id])).toEqual({ tab: view, section: section ?? clampView(view, null, []).section });
+    expect(clampView(view, section, [id])).toEqual({
+      tab: view,
+      section: section ?? clampView(view, null, []).section,
+    });
     expect(menuEnabled([id])).toContain(section === null ? `tab-${view}` : id);
     expect(withFeatureState([], id, false)).toEqual([]);
   });
@@ -172,9 +174,9 @@ describe("clamp keeps the persisted value", () => {
 
 describe("tray and Go fallbacks", () => {
   it("falls back to Work → Overview when History is off", () => {
-    const state = buildMenuState(
-      repoState("work"), prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, ["view:history"],
-    );
+    const state = buildMenuState(repoState("work"), prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, [
+      "view:history",
+    ]);
     expect(state.enabled).not.toContain("section:history:graph");
     const clean = buildMenuState(repoState("work"), prefs, "system", {}, false);
     expect(clean.enabled).toContain("section:history:graph");
@@ -183,9 +185,10 @@ describe("tray and Go fallbacks", () => {
 
 describe("reconcileDisabled", () => {
   it("drops unknown, pinned, duplicate and non-string entries", () => {
-    expect(
-      reconcileDisabled(["view:mavi", "view:mavi", "view:work", "view:nope", 3, "bg:ci-watch"]),
-    ).toEqual(["view:mavi", "bg:ci-watch"]);
+    expect(reconcileDisabled(["view:mavi", "view:mavi", "view:work", "view:nope", 3, "bg:ci-watch"])).toEqual([
+      "view:mavi",
+      "bg:ci-watch",
+    ]);
     expect(reconcileDisabled("view:mavi")).toEqual([]);
   });
 });

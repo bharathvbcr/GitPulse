@@ -114,9 +114,7 @@ describe("branch row layout read from storage", () => {
   });
 
   it("keeps a two-line that was saved with the current revision", async () => {
-    expect(
-      await layoutOf({ branchRowLayout: "two-line", branchRowLayoutRev: BRANCH_ROW_LAYOUT_REV }),
-    ).toBe("two-line");
+    expect(await layoutOf({ branchRowLayout: "two-line", branchRowLayoutRev: BRANCH_ROW_LAYOUT_REV })).toBe("two-line");
   });
 
   it("migrates once: a later deliberate two-line survives a restart", async () => {

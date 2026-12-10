@@ -45,7 +45,9 @@
     <div class="flex items-center justify-between gap-4">
       <div>
         <div class="text-xs font-medium text-textPrimary">Default new tab</div>
-        <p class="text-micro text-textMuted">Session type started by + and {shortcutTextLabel("⌃`", $hostPlatform.os)} when empty.</p>
+        <p class="text-micro text-textMuted"
+          >Session type started by + and {shortcutTextLabel("⌃`", $hostPlatform.os)} when empty.</p
+        >
       </div>
       <select
         class="gp-select text-xs"

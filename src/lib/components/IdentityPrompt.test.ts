@@ -5,10 +5,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import IdentityPrompt, { firstEmptyField, focusUnmoved } from "./IdentityPrompt.svelte";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "IdentityPrompt.svelte"),
-  "utf8",
-);
+const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "IdentityPrompt.svelte"), "utf8");
 
 describe("IdentityPrompt initial focus", () => {
   it("lands on the first thing that is missing", () => {

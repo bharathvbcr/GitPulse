@@ -155,9 +155,7 @@ describe("planCommitReconcile", () => {
   });
 
   it("never reads a diff while one is pending", () => {
-    const plan = planCommitReconcile(
-      input({ graphId: "a", diff: { loaded: false, pending: true, error: null } }),
-    );
+    const plan = planCommitReconcile(input({ graphId: "a", diff: { loaded: false, pending: true, error: null } }));
     expect(plan.loadDiffId).toBeNull();
   });
 

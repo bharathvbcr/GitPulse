@@ -144,13 +144,7 @@ export interface DependabotAlertInfo {
  * UI never matches English fragments of GitHub error prose.
  */
 export type GithubUnavailableReason =
-  | "not_github_remote"
-  | "cli_missing"
-  | "product_disabled"
-  | "forbidden"
-  | "rate_limited"
-  | "transport"
-  | "unknown";
+  "not_github_remote" | "cli_missing" | "product_disabled" | "forbidden" | "rate_limited" | "transport" | "unknown";
 
 /**
  * Result of fetching Dependabot alerts for the opened repository.
@@ -290,18 +284,12 @@ function parseGithubSecurityEnvelope<TAlert>(
 
 /** Fail-closed unwrap of `cmd_github_dependabot_alerts`. */
 export function parseDependabotReport(value: unknown): DependabotReport {
-  return parseGithubSecurityEnvelope<DependabotAlertInfo>(
-    value,
-    "cmd_github_dependabot_alerts",
-  );
+  return parseGithubSecurityEnvelope<DependabotAlertInfo>(value, "cmd_github_dependabot_alerts");
 }
 
 /** Fail-closed unwrap of `cmd_github_code_scanning_alerts`. */
 export function parseCodeScanningReport(value: unknown): CodeScanningReport {
-  return parseGithubSecurityEnvelope<CodeScanningAlertInfo>(
-    value,
-    "cmd_github_code_scanning_alerts",
-  );
+  return parseGithubSecurityEnvelope<CodeScanningAlertInfo>(value, "cmd_github_code_scanning_alerts");
 }
 
 function parseNpmManifest(value: unknown): NpmManifest {
@@ -323,11 +311,7 @@ function parseNpmManifest(value: unknown): NpmManifest {
     private: value.private === true,
     license: typeof value.license === "string" ? value.license : value.license === null ? null : undefined,
     engines_node:
-      typeof value.engines_node === "string"
-        ? value.engines_node
-        : value.engines_node === null
-          ? null
-          : undefined,
+      typeof value.engines_node === "string" ? value.engines_node : value.engines_node === null ? null : undefined,
     package_manager: typeof value.package_manager === "string" ? value.package_manager : "",
     lockfile: typeof value.lockfile === "string" ? value.lockfile : value.lockfile === null ? null : undefined,
     has_workspaces: value.has_workspaces === true,
@@ -391,7 +375,12 @@ export function parseDepsHealthReport(value: unknown): DepsHealthReport {
   if (!Array.isArray(value.manifests)) {
     throw new Error("cmd_scan_deps_health omitted manifests");
   }
-  if (!Array.isArray(value.ecosystems) || !Array.isArray(value.issues) || !Array.isArray(value.vulnerabilities) || !Array.isArray(value.outdated)) {
+  if (
+    !Array.isArray(value.ecosystems) ||
+    !Array.isArray(value.issues) ||
+    !Array.isArray(value.vulnerabilities) ||
+    !Array.isArray(value.outdated)
+  ) {
     throw new Error("cmd_scan_deps_health omitted a findings list");
   }
   if (typeof value.truncated !== "boolean") {
@@ -411,8 +400,10 @@ export function parseDepsHealthReport(value: unknown): DepsHealthReport {
     throw new Error("health: limit_notices was not a list");
   }
   return {
-    node_version: typeof value.node_version === "string" ? value.node_version : value.node_version === null ? null : undefined,
-    npm_version: typeof value.npm_version === "string" ? value.npm_version : value.npm_version === null ? null : undefined,
+    node_version:
+      typeof value.node_version === "string" ? value.node_version : value.node_version === null ? null : undefined,
+    npm_version:
+      typeof value.npm_version === "string" ? value.npm_version : value.npm_version === null ? null : undefined,
     npm_cli_present: value.npm_cli_present,
     bun_cli_present: typeof value.bun_cli_present === "boolean" ? value.bun_cli_present : undefined,
     cargo_audit_present: value.cargo_audit_present,

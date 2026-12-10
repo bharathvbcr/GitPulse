@@ -37,9 +37,7 @@ export function openPreview(
   if (!path) return state;
   // A preview becomes permanent as soon as it owns unsaved work. This keeps a
   // subsequent single-click browse from becoming a destructive operation.
-  const currentTabs = state.tabs.map((tab) =>
-    tab.preview && isDirty(tab.path) ? { ...tab, preview: false } : tab,
-  );
+  const currentTabs = state.tabs.map((tab) => (tab.preview && isDirty(tab.path) ? { ...tab, preview: false } : tab));
   const existing = currentTabs.findIndex((tab) => tab.path === path);
   if (existing >= 0) {
     return { ...state, tabs: currentTabs, active: path };
@@ -68,9 +66,7 @@ export function openPinned(state: EditorTabState, path: string): EditorTabState 
 export function pinEditorTab(state: EditorTabState, path: string): EditorTabState {
   const existing = state.tabs.findIndex((tab) => tab.path === path);
   if (existing < 0 || !state.tabs[existing]?.preview) return state;
-  const tabs = state.tabs.map((tab, index) =>
-    index === existing ? { ...tab, preview: false } : tab,
-  );
+  const tabs = state.tabs.map((tab, index) => (index === existing ? { ...tab, preview: false } : tab));
   return { ...state, tabs };
 }
 
@@ -94,10 +90,7 @@ export function closeEditorTab(state: EditorTabState, path: string): EditorTabSt
  * Close exactly the tabs captured by an earlier request. Tabs opened while an
  * asynchronous save or confirmation was pending are deliberately preserved.
  */
-export function closeEditorTabs(
-  state: EditorTabState,
-  paths: readonly string[],
-): EditorTabState {
+export function closeEditorTabs(state: EditorTabState, paths: readonly string[]): EditorTabState {
   const closing = new Set(paths);
   let next = state;
   for (const tab of state.tabs) {
@@ -106,7 +99,6 @@ export function closeEditorTabs(
   return next;
 }
 
-
 /** Dirty paths among the exact tabs an operation intends to remove, in tab order. */
 export function dirtyEditorTabPaths(
   state: EditorTabState,
@@ -114,7 +106,5 @@ export function dirtyEditorTabPaths(
   isDirty: (path: string) => boolean,
 ): string[] {
   const candidates = new Set(candidatePaths);
-  return state.tabs
-    .filter((tab) => candidates.has(tab.path) && isDirty(tab.path))
-    .map((tab) => tab.path);
+  return state.tabs.filter((tab) => candidates.has(tab.path) && isDirty(tab.path)).map((tab) => tab.path);
 }

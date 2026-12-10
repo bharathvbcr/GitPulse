@@ -86,9 +86,7 @@
                       style="width: {radius}px; height: {radius}px; opacity: {0.3 + 0.7 * (count / punch.maxCount)};"
                     ></div>
                   {:else}
-                    <div
-                      class="w-1 h-1 rounded-full {isStandard ? 'bg-border/60' : 'bg-border/30'}"
-                    ></div>
+                    <div class="w-1 h-1 rounded-full {isStandard ? 'bg-border/60' : 'bg-border/30'}"></div>
                   {/if}
                 </div>
               {/each}
@@ -104,8 +102,10 @@
   <div class="flex items-center justify-between text-meta text-textMuted">
     <div>
       {#if hoveredCell && hoveredCell.count > 0}
-        <span class="font-medium text-textPrimary">{dayNames[hoveredCell.dayOfWeek]} at {formatHour(hoveredCell.hour)}</span>:
-        <span class="text-accent font-medium">{hoveredCell.count} commit{hoveredCell.count === 1 ? '' : 's'}</span>
+        <span class="font-medium text-textPrimary"
+          >{dayNames[hoveredCell.dayOfWeek]} at {formatHour(hoveredCell.hour)}</span
+        >:
+        <span class="text-accent font-medium">{hoveredCell.count} commit{hoveredCell.count === 1 ? "" : "s"}</span>
         {#if hoveredCell.churn > 0}
           <span class="text-micro text-textMuted ml-1">({hoveredCell.churn.toLocaleString()} lines churned)</span>
         {/if}

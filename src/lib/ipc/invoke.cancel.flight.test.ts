@@ -19,7 +19,12 @@ const CANCELLATION = { kind: "read_cancelled", message: "git read cancelled: its
 const DEFERRED = { kind: "deferred_under_load", message: "git log deferred under load after 1s" };
 
 function backend() {
-  const pending: Array<{ cmd: string; args: Record<string, unknown> | undefined; answer: (value: unknown) => void; fail: (error: unknown) => void }> = [];
+  const pending: Array<{
+    cmd: string;
+    args: Record<string, unknown> | undefined;
+    answer: (value: unknown) => void;
+    fail: (error: unknown) => void;
+  }> = [];
   const naps: Array<() => void> = [];
   const raw = (cmd: string, args?: Record<string, unknown>) =>
     new Promise<unknown>((answer, fail) => {
@@ -121,7 +126,9 @@ for (const cmd of SHARED_READ_COMMANDS) {
       await settle();
       b.naps[0]();
       await settle();
-      expect(cOutcome(), "a caller still waiting is not answered with the deferral early").toEqual({ state: "pending" });
+      expect(cOutcome(), "a caller still waiting is not answered with the deferral early").toEqual({
+        state: "pending",
+      });
       b.sent(cmd).at(-1)?.answer("data");
       await settle();
       expect(cOutcome()).toEqual({ state: "data", value: "data" });

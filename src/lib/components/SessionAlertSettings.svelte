@@ -54,7 +54,6 @@
       : notificationUnavailableReason($hostPlatform.os, native?.available ?? false, native?.error ?? null),
   );
 
-
   /**
    * Everything the notifier chose not to show, by reason.
    *
@@ -77,9 +76,7 @@
    * a suppressed notice was judged, a dropped one was lost, and reporting them
    * as one number would hide a fault behind a policy.
    */
-  const lost = $derived(
-    view.status.dropped_queue + view.status.dropped_scan + view.status.displaced,
-  );
+  const lost = $derived(view.status.dropped_queue + view.status.dropped_scan + view.status.displaced);
 
   /** The hook's own count of replies it stopped waiting for; see `hookReplyMisses`. */
   const misses = $derived(hookReplyMisses(view.status));
@@ -159,8 +156,8 @@
 <div class="space-y-2 text-meta" data-testid="session-alerts">
   <h4 class="gp-label">Agent session notifications</h4>
   <p class="text-textMuted leading-snug">
-    A native banner when an agent running in a terminal tab needs you or finishes. Suppressed while
-    you are looking at that session.
+    A native banner when an agent running in a terminal tab needs you or finishes. Suppressed while you are looking at
+    that session.
   </p>
   {#if unavailable}<p class="text-textMuted" data-testid="session-alerts-unavailable">{unavailable}</p>{/if}
   {#if native && supported}
@@ -171,24 +168,54 @@
 
   {#if draft}
     <fieldset class="grid gap-2 border-0 p-0" disabled={busy}>
-      <Checkbox label="Notify me about agent sessions" checked={draft.enabled} onchange={(next) => { if (draft) draft.enabled = next; }} />
-      <Checkbox label="Play a sound" checked={draft.sound} onchange={(next) => { if (draft) draft.sound = next; }} />
-      <Checkbox label="Also notify for a plain shell's bell" checked={draft.shell_bell} onchange={(next) => { if (draft) draft.shell_bell = next; }} />
-      <Checkbox label="Configure agent CLIs and plugins Waylode manages" checked={draft.configure_agents} onchange={(next) => { if (draft) draft.configure_agents = next; }} />
+      <Checkbox
+        label="Notify me about agent sessions"
+        checked={draft.enabled}
+        onchange={(next) => {
+          if (draft) draft.enabled = next;
+        }}
+      />
+      <Checkbox
+        label="Play a sound"
+        checked={draft.sound}
+        onchange={(next) => {
+          if (draft) draft.sound = next;
+        }}
+      />
+      <Checkbox
+        label="Also notify for a plain shell's bell"
+        checked={draft.shell_bell}
+        onchange={(next) => {
+          if (draft) draft.shell_bell = next;
+        }}
+      />
+      <Checkbox
+        label="Configure agent CLIs and plugins Waylode manages"
+        checked={draft.configure_agents}
+        onchange={(next) => {
+          if (draft) draft.configure_agents = next;
+        }}
+      />
       <p class="text-textMuted pl-6 leading-snug">
         Adds each CLI's own documented notification flag to the sessions Waylode starts —
         <span class="font-mono">claude --settings</span> and <span class="font-mono">codex -c tui.notifications</span>
         — and keeps the Antigravity plugin synced at <span class="font-mono">~/.gemini/config/plugins/waylode</span>.
-        Session flags apply to that session only without modifying your config files; disabling
-        this leaves notifications silent and skips Antigravity plugin sync.
+        Session flags apply to that session only without modifying your config files; disabling this leaves
+        notifications silent and skips Antigravity plugin sync.
       </p>
-      <Checkbox label="Accept reports from agent hooks" checked={draft.hook_bridge} disabled={!view.bridge_supported} onchange={(next) => { if (draft) draft.hook_bridge = next; }} />
+      <Checkbox
+        label="Accept reports from agent hooks"
+        checked={draft.hook_bridge}
+        disabled={!view.bridge_supported}
+        onchange={(next) => {
+          if (draft) draft.hook_bridge = next;
+        }}
+      />
       <p class="text-textMuted pl-6 leading-snug">
         {#if view.bridge_supported}
-          Opens a private socket in Waylode's own folder, readable only by you, while the app is
-          running. The Waylode plugin's hooks use it to say <em>why</em> an agent stopped —
-          permission, idle, finished — instead of only that it did. A report can raise a banner and
-          nothing else.
+          Opens a private socket in Waylode's own folder, readable only by you, while the app is running. The Waylode
+          plugin's hooks use it to say <em>why</em> an agent stopped — permission, idle, finished — instead of only that
+          it did. A report can raise a banner and nothing else.
           {#if view.status.bridge_path}<br /><span class="font-mono text-micro">{view.status.bridge_path}</span>{/if}
         {:else}
           Needs a Unix socket, which this platform does not offer.
@@ -207,7 +234,12 @@
       {#if !view.status.running}
         <p role="alert">The notification worker is not running, so nothing can be delivered.</p>
       {:else}
-        <p>{view.status.delivered} delivered · {suppressedTotal} suppressed{lost > 0 ? ` · ${lost} lost` : ""}{view.status.failed > 0 ? ` · ${view.status.failed} refused by the system` : ""}</p>
+        <p
+          >{view.status.delivered} delivered · {suppressedTotal} suppressed{lost > 0 ? ` · ${lost} lost` : ""}{view
+            .status.failed > 0
+            ? ` · ${view.status.failed} refused by the system`
+            : ""}</p
+        >
         {#if suppressedTotal > 0}
           <ul class="mt-1 space-y-0.5">
             {#each suppressed.filter((row) => row.count > 0) as row (row.label)}
@@ -217,9 +249,8 @@
         {/if}
         {#if lost > 0}
           <p role="alert">
-            {view.status.dropped_queue} couldn't be queued, {view.status.dropped_scan} were read but
-            not carried, and {view.status.displaced} were pushed out by other sessions. These were
-            never judged; they are a fault, not a preference.
+            {view.status.dropped_queue} couldn't be queued, {view.status.dropped_scan} were read but not carried, and {view
+              .status.displaced} were pushed out by other sessions. These were never judged; they are a fault, not a preference.
           </p>
         {/if}
         {#if view.status.bridge_rejected > 0}
@@ -257,7 +288,9 @@
       <h5 class="gp-label">Focus / DND &amp; severity routing</h5>
       <button
         type="button"
-        class="gp-btn text-micro px-2 py-0.5 {$notificationRoutingStore.focusDnd ? 'border-accent bg-accent/15 text-accent' : ''}"
+        class="gp-btn text-micro px-2 py-0.5 {$notificationRoutingStore.focusDnd
+          ? 'border-accent bg-accent/15 text-accent'
+          : ''}"
         aria-pressed={$notificationRoutingStore.focusDnd}
         data-testid="session-alerts-dnd-toggle"
         onclick={() => notificationRoutingStore.toggleFocusDnd()}
@@ -266,7 +299,8 @@
       </button>
     </div>
     <p class="text-textMuted leading-snug">
-      Routes Mavi alerts by severity (<strong>Blocking Permission/Conflict</strong>, <strong>Error</strong>, <strong>Turn Complete</strong>) and honors quiet hours and muted scopes.
+      Routes Mavi alerts by severity (<strong>Blocking Permission/Conflict</strong>, <strong>Error</strong>,
+      <strong>Turn Complete</strong>) and honors quiet hours and muted scopes.
     </p>
     <Checkbox
       label="Allow Blocking Permission/Conflict alerts during Focus / DND and quiet hours"
@@ -290,7 +324,8 @@
     {#if $notificationRoutingStore.mutedRepos.length > 0 || $notificationRoutingStore.mutedLanes.length > 0}
       <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
         <span>
-          {$notificationRoutingStore.mutedRepos.length} muted repositories, {$notificationRoutingStore.mutedLanes.length} muted worktrees
+          {$notificationRoutingStore.mutedRepos.length} muted repositories, {$notificationRoutingStore.mutedLanes
+            .length} muted worktrees
         </span>
         <button
           type="button"

@@ -1,5 +1,34 @@
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import {
+  Bot,
+  Bug,
+  Compass,
+  MessagesSquare,
+  CircleUserRound,
+  Download,
+  FileCode,
+  FolderGit2,
+  FolderOpen,
+  GitBranch,
+  GitCommit,
+  Keyboard,
+  Layers,
+  LayoutGrid,
+  Lock,
+  Moon,
+  Percent,
+  Plug,
+  Plus,
+  RefreshCw,
+  Search,
+  Settings,
+  SquareArrowOutUpRight,
+  Terminal,
+  Trash2,
+  Upload,
+  Wrench,
+  X,
+} from "@lucide/svelte";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -55,7 +84,9 @@ const MANVI_PALETTE_LABELS: Readonly<Record<ManviFocusId, string>> = {
 const MERGED_COMMAND_WORDS: Readonly<Record<string, string>> = {
   "insights:health": "npm vulnerabilities updates outdated audit advisories packages scan working tree secrets",
 };
-const dispatch = (event: string) => { window.dispatchEvent(new CustomEvent(event)); };
+const dispatch = (event: string) => {
+  window.dispatchEvent(new CustomEvent(event));
+};
 
 /**
  * Items for views and sections turned off in Settings → Features stay listed
@@ -71,14 +102,26 @@ function withFeatureReasons(items: PaletteItem[]): PaletteItem[] {
 }
 
 export function repoUnavailable(state: RepoState): string | undefined {
-  return !state.currentPath ? "Open a repository first." : state.isLoading ? "Wait for the repository to finish loading." : undefined;
+  return !state.currentPath
+    ? "Open a repository first."
+    : state.isLoading
+      ? "Wait for the repository to finish loading."
+      : undefined;
 }
 
 export function worktreeUnavailable(state: RepoState): string | undefined {
-  return repoUnavailable(state) ?? (state.isBare ? "This bare repository has no working tree." :
-    state.operation.probeFailed ? "Operation status is unavailable. Refresh the repository first." :
-    state.operation.operation ? `Finish the current Git operation in ${describeDestination("work", "overview")} first.` :
-    state.statuses.some(file => file.is_conflicted) ? "Resolve conflicted files first." : undefined);
+  return (
+    repoUnavailable(state) ??
+    (state.isBare
+      ? "This bare repository has no working tree."
+      : state.operation.probeFailed
+        ? "Operation status is unavailable. Refresh the repository first."
+        : state.operation.operation
+          ? `Finish the current Git operation in ${describeDestination("work", "overview")} first.`
+          : state.statuses.some((file) => file.is_conflicted)
+            ? "Resolve conflicted files first."
+            : undefined)
+  );
 }
 
 export interface PaletteHostActions {
@@ -93,60 +136,99 @@ export interface PaletteHostActions {
  */
 function lineInEditor(file: string): number | undefined {
   const selection = activeSelection();
-  return selection && sameRepo(selection.path, file, { caseInsensitive: isCaseInsensitiveFs() }) ? selection.startLine : undefined;
+  return selection && sameRepo(selection.path, file, { caseInsensitive: isCaseInsensitiveFs() })
+    ? selection.startLine
+    : undefined;
 }
 
 /** The palette's doors to sending code to an agent and to the open file. */
 function agentSendCommands(state: RepoState, unavailable: string | undefined, checkOrigin: () => void): PaletteItem[] {
   const selection = activeSelection();
   const noSelection = "Select lines in an open file first: click a line number, shift-click to extend.";
-  const range = selection ? `${selection.path} L${selection.startLine}${selection.endLine !== selection.startLine ? `–${selection.endLine}` : ""}` : null;
+  const range = selection
+    ? `${selection.path} L${selection.startLine}${selection.endLine !== selection.startLine ? `–${selection.endLine}` : ""}`
+    : null;
   const tray = state.currentPath ? trayFor(state.currentPath) : [];
   const file = state.selectedFilePath;
   const noFile = "Open a file in Explorer first.";
   return [
     {
-      id: "agent-send-selection", label: "Send selection to agent — @file#Lx-Ly into the recipient session",
-      description: range ? `Inserts a reference to ${range}, unsubmitted.` : "Inserts a reference to the selected lines, unsubmitted.",
-      keywords: "agent terminal send reference mention selection lines claude codex", category: "Workspace", icon: Bot,
+      id: "agent-send-selection",
+      label: "Send selection to agent — @file#Lx-Ly into the recipient session",
+      description: range
+        ? `Inserts a reference to ${range}, unsubmitted.`
+        : "Inserts a reference to the selected lines, unsubmitted.",
+      keywords: "agent terminal send reference mention selection lines claude codex",
+      category: "Workspace",
+      icon: Bot,
       disabledReason: unavailable ?? (selection ? undefined : noSelection),
-      action: () => { checkOrigin(); selection?.sendReference(); },
+      action: () => {
+        checkOrigin();
+        selection?.sendReference();
+      },
     },
     {
-      id: "agent-send-selection-content", label: "Send selection content to agent — the lines in a code block",
-      description: range ? `Inserts ${range} as a fenced block, unsubmitted, at most 8 KiB with any cut stated.` : "Inserts the selected lines as a fenced block, unsubmitted.",
-      keywords: "agent terminal send code content snippet selection lines claude codex", category: "Workspace", icon: Bot,
+      id: "agent-send-selection-content",
+      label: "Send selection content to agent — the lines in a code block",
+      description: range
+        ? `Inserts ${range} as a fenced block, unsubmitted, at most 8 KiB with any cut stated.`
+        : "Inserts the selected lines as a fenced block, unsubmitted.",
+      keywords: "agent terminal send code content snippet selection lines claude codex",
+      category: "Workspace",
+      icon: Bot,
       disabledReason: unavailable ?? (selection ? undefined : noSelection),
-      action: () => { checkOrigin(); selection?.sendContent(); },
+      action: () => {
+        checkOrigin();
+        selection?.sendContent();
+      },
     },
     {
-      id: "agent-insert-tray", label: "Insert context tray — every set-aside range, as references",
-      description: tray.length ? `Inserts ${tray.length} ${tray.length === 1 ? "reference" : "references"}, unsubmitted.` : "Set ranges aside with Add to tray in a file viewer, then insert them together.",
-      keywords: "agent terminal context tray references insert all ranges", category: "Workspace", icon: Bot,
+      id: "agent-insert-tray",
+      label: "Insert context tray — every set-aside range, as references",
+      description: tray.length
+        ? `Inserts ${tray.length} ${tray.length === 1 ? "reference" : "references"}, unsubmitted.`
+        : "Set ranges aside with Add to tray in a file viewer, then insert them together.",
+      keywords: "agent terminal context tray references insert all ranges",
+      category: "Workspace",
+      icon: Bot,
       disabledReason: unavailable ?? trayProblem(tray) ?? undefined,
-      action: async () => { checkOrigin(); await sendToAgentFromPage(trayText(tray)); },
+      action: async () => {
+        checkOrigin();
+        await sendToAgentFromPage(trayText(tray));
+      },
     },
     {
-      id: "file-open-in-terminal-split", label: "Open active file in terminal split — beside the sessions",
-      description: file ? `Opens ${file} in a pane of the terminal dock.` : "Opens the file Explorer has open in a pane of the terminal dock.",
-      keywords: "file terminal split pane open dock", category: "Workspace", icon: Terminal,
+      id: "file-open-in-terminal-split",
+      label: "Open active file in terminal split — beside the sessions",
+      description: file
+        ? `Opens ${file} in a pane of the terminal dock.`
+        : "Opens the file Explorer has open in a pane of the terminal dock.",
+      keywords: "file terminal split pane open dock",
+      category: "Workspace",
+      icon: Terminal,
       disabledReason: unavailable ?? (file ? undefined : noFile),
       action: async () => {
         checkOrigin();
         const path = get(repoStore).currentPath;
         if (!path || !file) throw Error(noFile);
         // Request first, then show the dock, as the session launchers do.
-        const opened = terminalLaunchRequests.requestFile(path, file, null, null, undefined, { mode: "split", focus: true });
+        const opened = terminalLaunchRequests.requestFile(path, file, null, null, undefined, {
+          mode: "split",
+          focus: true,
+        });
         repoStore.setTerminalOpen(true);
         await opened;
       },
     },
     {
-      id: "file-open-in-editor", label: "Open active file in editor — your external editor, at the selected line",
+      id: "file-open-in-editor",
+      label: "Open active file in editor — your external editor, at the selected line",
       description: file
         ? `Opens ${file}${lineInEditor(file) ? ` at line ${lineInEditor(file)}` : ""} in the editor chosen in Settings (VS Code, Antigravity IDE, Cursor or Zed).`
         : "Opens the file Explorer has open in the external editor chosen in Settings, at the selected line when the viewer has one.",
-      keywords: "file open external editor ide vscode vs code antigravity cursor zed line goto launch", category: "Workspace", icon: SquareArrowOutUpRight,
+      keywords: "file open external editor ide vscode vs code antigravity cursor zed line goto launch",
+      category: "Workspace",
+      icon: SquareArrowOutUpRight,
       disabledReason: unavailable ?? (file ? undefined : noFile),
       action: async () => {
         checkOrigin();
@@ -158,9 +240,14 @@ function agentSendCommands(state: RepoState, unavailable: string | undefined, ch
       },
     },
     {
-      id: "file-reveal-in-explorer", label: "Reveal active file in explorer — in the file tree",
-      description: file ? `Shows ${file} in the Code page's file tree.` : "Shows the file Explorer has open in the Code page's file tree.",
-      keywords: "file reveal explorer tree locate code page", category: "Workspace", icon: FileCode,
+      id: "file-reveal-in-explorer",
+      label: "Reveal active file in explorer — in the file tree",
+      description: file
+        ? `Shows ${file} in the Code page's file tree.`
+        : "Shows the file Explorer has open in the Code page's file tree.",
+      keywords: "file reveal explorer tree locate code page",
+      category: "Workspace",
+      icon: FileCode,
       disabledReason: unavailable ?? (file ? undefined : noFile),
       action: async () => {
         checkOrigin();
@@ -176,14 +263,19 @@ function agentSendCommands(state: RepoState, unavailable: string | undefined, ch
   ];
 }
 
-export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) => void, host: PaletteHostActions = {}): PaletteItem[] {
+export function buildCommands(
+  state: RepoState,
+  changeMode: (mode: PaletteMode) => void,
+  host: PaletteHostActions = {},
+): PaletteItem[] {
   const unavailable = repoUnavailable(state);
   const worktree = worktreeUnavailable(state);
-  const active = state.openTabs.find(tab => tab.isActive);
+  const active = state.openTabs.find((tab) => tab.isActive);
   // The repository this palette was built for. Every command that mutates it
   // passes this to the store, which runs there or refuses; a command that does
   // not go through the store (the terminal launch) checks it with `checkOrigin`.
-  const target: MutationTarget | null = state.activeTabId && state.currentPath ? { tabId: state.activeTabId, path: state.currentPath } : null;
+  const target: MutationTarget | null =
+    state.activeTabId && state.currentPath ? { tabId: state.activeTabId, path: state.currentPath } : null;
   const checkOrigin = () => {
     if (!repoStore.targetIsActive(target)) {
       throw Error("The active repository changed. Run the command again in the intended repository.");
@@ -192,20 +284,37 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   const navigate = (path: string) => async () => {
     const opened = await repoStore.openRepo(path);
     const current = get(repoStore);
-    if (!opened || !current.currentPath || !sameRepo(current.currentPath, path, { caseInsensitive: isCaseInsensitiveFs() })) {
+    if (
+      !opened ||
+      !current.currentPath ||
+      !sameRepo(current.currentPath, path, { caseInsensitive: isCaseInsensitiveFs() })
+    ) {
       throw Error(current.error || "The repository couldn't be opened.");
     }
   };
   // Read once per build, like `state`: the palette is rebuilt when it opens.
   const harness = get(harnessStore);
-  const views: PaletteItem[] = Object.values(VIEW_REGISTRY).flatMap(view => [
-    { id: view.id, label: view.paletteCommand ?? `Open ${view.label}`, description: view.summary, category: "Views", icon: icons[view.id], disabledReason: unavailable, action: () => {
-      interfaceStore.setGlobalSurface("repository");
-      repoStore.setActiveTab(view.id);
-    } },
-    ...(view.sections ?? []).map(section => ({
-      id: `${view.id}:${section.id}`, label: section.paletteCommand ?? `Open ${view.label} ${section.label}`,
-      description: `${view.label} → ${section.label} · ${section.summary}`, keywords: `${view.label} ${section.label} ${MERGED_COMMAND_WORDS[`${view.id}:${section.id}`] ?? ""}`.trim(), category: "Views", icon: icons[view.id], disabledReason: unavailable,
+  const views: PaletteItem[] = Object.values(VIEW_REGISTRY).flatMap((view) => [
+    {
+      id: view.id,
+      label: view.paletteCommand ?? `Open ${view.label}`,
+      description: view.summary,
+      category: "Views",
+      icon: icons[view.id],
+      disabledReason: unavailable,
+      action: () => {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab(view.id);
+      },
+    },
+    ...(view.sections ?? []).map((section) => ({
+      id: `${view.id}:${section.id}`,
+      label: section.paletteCommand ?? `Open ${view.label} ${section.label}`,
+      description: `${view.label} → ${section.label} · ${section.summary}`,
+      keywords: `${view.label} ${section.label} ${MERGED_COMMAND_WORDS[`${view.id}:${section.id}`] ?? ""}`.trim(),
+      category: "Views",
+      icon: icons[view.id],
+      disabledReason: unavailable,
       action: () => {
         interfaceStore.setGlobalSurface("repository");
         repoStore.setActiveTab(view.id, section.id);
@@ -215,89 +324,196 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // It folded into Graph as a list (views/historyList.ts), so this door
     // lands on Graph and switches the list; the registry derives no command
     // for it because it is no longer a section.
-    ...(view.id === "history" ? [{
-      id: "history:head-moves", label: "Open Reflog — HEAD movements and recovery points",
-      description: "History → Graph → HEAD moves · Every movement of HEAD, including commits a reset or amend left behind.",
-      keywords: "History Graph reflog HEAD moves recovery undo reset", category: "Views", icon: icons.history, disabledReason: unavailable,
-      action: () => {
-        interfaceStore.setGlobalSurface("repository");
-        repoStore.setActiveTab("history", "graph");
-        repoStore.setHistoryList("moves");
-      },
-    }, {
-      // Suspects folded the same way, as Graph's third list. The id is the
-      // one the registry derived for it as a section, so a remembered command
-      // still finds it. The list is set after the section: naming Graph
-      // resets it to the commit graph.
-      id: "history:suspects", label: "Find regression suspects — which commit broke this symbol",
-      description: "History → Graph → Suspects · Which commit since a known-good ref could have caused a symptom. Ranked by what the call graph reaches, not by how recent they are; the window ends at the indexed commit, not at HEAD.",
-      keywords: "History Graph suspects regression bisect blame symptom broke", category: "Views", icon: icons.history, disabledReason: unavailable,
-      action: () => openSuspectsFor(),
-    }, {
-      // Explorer's way in: the open file is the symptom. The file node is the
-      // one graph node that answers for a whole file.
-      id: "history:suspects-file", label: "Find suspects for the open file — which commit broke it",
-      description: state.selectedFilePath
-        ? `History → Graph → Suspects · Rank the commits since the last known good by what the call graph reaches from ${state.selectedFilePath}.`
-        : "History → Graph → Suspects · Open a file in Explorer first; its path becomes the symptom.",
-      keywords: "History Graph suspects regression file symptom broke explorer", category: "Views", icon: icons.history,
-      disabledReason: unavailable ?? (state.selectedFilePath ? undefined : "Open a file in Explorer first"),
-      action: () => openSuspectsFor(state.selectedFilePath),
-    }] : []),
+    ...(view.id === "history"
+      ? [
+          {
+            id: "history:head-moves",
+            label: "Open Reflog — HEAD movements and recovery points",
+            description:
+              "History → Graph → HEAD moves · Every movement of HEAD, including commits a reset or amend left behind.",
+            keywords: "History Graph reflog HEAD moves recovery undo reset",
+            category: "Views",
+            icon: icons.history,
+            disabledReason: unavailable,
+            action: () => {
+              interfaceStore.setGlobalSurface("repository");
+              repoStore.setActiveTab("history", "graph");
+              repoStore.setHistoryList("moves");
+            },
+          },
+          {
+            // Suspects folded the same way, as Graph's third list. The id is the
+            // one the registry derived for it as a section, so a remembered command
+            // still finds it. The list is set after the section: naming Graph
+            // resets it to the commit graph.
+            id: "history:suspects",
+            label: "Find regression suspects — which commit broke this symbol",
+            description:
+              "History → Graph → Suspects · Which commit since a known-good ref could have caused a symptom. Ranked by what the call graph reaches, not by how recent they are; the window ends at the indexed commit, not at HEAD.",
+            keywords: "History Graph suspects regression bisect blame symptom broke",
+            category: "Views",
+            icon: icons.history,
+            disabledReason: unavailable,
+            action: () => openSuspectsFor(),
+          },
+          {
+            // Explorer's way in: the open file is the symptom. The file node is the
+            // one graph node that answers for a whole file.
+            id: "history:suspects-file",
+            label: "Find suspects for the open file — which commit broke it",
+            description: state.selectedFilePath
+              ? `History → Graph → Suspects · Rank the commits since the last known good by what the call graph reaches from ${state.selectedFilePath}.`
+              : "History → Graph → Suspects · Open a file in Explorer first; its path becomes the symptom.",
+            keywords: "History Graph suspects regression file symptom broke explorer",
+            category: "Views",
+            icon: icons.history,
+            disabledReason: unavailable ?? (state.selectedFilePath ? undefined : "Open a file in Explorer first"),
+            action: () => openSuspectsFor(state.selectedFilePath),
+          },
+        ]
+      : []),
     // Resolve and Policy were sections of Work, and the palette was one of
     // their doors. Their content moved to the surfaces that own its subject,
     // so the registry derives no command for them; these keep a reader who
     // types "resolve", "conflicts", "policy" or "cleanup" landing on the card
     // that answers it rather than on nothing.
-    ...(view.id === "work" ? [
-      {
-        id: "work:conflicts", label: "Resolve conflicts — open the conflict editor or finish a parked merge",
-        description: "Work → Overview · Open the conflict editor, review saved drafts, or finish a parked merge, rebase or cherry-pick.",
-        keywords: "Work Overview Resolve conflicts editor drafts merge rebase cherry-pick parked continue abort markers", category: "Views", icon: icons.work,
-        disabledReason: unavailable ?? (state.isBare ? "This bare repository has no working tree." : undefined),
-        action: () => {
-          interfaceStore.setGlobalSurface("repository");
-          openConflicts();
-        },
-      },
-      ...MANVI_FOCUS_LIST.map(target => ({
-        id: `manvi:${target.id}`, label: MANVI_PALETTE_LABELS[target.id],
-        description: `${target.destination.label} → ${target.label}`,
-        keywords: `Manvi Policy ${target.destination.label.replace("→", "")} ${target.label}`, category: "Views", icon: icons.work,
-        disabledReason: target.destination.kind === "settings" ? undefined
-          : unavailable ?? (target.id === "activity" && !policyActivityVisible(harness.harness, harness.actions.length, harness.error)
-            ? "Manvi is not installed and nothing has been recorded." : undefined),
-        action: () => {
-          if (target.destination.kind === "view") interfaceStore.setGlobalSurface("repository");
-          openManviFocus(target.id);
-        },
-      })),
-    ] : []),
+    ...(view.id === "work"
+      ? [
+          {
+            id: "work:conflicts",
+            label: "Resolve conflicts — open the conflict editor or finish a parked merge",
+            description:
+              "Work → Overview · Open the conflict editor, review saved drafts, or finish a parked merge, rebase or cherry-pick.",
+            keywords:
+              "Work Overview Resolve conflicts editor drafts merge rebase cherry-pick parked continue abort markers",
+            category: "Views",
+            icon: icons.work,
+            disabledReason: unavailable ?? (state.isBare ? "This bare repository has no working tree." : undefined),
+            action: () => {
+              interfaceStore.setGlobalSurface("repository");
+              openConflicts();
+            },
+          },
+          ...MANVI_FOCUS_LIST.map((target) => ({
+            id: `manvi:${target.id}`,
+            label: MANVI_PALETTE_LABELS[target.id],
+            description: `${target.destination.label} → ${target.label}`,
+            keywords: `Manvi Policy ${target.destination.label.replace("→", "")} ${target.label}`,
+            category: "Views",
+            icon: icons.work,
+            disabledReason:
+              target.destination.kind === "settings"
+                ? undefined
+                : (unavailable ??
+                  (target.id === "activity" &&
+                  !policyActivityVisible(harness.harness, harness.actions.length, harness.error)
+                    ? "Manvi is not installed and nothing has been recorded."
+                    : undefined)),
+            action: () => {
+              if (target.destination.kind === "view") interfaceStore.setGlobalSurface("repository");
+              openManviFocus(target.id);
+            },
+          })),
+        ]
+      : []),
   ]);
   // Search and Blame were sections of Code; they are toggles inside Explorer
   // now (`files/explorerLens.ts`), so the registry no longer generates their
   // doors. They keep the ids and labels they had, so a remembered command
   // still finds them, and each lands on Explorer already showing its toggle.
   const explorerToggles: PaletteItem[] = [
-    { id: "code:search", label: "Open Search — find text across the repository", description: "Code → Explorer → Search · Search file contents across the working tree or a revision, beside the editor. A capped, cut or canceled result says it is partial.", keywords: "Code Explorer Search find grep text contents", category: "Views", icon: icons.code, disabledReason: unavailable, action: () => {
-      interfaceStore.setGlobalSurface("repository");
-      repoStore.setActiveTab("code", "explorer");
-      showExplorerRail("search");
-    } },
-    { id: "code:blame", label: "Open Blame — line authorship and code age", description: "Code → Explorer → Blame · Who last touched each line of the open file, and how old that code is.", keywords: "Code Explorer Blame authorship annotate age", category: "Views", icon: icons.code, disabledReason: unavailable, action: () => {
-      interfaceStore.setGlobalSurface("repository");
-      repoStore.setActiveTab("code", "explorer");
-      setEditorLens("blame");
-    } },
+    {
+      id: "code:search",
+      label: "Open Search — find text across the repository",
+      description:
+        "Code → Explorer → Search · Search file contents across the working tree or a revision, beside the editor. A capped, cut or canceled result says it is partial.",
+      keywords: "Code Explorer Search find grep text contents",
+      category: "Views",
+      icon: icons.code,
+      disabledReason: unavailable,
+      action: () => {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab("code", "explorer");
+        showExplorerRail("search");
+      },
+    },
+    {
+      id: "code:blame",
+      label: "Open Blame — line authorship and code age",
+      description: "Code → Explorer → Blame · Who last touched each line of the open file, and how old that code is.",
+      keywords: "Code Explorer Blame authorship annotate age",
+      category: "Views",
+      icon: icons.code,
+      disabledReason: unavailable,
+      action: () => {
+        interfaceStore.setGlobalSurface("repository");
+        repoStore.setActiveTab("code", "explorer");
+        setEditorLens("blame");
+      },
+    },
   ];
   return withFeatureReasons([
-    { id: "open_repo", label: "Open repository…", description: "Choose a local Git repository", category: "Repositories", icon: FolderOpen, shortcut: "⌘T", closeBefore: true, action: () => repoStore.pickAndOpenRepo() },
-    { id: "clone_repo", label: "Clone repository…", description: "Clone a remote repository to a local folder", category: "Repositories", icon: Download, closeBefore: true, disabledReason: host.onClone ? undefined : "Cloning is unavailable in this window.", action: () => host.onClone?.() },
-    { id: "tasks", label: "Open Tasks — global and workspace Kanban boards", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setGlobalSurface("tasks") },
-    { id: "fleet", label: "Open Fleet — every repository at a glance", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setFleetOpen(true) },
-    { id: "agents", label: "Open Agents — sessions, worktrees, and what needs you", category: "Workspace", icon: Bot, shortcut: "⌘⇧A", action: () => interfaceStore.setAgentsOpen(true) },
-    { id: "terminal-dock", label: "Toggle dock — shell, agents and files under this repository", keywords: "terminal shell console files agents", category: "Workspace", icon: Terminal, shortcut: "⌃`", disabledReason: unavailable, action: () => repoStore.toggleTerminal() },
-    { id: "mavi:new", label: "New Mavi thread — ask an agent in a conversation", category: "Mavi", icon: MessagesSquare, keywords: "agent chat claude conversation", disabledReason: unavailable, action: () => composeMaviThread() },
+    {
+      id: "open_repo",
+      label: "Open repository…",
+      description: "Choose a local Git repository",
+      category: "Repositories",
+      icon: FolderOpen,
+      shortcut: "⌘T",
+      closeBefore: true,
+      action: () => repoStore.pickAndOpenRepo(),
+    },
+    {
+      id: "clone_repo",
+      label: "Clone repository…",
+      description: "Clone a remote repository to a local folder",
+      category: "Repositories",
+      icon: Download,
+      closeBefore: true,
+      disabledReason: host.onClone ? undefined : "Cloning is unavailable in this window.",
+      action: () => host.onClone?.(),
+    },
+    {
+      id: "tasks",
+      label: "Open Tasks — global and workspace Kanban boards",
+      category: "Workspace",
+      icon: LayoutGrid,
+      action: () => interfaceStore.setGlobalSurface("tasks"),
+    },
+    {
+      id: "fleet",
+      label: "Open Fleet — every repository at a glance",
+      category: "Workspace",
+      icon: LayoutGrid,
+      action: () => interfaceStore.setFleetOpen(true),
+    },
+    {
+      id: "agents",
+      label: "Open Agents — sessions, worktrees, and what needs you",
+      category: "Workspace",
+      icon: Bot,
+      shortcut: "⌘⇧A",
+      action: () => interfaceStore.setAgentsOpen(true),
+    },
+    {
+      id: "terminal-dock",
+      label: "Toggle dock — shell, agents and files under this repository",
+      keywords: "terminal shell console files agents",
+      category: "Workspace",
+      icon: Terminal,
+      shortcut: "⌃`",
+      disabledReason: unavailable,
+      action: () => repoStore.toggleTerminal(),
+    },
+    {
+      id: "mavi:new",
+      label: "New Mavi thread — ask an agent in a conversation",
+      category: "Mavi",
+      icon: MessagesSquare,
+      keywords: "agent chat claude conversation",
+      disabledReason: unavailable,
+      action: () => composeMaviThread(),
+    },
     {
       id: "mavi:ask-file",
       label: "Ask about the open file in Mavi",
@@ -311,7 +527,11 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // The threads people come back to: those that need them first, capped so
     // a long history cannot flood the palette.
     ...[...maviStore.records]
-      .sort((a, b) => STATUS_PRIORITY.indexOf(maviStore.status(a)) - STATUS_PRIORITY.indexOf(maviStore.status(b)) || b.lastActivityAt - a.lastActivityAt)
+      .sort(
+        (a, b) =>
+          STATUS_PRIORITY.indexOf(maviStore.status(a)) - STATUS_PRIORITY.indexOf(maviStore.status(b)) ||
+          b.lastActivityAt - a.lastActivityAt,
+      )
       .slice(0, MAX_PALETTE_THREADS)
       .map((record) => ({
         id: `mavi:thread:${record.key}`,
@@ -328,19 +548,22 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // not the dock is already showing.
     ...SESSION_TYPES.map((launcher) => ({
       id: `terminal-new-${launcher.kind}`,
-      label: launcher.kind === "shell"
-        ? "New terminal session — a shell in this repository"
-        : launcher.kind === "browser"
-          ? "New browser session — a local dev server in the dock"
-          : `New ${launcher.label} session — in this repository`,
-      keywords: launcher.kind === "browser"
-        ? "terminal session new browser web page localhost dev server preview inspect"
-        : `terminal shell session new ${launcher.label}`,
+      label:
+        launcher.kind === "shell"
+          ? "New terminal session — a shell in this repository"
+          : launcher.kind === "browser"
+            ? "New browser session — a local dev server in the dock"
+            : `New ${launcher.label} session — in this repository`,
+      keywords:
+        launcher.kind === "browser"
+          ? "terminal session new browser web page localhost dev server preview inspect"
+          : `terminal shell session new ${launcher.label}`,
       category: "Workspace",
       icon: Terminal,
-      disabledReason: launcher.kind === "browser" && !get(hostPlatform).browser_sessions
-        ? "Browser sessions are not available on this computer yet."
-        : unavailable,
+      disabledReason:
+        launcher.kind === "browser" && !get(hostPlatform).browser_sessions
+          ? "Browser sessions are not available on this computer yet."
+          : unavailable,
       action: async () => {
         // The palette captured `state` when it was built; refuse rather than
         // start a shell in whichever repository is in front NOW.
@@ -357,45 +580,274 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // Sending code to an agent. Each is listed with its reason when it cannot run
     // now (no line selected, nothing in the tray, no open file) rather than hidden.
     ...agentSendCommands(state, unavailable, checkOrigin),
-    { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: "⌘R", disabledReason: unavailable, action: () => repoStore.refresh() },
-    { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: "⌘Enter", closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
-    { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, closeBefore: true, disabledReason: worktree, action: async () => {
-      const name = await askText({ title: "Create branch", message: "New branch name", placeholder: "feat/name", confirmLabel: "Create" });
-      if (!name?.trim()) return { ok: false };
-      return repoStore.createBranch(name.trim(), undefined, target);
-    } },
-    { id: "rename_branch", label: "Rename current branch…", description: state.currentBranch ?? "Detached HEAD", category: "Git actions", icon: GitBranch, closeBefore: true, disabledReason: worktree ?? (!state.currentBranch ? "Check out a local branch first." : undefined), action: async () => {
-      const current = state.currentBranch;
-      if (!current) return { ok: false };
-      const name = await askText({ title: "Rename branch", message: current, initialValue: current, confirmLabel: "Rename" });
-      if (!name?.trim() || name.trim() === current) return { ok: false };
-      return repoStore.renameBranch(current, name.trim(), target);
-    } },
-    { id: "fetch", label: "Fetch all remotes", category: "Git actions", icon: Download, disabledReason: unavailable, action: () => repoStore.fetch(undefined, target) },
-    { id: "pull", label: "Pull (fast-forward)", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, undefined, target) },
-    { id: "pull-rebase", label: "Pull (rebase local commits)", description: "git pull --rebase: replay your unpushed commits on top of the upstream instead of merging", category: "Git actions", icon: Download, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.pull(undefined, undefined, true, target) },
-    { id: "push", label: "Push current branch", category: "Git actions", icon: Upload, disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined), action: () => repoStore.push(undefined, undefined, false, target) },
-    { id: "rebase", label: "Interactive rebase…", description: "Open the rebase planner to review commits before applying changes", category: "Git actions", icon: GitBranch, closeBefore: true, disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : !host.onRebase ? "The rebase planner is unavailable in this window." : undefined), action: () => host.onRebase?.() },
-    { id: "clean_branches", label: "Clean stale / dead branches…", description: "Identify and safely prune merged and stale branches with deadbranch", category: "Git actions", icon: Trash2, closeBefore: true, disabledReason: unavailable, action: () => dispatch("gitpulse:branch-cleanup") },
-    { id: "stash", label: "Stash working tree", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."), action: () => repoStore.stashSave(undefined, undefined, target) },
-    { id: "stash_pop", label: "Pop stash", description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash", category: "Git actions", icon: Layers, disabledReason: worktree ?? (state.stashFailed ? "Stash status is unavailable. Refresh first." : !state.stashEntries.length ? "No stash entries in this repository." : undefined), action: () => repoStore.stashPop(target) },
+    {
+      id: "refresh",
+      label: "Refresh repository status",
+      category: "Repository",
+      icon: RefreshCw,
+      shortcut: "⌘R",
+      disabledReason: unavailable,
+      action: () => repoStore.refresh(),
+    },
+    {
+      id: "quick_commit",
+      label: "Quick commit…",
+      description: "Stage all changes and commit with a message",
+      category: "Git actions",
+      icon: GitCommit,
+      shortcut: "⌘Enter",
+      closeBefore: true,
+      disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."),
+      action: () => promptQuickCommit(),
+    },
+    {
+      id: "new_branch",
+      label: "Create branch…",
+      category: "Git actions",
+      icon: Plus,
+      closeBefore: true,
+      disabledReason: worktree,
+      action: async () => {
+        const name = await askText({
+          title: "Create branch",
+          message: "New branch name",
+          placeholder: "feat/name",
+          confirmLabel: "Create",
+        });
+        if (!name?.trim()) return { ok: false };
+        return repoStore.createBranch(name.trim(), undefined, target);
+      },
+    },
+    {
+      id: "rename_branch",
+      label: "Rename current branch…",
+      description: state.currentBranch ?? "Detached HEAD",
+      category: "Git actions",
+      icon: GitBranch,
+      closeBefore: true,
+      disabledReason: worktree ?? (!state.currentBranch ? "Check out a local branch first." : undefined),
+      action: async () => {
+        const current = state.currentBranch;
+        if (!current) return { ok: false };
+        const name = await askText({
+          title: "Rename branch",
+          message: current,
+          initialValue: current,
+          confirmLabel: "Rename",
+        });
+        if (!name?.trim() || name.trim() === current) return { ok: false };
+        return repoStore.renameBranch(current, name.trim(), target);
+      },
+    },
+    {
+      id: "fetch",
+      label: "Fetch all remotes",
+      category: "Git actions",
+      icon: Download,
+      disabledReason: unavailable,
+      action: () => repoStore.fetch(undefined, target),
+    },
+    {
+      id: "pull",
+      label: "Pull (fast-forward)",
+      category: "Git actions",
+      icon: Download,
+      disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined),
+      action: () => repoStore.pull(undefined, undefined, undefined, target),
+    },
+    {
+      id: "pull-rebase",
+      label: "Pull (rebase local commits)",
+      description: "git pull --rebase: replay your unpushed commits on top of the upstream instead of merging",
+      category: "Git actions",
+      icon: Download,
+      disabledReason: worktree ?? (!state.currentBranch ? "Check out a branch first." : undefined),
+      action: () => repoStore.pull(undefined, undefined, true, target),
+    },
+    {
+      id: "push",
+      label: "Push current branch",
+      category: "Git actions",
+      icon: Upload,
+      disabledReason: unavailable ?? (!state.currentBranch ? "Check out a branch first." : undefined),
+      action: () => repoStore.push(undefined, undefined, false, target),
+    },
+    {
+      id: "rebase",
+      label: "Interactive rebase…",
+      description: "Open the rebase planner to review commits before applying changes",
+      category: "Git actions",
+      icon: GitBranch,
+      closeBefore: true,
+      disabledReason:
+        worktree ??
+        (!state.currentBranch
+          ? "Check out a branch first."
+          : !host.onRebase
+            ? "The rebase planner is unavailable in this window."
+            : undefined),
+      action: () => host.onRebase?.(),
+    },
+    {
+      id: "clean_branches",
+      label: "Clean stale / dead branches…",
+      description: "Identify and safely prune merged and stale branches with deadbranch",
+      category: "Git actions",
+      icon: Trash2,
+      closeBefore: true,
+      disabledReason: unavailable,
+      action: () => dispatch("gitpulse:branch-cleanup"),
+    },
+    {
+      id: "stash",
+      label: "Stash working tree",
+      category: "Git actions",
+      icon: Layers,
+      disabledReason: worktree ?? (state.statuses.length ? undefined : "The working tree is clean."),
+      action: () => repoStore.stashSave(undefined, undefined, target),
+    },
+    {
+      id: "stash_pop",
+      label: "Pop stash",
+      description: state.stashEntries[0]?.subject ?? "Apply and remove the latest stash",
+      category: "Git actions",
+      icon: Layers,
+      disabledReason:
+        worktree ??
+        (state.stashFailed
+          ? "Stash status is unavailable. Refresh first."
+          : !state.stashEntries.length
+            ? "No stash entries in this repository."
+            : undefined),
+      action: () => repoStore.stashPop(target),
+    },
     ...views,
     ...explorerToggles,
-    ...PALETTE_MODES.filter(entry => entry.mode !== "commands").map(entry => ({ id: `search:${entry.mode}`, label: `Search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
-    { id: "close_tab", label: "Close repository tab", category: "Repositories", icon: X, shortcut: "⌘⇧W", disabledReason: unavailable, action: () => repoStore.closeActiveTab() },
-    { id: "next_tab", label: "Next repository tab", category: "Repositories", icon: FolderGit2, shortcut: "Ctrl+Tab", disabledReason: state.openTabs.length < 2 ? "Open another repository tab first." : undefined, action: () => repoStore.nextTab() },
-    { id: "prev_tab", label: "Previous repository tab", category: "Repositories", icon: FolderGit2, shortcut: "Ctrl+⇧+Tab", disabledReason: state.openTabs.length < 2 ? "Open another repository tab first." : undefined, action: () => repoStore.prevTab() },
-    { id: "reopen_tab", label: "Reopen closed repository", category: "Repositories", icon: FolderGit2, disabledReason: state.lastClosed.length ? undefined : "No closed repository to reopen.", action: () => repoStore.reopenLastClosed() },
-    { id: "move_tab_left", label: "Move repository tab left", category: "Repositories", icon: FolderGit2, shortcut: "Ctrl+⇧+←", disabledReason: !active || !repoStore.canMoveTab(active.id, -1) ? "This tab is already first." : undefined, action: () => { if (active) repoStore.moveTabBy(active.id, -1); } },
-    { id: "move_tab_right", label: "Move repository tab right", category: "Repositories", icon: FolderGit2, shortcut: "Ctrl+⇧+→", disabledReason: !active || !repoStore.canMoveTab(active.id, 1) ? "This tab is already last." : undefined, action: () => { if (active) repoStore.moveTabBy(active.id, 1); } },
-    { id: "group_by_parent_folder", label: "Group all repositories by parent folder", category: "Repositories", icon: FolderGit2, disabledReason: state.openTabs.length < 2 ? "Open multiple repositories first." : undefined, action: () => repoStore.groupByParentFolder() },
-    { id: "collapse_all_groups", label: "Collapse all repository groups", category: "Repositories", icon: FolderGit2, disabledReason: state.openTabs.every(t => !t.group) ? "No repositories are currently grouped." : undefined, action: () => repoStore.collapseAllGroups() },
-    { id: "collapse_inactive_groups", label: "Collapse inactive repository groups", category: "Repositories", icon: FolderGit2, disabledReason: state.openTabs.every(t => !t.group) ? "No repositories are currently grouped." : undefined, action: () => repoStore.collapseInactiveGroups() },
-    { id: "collapse_inactive_group_tabs", label: "Collapse inactive tabs in groups", category: "Repositories", icon: FolderGit2, disabledReason: state.openTabs.every(t => !t.group) ? "No repositories are currently grouped." : undefined, action: () => interfaceStore.setCollapseInactiveGroupTabs(!get(interfaceStore).collapseInactiveGroupTabs) },
-    { id: "collapse_inactive_include_shells", label: "Toggle collapsing active shells in inactive tabs", category: "Repositories", icon: FolderGit2, action: () => interfaceStore.toggleCollapseInactiveIncludeShells() },
-    { id: "expand_all_groups", label: "Expand all repository groups", category: "Repositories", icon: FolderGit2, disabledReason: (!state.collapsedGroups || state.collapsedGroups.length === 0) ? "No repository groups are currently collapsed." : undefined, action: () => repoStore.expandAllGroups() },
-    { id: "ungroup_all", label: "Ungroup all repositories", category: "Repositories", icon: FolderGit2, disabledReason: state.openTabs.every(t => !t.group) ? "No repositories are currently grouped." : undefined, action: () => repoStore.ungroupTabs() },
-    ...state.openTabs.map(tab => ({
+    ...PALETTE_MODES.filter((entry) => entry.mode !== "commands").map((entry) => ({
+      id: `search:${entry.mode}`,
+      label: `Search ${entry.label.toLowerCase()}`,
+      description: entry.hint,
+      category: "Search",
+      icon: Search,
+      keepOpen: true,
+      action: () => changeMode(entry.mode),
+    })),
+    {
+      id: "close_tab",
+      label: "Close repository tab",
+      category: "Repositories",
+      icon: X,
+      shortcut: "⌘⇧W",
+      disabledReason: unavailable,
+      action: () => repoStore.closeActiveTab(),
+    },
+    {
+      id: "next_tab",
+      label: "Next repository tab",
+      category: "Repositories",
+      icon: FolderGit2,
+      shortcut: "Ctrl+Tab",
+      disabledReason: state.openTabs.length < 2 ? "Open another repository tab first." : undefined,
+      action: () => repoStore.nextTab(),
+    },
+    {
+      id: "prev_tab",
+      label: "Previous repository tab",
+      category: "Repositories",
+      icon: FolderGit2,
+      shortcut: "Ctrl+⇧+Tab",
+      disabledReason: state.openTabs.length < 2 ? "Open another repository tab first." : undefined,
+      action: () => repoStore.prevTab(),
+    },
+    {
+      id: "reopen_tab",
+      label: "Reopen closed repository",
+      category: "Repositories",
+      icon: FolderGit2,
+      disabledReason: state.lastClosed.length ? undefined : "No closed repository to reopen.",
+      action: () => repoStore.reopenLastClosed(),
+    },
+    {
+      id: "move_tab_left",
+      label: "Move repository tab left",
+      category: "Repositories",
+      icon: FolderGit2,
+      shortcut: "Ctrl+⇧+←",
+      disabledReason: !active || !repoStore.canMoveTab(active.id, -1) ? "This tab is already first." : undefined,
+      action: () => {
+        if (active) repoStore.moveTabBy(active.id, -1);
+      },
+    },
+    {
+      id: "move_tab_right",
+      label: "Move repository tab right",
+      category: "Repositories",
+      icon: FolderGit2,
+      shortcut: "Ctrl+⇧+→",
+      disabledReason: !active || !repoStore.canMoveTab(active.id, 1) ? "This tab is already last." : undefined,
+      action: () => {
+        if (active) repoStore.moveTabBy(active.id, 1);
+      },
+    },
+    {
+      id: "group_by_parent_folder",
+      label: "Group all repositories by parent folder",
+      category: "Repositories",
+      icon: FolderGit2,
+      disabledReason: state.openTabs.length < 2 ? "Open multiple repositories first." : undefined,
+      action: () => repoStore.groupByParentFolder(),
+    },
+    {
+      id: "collapse_all_groups",
+      label: "Collapse all repository groups",
+      category: "Repositories",
+      icon: FolderGit2,
+      disabledReason: state.openTabs.every((t) => !t.group) ? "No repositories are currently grouped." : undefined,
+      action: () => repoStore.collapseAllGroups(),
+    },
+    {
+      id: "collapse_inactive_groups",
+      label: "Collapse inactive repository groups",
+      category: "Repositories",
+      icon: FolderGit2,
+      disabledReason: state.openTabs.every((t) => !t.group) ? "No repositories are currently grouped." : undefined,
+      action: () => repoStore.collapseInactiveGroups(),
+    },
+    {
+      id: "collapse_inactive_group_tabs",
+      label: "Collapse inactive tabs in groups",
+      category: "Repositories",
+      icon: FolderGit2,
+      disabledReason: state.openTabs.every((t) => !t.group) ? "No repositories are currently grouped." : undefined,
+      action: () => interfaceStore.setCollapseInactiveGroupTabs(!get(interfaceStore).collapseInactiveGroupTabs),
+    },
+    {
+      id: "collapse_inactive_include_shells",
+      label: "Toggle collapsing active shells in inactive tabs",
+      category: "Repositories",
+      icon: FolderGit2,
+      action: () => interfaceStore.toggleCollapseInactiveIncludeShells(),
+    },
+    {
+      id: "expand_all_groups",
+      label: "Expand all repository groups",
+      category: "Repositories",
+      icon: FolderGit2,
+      disabledReason:
+        !state.collapsedGroups || state.collapsedGroups.length === 0
+          ? "No repository groups are currently collapsed."
+          : undefined,
+      action: () => repoStore.expandAllGroups(),
+    },
+    {
+      id: "ungroup_all",
+      label: "Ungroup all repositories",
+      category: "Repositories",
+      icon: FolderGit2,
+      disabledReason: state.openTabs.every((t) => !t.group) ? "No repositories are currently grouped." : undefined,
+      action: () => repoStore.ungroupTabs(),
+    },
+    ...state.openTabs.map((tab) => ({
       id: `switch:${tab.id}`,
       label: `Switch to ${tab.label}`,
       description: tab.path,
@@ -406,32 +858,233 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       disabledReason: tab.isActive ? `Already on ${tab.label}. Choose another repository to switch.` : undefined,
       action: navigate(tab.path),
     })),
-    ...state.recentRepos.filter(path => !isPathAmong(path, state.openTabs.map(tab => tab.path), { caseInsensitive: isCaseInsensitiveFs() })).map(path => ({ id: `recent:${path}`, label: `Open recent ${displayName(path)}`, description: path, category: "Recent repositories", icon: FolderGit2, action: navigate(path) })),
-    { id: "theme", label: "Toggle dark / light theme", category: "Appearance", icon: Moon, keywords: "appearance color", action: () => themeStore.toggle() },
-    { id: "theme_system", label: "Use system appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("system") },
-    { id: "theme_light", label: "Use light appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("light") },
-    { id: "theme_dark", label: "Use dark appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("dark") },
-    { id: "toggle_author_avatars", label: "Toggle author avatars", category: "Appearance", icon: CircleUserRound, action: () => interfaceStore.toggleGraphAvatars() },
-    { id: "zoom_in", label: "Zoom in", keywords: "zoom in", category: "Appearance", icon: Plus, shortcut: "⌘+", action: () => interfaceStore.zoomIn() },
-    { id: "zoom_out", label: "Zoom out", keywords: "zoom out", category: "Appearance", icon: Search, shortcut: "⌘−", action: () => interfaceStore.zoomOut() },
-    { id: "zoom_reset", label: "Actual size", keywords: "zoom reset", category: "Appearance", icon: RefreshCw, shortcut: "⌘0", action: () => interfaceStore.resetZoom() },
-    { id: "shortcuts", label: "Keyboard shortcuts cheat sheet", category: "Help", icon: Keyboard, shortcut: "⌘/", closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
-    { id: "terminal_flicker", label: "Mark terminal flicker", description: "Stamp this moment and copy the last minute of terminal resizes, renderer swaps and context losses", keywords: "terminal flicker resize repaint renderer webgl glitch", category: "Help", icon: Bug, closeBefore: true, action: () => import("../terminal/resizeLogDiagnostics").then(({ markTerminalFlicker }) => markTerminalFlicker()).then(({ copied }) => { toastStore.add(copied ? { kind: "success", message: "Terminal flicker marked; the last minute of resizes is on the clipboard." } : { kind: "warning", message: "Terminal flicker marked, but the clipboard refused the report. In the desktop app the resize lines are in the app log." }); }).catch((error: unknown) => { toastStore.add({ kind: "error", message: `Terminal flicker was not marked: ${error instanceof Error ? error.message : String(error)}` }); }) },
-    { id: "diagnostics", label: "Open diagnostics", category: "Help", icon: Bug, closeBefore: true, action: () => dispatch("gitpulse:diagnostics") },
-    { id: "walkthrough", label: "Open Guided Walkthrough", description: "Replay the interactive walkthrough", keywords: "tour onboarding guide tutorial walkthrough replay", category: "Help", icon: Compass, closeBefore: true, action: () => dispatch("waylode:open-walkthrough") },
-    { id: "settings", label: "Open Settings", category: "Settings", icon: Settings, shortcut: "⌘,", closeBefore: true, action: () => dispatch("gitpulse:settings") },
-    { id: "updates_check", label: "Check for Waylode updates", description: "Compare the installed build against published Waylode releases", keywords: "update upgrade version release check beta", category: "Settings", icon: RefreshCw, closeBefore: true, action: () => checkUpdatesFromMenu() },
-    { id: "updates_settings", label: "Open Updates settings", description: "Configure automatic update checks, beta channel, and install guidance", keywords: "update upgrade version release channel beta settings", category: "Settings", icon: Download, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "updates" } })); } },
-    { id: "permissions", label: "Open Privacy & Permissions", description: "Inspect system privacy access, signing identity, and trusted repositories", keywords: "privacy permissions macos signing translocation trusted repositories settings", category: "Settings", icon: Lock, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "permissions" } })); } },
-    { id: "mcp_setup", label: "Connect an agent (MCP 2.0 / Agent Plugins)", category: "Settings", icon: Plug, closeBefore: true, action: () => dispatch("gitpulse:settings") },
-    { id: "optional_tools_setup", label: "Set up optional tools (code map and Manvi)", category: "Settings", icon: Wrench, closeBefore: true, action: () => openSetupWizard("devmap", "explain") },
+    ...state.recentRepos
+      .filter(
+        (path) =>
+          !isPathAmong(
+            path,
+            state.openTabs.map((tab) => tab.path),
+            { caseInsensitive: isCaseInsensitiveFs() },
+          ),
+      )
+      .map((path) => ({
+        id: `recent:${path}`,
+        label: `Open recent ${displayName(path)}`,
+        description: path,
+        category: "Recent repositories",
+        icon: FolderGit2,
+        action: navigate(path),
+      })),
+    {
+      id: "theme",
+      label: "Toggle dark / light theme",
+      category: "Appearance",
+      icon: Moon,
+      keywords: "appearance color",
+      action: () => themeStore.toggle(),
+    },
+    {
+      id: "theme_system",
+      label: "Use system appearance",
+      category: "Appearance",
+      icon: Moon,
+      action: () => themeStore.setPreference("system"),
+    },
+    {
+      id: "theme_light",
+      label: "Use light appearance",
+      category: "Appearance",
+      icon: Moon,
+      action: () => themeStore.setPreference("light"),
+    },
+    {
+      id: "theme_dark",
+      label: "Use dark appearance",
+      category: "Appearance",
+      icon: Moon,
+      action: () => themeStore.setPreference("dark"),
+    },
+    {
+      id: "toggle_author_avatars",
+      label: "Toggle author avatars",
+      category: "Appearance",
+      icon: CircleUserRound,
+      action: () => interfaceStore.toggleGraphAvatars(),
+    },
+    {
+      id: "zoom_in",
+      label: "Zoom in",
+      keywords: "zoom in",
+      category: "Appearance",
+      icon: Plus,
+      shortcut: "⌘+",
+      action: () => interfaceStore.zoomIn(),
+    },
+    {
+      id: "zoom_out",
+      label: "Zoom out",
+      keywords: "zoom out",
+      category: "Appearance",
+      icon: Search,
+      shortcut: "⌘−",
+      action: () => interfaceStore.zoomOut(),
+    },
+    {
+      id: "zoom_reset",
+      label: "Actual size",
+      keywords: "zoom reset",
+      category: "Appearance",
+      icon: RefreshCw,
+      shortcut: "⌘0",
+      action: () => interfaceStore.resetZoom(),
+    },
+    {
+      id: "shortcuts",
+      label: "Keyboard shortcuts cheat sheet",
+      category: "Help",
+      icon: Keyboard,
+      shortcut: "⌘/",
+      closeBefore: true,
+      action: () => dispatch("gitpulse:shortcuts"),
+    },
+    {
+      id: "terminal_flicker",
+      label: "Mark terminal flicker",
+      description: "Stamp this moment and copy the last minute of terminal resizes, renderer swaps and context losses",
+      keywords: "terminal flicker resize repaint renderer webgl glitch",
+      category: "Help",
+      icon: Bug,
+      closeBefore: true,
+      action: () =>
+        import("../terminal/resizeLogDiagnostics")
+          .then(({ markTerminalFlicker }) => markTerminalFlicker())
+          .then(({ copied }) => {
+            toastStore.add(
+              copied
+                ? {
+                    kind: "success",
+                    message: "Terminal flicker marked; the last minute of resizes is on the clipboard.",
+                  }
+                : {
+                    kind: "warning",
+                    message:
+                      "Terminal flicker marked, but the clipboard refused the report. In the desktop app the resize lines are in the app log.",
+                  },
+            );
+          })
+          .catch((error: unknown) => {
+            toastStore.add({
+              kind: "error",
+              message: `Terminal flicker was not marked: ${error instanceof Error ? error.message : String(error)}`,
+            });
+          }),
+    },
+    {
+      id: "diagnostics",
+      label: "Open diagnostics",
+      category: "Help",
+      icon: Bug,
+      closeBefore: true,
+      action: () => dispatch("gitpulse:diagnostics"),
+    },
+    {
+      id: "walkthrough",
+      label: "Open Guided Walkthrough",
+      description: "Replay the interactive walkthrough",
+      keywords: "tour onboarding guide tutorial walkthrough replay",
+      category: "Help",
+      icon: Compass,
+      closeBefore: true,
+      action: () => dispatch("waylode:open-walkthrough"),
+    },
+    {
+      id: "settings",
+      label: "Open Settings",
+      category: "Settings",
+      icon: Settings,
+      shortcut: "⌘,",
+      closeBefore: true,
+      action: () => dispatch("gitpulse:settings"),
+    },
+    {
+      id: "updates_check",
+      label: "Check for Waylode updates",
+      description: "Compare the installed build against published Waylode releases",
+      keywords: "update upgrade version release check beta",
+      category: "Settings",
+      icon: RefreshCw,
+      closeBefore: true,
+      action: () => checkUpdatesFromMenu(),
+    },
+    {
+      id: "updates_settings",
+      label: "Open Updates settings",
+      description: "Configure automatic update checks, beta channel, and install guidance",
+      keywords: "update upgrade version release channel beta settings",
+      category: "Settings",
+      icon: Download,
+      closeBefore: true,
+      action: () => {
+        window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "updates" } }));
+      },
+    },
+    {
+      id: "permissions",
+      label: "Open Privacy & Permissions",
+      description: "Inspect system privacy access, signing identity, and trusted repositories",
+      keywords: "privacy permissions macos signing translocation trusted repositories settings",
+      category: "Settings",
+      icon: Lock,
+      closeBefore: true,
+      action: () => {
+        window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "permissions" } }));
+      },
+    },
+    {
+      id: "mcp_setup",
+      label: "Connect an agent (MCP 2.0 / Agent Plugins)",
+      category: "Settings",
+      icon: Plug,
+      closeBefore: true,
+      action: () => dispatch("gitpulse:settings"),
+    },
+    {
+      id: "optional_tools_setup",
+      label: "Set up optional tools (code map and Manvi)",
+      category: "Settings",
+      icon: Wrench,
+      closeBefore: true,
+      action: () => openSetupWizard("devmap", "explain"),
+    },
   ]);
 }
 
 export function helpCommands(changeMode: (mode: PaletteMode) => void): PaletteItem[] {
   return [
-    ...PALETTE_MODES.filter(entry => entry.mode !== "help").map(entry => ({ id: `help_${entry.mode}`, label: `Type ${entry.prefix} to search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search modes", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
-    { id: "help_shortcuts", label: "View all keyboard shortcuts", category: "Help", icon: Keyboard, closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
-    { id: "help_map_docs", label: "Open Map for docs search, doc graph, and cross-repository link candidates", category: "Help", icon: FileCode, disabledReason: featureReasonForItem("code:map", disabledFeatures()) ?? repoUnavailable(get(repoStore)), action: () => repoStore.setActiveTab("code", "map") },
+    ...PALETTE_MODES.filter((entry) => entry.mode !== "help").map((entry) => ({
+      id: `help_${entry.mode}`,
+      label: `Type ${entry.prefix} to search ${entry.label.toLowerCase()}`,
+      description: entry.hint,
+      category: "Search modes",
+      icon: Search,
+      keepOpen: true,
+      action: () => changeMode(entry.mode),
+    })),
+    {
+      id: "help_shortcuts",
+      label: "View all keyboard shortcuts",
+      category: "Help",
+      icon: Keyboard,
+      closeBefore: true,
+      action: () => dispatch("gitpulse:shortcuts"),
+    },
+    {
+      id: "help_map_docs",
+      label: "Open Map for docs search, doc graph, and cross-repository link candidates",
+      category: "Help",
+      icon: FileCode,
+      disabledReason: featureReasonForItem("code:map", disabledFeatures()) ?? repoUnavailable(get(repoStore)),
+      action: () => repoStore.setActiveTab("code", "map"),
+    },
   ];
 }
