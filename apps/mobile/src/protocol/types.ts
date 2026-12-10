@@ -341,11 +341,17 @@ export interface PairingQrPayload {
 export type ControlPlaneEvent =
   | {
       readonly type: "inbox_snapshot";
+      /** Host device identifier (`wire.rs` `InboxSnapshot.host_id`). */
+      readonly host_id?: string;
       readonly host_epoch: number;
       readonly seq: number;
       readonly sessions: readonly SessionSnapshot[];
-      readonly open_tickets: readonly ApprovalTicket[];
-      readonly probe_gaps: readonly ProbeGap[];
+      /** Canonical `wire.rs` field name for the open approval tickets. */
+      readonly open_approvals?: readonly ApprovalTicket[];
+      /** Legacy mobile field name; accepted for older hosts and fixtures. */
+      readonly open_tickets?: readonly ApprovalTicket[];
+      readonly probe_gaps?: readonly ProbeGap[];
+      readonly generated_at_ms?: number;
       readonly pty_grants?: readonly PtyConsentGrant[];
       readonly paired_devices?: readonly PairedDeviceInfo[];
     }
@@ -387,8 +393,10 @@ export type ControlPlaneEvent =
       readonly seq: number;
       readonly request_id: string;
       readonly session_key: string;
-      readonly harness: HarnessKind;
-      readonly message: string;
+      readonly harness?: HarnessKind;
+      readonly message?: string;
+      /** Unix epoch seconds when the queued request expired (`wire.rs` `SteeringExpired`). */
+      readonly expired_at?: number;
     }
   | {
       readonly type: "cursor_gap";
@@ -398,8 +406,10 @@ export type ControlPlaneEvent =
     }
   | {
       readonly type: "snapshot_resync_req";
-      readonly after_epoch: number;
-      readonly after_seq: number;
+      /** Client-generated correlation identifier required by `wire.rs` `SnapshotResyncReq`. */
+      readonly request_id?: string;
+      readonly after_epoch?: number;
+      readonly after_seq?: number;
     }
   | {
       readonly type: "pty_consent_granted";
@@ -456,7 +466,10 @@ export type ControlPlaneEvent =
     }
   | {
       readonly type: "revocation_list_update";
-      readonly revocation_list: SignedRevocationList;
+      /** Canonical `wire.rs` field name. */
+      readonly list?: SignedRevocationList;
+      /** Legacy mobile field name; accepted for older hosts and fixtures. */
+      readonly revocation_list?: SignedRevocationList;
     }
   | {
       readonly type: "session_diff_req";

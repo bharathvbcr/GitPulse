@@ -854,7 +854,7 @@ export function ControlPlaneProvider({
       ) {
         const requestId = `life-${action}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const sheet = await WaylodeCrypto.presentLifecycleConfirmSheet({
-          host_id: session.host_id ?? "local-host",
+          host_id: resolveVerifiedHostId(session, pairedHostRef.current),
           session_key: session.session_key,
           request_id: requestId,
           action,

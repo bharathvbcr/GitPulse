@@ -149,11 +149,14 @@ describe("ControlPlaneClient state machine", () => {
 
     // New socket opens for epoch 2 and requests snapshot_resync_req at (2, 0)
     getSocket().onopen?.();
-    expect(sent).toContainEqual({
-      type: "snapshot_resync_req",
-      after_epoch: 2,
-      after_seq: 0,
-    });
+    expect(sent).toContainEqual(
+      expect.objectContaining({
+        type: "snapshot_resync_req",
+        request_id: expect.stringMatching(/^resync-/),
+        after_epoch: 2,
+        after_seq: 0,
+      }),
+    );
 
     // Authoritative host inbox_snapshot arrives with current open ticket
     client.applyEvent({
@@ -1734,5 +1737,63 @@ describe("Transport watchdog, lifecycle hooks, socket guards, and epoch re-hands
     detach();
     expect(appStateRemoved).toBe(true);
     expect(netRemoved).toBe(true);
+  });
+});
+
+describe("ControlPlaneClient canonical wire.rs field names", () => {
+  it("reads open_approvals and tolerates a missing probe_gaps on inbox_snapshot", () => {
+    const { client } = createHarness();
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_id: "host-1",
+      host_epoch: 1,
+      seq: 1,
+      sessions: [makeAntigravityIdleSession()],
+      open_approvals: [makeTicket("t-wire")],
+      generated_at_ms: 1_700_000_000_000,
+    });
+    expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["t-wire"]);
+    expect(client.getState().probeGaps).toEqual([]);
+  });
+
+  it("applies revocation_list_update carrying the canonical `list` field", () => {
+    const { client } = createHarness();
+    client.applyEvent({
+      type: "revocation_list_update",
+      list: {
+        version: 7,
+        issued_at: 1_700_000_007,
+        expires_at: 1_800_000_000,
+        revoked_device_ids: ["ios-device-1"],
+        identity_sig_b64: "sig==",
+      },
+    });
+    expect(client.getState().connectionState).toBe("revoked");
+  });
+
+  it("builds a steering_expired banner from wire `expired_at` when no message is sent", () => {
+    const { client } = createHarness();
+    client.applyEvent({
+      type: "steering_expired",
+      host_epoch: 0,
+      seq: 1,
+      request_id: "steer-1",
+      session_key: "agy:repo:1",
+      expired_at: 1_700_007_200,
+    });
+    const banner = client.getState().banners[0];
+    expect(banner?.kind).toBe("steering_expired");
+    expect(banner?.message).toContain("steer-1");
+  });
+
+  it("sends a request_id on snapshot_resync_req", () => {
+    const { client, sent, getSocket } = createHarness();
+    client.connect();
+    getSocket().onopen?.();
+    sent.length = 0;
+    client.requestInboxSnapshot();
+    const frame = sent.find((m) => m.type === "snapshot_resync_req");
+    expect(typeof frame?.request_id).toBe("string");
+    expect(String(frame?.request_id).length).toBeGreaterThan(0);
   });
 });

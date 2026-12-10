@@ -262,6 +262,7 @@ export class ControlPlaneClient {
   private resyncTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private resyncCounter = 0;
   private resolvedTicketOrder: string[] = [];
 
   private mutationTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -490,8 +491,11 @@ export class ControlPlaneClient {
         this.setState({ resyncing: false });
       }
     }, this.resyncTimeoutMs);
+    this.resyncCounter += 1;
     this.sendControlFrame({
       type: "snapshot_resync_req",
+      // `wire.rs` `SnapshotResyncReq` requires a client-generated correlation id.
+      request_id: `resync-${this.now()}-${this.resyncCounter}`,
       after_epoch: this.state.hostEpoch,
       after_seq: this.state.lastSeq,
     });
@@ -1052,8 +1056,9 @@ export class ControlPlaneClient {
           resyncing: false,
           lastSyncedAtMs: this.now(),
           sessions: [...event.sessions],
-          openTickets: [...event.open_tickets],
-          probeGaps: [...event.probe_gaps],
+          // `wire.rs` names this `open_approvals`; `open_tickets` is the legacy mobile name.
+          openTickets: [...(event.open_approvals ?? event.open_tickets ?? [])],
+          probeGaps: [...(event.probe_gaps ?? [])],
           ptyGrants: event.pty_grants
             ? Object.fromEntries(event.pty_grants.map((g) => [g.session_key, g]))
             : {},
@@ -1211,6 +1216,12 @@ export class ControlPlaneClient {
         }
         const mutationId = `confirm:${event.request_id}`;
         const existingMutation = this.state.pendingMutations[mutationId];
+        // `wire.rs` `SteeringExpired` carries `expired_at` (epoch seconds) and no message.
+        const expiredMessage =
+          event.message ??
+          (event.expired_at !== undefined
+            ? `Queued steering request ${event.request_id} expired undelivered at ${new Date(event.expired_at * 1000).toISOString()}.`
+            : `Queued steering request ${event.request_id} expired undelivered.`);
         this.setState({
           ...this.advanceCursor(event.host_epoch, event.seq),
           pendingMutations: existingMutation
@@ -1219,7 +1230,7 @@ export class ControlPlaneClient {
                 [mutationId]: {
                   ...existingMutation,
                   status: "expired",
-                  reason: event.message,
+                  reason: expiredMessage,
                   updatedAtMs: this.now(),
                 },
               }
@@ -1229,7 +1240,7 @@ export class ControlPlaneClient {
           severity: "warning",
           kind: "steering_expired",
           title: "Queued Steering Expired",
-          message: event.message,
+          message: expiredMessage,
           session_key: event.session_key,
         });
         break;
@@ -1334,10 +1345,15 @@ export class ControlPlaneClient {
       }
 
       case "revocation_list_update": {
-        const revokedSet = new Set(event.revocation_list.revoked_device_ids);
+        // `wire.rs` names this `list`; `revocation_list` is the legacy mobile name.
+        const revocationList = event.list ?? event.revocation_list;
+        if (!revocationList) {
+          break;
+        }
+        const revokedSet = new Set(revocationList.revoked_device_ids);
         if (revokedSet.has(this.options.deviceId)) {
           this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
+            `This device was revoked (SignedRevocationList v${revocationList.version}).`,
           );
         } else {
           let nextMutations = this.state.pendingMutations;
@@ -1350,7 +1366,7 @@ export class ControlPlaneClient {
                 [mutationId]: {
                   ...existing,
                   status: "host_confirmed",
-                  reason: `Revoked in SignedRevocationList v${event.revocation_list.version}.`,
+                  reason: `Revoked in SignedRevocationList v${revocationList.version}.`,
                   updatedAtMs: this.now(),
                 },
               };
