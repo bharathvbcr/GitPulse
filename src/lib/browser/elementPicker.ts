@@ -15,9 +15,32 @@ import {
   type BrowserElementRect,
 } from "./browserSession";
 
+import {
+  ALL_CONTROL_CHARS,
+  frameUntrustedDomBlock,
+  frameUntrustedDomInline,
+  sanitizeDomInline,
+  sanitizePathInline,
+} from "./domSanitize";
+
 export { computeSmartCropPadding, cropSnapshotToElementBlob };
 
 export type PickerCaptureMode = "crop" | "annotated" | "none";
+
+/**
+ * Typed browser element picker handoff payload routed to either an active Mavi
+ * thread (with structured attachment drafts) or a live terminal agent tab.
+ */
+export interface ElementHandoffPayload {
+  readonly picks: readonly BrowserElementPick[];
+  readonly note: string;
+  readonly captureMode: PickerCaptureMode;
+  readonly imagePath: string | null;
+  readonly imageBase64?: string | null;
+  readonly includeStyles: boolean;
+  readonly includeAncestors: boolean;
+  readonly checkout?: string | null;
+}
 
 export interface OverlayBoxPercent {
   left: number;
@@ -521,27 +544,19 @@ export async function annotateSnapshotWithPicksBase64(
   }
 }
 
-function sanitizeInline(raw: string, maxChars: number): string {
-  return raw
-    .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxChars);
-}
-
 /**
  * Returns a compact display label for an element pick or ancestor/stack node.
  */
 export function pickDisplayLabel(
   pick: Pick<BrowserElementPick, "short_selector" | "selector" | "tag" | "id" | "classes">,
 ): string {
-  const shortSel = sanitizeInline(pick.short_selector ?? "", 128);
+  const shortSel = sanitizeDomInline(pick.short_selector ?? "", 128);
   if (shortSel) return shortSel;
 
-  const tag = sanitizeInline(pick.tag ?? "", 48).toLowerCase();
-  const id = sanitizeInline(pick.id ?? "", 64);
+  const tag = sanitizeDomInline(pick.tag ?? "", 48).toLowerCase();
+  const id = sanitizeDomInline(pick.id ?? "", 64);
   const classes = (pick.classes ?? [])
-    .map((c) => sanitizeInline(c, 48))
+    .map((c) => sanitizeDomInline(c, 48))
     .filter(Boolean)
     .slice(0, 2);
 
@@ -552,7 +567,7 @@ export function pickDisplayLabel(
     return label;
   }
 
-  return sanitizeInline(pick.selector ?? "", 128) || "element";
+  return sanitizeDomInline(pick.selector ?? "", 128) || "element";
 }
 
 /**
@@ -641,7 +656,7 @@ export function formatElementDetailsText(pick: BrowserElementPick): string {
   if (pick.test_id) lines.push(`Test ID: ${pick.test_id}`);
   if (pick.role) lines.push(`Role: ${pick.role}`);
   if (pick.accessible_name) lines.push(`Accessible name: ${pick.accessible_name}`);
-  if (pick.text) lines.push(`Text: ${sanitizeInline(pick.text, 200)}`);
+  if (pick.text) lines.push(`Text: ${sanitizeDomInline(pick.text, 200)}`);
   if (pick.attributes && pick.attributes.length > 0) {
     const attrs = pick.attributes.map((a) => `${a.name}="${a.value}"`).join(" ");
     lines.push(`Attributes: ${attrs}`);
@@ -663,7 +678,7 @@ function summarizeInlineStyles(styles: BrowserComputedStyles | undefined): strin
   ];
   const parts: string[] = [];
   for (const [key, label] of keys) {
-    const val = sanitizeInline(styles[key] ?? "", 64);
+    const val = sanitizeDomInline(styles[key] ?? "", 64);
     if (!val || DEFAULT_STYLE_VALUES.has(val)) continue;
     parts.push(`${label}:${val}`);
   }
@@ -685,7 +700,9 @@ function summarizeInlineAncestors(pick: BrowserElementPick): string {
 /**
  * Formats one or more picked elements (plus optional note, styles, ancestors,
  * and screenshot path) into a strictly single-line prompt reference suitable
- * for `TerminalSession.insertChecked`.
+ * for `TerminalSession.insertChecked`. Untrusted DOM metadata is wrapped in a
+ * `<browser-element>` delimiter separate from the user note, and all C0, DEL,
+ * and C1 control characters are stripped.
  */
 export function formatRichElementPrompt(
   pngPath: string | null,
@@ -694,8 +711,8 @@ export function formatRichElementPrompt(
 ): string {
   if (picks.length === 0) return "";
 
-  const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim() : "";
-  const cleanNote = sanitizeInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
+  const cleanPath = pngPath ? sanitizePathInline(pngPath) : "";
+  const cleanNote = sanitizeDomInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
   const includeStyles = Boolean(options?.includeStyles);
   const includeAncestors = Boolean(options?.includeAncestors);
 
@@ -709,26 +726,26 @@ export function formatRichElementPrompt(
     !picks[0].in_iframe
   ) {
     return formatPickedElementReference(cleanPath, picks[0])
-      .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
+      .replace(ALL_CONTROL_CHARS, " ")
       .replace(/ +$/g, " ");
   }
 
   const formattedPath = cleanPath ? `@${/\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath} ` : "";
-  const cleanUrl = sanitizeInline(picks[0].url, 512).replace(/[\[\]]/g, "");
+  const cleanUrl = sanitizeDomInline(picks[0].url, 512).replace(/[\[\]]/g, "");
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
 
   const items = picks.map((pick, idx) => {
-    const cleanSelector = (sanitizeInline(pick.selector || pick.tag || "element", 160) || "element").replace(
+    const cleanSelector = (sanitizeDomInline(pick.selector || pick.tag || "element", 160) || "element").replace(
       /[<>[\]]/g,
       "",
     );
     const w = Math.round(Number.isFinite(pick.rect.width) ? pick.rect.width : 0);
     const h = Math.round(Number.isFinite(pick.rect.height) ? pick.rect.height : 0);
-    const testId = sanitizeInline(pick.test_id ?? "", 64).replace(/[\[\]]/g, "");
-    const role = sanitizeInline(pick.role ?? "", 32).replace(/[\[\]]/g, "");
-    const shadowHost = sanitizeInline(pick.shadow_host ?? "", 128).replace(/[\[\]]/g, "");
-    const frameUrl = sanitizeInline(pick.frame_url ?? "", 256).replace(/[\[\]]/g, "");
-    const text = sanitizeInline(pick.text ?? "", 120)
+    const testId = sanitizeDomInline(pick.test_id ?? "", 64).replace(/[\[\]]/g, "");
+    const role = sanitizeDomInline(pick.role ?? "", 32).replace(/[\[\]]/g, "");
+    const shadowHost = sanitizeDomInline(pick.shadow_host ?? "", 128).replace(/[\[\]]/g, "");
+    const frameUrl = sanitizeDomInline(pick.frame_url ?? "", 256).replace(/[\[\]]/g, "");
+    const text = sanitizeDomInline(pick.text ?? "", 120)
       .replace(/"/g, "'")
       .replace(/[\[\]]/g, "");
 
@@ -743,8 +760,55 @@ export function formatRichElementPrompt(
     return `${prefix}<${cleanSelector}> ${w}x${h}${testIdPart}${rolePart}${shadowPart}${iframePart}${textPart}${ancestorsPart}${stylesPart}`;
   });
 
+  const framedDom = frameUntrustedDomInline(`${urlPart}${items.join(" | ")}`);
   const notePart = cleanNote ? ` Note: ${cleanNote}` : "";
-  const raw = `${formattedPath}[${urlPart}${items.join(" | ")}]${notePart}`;
-  const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").replace(/ {2,}/g, " ").trim();
+  const raw = `${formattedPath}${framedDom}${notePart}`;
+  const singleLine = raw.replace(ALL_CONTROL_CHARS, " ").replace(/ {2,}/g, " ").trim();
   return singleLine ? `${singleLine} ` : "";
+}
+
+/**
+ * Formats a typed element handoff into a Mavi composer draft: untrusted DOM
+ * metadata lives inside an explicit `<browser-element>` block with C0/DEL/C1
+ * controls stripped and closing tags escaped, while the user note sits cleanly
+ * outside the untrusted block.
+ */
+export function formatElementHandoffForMavi(payload: ElementHandoffPayload): string {
+  if (payload.picks.length === 0) return "";
+
+  const lines: string[] = [];
+  const cleanUrl = sanitizeDomInline(payload.picks[0].url, 512);
+  if (cleanUrl) lines.push(`URL: ${cleanUrl}`);
+
+  payload.picks.forEach((pick, idx) => {
+    const cleanSelector = sanitizeDomInline(pick.selector || pick.tag || "element", 160) || "element";
+    const w = Math.round(Number.isFinite(pick.rect.width) ? pick.rect.width : 0);
+    const h = Math.round(Number.isFinite(pick.rect.height) ? pick.rect.height : 0);
+    const testId = sanitizeDomInline(pick.test_id ?? "", 64);
+    const role = sanitizeDomInline(pick.role ?? "", 32);
+    const shadowHost = sanitizeDomInline(pick.shadow_host ?? "", 128);
+    const frameUrl = sanitizeDomInline(pick.frame_url ?? "", 256);
+    const text = sanitizeDomInline(pick.text ?? "", 200);
+
+    const heading = payload.picks.length > 1 ? `Element #${idx + 1}: ` : "Element: ";
+    lines.push(`${heading}${cleanSelector} (${w}x${h})`);
+    if (testId) lines.push(`Test ID: ${testId}`);
+    if (role) lines.push(`Role: ${role}`);
+    if (pick.in_shadow_dom) lines.push(`Shadow host: ${shadowHost || "(unknown)"}`);
+    if (pick.in_iframe) lines.push(`Frame: ${frameUrl || "(unknown)"}`);
+    if (text) lines.push(`Text: ${text}`);
+    if (payload.includeAncestors) {
+      const ancestors = summarizeInlineAncestors(pick).trim();
+      if (ancestors) lines.push(`Path: ${ancestors.replace(/^path=/, "")}`);
+    }
+    if (payload.includeStyles) {
+      const styles = summarizeInlineStyles(pick.styles).trim();
+      if (styles) lines.push(`Styles: ${styles.replace(/^styles=/, "")}`);
+    }
+  });
+
+  const framed = frameUntrustedDomBlock(lines.join("\n"));
+  const cleanNote = sanitizeDomInline(payload.note, 2000);
+  if (framed && cleanNote) return `${framed}\n\n${cleanNote}`;
+  return framed || cleanNote;
 }

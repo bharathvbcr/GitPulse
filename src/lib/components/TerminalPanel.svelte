@@ -1,5 +1,6 @@
 <script lang="ts">
   import { composeMaviThread, showMaviThread } from "../mavi/navigate";
+  import { maviStore } from "../mavi/store.svelte";
   import { continueInMavi } from "../mavi/handoff";
   import { MAVI_MODES } from "../mavi/client";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -21,8 +22,11 @@
     pickRecipient,
     publishRecipients,
     recipientChoice,
+    recipientLabel,
     type RecipientCandidate,
   } from "../terminal/recipient";
+  import type { ElementHandoffPayload } from "../browser/elementPicker";
+  import { maviRecipientCandidates, routeElementHandoff } from "../browser/handoff";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
   import { requestPin } from "../files/pinRequests";
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
@@ -122,7 +126,7 @@
   import LegacySessions from "./LegacySessions.svelte";
   import { protectedSkipOf, type KillOrigin } from "../terminal/killOrigin";
   import { noteProtection, partitionByProtection, protectedSessions, setSessionProtected, sparedNotice } from "../terminal/protection";
-  import { askConfirm, askText } from "../stores/modalStore";
+  import { askChoice, askConfirm, askText } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
   import { openTaskForRun } from "../workbench/taskOpen";
   import { groupSessionsByRepository, sessionRow, summarizeCheckout, type CheckoutTab } from "../terminal/checkoutLabel";
@@ -4208,6 +4212,50 @@
     return refusal ?? undefined;
   }
 
+  /**
+   * Routes a typed browser element pick handoff through the unified Mavi +
+   * terminal recipient model without auto-submitting or silently injecting
+   * untrusted DOM text into a raw shell PTY.
+   */
+  async function sendElementHandoff(payload: ElementHandoffPayload): Promise<void> {
+    const maviCandidates = maviRecipientCandidates({
+      records: maviStore.records,
+      summaries: maviStore.summaries,
+      openKey: maviStore.openKey,
+      panes: maviStore.panes,
+      viewing: maviStore.viewing,
+    });
+    const candidates = [...maviCandidates, ...recipientCandidates()];
+    await routeElementHandoff(payload, {
+      candidates,
+      checkout: payload.checkout ?? repoPath ?? null,
+      stickyId: (repoPath ? $recipientChoice[repoPath] : null) ?? null,
+      maviStore,
+      showMaviThread,
+      composeMaviThread,
+      insertTerminal: (tabId, prompt) => {
+        selectTab(tabId);
+        return sessions[tabId]?.insertChecked(prompt, { focus: true });
+      },
+      promptShellFallback: async (shell) => {
+        const answer = await askChoice({
+          title: "No agent thread is running",
+          message: `Open a new Mavi thread with this element and screenshot, or send the framed reference to ${recipientLabel(shell)}?`,
+          confirmLabel: "New Mavi thread",
+          alternateLabel: `Send to ${recipientLabel(shell)}`,
+          cancelLabel: "Cancel",
+        });
+        if (answer === "confirm") return "mavi";
+        if (answer === "alternate") return "shell";
+        return "cancel";
+      },
+      onWarning: (message) => toastStore.warning(message),
+      onError: (message) => {
+        sessionError = message;
+      },
+    });
+  }
+
   /** Formats dropped/pasted paths for the actual recipient session (`@path` for agents, shell-escaped for shells). */
   function sendPathsToPreferredSession(paths: readonly string[]) {
     const preferred = preferredRecipientSessionTab();
@@ -8191,7 +8239,8 @@
                 if (prev?.loading === pageState.loading && prev?.error === pageState.error) return;
                 tabBrowserStates = { ...tabBrowserStates, [tab.id]: pageState };
               }}
-              onSendToAgent={sendReferenceToAgent}
+              onSendElementHandoff={sendElementHandoff}
+              onSendSnapshot={sendReferenceToAgent}
             />
             {:else if tab.launcher === "file"}
             <TerminalFilePane

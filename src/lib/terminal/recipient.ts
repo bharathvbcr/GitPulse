@@ -23,43 +23,94 @@ import { displayName, isCaseInsensitiveFs, sameRepo } from "../repos/paths";
 import { isPromptLauncher } from "./launchRequests";
 import type { TabKind } from "./tabs";
 
+export type RecipientKind = "terminal" | "mavi";
+
 export interface RecipientCandidate {
-  /** The terminal tab id. */
+  /** The terminal tab id or Mavi thread recipient id. */
   id: string;
-  launcher: TabKind;
-  /** The checkout (worktree path) the session runs in. */
+  /** Target runtime kind; defaults to `"terminal"` when omitted. */
+  kind?: RecipientKind;
+  /** The terminal tab launcher, or `"mavi"` for a Mavi conversation thread. */
+  launcher: TabKind | "mavi";
+  /** The checkout (worktree path) the session or thread runs in. */
   checkout: string;
-  /** The session is running: not exited, not errored. */
+  /** The session or thread is running: not exited, not errored, not ended. */
   live: boolean;
-  /** The session's pane is on screen. */
+  /** The session's pane or Mavi thread is on screen. */
   visible: boolean;
-  /** The tab's own title, to tell two sessions of one kind in one checkout apart. */
+  /** For Mavi threads: whether this thread is currently active/focused. */
+  active?: boolean;
+  /** For Mavi threads: the underlying `ThreadRecord.key`. */
+  threadKey?: string;
+  /** The tab's or thread's own title, to tell two sessions of one kind in one checkout apart. */
   name?: string;
 }
 
-/** Sessions text can be typed into: not a browser, not a file pane. */
-export function eligibleRecipients(candidates: readonly RecipientCandidate[]): RecipientCandidate[] {
-  return candidates.filter((c) => c.live && c.launcher !== "browser" && c.launcher !== "file");
+export interface RecipientPickOptions {
+  checkout: string | null;
+  stickyId?: string | null;
+  /**
+   * When true, raw shell tabs are excluded from automatic fallback selection
+   * (they are still honoured if explicitly chosen via `stickyId`).
+   */
+  excludeShellFallback?: boolean;
+  /** Optional kind filter (defaults to accepting both `"mavi"` and `"terminal"`). */
+  kinds?: readonly RecipientKind[];
+}
+
+export function recipientKindOf(candidate: RecipientCandidate): RecipientKind {
+  return candidate.kind ?? (candidate.launcher === "mavi" ? "mavi" : "terminal");
+}
+
+export function isRawShellRecipient(candidate: RecipientCandidate): boolean {
+  return recipientKindOf(candidate) === "terminal" && !isPromptLauncher(candidate.launcher);
+}
+
+/** Sessions or Mavi threads text can be routed to: not a browser, not a file pane. */
+export function eligibleRecipients(
+  candidates: readonly RecipientCandidate[],
+  options?: { kinds?: readonly RecipientKind[] },
+): RecipientCandidate[] {
+  const allowedKinds = options?.kinds;
+  return candidates.filter((c) => {
+    if (!c.live) return false;
+    const kind = recipientKindOf(c);
+    if (allowedKinds && !allowedKinds.includes(kind)) return false;
+    if (kind === "mavi") return true;
+    return c.launcher !== "browser" && c.launcher !== "file";
+  });
 }
 
 /**
- * The session to send to, or null when none is eligible. `stickyId` is the
- * person's earlier pick; it is honoured only while that session is still
- * eligible, so a session that ended hands the choice back to the rule.
+ * The session or Mavi thread to send to, or null when none is eligible.
+ * `stickyId` is the person's earlier pick; it is honoured only while that
+ * recipient is still eligible, so a session that ended hands the choice back
+ * to the rule.
+ *
+ * Automatic ranking within the same checkout (then across other checkouts):
+ * active Mavi thread > live Mavi thread > live terminal agent tab > raw shell,
+ * with visible panes preferred within each tier.
  */
 export function pickRecipient(
   candidates: readonly RecipientCandidate[],
-  options: { checkout: string | null; stickyId?: string | null },
+  options: RecipientPickOptions,
 ): RecipientCandidate | null {
-  const eligible = eligibleRecipients(candidates);
+  const eligible = eligibleRecipients(candidates, { kinds: options.kinds });
   const sticky = options.stickyId ? eligible.find((c) => c.id === options.stickyId) : undefined;
   if (sticky) return sticky;
+  const pool = options.excludeShellFallback
+    ? eligible.filter((c) => !isRawShellRecipient(c))
+    : eligible;
   const here = (c: RecipientCandidate) =>
     options.checkout !== null && sameRepo(c.checkout, options.checkout, { caseInsensitive: isCaseInsensitiveFs() });
+  const tier = (c: RecipientCandidate) => {
+    if (recipientKindOf(c) === "mavi") return c.active ? 0 : 2;
+    return isPromptLauncher(c.launcher) ? 4 : 8;
+  };
   const rank = (c: RecipientCandidate) =>
-    (here(c) ? 0 : 4) + (isPromptLauncher(c.launcher) ? 0 : 2) + (c.visible ? 0 : 1);
-  // Array.prototype.sort is stable: equal ranks keep tab order.
-  return [...eligible].sort((a, b) => rank(a) - rank(b))[0] ?? null;
+    (here(c) ? 0 : 16) + tier(c) + (c.visible ? 0 : 1);
+  // Array.prototype.sort is stable: equal ranks keep input order.
+  return [...pool].sort((a, b) => rank(a) - rank(b))[0] ?? null;
 }
 
 /** "claude · feature-x": the session and the checkout it works in. */
