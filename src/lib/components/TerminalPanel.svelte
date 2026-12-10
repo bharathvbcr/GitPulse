@@ -636,10 +636,14 @@
   let recipesAnchorEl = $state<HTMLButtonElement | undefined>(undefined);
   const recipesDismissal = $derived({
     anchor: { kind: "element" as const, element: recipesAnchorEl, gap: 4, place: "below" as const, align: "end" as const },
+    native: "auto" as const,
     estimate: { width: 272, height: 220 },
     inset: 8,
     dismiss: { inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]", pointer: "pointerdown" as const, escape: "capture" as const },
-    onDismiss: () => (recipesMenuOpen = false),
+    onDismiss: (reason: import("../ui/popover").DismissReason) => {
+      recipesMenuOpen = false;
+      if (reason === "escape") restoreFocusTo(recipesAnchorEl);
+    },
   });
   let draggedTabId = $state<string | null>(null);
   let draggedGroupId = $state<string | null>(null);
@@ -6254,7 +6258,7 @@
           class="gp-icon-btn"
           data-terminal-recipes-btn
           data-testid="terminal-recipes-btn"
-          aria-haspopup="menu"
+          aria-haspopup="dialog"
           aria-expanded={recipesMenuOpen}
           disabled={!repoPath}
           title="Saved split-pane layout recipes"
@@ -6262,6 +6266,72 @@
         >
           <Bookmark size={13} />
         </button>
+        {#if recipesMenuOpen && mode === "shell"}
+          <div
+            popover="auto"
+            use:popover={recipesDismissal}
+            data-terminal-recipes-menu
+            data-testid="terminal-recipes-menu"
+            class="fixed w-72 max-w-[calc(100vw-16px)] gp-menu gp-popover p-2 text-meta text-textPrimary space-y-2"
+            role="dialog"
+            aria-label="Split-pane recipes"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="gp-label">Split-pane recipes</span>
+              {#if splitRoot}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="terminal-recipe-save-btn"
+                  onclick={() => void saveActiveSplitRecipe()}
+                >
+                  <BookmarkPlus size={11} />
+                  <span>Save current</span>
+                </button>
+              {/if}
+            </div>
+            {#if splitRoot}
+              <input
+                type="text"
+                class="gp-field w-full text-xs"
+                placeholder="Recipe name (optional)…"
+                bind:value={recipeNameDraft}
+                data-testid="terminal-recipe-name-input"
+              />
+            {/if}
+            <div class="max-h-48 overflow-y-auto space-y-1">
+              {#if $splitRecipesStore.length === 0}
+                <p class="text-micro text-textMuted px-1 py-1.5">
+                  No saved split recipes yet. Open a split layout and save it for 1-click replay.
+                </p>
+              {:else}
+                {#each $splitRecipesStore as recipe (recipe.id)}
+                  <div class="flex items-center gap-1 rounded-lg hover:bg-surfaceHover px-1.5 py-1">
+                    <button
+                      type="button"
+                      class="flex-1 min-w-0 text-left flex items-center justify-between gap-2"
+                      data-testid="terminal-recipe-replay-{recipe.id}"
+                      onclick={() => replaySplitRecipe(recipe)}
+                    >
+                      <span class="truncate font-medium text-textPrimary">{recipe.name}</span>
+                      <span class="text-micro font-mono text-textMuted shrink-0">{recipe.panes.length} panes</span>
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                      data-size="sm"
+                      aria-label="Delete recipe {recipe.name}"
+                      onclick={() => splitRecipesStore.remove(recipe.id)}
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          </div>
+        {/if}
         <div class="relative shrink-0" data-terminal-launcher>
           <button
             bind:this={launcherTriggerEl}
@@ -8372,74 +8442,6 @@
       </div>
     </div>
     </div>
-
-    {#if recipesMenuOpen && mode === "shell"}
-      <div
-        use:portal={"body"}
-        use:popover={recipesDismissal} out:popoverExit
-        data-terminal-recipes-menu
-        data-testid="terminal-recipes-menu"
-        class="fixed w-72 max-w-[calc(100vw-16px)] gp-menu gp-pop p-2 text-meta text-textPrimary space-y-2"
-        style="z-index: {LAYERS.MENU}"
-        role="dialog"
-        aria-label="Split-pane recipes"
-      >
-        <div class="flex items-center justify-between gap-2">
-          <span class="gp-label">Split-pane recipes</span>
-          {#if splitRoot}
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-testid="terminal-recipe-save-btn"
-              onclick={() => void saveActiveSplitRecipe()}
-            >
-              <BookmarkPlus size={11} />
-              <span>Save current</span>
-            </button>
-          {/if}
-        </div>
-        {#if splitRoot}
-          <input
-            type="text"
-            class="gp-field w-full text-xs"
-            placeholder="Recipe name (optional)…"
-            bind:value={recipeNameDraft}
-            data-testid="terminal-recipe-name-input"
-          />
-        {/if}
-        <div class="max-h-48 overflow-y-auto space-y-1">
-          {#if $splitRecipesStore.length === 0}
-            <p class="text-micro text-textMuted px-1 py-1.5">
-              No saved split recipes yet. Open a split layout and save it for 1-click replay.
-            </p>
-          {:else}
-            {#each $splitRecipesStore as recipe (recipe.id)}
-              <div class="flex items-center gap-1 rounded-lg hover:bg-surfaceHover px-1.5 py-1">
-                <button
-                  type="button"
-                  class="flex-1 min-w-0 text-left flex items-center justify-between gap-2"
-                  data-testid="terminal-recipe-replay-{recipe.id}"
-                  onclick={() => replaySplitRecipe(recipe)}
-                >
-                  <span class="truncate font-medium text-textPrimary">{recipe.name}</span>
-                  <span class="text-micro font-mono text-textMuted shrink-0">{recipe.panes.length} panes</span>
-                </button>
-                <button
-                  type="button"
-                  class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-                  data-size="sm"
-                  aria-label="Delete recipe {recipe.name}"
-                  onclick={() => splitRecipesStore.remove(recipe.id)}
-                >
-                  <Trash2 size={11} />
-                </button>
-              </div>
-            {/each}
-          {/if}
-        </div>
-      </div>
-    {/if}
 
   {#if section === "agents"}
     <div class="flex-1 min-h-0 min-w-0 overflow-hidden" data-testid="dock-agents-lens">

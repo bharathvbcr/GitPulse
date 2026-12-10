@@ -4,10 +4,7 @@
    * Mounts in the header on both the start page and active threads.
    */
   import { RotateCcw, SlidersHorizontal } from "@lucide/svelte";
-  import { portal } from "../../dom/portal";
-  import { LAYERS } from "../../ui/layers";
-  import { popupEnter } from "../../ui/headerMotion";
-  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
+  import { popover, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
   import {
@@ -28,6 +25,7 @@
 
   const dismissal: PopoverOptions = $derived({
     anchor: { kind: "element", element: triggerEl, gap: 6, align: "end" },
+    native: "auto",
     inset: 8,
     dismiss: {
       inside: `[data-mavi-customize="${uid}"]`,
@@ -94,14 +92,11 @@
 
   {#if open}
     <div
-      use:portal={"body"}
+      popover="auto"
       use:popover={dismissal}
-      in:popupEnter
-      out:popoverExit
       data-mavi-customize={uid}
       data-testid="mavi-customize-popover"
-      class="mavi-customize-panel fixed gp-menu w-80"
-      style:z-index={LAYERS.MENU}
+      class="mavi-customize-panel fixed gp-menu gp-popover w-80"
       role="dialog"
       aria-label="Customize Mavi"
     >
