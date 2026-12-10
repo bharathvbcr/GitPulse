@@ -31,7 +31,7 @@ const SHARDED_OSES = [
 ] as const;
 
 /** What ci.yml says about the shards, or why it says nothing usable. */
-export function shardProblems(ci: string, nextest: string): string[] {
+function shardProblems(ci: string, nextest: string): string[] {
   const problems: string[] = [];
   const complete = jobText(ci, "rust-test-complete");
   if (!complete) problems.push("ci.yml has no `rust-test-complete` job");
@@ -181,7 +181,7 @@ export function shardProblems(ci: string, nextest: string): string[] {
  * `sources` are the lib and integration-test sources of src-tauri, `tracked`
  * what `git ls-files src-tauri` lists.
  */
-export function archiveRuntimeProblems(
+function archiveRuntimeProblems(
   sources: { path: string; text: string }[],
   tracked: Set<string>,
   packed: string[],

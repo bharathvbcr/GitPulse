@@ -11,12 +11,12 @@ import { describe, expect, it } from "vitest";
  */
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
-export function pinnedChannel(toolchain: string): string | undefined {
+function pinnedChannel(toolchain: string): string | undefined {
   return /^\s*channel\s*=\s*"([^"]+)"/m.exec(toolchain)?.[1];
 }
 
 /** Lines that invoke `cargo fuzz` without selecting nightly. */
-export function unpinnedFuzzCalls(text: string): string[] {
+function unpinnedFuzzCalls(text: string): string[] {
   return text
     .split("\n")
     .filter((line) => !line.trim().startsWith("#") && /\bcargo\b(?!\s+\+)\s+fuzz\b/.test(line) && !/\bcargo install\b/.test(line))

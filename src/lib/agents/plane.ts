@@ -436,6 +436,7 @@ const EXITED_DETAIL = "A process this window started. It has exited.";
 export const UNREAD_REASONS = new Set<AttentionReason>(["unscanned", "unprobed", "unmeasured"]);
 
 function clean(value: string, max = MAX_TEXT): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const text = value.replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
   if (text.length <= max) return text;
   return `${text.slice(0, max - 1)}…`;

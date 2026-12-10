@@ -14,6 +14,7 @@
 
 export const LOGS_CAP_BYTES = 256 * 1024;
 const NOTICE_RESERVE = 96;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0080-\u009F]/g;
 
 export interface SanitizedLogs {
@@ -34,11 +35,16 @@ function utf8Bytes(text: string): number {
 
 function stripAnsi(text: string): string {
   return text
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     .replace(/\u001b[PX^_].*?(?:\u001b\\|\u0007)/g, "")
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     .replace(/\u001b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g, "")
     .replace(/\u009b[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g, "")
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     .replace(/\u001b[\(\)][\x20-\x7e]/g, "")
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     .replace(/\u001b./g, "");
 }
 

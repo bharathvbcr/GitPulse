@@ -72,7 +72,11 @@ describe("the model vocabulary is the Rust table's", () => {
 
   it("offers each launcher exactly the fields the flag table can apply", () => {
     const fromRust: Record<string, string[]> = {};
-    for (const { provider, field } of arms) (fromRust[provider] ??= []).push(field);
+    for (const { provider, field } of arms) {
+      const list = fromRust[provider] ?? [];
+      list.push(field);
+      fromRust[provider] = list;
+    }
     for (const fields of Object.values(fromRust)) fields.sort((a, b) => MODEL_FIELDS.indexOf(a as ModelField) - MODEL_FIELDS.indexOf(b as ModelField));
     expect(MODEL_FIELDS_BY_LAUNCHER).toEqual(fromRust);
   });

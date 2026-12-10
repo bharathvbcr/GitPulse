@@ -20,7 +20,7 @@ import {
   levelLabel,
   sensorStateLabel,
   statusChip,
-  valueOf,
+  readingValue,
   type StatusChip,
 } from "./hostLoad";
 import { NO_RELIEF_CHIP, type ReliefChipInput } from "./hostRelief";
@@ -453,7 +453,7 @@ function powerSourceOf(
       label: !pulse.enabled ? "Switched off" : sensorStateLabel(pulse.state, pulse.age_ms),
     };
   }
-  const power = pulse.power ?? valueOf(host?.power);
+  const power = pulse.power ?? readingValue(host?.power);
   if (power === "ac") return { source: "ac", label: "AC power" };
   if (power === "battery") return { source: "battery", label: "Battery" };
   return { source: "unknown", label: describeReading(host?.power, (p) => (p === "ac" ? "AC power" : "Battery")) };
@@ -472,7 +472,7 @@ export function popoverDetailModel(
   const inactiveSubtext = !pulse.enabled ? "Host sensor is off" : "Sampler inactive";
 
   const powerInfo = powerSourceOf(pulse, host, live);
-  const coresVal = valueOf(host?.cores);
+  const coresVal = readingValue(host?.cores);
   const topologyLabel = coresVal
     ? coresVal.levels === 2 && coresVal.perf0 > 0 && coresVal.perf1 > 0
       ? `${coresVal.logical} cores (${coresVal.perf0} Super + ${coresVal.perf1} Performance)`
@@ -480,8 +480,8 @@ export function popoverDetailModel(
     : null;
 
   // CPU card
-  const cpuVal = valueOf(host?.cpu_usage);
-  const loadVal = valueOf(host?.load);
+  const cpuVal = readingValue(host?.cpu_usage);
+  const loadVal = readingValue(host?.load);
   const hasCpuPctHistory = history.some(
     (item) => isLiveHostLoadPulse(item) && item.cpu_pct !== null && item.cpu_pct !== undefined,
   );
@@ -505,7 +505,7 @@ export function popoverDetailModel(
   }
 
   // GPU card
-  const gpuVal = valueOf(host?.gpu);
+  const gpuVal = readingValue(host?.gpu);
   const gpuPctNow = live ? (pulse.gpu_pct ?? gpuVal?.utilization_pct ?? null) : null;
   const gpuAvailable = live && gpuPctNow !== null;
   const gpuSubParts: string[] = [];
@@ -524,9 +524,9 @@ export function popoverDetailModel(
   }
 
   // Memory card
-  const memSample = valueOf(host?.memory);
+  const memSample = readingValue(host?.memory);
   const memUsed = live ? (pulse.mem_used_bytes ?? memSample?.used_bytes ?? null) : null;
-  const memTotal = live ? (pulse.mem_total_bytes ?? valueOf(host?.memsize) ?? null) : null;
+  const memTotal = live ? (pulse.mem_total_bytes ?? readingValue(host?.memsize) ?? null) : null;
   const memUsedPct =
     memUsed !== null && memTotal && memTotal > 0
       ? Math.max(0, Math.min(100, Math.round((memUsed / memTotal) * 1000) / 10))
@@ -553,8 +553,8 @@ export function popoverDetailModel(
       }
     }
   }
-  const swapUsed = live ? (pulse.swap_used_bytes ?? valueOf(host?.swap_used) ?? null) : null;
-  const swapTotal = valueOf(host?.swap_total) ?? null;
+  const swapUsed = live ? (pulse.swap_used_bytes ?? readingValue(host?.swap_used) ?? null) : null;
+  const swapTotal = readingValue(host?.swap_total) ?? null;
   const memStats: MetricStat[] = [
     {
       label: "Pressure",
@@ -571,24 +571,24 @@ export function popoverDetailModel(
   }
 
   // Thermal card
-  const thermalState = live ? (pulse.thermal ?? valueOf(host?.thermal) ?? null) : null;
-  const tempNow = live ? (pulse.thermal_temp_c ?? valueOf(host?.thermal_temp_c) ?? null) : null;
+  const thermalState = live ? (pulse.thermal ?? readingValue(host?.thermal) ?? null) : null;
+  const tempNow = live ? (pulse.thermal_temp_c ?? readingValue(host?.thermal_temp_c) ?? null) : null;
   const thermalAvailable = live && (thermalState !== null || tempNow !== null);
   const thermalStateText = thermalState ? THERMAL_LABEL[thermalState] : "Unknown";
 
   // Storage card
-  const diskFree = live ? (pulse.disk_free_bytes ?? valueOf(host?.free_disk) ?? null) : null;
-  const diskTotal = live ? (pulse.disk_total_bytes ?? valueOf(host?.total_disk) ?? null) : null;
+  const diskFree = live ? (pulse.disk_free_bytes ?? readingValue(host?.free_disk) ?? null) : null;
+  const diskTotal = live ? (pulse.disk_total_bytes ?? readingValue(host?.total_disk) ?? null) : null;
   const diskUsedPct =
     diskFree !== null && diskTotal && diskTotal > 0
       ? Math.max(0, Math.min(100, Math.round(((diskTotal - diskFree) / diskTotal) * 1000) / 10))
       : null;
   const storageStats: MetricStat[] = [];
-  const writeRate = live ? (pulse.disk_write_rate ?? valueOf(snapshot?.launched_write_rate) ?? null) : null;
+  const writeRate = live ? (pulse.disk_write_rate ?? readingValue(snapshot?.launched_write_rate) ?? null) : null;
   if (writeRate !== null) {
     storageStats.push({ label: "Agent writes", value: bytesPerSecond(writeRate) });
   }
-  const fillRate = live ? (pulse.disk_fill_rate ?? valueOf(snapshot?.disk_fill_rate) ?? null) : null;
+  const fillRate = live ? (pulse.disk_fill_rate ?? readingValue(snapshot?.disk_fill_rate) ?? null) : null;
   if (fillRate !== null) {
     storageStats.push({ label: "Fill rate", value: `${bytes(fillRate)}/min` });
   }

@@ -125,6 +125,18 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
 
+      - name: Frontend Lint
+        if: ${{ !cancelled() }}
+        run: bun run lint
+
+      - name: Frontend Format Check
+        if: ${{ !cancelled() }}
+        run: bun run format:check
+
+      - name: Design Gate
+        if: ${{ !cancelled() }}
+        run: bun run design:gate
+
       - name: Frontend Svelte Check
         if: ${{ !cancelled() }}
         # V8 sizes its default heap from physical memory: ~4 GB on the Linux

@@ -81,6 +81,6 @@ describe("sending a dismissal", () => {
     const receipt = await createAttentionDismiss(updateAttention).apply(unknown, "dismiss");
     expect(receipt).toMatchObject({ id: "event-9", unreadable: true, revision: 2, dismissed_at: NOW });
     expect(native).toHaveBeenCalledWith("cmd_workbench_request", expect.objectContaining({ method: "attention.update" }));
-    expect(JSON.parse(String((native.mock.calls[0]?.[1] as { input: string }).input))).toMatchObject({ id: "event-9", expected_revision: 1, action: "dismiss" });
+    expect(JSON.parse(String((native.mock.calls[0]?.[1] as { input: string } | undefined)?.input))).toMatchObject({ id: "event-9", expected_revision: 1, action: "dismiss" });
   });
 });

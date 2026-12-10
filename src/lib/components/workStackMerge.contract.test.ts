@@ -96,8 +96,7 @@ describe("Stack merged into Overview", () => {
     let blockEnd = -1;
     const tagRe = /\{#(if|each|await|key|snippet)\b|\{\/(if|each|await|key|snippet)\}/g;
     tagRe.lastIndex = ifIdx;
-    let match: RegExpExecArray | null;
-    while ((match = tagRe.exec(workSource)) !== null) {
+    for (let match = tagRe.exec(workSource); match !== null; match = tagRe.exec(workSource)) {
       if (match[1]) depth += 1;
       else depth -= 1;
       if (depth === 0) {

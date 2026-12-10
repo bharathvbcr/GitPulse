@@ -78,7 +78,10 @@ describe("task board preferences", () => {
 
   it("saves a view under a name, replaces it by that name, applies it, and deletes it", () => {
     let n = 0;
-    const newId = () => `view-${(n += 1)}`;
+    const newId = () => {
+  n += 1;
+  return `view-${n}`;
+};
     const saved = interfaceStore.saveTaskView("global", "Mine", snapshot(), newId);
     expect(saved.ok).toBe(true);
     expect(get(interfaceStore).taskBoards.global.views.map((v) => v.name)).toEqual(["Mine"]);

@@ -1000,9 +1000,9 @@ describe("notify routes", () => {
   function positions(hooks: Hooks): Array<[string, number, number]> {
     const at: Array<[string, number, number]> = [];
     for (const [hook, groups] of Object.entries(hooks)) {
-      groups.forEach((group, g) => group.hooks.forEach((handler, h) => {
+      groups.forEach((group, g) => { group.hooks.forEach((handler, h) => {
         if (String(handler.command).includes(" notify ")) at.push([hook, g, h]);
-      }));
+      }); });
     }
     return at;
   }

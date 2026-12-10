@@ -232,7 +232,8 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
-      const next = argv[(i += 1)];
+      i += 1;
+      const next = argv[i];
       if (next === undefined) throw new Error(`${arg} needs a value`);
       return next;
     };

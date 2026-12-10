@@ -93,7 +93,8 @@ async function run(seed: number): Promise<void> {
     const id = typeof args?.requestId === "string" ? args.requestId : null;
     if (id !== null && cancelled.has(id)) sentUnderCancelledId.push(id);
     return new Promise<unknown>((answer, failWith) => {
-      pending.push({ tag: `req${(tags += 1)}`, id, answer, fail: failWith });
+      tags += 1;
+      pending.push({ tag: `req${tags}`, id, answer, fail: failWith });
     });
   };
   const { invoke, retained } = withDeferralRetryProbed(raw as never, {

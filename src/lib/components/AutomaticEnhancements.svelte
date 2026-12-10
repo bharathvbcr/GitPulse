@@ -28,18 +28,18 @@
     const outside = (event: PointerEvent) => {
       if (compact && active && opened && event.target instanceof Node && !container?.contains(event.target)) dismiss(false);
     };
-    const escape = (event: KeyboardEvent) => {
+    const onEscape = (event: KeyboardEvent) => {
       if (compact && active && opened && event.key === "Escape" && !pending && !saving) {
         event.preventDefault(); event.stopPropagation(); dismiss(true);
       }
     };
     document.addEventListener("pointerdown", outside);
-    document.addEventListener("keydown", escape, true);
+    document.addEventListener("keydown", onEscape, true);
     return () => {
       disposed = true;
       unbindForeground();
       document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("keydown", escape, true);
+      document.removeEventListener("keydown", onEscape, true);
     };
   });
   $effect(() => { if (active) void wakeAutomatic(); });

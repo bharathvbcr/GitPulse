@@ -147,7 +147,7 @@ describe("a wallpaper is any picture under the veil", () => {
       return value === undefined ? (null as never) : (value.split(" ").map(Number) as [number, number, number]);
     };
     const preset = presetById(entry.id);
-    let palette;
+    let palette: ReturnType<typeof derivedPalette>;
     if (preset) {
       const result = deriveTokens(
         { base: preset.theme.colors.base, accent: preset.theme.colors.accent, contrast: preset.theme.colors.contrast ?? SHIPPED_CONTRAST },

@@ -53,6 +53,17 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
 
   const prefix = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
 
+  const keyedSegments = line.segments
+    ? (() => {
+        let offset = 0;
+        return line.segments.map((seg) => {
+          const start = offset;
+          offset += seg.text.length;
+          return { seg, key: `${start}:${seg.kind}:${seg.text}` };
+        });
+      })()
+    : null;
+
   return (
     <View style={[styles.row, { backgroundColor: rowBg }]}>
       <Text style={styles.gutter}>
@@ -60,10 +71,10 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
       </Text>
       <Text style={styles.code} numberOfLines={0}>
         {line.type !== "meta" && line.type !== "hdr" ? prefix : ""}
-        {line.segments
-          ? line.segments.map((seg, idx) => (
+        {keyedSegments
+          ? keyedSegments.map(({ seg, key }) => (
               <Text
-                key={idx}
+                key={key}
                 style={
                   seg.kind === "Added"
                     ? styles.wordAdd

@@ -210,7 +210,7 @@ describe("no engine string reaches a panel unbounded", () => {
         return;
       }
       if (Array.isArray(value)) {
-        value.forEach((v, i) => walk(v, `${path}[${i}]`));
+        value.forEach((v, i) => { walk(v, `${path}[${i}]`); });
         return;
       }
       if (value && typeof value === "object") {

@@ -177,7 +177,12 @@ describe("createSuspectsQuery", () => {
 
   it("does not run without a symptom", async () => {
     let called = false;
-    const q = createSuspectsQuery({ fetch: async () => ((called = true), payload([])) });
+    const q = createSuspectsQuery({
+      fetch: async () => {
+        called = true;
+        return payload([]);
+      },
+    });
     await q.run("/r");
     expect(called).toBe(false);
     expect(get(q).answer).toBeNull();

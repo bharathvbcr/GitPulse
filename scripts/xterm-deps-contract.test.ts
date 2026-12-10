@@ -39,7 +39,7 @@ const IMPORTED = /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*)["'](@xterm\/[
  * tell a commented-out `import` from a live one. Strings are tracked so a `//`
  * inside a URL literal does not start a comment; the specifier itself survives.
  */
-export function withoutComments(text: string): string {
+function withoutComments(text: string): string {
   let out = "";
   let i = 0;
   let quote = "";
@@ -69,7 +69,7 @@ export function withoutComments(text: string): string {
   return out;
 }
 
-export function xtermImports(text: string): Set<string> {
+function xtermImports(text: string): Set<string> {
   return new Set([...withoutComments(text).matchAll(IMPORTED)].map((match) => match[1]));
 }
 

@@ -43,8 +43,7 @@ function effectStoreReads(source: string): EffectRead[] {
   for (const block of scriptBlocks(source)) {
     const code = codeOnly(block.inner);
     const effects = /\$effect(?:\.pre)?\s*\(/g;
-    let effect: RegExpExecArray | null;
-    while ((effect = effects.exec(code)) !== null) {
+    for (let effect = effects.exec(code); effect !== null; effect = effects.exec(code)) {
       let end = effect.index + effect[0].length;
       for (let parens = 1; end < code.length && parens > 0; end += 1) {
         if (code[end] === "(") parens += 1;

@@ -150,6 +150,7 @@ const GLOBAL_ACTIONS = ["open", "clone", "settings", "shortcuts", "diagnostics",
 
 /** Menu titles must not turn path control characters into accelerators or extra rows. */
 export function menuText(value: string, max = 240): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const text = value.replace(/[\u0000-\u001f\u007f]/g, " ");
   return Array.from(text).length > max ? Array.from(text).slice(0, max - 1).join("") + "…" : text;
 }
@@ -253,6 +254,7 @@ function cleanField(value: string | null | undefined, maxChars: number): string 
 
 function cleanRequestId(prefix: "term" | "run" | "inbox", rawSuffix: string): string | null {
   if (typeof rawSuffix !== "string") return null;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const suffix = rawSuffix.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
   if (!suffix) return null;
   const id = `${prefix}:${suffix}`;
@@ -573,7 +575,7 @@ export function buildMenuState(
   // `jumpTargetIndex` the jump itself resolves with: ⌘n needs an nth stop and
   // ⌘9 needs any, because it selects the last. `jumpStops` counts stops as the
   // strip draws them (a folded worktree stack is one), never open tabs.
-  REPO_TAB_JUMP_IDS.forEach((id, index) => allow(id, jumpTargetIndex(index + 1, jumpStops) !== null));
+  REPO_TAB_JUMP_IDS.forEach((id, index) => { allow(id, jumpTargetIndex(index + 1, jumpStops) !== null); });
   for (const id of ["copy-repo-path", "reveal-repo", "focus-filter"]) allow(id, hasRepo);
   allow("terminal-dock", hasRepo && !elementHidden("terminal", disabledFeatures));
   allow("copy-branch", loaded && !!repo.currentBranch);

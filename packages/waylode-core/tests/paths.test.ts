@@ -32,9 +32,9 @@ describe("normalizeRepoPath slash handling", () => {
     for (const s of shapes(1_000)) normalizeRepoPath(s);
     const tSmall = Math.max(
       0.05,
-      timeMs(() => shapes(small).forEach((s) => normalizeRepoPath(s))),
+      timeMs(() => shapes(small).forEach((s) => { normalizeRepoPath(s); })),
     );
-    const tLarge = timeMs(() => shapes(large).forEach((s) => normalizeRepoPath(s)));
+    const tLarge = timeMs(() => shapes(large).forEach((s) => { normalizeRepoPath(s); }));
     // 8x the input: linear is ~8x, quadratic is ~64x. Allow generous noise headroom.
     expect(tLarge / tSmall).toBeLessThan(30);
   });

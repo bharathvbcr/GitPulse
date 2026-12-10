@@ -6,6 +6,7 @@ import { lookupGroupColor, type GroupColor, type TabColor } from "./tabColors";
 export const MAX_GROUP_NAME_LENGTH = 40;
 export const MAX_COLLAPSED_GROUPS = 64;
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const CONTROL_CHARS = /[\u0000-\u001F\u007F]/;
 
 /**

@@ -129,6 +129,7 @@ export function frame(index, cols, rows) {
  * @param {string} text
  */
 export function countDsrReplies(text) {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   return (text.match(/\u001b\[\d+;\d+R/g) ?? []).length;
 }
 

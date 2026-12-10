@@ -764,7 +764,9 @@
     const byStatus: Partial<Record<TaskStatus, TaskCard[]>> = {};
     for (const hit of ranking?.cards ?? []) {
       byId.set(hit.card.id, hit);
-      (byStatus[hit.card.status] ??= []).push(hit.card);
+      const bucket = byStatus[hit.card.status] ?? [];
+      bucket.push(hit.card);
+      byStatus[hit.card.status] = bucket;
     }
     return { byId, byStatus };
   });

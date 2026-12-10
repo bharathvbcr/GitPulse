@@ -1380,10 +1380,10 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
     });
     expect(inspectAppBundle({ appPath: frameworkOk, binaries: BINS })).toEqual({ ok: true, invalid: false, violations: [] });
 
-    const escape = makeApp((appDir) => {
+    const escapingApp = makeApp((appDir) => {
       symlinkSync("/etc", path.join(appDir, "Contents", "Resources", "escape"));
     });
-    const escapeResult = inspectAppBundle({ appPath: escape, binaries: BINS });
+    const escapeResult = inspectAppBundle({ appPath: escapingApp, binaries: BINS });
     expect(escapeResult.invalid).toBe(true);
     expect(escapeResult.ok).toBe(false);
     expect(escapeResult.violations[0]).toContain("cannot be opened:");

@@ -231,6 +231,7 @@ describe("projectAgentPlane under arbitrary mixtures", () => {
       const taskGaps = plane.gaps.filter((gap) => gap.label === "Tasks");
       expect(taskGaps.length).toBeLessThanOrEqual(1);
       expect(plane.failed + plane.skipped + plane.read).toBe(plane.requested);
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
       expect(planeHeadline(plane, plane.rows.length)).not.toMatch(/\u0000/);
     }
     expect(rowsSeen).toBeGreaterThan(100);

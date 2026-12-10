@@ -336,8 +336,7 @@ export function matchesInLine(
   matcher.lastIndex = 0;
   let added = 0;
   let guard = line.length + 1;
-  let match: RegExpExecArray | null;
-  while ((match = matcher.exec(line)) !== null) {
+  for (let match = matcher.exec(line); match !== null; match = matcher.exec(line)) {
     const length = match[0].length;
     if (length > 0) {
       out.push({ lineIndex, colStart: match.index, length });

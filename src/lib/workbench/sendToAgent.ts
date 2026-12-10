@@ -56,6 +56,7 @@ export function messageProblem(text: string): string | null {
   const bytes = new TextEncoder().encode(text).length;
   if (bytes > AGENT_MESSAGE_MAX_BYTES) return `This message is ${bytes} bytes; at most ${AGENT_MESSAGE_MAX_BYTES} can be sent. Shorten the note.`;
   // eslint-disable-next-line no-control-regex
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   if (/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u.test(text)) return "A message cannot contain control characters other than line breaks and tabs.";
   return null;
 }

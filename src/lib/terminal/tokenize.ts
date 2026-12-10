@@ -283,8 +283,7 @@ export function buildRunnablePlanSteps(planText: string): RunnablePlanStep[] {
 function extractCodeSpans(text: string): string[] {
   const commands: string[] = [];
   const re = /`([^`\n]+)`/g;
-  let match: RegExpExecArray | null;
-  while ((match = re.exec(text)) !== null) {
+  for (let match = re.exec(text); match !== null; match = re.exec(text)) {
     const candidate = match[1].trim();
     // A span holding spaces-with-nothing-else or prose markers is noise;
     // anything else the model put in backticks on a step line is intended

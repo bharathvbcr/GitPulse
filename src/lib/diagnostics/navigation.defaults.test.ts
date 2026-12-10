@@ -37,9 +37,9 @@ describe("navigation diagnostics against the browser's own globals", () => {
     expect(observe).toHaveBeenCalledWith({ id: "body" }, { childList: true, subtree: true, characterData: true, attributes: true });
     // Two animation frames are asked for in a row: the second only once the first has run.
     expect(frames).toHaveLength(1);
-    frames.splice(0).forEach((run) => run());
+    frames.splice(0).forEach((run) => { run(); });
     expect(frames).toHaveLength(1);
-    frames.splice(0).forEach((run) => run());
+    frames.splice(0).forEach((run) => { run(); });
     notify?.();
     // Settles quietly: nothing slow, so nothing is reported, and the observer is released.
     await vi.advanceTimersByTimeAsync(1_000);
@@ -69,8 +69,8 @@ describe("navigation diagnostics against the browser's own globals", () => {
     const warn = vi.fn();
     const nav = installNavigationDiagnostics({ warn });
     nav.navigate("a", "repository/a");
-    frames.splice(0).forEach((run) => run());
-    frames.splice(0).forEach((run) => run());
+    frames.splice(0).forEach((run) => { run(); });
+    frames.splice(0).forEach((run) => { run(); });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(warn).not.toHaveBeenCalled();
     nav.stop();

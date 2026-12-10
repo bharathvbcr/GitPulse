@@ -1250,16 +1250,16 @@ async function runSmoke(opts) {
     summary.exitCode = exitCode;
     summary.ok = exitCode === 0 && summary.scenarios.length > 0 && summary.scenarios.every((s) => s.ok);
     writeFileSync(path.join(opts.artifactsDir, "summary.json"), JSON.stringify(summary, null, 2));
-    if (!opts.keepTemp) {
-      try {
-        rmSync(workRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
-      } catch (error) {
-        const code = /** @type {NodeJS.ErrnoException} */ (error)?.code;
-        if (process.platform === "win32" && (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")) {
-          console.warn(`Warning: could not fully remove E2E work root ${workRoot} (${code}); continuing.`);
-        } else {
-          throw error;
-        }
+  }
+  if (!opts.keepTemp) {
+    try {
+      rmSync(workRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+    } catch (error) {
+      const code = /** @type {NodeJS.ErrnoException} */ (error)?.code;
+      if (process.platform === "win32" && (code === "EBUSY" || code === "EPERM" || code === "ENOTEMPTY")) {
+        console.warn(`Warning: could not fully remove E2E work root ${workRoot} (${code}); continuing.`);
+      } else {
+        throw error;
       }
     }
   }

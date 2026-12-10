@@ -101,7 +101,7 @@ describe("what the wrapper holds after its calls have settled", () => {
     expect(invoke.retained().retrying).toBe(1);
     pending.at(-1)?.({ ok: true });
     await Promise.all([first, second, third]);
-    pending.forEach((answer) => answer(null));
+    pending.forEach((answer) => { answer(null); });
     await settle();
     expect(invoke.retained()).toEqual(none);
   });

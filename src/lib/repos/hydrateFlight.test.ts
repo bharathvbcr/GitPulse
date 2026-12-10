@@ -107,7 +107,7 @@ describe("createHydrateFlight", () => {
       await gate.promise;
       throw new Error("git declined");
     });
-    const second = flight.run("tab", 0, async () => void (trailing += 1));
+    const second = flight.run("tab", 0, async () => { trailing += 1; });
     gate.resolve();
     await expect(first).resolves.toBeUndefined();
     await second;
@@ -119,13 +119,13 @@ describe("createHydrateFlight", () => {
     const flight = createHydrateFlight({ now: () => now });
     const hung = deferred();
     let started = 0;
-    void flight.run("tab", 0, () => (started += 1, hung.promise));
+    void flight.run("tab", 0, () => { started += 1; return hung.promise; });
     now = HYDRATE_INFLIGHT_MAX_MS - 1;
-    void flight.run("tab", 0, async () => void (started += 10));
+    void flight.run("tab", 0, async () => { started += 10; });
     await flush();
     expect(started).toBe(1);
     now = HYDRATE_INFLIGHT_MAX_MS;
-    await flight.run("tab", 0, async () => void (started += 100));
+    await flight.run("tab", 0, async () => { started += 100; });
     expect(started).toBe(101);
     // The hung run settling late owes nothing further.
     hung.resolve();
@@ -158,7 +158,7 @@ describe("createHydrateFlight", () => {
       runs += 1;
       await gate.promise;
     });
-    const stale = flight.run("tab", 4, async () => void (runs += 10));
+    const stale = flight.run("tab", 4, async () => { runs += 10; });
     gate.resolve();
     await stale;
     expect(runs).toBe(1);
@@ -169,7 +169,7 @@ describe("createHydrateFlight", () => {
     const gate = deferred();
     let trailing = 0;
     void flight.run("tab", 0, () => gate.promise);
-    const owed = flight.run("tab", 0, async () => void (trailing += 1));
+    const owed = flight.run("tab", 0, async () => { trailing += 1; });
     flight.forget("tab");
     gate.resolve();
     await owed;

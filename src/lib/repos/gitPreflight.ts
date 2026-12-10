@@ -55,9 +55,11 @@ export type IdentityScope = "repo" | "global";
 export function identityProblem(name: string, email: string): string | null {
   const n = name.trim();
   const e = email.trim();
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   if (!n || n.length > 256 || /[\u0000-\u001f\u007f]/.test(n)) return "Enter a name of 1 to 256 printable characters.";
   if (/[<>]/.test(n)) return "A name cannot contain < or >.";
   const at = e.lastIndexOf("@");
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   if (e.length > 320 || /[\s<>\u0000-\u001f\u007f]/.test(e) || at <= 0 || at === e.length - 1) {
     return "Enter an email address such as you@example.org.";
   }

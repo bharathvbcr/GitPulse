@@ -16,7 +16,7 @@ const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.ur
 /** How far above an `--ignore` its explanation may sit, in lines. */
 const COMMENT_WINDOW = 14;
 
-export function ignoreProblems(workflow: string, today: Date): string[] {
+function ignoreProblems(workflow: string, today: Date): string[] {
   const problems: string[] = [];
   const lines = workflow.split("\n");
   lines.forEach((line, index) => {

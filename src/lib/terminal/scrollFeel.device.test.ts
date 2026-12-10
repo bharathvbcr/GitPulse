@@ -111,7 +111,7 @@ describe("reduced motion and the setting", () => {
     };
     const samples: WheelSample[] = [];
     const feel = createScrollFeel(terminal, { enabled, onSample: (s) => samples.push(s) });
-    const send = (event: { deltaY: number; deltaMode?: number; wheelDeltaY?: number }, at: number) => listeners.forEach((fn) => fn({ timeStamp: at, ...event } as WheelEvent));
+    const send = (event: { deltaY: number; deltaMode?: number; wheelDeltaY?: number }, at: number) => listeners.forEach((fn) => { fn({ timeStamp: at, ...event } as WheelEvent); });
     return { feel, send, moved, samples, listeners };
   }
 
@@ -158,7 +158,7 @@ describe("the glide follows the device, and the guard follows the glide", () => 
     const moved: number[] = [];
     const buffer = { viewportY: 50, baseY: 50, type: "normal" as const };
     createScrollFeel({ element, options, modes: { mouseTrackingMode: "none" }, buffer: { active: buffer }, scrollLines: (n) => { moved.push(n); buffer.viewportY += n; } });
-    return { writes, moved, send: (event: object, at: number) => listeners.forEach((fn) => fn({ timeStamp: at, ...event } as WheelEvent)), get duration() { return duration; } };
+    return { writes, moved, send: (event: object, at: number) => listeners.forEach((fn) => { fn({ timeStamp: at, ...event } as WheelEvent); }), get duration() { return duration; } };
   }
 
   it("never touches the duration or the view for a trackpad beyond switching the glide off once", () => {

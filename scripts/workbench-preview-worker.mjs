@@ -65,7 +65,7 @@ export async function previewWorker(binary, storeBinary, root, database) {
     if (dead) return;
     buffer = Buffer.concat([buffer, chunk]);
     if (buffer.length > 2 * 1024 * 1024 + 4096) { fail("Preview host response exceeded its bound"); child.kill("SIGTERM"); return; }
-    for (let end; (end = buffer.indexOf(10)) >= 0;) {
+    for (let end = buffer.indexOf(10); end >= 0; end = buffer.indexOf(10)) {
       const line = buffer.subarray(0, end).toString("utf8"); buffer = buffer.subarray(end + 1);
       if (!line.trim()) continue;
       try {

@@ -99,8 +99,7 @@ describe("app.css mirrors every reduced-motion rule onto the attribute", () => {
     // Strip comments so a selector mentioned in prose is not collected.
     const clean = block.replace(/\/\*[\s\S]*?\*\//g, "");
     const rule = /([^{}]+)\{[^{}]*\}/g;
-    let match: RegExpExecArray | null;
-    while ((match = rule.exec(clean)) !== null) {
+    for (let match = rule.exec(clean); match !== null; match = rule.exec(clean)) {
       found.push(match[1].trim().replace(/\s+/g, " "));
     }
     return found;

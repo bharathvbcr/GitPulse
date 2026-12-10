@@ -47,7 +47,7 @@ function inlineHandlers(source: string): { body: string; offset: number }[] {
 
 const CLOSE = /\b(?:close|dismiss|hide|reset)\w*\s*\([^)]*\)\s*;|\b\w+\s*=\s*null\s*;/;
 
-export function closeThenRead(source: string): string[] {
+function closeThenRead(source: string): string[] {
   const consts = [...source.matchAll(/\{@const\s+(\w+)\s*=/g)].map((m) => m[1]);
   if (!consts.length) return [];
   const offenders: string[] = [];

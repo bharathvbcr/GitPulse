@@ -380,7 +380,10 @@ describe("resolveOverflowHint with insets", () => {
 
   it("never shows an edge whose hidden extent is within its inset (randomized)", () => {
     let seed = 7;
-    const rand = () => ((seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648) / 2_147_483_648);
+    const rand = () => {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
+    return seed / 2_147_483_648;
+  };
     for (let i = 0; i < 5_000; i += 1) {
       const view = rand() * 800;
       const size = view + rand() * 400;
@@ -553,7 +556,7 @@ describe("observeOverflow", () => {
       flushFrames: () => {
         const due = [...frames.values()];
         frames.clear();
-        due.forEach((cb) => cb(0));
+        due.forEach((cb) => { cb(0); });
       },
       moConnected: () => moConnected,
     };
@@ -738,7 +741,7 @@ describe("observeCueYield", () => {
       flushFrames: () => {
         const due = [...frames.values()];
         frames.clear();
-        due.forEach((cb) => cb(0));
+        due.forEach((cb) => { cb(0); });
       },
       pendingFrames: () => frames.size,
       fadeFilter: () => fadeFilter,

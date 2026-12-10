@@ -38,7 +38,7 @@ describe("workbench change hub", () => {
     expect(h.log.listens).toBe(1);
     h.emit({ sequence: 7 });
     for (const s of surfaces) expect(s.changes).toEqual([{ sequence: 7, source: "local" }]);
-    stops.forEach((stop) => stop());
+    stops.forEach((stop) => { stop(); });
     await settle();
     expect(h.log.unlistens).toBe(1);
     expect(h.listening()).toBe(false);

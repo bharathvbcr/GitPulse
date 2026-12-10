@@ -45,7 +45,7 @@ function harness(
     await settle();
     const wake = release;
     release = [];
-    wake.forEach((resolve) => resolve());
+    wake.forEach((resolve) => { resolve(); });
     await settle();
   };
   return { invoke, raw, calls, delays, tick, settle, sleeping: () => release.length };
@@ -58,7 +58,8 @@ describe("withDeferralRetry reads the kind, never the message", () => {
   function rejectsOnce(payload: unknown) {
     let answers = 0;
     const raw = vi.fn(async (): Promise<string> => {
-      if ((answers += 1) === 1) throw payload;
+      answers += 1;
+      if (answers === 1) throw payload;
       return "answer";
     });
     return { raw, invoke: withDeferralRetry(raw as never, instant) };
@@ -381,7 +382,7 @@ describe("invoke wait bound (ft-3b404cb4)", () => {
       const long = invoke<string>("cmd_long_job", { a: 1 });
       const optedOut = invoke<string>("cmd_github_context", { repoPath: "/r" }, { deadlineMs: Infinity });
       await vi.advanceTimersByTimeAsync(60 * 60_000);
-      answers.forEach((answer) => answer("done"));
+      answers.forEach((answer) => { answer("done"); });
       await expect(long).resolves.toBe("done");
       await expect(optedOut).resolves.toBe("done");
     } finally {

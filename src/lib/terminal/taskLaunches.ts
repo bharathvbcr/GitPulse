@@ -171,7 +171,10 @@ export function releaseTaskTerminal(holder: symbol, request?: TaskTerminalReques
   holds.update((map) => {
     let next: Map<string, symbol> | null = null;
     for (const [held, by] of map) {
-      if (by === holder && (key === null || held === key)) (next ??= new Map(map)).delete(held);
+      if (by === holder && (key === null || held === key)) {
+        if (!next) next = new Map(map);
+        next.delete(held);
+      }
     }
     return next ?? map;
   });
@@ -180,7 +183,12 @@ export function releaseTaskTerminal(holder: symbol, request?: TaskTerminalReques
 function forgetHolds(keep: (key: string) => boolean): void {
   holds.update((map) => {
     let next: Map<string, symbol> | null = null;
-    for (const key of map.keys()) if (!keep(key)) (next ??= new Map(map)).delete(key);
+    for (const key of map.keys()) {
+      if (!keep(key)) {
+        if (!next) next = new Map(map);
+        next.delete(key);
+      }
+    }
     return next ?? map;
   });
 }
@@ -237,7 +245,10 @@ export function pruneTaskTerminals(runs: readonly { id: string; state: string; e
     let next: Map<string, AttemptNotice> | null = null;
     for (const runId of dead) {
       const notice = map.get(runId);
-      if (notice && notice.tone !== "error") (next ??= new Map(map)).delete(runId);
+      if (notice && notice.tone !== "error") {
+        if (!next) next = new Map(map);
+        next.delete(runId);
+      }
     }
     return next ?? map;
   });

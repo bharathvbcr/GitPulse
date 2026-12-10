@@ -42,7 +42,10 @@ function world(ids: string[], over: Partial<WaveDeps> = {}) {
     persist: async (record) => { persisted.push(structuredClone(record)); },
     now: () => 1_000,
     sleep: async () => { await tick(); },
-    id: () => `id${(seq += 1)}`,
+    id: () => {
+      seq += 1;
+      return `id${seq}`;
+    },
     pollMs: 1,
     verifyLimit: 2,
     ...over,

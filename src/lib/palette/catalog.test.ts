@@ -335,7 +335,7 @@ describe("command catalog and context", () => {
     expect(permissionsCmd?.closeBefore).toBe(true);
     await permissionsCmd?.action();
     expect(dispatchEvent.mock.lastCall?.[0].type).toBe("waylode:open-settings");
-    expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent).detail).toEqual({
+    expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent | undefined)?.detail).toEqual({
       section: "permissions",
     });
     await helpCommands(() => {}).find(command => command.id === "help_shortcuts")?.action();

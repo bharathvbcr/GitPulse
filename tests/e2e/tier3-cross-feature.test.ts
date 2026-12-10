@@ -106,7 +106,7 @@ describe("Tier 3: Cross-Feature Combinations (Pairwise Coverage)", () => {
     expect(coordinator.activeCount()).toBe(3);
 
     // Clean up
-    repos.forEach((repo) => coordinator.release(repo));
+    repos.forEach((repo) => { coordinator.release(repo); });
     expect(coordinator.activeCount()).toBe(0);
   });
 

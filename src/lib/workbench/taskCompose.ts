@@ -367,7 +367,7 @@ export function extractSubtasksFromContent(
         continue;
       }
     }
-    const tail = item?.raw.at(-1)!.trim() ?? "";
+    const tail = item?.raw.at(-1)?.trim() ?? "";
     if (item && kind === null && !isListLine(trimmed) && !/[.!?]$/.test(tail) && carriesOn(tail, trimmed)) {
       // Hard-wrapped at the margin, as mail and terminals paste a long item.
       // An item that ended its sentence takes nothing more: merging the next
@@ -496,6 +496,7 @@ const WEAK_TITLE_CLAUSE = /^(?:\d+|[A-Za-z]{1,4}|[A-Za-z](?:\.[A-Za-z])+)$/;
  * joiner, and the bidi embeddings and isolates that can make a title read
  * differently from the text it holds.
  */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const INVISIBLE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u0085\u200B-\u200D\uFEFF\u2060\u202A-\u202E\u2066-\u2069]/g;
 /** Unicode's line and paragraph separators, which `\n` splitting would miss. */
 const LINE_SEPARATORS = /\u2028|\u2029/g;
@@ -787,6 +788,7 @@ export function formatDraftAgentCopy(draft: DraftAgentCopy): string | null {
 
 export function wrapSavedBriefForAgent(markdown: unknown): string | null {
   if (typeof markdown !== "string") return null;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const body = markdown.replace(/\u0000/g, "").trim();
   if (!body || body.length > 2 * 1024 * 1024) return null;
   // The saved brief already opens with the agent guidance; adding it again

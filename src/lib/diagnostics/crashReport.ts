@@ -109,8 +109,10 @@ export const URL_TRUNCATION_NOTE =
  */
 const FORMAT_CHARS = /\p{Cf}/u;
 // eslint-disable-next-line no-control-regex -- the point is to remove them
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const BODY_CONTROLS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/;
 // eslint-disable-next-line no-control-regex -- the point is to remove them
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const TITLE_CONTROLS = /[\u0000-\u001F\u007F-\u009F]/;
 const globally = (pattern: RegExp): RegExp => new RegExp(pattern.source, pattern.flags + "g");
 const LONE_SURROGATES = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;

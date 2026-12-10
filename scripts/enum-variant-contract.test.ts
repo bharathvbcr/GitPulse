@@ -512,7 +512,7 @@ function typeAliasLiterals(source: string, name: string, tag?: string): Set<stri
     if (++visited > 10_000) throw new Error(`${name}: union expansion exceeds the 10000-node budget`);
     if (depth > 64) throw new Error(`${name}: union expansion exceeds depth 64`);
     if (isUnionTypeNode(node)) {
-      node.types.forEach((child) => visit(child, tagField, depth + 1));
+      node.types.forEach((child) => { visit(child, tagField, depth + 1); });
     } else if (isParenthesizedTypeNode(node)) {
       visit(node.type, tagField, depth + 1);
     } else if (
@@ -524,7 +524,7 @@ function typeAliasLiterals(source: string, name: string, tag?: string): Set<stri
     ) {
       const tuple = tuples.get(node.objectType.type.exprName.text);
       if (!tuple) throw new Error(`${name}: no const string tuple named ${node.objectType.type.exprName.text}`);
-      tuple.forEach((value) => literals.add(value));
+      tuple.forEach((value) => { literals.add(value); });
     } else if (isLiteralTypeNode(node) && isStringLiteral(node.literal)) {
       literals.add(node.literal.text);
     } else if (isTypeReferenceNode(node) && isIdentifier(node.typeName) && !node.typeArguments?.length) {

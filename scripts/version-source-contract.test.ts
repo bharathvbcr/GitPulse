@@ -64,7 +64,7 @@ function sourceFiles(dir: string): string[] {
  * "1.2.3-rc.1" — three different versions that are not this one, and flagging
  * them would train people to ignore this test.
  */
-export function versionLiteralMatcher(version: string): RegExp {
+function versionLiteralMatcher(version: string): RegExp {
   const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(String.raw`(?<![\w.])v?${escaped}(?![\w.-])`);
 }
@@ -87,7 +87,7 @@ export function versionLiteralMatcher(version: string): RegExp {
  * containing `//` (`/\/\//`), which ends the line early — a false strip, so at
  * worst a missed offender on a line that also holds a regex, never a false one.
  */
-export function stripComments(source: string, style: "c" | "hash"): string[] {
+function stripComments(source: string, style: "c" | "hash"): string[] {
   const out: string[] = [];
   let inBlock = false;
   for (const line of source.split(/\r?\n/)) {
@@ -135,7 +135,7 @@ export function stripComments(source: string, style: "c" | "hash"): string[] {
 }
 
 /** `#` marks a comment in YAML; every other scanned extension is C-family. */
-export function commentStyle(relPath: string): "c" | "hash" {
+function commentStyle(relPath: string): "c" | "hash" {
   return /\.ya?ml$/.test(relPath) ? "hash" : "c";
 }
 

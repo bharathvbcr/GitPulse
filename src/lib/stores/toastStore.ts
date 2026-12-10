@@ -139,7 +139,7 @@ function createToastStore() {
   }
 
   function clear() {
-    timers.forEach((t) => clearTimeout(t));
+    timers.forEach((t) => { clearTimeout(t); });
     timers.clear();
     paused.clear();
     set([]);

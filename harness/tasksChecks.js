@@ -286,7 +286,6 @@ mockIPC(async (cmd, args) => {
     }
     case "enhancements.wake": case "enhancements.worker": return JSON.stringify({ok:true, state:"disabled", reason:"", task_id:"", proposal_id:"", next_check_at:0});
     case "attention.list": return JSON.stringify(page(attentionRows));
-    case "runs.list": return JSON.stringify(page([]));
     // What Manvi's verification says about a card, as the host reads it from the
     // store. `verdicts` holds the cards that have one; every other card is "none".
     case "verifications.board": {
@@ -786,7 +785,7 @@ if (params.has("check")) {
             parkedAnswers = listHold.parked.length;
             cueInFlight = heldCue();
             listHold.left = 0;
-            listHold.parked.splice(0).forEach(release => release());
+            listHold.parked.splice(0).forEach(release => { release(); });
             await wait(() => heldCue() === "false", readBudget).catch(() => {});
           }
         }
@@ -834,7 +833,7 @@ if (params.has("check")) {
         await moveThroughMenu("task-2", "Ready");
         await settle(1200);
         const landing = churn();
-        listHold.parked.splice(0).forEach(release => release());
+        listHold.parked.splice(0).forEach(release => { release(); });
         await settle(1500);
         const late = landing.stop();
         check("a quiet read was held while the move was made (" + heldReads + " answers)", heldReads >= 1);
@@ -854,7 +853,7 @@ if (params.has("check")) {
         await moveThroughMenu("task-2", "Ready");
         await settle(800);
         const pageLanding = churn();
-        heldPages.splice(0).forEach(release => release()); holdPages = false;
+        heldPages.splice(0).forEach(release => { release(); }); holdPages = false;
         await settle(1500);
         const pageLate = pageLanding.stop();
         check("the moved card shows once, in its new column, after the older page lands (" + copies("task-2") + " copies)", inColumn("task-2", "ready") && !inColumn("task-2", "review") && copies("task-2") === 1 && addedOf(pageLate, '[data-task-column="review"] [data-card-id="task-2"]') === 0);
@@ -878,7 +877,7 @@ if (params.has("check")) {
         during?.click(); await settle(200);
         check("Load more stays enabled while the board re-reads after a write, and is not run until it has", enabled && cursorReads === readsBefore);
         check("and once pressed it is disabled, so a second click cannot replace the first (" + (pressed()?.disabled ? "disabled" : "enabled") + ")", pressed()?.disabled === true);
-        listHold.parked.splice(0).forEach(release => release());
+        listHold.parked.splice(0).forEach(release => { release(); });
         await settle(2500);
         check("and a click made then is not dropped: the page is read once the re-read is over (" + (cursorReads - readsBefore) + " page reads, a failing fill makes one)", cursorReads - readsBefore >= 2);
         failFill = 0;
@@ -924,7 +923,7 @@ if (params.has("check")) {
         root.querySelector('[data-task-paging="ready"] button[aria-label="Load all Ready tasks"]').click(); await settle(300);
         const refreshable = !refresh().disabled;
         refresh().click(); await settle(300);
-        heldPages.splice(0).forEach(release => release()); holdPages = false;
+        heldPages.splice(0).forEach(release => { release(); }); holdPages = false;
         await settle(3000);
         const readyIds = [...root.querySelectorAll('[data-task-column="ready"] [data-task-card]')].map(el => el.dataset.cardId);
         const readyNow = tasks.filter(task => task.status === "ready").length;
@@ -940,7 +939,7 @@ if (params.has("check")) {
         await wait(() => listHold.parked.length >= 1);
         const refreshableThen = !refresh().disabled;
         refresh().click(); await settle(800);
-        listHold.parked.splice(0).forEach(release => release()); listHold.left = 0;
+        listHold.parked.splice(0).forEach(release => { release(); }); listHold.left = 0;
         await settle(2000);
         check("Refresh pressed during a re-read after a write shows the moved card once, in its new column, and ends idle (" + copies("task-2") + " copies)",
           refreshableThen && inColumn("task-2", "ready") && !inColumn("task-2", "review") && copies("task-2") === 1 && !refresh().disabled);
@@ -953,7 +952,7 @@ if (params.has("check")) {
         navRow("repo-1").querySelector("button").click();
         await nap(60);
         const scoped = churn();
-        listHold.parked.splice(0).forEach(release => release());
+        listHold.parked.splice(0).forEach(release => { release(); });
         await emit("workbench-changed", { sequence: null, source: "external" });
         await wait(() => card("task-3") && !card("task-1"));
         await settle(1200);
@@ -963,7 +962,7 @@ if (params.has("check")) {
       } catch (error) { check("the flicker checks ran to the end (" + error.message + " at " + flickerStep + ")", false); }
       finally {
         busyFault.failing = false; busyFault.methods = new Set(); failFill = 0; holdPages = false; listHold.left = 0; dropPaged();
-        listHold.parked.splice(0).forEach(release => release()); heldPages.splice(0).forEach(release => release());
+        listHold.parked.splice(0).forEach(release => { release(); }); heldPages.splice(0).forEach(release => { release(); });
         verdicts.delete("task-1"); parentOf.delete("task-10"); interfaceStore.showAllTaskColumns();
       }
     }
@@ -1545,7 +1544,7 @@ if (params.has("check")) {
     // its most selective word; only the full-text read carries "older".
     holdSearch = true; await change(search, "older"); await wait(() => heldSearch.length === 1);
     await change(search, "Ready task 01"); await wait(() => card("task-10"));
-    heldSearch.forEach(release => release()); holdSearch = false; heldSearch = []; await settle();
+    heldSearch.forEach(release => { release(); }); holdSearch = false; heldSearch = []; await settle();
     check("late search responses cannot replace newer results", Boolean(card("task-10")) && root.querySelectorAll('[data-task-card]').length === 1);
     failList = true; await change(search, "offline"); await settle(400);
     check("failed loads remain distinct from an empty task list", root.textContent.includes("Fixture task storage offline") && root.textContent.includes("Tasks unavailable") && !root.textContent.includes("No tasks match"));
@@ -2237,7 +2236,7 @@ if (params.has("check")) {
     await settle(150);
     await change(editor().querySelector(".notes-label textarea"),"A recoverable task");
     check("choosing a task model recovers drafting without reopening the editor", !button("Draft with Manvi").matches(":disabled"));
-    editor().querySelectorAll(".field-picks button").forEach(el=>el.click()); await settle();
+    editor().querySelectorAll(".field-picks button").forEach(el=> { el.click(); }); await settle();
     const emptySelectionWrites=enhancementWrites.length;
     editor().querySelector(".notes-label textarea").dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",ctrlKey:true,bubbles:true})); await settle();
     // Unticking every field is a choice, not a missing model: the shortcut
@@ -3612,7 +3611,7 @@ if (params.has("check")) {
       const pagedRows = () => [...root.querySelectorAll("[data-task-list] [data-task-card]")].filter(el => el.textContent.includes("Paged review")).length;
       check("while the rest of a column loads, the list says how much is loaded and that the rest is coming",
         /^Review: 30 of \d+/.test(paging().querySelector(".paging-count").textContent.trim()) && paging().textContent.includes("Loading the rest") && !button("Load more Review tasks") && pagedRows() < 35);
-      heldFill.forEach(release => release()); heldFill = []; holdFill = false;
+      heldFill.forEach(release => { release(); }); heldFill = []; holdFill = false;
       await wait(() => pagedRows() === 35);
       check("the list layout reaches every task in the column without a click", pagedRows() === 35 && !paging() && !button("Load more Review tasks"));
       // Where the automatic read cannot go on (here a page fails), the column
@@ -3651,7 +3650,7 @@ if (params.has("check")) {
       tasks = tasks.filter(task => !task.title.startsWith("Paged backlog"));
       await refreshBoard(); await settle(200);
     } catch (error) { check(`the paging checks ran to the end (${error.message} at ${guardStep})`, false); }
-    finally { failFill = 0; holdFill = false; heldFill.splice(0).forEach(release => release()); }
+    finally { failFill = 0; holdFill = false; heldFill.splice(0).forEach(release => { release(); }); }
 
     // ---- ft-1259cd60 / ft-608b881a: what a refresh keeps, where a move lands, one event once -----
     try {
@@ -3763,7 +3762,7 @@ if (params.has("check")) {
       const deferred = refreshes();
       await emit("workbench-changed", { sequence: 199 });
       await wait(() => refreshes() > deferred && heldFill.length > 1);
-      heldFill.forEach(release => release()); heldFill = []; holdFill = false;
+      heldFill.forEach(release => { release(); }); heldFill = []; holdFill = false;
       await wait(() => coverage().includes("in all"));
       check(`a background refresh during the automatic read neither loses nor repeats a task, and leaves nothing loading (${coverage()})`,
         bulkCards() === 450 && new Set([...root.querySelectorAll("[data-task-card]")].map(el => el.dataset.cardId)).size === root.querySelectorAll("[data-task-card]").length
@@ -3798,9 +3797,9 @@ if (params.has("check")) {
       holdPages = true;
       button("Load more tasks").click();
       await wait(() => heldPages.length > 0);
-      heldCatalog.splice(0).forEach(release => release()); holdCatalog = false; await settle(200);
+      heldCatalog.splice(0).forEach(release => { release(); }); holdCatalog = false; await settle(200);
       const gaveWay = refreshes();
-      heldPages.splice(0).forEach(release => release()); holdPages = false; await settle(400);
+      heldPages.splice(0).forEach(release => { release(); }); holdPages = false; await settle(400);
       check(`a Load more clicked while a background refresh starts still lands, and the board is not left loading (${coverage()})`,
         /in 400 of \d+ tasks/.test(coverage()) && Boolean(button("Load all tasks")) && !button("Load all tasks").disabled);
       await wait(() => refreshes() > gaveWay);
@@ -3830,8 +3829,8 @@ if (params.has("check")) {
       root.querySelector('button[aria-label="Refresh"]').click(); await settle(300);
     } catch (error) { check(`the load-all checks ran to the end (${error.message} at ${guardStep})`, false); }
     finally {
-      holdFill = false; heldFill.splice(0).forEach(release => release()); failFill = 0;
-      holdCatalog = false; heldCatalog.splice(0).forEach(release => release()); holdPages = false; heldPages.splice(0).forEach(release => release());
+      holdFill = false; heldFill.splice(0).forEach(release => { release(); }); failFill = 0;
+      holdCatalog = false; heldCatalog.splice(0).forEach(release => { release(); }); holdPages = false; heldPages.splice(0).forEach(release => { release(); });
     }
 
     // ---- Work-in-progress limits, lanes and saved views, per board --------
@@ -4508,7 +4507,8 @@ if (params.has("check")) {
         const row = () => panel()?.querySelector('[data-testid="task-organize-change"]');
         const idle = () => panel()?.getAttribute("aria-busy") === "false";
         const subject = () => tasks.find(task => task.id === "task-3");
-        const snapshot = organizeSnapshot = structuredClone(subject());
+        organizeSnapshot = structuredClone(subject());
+    const snapshot = organizeSnapshot;
         const labels = ["Urgent", "High", "Normal", "Low"];
         if (subject().priority === 0) subject().priority = 2;
         const fromLabel = labels[subject().priority] ?? "Normal";

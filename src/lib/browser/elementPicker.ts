@@ -523,6 +523,7 @@ export async function annotateSnapshotWithPicksBase64(
 
 function sanitizeInline(raw: string, maxChars: number): string {
   return raw
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
@@ -694,6 +695,7 @@ export function formatRichElementPrompt(
 ): string {
   if (picks.length === 0) return "";
 
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim() : "";
   const cleanNote = sanitizeInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
   const includeStyles = Boolean(options?.includeStyles);
@@ -709,6 +711,7 @@ export function formatRichElementPrompt(
     !picks[0].in_iframe
   ) {
     return formatPickedElementReference(cleanPath, picks[0])
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
       .replace(/[\r\n\x00-\x1f\x7f]+/g, " ")
       .replace(/ +$/g, " ");
   }
@@ -745,6 +748,7 @@ export function formatRichElementPrompt(
 
   const notePart = cleanNote ? ` Note: ${cleanNote}` : "";
   const raw = `${formattedPath}[${urlPart}${items.join(" | ")}]${notePart}`;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const singleLine = raw.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").replace(/ {2,}/g, " ").trim();
   return singleLine ? `${singleLine} ` : "";
 }

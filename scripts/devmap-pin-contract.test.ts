@@ -21,7 +21,7 @@ function jobText(ci: string, id: string): string {
   return new RegExp(`\\n  ${id}:\\n([\\s\\S]*?)(?=\\n  [a-z][a-z-]*:\\n|$)`).exec(ci)?.[1] ?? "";
 }
 
-export function devmapPinProblems(ci: string): string[] {
+function devmapPinProblems(ci: string): string[] {
   const problems: string[] = [];
 
   const pins = [...ci.matchAll(/^ {2}DEVMAP_REV: (\S+)\s*$/gm)].map((m) => m[1]);
@@ -61,12 +61,12 @@ export function devmapPinProblems(ci: string): string[] {
 }
 
 /** The workflow's one `DEVMAP_REV`, or undefined. */
-export function devmapPin(workflow: string): string | undefined {
+function devmapPin(workflow: string): string | undefined {
   return /^ {2}DEVMAP_REV: (\S+)\s*$/m.exec(workflow)?.[1];
 }
 
 /** The instrumented lib suite drives the CLI too, so devmap must be installed before it runs. */
-export function coverageOrderProblems(coverage: string): string[] {
+function coverageOrderProblems(coverage: string): string[] {
   // The step, not the words: a comment near the top already mentions `cargo llvm-cov`.
   const install = coverage.indexOf("name: Install devmap");
   const suite = coverage.indexOf("name: Generate Rust Coverage");

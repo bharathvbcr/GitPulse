@@ -209,6 +209,7 @@ describe("parseAttention", () => {
   it("strips control characters and bounds what the program said", () => {
     const parsed = parseAttention({ session: "t", channel: "osc9", detail: `\x1b[31m${"z".repeat(5000)}\x07` }, 1);
     expect(parsed?.attention?.detail?.length).toBeLessThanOrEqual(240);
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     expect(parsed?.attention?.detail).not.toMatch(/[\x00-\x1f]/);
     expect(parseAttention({ session: "t", channel: "osc9", detail: "   " }, 1)?.attention?.detail).toBeNull();
   });

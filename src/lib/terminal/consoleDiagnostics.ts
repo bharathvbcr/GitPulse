@@ -41,7 +41,9 @@ export interface ConsoleExecutionLike {
   error?: string;
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const ANSI_CSI = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const ANSI_OSC = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
 const URL_PATTERN = /\b[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s)"'<>]+/g;
 const NODE_INTERNAL_PATTERN = /\bnode:[^\s)"'<>]+/g;
@@ -107,26 +109,25 @@ export function extractFileReferences(output: string, limit = 8): ConsoleFileRef
 
     // Python traceback: File "path", line 42
     const pyRe = /File\s+"([^"]+)",\s+line\s+(\d+)/g;
-    let m: RegExpExecArray | null;
-    while ((m = pyRe.exec(line)) !== null) {
+    for (let m = pyRe.exec(line); m !== null; m = pyRe.exec(line)) {
       pushRef(m[1], m[2]);
     }
 
     // Rust diagnostic pointer: --> path:line:col
     const arrowRe = /-->\s*([A-Za-z0-9_@.+\\/-]+):(\d+)(?::\d+)?/g;
-    while ((m = arrowRe.exec(line)) !== null) {
+    for (let m = arrowRe.exec(line); m !== null; m = arrowRe.exec(line)) {
       pushRef(m[1], m[2]);
     }
 
     // TypeScript / MSBuild: path(line,col) or path(line)
     const parenRe = /(?:^|[\s(>])([A-Za-z0-9_@.+\\/-]+)\((\d+)(?:,\d+)?\)/g;
-    while ((m = parenRe.exec(line)) !== null) {
+    for (let m = parenRe.exec(line); m !== null; m = parenRe.exec(line)) {
       pushRef(m[1], m[2]);
     }
 
     // General path:line(:col)?
     const colonRe = /(?:^|[\s(\["'])([A-Za-z0-9_@.+\\/-]+):(\d+)(?::\d+)?(?=$|[\s:)\],"'])/g;
-    while ((m = colonRe.exec(line)) !== null) {
+    for (let m = colonRe.exec(line); m !== null; m = colonRe.exec(line)) {
       pushRef(m[1], m[2]);
     }
   }

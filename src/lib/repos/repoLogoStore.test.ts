@@ -346,7 +346,7 @@ describe("browsing a repository's images", () => {
     h.store.request(target);
     await flush();
     expect(get(h.store)[target.key]).toMatchObject({ status: "ready", path: "logo.png" });
-    stall.forEach((release) => release());
+    stall.forEach((release) => { release(); });
   });
 
   it("bounds the thumbnails it holds by size and lets a closed browser release them", async () => {

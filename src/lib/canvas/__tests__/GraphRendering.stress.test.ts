@@ -15,7 +15,9 @@ function countingContext(): {
   counts: Record<string, number>;
 } {
   const counts: Record<string, number> = {};
-  const tally = (op: string) => () => void (counts[op] = (counts[op] ?? 0) + 1);
+  const tally = (op: string) => () => {
+    counts[op] = (counts[op] ?? 0) + 1;
+  };
   const ctx = {
     save: vi.fn(),
     restore: vi.fn(),

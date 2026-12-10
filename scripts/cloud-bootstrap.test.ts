@@ -18,7 +18,7 @@ const root = path.resolve(__dirname, "..");
 const hook = path.join(root, "scripts/cloud/session-start.sh");
 const setup = path.join(root, "scripts/cloud/setup.sh");
 const tmps: string[] = [];
-afterAll(() => tmps.forEach((d) => rmSync(d, { recursive: true, force: true })));
+afterAll(() => tmps.forEach((d) => { rmSync(d, { recursive: true, force: true }); }));
 
 function sandbox() {
   const dir = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-"));
@@ -210,7 +210,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     const base = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-farm-"));
     tmps.push(base);
     const [a, b, out] = ["a", "b", "out"].map((d) => path.join(base, d));
-    [a, b, out].forEach((d) => mkdirSync(d));
+    [a, b, out].forEach((d) => { mkdirSync(d); });
     for (const dir of [a, b]) {
       symlinkSync(path.join(base, "nowhere"), path.join(dir, "dangling"));
       writeFileSync(path.join(dir, "tool"), "");

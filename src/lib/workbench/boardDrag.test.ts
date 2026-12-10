@@ -144,7 +144,10 @@ describe("cardFace", () => {
 
   it("puts the pointer inside the preview for any press and any pointer position", () => {
     let seed = 7;
-    const rand = () => ((seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31) / 2 ** 31);
+    const rand = () => {
+      seed = (seed * 1_103_515_245 + 12_345) % 2 ** 31;
+      return seed / 2 ** 31;
+    };
     for (let i = 0; i < 5_000; i++) {
       const box = { left: rand() * 2_000 - 500, top: rand() * 2_000 - 500, width: rand() * 600, height: rand() * 300 };
       const grab = grabPoint({ x: box.left + rand() * box.width, y: box.top + rand() * box.height }, box);

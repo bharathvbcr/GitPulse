@@ -538,7 +538,9 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
     expect(cfg.updates.codeSigningCertificate).toBe("./certificates/code-signing-certificate.pem");
     expect(cfg.updates.codeSigningMetadata.alg).toBe("rsa-v1_5-sha256");
     expect(
-      (cfg.ios?.entitlements as Record<string, unknown>)["com.apple.security.application-groups"],
+      (cfg.ios?.entitlements as Record<string, unknown> | undefined)?.[
+        "com.apple.security.application-groups"
+      ],
     ).toContain(WAYLODE_IOS_APP_GROUP);
     expect(cfg.android?.permissions).not.toContain("android.permission.USE_FULL_SCREEN_INTENT");
   });

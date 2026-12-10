@@ -609,10 +609,16 @@ export function buildBlameTimeline(
     allCommits.add(line.commit_id);
     allAuthors.add(authorKey(line));
     let commits = commitsByBucket.get(key);
-    if (!commits) commitsByBucket.set(key, (commits = new Set()));
+    if (!commits) {
+      commits = new Set();
+      commitsByBucket.set(key, commits);
+    }
     commits.add(line.commit_id);
     let authors = authorsByBucket.get(key);
-    if (!authors) authorsByBucket.set(key, (authors = new Set()));
+    if (!authors) {
+      authors = new Set();
+      authorsByBucket.set(key, authors);
+    }
     authors.add(authorKey(line));
   }
 

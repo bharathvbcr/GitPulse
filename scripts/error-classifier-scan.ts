@@ -149,7 +149,7 @@ export function classifierMatches(file: string, source: string): ClassifierMatch
     if (isCatchClause(node) && node.variableDeclaration) {
       const names: string[] = [];
       bindingNames(node.variableDeclaration.name, names);
-      names.forEach((name) => tainted.add(name));
+      names.forEach((name) => { tainted.add(name); });
     }
     forEachChild(node, seed);
   };

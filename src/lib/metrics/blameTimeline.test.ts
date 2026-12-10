@@ -44,7 +44,11 @@ function line(overrides: Partial<BlameLine> = {}): BlameLine {
 
 /** `count` lines sharing one commit and date. */
 function block(count: number, overrides: Partial<BlameLine> = {}): BlameLine[] {
-  const commit = overrides.commit_id ?? `${(nextOid += 1)}`.padStart(40, "b");
+  let commit = overrides.commit_id;
+  if (commit === undefined) {
+    nextOid += 1;
+    commit = `${nextOid}`.padStart(40, "b");
+  }
   return Array.from({ length: count }, () => line({ ...overrides, commit_id: commit }));
 }
 

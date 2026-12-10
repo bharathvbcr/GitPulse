@@ -1103,7 +1103,7 @@ export function orderGroupsByTabOrder(
 ): SplitGroup[] {
   if (groups.length <= 1) return groups as SplitGroup[];
   const indexById = new Map<string, number>();
-  tabs.forEach((tab, index) => indexById.set(tab.id, index));
+  tabs.forEach((tab, index) => { indexById.set(tab.id, index); });
   const earliestFor = (group: SplitGroup): number => {
     let min = Number.POSITIVE_INFINITY;
     for (const id of leafPaneIds(group.tree)) {

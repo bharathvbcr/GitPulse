@@ -119,7 +119,9 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
     const publishActivity = () => {
       const activity: Record<string, string[]> = {};
       for (const entry of mutations.values()) {
-        (activity[entry.path] ??= []).push(entry.kind);
+        const list = activity[entry.path] ?? [];
+    list.push(entry.kind);
+    activity[entry.path] = list;
       }
       mutationActivity.set(activity);
     };

@@ -321,6 +321,7 @@ describe("formatRichElementPrompt", () => {
       includeAncestors: true,
     });
 
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
     expect(out.endsWith(" ")).toBe(true);
     expect(out).toContain("#1 <button#save .btn> 120x36");
@@ -345,6 +346,7 @@ describe("formatRichElementPrompt", () => {
     });
 
     const out = formatRichElementPrompt("/tmp/crop.png", [shadowIframePick]);
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
     expect(out.endsWith(" ")).toBe(true);
     expect(out).toContain("shadow=widget-host >> inner-card");

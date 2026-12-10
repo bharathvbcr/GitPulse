@@ -38,3 +38,17 @@ author=$(git var GIT_AUTHOR_IDENT)
 committer=$(git var GIT_COMMITTER_IDENT)
 refuse_if_fixture author "$author"
 refuse_if_fixture committer "$committer"
+
+repo_root=$(git rev-parse --show-toplevel)
+if [[ -f "$repo_root/biome.json" ]]; then
+  if [[ -x "$repo_root/node_modules/.bin/biome" ]]; then
+    biome_bin="$repo_root/node_modules/.bin/biome"
+  elif command -v biome >/dev/null 2>&1; then
+    biome_bin="biome"
+  else
+    echo "pre-commit: biome not found (run 'bun install' at repository root)." >&2
+    exit 1
+  fi
+  "$biome_bin" check --staged --no-errors-on-unmatched
+fi
+

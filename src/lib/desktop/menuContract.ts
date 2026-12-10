@@ -235,6 +235,7 @@ export function menuStateProblem(state: MenuState): string | null {
     if (
       !req.id ||
       byteLength(req.id) > MENU_LIMITS.agentRequestIdBytes ||
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
       /[\u0000-\u001f\u007f-\u009f]/.test(req.id) ||
       requestIds.has(req.id) ||
       !(MENU_AGENT_SOURCES as readonly string[]).includes(req.source) ||
@@ -257,6 +258,7 @@ export function menuStateProblem(state: MenuState): string | null {
     return "Native menu overrides exceed their entry limit";
   }
   for (const [id, accel] of accelerators) {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     if (!isKnownAction(id) || !accel || byteLength(accel) > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(accel)) {
       return "Native menu accelerator override is invalid";
     }
@@ -383,6 +385,7 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
   const agentRequests: MenuAgentRequest[] = [];
   const seenRequests = new Set<string>();
   for (const req of state.agentRequests) {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     const cleanId = req.id.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
     if (!cleanId || byteLength(cleanId) > MENU_LIMITS.agentRequestIdBytes || seenRequests.has(cleanId)) {
       continue;
@@ -450,6 +453,7 @@ export function sendableMenuState(state: MenuState): { state: MenuState; problem
       Object.entries(state.accelerators ?? {})
         .filter(([id, accel]) => isKnownAction(id) && typeof accel === "string" && accel.length > 0)
         .slice(0, 64)
+        // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
         .map(([id, accel]) => [id, clampText(accel.replace(/[\u0000-\u001f\u007f-\u009f]/g, "") || "Cmd+K", 64)]),
     ),
     status: {

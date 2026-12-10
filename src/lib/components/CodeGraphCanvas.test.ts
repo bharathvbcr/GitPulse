@@ -98,7 +98,10 @@ function functionBody(name: string): string {
   let depth = 0;
   for (let i = open; i < source.length; i += 1) {
     if (source[i] === "{") depth += 1;
-    else if (source[i] === "}" && (depth -= 1) === 0) return source.slice(start, i + 1);
+    else if (source[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
   }
   throw new Error(`unbalanced function ${name}`);
 }

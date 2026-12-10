@@ -110,7 +110,9 @@ function element(attrs: Record<string, string>, matches: string[] = []) {
   return {
     id: attrs.id ?? "",
     getAttribute: (name: string) => attrs[name] ?? null,
-    setAttribute: (name: string, value: string) => void (attrs[name] = value),
+    setAttribute: (name: string, value: string) => {
+      attrs[name] = value;
+    },
     removeAttribute: (name: string) => void delete attrs[name],
     closest(selector: string) {
       return matches.includes(selector) ? this : null;

@@ -30,7 +30,9 @@ export const DETAIL_MAX_CHARS = 240;
 export const OBJECT_MAX_CHARS = 80;
 
 const ELLIPSIS = "…";
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const ANSI_ESCAPE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const CONTROL_OR_SPACE = /[\s\u0000-\u001f\u007f]+/g;
 const TRAILING_STOP = /[\s.!?:;,]+$/;
 

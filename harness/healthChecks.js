@@ -796,14 +796,14 @@ export async function runHostLoadChecks(ctx) {
       check("and the card keeps showing the previous snapshot, with no blank, no read error and no alert", () =>
         !!card() && has(card(), "Memory pressure") && flat(card()).length >= shown.length && !has(card(), "Couldn't read")
         && !card().querySelector('[role="alert"]'));
-      pending.splice(0).forEach(release => release());
+      pending.splice(0).forEach(release => { release(); });
       await until(() => started >= 2);
       check("once the slow read settles the next tick reads again", () => started === 2 && peak === 1);
     } finally {
       window.setTimeout = realSetTimeout;
       resetForegroundFocus();
       knobs.hostLoad = () => calm;
-      pending.splice(0).forEach(release => release());
+      pending.splice(0).forEach(release => { release(); });
     }
   } finally {
     knobs.hostLoad = null;

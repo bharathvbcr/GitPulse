@@ -30,7 +30,7 @@ describe("Tier 4: Real-World Application Scenarios (Scenarios 1–5)", () => {
 
     // 1. Open 3 repositories in fleet
     const repos = ["/fleet/repo-alpha", "/fleet/repo-beta", "/fleet/repo-gamma"];
-    repos.forEach((r) => retentionMgr.openTab(r));
+    repos.forEach((r) => { retentionMgr.openTab(r); });
     expect(retentionMgr.getTabCount()).toBe(3);
 
     // 2. Select repo-alpha: user expands folder and scrolls diff

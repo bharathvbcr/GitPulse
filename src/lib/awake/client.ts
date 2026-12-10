@@ -153,6 +153,7 @@ export function validateAwakeConfig(config: AwakeConfig): string | null {
     }
     for (const entry of items) {
       const trimmed = entry.trim();
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
       if (!trimmed || trimmed.length > 256 || /[\u0000-\u001f\u007f]/.test(entry)) {
         return `${field} contains an invalid bundle identifier or process entry.`;
       }
@@ -160,6 +161,7 @@ export function validateAwakeConfig(config: AwakeConfig): string | null {
   }
   if (
     ENCODER.encode(config.hotspot_ssid).length > AWAKE_LIMITS.maxHotspotSsidBytes ||
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     /[\u0000-\u001f\u007f]/.test(config.hotspot_ssid)
   ) {
     return "Hotspot SSID must be at most 64 bytes with no control characters.";

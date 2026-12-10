@@ -18,11 +18,11 @@ const TESTS = fileURLToPath(new URL("../src-tauri/tests", import.meta.url));
 const HELPER = path.join(TESTS, "common", "quiet_app.rs");
 
 /** `Builder::default()` that is `run`, as opposed to a mock runtime that only builds. */
-export function runsARealLoop(source: string): boolean {
+function runsARealLoop(source: string): boolean {
   return /tauri::Builder::default\(\)/.test(source) && /\bapp\.run\(/.test(source);
 }
 
-export function silencesTheApp(source: string): boolean {
+function silencesTheApp(source: string): boolean {
   return (
     /#\[path = "common\/quiet_app\.rs"\]\s*mod quiet_app;/.test(source) &&
     // Launch without activating: only the builder carries that switch.

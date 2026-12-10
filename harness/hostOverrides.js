@@ -17,7 +17,11 @@
   const wrap = (target, name, key) => {
     let owner = target;
     let real;
-    while (owner && !(real = Object.getOwnPropertyDescriptor(owner, name))) owner = Object.getPrototypeOf(owner);
+    while (owner) {
+      real = Object.getOwnPropertyDescriptor(owner, name);
+      if (real) break;
+      owner = Object.getPrototypeOf(owner);
+    }
     // An engine without the property (no ClipboardItem, say) reads as undefined until a page sets it.
     const read = real?.get ? () => real.get.call(target) : () => real?.value;
     Object.defineProperty(target, name, {

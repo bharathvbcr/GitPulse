@@ -33,7 +33,10 @@ beforeEach(() => {
 describe("shared GitHub context read", () => {
   it("three consumers asking together reach the backend once and get the same payload", async () => {
     let reads = 0;
-    const read = async () => (reads += 1, clean);
+    const read = async () => {
+      reads += 1;
+      return clean;
+    };
     const [a, b, c] = await Promise.all([
       sharedGitHubContext("/r", read),
       sharedGitHubContext("/r", read),
@@ -47,7 +50,10 @@ describe("shared GitHub context read", () => {
   it("serves a clean answer inside the freshness window and reads again after it", async () => {
     let clock = 1_000;
     let reads = 0;
-    const read = async () => (reads += 1, clean);
+    const read = async () => {
+      reads += 1;
+      return clean;
+    };
     await sharedGitHubContext("/r", read, { now: () => clock });
     clock += GITHUB_CONTEXT_FRESH_MS - 1;
     await sharedGitHubContext("/r", read, { now: () => clock });
@@ -59,7 +65,10 @@ describe("shared GitHub context read", () => {
 
   it("keeps repositories apart, and force or invalidate reads again", async () => {
     let reads = 0;
-    const read = async () => (reads += 1, clean);
+    const read = async () => {
+      reads += 1;
+      return clean;
+    };
     await sharedGitHubContext("/a", read);
     await sharedGitHubContext("/b", read);
     expect(reads).toBe(2);
@@ -85,7 +94,10 @@ describe("shared GitHub context read", () => {
   it("a partial payload reaches every joiner with its degradation intact and is not kept", async () => {
     const partial = { ...clean, releases_error: "rate limited", warnings: ["PR listing failed to parse"] };
     let reads = 0;
-    const read = async () => (reads += 1, partial);
+    const read = async () => {
+      reads += 1;
+      return partial;
+    };
     const [a, b] = await Promise.all([sharedGitHubContext("/r", read), sharedGitHubContext("/r", read)]);
     expect(a).toBe(partial);
     expect(b.releases_error).toBe("rate limited");

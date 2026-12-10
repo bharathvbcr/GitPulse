@@ -11,6 +11,10 @@
     "prebuild": "expo prebuild",
     "build:ffi": "bash ./scripts/build-rust-ffi.sh",
     "typecheck": "tsc --noEmit",
+    "lint": "biome lint .",
+    "lint:fix": "biome check --write .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
     "test": "vitest run",
     "test:watch": "vitest"
   },

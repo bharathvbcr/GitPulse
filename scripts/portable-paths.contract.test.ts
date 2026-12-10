@@ -24,7 +24,7 @@ const SKIP = new Set(["node_modules", "dist", ".git", "coverage", "target"]);
 const SOURCE = /\.(ts|mts|cts|mjs|cjs|js|svelte)$/;
 
 function sourceFiles(dir: string): string[] {
-  let entries;
+  let entries: string[];
   try {
     entries = readdirSync(dir);
   } catch {
@@ -59,7 +59,7 @@ function code(text: string): string {
  * path. Regex literals that mention `\.pathname` (this file) do not count:
  * the tell is an unescaped property read.
  */
-export function usesFileUrlPathname(source: string): boolean {
+function usesFileUrlPathname(source: string): boolean {
   const body = code(source);
   // Browser URLs legitimately use pathname (e.g. a Git remote website).
   // Keep this filesystem rule scoped to file-URL bases or filesystem code.

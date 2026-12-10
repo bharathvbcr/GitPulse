@@ -30,7 +30,7 @@ describe("Stop reaches the host's waits", () => {
       merge: async () => ({ message: "merged", beforeOid: "t0", afterOid: "t1" }),
       mainState: async () => ({ dirty: 0, operation: null }),
       persist: async () => { persisted += 1; },
-      now: () => 0, sleep: async () => { await Promise.resolve(); }, id: (() => { let n = 0; return () => `id${(n += 1)}`; })(), pollMs: 1, verifyLimit: HOST_VERIFY_LIMIT,
+      now: () => 0, sleep: async () => { await Promise.resolve(); }, id: (() => { let n = 0; return () => { n += 1; return `id${n}`; }; })(), pollMs: 1, verifyLimit: HOST_VERIFY_LIMIT,
     };
     const runner = await startWave({ repositoryId: "r", n: 1, waves: 1 }, deps);
     while (!runner.record().members.some((m) => m.phase === "verifying")) await new Promise((resolve) => setTimeout(resolve, 0));
@@ -90,7 +90,7 @@ function waveDeps(over: Partial<WaveDeps> = {}): WaveDeps {
       const timer = setTimeout(resolve, ms);
       signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
     }),
-    id: (() => { let n = 0; return () => `id${(n += 1)}`; })(),
+    id: (() => { let n = 0; return () => { n += 1; return `id${n}`; }; })(),
     pollMs: 1,
     verifyLimit: 1,
     ...over,

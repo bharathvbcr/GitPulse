@@ -126,14 +126,14 @@ export function stackTreeRows(
       (child) => !emitted.has(child.branch_name),
     );
     rows.push({ node, depth, isLast, hasChildren: kids.length > 0 });
-    kids.forEach((child, i) => walk(child, depth + 1, i === kids.length - 1));
+    kids.forEach((child, i) => { walk(child, depth + 1, i === kids.length - 1); });
   };
 
   const roots = nodes
     .filter(isRoot)
     .slice()
     .sort((a, b) => a.branch_name.localeCompare(b.branch_name));
-  roots.forEach((root, i) => walk(root, 0, i === roots.length - 1));
+  roots.forEach((root, i) => { walk(root, 0, i === roots.length - 1); });
 
   // Anything left is inside a cycle: emit it as its own root rather than
   // losing it, so the tree still accounts for every branch in the payload.

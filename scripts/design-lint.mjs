@@ -484,8 +484,7 @@ function cssCommentRanges(text) {
   /** @type {[number, number][]} */
   const out = [];
   const re = /\/\*[\s\S]*?(?:\*\/|$)/g;
-  let m;
-  while ((m = re.exec(text)) !== null) out.push([m.index, m.index + m[0].length]);
+  for (let m = re.exec(text); m !== null; m = re.exec(text)) out.push([m.index, m.index + m[0].length]);
   return out;
 }
 
@@ -2270,7 +2269,9 @@ export function countViolations(violations) {
   /** @type {Counts} */
   const counts = {};
   for (const v of violations) {
-    const byFile = (counts[String(v.rule)] ??= {});
+    const key = String(v.rule);
+    if (!counts[key]) counts[key] = {};
+    const byFile = counts[key];
     byFile[v.file] = (byFile[v.file] ?? 0) + 1;
   }
   return counts;

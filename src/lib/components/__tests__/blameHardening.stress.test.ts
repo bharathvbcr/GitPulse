@@ -8,7 +8,7 @@ import { wallClockBudget } from "../../testing/wallClock";
  * Computes the blame fingerprint with full sensitivity to file status,
  * branch tip, and content revisions.
  */
-export function computeBlameFingerprint(
+function computeBlameFingerprint(
   repo: string | null,
   selected: string | null,
   statuses: FileStatus[],

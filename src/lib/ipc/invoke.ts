@@ -275,7 +275,10 @@ class Waiters extends Set<Interest> {
     // Only a caller that can leave is indexed; see `leaveIndex`.
     if (signalled.has(interest)) {
       let owners = leaveIndex.get(interest);
-      if (!owners) leaveIndex.set(interest, (owners = new Set()));
+      if (!owners) {
+        owners = new Set();
+        leaveIndex.set(interest, owners);
+      }
       owners.add(this);
     }
     return this;
@@ -313,7 +316,10 @@ class Waiters extends Set<Interest> {
   /** Sends the cancel when the request is on the wire and no caller is left waiting. */
   stopIfAbandoned(): void {
     const owner = this.owner();
-    if (owner !== this) return owner.stopIfAbandoned();
+    if (owner !== this) {
+      owner.stopIfAbandoned();
+      return;
+    }
     if (this.id === null || !this.sent || this.settled || this.stopped) return;
     for (const interest of this) if (interest()) return;
     this.stopped = true;

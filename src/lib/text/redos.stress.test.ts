@@ -29,7 +29,10 @@ import { wallClockBudget } from "../testing/wallClock";
 /** Deterministic PRNG, so a failure is reproducible from its seed alone. */
 function rng(seed: number): () => number {
   let state = seed >>> 0;
-  return () => (state = (state * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  return () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 2 ** 32;
+  };
 }
 
 const ATOMS = ["a", "b", "ab", "aa", "[a-z]", "[a-b]", "[0-9]", "\\d", "\\w", "\\s", ".", "x", "foo", "bar", "_"];

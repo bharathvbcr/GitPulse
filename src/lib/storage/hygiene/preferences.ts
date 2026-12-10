@@ -235,6 +235,7 @@ export function escapeGitignoreLiteral(value: string): string {
 
 /** One anchored literal directory rule, never a broad glob or an index edit. */
 export function ignoreRule(path: string): string | null {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   if (!path || path.length > 4096 || /[\x00-\x1f\x7f\\]/.test(path) || path.split("/").some(p => !p || p === "." || p === ".." || p === ".git")) return null;
   return "/" + escapeGitignoreLiteral(path) + "/";
 }

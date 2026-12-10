@@ -172,6 +172,7 @@ function createBufferedSilentLogger(viteLogs: string[]): Logger {
   const warnedMessages = new Set<string>();
   const pushLog = (level: "warn" | "error", msg: string) => {
     if (viteLogs.length >= 20) return;
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     const clean = msg.replace(/\u001b\[[0-9;]*m/g, "").trim();
     if (clean) viteLogs.push(`[${level}] ${clean}`);
   };

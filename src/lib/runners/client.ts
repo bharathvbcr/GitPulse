@@ -190,6 +190,7 @@ export interface CloudVmsConfigView {
 /** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
 export function isValidHostPublicKeyFormat(raw: string): boolean {
   const key = raw.trim();
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
   const parts = key.split(/\s+/);
   if (parts.length < 2) return false;

@@ -53,7 +53,10 @@ function world(options: { candidates?: Candidate[][]; scopes?: Record<string, st
     persist: async (record) => { persisted.push(structuredClone(record)); },
     now: () => (tick += 1000),
     sleep: async () => { await Promise.resolve(); },
-    id: () => `id${(ids += 1)}`,
+    id: () => {
+      ids += 1;
+      return `id${ids}`;
+    },
     pollMs: 1,
     verifyLimit: 2,
   };
@@ -315,7 +318,7 @@ describe("a wave end to end against a fake sidecar", () => {
   it("refuses each merge while the main checkout has a parked operation, merging nothing", async () => {
     let reads = 0;
     // Free for the launch of the batch, then parked operation for the merges.
-    const w = world({ scopes: { a: ["a"], b: ["b"] }, main: () => ((reads += 1) === 1 ? { dirty: 0, operation: null } : { dirty: 2, operation: "merge" }) });
+    const w = world({ scopes: { a: ["a"], b: ["b"] }, main: () => { reads += 1; return reads === 1 ? { dirty: 0, operation: null } : { dirty: 2, operation: "merge" }; } });
     const done = await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)).finished;
     expect(w.merged).toEqual([]);
     expect(phases(done)).toEqual({ a: "held", b: "held" });
@@ -342,7 +345,7 @@ describe("a wave end to end against a fake sidecar", () => {
     expect(done.members.find((m) => m.taskId === "a")!.phase).toBe("held");
     expect(done.attempted).toEqual(expect.arrayContaining(["a", "b"]));
     const first = w.persisted.find((r) => r.members.some((m) => m.taskId === "a" && m.phase === "held"));
-    expect(first?.members.find((m) => m.taskId === "a")!.detail).toBe("Not launched: the host is under load");
+    expect(first?.members.find((m) => m.taskId === "a")?.detail).toBe("Not launched: the host is under load");
   });
 
   it("holds a run that exited non-zero or was cancelled, without verifying it", async () => {

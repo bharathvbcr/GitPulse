@@ -450,6 +450,7 @@ export function paneShown(state: {
 
 function sanitizeInlineToken(raw: string, maxChars: number): string {
   return raw
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     .replace(/[\x00-\x1f\x7f]+/g, " ")
     .replace(/\s+/g, " ")
     .trim()
@@ -461,6 +462,7 @@ function sanitizeInlineToken(raw: string, maxChars: number): string {
  * single-line multimodal `@path` prompt reference for `claude` / `agy`.
  */
 export function formatPickedElementReference(pngPath: string, pick: BrowserElementPick): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const cleanPath = pngPath.replace(/[\x00-\x1f\x7f]+/g, "").trim();
   const formattedPath = /\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
   const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[\[\]]/g, "");

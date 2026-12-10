@@ -144,7 +144,8 @@ describe("graphStore stress", () => {
       } else if (roll < 0.42) {
         void store.loadMore(pick(PATHS));
       } else if (roll < 0.56) {
-        void store.selectCommit(row(`sel-${(selSeq += 1)}`), pick(PATHS));
+        selSeq += 1;
+        void store.selectCommit(row(`sel-${selSeq}`), pick(PATHS));
       } else if (roll < 0.86) {
         const liveGates = backend.live();
         if (liveGates.length === 0) openPair(pick(PATHS));

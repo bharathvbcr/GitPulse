@@ -205,7 +205,7 @@ describe("acknowledgement coalescing", () => {
         };
       },
     );
-    const frame = () => queued.splice(0).forEach((flush) => flush());
+    const frame = () => queued.splice(0).forEach((flush) => { flush(); });
     return { acks, sent, frame, scheduled: () => queued.length, cancelled: () => cancelled };
   }
 

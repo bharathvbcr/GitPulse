@@ -12,7 +12,7 @@ class FakeEl {
   attrs: Record<string, string> = {};
   classes = new Set<string>();
   classList = {
-    add: (...names: string[]) => names.forEach((n) => this.classes.add(n)),
+    add: (...names: string[]) => names.forEach((n) => { this.classes.add(n); }),
   };
   set className(value: string) {
     this.classes = new Set(value.split(/\s+/).filter(Boolean));
@@ -31,7 +31,9 @@ class FakeEl {
     this.attrs[name] = value;
   }
   addEventListener(type: string, fn: (ev: unknown) => void) {
-    (this.listeners[type] ??= []).push(fn);
+    const list = this.listeners[type] ?? [];
+    list.push(fn);
+    this.listeners[type] = list;
   }
   fire(type: string, ev: Record<string, unknown> = {}) {
     for (const fn of this.listeners[type] ?? []) fn({ preventDefault() {}, stopPropagation() {}, ...ev });

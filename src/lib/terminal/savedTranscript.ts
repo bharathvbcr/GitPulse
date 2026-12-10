@@ -253,6 +253,7 @@ export function transcriptNotices(found: FoundTranscript): string[] {
 // DCS/SOS/PM/APC strings ended by ST, and the two-byte escapes.
 const ESCAPES =
   // eslint-disable-next-line no-control-regex
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   /\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[PX^_][^\u001b]*\u001b\\|\u001b[@-Z\\-_]|\u001b[ -/]+[0-~]/g;
 
 /**
@@ -279,6 +280,7 @@ export function transcriptPlainText(text: string): string {
       return eraseBackspaces(shown[shown.length - 1] ?? "");
     });
   // eslint-disable-next-line no-control-regex
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   return lines.join("\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
 }
 

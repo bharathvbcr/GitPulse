@@ -83,7 +83,9 @@ export function livePeerIdsByTerminal(
   for (const peer of peers) {
     const terminal = peer.terminal_session_id;
     if (peer.liveness !== "live" || !isPlainId(terminal) || !isPlainId(peer.peer_id)) continue;
-    (out[terminal] ??= []).push(peer.peer_id);
+    const list = out[terminal] ?? [];
+    list.push(peer.peer_id);
+    out[terminal] = list;
   }
   return out;
 }

@@ -68,6 +68,7 @@ function touchedFields(action: TaskAction): (keyof RestoreFields)[] {
 }
 
 function validLabel(label: unknown): label is string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   return typeof label === "string" && label.trim().length > 0 && label.length <= 64 && !/[\u0000-\u001f\u007f]/.test(label);
 }
 
@@ -81,6 +82,7 @@ function validChanges(changes: TaskChanges): boolean {
   // the same standard as a typed field rather than trusted for being
   // "internal": a control character or an out-of-range epoch is refused
   // here, where one message covers every caller.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   if (owner !== undefined && owner !== null && (typeof owner !== "string" || owner.length > MAX_OWNER_LENGTH || /[\u0000-\u001f\u007f]/.test(owner))) throw new Error("Invalid task owner.");
   if (due_at !== undefined && due_at !== null && (!Number.isSafeInteger(due_at) || due_at <= 0)) throw new Error("Invalid task due date.");
   return true;

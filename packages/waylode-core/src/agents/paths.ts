@@ -7,6 +7,7 @@ export interface PathIdentityOptions {
   caseInsensitive: boolean;
 }
 
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const CONTROL = /[\u0000-\u001F\u007F]/;
 const DRIVE = /^[A-Za-z]:$/;
 

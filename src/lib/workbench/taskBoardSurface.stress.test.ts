@@ -86,6 +86,7 @@ describe("quick add under hostile input", () => {
   });
 
   it("produces a draft that is safe to send, or no draft at all", () => {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
     const control = /[\u0000-\u001f\u007f]/;
     for (const input of HOSTILE) {
       const parsed = parseQuickAdd(input, { repositories: [{ id: "r1", name: "GitPulse" }] });
@@ -331,7 +332,10 @@ describe("the archive seam under hostile selections", () => {
     // Deterministic pseudo-random selections: a fixed seed keeps a failure
     // reproducible, which a Math.random sweep would not.
     let seed = 0x2f6e2b1;
-    const next = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    const next = () => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed / 0x7fffffff;
+  };
     for (let trial = 0; trial < 2000; trial += 1) {
       const size = Math.floor(next() * 6);
       const cards = Array.from({ length: size }, (_, i) => task(pool[Math.floor(next() * pool.length)], `t${i}`));

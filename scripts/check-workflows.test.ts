@@ -264,7 +264,7 @@ describe("check:workflows", () => {
       const body = text.slice(text.search(/^jobs:\s*$/m));
       const jobs = new Map<string, string>();
       const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
-      heads.forEach((head, i) => jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)));
+      heads.forEach((head, i) => { jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)); });
       return jobs;
     };
     const jobs = jobsOf(ci);
@@ -310,7 +310,7 @@ describe("check:workflows", () => {
       const body = text.slice(text.search(/^jobs:\s*$/m));
       const jobs = new Map<string, string>();
       const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
-      heads.forEach((head, i) => jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)));
+      heads.forEach((head, i) => { jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)); });
       return jobs;
     };
     const suites: Record<string, { jobs: string[]; testStep: RegExp }> = {
@@ -353,7 +353,7 @@ describe("check:workflows", () => {
     const body = ci.slice(ci.search(/^jobs:\s*$/m));
     const heads = [...body.matchAll(/^ {2}([a-z0-9-]+):\s*$/gm)];
     const jobs = new Map<string, string>();
-    heads.forEach((head, i) => jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)));
+    heads.forEach((head, i) => { jobs.set(head[1], body.slice(head.index, heads[i + 1]?.index ?? body.length)); });
     for (const name of ["rust-test-linux", "rust-test-windows", "rust-test-macos"]) {
       const job = jobs.get(name);
       expect(job, name).toBeDefined();

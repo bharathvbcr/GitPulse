@@ -57,6 +57,7 @@ export interface BatchCreateResult {
 export function sanitizeIssueTitle(rawTitle: unknown, issueNumber: number): string {
   const text = typeof rawTitle === "string" ? rawTitle : "";
   // Strip control chars (\x00-\x1F, \x7F) but preserve regular whitespace
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const stripped = text.replace(/[\x00-\x1F\x7F]+/g, " ").trim();
   const safeTitle = stripped.length > 0 ? stripped : `Issue #${issueNumber}`;
   const prefix = issueNumber > 0 ? `[#${issueNumber}] ` : "";
@@ -170,6 +171,7 @@ export function sanitizeIssueLabels(
   for (const raw of candidateStrings) {
     if (typeof raw !== "string") continue;
     const clean = raw
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
       .replace(/[\x00-\x1F\x7F]+/g, " ")
       .trim()
       .toLowerCase();
@@ -244,6 +246,7 @@ export function formatAgentDescription(issue: Partial<IssueInfo>, guidance?: str
 export function formatAcceptanceCriteria(issue: Partial<IssueInfo>): string[] {
   const num = typeof issue.number === "number" && !Number.isNaN(issue.number) ? issue.number : 0;
   const rawTitle = typeof issue.title === "string" ? issue.title : "";
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
   const cleanTitle = rawTitle.replace(/[\x00-\x1F\x7F]+/g, " ").trim();
   const criteria1 = cleanTitle
     ? `Resolve GitHub issue #${num}: ${cleanTitle}`.slice(0, 300).trim()

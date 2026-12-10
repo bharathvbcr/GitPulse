@@ -746,7 +746,7 @@ describe("seeded fuzz of show / hide / loss / setting / close", () => {
         }
 
         // Everything closes: nothing is left holding a context, a slot or a timer.
-        sessions.forEach((item) => item.renderer.dispose());
+        sessions.forEach((item) => { item.renderer.dispose(); });
         expect(slots.held()).toBe(0);
         expect(page.live()).toBe(0);
         expect(vi.getTimerCount()).toBe(0);

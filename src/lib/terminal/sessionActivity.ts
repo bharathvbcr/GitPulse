@@ -361,6 +361,7 @@ const TERMINAL_REPLY = new RegExp(
  * program turns on application cursor keys, which menus commonly do. Text
  * inside a paste still counts, because only the sequences are removed.
  */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional control-character/ANSI pattern
 const CSI_KEY = /\x1b(?:\[[0-?]*[ -/]*[@-~]|O[A-DHF])/g;
 
 /**

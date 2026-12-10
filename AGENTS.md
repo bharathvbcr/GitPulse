@@ -100,6 +100,19 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local linting, formatting, and design checks
+
+Run these checks locally before committing or pushing JS, TS, TSX, or Svelte changes:
+
+- `bun run lint` — run Biome linting across `src/`, `scripts/`, `packages/waylode-core/`, `apps/mobile/`, `harness/`, and `tests/`.
+- `bun run lint:fix` — apply safe Biome lint and format fixes in place.
+- `bun run format:check` — verify Biome formatting without modifying files.
+- `bun run format` — format all covered files in place with Biome.
+- `bun run design:gate` — run the strict UI design rules check (`scripts/design-lint.mjs --strict`).
+- `bun run check` — run `svelte-check` and TypeScript typechecking.
+
+**Svelte coverage note:** Biome lints and formats embedded `<script>` blocks in `.svelte` files, but Svelte template markup formatting and Svelte-specific rune lint rules remain outside Biome's full coverage. Always run `bun run check` (`svelte-check`) and `bun run design:gate` alongside Biome when modifying `.svelte` files.
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
