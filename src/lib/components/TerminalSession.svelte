@@ -336,7 +336,7 @@
   import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
-  import { createPortRadarGate } from "../terminal/portRadarGate";
+  import { chunkHasServerHint, createPortRadarGate } from "../terminal/portRadarGate";
   import { createDevServerPreview, RECHECK_MS as DEV_SERVER_RECHECK_MS } from "../terminal/devServerPreview";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
@@ -455,8 +455,6 @@
     extractBlockCommand,
     extractBlockOutput,
     scanChunkForServerUrl,
-    chunkMayHoldUrlScheme,
-    SERVER_URL_SCAN_MAX_BYTES,
     formatFailedCommandForAgent,
     parseOsc133,
     parseOsc7501,
@@ -2240,10 +2238,6 @@
             lifecycle?.fail(decision.failure, true);
           }
           if (!disposed) {
-            if (
-              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
-              bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
-            ) portGate.hint(Date.now());
             // What a taken-over session printed before this view arrived is history,
             // not a server announcing itself now.
             const readyUrl = replay
@@ -2253,6 +2247,10 @@
                   { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
                   outputTextDecoder,
                 );
+            if (
+              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
+              (readyUrl !== null || chunkHasServerHint(bytes))
+            ) portGate.hint(Date.now());
             // Only a hint: the chip waits for the radar to find the port listening,
             // asked at once rather than at the radar's next backed-off tick.
             if (readyUrl) {
@@ -2261,6 +2259,7 @@
             }
             // What a taken-over session printed before this view arrived is history.
             if (!replay) {
+              if (bytes.length > 0) portGate.output(Date.now());
               sessionActivity.output(sessionId);
               if (!active) onActivity();
             }
