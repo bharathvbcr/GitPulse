@@ -16,6 +16,7 @@
 
 import { isOpenableUrl, MAX_URL_LENGTH, resolveRepoFile } from "../terminal/links";
 import { describeError } from "../ui/copy/describeFailure";
+import { detectMermaidDiagramType } from "./mermaidRuntime";
 
 /** Prefix every rendered id carries in the app's document. */
 export const MARKDOWN_ID_PREFIX = "gp-md-";
@@ -194,6 +195,18 @@ export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickCon
     void copyCode(copyButton, context);
     return;
   }
+  const viewButton = closest(event.target, "[data-mermaid-view-btn]");
+  if (viewButton) {
+    event.preventDefault();
+    toggleMermaidView(viewButton);
+    return;
+  }
+  const zoomButton = closest(event.target, "[data-mermaid-zoom]");
+  if (zoomButton) {
+    event.preventDefault();
+    adjustMermaidZoom(zoomButton);
+    return;
+  }
   const anchor = closest(event.target, "a[href]");
   if (!anchor) return;
   event.preventDefault();
@@ -220,10 +233,50 @@ export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickCon
 
 const COPY_CLASS = "gp-md-copy";
 const CODE_FRAME_CLASS = "gp-md-code";
+const MERMAID_BAR_CLASS = "gp-md-mermaid-bar";
 const COPY_RESET_MS = 1800;
 
+function toggleMermaidView(button: Element): void {
+  const mode = button.getAttribute("data-mermaid-view-btn");
+  if (mode !== "diagram" && mode !== "source") return;
+  if ((button as HTMLButtonElement).disabled) return;
+  const figure = button.closest("figure.mermaid-block");
+  if (!figure) return;
+  const preview = figure.querySelector<HTMLElement>(".gp-md-mermaid-preview");
+  const pre = figure.querySelector<HTMLElement>("pre");
+  if (!pre) return;
+  const showSource = mode === "source" || !preview;
+  if (preview) preview.hidden = showSource;
+  pre.hidden = !showSource;
+  figure.setAttribute("data-mermaid-view", showSource ? "source" : "diagram");
+  for (const candidate of figure.querySelectorAll<HTMLButtonElement>("[data-mermaid-view-btn]")) {
+    const active = candidate.getAttribute("data-mermaid-view-btn") === (showSource ? "source" : "diagram");
+    candidate.classList.toggle("is-active", active);
+    candidate.setAttribute("aria-pressed", String(active));
+  }
+}
+
+function adjustMermaidZoom(button: Element): void {
+  const direction = button.getAttribute("data-mermaid-zoom");
+  if (direction !== "in" && direction !== "out") return;
+  const figure = button.closest("figure.mermaid-block");
+  if (!figure) return;
+  const canvas = figure.querySelector<HTMLElement>(".gp-md-mermaid-canvas");
+  const label = figure.querySelector<HTMLElement>(".gp-md-mermaid-zoom-label");
+  if (!canvas || !label) return;
+  const current = Number(canvas.getAttribute("data-zoom") ?? "1") || 1;
+  const delta = direction === "in" ? 0.1 : -0.1;
+  const next = Math.max(0.5, Math.min(2.0, Math.round((current + delta) * 10) / 10));
+  canvas.setAttribute("data-zoom", String(next));
+  canvas.style.transform = next === 1 ? "" : `scale(${next})`;
+  label.textContent = `${Math.round(next * 100)}%`;
+}
+
 async function copyCode(button: Element, context: MarkdownClickContext): Promise<void> {
-  const block = button.parentElement?.querySelector("pre");
+  const mermaidFigure = button.closest("figure.mermaid-block");
+  const block = mermaidFigure
+    ? (mermaidFigure.querySelector("pre > code.language-mermaid") ?? mermaidFigure.querySelector("pre"))
+    : button.parentElement?.querySelector("pre");
   const text = block?.textContent ?? "";
   if (!text) return;
   if (!(await context.copy(text))) {
@@ -292,9 +345,84 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
   for (const element of root.querySelectorAll("[id]")) {
     if (!element.id.startsWith(MARKDOWN_ID_PREFIX)) element.id = `${MARKDOWN_ID_PREFIX}${element.id}`;
   }
+  for (const figure of root.querySelectorAll("figure.mermaid-block")) {
+    if (figure.querySelector(`.${MERMAID_BAR_CLASS}`)) continue;
+    const pre = figure.querySelector("pre");
+    if (!pre) continue;
+    const sourceText = pre.querySelector("code.language-mermaid")?.textContent ?? pre.textContent ?? "";
+    const diagramType = detectMermaidDiagramType(sourceText);
+
+    const bar = owner.createElement("div");
+    bar.className = MERMAID_BAR_CLASS;
+
+    const meta = owner.createElement("div");
+    meta.className = "gp-md-mermaid-meta";
+    const dot = owner.createElement("span");
+    dot.className = "gp-md-mermaid-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const label = owner.createElement("span");
+    label.className = "gp-md-mermaid-label";
+    label.textContent = "Mermaid";
+    const typeBadge = owner.createElement("span");
+    typeBadge.className = "gp-md-mermaid-type";
+    typeBadge.textContent = diagramType;
+    meta.append(dot, label, typeBadge);
+
+    const actions = owner.createElement("div");
+    actions.className = "gp-md-mermaid-actions";
+
+    const zoom = owner.createElement("div");
+    zoom.className = "gp-md-mermaid-zoom";
+    zoom.hidden = true;
+    const zoomOut = owner.createElement("button");
+    zoomOut.setAttribute("type", "button");
+    zoomOut.className = "gp-md-mermaid-btn";
+    zoomOut.setAttribute("data-mermaid-zoom", "out");
+    zoomOut.setAttribute("aria-label", "Zoom out");
+    zoomOut.textContent = "−";
+    const zoomLabel = owner.createElement("span");
+    zoomLabel.className = "gp-md-mermaid-zoom-label";
+    zoomLabel.textContent = "100%";
+    const zoomIn = owner.createElement("button");
+    zoomIn.setAttribute("type", "button");
+    zoomIn.className = "gp-md-mermaid-btn";
+    zoomIn.setAttribute("data-mermaid-zoom", "in");
+    zoomIn.setAttribute("aria-label", "Zoom in");
+    zoomIn.textContent = "+";
+    zoom.append(zoomOut, zoomLabel, zoomIn);
+
+    const toggle = owner.createElement("div");
+    toggle.className = "gp-md-mermaid-toggle";
+    toggle.setAttribute("role", "group");
+    toggle.setAttribute("aria-label", "Diagram view");
+    const diagramBtn = owner.createElement("button");
+    diagramBtn.setAttribute("type", "button");
+    diagramBtn.className = "gp-md-mermaid-btn";
+    diagramBtn.setAttribute("data-mermaid-view-btn", "diagram");
+    diagramBtn.setAttribute("aria-pressed", "false");
+    diagramBtn.textContent = "Diagram";
+    const sourceBtn = owner.createElement("button");
+    sourceBtn.setAttribute("type", "button");
+    sourceBtn.className = "gp-md-mermaid-btn is-active";
+    sourceBtn.setAttribute("data-mermaid-view-btn", "source");
+    sourceBtn.setAttribute("aria-pressed", "true");
+    sourceBtn.textContent = "Source";
+    toggle.append(diagramBtn, sourceBtn);
+
+    const copyBtn = owner.createElement("button");
+    copyBtn.setAttribute("type", "button");
+    copyBtn.className = `${COPY_CLASS} gp-md-mermaid-copy`;
+    copyBtn.textContent = "Copy";
+    copyBtn.setAttribute("aria-label", "Copy Mermaid source");
+
+    actions.append(zoom, toggle, copyBtn);
+    bar.append(meta, actions);
+    figure.insertBefore(bar, pre);
+  }
   for (const block of root.querySelectorAll("pre")) {
     const parent = block.parentNode;
     if (!parent || block.parentElement?.classList.contains(CODE_FRAME_CLASS)) continue;
+    if (block.closest("figure.mermaid-block")) continue;
     const frame = owner.createElement("div");
     frame.className = CODE_FRAME_CLASS;
     const language = /\blanguage-([\w+#.-]{1,32})\b/.exec(block.querySelector("code")?.className ?? "")?.[1];

@@ -38,6 +38,40 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
  * ceiling came down to 640 KB so a tens-of-KB leak still trips it.
  */
 const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+/**
+ * Ceiling for lazy-only third-party Mermaid diagram chunks (e.g. ELK layout,
+ * Cytoscape) that are dynamically imported only when a note contains a Mermaid
+ * fence. Keeps Mermaid out of startup while still failing if Mermaid ever
+ * collapses back into a monolithic 5+ MB chunk.
+ */
+const MAX_LAZY_MERMAID_CHUNK_BYTES = 2_000_000;
+
+export function isMermaidVendorModule(id: string): boolean {
+  const normalized = id.replaceAll("\\", "/");
+  return (
+    normalized.includes("/node_modules/mermaid/") ||
+    normalized.includes("/node_modules/@mermaid-js/") ||
+    normalized.includes("/node_modules/cytoscape") ||
+    normalized.includes("/node_modules/katex/") ||
+    normalized.includes("/node_modules/d3-") ||
+    normalized.includes("/node_modules/d3/") ||
+    normalized.includes("/node_modules/dagre-d3-es/") ||
+    normalized.includes("/node_modules/elkjs/") ||
+    normalized.includes("/node_modules/langium/") ||
+    normalized.includes("/node_modules/chevrotain") ||
+    normalized.includes("/node_modules/lodash-es/") ||
+    normalized.includes("/node_modules/roughjs/") ||
+    normalized.includes("/node_modules/marked/") ||
+    normalized.includes("/node_modules/khroma/") ||
+    normalized.includes("/node_modules/stylis/") ||
+    normalized.includes("/node_modules/dayjs/") ||
+    normalized.includes("/node_modules/treemap-squarify/") ||
+    normalized.includes("/node_modules/cose-bilkent/") ||
+    normalized.includes("/node_modules/layout-base/") ||
+    normalized.includes("/node_modules/cose-base/") ||
+    normalized.includes("/node_modules/heap-js/")
+  );
+}
 
 /**
  * Keep independently cacheable runtimes out of the application entry chunk.
@@ -63,6 +97,7 @@ export function gitpulseManualChunk(id: string): string | undefined {
   if (normalized.includes("/node_modules/@xterm/addon-")) return "vendor-xterm-addons";
   if (normalized.includes("/node_modules/@xterm/")) return "vendor-xterm";
   if (normalized.includes("/node_modules/@lucide/svelte/")) return undefined;
+  if (isMermaidVendorModule(normalized)) return undefined;
   if (normalized.includes("/node_modules/svelte/")) return "vendor-svelte";
   if (normalized.includes("/node_modules/@tauri-apps/")) return "vendor-tauri";
   return "vendor";
@@ -77,10 +112,16 @@ function gitpulseBundleBudget(): Plugin {
       for (const output of Object.values(bundle)) {
         if (output.type !== "chunk") continue;
         const bytes = Buffer.byteLength(output.code, "utf8");
-        if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
+        const moduleIds = Object.keys(output.modules);
+        const isLazyMermaidOnly =
+          !output.isEntry &&
+          moduleIds.length > 0 &&
+          moduleIds.every((id) => id.startsWith("\0") || isMermaidVendorModule(id));
+        const limit = isLazyMermaidOnly ? MAX_LAZY_MERMAID_CHUNK_BYTES : MAX_PRODUCTION_CHUNK_BYTES;
+        if (bytes > limit) {
           this.error(
             `production chunk ${output.fileName} is ${bytes} bytes; ` +
-              `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
+              `the GitPulse limit is ${limit} bytes`,
           );
         }
       }

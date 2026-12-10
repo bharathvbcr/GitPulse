@@ -7,10 +7,14 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 
 [features]
-default = ["mathml"]
+default = ["mathml", "mermaid-runtime"]
 # Typesets `$…$` / `$$…$$` as MathML so browsers draw real math without
 # script. Without it, math renders as its LaTeX source in a code element.
 mathml = ["dep:pulldown-latex"]
+# Bundles the offline Mermaid.js + DOMPurify client runtime for opt-in HTML
+# exports and vault sites. Embedders that supply their own client runtime
+# disable default features.
+mermaid-runtime = []
 
 [dependencies]
 markdev-md = { path = "../markdev-md" }
