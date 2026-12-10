@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import SettingsModal from "./SettingsModal.svelte";
-import { SETTINGS_SECTIONS } from "../ui/settingsSections";
+import TerminalSettingsSection from "./settings/TerminalSettingsSection.svelte";
+import { SETTINGS_DOMAINS, SETTINGS_SECTIONS } from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
 import { SETTINGS_GROUPS } from "../ui/settingsGroups";
 import { ACCENTS } from "../ui/accents";
@@ -875,14 +876,68 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const start = body.indexOf('data-settings-groups="appearance"');
     expect(start).toBeGreaterThan(-1);
     const nav = body.slice(start, body.indexOf("</nav>", start));
-    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+    for (const label of ["Theme and wallpaper", "Type", "Density", "Interface"]) {
       expect(nav, label).toContain(asRendered(label));
     }
+    expect(nav).not.toContain(asRendered("Terminal"));
+    expect(panel(body, "appearance")).not.toContain('data-group="terminal"');
     expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
     // Outside the scroller, so it stays in view while the page scrolls.
     expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
     // One bar, for the open page only.
     expect(body.match(/data-settings-groups=/g) ?? []).toHaveLength(1);
+  });
+
+  it("groups the left rail under 4 domain headers and hides empty domains during search", () => {
+    for (const domain of SETTINGS_DOMAINS) {
+      expect(body, `missing domain wrapper ${domain.id}`).toContain(`data-settings-domain="${domain.id}"`);
+      expect(body, `missing domain label ${domain.label}`).toContain(asRendered(domain.label));
+    }
+    expect(source).toContain("filter((domain) => domain.sections.length > 0)");
+  });
+
+  it("moves Import and support and Host load out of Agents into System & Support", () => {
+    const agentsEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "agents");
+    const systemSupportEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "system-support");
+    expect(agentsEntries).toHaveLength(19);
+    expect(systemSupportEntries).toHaveLength(14);
+    expect(
+      SETTINGS_GROUPS.filter((group) => group.section === "system-support").map((group) => group.label),
+    ).toEqual(["Import and support", "Host load"]);
+
+    const systemSupportPanel = panel(body, "system-support");
+    expect(systemSupportPanel).toContain('data-setting="workspace-importer"');
+    expect(systemSupportPanel).toContain('data-setting="diagnostics-bundle"');
+    expect(systemSupportPanel).toContain('data-setting="crash-reports"');
+    expect(systemSupportPanel).toContain('data-setting="host-load"');
+    expect(systemSupportPanel).toContain('data-setting="idle-memory"');
+    expect(systemSupportPanel).toContain('data-setting="watch-scope"');
+  });
+
+  it("renders SettingToggle switches and segmented scrollback presets in TerminalSettingsSection", () => {
+    const typeHtml = render(TerminalSettingsSection, { props: { part: "type" } }).body;
+    expect(typeHtml).toContain('aria-label="Shell terminal scrollback rows"');
+    expect(typeHtml).toContain('aria-label="Agent terminal scrollback rows"');
+    expect(typeHtml).toContain("5,000");
+
+    const inputHtml = render(TerminalSettingsSection, { props: { part: "input" } }).body;
+    expect(inputHtml.match(/role="switch"/g) ?? []).toHaveLength(6);
+    expect(inputHtml).not.toContain('type="checkbox"');
+    expect(inputHtml).toContain("Select to copy in terminals");
+    expect(inputHtml).toContain("Prompt box under agent terminals");
+    expect(inputHtml).toContain("Smooth mouse-wheel scrolling in terminals");
+    expect(inputHtml).toContain("GPU terminal rendering");
+    expect(inputHtml).toContain("Terminal screen reader support");
+  });
+
+  it("adds cross-link guidance notes between Views and Features panels", () => {
+    const viewsPanel = panel(body, "views");
+    expect(viewsPanel).toContain('data-testid="views-features-crosslink"');
+    expect(viewsPanel).toContain("Open Features");
+
+    const featuresPanel = panel(body, "features");
+    expect(featuresPanel).toContain('data-testid="features-views-crosslink"');
+    expect(featuresPanel).toContain("Open Views");
   });
 
   it("marks no pill current until the page has been measured", () => {
