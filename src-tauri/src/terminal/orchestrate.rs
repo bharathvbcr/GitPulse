@@ -3848,19 +3848,6 @@ fn acquire_agent_launch_permit(
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn record_agent_output_rate_limit(
-    launcher: &str,
-    text: &str,
-    governor: &crate::workbench::rate_governor::RateGovernor,
-) -> Option<Duration> {
-    if launcher == "shell" {
-        return None;
-    }
-    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text)?;
-    Some(governor.record_rate_limit(launcher, (!hint.is_zero()).then_some(hint)))
-}
-
 fn spawn_child_internal(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
@@ -9367,18 +9354,7 @@ pub(crate) mod tests {
     fn orchestrate_rate_governor_caps_agent_spawns_and_releases_on_mark_ended() {
         use crate::workbench::rate_governor::{RateGovernor, RateGovernorConfig};
 
-        // The 429 backoff is a minute, far longer than any pause a loaded
-        // runner puts between recording it and the acquire that must still
-        // see it. At 50 ms a pause of about 40 ms let the acquire's own 10 ms
-        // wait outlast the backoff and succeed (macOS CI, 2026-12-03). Nothing
-        // here waits for the backoff to end.
-        let gov = RateGovernor::new(RateGovernorConfig {
-            default_max_concurrent: 2,
-            base_backoff: Duration::from_secs(60),
-            max_backoff: Duration::from_secs(120),
-            jitter_ratio: 0.1,
-            ..Default::default()
-        });
+        let gov = RateGovernor::new(RateGovernorConfig::default().with_default_cap(2));
 
         // Shell spawns are ungoverned.
         assert!(
@@ -9418,13 +9394,6 @@ pub(crate) mod tests {
         drop(p3);
         state.orchestration.mark_ended("agent-2", Some(0));
         assert_eq!(gov.snapshot("codex").in_flight, 0);
-
-        // 429 output signal triggers backoff on that provider only.
-        let cooldown =
-            record_agent_output_rate_limit("codex", "HTTP 429 Too Many Requests", &gov).unwrap();
-        assert!(cooldown >= Duration::from_secs(54), "{cooldown:?}");
-        assert!(acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10)).is_err());
-        assert!(acquire_agent_launch_permit("claude", &gov, Duration::from_millis(10)).is_ok());
     }
 
     #[test]

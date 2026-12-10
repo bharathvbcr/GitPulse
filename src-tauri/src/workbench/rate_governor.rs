@@ -7,28 +7,16 @@
 
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Default maximum concurrent active lanes/sessions per provider.
 pub const DEFAULT_PROVIDER_MAX_CONCURRENT: usize = 4;
-/// Default base backoff after an HTTP 429 / rate-limit signal.
-pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(500);
-/// Default maximum backoff ceiling for exponential 429 decay.
-pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(60);
-/// Default +/- jitter ratio (25%) to desynchronize parallel lane retries.
-pub const DEFAULT_JITTER_RATIO: f64 = 0.25;
-/// Maximum exponent applied to `base_backoff * 2^exp`.
-const MAX_BACKOFF_EXPONENT: u32 = 7;
 
 #[derive(Debug, Clone)]
 pub struct RateGovernorConfig {
     pub default_max_concurrent: usize,
     pub provider_caps: HashMap<String, usize>,
-    pub base_backoff: Duration,
-    pub max_backoff: Duration,
-    pub jitter_ratio: f64,
 }
 
 impl Default for RateGovernorConfig {
@@ -36,9 +24,6 @@ impl Default for RateGovernorConfig {
         Self {
             default_max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
             provider_caps: HashMap::new(),
-            base_backoff: DEFAULT_BASE_BACKOFF,
-            max_backoff: DEFAULT_MAX_BACKOFF,
-            jitter_ratio: DEFAULT_JITTER_RATIO,
         }
     }
 }
@@ -128,7 +113,6 @@ struct GovernorState {
 struct Inner {
     state: Mutex<GovernorState>,
     changed: Condvar,
-    rng_seed: AtomicU64,
 }
 
 /// RAII concurrency permit. Dropping the permit releases the provider slot
@@ -175,10 +159,6 @@ impl Default for RateGovernor {
 
 impl RateGovernor {
     pub fn new(config: RateGovernorConfig) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64);
-        let seed = nanos ^ (u64::from(std::process::id()) << 17) ^ 0xa076_1d64_78bd_642f;
         Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(GovernorState {
@@ -186,7 +166,6 @@ impl RateGovernor {
                     providers: HashMap::new(),
                 }),
                 changed: Condvar::new(),
-                rng_seed: AtomicU64::new(seed.max(1)),
             }),
         }
     }
@@ -334,71 +313,6 @@ impl RateGovernor {
         })
     }
 
-    fn next_jitter_unit(&self) -> f64 {
-        // xorshift64* mixing atomic counter so concurrent threads never draw the same value.
-        let mut prev = self.inner.rng_seed.load(Ordering::Relaxed);
-        loop {
-            let mut x = prev ^ (prev >> 12);
-            x ^= x << 25;
-            x ^= x >> 27;
-            let next = x.wrapping_mul(0x2545_f491_4f6c_dd1d).max(1);
-            match self.inner.rng_seed.compare_exchange_weak(
-                prev,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    // Uniform in [0.0, 1.0)
-                    let top53 = next >> 11;
-                    return (top53 as f64) / ((1u64 << 53) as f64);
-                }
-                Err(actual) => prev = actual,
-            }
-        }
-    }
-
-    /// Records an HTTP `429` / rate-limit response for `provider`, updating
-    /// exponential jittered backoff and returning the scheduled cooldown.
-    pub fn record_rate_limit(
-        &self,
-        provider: &str,
-        retry_after_hint: Option<Duration>,
-    ) -> Duration {
-        let key = Self::canonical_provider(provider);
-        let unit = self.next_jitter_unit();
-        let now = Instant::now();
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let base_ms = guard.config.base_backoff.as_secs_f64() * 1000.0;
-        let max_ms = guard.config.max_backoff.as_secs_f64() * 1000.0;
-        let jitter_ratio = guard.config.jitter_ratio.clamp(0.0, 0.9);
-
-        let entry = guard.providers.entry(key).or_default();
-        entry.consecutive_429s = entry.consecutive_429s.saturating_add(1);
-        let exp = (entry.consecutive_429s - 1).min(MAX_BACKOFF_EXPONENT);
-        let raw_ms = (base_ms * (1u64 << exp) as f64).min(max_ms);
-        let hinted_ms = retry_after_hint
-            .map(|d| (d.as_secs_f64() * 1000.0).min(max_ms))
-            .unwrap_or(0.0);
-        let target_ms = raw_ms.max(hinted_ms);
-        let jitter_factor = (1.0 - jitter_ratio) + (2.0 * jitter_ratio * unit);
-        let jittered_ms = (target_ms * jitter_factor).clamp(1.0, max_ms).round() as u64;
-        let delay = Duration::from_millis(jittered_ms);
-
-        let new_until = now + delay;
-        entry.blocked_until = Some(match entry.blocked_until {
-            Some(existing) if existing > new_until => existing,
-            _ => new_until,
-        });
-        drop(guard);
-        self.inner.changed.notify_all();
-        delay
-    }
-
     /// Records a clean provider completion, decaying any accumulated `429`
     /// penalty exponentially back toward `0`.
     pub fn record_success(&self, provider: &str) {
@@ -463,36 +377,12 @@ impl RateGovernor {
             backoff_remaining_ms,
         }
     }
-
-    /// Detects explicit API `429` / rate-limit error phrases in provider output
-    /// and extracts an optional `Retry-After: <seconds>` hint.
-    pub fn detect_rate_limit_signal(text: &str) -> Option<Duration> {
-        let lower = text.to_ascii_lowercase();
-        let is_429 = lower.contains("429 too many requests")
-            || lower.contains("http 429")
-            || lower.contains("status 429")
-            || lower.contains("status: 429")
-            || lower.contains("rate_limit_error")
-            || lower.contains("rate limit exceeded");
-        if !is_429 {
-            return None;
-        }
-        let hint_secs = lower
-            .split("retry-after")
-            .nth(1)
-            .and_then(|tail| {
-                let cleaned = tail.trim_start_matches([':', '=', ' ']);
-                let digits: String = cleaned.chars().take_while(|c| c.is_ascii_digit()).collect();
-                digits.parse::<u64>().ok()
-            })
-            .unwrap_or(0);
-        Some(Duration::from_secs(hint_secs))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     #[test]
     fn cap_enforcement_across_many_parallel_lanes_and_independent_providers() {
@@ -562,89 +452,5 @@ mod tests {
         assert_eq!(gov.snapshot("manvi").in_flight, 1);
         drop(reacquired);
         assert_eq!(gov.snapshot("manvi").in_flight, 0);
-    }
-
-    #[test]
-    fn exponential_jittered_429_backoff_and_decay_behavior() {
-        // Seconds, not milliseconds: a backoff must outlast any pause a loaded
-        // runner puts between recording a 429 and the check that it still
-        // blocks. At 40 ms, a 30 ms pause let it lapse first. Nothing on this
-        // governor waits for a backoff to end; `short` below does.
-        let gov = RateGovernor::new(RateGovernorConfig {
-            default_max_concurrent: 4,
-            provider_caps: HashMap::new(),
-            base_backoff: Duration::from_secs(40),
-            max_backoff: Duration::from_secs(400),
-            jitter_ratio: 0.25,
-        });
-
-        let d1 = gov.record_rate_limit("agy", None);
-        assert!((30_000..=50_000).contains(&d1.as_millis()), "d1={d1:?}");
-        let wait = gov.try_acquire("agy").unwrap_err();
-        assert!(matches!(
-            wait.reason,
-            RateWaitReason::RateLimitBackoff {
-                consecutive_429s: 1,
-                ..
-            }
-        ));
-
-        let d2 = gov.record_rate_limit("agy", None);
-        assert!((60_000..=100_000).contains(&d2.as_millis()), "d2={d2:?}");
-
-        let d3 = gov.record_rate_limit("agy", Some(Duration::from_secs(250)));
-        assert!((187_500..=312_500).contains(&d3.as_millis()), "d3={d3:?}");
-        assert_eq!(gov.snapshot("agy").consecutive_429s, 3);
-
-        // Success halves penalty until cleared (3 -> 1 -> 0).
-        gov.record_success("agy");
-        assert_eq!(gov.snapshot("agy").consecutive_429s, 1);
-        gov.record_success("agy");
-        assert_eq!(gov.snapshot("agy").consecutive_429s, 0);
-        // A success decays the penalty but does not end a backoff still running.
-        assert!(gov.try_acquire("agy").is_err());
-
-        // Wait for cooldown to expire, then acquire succeeds.
-        let short = RateGovernor::new(RateGovernorConfig {
-            base_backoff: Duration::from_millis(40),
-            max_backoff: Duration::from_millis(400),
-            jitter_ratio: 0.25,
-            ..Default::default()
-        });
-        let d = short.record_rate_limit("agy", None);
-        std::thread::sleep(d + Duration::from_millis(20));
-        assert!(short.try_acquire("agy").is_ok());
-
-        // Jitter spreads delays across concurrent 429 recordings.
-        let mut delays = Vec::new();
-        for _ in 0..8 {
-            let g = RateGovernor::new(RateGovernorConfig {
-                base_backoff: Duration::from_millis(1000),
-                max_backoff: Duration::from_secs(10),
-                jitter_ratio: 0.25,
-                ..Default::default()
-            });
-            delays.push(g.record_rate_limit("grok", None));
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let min = delays.iter().min().unwrap();
-        let max = delays.iter().max().unwrap();
-        assert!(min < max, "expected jitter variation, got {delays:?}");
-    }
-
-    #[test]
-    fn detects_429_rate_limit_signals_and_retry_after() {
-        assert_eq!(
-            RateGovernor::detect_rate_limit_signal("cargo test 429 passed"),
-            None
-        );
-        assert_eq!(
-            RateGovernor::detect_rate_limit_signal("HTTP 429 Too Many Requests\nRetry-After: 12"),
-            Some(Duration::from_secs(12))
-        );
-        assert_eq!(
-            RateGovernor::detect_rate_limit_signal("error: rate_limit_error"),
-            Some(Duration::ZERO)
-        );
     }
 }
