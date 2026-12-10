@@ -1,15 +1,21 @@
 import { beginGeneration } from "../async/guard";
 import { formatError } from "../ui/formatError";
 import type { InvokeFn } from "../stores/graphStore";
-import type { DiffPayload, RepoSession, SelectionKind } from "./storeTypes";
+import type { ActivePayloadPatch, DiffPayload, RepoSession, SelectionKind } from "./storeTypes";
 
 type SessionPatch = Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>);
 
 export interface DiffSelectionDeps {
   invoke: InvokeFn;
   activeSession(): RepoSession | undefined;
+  activeSelectedDiff(): string | null;
   /** Applies a patch to the session if it is still at `generation`; see `applyToSession`. */
-  applyToSession(id: string, generation: number, patch: SessionPatch): boolean;
+  applyToSession(
+    id: string,
+    generation: number,
+    patch: SessionPatch,
+    payloadPatch?: ActivePayloadPatch,
+  ): boolean;
   /** The store's navigation epoch, which moves when the user opens or switches tabs. */
   openEpoch(): number;
 }
@@ -96,7 +102,7 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
       session.selectedCompareBase === target.compareBase &&
       session.selectedIsStaged === target.isStaged &&
       session.selectedIgnoreWhitespace === target.ignoreWhitespace &&
-      session.selectedDiff !== null;
+      deps.activeSelectedDiff() !== null;
     if (unchanged) return;
     deps.applyToSession(session.id, session.generation, { selectedDiffPending: true, selectedDiffError: null });
   };
@@ -108,14 +114,18 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
    * `error` is untouched (it means "status unavailable", which this is not).
    */
   const failFetch = (session: RepoSession, generation: number, err: unknown, selection: SessionPatch): void => {
-    deps.applyToSession(session.id, generation, (current) => ({
-      ...(typeof selection === "function" ? selection(current) : selection),
-      selectedDiff: null,
-      selectedDiffTruncated: false,
-      selectedDiffTruncationReason: null,
-      selectedDiffError: formatError(err),
-      selectedDiffPending: false,
-    }));
+    deps.applyToSession(
+      session.id,
+      generation,
+      (current) => ({
+        ...(typeof selection === "function" ? selection(current) : selection),
+        selectedDiffTruncated: false,
+        selectedDiffTruncationReason: null,
+        selectedDiffError: formatError(err),
+        selectedDiffPending: false,
+      }),
+      { selectedDiff: null },
+    );
   };
 
   return {
@@ -170,16 +180,20 @@ export function createDiffSelection(deps: DiffSelectionDeps) {
         }
         const diff = await pending;
         if (!selectionGeneration.isCurrent(token)) return;
-        deps.applyToSession(session.id, generation, (current) => ({
-          ...target,
-          selectedDiff: diff.text,
-          selectedDiffTruncated: diff.truncated,
-          selectedDiffTruncationReason: diff.truncation_reason ?? null,
-          selectedDiffPending: false,
-          selectedDiffError: null,
-          ...(spec.worktree ? { selectedIgnoreWhitespace: ignoreWhitespace } : {}),
-          ...history(current),
-        }));
+        deps.applyToSession(
+          session.id,
+          generation,
+          (current) => ({
+            ...target,
+            selectedDiffTruncated: diff.truncated,
+            selectedDiffTruncationReason: diff.truncation_reason ?? null,
+            selectedDiffPending: false,
+            selectedDiffError: null,
+            ...(spec.worktree ? { selectedIgnoreWhitespace: ignoreWhitespace } : {}),
+            ...history(current),
+          }),
+          { selectedDiff: diff.text },
+        );
       } catch (err: unknown) {
         if (!selectionGeneration.isCurrent(token)) return;
         // A fetch that errored is not still running: the flag clears with it.

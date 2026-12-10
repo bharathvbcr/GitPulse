@@ -122,6 +122,9 @@ export interface TabActionsDeps {
   getInternal(): InternalState;
   setWorkspaceError(error: string | null): void;
   setSessions(sessions: Record<string, RepoSession>): void;
+  clearActivePayload(): void;
+  supersedeDiffSelection?(): void;
+  refetchSelectedDiff?(): Promise<void>;
   replaceWorkspace(next: WorkspaceTabs): void;
   putSession(session: RepoSession): void;
   activeSession(): RepoSession | undefined;
@@ -278,6 +281,7 @@ export function createTabActions(deps: TabActionsDeps) {
     closedPaths: readonly string[];
   }): Promise<void> {
     deps.commitEdit(opts.closedPaths);
+    const previousActiveId = deps.getInternal().workspace.activeId;
     deps.replaceWorkspace(opts.nextWorkspace);
     const remaining = new Set(opts.nextWorkspace.tabs.map((tab) => tab.id));
     const sessions: Record<string, RepoSession> = {};
@@ -285,18 +289,39 @@ export function createTabActions(deps: TabActionsDeps) {
       if (remaining.has(key)) sessions[key] = session;
     }
     deps.setSessions(sessions);
+    const activeChanged = previousActiveId !== opts.nextWorkspace.activeId;
+    if (
+      activeChanged ||
+      (deps.getInternal().activePayload !== null &&
+        !remaining.has(deps.getInternal().activePayload!.tabId))
+    ) {
+      deps.clearActivePayload();
+      deps.supersedeDiffSelection?.();
+      if (previousActiveId) sessionBook.hydratedAt.delete(previousActiveId);
+    }
     statusPoller.stop();
     for (const tab of opts.closedTabs) {
       await releaseSession(tab.id, tab.path);
     }
     const revealed = deps.activeSession();
+    let bumpedRevealed: RepoSession | undefined;
     if (revealed) {
-      deps.putSession(deps.bumped(revealed));
+      bumpedRevealed = deps.bumped(revealed);
+      deps.putSession(bumpedRevealed);
       statusPoller.ensure();
     }
     deps.syncFilterFromSession(deps.activeSession());
     deps.publish();
     deps.revealGraph(deps.activeSession());
+    if (
+      activeChanged &&
+      bumpedRevealed &&
+      !bumpedRevealed.trustRequired &&
+      !bumpedRevealed.missing
+    ) {
+      void hydration.hydrate(bumpedRevealed.id, bumpedRevealed.path, bumpedRevealed.generation);
+      void deps.refetchSelectedDiff?.();
+    }
     deps.flushPersist();
   }
 
@@ -450,6 +475,7 @@ export function createTabActions(deps: TabActionsDeps) {
       deps.publish();
       return false;
     }
+    const previousActiveId = deps.getInternal().workspace.activeId;
     if (!extras.keepEpoch && opened.created) deps.commitEdit();
     deps.replaceWorkspace({
       ...opened.workspace,
@@ -457,6 +483,14 @@ export function createTabActions(deps: TabActionsDeps) {
         (item) => !sameRepo(item, path, options),
       ),
     });
+    if (
+      previousActiveId &&
+      previousActiveId !== deps.getInternal().workspace.activeId
+    ) {
+      deps.clearActivePayload();
+      deps.supersedeDiffSelection?.();
+      sessionBook.hydratedAt.delete(previousActiveId);
+    }
     if (opened.created && !extras.keepEpoch) {
       placeBesideFamily(
         opened.id,
@@ -527,6 +561,9 @@ export function createTabActions(deps: TabActionsDeps) {
     if (shouldPresent && !extras.keepEpoch) {
       await watchCoordinator.noteTabActivated(path);
     }
+    if (shouldPresent && existing && !session.trustRequired && !session.missing) {
+      void deps.refetchSelectedDiff?.();
+    }
     await hydration.hydrate(opened.id, path, session.generation);
     const latest = deps.getInternal().sessions[opened.id];
     if (
@@ -558,11 +595,17 @@ export function createTabActions(deps: TabActionsDeps) {
 
   async function activateTab(id: string, extras: { force?: boolean } = {}): Promise<void> {
     deps.bumpOpenEpoch();
+    const previousActiveId = deps.getInternal().workspace.activeId;
     const current = deps.getInternal().sessions[id];
     if (!extras.force && current?.trustRequired) {
-      if (deps.getInternal().workspace.activeId !== id) {
+      if (previousActiveId !== id) {
         const next = activateWorkspaceTab(deps.getInternal().workspace, id);
         if (next === deps.getInternal().workspace) return;
+        if (previousActiveId) {
+          deps.clearActivePayload();
+          deps.supersedeDiffSelection?.();
+          sessionBook.hydratedAt.delete(previousActiveId);
+        }
         deps.replaceWorkspace(next);
       }
       deps.syncFilterFromSession(current);
@@ -570,10 +613,15 @@ export function createTabActions(deps: TabActionsDeps) {
       await grantTrust(id);
       return;
     }
-    if (!extras.force && deps.getInternal().workspace.activeId === id) return;
-    if (deps.getInternal().workspace.activeId !== id) {
+    if (!extras.force && previousActiveId === id) return;
+    if (previousActiveId !== id) {
       const next = activateWorkspaceTab(deps.getInternal().workspace, id);
       if (next === deps.getInternal().workspace) return;
+      if (previousActiveId) {
+        deps.clearActivePayload();
+        deps.supersedeDiffSelection?.();
+        sessionBook.hydratedAt.delete(previousActiveId);
+      }
       deps.replaceWorkspace(next);
     }
     const session = deps.getInternal().sessions[id];
@@ -591,6 +639,7 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.putSession({ ...activation, isLoading: !session.hasHydrated, error: null });
     deps.publish();
     deps.revealGraph(activation);
+    void deps.refetchSelectedDiff?.();
     const refreshOwed = watchCoordinator.refreshOwedFor(session.path);
     watchCoordinator.onActivated(session.path);
     statusPoller.resetDuration();
@@ -976,6 +1025,8 @@ export function createTabActions(deps: TabActionsDeps) {
           lastClosed: persisted.lastClosed,
         });
         deps.setSessions({});
+        deps.clearActivePayload();
+        deps.supersedeDiffSelection?.();
         familyUnknown.clear();
         const ordered = [...persisted.tabs];
         let activated = false;

@@ -6,11 +6,15 @@ import type { RepoChange } from "./events";
 import type { OperationState, RepoOperation } from "./operation";
 import type { createSessionBook } from "./sessionBook";
 import { parseStashList, type StashEntry } from "./stash";
+import { summarizeBranchSync, summarizeStatuses } from "./sessionSummary";
 import type {
+  ActivePayloadPatch,
+  ActiveTabPayload,
   BranchStatsReport,
   FileStatus,
   RepoSession,
   ResolvedRepo,
+  SessionSummary,
 } from "./storeTypes";
 import { needsFullPoll } from "./watchState";
 
@@ -118,16 +122,32 @@ export type HydrationSessionPatch =
   | Partial<RepoSession>
   | ((current: RepoSession) => Partial<RepoSession>);
 
-function withoutStatuses(patch: Partial<RepoSession>): Partial<RepoSession> {
-  const kept = { ...patch };
-  delete kept.statuses;
+export type HydrationPayloadPatch =
+  | ActivePayloadPatch
+  | ((current: ActiveTabPayload) => ActivePayloadPatch);
+
+function withoutStatusSummary(summary: Partial<SessionSummary>): Partial<SessionSummary> {
+  const kept = { ...summary };
+  delete kept.isDirty;
+  delete kept.changedCount;
+  delete kept.conflictedCount;
+  delete kept.stagedCount;
+  delete kept.additions;
+  delete kept.deletions;
+  delete kept.churnPartial;
   return kept;
 }
 
 export interface HydrationDeps {
   invoke: InvokeFn;
   sessionById(id: string): RepoSession | undefined;
-  applyToSession(id: string, generation: number, patchOrFn: HydrationSessionPatch): boolean;
+  payloadFor(id: string): ActiveTabPayload | null;
+  applyToSession(
+    id: string,
+    generation: number,
+    patchOrFn: HydrationSessionPatch,
+    payloadPatchOrFn?: HydrationPayloadPatch,
+  ): boolean;
   sessionBook: ReturnType<typeof createSessionBook>;
   onContentRevision(path: string, revision: string): void;
   now?: () => number;
@@ -240,9 +260,10 @@ export function createHydrationController(deps: HydrationDeps) {
     live: RepoSession,
     snapshot: T,
   ): { patch: T; drainVerified: boolean } {
-    if (live.branches.length === 0) return { patch: snapshot, drainVerified: false };
+    const liveBranches = deps.payloadFor(id)?.branches ?? [];
+    if (liveBranches.length === 0) return { patch: snapshot, drainVerified: false };
     const liveByKey = new Map(
-      live.branches.map((b) => [branchStatsKey(b.name, b.is_remote, b.remote_name), b]),
+      liveBranches.map((b) => [branchStatsKey(b.name, b.is_remote, b.remote_name), b]),
     );
 
     const liveReady = !live.statsPending && !live.statsFailed;
@@ -250,22 +271,22 @@ export function createHydrationController(deps: HydrationDeps) {
     const wasCleanlyDrained =
       liveReady &&
       !statsInflight.has(id) &&
-      drainedRecord?.signature === branchTipSignature(live.branches);
-    const liveDefault = live.branches.find((b) => !b.is_remote && b.is_default)?.name ?? null;
+      drainedRecord?.signature === branchTipSignature(liveBranches);
+    const liveDefault = liveBranches.find((b) => !b.is_remote && b.is_default)?.name ?? null;
     const snapDefault = snapshot.branches.find((b) => !b.is_remote && b.is_default)?.name ?? null;
     const drainedBase =
       wasCleanlyDrained && typeof drainedRecord?.comparedTo === "string" && drainedRecord.comparedTo.length > 0
         ? drainedRecord.comparedTo
         : undefined;
     const measuredBase =
-      live.branches.find(
+      liveBranches.find(
         (b) => typeof b.compared_to === "string" && b.compared_to.length > 0,
       )?.compared_to ??
       drainedBase ??
       liveDefault;
     const findNamedRef = (list: BranchInfo[], refName: string) =>
       list.find((b) => b.name === refName);
-    const liveBase = measuredBase ? findNamedRef(live.branches, measuredBase) : undefined;
+    const liveBase = measuredBase ? findNamedRef(liveBranches, measuredBase) : undefined;
     const snapBase = measuredBase ? findNamedRef(snapshot.branches, measuredBase) : undefined;
     const baseStable =
       liveReady &&
@@ -276,7 +297,7 @@ export function createHydrationController(deps: HydrationDeps) {
       liveDefault === snapDefault;
 
     const liveLocalNames = new Set(
-      live.branches.filter((b) => !b.is_remote).map((b) => b.name),
+      liveBranches.filter((b) => !b.is_remote).map((b) => b.name),
     );
     const snapLocalNames = new Set(
       snapshot.branches.filter((b) => !b.is_remote).map((b) => b.name),
@@ -288,7 +309,7 @@ export function createHydrationController(deps: HydrationDeps) {
 
     const donorByTip = new Map<string, BranchInfo>();
     if (baseStable && measuredBase) {
-      for (const b of live.branches) {
+      for (const b of liveBranches) {
         if (
           !b.is_remote &&
           b.compared_to === measuredBase &&
@@ -298,7 +319,7 @@ export function createHydrationController(deps: HydrationDeps) {
           donorByTip.set(b.tip_commit_id, b);
         }
       }
-      for (const b of live.branches) {
+      for (const b of liveBranches) {
         if (
           b.is_remote &&
           !liveLocalNames.has(strippedRemoteName(b)) &&
@@ -325,7 +346,7 @@ export function createHydrationController(deps: HydrationDeps) {
       const carried = liveByKey.get(branchStatsKey(b.name, b.is_remote, b.remote_name));
       const carriedBaseMoved = (() => {
         if (!carried?.compared_to) return false;
-        const prevRef = findNamedRef(live.branches, carried.compared_to);
+        const prevRef = findNamedRef(liveBranches, carried.compared_to);
         const nextRef = findNamedRef(snapshot.branches, carried.compared_to);
         return !!prevRef && !!nextRef && prevRef.tip_commit_id !== nextRef.tip_commit_id;
       })();
@@ -402,6 +423,7 @@ export function createHydrationController(deps: HydrationDeps) {
     const landedAt = sessionBook.hydratedAt.get(id);
     return (
       !!session &&
+      deps.payloadFor(id) !== null &&
       session.generation === generation &&
       session.hasHydrated &&
       !session.error &&
@@ -420,11 +442,18 @@ export function createHydrationController(deps: HydrationDeps) {
   ): Promise<void> {
     if (statsInflight.has(id)) return;
     const known = deps.sessionById(id);
+    const knownPayload = deps.payloadFor(id);
+    if (!knownPayload) {
+      if (known && known.generation === generation && known.statsPending) {
+        deps.applyToSession(id, generation, { statsPending: false });
+      }
+      return;
+    }
     if (
       known &&
       known.generation === generation &&
       !known.statsFailed &&
-      statsDrained.get(id)?.signature === branchTipSignature(known.branches)
+      statsDrained.get(id)?.signature === branchTipSignature(knownPayload.branches)
     ) {
       // Complete for this generation: a pending flag carried over an
       // activation (`bumped` keeps it while a drain runs) has nothing left to wait for.
@@ -433,20 +462,23 @@ export function createHydrationController(deps: HydrationDeps) {
     }
     statsInflight.add(id);
     const liveNow = deps.sessionById(id);
+    const liveNowPayload = deps.payloadFor(id);
     if (
       liveNow &&
+      liveNowPayload &&
       liveNow.generation === generation &&
       (liveNow.statsFailed ||
-        liveNow.branches.some((b) => b.compared_to === undefined))
+        liveNowPayload.branches.some((b) => b.compared_to === undefined))
     ) {
       deps.applyToSession(id, generation, { statsPending: true });
     }
     const start = deps.sessionById(id);
-    if (!start || start.generation !== generation) {
+    const startPayload = deps.payloadFor(id);
+    if (!start || !startPayload || start.generation !== generation) {
       statsInflight.delete(id);
       return;
     }
-    const startSignature = branchTipSignature(start.branches);
+    const startSignature = branchTipSignature(startPayload.branches);
     const collected = new Map<string, { tip: string; stats: Partial<BranchInfo> }>();
     const withCollectedStats = (list: BranchInfo[]): BranchInfo[] =>
       list.map((branch) => {
@@ -466,11 +498,17 @@ export function createHydrationController(deps: HydrationDeps) {
         return;
       }
       if (dirty) {
-        deps.applyToSession(id, generation, (current) => ({
-          branches: withCollectedStats(current.branches),
-          statsPending: pending,
-          statsFailed: failed,
-        }));
+        deps.applyToSession(
+          id,
+          generation,
+          {
+            statsPending: pending,
+            statsFailed: failed,
+          },
+          (currentPayload) => ({
+            branches: withCollectedStats(currentPayload.branches),
+          }),
+        );
         dirty = false;
         return;
       }
@@ -488,7 +526,8 @@ export function createHydrationController(deps: HydrationDeps) {
           repoPath: path,
         });
         const session = deps.sessionById(id);
-        if (!session || session.generation !== generation) return;
+        const sessionPayload = deps.payloadFor(id);
+        if (!session || !sessionPayload || session.generation !== generation) return;
 
         lastBatchHadFailures = report.compute_failures > 0;
         if (typeof report.compared_to === "string" && report.compared_to.length > 0) {
@@ -515,7 +554,7 @@ export function createHydrationController(deps: HydrationDeps) {
             },
           });
         }
-        for (const branch of session.branches) {
+        for (const branch of sessionPayload.branches) {
           const update = updates.get(branchStatsKey(branch.name, branch.is_remote, branch.remote_name));
           if (update && update.tip_commit_id === branch.tip_commit_id) batchTouched = true;
         }
@@ -531,12 +570,14 @@ export function createHydrationController(deps: HydrationDeps) {
       }
       flush(false, !drainedCleanly || lastBatchHadFailures);
       const settled = deps.sessionById(id);
+      const settledPayload = deps.payloadFor(id);
       if (
         settled &&
+        settledPayload &&
         settled.generation === generation &&
         drainedCleanly &&
         !lastBatchHadFailures &&
-        branchTipSignature(settled.branches) === startSignature
+        branchTipSignature(settledPayload.branches) === startSignature
       ) {
         statsDrained.set(id, {
           signature: startSignature,
@@ -556,7 +597,7 @@ export function createHydrationController(deps: HydrationDeps) {
       // `statsPending` again and clears it only when it has drained.
       const live = deps.sessionById(id);
       if (live && live.generation !== generation) {
-        if (live.hasHydrated && !live.error && !live.trustRequired) {
+        if (live.hasHydrated && !live.error && !live.trustRequired && deps.payloadFor(id)) {
           void fetchBranchStats(id, live.path, live.generation);
         } else if (live.statsPending) {
           // Nothing will drain it (the tab shows its error or trust prompt):
@@ -589,80 +630,142 @@ export function createHydrationController(deps: HydrationDeps) {
       statusControllers.set(id, statusController);
     }
     try {
-      let patch: Partial<RepoSession> = {};
+      let sessionPatch: Partial<RepoSession> = {};
+      let payloadPatch: ActivePayloadPatch = {};
+      let summaryUpdate: Partial<SessionSummary> = {};
       let drainVerified = false;
       if (facet === "status") {
         const pendingStatus = loadFileStatusFacet(path, statusController?.signal);
         previousStatus?.abort();
         const statusData = await pendingStatus;
         if (snapshotRuns.get(id) !== run) return;
-        patch = statusData;
+        sessionPatch = {
+          statusPollFailures: statusData.statusPollFailures,
+          statusUnavailableSince: statusData.statusUnavailableSince,
+        };
+        payloadPatch = { statuses: statusData.statuses };
+        summaryUpdate = summarizeStatuses(statusData.statuses);
       } else if (facet === "branches") {
         const branchData = await loadBranchGraphFacet(path);
         if (snapshotRuns.get(id) !== run) return;
         const live = deps.sessionById(id);
-        if (live) {
-          const carried = withCarriedChurn(id, live, branchData);
-          patch = carried.patch;
-          drainVerified = carried.drainVerified;
-        } else {
-          patch = branchData;
-        }
+        const appliedBranches = live
+          ? (() => {
+              const carried = withCarriedChurn(id, live, branchData);
+              drainVerified = carried.drainVerified;
+              return carried.patch;
+            })()
+          : branchData;
+        sessionPatch = {
+          currentBranch: appliedBranches.currentBranch,
+          defaultBranch: appliedBranches.defaultBranch,
+        };
+        payloadPatch = { branches: appliedBranches.branches };
+        summaryUpdate = {
+          sync: summarizeBranchSync(appliedBranches.branches, appliedBranches.currentBranch),
+        };
       } else if (facet === "metadata") {
         const metaData = await loadMetadataFacet(path);
         if (snapshotRuns.get(id) !== run) return;
-        patch = metaData;
+        sessionPatch = {
+          tagsTruncated: metaData.tagsTruncated,
+          tagsFailed: metaData.tagsFailed,
+          operation: metaData.operation,
+          stashFailed: metaData.stashFailed,
+          stashTruncated: metaData.stashTruncated,
+          fetchedAt: metaData.fetchedAt,
+        };
+        payloadPatch = {
+          tags: metaData.tags,
+          stashEntries: metaData.stashEntries,
+        };
+        summaryUpdate = { stashCount: metaData.stashEntries.length };
       } else {
         const pendingSnapshot = loadSnapshot(path, statusController?.signal);
         previousStatus?.abort();
         const raw = await pendingSnapshot;
         if (snapshotRuns.get(id) !== run) return;
         const live = deps.sessionById(id);
-        if (live) {
-          const carried = withCarriedChurn(id, live, raw);
-          patch = carried.patch;
-          drainVerified = carried.drainVerified;
-        } else {
-          patch = raw;
-        }
+        const appliedSnapshot = live
+          ? (() => {
+              const carried = withCarriedChurn(id, live, raw);
+              drainVerified = carried.drainVerified;
+              return carried.patch;
+            })()
+          : raw;
+        sessionPatch = {
+          statusPollFailures: appliedSnapshot.statusPollFailures,
+          statusUnavailableSince: appliedSnapshot.statusUnavailableSince,
+          currentBranch: appliedSnapshot.currentBranch,
+          defaultBranch: appliedSnapshot.defaultBranch,
+          tagsTruncated: appliedSnapshot.tagsTruncated,
+          tagsFailed: appliedSnapshot.tagsFailed,
+          operation: appliedSnapshot.operation,
+          stashFailed: appliedSnapshot.stashFailed,
+          stashTruncated: appliedSnapshot.stashTruncated,
+          fetchedAt: appliedSnapshot.fetchedAt,
+        };
+        payloadPatch = {
+          statuses: appliedSnapshot.statuses,
+          branches: appliedSnapshot.branches,
+          tags: appliedSnapshot.tags,
+          stashEntries: appliedSnapshot.stashEntries,
+        };
+        summaryUpdate = {
+          ...summarizeStatuses(appliedSnapshot.statuses),
+          sync: summarizeBranchSync(appliedSnapshot.branches, appliedSnapshot.currentBranch),
+          stashCount: appliedSnapshot.stashEntries.length,
+        };
       }
 
       // A poll that started after this read began and applied before it landed
       // holds newer statuses than this read; the rest of the patch still lands.
-      if ((statusPollApplied.get(id) ?? 0) !== pollsAtStart) patch = withoutStatuses(patch);
+      if ((statusPollApplied.get(id) ?? 0) !== pollsAtStart) {
+        const keptPayload = { ...payloadPatch };
+        delete keptPayload.statuses;
+        payloadPatch = keptPayload;
+        summaryUpdate = withoutStatusSummary(summaryUpdate);
+      }
 
-      deps.applyToSession(id, generation, {
-        ...patch,
-        isLoading: false,
-        error: null,
-        trustRequired: false,
-        missing: false,
-        hasHydrated: true,
-        ...(facet === "status" || facet === "all"
-          ? { statusPollFailures: 0, statusUnavailableSince: null }
-          : {}),
-      });
+      deps.applyToSession(
+        id,
+        generation,
+        (current) => ({
+          ...sessionPatch,
+          summary: { ...current.summary, ...summaryUpdate },
+          isLoading: false,
+          error: null,
+          trustRequired: false,
+          missing: false,
+          hasHydrated: true,
+          ...(facet === "status" || facet === "all"
+            ? { statusPollFailures: 0, statusUnavailableSince: null }
+            : {}),
+        }),
+        payloadPatch,
+      );
 
       if (facet === "all" || facet === "branches") {
         const current = deps.sessionById(id);
         if (current?.generation === generation) {
-          if (drainVerified && !statsInflight.has(id)) {
+          const currentPayload = deps.payloadFor(id);
+          if (currentPayload && drainVerified && !statsInflight.has(id)) {
             const comparedTo =
               statsDrained.get(id)?.comparedTo ??
-              current.branches.find(
+              currentPayload.branches.find(
                 (b) => typeof b.compared_to === "string" && b.compared_to.length > 0,
               )?.compared_to ??
               null;
             statsDrained.set(id, {
-              signature: branchTipSignature(current.branches),
+              signature: branchTipSignature(currentPayload.branches),
               comparedTo,
             });
           }
           if (facet === "all") {
-            sessionBook.hydratedAt.set(id, now());
+            if (currentPayload) sessionBook.hydratedAt.set(id, now());
             deps.onContentRevision(path, `${generation}:${run}`);
           }
-          void fetchBranchStats(id, path, generation);
+          if (currentPayload) void fetchBranchStats(id, path, generation);
         }
       }
     } catch (err: unknown) {

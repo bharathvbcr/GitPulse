@@ -42,7 +42,12 @@ import { autoInit } from "../codeintel/autoInit";
 import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
-import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import {
+  parseStashList,
+  type StashAction,
+  type StashEntry,
+  type StashSaveOptions,
+} from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
 import {
   parseGitPreflight,
@@ -127,7 +132,13 @@ import {
   REPOSITORY_CHANGED,
   WORKTREE_ONLY,
 } from "../repos/mutationRunner";
+import {
+  emptyActivePayload,
+  sessionSummariesEqual,
+} from "../repos/sessionSummary";
 import type {
+  ActivePayloadPatch,
+  ActiveTabPayload,
   MutationOutcome,
   MutationTarget,
   ResetMode,
@@ -142,10 +153,13 @@ import type {
   RepoState,
   InternalState,
   RepoStoreDeps,
+  SessionSummary,
 } from "../repos/storeTypes";
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
 
 export type {
+  ActivePayloadPatch,
+  ActiveTabPayload,
   MutationOutcome,
   MutationTarget,
   ResetMode,
@@ -159,6 +173,7 @@ export type {
   RepoSession,
   RepoState,
   RepoStoreDeps,
+  SessionSummary,
 };
 export type { BranchInfo, TagInfo, ViewTab };
 export type { OperationAction, OperationState, RepoOperation };
@@ -210,6 +225,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   let internal: InternalState = {
     workspace: emptyWorkspace(),
     sessions: {},
+    activePayload: null,
     workspaceError: null,
   };
 
@@ -381,6 +397,25 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     internal.sessions[session.id] = session;
   }
 
+  function activePayloadFor(id: string): ActiveTabPayload | null {
+    return internal.activePayload?.tabId === id ? internal.activePayload : null;
+  }
+
+  function activeStatuses(): readonly FileStatus[] {
+    const activeId = internal.workspace.activeId;
+    return activeId ? (activePayloadFor(activeId)?.statuses ?? []) : [];
+  }
+
+  function activeSelectedDiff(): string | null {
+    const activeId = internal.workspace.activeId;
+    return activeId ? (activePayloadFor(activeId)?.selectedDiff ?? null) : null;
+  }
+
+  function clearActivePayload(): void {
+    if (internal.activePayload === null) return;
+    internal = { ...internal, activePayload: null };
+  }
+
   function activeSession(): RepoSession | undefined {
     const id = internal.workspace.activeId;
     return id ? internal.sessions[id] : undefined;
@@ -397,6 +432,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     for (const key of Object.keys(patch) as (keyof RepoSession)[]) {
       const incoming = patch[key];
       if (incoming === session[key]) continue;
+      if (key === "summary") {
+        if (sessionSummariesEqual(session.summary, incoming as SessionSummary)) continue;
+        return false;
+      }
       if (key === "watch") {
         if (watchStatesEqual(session.watch, incoming as unknown as WatchState)) continue;
         return false;
@@ -424,16 +463,58 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return true;
   }
 
+  function payloadPatchIsNoop(
+    payload: ActiveTabPayload,
+    patch: ActivePayloadPatch,
+  ): boolean {
+    for (const key of Object.keys(patch) as (keyof ActivePayloadPatch)[]) {
+      const incoming = patch[key];
+      if (incoming === payload[key]) continue;
+      if (
+        Array.isArray(incoming) &&
+        Array.isArray(payload[key]) &&
+        shallowRecordListEqual(
+          payload[key] as unknown as Record<string, unknown>[],
+          incoming as unknown as Record<string, unknown>[],
+        )
+      ) {
+        continue;
+      }
+      return false;
+    }
+    return true;
+  }
+
   function applyToSession(
     id: string,
     generation: number,
     patchOrFn: Partial<RepoSession> | ((current: RepoSession) => Partial<RepoSession>),
+    payloadPatchOrFn?:
+      | ActivePayloadPatch
+      | ((current: ActiveTabPayload) => ActivePayloadPatch),
   ) {
     const session = internal.sessions[id];
     if (!session || session.generation !== generation) return false;
     const patch = typeof patchOrFn === "function" ? patchOrFn(session) : patchOrFn;
-    if (patchIsNoop(session, patch)) return false;
-    putSession({ ...session, ...patch });
+    const sessionChanged = !patchIsNoop(session, patch);
+
+    let payloadChanged = false;
+    let nextPayload: ActiveTabPayload | null = internal.activePayload;
+    if (payloadPatchOrFn !== undefined && internal.workspace.activeId === id) {
+      const existing = activePayloadFor(id);
+      const base = existing ?? emptyActivePayload(id);
+      const payloadPatch =
+        typeof payloadPatchOrFn === "function" ? payloadPatchOrFn(base) : payloadPatchOrFn;
+      const hasPayloadKeys = Object.keys(payloadPatch).length > 0;
+      if (hasPayloadKeys && (existing === null || !payloadPatchIsNoop(base, payloadPatch))) {
+        nextPayload = { ...base, ...payloadPatch };
+        payloadChanged = true;
+      }
+    }
+
+    if (!sessionChanged && !payloadChanged) return false;
+    if (sessionChanged) putSession({ ...session, ...patch });
+    if (payloadChanged) internal = { ...internal, activePayload: nextPayload };
     publish();
     return true;
   }
@@ -509,6 +590,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   const hydration = createHydrationController({
     invoke: invokeFn,
     sessionById: (id) => internal.sessions[id],
+    payloadFor: activePayloadFor,
     applyToSession,
     sessionBook,
     onContentRevision: (path, revision) => {
@@ -571,6 +653,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   const statusPoller = createStatusPoller({
     invoke: invokeFn,
     activeSession,
+    activeStatuses,
     sessionById: (id) => internal.sessions[id],
     applyToSession,
     snapshotRunOf: (id) => snapshotRuns.get(id),
@@ -632,6 +715,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     setSessions: (sessions) => {
       internal = { ...internal, sessions };
     },
+    clearActivePayload,
+    supersedeDiffSelection: () => viewNav.supersedeDiffSelection(),
+    refetchSelectedDiff: () => viewNav.refetchSelectedDiff(),
     replaceWorkspace,
     putSession,
     activeSession,
@@ -667,6 +753,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     invoke: invokeFn,
     options,
     activeSession,
+    activeStatuses,
+    activeSelectedDiff,
     applyToSession,
     getOpenEpoch: () => openEpoch,
     bumpOpenEpoch: () => ++openEpoch,
@@ -739,7 +827,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   async function runStageBatch(kind: IndexAction): Promise<MutationOutcome> {
     const session = activeSession();
     if (!session) return { ok: false, error: "No active repository" };
-    const files = session.statuses.filter((file) =>
+    const files = activeStatuses().filter((file) =>
       kind === "unstage" ? file.is_staged : hasUnstagedChanges(file),
     );
     if (files.length === 0) return { ok: true };
@@ -770,6 +858,38 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     }
   }
 
+  /**
+   * Releases the active tab's heavy payload (`selectedDiff`, `statuses`,
+   * `branches`, `tags`, `stashEntries`) during deep idle shedding while
+   * keeping all tab summaries, UI state, selection pointers, and commit drafts
+   * intact. Refuses to shed while a Git mutation is in flight on the active
+   * repository.
+   */
+  function shedActivePayload(): boolean {
+    const active = activeSession();
+    if (active && mutationRunner.holdsPath(active.path)) return false;
+    if (internal.activePayload === null) return false;
+    const shedTabId = internal.activePayload.tabId;
+    viewNav.supersedeDiffSelection();
+    hydration.cancelStatus(shedTabId);
+    sessionBook.hydratedAt.delete(shedTabId);
+    internal = { ...internal, activePayload: null };
+    publish();
+    return true;
+  }
+
+  /**
+   * Asynchronously reloads the active tab's snapshot and selected diff after
+   * `shedActivePayload()` cleared them (e.g. on deep idle resume).
+   */
+  async function restoreActivePayload(): Promise<void> {
+    const session = activeSession();
+    if (!session || session.trustRequired || session.missing) return;
+    if (activePayloadFor(session.id) !== null) return;
+    void viewNav.refetchSelectedDiff();
+    await hydration.hydrate(session.id, session.path, session.generation, "all");
+  }
+
   const store = {
     subscribe,
     currentPath: derived({ subscribe }, (state) => state.currentPath),
@@ -797,6 +917,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     setError,
     trustRepo: (path: string) => requestRepositoryTrust(path, "Trust Repository", invokeFn),
     retainedSessionRecords: (): number => sessionBook.size(),
+    shedActivePayload,
+    restoreActivePayload,
     ...tabActions,
     refresh,
     hydrateFacet: async (repoPath?: string, facet: HydrationFacet = "all") =>
@@ -821,7 +943,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     unstageFile: async (filePath: string) => {
       const session = activeSession();
       if (!session) return { ok: false, error: "No active repository" };
-      const file = session.statuses.find(
+      const file = activeStatuses().find(
         (entry) => entry.path === filePath && entry.is_staged,
       );
       const filePaths = file ? indexSelectionPaths([file], "unstage") : [filePath];
@@ -1426,7 +1548,21 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
             "The stash list couldn't be read, so popping it would target the wrong entry.",
         };
       }
-      const top = session.stashEntries[0];
+      let top = activePayloadFor(session.id)?.stashEntries[0];
+      if (!top && activePayloadFor(session.id) === null && session.summary.stashCount > 0) {
+        try {
+          const parsed = parseStashList(
+            await invokeFn<unknown>("cmd_stash_list", { repoPath: session.path }),
+          );
+          top = parsed.entries[0];
+        } catch {
+          return {
+            ok: false as const,
+            error:
+              "The stash list couldn't be read, so popping it would target the wrong entry.",
+          };
+        }
+      }
       if (!top) return { ok: false as const, error: "Nothing is stashed." };
       return runMutating(
         "unstash",

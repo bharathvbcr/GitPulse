@@ -4,10 +4,17 @@ import { disambiguateLabels, displayName, type PathIdentityOptions } from "./pat
 import { type TabRecord } from "./tabModel";
 import { normalizeTabColor } from "./tabColors";
 import { familyFromCommonDir } from "./repoFamily";
-import { hasUnstagedChanges } from "../files/fileStatus";
 import { WATCH_UNKNOWN } from "./watchState";
 import { IDLE_OPERATION } from "./operation";
-import type { FileStatus, OpenRepoTab, RepoSession, RepoState, InternalState } from "./storeTypes";
+import { EMPTY_SESSION_SUMMARY } from "./sessionSummary";
+import type {
+  ActiveTabPayload,
+  FileStatus,
+  OpenRepoTab,
+  RepoSession,
+  RepoState,
+  InternalState,
+} from "./storeTypes";
 
 /**
  * Session generations never restart — not on close+reopen, not on workspace
@@ -83,11 +90,9 @@ export function createSession(
     isBare: extras.isBare ?? false,
     commonDir: extras.commonDir ?? null,
     pinned: tab.pinned,
-    branches: extras.branches ?? [],
-    tags: extras.tags ?? [],
     currentBranch: extras.currentBranch ?? null,
     defaultBranch: extras.defaultBranch ?? null,
-    statuses: extras.statuses ?? [],
+    summary: extras.summary ?? EMPTY_SESSION_SUMMARY,
     selectedCommitId: extras.selectedCommitId ?? null,
     selectedCompareBase: extras.selectedCompareBase ?? null,
     selectedFilePath: extras.selectedFilePath ?? null,
@@ -99,7 +104,6 @@ export function createSession(
     selectedIgnoreWhitespace:
       extras.selectedIgnoreWhitespace ?? get(interfaceStore).diffIgnoreWhitespace,
     selectionKind: extras.selectionKind ?? "file",
-    selectedDiff: extras.selectedDiff ?? null,
     selectedDiffTruncated: extras.selectedDiffTruncated ?? false,
     selectedDiffTruncationReason: extras.selectedDiffTruncationReason ?? null,
     selectedDiffPending: extras.selectedDiffPending ?? false,
@@ -122,7 +126,6 @@ export function createSession(
     statusPollFailures: extras.statusPollFailures ?? 0,
     statusUnavailableSince: extras.statusUnavailableSince ?? null,
     operation: extras.operation ?? IDLE_OPERATION,
-    stashEntries: extras.stashEntries ?? [],
     stashFailed: extras.stashFailed ?? false,
     stashTruncated: extras.stashTruncated ?? false,
     tagsTruncated: extras.tagsTruncated ?? false,
@@ -230,14 +233,19 @@ export function project(
   const active = internal.workspace.activeId
     ? internal.sessions[internal.workspace.activeId]
     : undefined;
-  const counts = active ? countStatuses(cache, active.statuses) : null;
-  return projectRest(internal, openTabs, active, counts?.conflicted ?? 0, counts?.staged ?? 0);
-}
-
-/** Ahead and behind of the session's current branch; null when it has none to measure. */
-function syncOf(session: RepoSession): { ahead: number; behind: number } | null {
-  const current = session.branches.find((item) => item.is_current || item.name === session.currentBranch);
-  return current ? { ahead: current.ahead_count ?? 0, behind: current.behind_count ?? 0 } : null;
+  const payload =
+    active && internal.activePayload?.tabId === active.id
+      ? internal.activePayload
+      : null;
+  const counts = payload ? countStatuses(cache, payload.statuses) : null;
+  return projectRest(
+    internal,
+    openTabs,
+    active,
+    payload,
+    counts?.conflicted ?? 0,
+    counts?.staged ?? 0,
+  );
 }
 
 function projectTab(
@@ -247,7 +255,7 @@ function projectTab(
   label: string,
   options: PathIdentityOptions,
 ): OpenRepoTab {
-    const statuses = session?.statuses ?? [];
+    const summary = session?.summary ?? EMPTY_SESSION_SUMMARY;
     const family = familyFromCommonDir(session?.commonDir, options);
     return {
       id: tab.id,
@@ -261,17 +269,17 @@ function projectTab(
       familyRoot: family?.root ?? null,
       isActive,
       isBare: session?.isBare ?? false,
-      isDirty: statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted),
+      isDirty: summary.isDirty,
       isLoading: session?.isLoading ?? false,
       error: session?.error ?? null,
       trustRequired: session?.trustRequired === true,
       missing: session?.missing === true,
       currentBranch: session?.currentBranch ?? null,
-      conflictedCount: statuses.filter((file) => file.is_conflicted).length,
-      changedCount: new Set(statuses.map((file) => file.path)).size,
+      conflictedCount: summary.conflictedCount,
+      changedCount: summary.changedCount,
       watch: session?.watch.status ?? "unknown",
       countsKnown: session?.hasHydrated === true,
-      sync: session?.hasHydrated === true ? syncOf(session) : null,
+      sync: session?.hasHydrated === true ? summary.sync : null,
       fetchedAt: session?.hasHydrated === true ? session.fetchedAt : undefined,
     };
 }
@@ -290,6 +298,7 @@ function projectRest(
   internal: InternalState,
   openTabs: OpenRepoTab[],
   active: RepoSession | undefined,
+  payload: ActiveTabPayload | null,
   conflictedCount: number,
   stagedCount: number,
 ): RepoState {
@@ -303,11 +312,11 @@ function projectRest(
     collapsedGroups: internal.workspace.collapsedGroups ?? NONE,
     groupColors: internal.workspace.groupColors ?? NONE,
     currentPath: active?.path ?? null,
-    branches: active?.branches ?? NONE,
-    tags: active?.tags ?? NONE,
+    branches: payload?.branches ?? NONE,
+    tags: payload?.tags ?? NONE,
     currentBranch: active?.currentBranch ?? null,
     defaultBranch: active?.defaultBranch ?? null,
-    statuses: active?.statuses ?? NONE,
+    statuses: payload?.statuses ?? NONE,
     conflictedCount,
     stagedCount,
     selectedCommitId: active?.selectedCommitId ?? null,
@@ -315,7 +324,7 @@ function projectRest(
     selectedFilePath: active?.selectedFilePath ?? null,
     selectedIsStaged: active?.selectedIsStaged ?? false,
     selectedIgnoreWhitespace: active?.selectedIgnoreWhitespace ?? false,
-    selectedDiff: active?.selectedDiff ?? null,
+    selectedDiff: payload?.selectedDiff ?? null,
     selectedDiffTruncated: active?.selectedDiffTruncated ?? false,
     selectedDiffTruncationReason: active?.selectedDiffTruncationReason ?? null,
     selectedDiffPending: active?.selectedDiffPending ?? false,
@@ -335,7 +344,7 @@ function projectRest(
     statsFailed: active?.statsFailed ?? false,
     statusUnavailableSince: active?.statusUnavailableSince ?? null,
     operation: active?.operation ?? IDLE_OPERATION,
-    stashEntries: active?.stashEntries ?? NONE,
+    stashEntries: payload?.stashEntries ?? NONE,
     stashFailed: active?.stashFailed ?? false,
     stashTruncated: active?.stashTruncated ?? false,
     tagsTruncated: active?.tagsTruncated ?? false,

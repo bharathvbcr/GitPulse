@@ -18,6 +18,7 @@
 
 import { IDLE_OPERATION, type OperationState } from "./operation";
 import { disambiguateLabels, displayName } from "./paths";
+import { EMPTY_SESSION_SUMMARY } from "./sessionSummary";
 import type { RepoSession } from "./storeTypes";
 import { WATCH_UNKNOWN, type WatchState } from "./watchState";
 import type { RepoWipInput } from "./wipSummary";
@@ -166,37 +167,23 @@ export function collectRepoFacts(
   const labels = disambiguateLabels(tabs.map((tab) => tab.path));
   return tabs.map((tab) => {
     const session = sessions[tab.id];
-    const statuses = session?.statuses ?? [];
-    const current = session?.branches.find(
-      (branch) => branch.is_current || branch.name === session?.currentBranch,
-    );
-    let additions = 0;
-    let deletions = 0;
-    let churnPartial = false;
-    for (const file of statuses) {
-      additions += file.additions;
-      deletions += file.deletions;
-      // Rust omits the key entirely while empty, so this is absent on the
-      // overwhelming majority of rows. Where it is present, the sums above
-      // are floors and must be rendered as such.
-      if (file.warnings && file.warnings.length > 0) churnPartial = true;
-    }
+    const summary = session?.summary ?? EMPTY_SESSION_SUMMARY;
     return {
       path: tab.path,
       label: labels.get(tab.path) ?? displayName(tab.path),
       branch: session?.currentBranch ?? null,
       isBare: Boolean(session?.isBare),
-      changedFiles: statuses.length,
-      conflictedFiles: statuses.filter((file) => file.is_conflicted).length,
-      stagedFiles: statuses.filter((file) => file.is_staged).length,
-      additions,
-      deletions,
-      churnPartial,
-      unpushedCommits: current?.ahead_count ?? 0,
-      behindCommits: current?.behind_count ?? 0,
+      changedFiles: summary.changedCount,
+      conflictedFiles: summary.conflictedCount,
+      stagedFiles: summary.stagedCount,
+      additions: summary.additions,
+      deletions: summary.deletions,
+      churnPartial: summary.churnPartial,
+      unpushedCommits: summary.sync?.ahead ?? 0,
+      behindCommits: summary.sync?.behind ?? 0,
       // An unreadable stash list must not read as an empty one; consumers
       // treat a failed probe as unknown through `stashFailed`/`loadFailed`.
-      stashEntries: session?.stashEntries.length ?? 0,
+      stashEntries: summary.stashCount,
       stashFailed: Boolean(session?.stashFailed || session?.stashTruncated),
       operation: session?.operation ?? IDLE_OPERATION,
       watch: session?.watch ?? WATCH_UNKNOWN,

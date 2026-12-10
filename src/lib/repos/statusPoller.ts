@@ -11,7 +11,8 @@ import {
   statusPollRestMs,
   statusesEqual,
 } from "./statusPoll";
-import type { FileStatus, RepoSession } from "./storeTypes";
+import { summarizeStatuses } from "./sessionSummary";
+import type { ActivePayloadPatch, FileStatus, RepoSession } from "./storeTypes";
 import { needsFullPoll } from "./watchState";
 
 /**
@@ -39,8 +40,14 @@ export type SessionPatchOrFn =
 export interface StatusPollerDeps {
   invoke: InvokeFn;
   activeSession(): RepoSession | undefined;
+  activeStatuses(): readonly FileStatus[];
   sessionById(id: string): RepoSession | undefined;
-  applyToSession(id: string, generation: number, patchOrFn: SessionPatchOrFn): boolean;
+  applyToSession(
+    id: string,
+    generation: number,
+    patchOrFn: SessionPatchOrFn,
+    payloadPatch?: ActivePayloadPatch,
+  ): boolean;
   snapshotRunOf(id: string): number | undefined;
   getPollRun(id: string): number | undefined;
   setPollRun(id: string, run: number): void;
@@ -213,15 +220,25 @@ export function createStatusPoller(deps: StatusPollerDeps) {
             : { statusPollFailures: 0, statusUnavailableSince: null },
         );
         const live = deps.sessionById(sessionId);
+        const currentStatuses =
+          live && live.generation === generation ? deps.activeStatuses() : [];
         if (
           live &&
           live.generation === generation &&
-          statusesEqual(statuses, live.statuses)
+          statusesEqual(statuses, currentStatuses)
         ) {
           return;
         }
-        const before = live && live.generation === generation ? live.statuses : [];
-        deps.applyToSession(sessionId, generation, { statuses });
+        const before = currentStatuses;
+        const statusSummary = summarizeStatuses(statuses);
+        deps.applyToSession(
+          sessionId,
+          generation,
+          (current) => ({
+            summary: { ...current.summary, ...statusSummary },
+          }),
+          { statuses },
+        );
         const polled = changeFromStatusPoll(before, statuses);
         if (polled) for (const listener of polledChangeListeners) listener(path, polled);
       } catch (error) {

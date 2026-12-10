@@ -18,6 +18,8 @@ function setup(disabled: string[]) {
     invoke: invoke as never,
     options: { caseInsensitive: false },
     activeSession: () => session,
+    activeStatuses: () => [],
+    activeSelectedDiff: () => null,
     applyToSession: (_id, _gen, patch) => {
       applied.push(patch);
       return true;

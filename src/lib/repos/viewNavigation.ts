@@ -9,7 +9,7 @@ import { describeDestination, resolveSection } from "../views/viewRegistry";
 import { createDiffSelection } from "./diffSelection";
 import { sameRepo, type PathIdentityOptions } from "./paths";
 import type { ViewTab } from "./persist";
-import type { DiffPayload, RepoSession } from "./storeTypes";
+import type { ActivePayloadPatch, DiffPayload, FileStatus, RepoSession } from "./storeTypes";
 
 export type ViewSessionPatch =
   | Partial<RepoSession>
@@ -19,7 +19,14 @@ export interface ViewNavigationDeps {
   invoke: InvokeFn;
   options: PathIdentityOptions;
   activeSession(): RepoSession | undefined;
-  applyToSession(id: string, generation: number, patchOrFn: ViewSessionPatch): boolean;
+  activeStatuses(): readonly FileStatus[];
+  activeSelectedDiff(): string | null;
+  applyToSession(
+    id: string,
+    generation: number,
+    patchOrFn: ViewSessionPatch,
+    payloadPatch?: ActivePayloadPatch,
+  ): boolean;
   getOpenEpoch(): number;
   bumpOpenEpoch(): number;
   openRepo(
@@ -88,6 +95,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   const diffSelection = createDiffSelection({
     invoke: invokeFn,
     activeSession: deps.activeSession,
+    activeSelectedDiff: deps.activeSelectedDiff,
     applyToSession: deps.applyToSession,
     openEpoch: deps.getOpenEpoch,
   });
@@ -203,38 +211,143 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       await preview;
       return;
     }
+    const statuses = deps.activeStatuses();
     const file =
-      session.statuses.find(
+      statuses.find(
         (status) =>
           isStaged === undefined ||
           (isStaged ? status.is_staged : hasUnstagedChanges(status)),
-      ) ?? session.statuses[0];
+      ) ?? statuses[0];
     const side =
       isStaged === false && file && hasUnstagedChanges(file)
         ? false
         : (file?.is_staged ?? false);
     deps.bumpOpenEpoch();
     diffSelection.supersede();
-    deps.applyToSession(session.id, session.generation, {
-      selectedFilePath: file?.path ?? null,
-      selectedCommitId: null,
-      selectedCompareBase: null,
-      selectedDiff: null,
-      selectedDiffTruncated: false,
-      selectedDiffTruncationReason: null,
-      selectedDiffError: null,
-      selectedDiffPending: Boolean(file),
-      selectedIsStaged: side,
-      selectionKind: "file",
-      activeTab: "history",
-      viewSections: { ...session.viewSections, history: "diff" },
-    });
+    deps.applyToSession(
+      session.id,
+      session.generation,
+      {
+        selectedFilePath: file?.path ?? null,
+        selectedCommitId: null,
+        selectedCompareBase: null,
+        selectedDiffTruncated: false,
+        selectedDiffTruncationReason: null,
+        selectedDiffError: null,
+        selectedDiffPending: Boolean(file),
+        selectedIsStaged: side,
+        selectionKind: "file",
+        activeTab: "history",
+        viewSections: { ...session.viewSections, history: "diff" },
+      },
+      { selectedDiff: null },
+    );
     setFleetOpen(false);
     if (file) await selectFileDiff(file.path, side);
   }
 
+  /**
+   * Asynchronously refetches the active session's `selectedDiff` from its
+   * preserved selection pointers (after a tab switch or deep idle resume)
+   * without changing the active view tab or section.
+   */
+  function refetchSelectedDiff(): Promise<void> {
+    const session = deps.activeSession();
+    if (!session || session.trustRequired || session.missing) return Promise.resolve();
+    const {
+      selectionKind,
+      selectedFilePath: filePath,
+      selectedCommitId: commitId,
+      selectedCompareBase: compareBase,
+      selectedIsStaged: isStaged,
+    } = session;
+    if (selectionKind === "file" && filePath) {
+      return diffSelection.select({
+        read: (invoke, repoPath, ignoreWhitespace) =>
+          invoke<DiffPayload>("cmd_get_file_diff", {
+            repoPath,
+            filePath,
+            isStaged,
+            ignoreWhitespace,
+          }),
+        filePath,
+        commitId: null,
+        isStaged,
+        kind: "file",
+        history: "never",
+        worktree: true,
+      });
+    }
+    if (selectionKind === "commit" && commitId) {
+      if (filePath) {
+        return diffSelection.select({
+          read: (invoke, repoPath) =>
+            invoke<DiffPayload>("cmd_get_commit_file_diff", {
+              repoPath,
+              commitId,
+              filePath,
+            }),
+          filePath,
+          commitId,
+          isStaged: false,
+          kind: "commit",
+          history: "never",
+        });
+      }
+      return diffSelection.select({
+        read: (invoke, repoPath) =>
+          invoke<DiffPayload>("cmd_get_commit_diff", { repoPath, commitId }),
+        filePath: null,
+        commitId,
+        isStaged: false,
+        kind: "commit",
+        history: "never",
+      });
+    }
+    if (selectionKind === "range" && filePath && filePath.includes("...")) {
+      const splitAt = filePath.indexOf("...");
+      const from = filePath.slice(0, splitAt);
+      const to = filePath.slice(splitAt + 3);
+      if (from && to) {
+        return diffSelection.select({
+          read: (invoke, repoPath) =>
+            invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
+          filePath,
+          commitId: null,
+          isStaged: false,
+          kind: "range",
+          history: "never",
+        });
+      }
+    }
+    if (selectionKind === "compare" && compareBase && commitId) {
+      return diffSelection.select({
+        read: (invoke, repoPath) =>
+          invoke<DiffPayload>("cmd_get_compare_diff", {
+            repoPath,
+            from: compareBase,
+            to: commitId,
+            filePath,
+          }),
+        filePath,
+        commitId,
+        compareBase,
+        isStaged: false,
+        kind: "compare",
+        history: "never",
+      });
+    }
+    return Promise.resolve();
+  }
+
+  function supersedeDiffSelection(): void {
+    diffSelection.supersede();
+  }
+
   return {
     previewUncommitted,
+    refetchSelectedDiff,
+    supersedeDiffSelection,
     selectFileDiff,
     selectFilePath: (filePath: string | null) => {
       const session = deps.activeSession();
@@ -352,20 +465,24 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       if (!session || !commitId) return;
       // As in selectFilePath: a newer selection stops the read in flight.
       diffSelection.supersede();
-      deps.applyToSession(session.id, session.generation, {
-        selectedDiffPending: false,
-        selectedCommitId: commitId,
-        selectedCompareBase: null,
-        selectedFilePath: null,
-        selectedDiff: null,
-        selectedDiffTruncated: false,
-        selectedDiffTruncationReason: null,
-        selectedDiffError: null,
-        selectedIsStaged: false,
-        selectionKind: "commit",
-        activeTab: "history",
-        historyList: "commits",
-      });
+      deps.applyToSession(
+        session.id,
+        session.generation,
+        {
+          selectedDiffPending: false,
+          selectedCommitId: commitId,
+          selectedCompareBase: null,
+          selectedFilePath: null,
+          selectedDiffTruncated: false,
+          selectedDiffTruncationReason: null,
+          selectedDiffError: null,
+          selectedIsStaged: false,
+          selectionKind: "commit",
+          activeTab: "history",
+          historyList: "commits",
+        },
+        { selectedDiff: null },
+      );
       deps.flushPersist();
     },
     setAmending: (isAmending: boolean) => {

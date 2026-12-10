@@ -12,6 +12,7 @@ function harness(options: {
 } = {}) {
   let current: RepoSession | undefined =
     options.session ?? createSession({ id: "t1", path: "/repo/a", pinned: false }, { watch: WATCH_ACTIVE });
+  let statuses: FileStatus[] = [];
   const sessions = new Map<string, RepoSession>();
   if (current) sessions.set(current.id, current);
   const pollRuns = new Map<string, number>();
@@ -24,14 +25,18 @@ function harness(options: {
   const poller = createStatusPoller({
     invoke: (options.invoke ?? (async () => [])) as never,
     activeSession: () => current,
+    activeStatuses: () => statuses,
     sessionById: (id) => sessions.get(id),
-    applyToSession: (id, generation, patchOrFn) => {
+    applyToSession: (id, generation, patchOrFn, payloadPatch) => {
       const live = sessions.get(id);
       if (!live || live.generation !== generation) return false;
       const patch = typeof patchOrFn === "function" ? patchOrFn(live) : patchOrFn;
       const next = { ...live, ...patch };
       sessions.set(id, next);
-      if (current?.id === id) current = next;
+      if (current?.id === id) {
+        current = next;
+        if (payloadPatch?.statuses) statuses = payloadPatch.statuses;
+      }
       return true;
     },
     snapshotRunOf: () => snapshotRun,
@@ -53,7 +58,7 @@ function harness(options: {
     poller,
     acquireWatch,
     hydrate,
-    getSession: () => current,
+    getSession: () => (current ? { ...current, statuses } : undefined),
     bumpSnapshotRun: () => {
       snapshotRun += 1;
     },
