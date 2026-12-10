@@ -4,13 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { get, writable } from "svelte/store";
 import { createRepoPanelCache } from "../../../src/lib/panels/repoPanelCache";
-import {
-  createRepoStore,
-  type BranchInfo,
-  type FileStatus,
-  type TagInfo,
-  type StashEntry,
-} from "../../../src/lib/stores/repoStore";
+import { createRepoStore } from "../../../src/lib/stores/repoStore";
 import { memoryStorage } from "../../../src/lib/repos/persist";
 import {
   tabProps,

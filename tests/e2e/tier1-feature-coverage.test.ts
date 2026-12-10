@@ -31,7 +31,6 @@ import { tabProps } from "../../src/lib/dom/tablist";
 import { stripMarkupComments } from "../../src/lib/dom/markupText";
 import {
   taskWrite,
-  taskDraft,
   task,
   WorkbenchError,
   type Task,
@@ -40,7 +39,6 @@ import {
 import { TaskBatch } from "../../src/lib/workbench/taskActions";
 import {
   decodeVerification,
-  VERDICT_STATES,
   VERDICT_HINTS,
 } from "../../src/lib/workbench/verification";
 import { inferTaskPriority } from "../../src/lib/workbench/issueTask";

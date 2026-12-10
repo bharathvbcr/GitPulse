@@ -230,7 +230,7 @@ export function reviewDue(defaults: HygieneDefaults, now: number): boolean {
  * cannot undo a later meta escape (CodeQL `js/incomplete-sanitization`).
  */
 export function escapeGitignoreLiteral(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/[!*?\[\]# ]/g, "\\$&");
+  return value.replace(/\\/g, "\\\\").replace(/[!*?[\]# ]/g, "\\$&");
 }
 
 /** One anchored literal directory rule, never a broad glob or an index edit. */

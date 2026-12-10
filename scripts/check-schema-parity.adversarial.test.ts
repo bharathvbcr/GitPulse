@@ -90,7 +90,14 @@ describe("judge and summarize", () => {
   });
 
   it("5 match + 3 unverifiable is FAIL", () => {
-    const rows = [...Array(5).fill({ verdict: "match" }), ...Array(3).fill({ verdict: "unverifiable" })];
+    const rows = [
+      ...Array.from({ length: 5 }, () => ({ reader: "r", verdict: "match" as const, detail: "" })),
+      ...Array.from({ length: 3 }, () => ({
+        reader: "r",
+        verdict: "unverifiable" as const,
+        detail: "",
+      })),
+    ];
     expect(summarize(rows)).toEqual({ ok: false, summary: "FAIL: 5 match · 3 unverifiable" });
   });
 

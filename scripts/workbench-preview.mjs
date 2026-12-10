@@ -111,15 +111,17 @@ server = await createServer({
   cacheDir: join(root, "vite-cache"),
   server: { middlewareMode: { server: http }, ws: { server: http }, watch: { ignored: ["**/coverage/**", "**/lcov.info"] } },
   plugins: [{ name: "disposable-workbench-fixture", configureServer(server) {
-    server.middlewares.use("/__workbench", async (req, res) => {
-      if (!allowedHost || req.method !== "POST" || req.headers.host !== allowedHost || (req.headers.origin && req.headers.origin !== `http://${allowedHost}`) || !req.headers["content-type"]?.startsWith("application/json")) { res.writeHead(403).end(); return; }
-      try {
-        const chunks = []; let size = 0;
-        for await (const chunk of req) { size += chunk.length; if (size > 256 * 1024) throw new Error("Preview body too large"); chunks.push(chunk); }
-        const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        const result = await request(body.method, body.input);
-        res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(result));
-      } catch (error) { res.writeHead(500, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: false, code: "preview_error", error: String(error) })); }
+    server.middlewares.use("/__workbench", (req, res) => {
+      void (async () => {
+        if (!allowedHost || req.method !== "POST" || req.headers.host !== allowedHost || (req.headers.origin && req.headers.origin !== `http://${allowedHost}`) || !req.headers["content-type"]?.startsWith("application/json")) { res.writeHead(403).end(); return; }
+        try {
+          const chunks = []; let size = 0;
+          for await (const chunk of req) { size += chunk.length; if (size > 256 * 1024) throw new Error("Preview body too large"); chunks.push(chunk); }
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          const result = await request(body.method, body.input);
+          res.setHeader("Content-Type", "application/json"); res.end(JSON.stringify(result));
+        } catch (error) { res.writeHead(500, { "Content-Type": "application/json" }).end(JSON.stringify({ ok: false, code: "preview_error", error: String(error) })); }
+      })();
     });
   } }],
 });

@@ -20,7 +20,7 @@ const RUST_SOURCE = "src-tauri/src/analyzer/conventional.rs";
 function rustHeaderPattern(): RegExp {
   const source = readFileSync(new URL(`../${RUST_SOURCE}`, import.meta.url), "utf8");
   // The header regex is the one anchored at `^(` capturing the commit type.
-  const match = source.match(/Regex::new\(r"(\^\([a-zA-Z\-\]\[+]+\)[^"]*)"\)/);
+  const match = source.match(/Regex::new\(r"(\^\([a-zA-Z\-\][+]+\)[^"]*)"\)/);
   expect(match, `no header regex literal found in ${RUST_SOURCE}`).not.toBeNull();
   const pattern = match![1];
   expect(pattern).toContain("[a-zA-Z]+");

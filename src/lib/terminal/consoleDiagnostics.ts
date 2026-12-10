@@ -125,7 +125,7 @@ export function extractFileReferences(output: string, limit = 8): ConsoleFileRef
     }
 
     // General path:line(:col)?
-    const colonRe = /(?:^|[\s(\["'])([A-Za-z0-9_@.+\\/-]+):(\d+)(?::\d+)?(?=$|[\s:)\],"'])/g;
+    const colonRe = /(?:^|[\s(["'])([A-Za-z0-9_@.+\\/-]+):(\d+)(?::\d+)?(?=$|[\s:)\],"'])/g;
     while ((m = colonRe.exec(line)) !== null) {
       pushRef(m[1], m[2]);
     }

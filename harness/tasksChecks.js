@@ -286,7 +286,6 @@ mockIPC(async (cmd, args) => {
     }
     case "enhancements.wake": case "enhancements.worker": return JSON.stringify({ok:true, state:"disabled", reason:"", task_id:"", proposal_id:"", next_check_at:0});
     case "attention.list": return JSON.stringify(page(attentionRows));
-    case "runs.list": return JSON.stringify(page([]));
     // What Manvi's verification says about a card, as the host reads it from the
     // store. `verdicts` holds the cards that have one; every other card is "none".
     case "verifications.board": {
@@ -2583,7 +2582,7 @@ if (params.has("check")) {
       archiveRows().length === 0 && archive().textContent.includes("No archived tasks match"));
     listQueries.length = 0;
     await change(archiveSearch, "is:feature"); await settle(350);
-    check("adding a filter to the archive's words does not re-read the store", listQueries.length === 0 || listQueries.every(query => query === ""));
+    check("adding a filter to the archive's words does not re-read the store", listQueries.every(query => query === ""));
     await change(archiveSearch, "priority:huge"); await settle(350);
     check("the archive reports an unreadable filter", archive().querySelector('[data-testid="task-archive-query-problems"]')?.textContent.includes("priority:huge"));
     await change(archive().querySelector('[aria-label="Search archived tasks"]'), "");
@@ -3842,7 +3841,6 @@ if (params.has("check")) {
       const openView = async () => { if (!viewMenu()) { root.querySelector("[data-task-view-toggle]").click(); await settle(); } return viewMenu(); };
       const closeView = async () => { if (viewMenu()) { root.querySelector("[data-task-view-toggle]").click(); await settle(); } };
       const column = status => root.querySelector(`[data-task-column="${status}"]`);
-      const head = status => root.querySelector(`[data-task-column-head="${status}"]`) ?? column(status);
       const wipInput = status => viewMenu().querySelector(`[data-task-wip-input="${status}"]`);
       // The column counts what the board reads: live tasks that are not archived.
       // The archive block above files Ready tasks away without moving them.

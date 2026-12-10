@@ -127,6 +127,8 @@ export type Scope = { kind: "global" } | { kind: "workspace" | "repository"; id:
  */
 export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.decide" | "notifications.settings.get" | "notifications.settings.put" | "notifications.delivery.get" | "notifications.ack" | "notifications.native.pending" | "notifications.native.status" | "notifications.native.authorize" | "attention.list" | "attention.get" | "attention.update" | "signals.record" | EnhancementMutation | "runs.prepare_managed" | "runs.launch_managed" | "runs.stop_managed" | "runs.prepare_terminal" | "runs.bind_thread" | "runs.bind_terminal_thread" | "runs.get" | "runs.list" | "runs.cancel" | "runs.release" | "runs.conversation" | "runs.send_to_agent" | "runs.checkout_identity" | "workspaces.list" | "workspaces.get" | "workspaces.put" | "workspaces.delete" | "repositories.list" | "repositories.get" | "repositories.put" | "items.list" | "items.get" | "items.brief.get" | "items.put" | "items.delete" | "items.restore" | "items.merge" | "items.lineage" | "items.history" | "events.list" | "enhancements.complete" | "verifications.status" | "verifications.run" | "verifications.board" | "enhancements.get" | "enhancements.list" | "enhancements.configuration" | "enhancements.wake" | "enhancements.worker" | "automation.get" | "automation.put" | "automation.list" | "tasks.suggest" | "tasks.organize";
 
+// Kept alongside `class WorkbenchError` below so `scripts/check-coverage-types.mjs` can verify the wire fields against Rust.
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export interface WorkbenchError {
   readonly code: string;
   message: string;
@@ -402,6 +404,7 @@ export async function acknowledgeNotification(id: string): Promise<void> {
   if (result.id !== id || result.revision !== current.revision + 1 || result.acknowledged_at === null) return invalid();
 }
 
+// oxlint-disable-next-line typescript/no-unsafe-declaration-merging
 export class WorkbenchError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }

@@ -72,7 +72,9 @@ DevMap is the primary index. Before editing, use DevMap impact and source
 inspection to assess callers and risk. Before committing, review the full Git
 diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
-repository's required verification commands.
+repository's required verification commands. Run `bun run lint` (Oxlint) and
+`bun run format:check` (Prettier, auto-fix with `bun run format`) before
+committing frontend or script changes.
 
 Use these installed DevMap skills for code navigation:
 

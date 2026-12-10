@@ -88,7 +88,7 @@ describe("catastrophic-backtracking guard under fuzz", () => {
     for (let i = 0; i < 3_000; i += 1) {
       const pattern = generatePattern(next);
       try {
-        new RegExp(pattern);
+        void new RegExp(pattern);
       } catch {
         continue; // Generated garbage is the generator's problem, not the guard's.
       }

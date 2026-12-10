@@ -667,7 +667,7 @@ function summarizeInlineStyles(styles: BrowserComputedStyles | undefined): strin
     if (!val || DEFAULT_STYLE_VALUES.has(val)) continue;
     parts.push(`${label}:${val}`);
   }
-  return parts.length > 0 ? ` styles={${parts.join("; ").replace(/[\[\]]/g, "")}}` : "";
+  return parts.length > 0 ? ` styles={${parts.join("; ").replace(/[[\]]/g, "")}}` : "";
 }
 
 function summarizeInlineAncestors(pick: BrowserElementPick): string {
@@ -695,7 +695,7 @@ export function formatRichElementPrompt(
   if (picks.length === 0) return "";
 
   const cleanPath = pngPath ? pngPath.replace(/[\r\n\x00-\x1f\x7f]+/g, "").trim() : "";
-  const cleanNote = sanitizeInline(options?.note ?? "", 500).replace(/[\[\]]/g, "");
+  const cleanNote = sanitizeInline(options?.note ?? "", 500).replace(/[[\]]/g, "");
   const includeStyles = Boolean(options?.includeStyles);
   const includeAncestors = Boolean(options?.includeAncestors);
 
@@ -714,7 +714,7 @@ export function formatRichElementPrompt(
   }
 
   const formattedPath = cleanPath ? `@${/\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath} ` : "";
-  const cleanUrl = sanitizeInline(picks[0].url, 512).replace(/[\[\]]/g, "");
+  const cleanUrl = sanitizeInline(picks[0].url, 512).replace(/[[\]]/g, "");
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
 
   const items = picks.map((pick, idx) => {
@@ -724,13 +724,13 @@ export function formatRichElementPrompt(
     );
     const w = Math.round(Number.isFinite(pick.rect.width) ? pick.rect.width : 0);
     const h = Math.round(Number.isFinite(pick.rect.height) ? pick.rect.height : 0);
-    const testId = sanitizeInline(pick.test_id ?? "", 64).replace(/[\[\]]/g, "");
-    const role = sanitizeInline(pick.role ?? "", 32).replace(/[\[\]]/g, "");
-    const shadowHost = sanitizeInline(pick.shadow_host ?? "", 128).replace(/[\[\]]/g, "");
-    const frameUrl = sanitizeInline(pick.frame_url ?? "", 256).replace(/[\[\]]/g, "");
+    const testId = sanitizeInline(pick.test_id ?? "", 64).replace(/[[\]]/g, "");
+    const role = sanitizeInline(pick.role ?? "", 32).replace(/[[\]]/g, "");
+    const shadowHost = sanitizeInline(pick.shadow_host ?? "", 128).replace(/[[\]]/g, "");
+    const frameUrl = sanitizeInline(pick.frame_url ?? "", 256).replace(/[[\]]/g, "");
     const text = sanitizeInline(pick.text ?? "", 120)
       .replace(/"/g, "'")
-      .replace(/[\[\]]/g, "");
+      .replace(/[[\]]/g, "");
 
     const prefix = picks.length > 1 ? `#${idx + 1} ` : "";
     const testIdPart = testId ? ` testid=${testId}` : "";

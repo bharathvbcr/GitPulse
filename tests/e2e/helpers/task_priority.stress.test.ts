@@ -30,16 +30,11 @@ import {
   normalizePriority as normalizePriorityHelper,
   type PriorityLevel,
 } from "./test-utils";
-import {
-  inferTaskPriority,
-  inferTaskSeverity,
-} from "@/lib/workbench/issueTask";
+import { inferTaskPriority } from "@/lib/workbench/issueTask";
 import {
   parsePriority,
   numericPriority,
   priorityLabel,
-  DEFAULT_PRIORITY,
-  PRIORITY_LABELS,
   type Priority,
 } from "@/lib/workbench/taskPriority";
 import {
@@ -48,7 +43,6 @@ import {
 import { TaskBatch } from "@/lib/workbench/taskActions";
 import {
   task,
-  taskWrite,
   WorkbenchError,
   type Task,
   type TaskStatus,
@@ -884,20 +878,20 @@ describe("Feature 13 Challenge 5: Production TaskBatch OCC & Concurrency Stress 
     const invalidRevs = [0, -1, -999, 1.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 10];
     for (const badRev of invalidRevs) {
       expect(() => {
-        new TaskBatch([{ id: "t1", title: "T1", revision: badRev }], { kind: "delete" });
+        void new TaskBatch([{ id: "t1", title: "T1", revision: badRev }], { kind: "delete" });
       }).toThrow("Task selection contains an invalid saved revision");
     }
 
     // Invalid update changes (priority > 3, negative position, invalid status)
     expect(() => {
-      new TaskBatch(
+      void new TaskBatch(
         [{ id: "t1", title: "T1", revision: 1 }],
         { kind: "update", changes: { priority: 4 } }
       );
     }).toThrow("Invalid task organization change");
 
     expect(() => {
-      new TaskBatch(
+      void new TaskBatch(
         [{ id: "t1", title: "T1", revision: 1 }],
         { kind: "update", changes: { position: -5 } }
       );

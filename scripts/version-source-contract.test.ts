@@ -98,8 +98,10 @@ export function stripComments(source: string, style: "c" | "hash"): string[] {
       const ch = line[index];
       const next = line[index + 1];
       if (inBlock) {
-        if (ch === "*" && next === "/") inBlock = false, (index += 2);
-        else index += 1;
+        if (ch === "*" && next === "/") {
+          inBlock = false;
+          index += 2;
+        } else index += 1;
         continue;
       }
       if (quote) {

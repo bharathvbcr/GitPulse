@@ -325,7 +325,9 @@ describe("graph smoothing", () => {
     const fills: string[] = [];
     Object.defineProperty(raw, "fillStyle", {
       get: () => fills[fills.length - 1] ?? "",
-      set: (value: string) => fills.push(value),
+      set: (value: string) => {
+        fills.push(value);
+      },
     });
 
     renderer.render(ctx, [row({ id: "only" })], 0, 1, 0, undefined, {

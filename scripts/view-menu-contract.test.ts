@@ -34,7 +34,7 @@ const MENU_VIEWS = REGISTERED_VIEWS;
 
 describe("native section menus match the frontend registry", () => {
   it("lists every destination exactly once, with the same label", () => {
-    const entries = [...actions.matchAll(/\("(section:[^\"]+)", "([^\"]+)"\)/g)]
+    const entries = [...actions.matchAll(/\("(section:[^"]+)", "([^"]+)"\)/g)]
       .map((match) => [match[1], match[2]]);
     const expected = REGISTERED_VIEWS.flatMap((view) =>
       (view.sections ?? []).map((section) => [`section:${view.id}:${section.id}`, section.label]),

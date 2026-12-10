@@ -1,7 +1,6 @@
 import { get, writable } from "svelte/store";
 import {
   createRepoStore,
-  facetForChange,
   type BranchInfo,
   type FileStatus,
   type InvokeFn,

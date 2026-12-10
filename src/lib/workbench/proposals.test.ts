@@ -11,8 +11,8 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const native = vi.mocked(invoke);
 beforeEach(() => { native.mockReset(); });
 
-const wire = (n = 0) => JSON.parse(String((native.mock.calls[n]?.[1] as { input: string }).input));
-const method = (n = 0) => (native.mock.calls[n]?.[1] as { method: string }).method;
+const wire = (n = 0) => JSON.parse(String((native.mock.calls[n]?.[1] as { input: string } | undefined)?.input));
+const method = (n = 0) => (native.mock.calls[n]?.[1] as { method: string } | undefined)?.method;
 
 describe("refinement", () => {
   it("sends the repository, the task and its revision; a proposal that claims it applied is refused", async () => {

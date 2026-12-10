@@ -105,6 +105,15 @@ without a native build:
 bun run test -- scripts/architecture-docs-contract.test.ts scripts/documented-counts-contract.test.ts scripts/agent-guidance.test.ts
 ```
 
+**Fast frontend lint and format checks:**
+
+```sh
+bun run lint
+bun run format:check
+# Auto-format JS, MJS, TS, TSX, and Svelte files:
+bun run format
+```
+
 **The full local contributor gate:**
 
 ```sh

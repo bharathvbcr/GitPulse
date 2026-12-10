@@ -463,7 +463,7 @@ function sanitizeInlineToken(raw: string, maxChars: number): string {
 export function formatPickedElementReference(pngPath: string, pick: BrowserElementPick): string {
   const cleanPath = pngPath.replace(/[\x00-\x1f\x7f]+/g, "").trim();
   const formattedPath = /\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
-  const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[\[\]]/g, "");
+  const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[[\]]/g, "");
   const cleanSelector = (sanitizeInlineToken(pick.selector || pick.tag || "element", 128) || "element")
     .replace(/[<>[\]]/g, "");
   const cleanText = sanitizeInlineToken(pick.text, 140).replace(/"/g, "'");

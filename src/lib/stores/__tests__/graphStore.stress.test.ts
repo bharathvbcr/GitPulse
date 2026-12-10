@@ -57,9 +57,7 @@ function row(id: string): VisualCommitRow {
   };
 }
 
-let payloadSeq = 0;
 function graphPayload(repoPath: string, tag: string, hasMore = true): CommitGraphPayload {
-  payloadSeq += 1;
   void repoPath;
   const ids = [`${tag}-a`, `${tag}-b`];
   return { rows: ids.map(row), head_id: ids[0]!, refs: [], has_more: hasMore };

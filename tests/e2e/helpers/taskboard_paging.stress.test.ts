@@ -5,12 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
-  MAX_COLUMN_PAGES,
   MAX_RELOAD_PAGES,
   pagesLoaded,
-  readOn,
-  readToEnd,
-  reloadPaged,
   reloadSize,
   samePage,
   sameRecords,
@@ -477,7 +473,7 @@ describe("Part 3: TaskBoard Search Query Mutations & Multi-Column Page Invariant
     }
 
     // Simulate reload after query change or refresh
-    async reloadBoard(query: string): Promise<Record<TaskStatus, number>> {
+    async reloadBoard(_query: string): Promise<Record<TaskStatus, number>> {
       const loadedPagesResult: Record<TaskStatus, number> = {} as any;
 
       for (const status of STATUSES) {

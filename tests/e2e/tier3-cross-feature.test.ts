@@ -1,5 +1,4 @@
 import { describe, it, expect, afterAll } from "vitest";
-import path from "node:path";
 import {
   createTempManager,
   FacetedHydrationPipeline,

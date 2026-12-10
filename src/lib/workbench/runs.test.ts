@@ -218,7 +218,7 @@ describe("the model a run was launched with", () => {
     native.mockResolvedValueOnce(JSON.stringify({ok:true, item:{...run, model_choice:{model:"opus"}}}));
     const prepared = await prepareTaskRun({...preparation, model_choice: {model: "opus"}});
     expect(prepared.model_choice).toEqual({model:"opus"});
-    const sent = JSON.parse(String((native.mock.calls[0]?.[1] as {input: string}).input));
+    const sent = JSON.parse(String((native.mock.calls[0]?.[1] as {input: string} | undefined)?.input));
     expect(sent.model_choice).toEqual({model:"opus"});
   });
 });

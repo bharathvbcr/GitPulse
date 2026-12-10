@@ -38,7 +38,7 @@ function stripAnsi(text: string): string {
     .replace(/\u001b[PX^_].*?(?:\u001b\\|\u0007)/g, "")
     .replace(/\u001b\[[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g, "")
     .replace(/\u009b[\x30-\x3f]*[\x20-\x2f]*[\x40-\x7e]/g, "")
-    .replace(/\u001b[\(\)][\x20-\x7e]/g, "")
+    .replace(/\u001b[()][\x20-\x7e]/g, "")
     .replace(/\u001b./g, "");
 }
 
