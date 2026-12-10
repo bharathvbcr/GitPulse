@@ -683,6 +683,8 @@ fn parse_term_cli_with(
             let mut split = None;
             let mut title = None;
             let mut max_lines = None;
+            let mut isolate_worktree = None;
+            let mut worktree_branch = None;
             while let Some(raw) = iter.next() {
                 let (flag, inline) = split_flag(raw);
                 match flag {
@@ -730,6 +732,21 @@ fn parse_term_cli_with(
                         let v = next_flag_value(flag, inline, &mut iter)?;
                         max_lines = Some(parse_usize_flag(flag, &v)?);
                     }
+                    "--isolate-worktree" => {
+                        if inline.is_some() {
+                            return Err("--isolate-worktree takes no value (use --isolate-worktree or --no-isolate-worktree)".into());
+                        }
+                        isolate_worktree = Some(true);
+                    }
+                    "--no-isolate-worktree" => {
+                        if inline.is_some() {
+                            return Err("--no-isolate-worktree takes no value".into());
+                        }
+                        isolate_worktree = Some(false);
+                    }
+                    "--worktree-branch" => {
+                        worktree_branch = Some(next_flag_value(flag, inline, &mut iter)?);
+                    }
                     _ if !raw.starts_with('-') && command.is_none() => {
                         command = Some(raw.clone());
                     }
@@ -759,6 +776,8 @@ fn parse_term_cli_with(
                 split,
                 title,
                 max_lines,
+                isolate_worktree,
+                worktree_branch,
             }
         }
         "open-file" | "open_file" => {
@@ -1564,6 +1583,8 @@ mod tests {
                 split: Some(false),
                 title: Some("Check build".into()),
                 max_lines: Some(300),
+                isolate_worktree: None,
+                worktree_branch: None,
             })
         );
 

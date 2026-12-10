@@ -21,9 +21,9 @@ static POLICY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 #[serde(rename_all = "snake_case")]
 pub enum IsolationPosture {
     /// Host-native execution with existing Waylode command/hook gates only.
-    #[default]
     Native,
     /// Process-level OS or provider-native containment on the host.
+    #[default]
     Contained,
     /// Ephemeral OCI container, Apple microVM, or hardened remote SSH container.
     Container,
@@ -1192,6 +1192,14 @@ mod tests {
         })
         .collect();
         assert_eq!(postures, schema_enum("isolationPosture"));
+        assert_eq!(
+            defs["isolationPosture"]["default"].as_str(),
+            Some(IsolationPosture::default().as_str())
+        );
+        assert_eq!(
+            IsolationPolicy::default().posture,
+            IsolationPosture::Contained
+        );
 
         let owners: Vec<String> = [
             SandboxOwner::None,

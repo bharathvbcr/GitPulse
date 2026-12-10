@@ -37,6 +37,13 @@ describe("isolationStore", () => {
     resetIsolationStore();
   });
 
+  it("defaults to contained posture matching protocols/isolation/v1.schema.json", () => {
+    expect(DEFAULT_ISOLATION_POLICY.posture).toBe("contained");
+    const state = get(isolationStore);
+    expect(state.savedPolicy.posture).toBe("contained");
+    expect(state.policy.posture).toBe("contained");
+  });
+
   it("loads saved vs clamped policy, enterprise trust level, backend probes, and devcontainer audit", async () => {
     const probes: BackendProbe[] = [
       { kind: "docker", available: true, version: "27.1.0", detail: "ready" },

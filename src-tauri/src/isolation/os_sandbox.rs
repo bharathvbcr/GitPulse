@@ -334,6 +334,14 @@ pub fn build_linux_bwrap_args(
         "/tmp".to_owned(),
     ];
 
+    if let Some(cfg_dir) = crate::tool_config::default_config_dir() {
+        let si_dir = canonicalize_for_sandbox(&cfg_dir.join("shell-integration"));
+        if si_dir.starts_with("/tmp") && si_dir.is_dir() {
+            let s = si_dir.to_string_lossy().into_owned();
+            bwrap.extend(["--ro-bind".to_owned(), s.clone(), s]);
+        }
+    }
+
     if let Some(repo) = &spec.repo_root {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
         let canon = canonicalize_for_sandbox(&toplevel);
@@ -458,7 +466,7 @@ where
         }
         if !binary_exists(LINUX_BWRAP) {
             return Err(format!(
-                "Fail-closed: required Linux bubblewrap binary '{LINUX_BWRAP}' is missing"
+                "Fail-closed: required Linux bubblewrap binary '{LINUX_BWRAP}' is missing. Waylode defaults to 'contained' isolation posture; install bubblewrap ({LINUX_BWRAP}), switch to 'container' posture, or explicitly opt out by setting posture to 'native' in Settings -> Isolation or isolation-policy.json."
             ));
         }
         let wrapped_args = build_linux_bwrap_args(program, args, spec)?;
@@ -475,7 +483,7 @@ where
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (program, args, binary_exists);
-        Err("Fail-closed: OS-level sandbox is unsupported on this platform".into())
+        Err("Fail-closed: OS-level sandbox is unsupported on this platform. Waylode defaults to 'contained' isolation posture; switch to 'container' posture or explicitly opt out by setting posture to 'native' in Settings -> Isolation or isolation-policy.json.".into())
     }
 }
 
@@ -580,6 +588,11 @@ mod tests {
         );
         let err = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| false).unwrap_err();
         assert!(err.contains("Fail-closed"));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(err.contains("bubblewrap"), "{err}");
+            assert!(err.contains("'native'"), "{err}");
+        }
     }
 
     #[test]
@@ -610,10 +623,14 @@ mod tests {
         // any other host the wrap fails closed rather than running the child
         // unconfined, and there is no wrapped environment to inspect.
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        assert_eq!(
-            wrapped.unwrap_err(),
-            "Fail-closed: OS-level sandbox is unsupported on this platform"
-        );
+        {
+            let err = wrapped.unwrap_err();
+            assert!(
+                err.contains("Fail-closed: OS-level sandbox is unsupported on this platform"),
+                "{err}"
+            );
+            assert!(err.contains("'native'"), "{err}");
+        }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let wrapped = wrapped.unwrap();

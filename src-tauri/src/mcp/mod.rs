@@ -1145,7 +1145,7 @@ tool_args! {
             "Keep this child alive when the spawning parent exits so a future session can adopt it with pool_id",
         ),
         isolate_worktree: Option<bool> = Spec::flag(
-            "Provision an isolated git worktree lane for this child so parallel agents do not collide in the same checkout (default false)",
+            "Provision an isolated git worktree lane for this child so parallel sessions do not collide in the same checkout (default true for shell launcher, false for agent launchers)",
         ),
         worktree_branch: Option<String> = Spec::bytes(
             "Optional branch name for isolate_worktree (implies isolate_worktree: true)",
@@ -1213,6 +1213,14 @@ tool_args! {
             "Maximum output lines to return (default 80, max 1000)",
             1,
             crate::terminal::orchestrate::MAX_READ_LINES as u64,
+        ),
+        isolate_worktree: Option<bool> = Spec::flag(
+            "Provision an isolated git worktree lane when spawning a fresh shell (default true; pass false to opt out and share the checkout)",
+        ),
+        worktree_branch: Option<String> = Spec::bytes(
+            "Optional branch name for isolate_worktree when spawning a fresh shell (implies isolate_worktree: true)",
+            1,
+            120,
         ),
         caller_session_id: Option<String> = Spec::bytes(
             "Optional parent session id override; defaults to GITPULSE_TERMINAL_SESSION or standalone caller when omitted",
@@ -6631,6 +6639,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 split: a.split,
                 title: a.title,
                 max_lines: a.max_lines,
+                isolate_worktree: a.isolate_worktree,
+                worktree_branch: a.worktree_branch,
             })
         }
         "waylode_terminal_open_file" => {

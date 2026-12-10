@@ -887,6 +887,16 @@ impl CommandBlockRecorder {
     }
 }
 
+/// Tracks an ephemeral lane worktree freshly provisioned for an `Exec` session
+/// with `keep_open: false` so it can be cleaned up safely on session close.
+#[derive(Debug, Clone)]
+struct EphemeralWorktree {
+    repo_path: String,
+    worktree_path: std::path::PathBuf,
+    branch: String,
+    base_head: Option<String>,
+}
+
 struct OrchestratedRecord {
     token_hash: Option<[u8; 32]>,
     parent_session_id: Option<String>,
@@ -938,6 +948,11 @@ struct OrchestratedRecord {
     /// identity until the ledger does (spec 004 T-15).
     posture: Option<super::session_identity::SessionPosture>,
     isolation_posture: crate::isolation::policy::IsolationPosture,
+    /// Canonical root of the git worktree this session is authorized to operate
+    /// within. Checked at runtime against live `tel.cwd` on `Exec` and `Send`.
+    authorized_worktree_root: Option<std::path::PathBuf>,
+    /// Freshly created lane worktree to clean up on close if unmodified.
+    ephemeral_worktree: Option<EphemeralWorktree>,
 }
 
 /// The app's telemetry scanner over the output it mirrors from the terminal
@@ -1275,6 +1290,8 @@ impl OrchestrationRegistry {
                 rate_permit: None,
                 posture: None,
                 isolation_posture: crate::isolation::policy::IsolationPosture::Native,
+                authorized_worktree_root: None,
+                ephemeral_worktree: None,
             },
         );
         if track_screen {
@@ -1333,6 +1350,20 @@ impl OrchestrationRegistry {
             .sessions
             .get(session_id)
             .map(|rec| rec.isolation_posture)
+    }
+
+    pub(crate) fn set_authorized_worktree_root(&self, session_id: &str, root: std::path::PathBuf) {
+        let mut inner = self.lock();
+        if let Some(rec) = inner.sessions.get_mut(session_id) {
+            rec.authorized_worktree_root = Some(root);
+        }
+    }
+
+    fn set_ephemeral_worktree(&self, session_id: &str, wt: EphemeralWorktree) {
+        let mut inner = self.lock();
+        if let Some(rec) = inner.sessions.get_mut(session_id) {
+            rec.ephemeral_worktree = Some(wt);
+        }
     }
 
     pub(crate) fn notify_changed(&self) {
@@ -1462,6 +1493,8 @@ impl OrchestrationRegistry {
                     rate_permit: None,
                     posture: None,
                     isolation_posture: snap.isolation_posture,
+                    authorized_worktree_root: None,
+                    ephemeral_worktree: None,
                 },
             );
         }
@@ -2251,6 +2284,10 @@ pub enum OrchestrateCall {
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolate_worktree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_branch: Option<String>,
     },
     OpenFile {
         repo_path: String,
@@ -3138,13 +3175,110 @@ pub(crate) fn authorize_host_mutation(
     posture: crate::isolation::policy::IsolationPosture,
     operation: &str,
 ) -> Result<(), String> {
-    if !crate::isolation::policy::can_execute_host_mutation(posture) {
+    if crate::isolation::policy::can_execute_host_mutation(posture) {
+        return Ok(());
+    }
+    // The Waylode host brokers lane worktree provisioning on behalf of
+    // `Contained` parents so child shells and agents run in isolated worktree
+    // lanes without weakening OS/provider containment.
+    if operation == "create_worktree"
+        && posture == crate::isolation::policy::IsolationPosture::Contained
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "isolation violation: session at '{}' posture cannot execute unsandboxed host operation '{operation}'",
+        posture.as_str()
+    ))
+}
+
+/// Verifies that a session's live working directory (`tel.cwd` or `rec.cwd`)
+/// stays within its authorized git worktree root.
+pub(crate) fn enforce_worktree_cwd_boundary(
+    authorized_root: &Path,
+    live_cwd: &str,
+) -> Result<(), String> {
+    let trimmed = live_cwd.trim();
+    if trimmed.is_empty() {
         return Err(format!(
-            "isolation violation: session at '{}' posture cannot execute unsandboxed host operation '{operation}'",
-            posture.as_str()
+            "worktree boundary violation: empty session cwd escapes authorized worktree root '{}'",
+            authorized_root.display()
         ));
     }
-    Ok(())
+    let canon_root =
+        std::fs::canonicalize(authorized_root).unwrap_or_else(|_| authorized_root.to_path_buf());
+    let raw = Path::new(trimmed);
+    if !raw.is_absolute() {
+        return Err(format!(
+            "worktree boundary violation: relative session cwd '{trimmed}' escapes authorized worktree root '{}'",
+            canon_root.display()
+        ));
+    }
+    let canon_cwd = match std::fs::canonicalize(raw) {
+        Ok(p) => p,
+        Err(_) => {
+            if raw
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(format!(
+                    "worktree boundary violation: session cwd '{trimmed}' escapes authorized worktree root '{}'",
+                    canon_root.display()
+                ));
+            }
+            crate::isolation::os_sandbox::canonicalize_for_sandbox(raw)
+        }
+    };
+    if canon_cwd == canon_root || canon_cwd.starts_with(&canon_root) {
+        Ok(())
+    } else {
+        Err(format!(
+            "worktree boundary violation: session cwd '{trimmed}' escapes authorized worktree root '{}'",
+            canon_root.display()
+        ))
+    }
+}
+
+/// Safely removes an ephemeral lane worktree and its temporary branch only when
+/// the worktree has no uncommitted edits (staged, unstaged, or untracked) and no
+/// unpushed commits. Returns `true` if removed, `false` if preserved or failed.
+fn cleanup_ephemeral_worktree(ew: &EphemeralWorktree) -> bool {
+    if !ew.worktree_path.exists() {
+        return false;
+    }
+    let Ok(status) =
+        crate::engine::git_cli::git_text(&ew.worktree_path, &["status", "--porcelain"])
+    else {
+        return false;
+    };
+    if !status.trim().is_empty() {
+        return false;
+    }
+    let Ok(head) = crate::engine::git_cli::git_text(&ew.worktree_path, &["rev-parse", "HEAD"])
+    else {
+        return false;
+    };
+    let head_trimmed = head.trim();
+    let Some(expected_base) = ew.base_head.as_deref() else {
+        return false;
+    };
+    if head_trimmed != expected_base {
+        let Ok(unpushed) = crate::engine::git_cli::git_text(
+            &ew.worktree_path,
+            &["rev-list", "HEAD", "--not", "--remotes"],
+        ) else {
+            return false;
+        };
+        if !unpushed.trim().is_empty() {
+            return false;
+        }
+    }
+    let wt_str = ew.worktree_path.to_string_lossy().into_owned();
+    if crate::engine::worktree::remove_worktree(&ew.repo_path, &wt_str, false).is_err() {
+        return false;
+    }
+    let _ = crate::engine::git_writer::GitWriter::delete_branch(&ew.repo_path, &ew.branch, false);
+    true
 }
 
 fn authorize_caller(
@@ -3698,6 +3832,7 @@ struct SpawnResult {
     provider_session_id: Option<String>,
     load_warning: Option<String>,
     shared_cwd_warning: Option<String>,
+    created_worktree: Option<EphemeralWorktree>,
 }
 
 /// How many split children's grids a session keeps at once (`set_split_child_grids`).
@@ -3994,9 +4129,11 @@ fn spawn_child_internal(
     let effective_policy = crate::isolation::effective::effective_isolation_policy()?;
     let parent_posture = caller.isolation_posture(effective_policy.posture);
     enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
-    let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
+    let want_isolate =
+        params.isolate_worktree.unwrap_or(launcher == "shell") || params.worktree_branch.is_some();
     if want_isolate {
-        // A lane worktree is a host Git mutation outside any sandbox.
+        // Lane worktree creation is brokered by the Waylode host for Native and
+        // Contained parents; Container parents remain prohibited from host git mutations.
         authorize_host_mutation(parent_posture, "create_worktree")?;
     }
 
@@ -4023,7 +4160,7 @@ fn spawn_child_internal(
         (None, None)
     };
 
-    let base_wt_buf = if want_isolate {
+    let (base_wt_buf, created_worktree) = if want_isolate {
         let branch = match params
             .worktree_branch
             .as_deref()
@@ -4048,7 +4185,8 @@ fn spawn_child_internal(
             crate::engine::worktree::WorktreeLayout::Lane,
         )
         .map_err(|e| e.into_message())?;
-        if !wt_path.exists() {
+        let freshly_created = !wt_path.exists();
+        if freshly_created {
             let wt_str = wt_path.to_string_lossy().into_owned();
             crate::engine::worktree::add_worktree(
                 canonical_repo,
@@ -4059,9 +4197,22 @@ fn spawn_child_internal(
             )
             .map_err(|e| e.into_message())?;
         }
-        std::fs::canonicalize(&wt_path).unwrap_or(wt_path)
+        let canon_wt = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+        let created = freshly_created.then(|| {
+            let base_head = crate::engine::git_cli::git_text(&canon_wt, &["rev-parse", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            EphemeralWorktree {
+                repo_path: canonical_repo.to_owned(),
+                worktree_path: canon_wt.clone(),
+                branch,
+                base_head,
+            }
+        });
+        (canon_wt, created)
     } else {
-        repo_buf.to_path_buf()
+        (repo_buf.to_path_buf(), None)
     };
 
     let requested_cwd = params
@@ -4079,12 +4230,12 @@ fn spawn_child_internal(
     let resolved_cwd_str = resolved_cwd.to_string_lossy().into_owned();
     let spawn_repo_str = target_wt_root.to_string_lossy().into_owned();
 
-    let shared_cwd_warning = if !want_isolate && launcher != "shell" {
+    let shared_cwd_warning = if !want_isolate {
         let inner = state.orchestration.lock();
         let peers: Vec<&str> = inner
             .sessions
             .iter()
-            .filter(|(_, rec)| !rec.ended && rec.cwd == resolved_cwd_str && rec.launcher != "shell")
+            .filter(|(_, rec)| !rec.ended && rec.cwd == resolved_cwd_str)
             .map(|(sid, _)| sid.as_str())
             .collect();
         (!peers.is_empty()).then(|| {
@@ -4218,6 +4369,10 @@ fn spawn_child_internal(
     )
     .map_err(|e| e.into_message())?;
 
+    state
+        .orchestration
+        .set_authorized_worktree_root(&spawned.id, target_wt_root);
+
     if let Some(permit) = rate_permit {
         let mut inner = state.orchestration.lock();
         if let Some(record) = inner.sessions.get_mut(&spawned.id) {
@@ -4288,6 +4443,7 @@ fn spawn_child_internal(
         provider_session_id,
         load_warning,
         shared_cwd_warning,
+        created_worktree,
     })
 }
 
@@ -4796,16 +4952,20 @@ fn close_child_internal(
     canonical_repo: &str,
     origin: KillOrigin,
 ) -> Result<bool, String> {
-    let already_ended = {
-        let inner = state.orchestration.lock();
-        let rec = authorize_child(&inner, caller_key, child_session_id, canonical_repo)?;
+    let (already_ended, ephemeral_wt) = {
+        let mut inner = state.orchestration.lock();
+        authorize_child(&inner, caller_key, child_session_id, canonical_repo)?;
+        let rec = inner
+            .sessions
+            .get_mut(child_session_id)
+            .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
         let tel_ended = rec
             .telemetry
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .ended;
-        rec.ended || tel_ended
+        (rec.ended || tel_ended, rec.ephemeral_worktree.take())
     };
 
     if !already_ended {
@@ -4813,6 +4973,11 @@ fn close_child_internal(
         match crate::terminal::kill_session_as(state, child_session_id, origin, Some(caller_key))? {
             KillOutcome::Killed => {}
             KillOutcome::SkippedProtected => {
+                if let Some(ew) = ephemeral_wt {
+                    state
+                        .orchestration
+                        .set_ephemeral_worktree(child_session_id, ew);
+                }
                 return Err(crate::terminal::lifecycle::skipped_protected_message(
                     child_session_id,
                     origin,
@@ -4820,6 +4985,10 @@ fn close_child_internal(
             }
         }
         state.orchestration.mark_ended(child_session_id, None);
+    }
+
+    if let Some(ew) = ephemeral_wt {
+        let _ = cleanup_ephemeral_worktree(&ew);
     }
 
     ui.child_closed(TerminalChildClosedPayload {
@@ -5109,6 +5278,8 @@ pub(crate) fn execute_with_shell_reads(
             split,
             title,
             max_lines,
+            isolate_worktree,
+            worktree_branch,
         } => {
             let repo_buf = canonical_trusted_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
@@ -5122,63 +5293,91 @@ pub(crate) fn execute_with_shell_reads(
             validate_child_input_bytes(&command)?;
             let keep = keep_open.unwrap_or(true);
 
-            let (target_id, spawned_new, effective_cwd) = if let Some(cid) = child_session_id {
-                let resolved_cid = {
+            let (target_id, spawned_new, effective_cwd, shared_cwd_warning, created_worktree) =
+                if let Some(cid) = child_session_id {
+                    let resolved_cid = {
+                        let inner = state.orchestration.lock();
+                        resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
+                    };
+                    let _ = settle_screen(state, &resolved_cid, SCREEN_SYNC_BUDGET);
                     let inner = state.orchestration.lock();
-                    resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
+                    let rec = authorize_child(
+                        &inner,
+                        caller.parent_key(),
+                        &resolved_cid,
+                        &canonical_repo,
+                    )?;
+                    if rec.ended {
+                        return Err("child terminal session has already ended".into());
+                    }
+                    if rec.launcher != "shell" {
+                        return Err(
+                            "exec targets only 'shell' child sessions; use spawn/send for agent launchers"
+                                .into(),
+                        );
+                    }
+                    let tel = rec
+                        .telemetry
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
+                    let auth_root = rec
+                        .authorized_worktree_root
+                        .clone()
+                        .unwrap_or_else(|| std::path::PathBuf::from(&rec.repo_path));
+                    drop(tel);
+                    drop(inner);
+                    enforce_worktree_cwd_boundary(&auth_root, &dir)?;
+                    (resolved_cid, false, dir, None, None)
+                } else {
+                    let res = spawn_child_internal(
+                        state,
+                        ui,
+                        &caller,
+                        &repo_buf,
+                        &canonical_repo,
+                        SpawnParams {
+                            launcher: Some("shell".into()),
+                            cwd,
+                            command: None,
+                            prompt: None,
+                            title,
+                            split: Some(split.unwrap_or(keep)),
+                            rows: None,
+                            cols: None,
+                            agent: None,
+                            name: None,
+                            labels: None,
+                            outlive_parent: None,
+                            isolate_worktree,
+                            worktree_branch,
+                            pool_id: None,
+                        },
+                    )?;
+                    if !keep {
+                        if let Some(ew) = res.created_worktree.clone() {
+                            state
+                                .orchestration
+                                .set_ephemeral_worktree(&res.child_session_id, ew);
+                        }
+                    }
+                    (
+                        res.child_session_id,
+                        true,
+                        res.cwd,
+                        res.shared_cwd_warning,
+                        res.created_worktree,
+                    )
                 };
-                let _ = settle_screen(state, &resolved_cid, SCREEN_SYNC_BUDGET);
-                let inner = state.orchestration.lock();
-                let rec =
-                    authorize_child(&inner, caller.parent_key(), &resolved_cid, &canonical_repo)?;
-                if rec.ended {
-                    return Err("child terminal session has already ended".into());
-                }
-                if rec.launcher != "shell" {
-                    return Err(
-                        "exec targets only 'shell' child sessions; use spawn/send for agent launchers"
-                            .into(),
-                    );
-                }
-                let tel = rec
-                    .telemetry
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
-                (resolved_cid, false, dir)
-            } else {
-                let res = spawn_child_internal(
-                    state,
-                    ui,
-                    &caller,
-                    &repo_buf,
-                    &canonical_repo,
-                    SpawnParams {
-                        launcher: Some("shell".into()),
-                        cwd,
-                        command: None,
-                        prompt: None,
-                        title,
-                        split: Some(split.unwrap_or(keep)),
-                        rows: None,
-                        cols: None,
-                        agent: None,
-                        name: None,
-                        labels: None,
-                        outlive_parent: None,
-                        isolate_worktree: None,
-                        worktree_branch: None,
-                        pool_id: None,
-                    },
-                )?;
-                (res.child_session_id, true, res.cwd)
-            };
 
             let (gate_checked, gate_notice) = match gate_lines(&effective_cwd, &command) {
                 Ok(gated) => gated,
                 Err(err) => {
                     if spawned_new {
+                        if let Some(ew) = created_worktree {
+                            state.orchestration.set_ephemeral_worktree(&target_id, ew);
+                        }
                         let _ = close_child_internal(
                             state,
                             ui,
@@ -5310,6 +5509,7 @@ pub(crate) fn execute_with_shell_reads(
                 "screen": state.orchestration.screen_status(&target_id),
                 "gate_checked": gate_checked,
                 "gate_notice": gate_notice,
+                "shared_cwd_warning": shared_cwd_warning,
             }))
         }
 
@@ -5728,6 +5928,7 @@ pub(crate) fn execute_with_shell_reads(
             let (
                 launcher,
                 effective_cwd,
+                authorized_root,
                 bracketed_paste_mode,
                 needs_input_open,
                 human_busy,
@@ -5758,6 +5959,9 @@ pub(crate) fn execute_with_shell_reads(
                 (
                     rec.launcher.clone(),
                     tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone()),
+                    rec.authorized_worktree_root
+                        .clone()
+                        .unwrap_or_else(|| std::path::PathBuf::from(&rec.repo_path)),
                     tel.bracketed_paste_mode,
                     tel.agent_prompt.is_some(),
                     human_busy,
@@ -5766,6 +5970,7 @@ pub(crate) fn execute_with_shell_reads(
             };
 
             if !is_pure_interrupt {
+                enforce_worktree_cwd_boundary(&authorized_root, &effective_cwd)?;
                 if needs_input_open {
                     return Err(
                         "child_needs_human_input: child session is blocked waiting on a human approval or prompt dialog"
@@ -8798,6 +9003,21 @@ pub(crate) mod tests {
     #[test]
     fn external_caller_spawns_parallel_shells_and_exec_supports_ephemeral_and_persistent_runs() {
         let (_dir, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let _ = crate::engine::git_cli::git_text(repo_path, &["add", "."]).unwrap();
+        let _ = crate::engine::git_cli::git_text(
+            repo_path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial commit",
+            ],
+        )
+        .unwrap();
         let state = TerminalSessions::default();
         let ui = TestUiSink::default();
 
@@ -8843,6 +9063,8 @@ pub(crate) mod tests {
                 split: Some(false),
                 title: Some("ephemeral-run".into()),
                 max_lines: Some(40),
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("ephemeral exec");
@@ -8873,6 +9095,8 @@ pub(crate) mod tests {
                 split: Some(false),
                 title: Some("worker-1".into()),
                 max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("exec shell 1 start");
@@ -8896,6 +9120,8 @@ pub(crate) mod tests {
                 split: Some(false),
                 title: Some("worker-2".into()),
                 max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("exec shell 2 start");
@@ -8920,6 +9146,8 @@ pub(crate) mod tests {
                 split: None,
                 title: None,
                 max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
             },
         )
         .expect("exec shell 1 follow-up");
@@ -10052,10 +10280,22 @@ pub(crate) mod tests {
         for effective in [Native, Contained, Container] {
             assert_eq!(external.isolation_posture(effective), effective);
         }
+        // Brokered lane worktree creation is permitted for Contained parents,
+        // denied for Container parents, and unsandboxed child spawns remain
+        // denied for both Contained and Container.
         assert!(
             authorize_host_mutation(external.isolation_posture(Contained), "create_worktree")
+                .is_ok()
+        );
+        assert!(
+            authorize_host_mutation(external.isolation_posture(Container), "create_worktree")
                 .is_err()
         );
+        assert!(authorize_host_mutation(
+            external.isolation_posture(Contained),
+            "spawn_unsandboxed_child"
+        )
+        .is_err());
         assert!(
             authorize_host_mutation(external.isolation_posture(Native), "create_worktree").is_ok()
         );
@@ -10192,8 +10432,8 @@ pub(crate) mod tests {
         let token = state.orchestration.register_test_parent(parent, repo_path);
         state
             .orchestration
-            .set_session_isolation_posture(parent, IsolationPosture::Contained);
-        let branch = "agent/contained-refused";
+            .set_session_isolation_posture(parent, IsolationPosture::Container);
+        let branch = "agent/container-refused";
         let wt_path = crate::engine::worktree::resolve_worktree_path_for_branch_with_layout(
             &repo,
             branch,
@@ -10231,7 +10471,7 @@ pub(crate) mod tests {
         assert!(err.contains("isolation violation"), "{err}");
         assert!(
             !wt_path.exists(),
-            "a refused spawn must not create {}",
+            "a refused Container spawn must not create {}",
             wt_path.display()
         );
     }
@@ -10349,5 +10589,359 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    #[test]
+    fn worktree_cwd_boundary_blocks_escapes_in_exec_and_send() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let lane_dir = tempfile::tempdir().unwrap();
+        let lane_root = lane_dir.path().canonicalize().unwrap();
+        let lane_sub = lane_root.join("src");
+        std::fs::create_dir_all(&lane_sub).unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_path = outside_dir.path().canonicalize().unwrap();
+
+        // Unit checks for enforce_worktree_cwd_boundary.
+        assert!(enforce_worktree_cwd_boundary(&lane_root, &lane_root.to_string_lossy()).is_ok());
+        assert!(enforce_worktree_cwd_boundary(&lane_root, &lane_sub.to_string_lossy()).is_ok());
+        assert!(
+            enforce_worktree_cwd_boundary(&lane_root, &outside_path.to_string_lossy()).is_err()
+        );
+        assert!(enforce_worktree_cwd_boundary(&lane_root, &repo).is_err());
+        assert!(enforce_worktree_cwd_boundary(&lane_root, "").is_err());
+        assert!(enforce_worktree_cwd_boundary(&lane_root, "relative/path").is_err());
+        assert!(enforce_worktree_cwd_boundary(
+            &lane_root,
+            &format!("{}-evil", lane_root.display())
+        )
+        .is_err());
+        assert!(enforce_worktree_cwd_boundary(
+            &lane_root,
+            &format!("{}/nonexistent/../../etc", lane_root.display())
+        )
+        .is_err());
+
+        // End-to-end checks: Exec and Send reject when tel.cwd escapes authorized_worktree_root.
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91201-1";
+        let parent_token = state.orchestration.register_test_parent(parent, repo_path);
+        let child = "term-91201-2";
+        let child_token = mint_session_token().unwrap();
+        let tel = crate::terminal::new_shared_telemetry();
+        tel.0.lock().unwrap().cwd = Some(outside_path.to_string_lossy().into_owned());
+        state
+            .orchestration
+            .register_session(
+                child,
+                &child_token,
+                repo_path,
+                &lane_root,
+                "shell",
+                24,
+                80,
+                tel,
+                Some(ChildSpawnMeta {
+                    parent_session_id: parent.into(),
+                    launcher: "shell".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+        state
+            .orchestration
+            .set_authorized_worktree_root(child, lane_root.clone());
+
+        let exec_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Exec {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                child_session_id: Some(child.into()),
+                cwd: None,
+                command: "echo hi".into(),
+                timeout_ms: Some(1_000),
+                pattern: None,
+                keep_open: Some(true),
+                split: None,
+                title: None,
+                max_lines: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            exec_err.contains("worktree boundary violation"),
+            "Exec must reject escaped tel.cwd: {exec_err}"
+        );
+
+        let send_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(parent_token),
+                external_caller_id: None,
+                child_session_id: child.into(),
+                input: "echo hi".into(),
+                key: None,
+                submit: Some(true),
+                append_newline: None,
+                allow_raw_multiline: None,
+                if_idle: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            send_err.contains("worktree boundary violation"),
+            "Send must reject escaped tel.cwd: {send_err}"
+        );
+    }
+
+    #[test]
+    fn ephemeral_worktree_cleanup_removes_clean_and_preserves_dirty_or_unpushed() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let _ = crate::engine::git_cli::git_text(repo_path, &["add", "."]).unwrap();
+        let _ = crate::engine::git_cli::git_text(
+            repo_path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial commit",
+            ],
+        )
+        .unwrap();
+
+        // 1. Clean ephemeral lane worktree is removed along with its branch.
+        let clean_branch = "agent/shell-clean-test";
+        let clean_wt = crate::engine::worktree::resolve_worktree_path_for_branch_with_layout(
+            &repo,
+            clean_branch,
+            crate::engine::worktree::WorktreeLayout::Lane,
+        )
+        .unwrap();
+        crate::engine::worktree::add_worktree(
+            &repo,
+            &clean_wt.to_string_lossy(),
+            Some(clean_branch),
+            None,
+            false,
+        )
+        .unwrap();
+        let clean_canon = std::fs::canonicalize(&clean_wt).unwrap();
+        let base_head = crate::engine::git_cli::git_text(&clean_canon, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        let clean_ew = EphemeralWorktree {
+            repo_path: repo.clone(),
+            worktree_path: clean_canon.clone(),
+            branch: clean_branch.to_owned(),
+            base_head: Some(base_head.clone()),
+        };
+        assert!(cleanup_ephemeral_worktree(&clean_ew));
+        assert!(
+            !clean_canon.exists(),
+            "clean ephemeral worktree should be deleted"
+        );
+        let branch_check = crate::engine::git_cli::git_captured(
+            Path::new(&repo),
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{clean_branch}"),
+            ],
+        )
+        .unwrap();
+        assert_ne!(
+            branch_check.status_code, 0,
+            "ephemeral branch ref should be cleaned up"
+        );
+
+        // 2. Dirty worktree (uncommitted file) and unpushed commit are preserved.
+        let dirty_branch = "agent/shell-dirty-test";
+        let dirty_wt = crate::engine::worktree::resolve_worktree_path_for_branch_with_layout(
+            &repo,
+            dirty_branch,
+            crate::engine::worktree::WorktreeLayout::Lane,
+        )
+        .unwrap();
+        crate::engine::worktree::add_worktree(
+            &repo,
+            &dirty_wt.to_string_lossy(),
+            Some(dirty_branch),
+            None,
+            false,
+        )
+        .unwrap();
+        let dirty_canon = std::fs::canonicalize(&dirty_wt).unwrap();
+        let dirty_ew = EphemeralWorktree {
+            repo_path: repo.clone(),
+            worktree_path: dirty_canon.clone(),
+            branch: dirty_branch.to_owned(),
+            base_head: Some(base_head),
+        };
+        std::fs::write(dirty_canon.join("uncommitted.txt"), "wip\n").unwrap();
+        assert!(
+            !cleanup_ephemeral_worktree(&dirty_ew),
+            "worktree with uncommitted edits must not be auto-deleted"
+        );
+        assert!(dirty_canon.exists());
+
+        // Commit the edit locally (unpushed): still must not be auto-deleted.
+        let _ =
+            crate::engine::git_cli::git_text(&dirty_canon, &["add", "uncommitted.txt"]).unwrap();
+        let _ = crate::engine::git_cli::git_text(
+            &dirty_canon,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "local unpushed commit",
+            ],
+        )
+        .unwrap();
+        assert!(
+            !cleanup_ephemeral_worktree(&dirty_ew),
+            "worktree with unpushed commits must not be auto-deleted"
+        );
+        assert!(dirty_canon.exists());
+
+        // Tear down test fixture explicitly.
+        let _ =
+            crate::engine::worktree::remove_worktree(&repo, &dirty_canon.to_string_lossy(), true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_opt_out_emits_shared_cwd_warning_and_default_isolates_lane() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let _ = crate::engine::git_cli::git_text(repo_path, &["add", "."]).unwrap();
+        let _ = crate::engine::git_cli::git_text(
+            repo_path,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial commit",
+            ],
+        )
+        .unwrap();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91202-1";
+        let token = state.orchestration.register_test_parent(parent, repo_path);
+
+        // Register an existing active shell in the repo root.
+        let peer_id = "term-91202-2";
+        let peer_token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                peer_id,
+                &peer_token,
+                repo_path,
+                repo_path,
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+
+        // 1. Default shell spawn isolates into a dedicated lane worktree with no shared_cwd_warning.
+        let isolated = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("isolated-default".into()),
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("default isolated shell spawn");
+        let isolated_cwd = isolated["cwd"].as_str().unwrap();
+        assert!(
+            isolated_cwd.contains(".gitpulse/worktrees/"),
+            "default shell spawn must provision a lane worktree: {isolated}"
+        );
+        assert!(
+            isolated["shared_cwd_warning"].is_null(),
+            "isolated lane must not emit shared_cwd_warning: {isolated}"
+        );
+
+        // 2. Opting out with isolate_worktree: false shares the checkout and emits shared_cwd_warning.
+        let shared = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("shared-opt-out".into()),
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: Some(false),
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("opt-out shell spawn");
+        assert_eq!(shared["cwd"].as_str().unwrap(), repo);
+        let warning = shared["shared_cwd_warning"]
+            .as_str()
+            .expect("opt-out shell sharing cwd must emit shared_cwd_warning");
+        assert!(warning.contains(peer_id), "{warning}");
+        assert!(warning.contains("isolate_worktree: true"), "{warning}");
     }
 }
