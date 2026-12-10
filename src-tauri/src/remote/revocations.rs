@@ -37,6 +37,9 @@ pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
 /// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
 pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
+/// Keychain account name storing the 32-byte Account IdentityKey Ed25519 signing seed.
+/// Used only by interactive provisioning commands (`wayloded relay pair|revoke`).
+pub const IDENTITY_SEED_ACCOUNT: &str = "account-identity-ed25519-seed";
 /// Keychain account name storing the 32-byte host device Ed25519 signing seed.
 pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
 /// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
@@ -105,8 +108,8 @@ pub trait TrustAnchorProvider: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct PlatformTrustAnchor {
     access_group: String,
-    /// Read only by the macOS Keychain lookup; elsewhere the anchor fails closed.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// Used by macOS Data Protection Keychain and Linux Secret Service lookups/writes.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
     service: String,
 }
 
@@ -120,6 +123,58 @@ impl PlatformTrustAnchor {
 
     pub fn access_group(&self) -> &str {
         &self.access_group
+    }
+
+    /// Provisions all four trust-anchor key entries (Account IdentityKey seed &
+    /// pubkey, host device Ed25519 seed, host static X25519 secret) into the
+    /// platform Keychain / Secret Service.
+    pub fn provision_keys(
+        &self,
+        identity_seed: &[u8; 32],
+        identity_pub: &[u8; 32],
+        host_ed25519_seed: &[u8; 32],
+        host_noise_static_x25519: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        self.write_fixed_32(IDENTITY_SEED_ACCOUNT, identity_seed)?;
+        self.write_fixed_32(IDENTITY_PUB_ACCOUNT, identity_pub)?;
+        self.write_fixed_32(HOST_ED25519_SEED_ACCOUNT, host_ed25519_seed)?;
+        self.write_fixed_32(HOST_NOISE_X25519_ACCOUNT, host_noise_static_x25519)?;
+        Ok(())
+    }
+
+    /// Reads the Account IdentityKey Ed25519 signing seed from the OS trust
+    /// anchor (used by `wayloded relay pair` and `wayloded relay revoke`).
+    pub fn read_identity_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.read_fixed_32(IDENTITY_SEED_ACCOUNT)
+    }
+
+    /// Writes a single 32-byte key into the platform Keychain / Secret Service.
+    pub fn write_fixed_32(&self, account: &str, value: &[u8; 32]) -> Result<(), TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { reason } => {
+                return Err(TrustAnchorError::Unavailable(reason));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_protection::write_item_32(&self.access_group, &self.service, account, value)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_secret_service::write_item_32(&self.access_group, &self.service, account, value)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = (account, value);
+            Err(TrustAnchorError::Unavailable(
+                "OS Secret Service trust anchor provisioning is not supported on this platform"
+                    .into(),
+            ))
+        }
     }
 
     fn read_fixed_32(&self, account: &str) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
@@ -136,7 +191,11 @@ impl PlatformTrustAnchor {
         {
             macos_data_protection::read_item_32(&self.access_group, &self.service, account)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            linux_secret_service::read_item_32(&self.access_group, &self.service, account)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = account;
             Err(TrustAnchorError::Unavailable(
@@ -181,6 +240,7 @@ mod macos_data_protection {
     type OSStatus = i32;
 
     const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
     const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
@@ -193,11 +253,17 @@ mod macos_data_protection {
         static kSecAttrService: CFStringRef;
         static kSecAttrAccount: CFStringRef;
         static kSecAttrAccessGroup: CFStringRef;
+        static kSecAttrAccessible: CFStringRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFStringRef;
         static kSecUseDataProtectionKeychain: CFStringRef;
         static kSecReturnData: CFStringRef;
+        static kSecValueData: CFStringRef;
         static kSecMatchLimit: CFStringRef;
         static kSecMatchLimitOne: CFStringRef;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef)
+            -> OSStatus;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -212,6 +278,7 @@ mod macos_data_protection {
             encoding: u32,
             is_external_representation: u8,
         ) -> CFStringRef;
+        fn CFDataCreate(allocator: CFAllocatorRef, bytes: *const u8, length: CFIndex) -> CFDataRef;
         fn CFDictionaryCreate(
             allocator: CFAllocatorRef,
             keys: *const CFTypeRef,
@@ -347,6 +414,270 @@ mod macos_data_protection {
                 "Data Protection Keychain lookup for '{account}' failed (OSStatus {other})"
             ))),
         }
+    }
+
+    /// Writes or updates a 32-byte key in the macOS Data Protection Keychain
+    /// Access Group (`SecItemAdd`, falling back to `SecItemUpdate` on duplicate).
+    pub(super) fn write_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+        value: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        let cf_service = cf_string(service)?;
+        let cf_account = cf_string(account)?;
+        let cf_group = cf_string(access_group)?;
+        // SAFETY: `value.as_ptr()` is valid for 32 bytes.
+        let data_ptr = unsafe { CFDataCreate(std::ptr::null(), value.as_ptr(), 32) };
+        if data_ptr.is_null() {
+            return Err(TrustAnchorError::Unavailable(
+                "CFDataCreate returned null".into(),
+            ));
+        }
+        let cf_data = CfGuard(data_ptr as CFTypeRef);
+
+        // SAFETY: Security.framework and CoreFoundation extern statics are valid.
+        let (add_keys, add_values) = unsafe {
+            (
+                [
+                    kSecClass as CFTypeRef,
+                    kSecAttrService as CFTypeRef,
+                    kSecAttrAccount as CFTypeRef,
+                    kSecAttrAccessGroup as CFTypeRef,
+                    kSecUseDataProtectionKeychain as CFTypeRef,
+                    kSecAttrAccessible as CFTypeRef,
+                    kSecValueData as CFTypeRef,
+                ],
+                [
+                    kSecClassGenericPassword as CFTypeRef,
+                    cf_service.0,
+                    cf_account.0,
+                    cf_group.0,
+                    kCFBooleanTrue as CFTypeRef,
+                    kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as CFTypeRef,
+                    cf_data.0,
+                ],
+            )
+        };
+        // SAFETY: arrays have equal length (7).
+        let add_dict = unsafe {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                add_keys.as_ptr(),
+                add_values.as_ptr(),
+                add_keys.len() as CFIndex,
+                &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                &kCFTypeDictionaryValueCallBacks as *const c_void,
+            )
+        };
+        if add_dict.is_null() {
+            return Err(TrustAnchorError::Unavailable(
+                "CFDictionaryCreate returned null".into(),
+            ));
+        }
+        let _add_guard = CfGuard(add_dict);
+
+        // SAFETY: `add_dict` is a valid CFDictionaryRef.
+        let status = unsafe { SecItemAdd(add_dict, std::ptr::null_mut()) };
+        if status == ERR_SEC_SUCCESS {
+            return Ok(());
+        }
+        if status == ERR_SEC_DUPLICATE_ITEM {
+            // SAFETY: Security.framework and CoreFoundation extern statics are valid.
+            let (query_keys, query_values) = unsafe {
+                (
+                    [
+                        kSecClass as CFTypeRef,
+                        kSecAttrService as CFTypeRef,
+                        kSecAttrAccount as CFTypeRef,
+                        kSecAttrAccessGroup as CFTypeRef,
+                        kSecUseDataProtectionKeychain as CFTypeRef,
+                    ],
+                    [
+                        kSecClassGenericPassword as CFTypeRef,
+                        cf_service.0,
+                        cf_account.0,
+                        cf_group.0,
+                        kCFBooleanTrue as CFTypeRef,
+                    ],
+                )
+            };
+            let query_dict = unsafe {
+                CFDictionaryCreate(
+                    std::ptr::null(),
+                    query_keys.as_ptr(),
+                    query_values.as_ptr(),
+                    query_keys.len() as CFIndex,
+                    &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const c_void,
+                )
+            };
+            if query_dict.is_null() {
+                return Err(TrustAnchorError::Unavailable(
+                    "CFDictionaryCreate returned null for update query".into(),
+                ));
+            }
+            let _query_guard = CfGuard(query_dict);
+
+            let (upd_keys, upd_values) = unsafe { ([kSecValueData as CFTypeRef], [cf_data.0]) };
+            let upd_dict = unsafe {
+                CFDictionaryCreate(
+                    std::ptr::null(),
+                    upd_keys.as_ptr(),
+                    upd_values.as_ptr(),
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks as *const c_void,
+                    &kCFTypeDictionaryValueCallBacks as *const c_void,
+                )
+            };
+            if upd_dict.is_null() {
+                return Err(TrustAnchorError::Unavailable(
+                    "CFDictionaryCreate returned null for update payload".into(),
+                ));
+            }
+            let _upd_guard = CfGuard(upd_dict);
+
+            let upd_status = unsafe { SecItemUpdate(query_dict, upd_dict) };
+            return match upd_status {
+                ERR_SEC_SUCCESS => Ok(()),
+                ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
+                    "Data Protection Keychain locked while updating '{account}' (OSStatus {upd_status})"
+                ))),
+                other => Err(TrustAnchorError::Unavailable(format!(
+                    "Data Protection Keychain update for '{account}' failed (OSStatus {other})"
+                ))),
+            };
+        }
+
+        match status {
+            ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
+                "Data Protection Keychain locked while storing '{account}' (OSStatus {status})"
+            ))),
+            ERR_SEC_MISSING_ENTITLEMENT => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain entitlement missing for access group '{access_group}' (OSStatus {status})"
+            ))),
+            other => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain store for '{account}' failed (OSStatus {other})"
+            ))),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_secret_service {
+    use super::TrustAnchorError;
+    use base64::Engine as _;
+    use std::time::Duration;
+    use zeroize::Zeroizing;
+
+    const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(5);
+
+    pub(super) fn read_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        let out = crate::engine::process::capture_command(
+            "secret-tool",
+            &[
+                "lookup",
+                "service",
+                service,
+                "access_group",
+                access_group,
+                "account",
+                account,
+            ],
+            None,
+            SECRET_TOOL_TIMEOUT,
+            &[],
+        )
+        .map_err(|e| {
+            TrustAnchorError::Unavailable(format!(
+                "secret-tool lookup for '{account}' failed: {}",
+                e.message()
+            ))
+        })?;
+
+        if !out.success {
+            let stderr = out.stderr_text();
+            if stderr.to_ascii_lowercase().contains("locked") {
+                return Err(TrustAnchorError::KeychainLocked(format!(
+                    "Secret Service keyring is locked for '{account}': {stderr}"
+                )));
+            }
+            return Err(TrustAnchorError::Unavailable(format!(
+                "Secret Service trust anchor '{account}' not provisioned in access group '{access_group}'"
+            )));
+        }
+
+        let trimmed = Zeroizing::new(out.stdout_text().trim().to_string());
+        let decoded = Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(trimmed.as_bytes())
+                .map_err(|e| {
+                    TrustAnchorError::InvalidKeyMaterial(format!(
+                        "Secret Service item '{account}' is not valid base64: {e}"
+                    ))
+                })?,
+        );
+        if decoded.len() != 32 {
+            return Err(TrustAnchorError::InvalidKeyMaterial(format!(
+                "Secret Service item '{account}' expected 32 bytes, got {}",
+                decoded.len()
+            )));
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&decoded);
+        Ok(key)
+    }
+
+    pub(super) fn write_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+        value: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        let label = format!("Waylode Remote Trust Anchor ({account})");
+        let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(value));
+        let out = crate::engine::process::capture_command_with_stdin(
+            "secret-tool",
+            &[
+                "store",
+                "--label",
+                &label,
+                "service",
+                service,
+                "access_group",
+                access_group,
+                "account",
+                account,
+            ],
+            None,
+            SECRET_TOOL_TIMEOUT,
+            &[],
+            encoded.as_bytes(),
+        )
+        .map_err(|e| {
+            TrustAnchorError::Unavailable(format!(
+                "secret-tool store for '{account}' failed: {}",
+                e.message()
+            ))
+        })?;
+
+        if !out.success {
+            let stderr = out.stderr_text();
+            if stderr.to_ascii_lowercase().contains("locked") {
+                return Err(TrustAnchorError::KeychainLocked(format!(
+                    "Secret Service keyring is locked while storing '{account}': {stderr}"
+                )));
+            }
+            return Err(TrustAnchorError::Unavailable(format!(
+                "secret-tool store for '{account}' exited with {}: {stderr}",
+                out.status_code
+            )));
+        }
+        Ok(())
     }
 }
 

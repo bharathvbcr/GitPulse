@@ -86,10 +86,40 @@ pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
 
+/// Mobile -> Host Noise IK msg1 envelope multiplexed on `/v1/tunnel/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkInitMessage {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub stream_id: String,
+    pub from_device: String,
+    pub to_devices: Vec<String>,
+    pub handshake_init_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate_b64: Option<String>,
+}
+
+/// Host -> Mobile Noise IK msg2 envelope multiplexed on `/v1/tunnel/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoiseIkRespMessage {
+    pub v: u8,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub stream_id: String,
+    pub from_device: String,
+    pub to_devices: Vec<String>,
+    pub handshake_resp_b64: String,
+}
+
 /// Wire message multiplexed on `/v1/tunnel/ws` text frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum RelayWireMessage {
+    /// Mobile -> Host Noise IK handshake initiation (`{v: 1, type: "noise_ik_init", ...}`).
+    NoiseIkInit(NoiseIkInitMessage),
+    /// Host -> Mobile Noise IK handshake response (`{v: 1, type: "noise_ik_resp", ...}`).
+    NoiseIkResp(NoiseIkRespMessage),
     /// Relay cursor-gap event (`{type: "cursor_gap", current_epoch, oldest_available_seq, latest_seq}`).
     CursorGap(Box<ControlPlaneEvent>),
     /// Metadata-free wake push (`{v: 1, kind, host_device, stream_seq, expires_at, preview_ct_b64?}`).
@@ -326,6 +356,7 @@ pub struct HostNoiseManager {
     host_device_id: String,
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
+    known_certs: HashMap<String, DeviceCertificate>,
     msg1_guard: EpochHandshakeReplayGuard,
 }
 
@@ -335,6 +366,7 @@ impl HostNoiseManager {
             host_device_id: host_device_id.into(),
             host_epoch,
             sessions: HashMap::new(),
+            known_certs: HashMap::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
         }
     }
@@ -349,6 +381,22 @@ impl HostNoiseManager {
 
     pub fn stream_id(&self) -> String {
         format!("{}:{}", self.host_device_id, self.host_epoch)
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    pub fn register_device_cert(&mut self, cert: DeviceCertificate) {
+        self.known_certs.insert(cert.device_id.clone(), cert);
+    }
+
+    pub fn known_cert(&self, device_id: &str) -> Option<&DeviceCertificate> {
+        self.known_certs.get(device_id)
+    }
+
+    pub fn known_certs(&self) -> Vec<DeviceCertificate> {
+        self.known_certs.values().cloned().collect()
     }
 
     /// Bumps `host_epoch`, drops all prior Noise sessions, and resets the
@@ -388,6 +436,8 @@ impl HostNoiseManager {
         let msg2 = hs.write_message(&[])?;
         let session = hs.into_transport()?;
         self.sessions.insert(cert.device_id.clone(), session);
+        self.known_certs
+            .insert(cert.device_id.clone(), cert.clone());
         Ok(msg2)
     }
 
@@ -401,8 +451,49 @@ impl HostNoiseManager {
             .collect();
         for id in &revoked {
             self.sessions.remove(id);
+            self.known_certs.remove(id);
         }
         revoked
+    }
+
+    /// Encrypts a single [`ControlPlaneEvent`] for one specific paired mobile peer.
+    pub fn encrypt_for_peer(
+        &mut self,
+        peer_id: &str,
+        class: FrameClass,
+        ttl_sec: u32,
+        event: &ControlPlaneEvent,
+    ) -> Result<OuterFrame, ProtocolError> {
+        let plaintext =
+            serde_json::to_vec(event).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        let stream_id = self.stream_id();
+        let session = self
+            .sessions
+            .get_mut(peer_id)
+            .ok_or_else(|| ProtocolError::Noise(format!("no Noise session for '{peer_id}'")))?;
+        let wire_ct = session.encrypt(&plaintext)?;
+        let max_wire = match class {
+            FrameClass::Pty => MAX_PTY_FRAME_BYTES,
+            FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+        };
+        if wire_ct.len() > max_wire {
+            return Err(ProtocolError::TooLarge(format!(
+                "encrypted frame {} bytes exceeds {max_wire}",
+                wire_ct.len()
+            )));
+        }
+        let seq = session.send_seq();
+        Ok(OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{stream_id}:{seq}"),
+            stream_id,
+            seq,
+            from_device: self.host_device_id.clone(),
+            to_devices: vec![peer_id.to_string()],
+            ttl_sec,
+            class,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&wire_ct),
+        })
     }
 
     /// Encrypts a [`ControlPlaneEvent`] into `GPTF` v1 [`OuterFrame`]s for
@@ -868,6 +959,47 @@ pub async fn run_host_tunnel_once(
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(wire) = serde_json::from_str::<RelayWireMessage>(&text) {
                             match wire {
+                                RelayWireMessage::NoiseIkInit(init)
+                                    if init.v == GPTF_VERSION && init.kind == "noise_ik_init" =>
+                                {
+                                    let handshake_res = handle_noise_ik_init(
+                                        &init,
+                                        &params.host_device_id,
+                                        trust,
+                                        revocations,
+                                        noise_mgr,
+                                    );
+                                    match handshake_res {
+                                        Ok(resp) => {
+                                            if let Ok(resp_json) = serde_json::to_string(&resp) {
+                                                if let Err(e) =
+                                                    ws_sink.send(Message::Text(resp_json.into())).await
+                                                {
+                                                    return TunnelSessionEnd::TransportError(format!(
+                                                        "send noise_ik_resp: {e}"
+                                                    ));
+                                                }
+                                            }
+                                            snapshot_seq += 1;
+                                            let _ = emit_inbox_snapshot_to_peer(
+                                                &mut ws_sink,
+                                                &params.host_device_id,
+                                                &init.from_device,
+                                                snapshot_seq,
+                                                noise_mgr,
+                                                snapshot_provider,
+                                            )
+                                            .await;
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                target: "wayloded",
+                                                "rejected noise_ik_init from '{}': {err}",
+                                                init.from_device
+                                            );
+                                        }
+                                    }
+                                }
                                 RelayWireMessage::CursorGap(event)
                                     if matches!(*event, ControlPlaneEvent::CursorGap { .. }) =>
                                 {
@@ -895,6 +1027,19 @@ pub async fn run_host_tunnel_once(
                                         mgr.open_from_mobile(&outer, &rev)
                                     };
                                     if let Ok(event) = opened {
+                                        if let ControlPlaneEvent::RevocationListUpdate { ref list } =
+                                            event
+                                        {
+                                            let mut rev = revocations
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            if rev.update(list.clone(), now_unix_secs()).is_ok() {
+                                                let mut mgr = noise_mgr.lock().unwrap_or_else(
+                                                    std::sync::PoisonError::into_inner,
+                                                );
+                                                let _ = mgr.evict_revoked(&rev);
+                                            }
+                                        }
                                         if matches!(event, ControlPlaneEvent::SnapshotResyncReq { .. }) {
                                             snapshot_seq += 1;
                                             let _ = emit_inbox_snapshot(
@@ -911,7 +1056,10 @@ pub async fn run_host_tunnel_once(
                                         }
                                     }
                                 }
-                                RelayWireMessage::CursorGap(_) | RelayWireMessage::WakePush(_) => {}
+                                RelayWireMessage::NoiseIkInit(_)
+                                | RelayWireMessage::NoiseIkResp(_)
+                                | RelayWireMessage::CursorGap(_)
+                                | RelayWireMessage::WakePush(_) => {}
                             }
                         }
                     }
@@ -958,6 +1106,112 @@ where
             .await
             .map_err(|e| format!("send inbox_snapshot: {e}"))?;
     }
+    Ok(())
+}
+
+fn handle_noise_ik_init(
+    init: &NoiseIkInitMessage,
+    host_device_id: &str,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+) -> Result<NoiseIkRespMessage, String> {
+    let msg1 = base64::engine::general_purpose::STANDARD
+        .decode(init.handshake_init_b64.trim())
+        .map_err(|e| format!("invalid handshake_init_b64: {e}"))?;
+    let host_x25519 = trust
+        .host_noise_static_x25519()
+        .map_err(|e| format!("host noise static key unavailable: {e}"))?;
+
+    let cert = if let Some(cert_b64) = &init.certificate_b64 {
+        let cert_bytes = base64::engine::general_purpose::STANDARD
+            .decode(cert_b64.trim())
+            .map_err(|e| format!("invalid certificate_b64: {e}"))?;
+        let parsed: DeviceCertificate = serde_json::from_slice(&cert_bytes)
+            .map_err(|e| format!("invalid DeviceCertificate JSON: {e}"))?;
+        if parsed.device_id != init.from_device {
+            return Err(format!(
+                "certificate device_id '{}' does not match from_device '{}'",
+                parsed.device_id, init.from_device
+            ));
+        }
+        parsed
+    } else {
+        let mgr = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mgr.known_cert(&init.from_device).cloned().ok_or_else(|| {
+            format!(
+                "no registered DeviceCertificate for '{}' and no certificate_b64 supplied",
+                init.from_device
+            )
+        })?
+    };
+
+    let (stream_id, msg2) = {
+        let rev = revocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut mgr = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected_stream = mgr.stream_id();
+        if !init.stream_id.is_empty() && init.stream_id != expected_stream {
+            return Err(format!(
+                "noise_ik_init stream_id mismatch: expected {expected_stream}, got {}",
+                init.stream_id
+            ));
+        }
+        let msg2 = mgr
+            .accept_mobile(&host_x25519, &cert, &rev, &msg1, now_unix_secs())
+            .map_err(|e| format!("Noise IK accept_mobile failed: {e}"))?;
+        (expected_stream, msg2)
+    };
+
+    Ok(NoiseIkRespMessage {
+        v: GPTF_VERSION,
+        kind: "noise_ik_resp".to_string(),
+        stream_id,
+        from_device: host_device_id.to_string(),
+        to_devices: vec![init.from_device.clone()],
+        handshake_resp_b64: base64::engine::general_purpose::STANDARD.encode(&msg2),
+    })
+}
+
+async fn emit_inbox_snapshot_to_peer<S, E>(
+    ws_sink: &mut S,
+    host_device_id: &str,
+    peer_id: &str,
+    seq: u64,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+) -> Result<(), String>
+where
+    S: futures_util::Sink<Message, Error = E> + Unpin,
+    E: std::fmt::Display,
+{
+    let open_approvals = snapshot_provider.open_approvals();
+    let sessions = snapshot_provider.sessions();
+    let frame = {
+        let mut mgr = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = ControlPlaneEvent::InboxSnapshot {
+            host_id: host_device_id.to_string(),
+            host_epoch: mgr.host_epoch(),
+            seq,
+            sessions,
+            open_approvals,
+            generated_at_ms: now_unix_ms(),
+        };
+        mgr.encrypt_for_peer(peer_id, FrameClass::Control, 300, &snapshot)
+            .map_err(|e| e.to_string())?
+    };
+    let text = serde_json::to_string(&frame).map_err(|e| e.to_string())?;
+    ws_sink
+        .send(Message::Text(text.into()))
+        .await
+        .map_err(|e| format!("send peer inbox_snapshot: {e}"))?;
     Ok(())
 }
 

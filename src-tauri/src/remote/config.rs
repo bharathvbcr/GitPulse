@@ -231,6 +231,9 @@ pub struct RemoteControlConfig {
     /// dynamically by `wayloded --relay`.
     #[serde(default)]
     pub workspace_roots: Vec<PathBuf>,
+    /// Stable host device identifier provisioned by `wayloded relay init`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_device_id: Option<String>,
     /// Loopback `ws://` override strictly for local/unit tests; never enabled
     /// for non-loopback URLs.
     #[serde(default)]
@@ -252,6 +255,7 @@ impl Default for RemoteControlConfig {
             keychain_access_group: default_keychain_access_group(),
             org_policy_bundle: None,
             workspace_roots: Vec::new(),
+            host_device_id: None,
             allow_insecure_loopback: false,
         }
     }
@@ -322,6 +326,77 @@ impl RemoteControlConfig {
         parsed.version = REMOTE_CONFIG_SCHEMA_VERSION;
         Ok(parsed)
     }
+
+    /// Atomically persists `remote-control.json` inside `config_dir` with
+    /// `0600` permissions and `O_NOFOLLOW` on Unix so symlinks cannot redirect
+    /// writes.
+    pub fn save_to_dir(&self, config_dir: &Path) -> Result<PathBuf, String> {
+        use std::io::Write as _;
+
+        std::fs::create_dir_all(config_dir)
+            .map_err(|e| format!("failed to create {}: {e}", config_dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(config_dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let dest = config_dir.join(REMOTE_CONFIG_FILE);
+        if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "refusing to overwrite symlinked or non-regular remote config {}",
+                    dest.display()
+                ));
+            }
+        }
+
+        let mut normalized = self.clone();
+        normalized.version = REMOTE_CONFIG_SCHEMA_VERSION;
+        let payload = serde_json::to_vec_pretty(&normalized)
+            .map_err(|e| format!("failed to serialize remote config: {e}"))?;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            REMOTE_CONFIG_FILE,
+            std::process::id(),
+            nonce
+        );
+        let tmp_path = config_dir.join(tmp_name);
+
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+
+        let mut file = open_opts
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create temp config {}: {e}", tmp_path.display()))?;
+        if let Err(e) = file.write_all(&payload).and_then(|_| file.sync_all()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to write temp config {}: {e}",
+                tmp_path.display()
+            ));
+        }
+        drop(file);
+
+        if let Err(e) = std::fs::rename(&tmp_path, &dest) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to atomically replace {}: {e}",
+                dest.display()
+            ));
+        }
+        Ok(dest)
+    }
 }
 
 /// Validated, ready-to-run relay settings produced only after all tier, opt-in,
@@ -335,6 +410,7 @@ pub struct EffectiveRelayConfig {
     pub keychain_access_group: String,
     pub org_id: Option<String>,
     pub workspace_roots: Vec<PathBuf>,
+    pub host_device_id: Option<String>,
 }
 
 /// Why `wayloded --relay` refused to start.
@@ -454,6 +530,7 @@ pub fn evaluate_relay_gate(
         keychain_access_group: cfg.keychain_access_group.clone(),
         org_id,
         workspace_roots: cfg.workspace_roots.clone(),
+        host_device_id: cfg.host_device_id.clone(),
     })
 }
 
@@ -658,7 +735,23 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     {
         macos_keychain_probe::probe(access_group)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let has_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty());
+        let has_secret_tool = crate::engine::process::find_external_tool("secret-tool").is_some();
+        if has_dbus && has_secret_tool {
+            KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            }
+        } else {
+            KeychainStatus::Unavailable {
+                reason:
+                    "OS Secret Service (secret-tool + D-Bus session) is not available on this host"
+                        .into(),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = access_group;
         KeychainStatus::Unavailable {

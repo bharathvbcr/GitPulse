@@ -51,6 +51,7 @@
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
   import { copyText } from "../desktop/clipboard";
+  import RemoteControlStatusCard from "./RemoteControlStatusCard.svelte";
   import { APP_VERSION } from "../diagnostics/diagnostics";
   import {
     checkForAppUpdate,
@@ -2121,6 +2122,11 @@
                         ? $repoStore.currentPath
                         : null}
                     />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["remote-control"])}>
+                  <div data-setting="remote-control" hidden={!shown("remote-control")}>
+                    <RemoteControlStatusCard active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 </div>

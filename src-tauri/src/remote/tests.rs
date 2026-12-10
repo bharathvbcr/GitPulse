@@ -1891,3 +1891,383 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[cfg(unix)]
+#[test]
+fn remote_config_save_to_dir_is_atomic_0600_and_refuses_symlinks() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("cfg dir");
+    let cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        host_device_id: Some("host-1122334455667788".into()),
+        ..Default::default()
+    };
+    let path = cfg.save_to_dir(dir.path()).expect("save_to_dir");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let loaded = RemoteControlConfig::load_from_dir(dir.path()).expect("reload");
+    assert_eq!(loaded, cfg);
+
+    // Symlink at destination must be refused.
+    let symlink_dir = tempfile::tempdir().expect("symlink dir");
+    let victim = dir.path().join("victim.json");
+    std::fs::write(&victim, "keep").unwrap();
+    std::os::unix::fs::symlink(
+        &victim,
+        symlink_dir.path().join(super::config::REMOTE_CONFIG_FILE),
+    )
+    .unwrap();
+    let err = cfg.save_to_dir(symlink_dir.path()).unwrap_err();
+    assert!(err.contains("symlink"), "unexpected error: {err}");
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+}
+
+#[test]
+fn qr_encoder_encodes_and_renders_pairing_payload() {
+    let payload = serde_json::json!({
+        "v": 1,
+        "host_id": "host-0123456789abcdef",
+        "relay_url": "wss://relay.gitpulse.dev",
+        "host_x25519_pub_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "pairing_token": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+        "safety_code": "123-456",
+        "expires_at_ms": 1_800_000_000_000i64
+    })
+    .to_string();
+    let matrix = super::qr::encode_qr(payload.as_bytes()).expect("encode qr");
+    assert!(matrix.size() >= 21);
+    let rendered = matrix.render_unicode();
+    assert!(rendered.contains('█'));
+    assert!(rendered.lines().count() >= matrix.size() / 2);
+}
+
+#[derive(Default)]
+struct MockProvisioner {
+    identity_seed: std::sync::Mutex<Option<zeroize::Zeroizing<[u8; 32]>>>,
+    identity_pub: std::sync::Mutex<Option<[u8; 32]>>,
+    host_ed25519: std::sync::Mutex<Option<zeroize::Zeroizing<[u8; 32]>>>,
+    host_x25519: std::sync::Mutex<Option<zeroize::Zeroizing<[u8; 32]>>>,
+}
+
+impl TrustAnchorProvider for MockProvisioner {
+    fn keychain_status(&self) -> KeychainStatus {
+        KeychainStatus::Unlocked {
+            access_group: DEFAULT_KEYCHAIN_ACCESS_GROUP.to_string(),
+        }
+    }
+    fn pinned_identity_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError> {
+        self.identity_pub
+            .lock()
+            .unwrap()
+            .ok_or_else(|| TrustAnchorError::Unavailable("not provisioned".into()))
+    }
+    fn host_device_ed25519_seed(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.host_ed25519
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| TrustAnchorError::Unavailable("not provisioned".into()))
+    }
+    fn host_noise_static_x25519(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.host_x25519
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| TrustAnchorError::Unavailable("not provisioned".into()))
+    }
+}
+
+impl super::cli::TrustAnchorProvisioner for MockProvisioner {
+    fn provision_all(
+        &self,
+        identity_seed: &[u8; 32],
+        identity_pub: &[u8; 32],
+        host_ed25519_seed: &[u8; 32],
+        host_noise_static_x25519: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        *self.identity_seed.lock().unwrap() = Some(zeroize::Zeroizing::new(*identity_seed));
+        *self.identity_pub.lock().unwrap() = Some(*identity_pub);
+        *self.host_ed25519.lock().unwrap() = Some(zeroize::Zeroizing::new(*host_ed25519_seed));
+        *self.host_x25519.lock().unwrap() =
+            Some(zeroize::Zeroizing::new(*host_noise_static_x25519));
+        Ok(())
+    }
+
+    fn identity_ed25519_seed(&self) -> Result<zeroize::Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.identity_seed
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| TrustAnchorError::Unavailable("not provisioned".into()))
+    }
+}
+
+#[test]
+fn cli_init_pair_and_revoke_lifecycle_produces_mobile_compatible_artifacts() {
+    let dir = tempfile::tempdir().expect("cfg dir");
+    let prov = MockProvisioner::default();
+
+    let init = super::cli::run_relay_init_with_provisioner(
+        dir.path(),
+        &super::cli::RelayInitOptions {
+            tier: Tier::Pro,
+            enable: true,
+            ..Default::default()
+        },
+        &prov,
+    )
+    .expect("relay init");
+    assert_eq!(init.tier, "pro");
+    assert!(init.host_device_id.starts_with("host-"));
+    assert_eq!(init.revocation_version, 1);
+
+    let loaded_cfg = RemoteControlConfig::load_from_dir(dir.path()).expect("load cfg");
+    assert_eq!(
+        loaded_cfg.host_device_id.as_deref(),
+        Some(init.host_device_id.as_str())
+    );
+
+    let pair = super::cli::run_relay_pair_with_provisioner(
+        dir.path(),
+        &loaded_cfg,
+        &super::cli::RelayPairOptions::default(),
+        &prov,
+    )
+    .expect("relay pair");
+    assert_eq!(pair.payload.v, 1);
+    assert_eq!(pair.payload.host_id, init.host_device_id);
+    assert!(pair.payload.relay_url.starts_with("wss://"));
+    assert_eq!(pair.payload.host_x25519_pub_b64.len(), 44);
+    assert!(pair.payload.pairing_token.len() >= 22);
+    assert_eq!(pair.payload.safety_code.len(), 7);
+    assert_eq!(&pair.payload.safety_code[3..4], "-");
+    assert!(!pair.qr_unicode.is_empty());
+
+    let revoke = super::cli::run_relay_revoke_with_provisioner(dir.path(), "mob-lost-phone", &prov)
+        .expect("relay revoke");
+    assert_eq!(revoke.revocation_version, 2);
+    assert_eq!(revoke.revoked_count, 1);
+
+    let rev_list = super::cli::load_persisted_revocation_list(dir.path())
+        .expect("load rev")
+        .expect("rev list present");
+    assert_eq!(rev_list.version, 2);
+    assert!(rev_list
+        .revoked_device_ids
+        .contains(&"mob-lost-phone".to_string()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn control_socket_grants_ephemeral_pty_lease_in_memory_and_never_writes_to_disk() {
+    let dir = tempfile::tempdir().expect("cfg dir");
+    let pty_gate = Arc::new(PtyInputGate::new(
+        "host-1",
+        true,
+        RemoteApprovalPolicy::Allow,
+    ));
+    let gate_clone = Arc::clone(&pty_gate);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let server_dir = dir.path().to_path_buf();
+    let server = tokio::spawn(async move {
+        let _ = super::control_socket::serve_control_socket(server_dir, shutdown_rx, move |req| {
+            match req {
+                super::control_socket::RelayControlRequest::GrantPty {
+                    session_id,
+                    mobile_device_id,
+                    ttl_secs,
+                } => match gate_clone.grant_desktop_consent(
+                    &session_id,
+                    &mobile_device_id,
+                    ttl_secs,
+                    now_unix_secs(),
+                ) {
+                    Ok(token) => super::control_socket::RelayControlResponse::PtyGranted { token },
+                    Err(e) => super::control_socket::RelayControlResponse::Error {
+                        message: e.to_string(),
+                    },
+                },
+                _ => super::control_socket::RelayControlResponse::Ack,
+            }
+        })
+        .await;
+    });
+
+    // Wait briefly for socket bind.
+    let sock_path = super::control_socket::control_socket_path(dir.path());
+    for _ in 0..40 {
+        if sock_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(sock_path.exists(), "relay-control.sock should be bound");
+
+    let cfg_path = dir.path().to_path_buf();
+    let token = tokio::task::spawn_blocking(move || {
+        super::cli::run_relay_grant_pty(&cfg_path, "sess-42", "mob-1", 300)
+    })
+    .await
+    .unwrap()
+    .expect("grant-pty");
+
+    assert_eq!(token.session_id, "sess-42");
+    assert_eq!(token.mobile_device_id, "mob-1");
+    assert!(pty_gate.has_active_consent("sess-42", "mob-1", &token.token_id, now_unix_secs()));
+
+    // Ensure over-15-minute TTL is rejected before touching the socket.
+    let cfg_path2 = dir.path().to_path_buf();
+    let err = tokio::task::spawn_blocking(move || {
+        super::cli::run_relay_grant_pty(&cfg_path2, "sess-42", "mob-1", 901)
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(err.contains("900"), "unexpected error: {err}");
+
+    // Verify no lease token file was written anywhere in config_dir.
+    assert!(!dir
+        .path()
+        .join("wayloded")
+        .join("pty-consents.json")
+        .exists());
+
+    let _ = shutdown_tx.send(true);
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn tunnel_handles_noise_ik_init_replies_noise_ik_resp_and_sends_inbox_snapshot() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let now = now_unix_secs();
+    let id_seed = [0x41u8; 32];
+    let id_pub = waylode_protocol::crypto::ed25519_public_from_secret(&id_seed);
+    let host_ed_seed = [0x42u8; 32];
+    let host_x_secret = [0x43u8; 32];
+    let host_x_pub = waylode_protocol::crypto::x25519_public_from_secret(&host_x_secret);
+
+    let mob_ed_seed = [0x51u8; 32];
+    let mob_ed_pub = waylode_protocol::crypto::ed25519_public_from_secret(&mob_ed_seed);
+    let mob_x_secret = [0x52u8; 32];
+    let mob_x_pub = waylode_protocol::crypto::x25519_public_from_secret(&mob_x_secret);
+
+    let rev_list = issue_revocation_list(&id_seed, 1, now - 10, now + 3600, vec![]).unwrap();
+    let mob_cert = issue_device_certificate(
+        &id_seed,
+        "mob-test-1",
+        DeviceKind::Mobile,
+        "Test Phone",
+        &mob_ed_pub,
+        &mob_x_pub,
+        None,
+        now - 10,
+        now + 3600,
+    )
+    .unwrap();
+
+    let mut rev_cache = RevocationCache::new(id_pub, DEFAULT_REVOCATION_STALE_TTL);
+    rev_cache.update(rev_list, now).unwrap();
+    let revocations = Arc::new(Mutex::new(rev_cache));
+    let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new("host-ws-1", 1)));
+    let trust = InMemoryTrustAnchor::unlocked(id_pub, host_ed_seed, host_x_secret);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let cert_for_server = mob_cert.clone();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+
+        let stream_id = "host-ws-1:1";
+        let mut initiator = waylode_protocol::crypto::NoiseHandshake::new_initiator(
+            &mob_x_secret,
+            &host_x_pub,
+            stream_id,
+            1,
+        )
+        .unwrap();
+        let msg1 = initiator.write_message(&[]).unwrap();
+        let cert_b64 = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&cert_for_server).unwrap());
+        let init_msg = super::tunnel::NoiseIkInitMessage {
+            v: 1,
+            kind: "noise_ik_init".into(),
+            stream_id: stream_id.into(),
+            from_device: "mob-test-1".into(),
+            to_devices: vec!["host-ws-1".into()],
+            handshake_init_b64: base64::engine::general_purpose::STANDARD.encode(&msg1),
+            certificate_b64: Some(cert_b64),
+        };
+        ws.send(Message::Text(
+            serde_json::to_string(&init_msg).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        // Expect noise_ik_resp first.
+        let resp_text = match ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => t.to_string(),
+            other => panic!("expected text noise_ik_resp, got {other:?}"),
+        };
+        let resp: super::tunnel::NoiseIkRespMessage = serde_json::from_str(&resp_text).unwrap();
+        assert_eq!(resp.kind, "noise_ik_resp");
+        assert_eq!(resp.from_device, "host-ws-1");
+        assert_eq!(resp.to_devices, vec!["mob-test-1".to_string()]);
+        let msg2 = base64::engine::general_purpose::STANDARD
+            .decode(&resp.handshake_resp_b64)
+            .unwrap();
+        initiator.read_message(&msg2).unwrap();
+        let mut mobile_session = initiator.into_transport().unwrap();
+
+        // Expect encrypted inbox_snapshot immediately after handshake.
+        let snap_text = match ws.next().await.unwrap().unwrap() {
+            Message::Text(t) => t.to_string(),
+            other => panic!("expected encrypted inbox_snapshot, got {other:?}"),
+        };
+        let outer: waylode_protocol::wire::OuterFrame = serde_json::from_str(&snap_text).unwrap();
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(&outer.ciphertext_b64)
+            .unwrap();
+        let pt = mobile_session.decrypt(&ct).unwrap();
+        let evt: waylode_protocol::wire::ControlPlaneEvent = serde_json::from_slice(&pt).unwrap();
+        assert!(matches!(
+            evt,
+            waylode_protocol::wire::ControlPlaneEvent::InboxSnapshot { .. }
+        ));
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-ws-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 1,
+        after_seq: 0,
+    };
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let snapshot_provider = EmptySnapshotProvider;
+
+    let tunnel_handle = tokio::spawn(async move {
+        run_host_tunnel_once(
+            &params,
+            &trust,
+            &revocations,
+            &noise_mgr,
+            &snapshot_provider,
+            None,
+            None,
+            shutdown_rx,
+        )
+        .await
+    });
+
+    server_task.await.unwrap();
+    let _ = shutdown_tx.send(true);
+    let _ = tunnel_handle.await.unwrap();
+}

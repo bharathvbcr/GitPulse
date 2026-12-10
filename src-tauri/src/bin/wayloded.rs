@@ -82,6 +82,10 @@ wayloded — Waylode attribution and remote relay daemon
 USAGE:
     wayloded [OPTIONS] <REPO>...
     wayloded --relay [--once] [--config-dir <DIR>]
+    wayloded relay init [--tier <pro|team|enterprise>] [--relay-url <URL>] [--enable|--disable] [--pty-input] [--access-group <GROUP>] [--host-id <ID>] [--config-dir <DIR>]
+    wayloded relay pair [--ttl <SECS>] [--device-id <ID> --noise-pub-b64 <B64> --p256-pub-b64 <B64>] [--json] [--config-dir <DIR>]
+    wayloded relay revoke <DEVICE_ID> [--config-dir <DIR>]
+    wayloded relay grant-pty <SESSION_ID> <DEVICE_ID> [--ttl <SECS>] [--config-dir <DIR>]
 
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
@@ -164,11 +168,43 @@ struct RelayCliConfig {
     config_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq)]
+enum RelaySubcommand {
+    Init {
+        tier: waylode_lib::remote::config::Tier,
+        relay_url: Option<String>,
+        enable: bool,
+        pty_input_entitled: bool,
+        keychain_access_group: String,
+        host_device_id: Option<String>,
+        config_dir: Option<std::path::PathBuf>,
+    },
+    Pair {
+        ttl_secs: i64,
+        enroll_device_id: Option<String>,
+        enroll_noise_pub_b64: Option<String>,
+        enroll_p256_pub_b64: Option<String>,
+        json_only: bool,
+        config_dir: Option<std::path::PathBuf>,
+    },
+    Revoke {
+        device_id: String,
+        config_dir: Option<std::path::PathBuf>,
+    },
+    GrantPty {
+        session_id: String,
+        device_id: String,
+        ttl_secs: i64,
+        config_dir: Option<std::path::PathBuf>,
+    },
+}
+
 /// What parsing the command line produced.
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
     Relay(RelayCliConfig),
+    RelaySub(RelaySubcommand),
     Help,
     Version,
     /// Refused, with the reason. Never a silently-corrected value: an interval
@@ -177,7 +213,291 @@ enum Parsed {
     Error(String),
 }
 
+fn parse_relay_subcommand(argv: &[String]) -> Parsed {
+    let Some(sub) = argv.first().map(String::as_str) else {
+        return Parsed::Error(
+            "missing relay subcommand; expected one of: init, pair, revoke, grant-pty".into(),
+        );
+    };
+    let rest = &argv[1..];
+    match sub {
+        "--help" | "-h" => Parsed::Help,
+        "init" => {
+            let mut tier = waylode_lib::remote::config::Tier::Pro;
+            let mut relay_url: Option<String> = None;
+            let mut enable = true;
+            let mut pty_input_entitled = false;
+            let mut keychain_access_group =
+                waylode_lib::remote::config::DEFAULT_KEYCHAIN_ACCESS_GROUP.to_string();
+            let mut host_device_id: Option<String> = None;
+            let mut config_dir: Option<std::path::PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--help" | "-h" => return Parsed::Help,
+                    "--tier" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            return Parsed::Error(
+                                "--tier requires one of: free, pro, team, enterprise".into(),
+                            );
+                        };
+                        tier = match val.as_str() {
+                            "free" => waylode_lib::remote::config::Tier::Free,
+                            "pro" => waylode_lib::remote::config::Tier::Pro,
+                            "team" => waylode_lib::remote::config::Tier::Team,
+                            "enterprise" => waylode_lib::remote::config::Tier::Enterprise,
+                            other => {
+                                return Parsed::Error(format!(
+                                    "unknown --tier {other:?}; expected free, pro, team, or enterprise"
+                                ));
+                            }
+                        };
+                        i += 1;
+                    }
+                    "--relay-url" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            return Parsed::Error("--relay-url requires a wss:// URL".into());
+                        };
+                        relay_url = Some(val.clone());
+                        i += 1;
+                    }
+                    "--enable" => enable = true,
+                    "--disable" => enable = false,
+                    "--pty-input" => pty_input_entitled = true,
+                    "--access-group" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            return Parsed::Error(
+                                "--access-group requires a Keychain access group".into(),
+                            );
+                        };
+                        keychain_access_group = val.clone();
+                        i += 1;
+                    }
+                    "--host-id" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            return Parsed::Error(
+                                "--host-id requires a host device identifier".into(),
+                            );
+                        };
+                        host_device_id = Some(val.clone());
+                        i += 1;
+                    }
+                    "--config-dir" => {
+                        let Some(raw) = rest.get(i + 1) else {
+                            return Parsed::Error(
+                                "--config-dir needs an absolute directory path".into(),
+                            );
+                        };
+                        let path = std::path::PathBuf::from(raw);
+                        if !path.is_absolute() {
+                            return Parsed::Error(format!(
+                                "--config-dir {raw:?} must be an absolute path"
+                            ));
+                        }
+                        config_dir = Some(path);
+                        i += 1;
+                    }
+                    other => {
+                        return Parsed::Error(format!("unknown option for `relay init`: {other:?}"))
+                    }
+                }
+                i += 1;
+            }
+            Parsed::RelaySub(RelaySubcommand::Init {
+                tier,
+                relay_url,
+                enable,
+                pty_input_entitled,
+                keychain_access_group,
+                host_device_id,
+                config_dir,
+            })
+        }
+        "pair" => {
+            let mut ttl_secs = waylode_lib::remote::cli::DEFAULT_PAIRING_TTL_SECS;
+            let mut enroll_device_id: Option<String> = None;
+            let mut enroll_noise_pub_b64: Option<String> = None;
+            let mut enroll_p256_pub_b64: Option<String> = None;
+            let mut json_only = false;
+            let mut config_dir: Option<std::path::PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--help" | "-h" => return Parsed::Help,
+                    "--json" => json_only = true,
+                    "--ttl" => {
+                        let Some(raw) = rest.get(i + 1) else {
+                            return Parsed::Error("--ttl requires seconds (30..=600)".into());
+                        };
+                        let Ok(secs) = raw.parse::<i64>() else {
+                            return Parsed::Error(format!("--ttl {raw:?} is not an integer"));
+                        };
+                        ttl_secs = secs;
+                        i += 1;
+                    }
+                    "--device-id" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            return Parsed::Error("--device-id requires a mobile device id".into());
+                        };
+                        enroll_device_id = Some(val.clone());
+                        i += 1;
+                    }
+                    "--noise-pub-b64" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            return Parsed::Error(
+                                "--noise-pub-b64 requires a base64 X25519 pubkey".into(),
+                            );
+                        };
+                        enroll_noise_pub_b64 = Some(val.clone());
+                        i += 1;
+                    }
+                    "--p256-pub-b64" => {
+                        let Some(val) = rest.get(i + 1) else {
+                            return Parsed::Error(
+                                "--p256-pub-b64 requires a base64 P-256 pubkey".into(),
+                            );
+                        };
+                        enroll_p256_pub_b64 = Some(val.clone());
+                        i += 1;
+                    }
+                    "--config-dir" => {
+                        let Some(raw) = rest.get(i + 1) else {
+                            return Parsed::Error(
+                                "--config-dir needs an absolute directory path".into(),
+                            );
+                        };
+                        let path = std::path::PathBuf::from(raw);
+                        if !path.is_absolute() {
+                            return Parsed::Error(format!(
+                                "--config-dir {raw:?} must be an absolute path"
+                            ));
+                        }
+                        config_dir = Some(path);
+                        i += 1;
+                    }
+                    other => {
+                        return Parsed::Error(format!("unknown option for `relay pair`: {other:?}"))
+                    }
+                }
+                i += 1;
+            }
+            Parsed::RelaySub(RelaySubcommand::Pair {
+                ttl_secs,
+                enroll_device_id,
+                enroll_noise_pub_b64,
+                enroll_p256_pub_b64,
+                json_only,
+                config_dir,
+            })
+        }
+        "revoke" => {
+            let mut device_id: Option<String> = None;
+            let mut config_dir: Option<std::path::PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--help" | "-h" => return Parsed::Help,
+                    "--config-dir" => {
+                        let Some(raw) = rest.get(i + 1) else {
+                            return Parsed::Error(
+                                "--config-dir needs an absolute directory path".into(),
+                            );
+                        };
+                        let path = std::path::PathBuf::from(raw);
+                        if !path.is_absolute() {
+                            return Parsed::Error(format!(
+                                "--config-dir {raw:?} must be an absolute path"
+                            ));
+                        }
+                        config_dir = Some(path);
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Parsed::Error(format!(
+                            "unknown option for `relay revoke`: {other:?}"
+                        ));
+                    }
+                    pos => {
+                        if device_id.is_some() {
+                            return Parsed::Error(
+                                "relay revoke accepts exactly one <DEVICE_ID>".into(),
+                            );
+                        }
+                        device_id = Some(pos.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let Some(device_id) = device_id else {
+                return Parsed::Error("relay revoke requires <DEVICE_ID>".into());
+            };
+            Parsed::RelaySub(RelaySubcommand::Revoke {
+                device_id,
+                config_dir,
+            })
+        }
+        "grant-pty" => {
+            let mut positional: Vec<String> = Vec::new();
+            let mut ttl_secs = waylode_lib::remote::pty_gate::MAX_PTY_CONSENT_TTL_SECS;
+            let mut config_dir: Option<std::path::PathBuf> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--help" | "-h" => return Parsed::Help,
+                    "--ttl" => {
+                        let Some(raw) = rest.get(i + 1) else {
+                            return Parsed::Error("--ttl requires seconds (1..=900)".into());
+                        };
+                        let Ok(secs) = raw.parse::<i64>() else {
+                            return Parsed::Error(format!("--ttl {raw:?} is not an integer"));
+                        };
+                        ttl_secs = secs;
+                        i += 1;
+                    }
+                    "--config-dir" => {
+                        let Some(raw) = rest.get(i + 1) else {
+                            return Parsed::Error(
+                                "--config-dir needs an absolute directory path".into(),
+                            );
+                        };
+                        let path = std::path::PathBuf::from(raw);
+                        if !path.is_absolute() {
+                            return Parsed::Error(format!(
+                                "--config-dir {raw:?} must be an absolute path"
+                            ));
+                        }
+                        config_dir = Some(path);
+                        i += 1;
+                    }
+                    other if other.starts_with('-') => {
+                        return Parsed::Error(format!(
+                            "unknown option for `relay grant-pty`: {other:?}"
+                        ));
+                    }
+                    pos => positional.push(pos.to_string()),
+                }
+                i += 1;
+            }
+            if positional.len() != 2 {
+                return Parsed::Error("relay grant-pty requires <SESSION_ID> <DEVICE_ID>".into());
+            }
+            Parsed::RelaySub(RelaySubcommand::GrantPty {
+                session_id: positional.remove(0),
+                device_id: positional.remove(0),
+                ttl_secs,
+                config_dir,
+            })
+        }
+        other => Parsed::Error(format!(
+            "unknown relay subcommand {other:?}; expected init, pair, revoke, or grant-pty"
+        )),
+    }
+}
+
 fn parse(argv: &[String]) -> Parsed {
+    if argv.first().map(String::as_str) == Some("relay") {
+        return parse_relay_subcommand(&argv[1..]);
+    }
     let mut repos = Vec::new();
     let mut interval = DEFAULT_INTERVAL;
     let mut interval_set = false;
@@ -506,6 +826,137 @@ fn main() {
             };
             let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
             waylode_lib::procguard::exit(code);
+        }
+        Parsed::RelaySub(sub) => {
+            let resolve_dir = |override_dir: Option<std::path::PathBuf>| -> std::path::PathBuf {
+                match override_dir.or_else(waylode_lib::tool_config::default_config_dir) {
+                    Some(dir) => dir,
+                    None => {
+                        log::error!(
+                            target: "wayloded",
+                            "application config directory unavailable"
+                        );
+                        waylode_lib::procguard::exit(1);
+                    }
+                }
+            };
+            match sub {
+                RelaySubcommand::Init {
+                    tier,
+                    relay_url,
+                    enable,
+                    pty_input_entitled,
+                    keychain_access_group,
+                    host_device_id,
+                    config_dir,
+                } => {
+                    let dir = resolve_dir(config_dir);
+                    let opts = waylode_lib::remote::cli::RelayInitOptions {
+                        tier,
+                        relay_url,
+                        enable,
+                        pty_input_entitled,
+                        keychain_access_group,
+                        host_device_id,
+                    };
+                    match waylode_lib::remote::cli::run_relay_init(&dir, &opts) {
+                        Ok(res) => {
+                            if let Ok(json) = serde_json::to_string_pretty(&res) {
+                                println!("{json}");
+                            }
+                            waylode_lib::procguard::exit(0);
+                        }
+                        Err(err) => {
+                            eprintln!("wayloded relay init: {err}");
+                            waylode_lib::procguard::exit(1);
+                        }
+                    }
+                }
+                RelaySubcommand::Pair {
+                    ttl_secs,
+                    enroll_device_id,
+                    enroll_noise_pub_b64,
+                    enroll_p256_pub_b64,
+                    json_only,
+                    config_dir,
+                } => {
+                    let dir = resolve_dir(config_dir);
+                    let opts = waylode_lib::remote::cli::RelayPairOptions {
+                        ttl_secs,
+                        enroll_device_id,
+                        enroll_noise_pub_b64,
+                        enroll_p256_pub_b64,
+                    };
+                    match waylode_lib::remote::cli::run_relay_pair(&dir, &opts) {
+                        Ok(res) => {
+                            if json_only {
+                                println!("{}", res.qr_json);
+                            } else {
+                                println!("{}", res.qr_unicode);
+                                println!("Safety code: {}", res.payload.safety_code);
+                                println!("Host ID:     {}", res.payload.host_id);
+                                println!("Relay URL:   {}", res.payload.relay_url);
+                                println!("Expires ms:  {}", res.payload.expires_at_ms);
+                                println!("Payload:     {}", res.qr_json);
+                                if let Some(cert) = &res.enrolled_cert {
+                                    println!(
+                                        "Enrolled:    {} (daemon notified: {})",
+                                        cert.device_id, res.daemon_notified
+                                    );
+                                }
+                            }
+                            waylode_lib::procguard::exit(0);
+                        }
+                        Err(err) => {
+                            eprintln!("wayloded relay pair: {err}");
+                            waylode_lib::procguard::exit(1);
+                        }
+                    }
+                }
+                RelaySubcommand::Revoke {
+                    device_id,
+                    config_dir,
+                } => {
+                    let dir = resolve_dir(config_dir);
+                    match waylode_lib::remote::cli::run_relay_revoke(&dir, &device_id) {
+                        Ok(res) => {
+                            if let Ok(json) = serde_json::to_string_pretty(&res) {
+                                println!("{json}");
+                            }
+                            waylode_lib::procguard::exit(0);
+                        }
+                        Err(err) => {
+                            eprintln!("wayloded relay revoke: {err}");
+                            waylode_lib::procguard::exit(1);
+                        }
+                    }
+                }
+                RelaySubcommand::GrantPty {
+                    session_id,
+                    device_id,
+                    ttl_secs,
+                    config_dir,
+                } => {
+                    let dir = resolve_dir(config_dir);
+                    match waylode_lib::remote::cli::run_relay_grant_pty(
+                        &dir,
+                        &session_id,
+                        &device_id,
+                        ttl_secs,
+                    ) {
+                        Ok(token) => {
+                            if let Ok(json) = serde_json::to_string_pretty(&token) {
+                                println!("{json}");
+                            }
+                            waylode_lib::procguard::exit(0);
+                        }
+                        Err(err) => {
+                            eprintln!("wayloded relay grant-pty: {err}");
+                            waylode_lib::procguard::exit(1);
+                        }
+                    }
+                }
+            }
         }
         Parsed::Run(config) => {
             // One daemon per profile. Held for the process's life; the kernel
@@ -1080,5 +1531,81 @@ mod tests {
                 || state_json.contains("keychain_locked"),
             "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
         );
+    }
+
+    #[test]
+    fn parses_relay_provisioning_subcommands() {
+        let dir = abs("tmp/relay-cli");
+
+        let Parsed::RelaySub(RelaySubcommand::Init {
+            tier,
+            enable,
+            pty_input_entitled,
+            config_dir,
+            ..
+        }) = parse(&args(&[
+            "relay",
+            "init",
+            "--tier",
+            "team",
+            "--pty-input",
+            "--config-dir",
+            &dir,
+        ]))
+        else {
+            panic!("expected relay init subcommand");
+        };
+        assert_eq!(tier, waylode_lib::remote::config::Tier::Team);
+        assert!(enable);
+        assert!(pty_input_entitled);
+        assert_eq!(config_dir, Some(std::path::PathBuf::from(&dir)));
+
+        let Parsed::RelaySub(RelaySubcommand::Pair {
+            ttl_secs,
+            json_only,
+            ..
+        }) = parse(&args(&["relay", "pair", "--ttl", "180", "--json"]))
+        else {
+            panic!("expected relay pair subcommand");
+        };
+        assert_eq!(ttl_secs, 180);
+        assert!(json_only);
+
+        let Parsed::RelaySub(RelaySubcommand::Revoke { device_id, .. }) =
+            parse(&args(&["relay", "revoke", "mob-123"]))
+        else {
+            panic!("expected relay revoke subcommand");
+        };
+        assert_eq!(device_id, "mob-123");
+
+        let Parsed::RelaySub(RelaySubcommand::GrantPty {
+            session_id,
+            device_id,
+            ttl_secs,
+            ..
+        }) = parse(&args(&[
+            "relay",
+            "grant-pty",
+            "sess-1",
+            "mob-123",
+            "--ttl",
+            "300",
+        ]))
+        else {
+            panic!("expected relay grant-pty subcommand");
+        };
+        assert_eq!(session_id, "sess-1");
+        assert_eq!(device_id, "mob-123");
+        assert_eq!(ttl_secs, 300);
+
+        assert!(matches!(parse(&args(&["relay"])), Parsed::Error(_)));
+        assert!(matches!(
+            parse(&args(&["relay", "revoke"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["relay", "grant-pty", "only-one-arg"])),
+            Parsed::Error(_)
+        ));
     }
 }
