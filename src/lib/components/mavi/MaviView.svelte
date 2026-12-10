@@ -18,6 +18,7 @@
   import { onMount } from "svelte";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { HOST_RECOVERY_ID, maviRecovery } from "../../mavi/recovery.svelte";
   import { hasAnyChange } from "../../mavi/changes";
   import {
     MAVI_CHANGES_WIDTH_BOUNDS,
@@ -34,6 +35,7 @@
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import MaviRecoveryBar from "./MaviRecoveryBar.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -59,7 +61,6 @@
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
-  let initError = $state<string | null>(null);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
 
@@ -165,7 +166,15 @@
   }
 
   onMount(() => {
-    maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
+    maviStore.init().catch((error) => {
+      maviRecovery.report({
+        id: HOST_RECOVERY_ID,
+        scope: "host",
+        label: "Mavi host",
+        message: error instanceof Error ? error.message : String(error),
+        retry: () => maviStore.init(),
+      });
+    });
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
@@ -180,6 +189,7 @@
       document.removeEventListener("visibilitychange", visible);
       watch?.disconnect();
       maviStore.setViewing(false);
+      maviRecovery.disposeTimers();
     };
   });
 
@@ -340,9 +350,7 @@
 
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
-    {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
-    {/if}
+    <MaviRecoveryBar />
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}
         <MaviPane
@@ -412,6 +420,7 @@
         <MaviChanges
           {thread}
           {root}
+          threadKey={record.key}
           sessionId={record.sessionId}
           bind:focus={focusPath}
           bind:turn={focusTurn}

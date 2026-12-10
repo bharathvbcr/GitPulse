@@ -15,6 +15,7 @@
   import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
+  import { diffRecoveryId, maviRecovery } from "../../mavi/recovery.svelte";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
@@ -24,6 +25,7 @@
   let {
     thread,
     root,
+    threadKey = null,
     sessionId,
     focus = $bindable(null),
     turn = $bindable(null),
@@ -31,6 +33,7 @@
   }: {
     thread: ThreadState;
     root: string | null;
+    threadKey?: string | null;
     sessionId: string | null;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
@@ -54,8 +57,10 @@
   /**
    * Patches of unattributed files, read on demand. Keyed by session, path and
    * the last turn that moved the file, so a later turn reads it again.
+   * Errors are tracked in `maviRecovery` rather than cached permanently here.
    */
-  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">>({});
+  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | "loading">>({});
+  let failedKeys = $state<Record<string, boolean>>({});
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
@@ -71,16 +76,33 @@
     return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
-  async function loadPatch(change: FileChange) {
+  async function loadPatch(change: FileChange, force = false) {
     const key = patchKey(change);
-    if (!sessionId || fetched[key] !== undefined) return;
+    if (!sessionId) return;
+    if (!force && fetched[key] !== undefined) return;
+    if (fetched[key] === "loading") return;
+    const activeSessionId = sessionId;
+    const issueId = diffRecoveryId(activeSessionId, change.path);
     fetched[key] = "loading";
+    delete failedKeys[key];
     try {
-      const diff = await maviClient.fileDiff(sessionId, change.path);
+      const diff = await maviClient.fileDiff(activeSessionId, change.path);
       const parsed = parsePatch(diff.patch);
       fetched[key] = { ...parsed, truncated: diff.truncated };
+      maviRecovery.resolve(issueId);
     } catch (e) {
-      fetched[key] = { error: e instanceof Error ? e.message : String(e) };
+      delete fetched[key];
+      failedKeys[key] = true;
+      const message = e instanceof Error ? e.message : String(e);
+      maviRecovery.report({
+        id: issueId,
+        scope: "diff",
+        label: change.path,
+        message,
+        threadKey,
+        sessionId: activeSessionId,
+        retry: () => loadPatch(change, true),
+      });
     }
   }
 
@@ -255,12 +277,31 @@
                   {/if}
                 {/each}
               {:else}
-                {@const patch = fetched[patchKey(change)]}
+                {@const key = patchKey(change)}
+                {@const patch = fetched[key]}
+                {@const diffIssue = sessionId ? maviRecovery.get(diffRecoveryId(sessionId, change.path)) : undefined}
                 <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
-                {#if patch === "loading" || patch === undefined}
+                {#if patch === "loading"}
                   <p class="text-meta text-textMuted">Reading the change…</p>
-                {:else if "error" in patch}
-                  <p class="text-meta text-danger" role="alert">{patch.error}</p>
+                {:else if diffIssue || failedKeys[key]}
+                  <div class="flex items-center gap-2 text-meta text-textMuted" data-testid="mavi-diff-error" role="status">
+                    <span class="min-w-0 flex-1 truncate">
+                      {diffIssue ? `Couldn't read this diff: ${diffIssue.message}` : "Couldn't read this diff."}
+                    </span>
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0"
+                      data-variant="ghost"
+                      data-size="sm"
+                      disabled={diffIssue?.retrying ?? false}
+                      data-testid="mavi-diff-retry-btn"
+                      onclick={() => void (diffIssue ? maviRecovery.retry(diffIssue.id) : loadPatch(change, true))}
+                    >
+                      Try again
+                    </button>
+                  </div>
+                {:else if patch === undefined}
+                  <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}

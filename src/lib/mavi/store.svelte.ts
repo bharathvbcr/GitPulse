@@ -23,6 +23,13 @@ import {
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
+  HOST_RECOVERY_ID,
+  maviRecovery,
+  queueRecoveryId,
+  replayRecoveryId,
+  sendRecoveryId,
+} from "./recovery.svelte";
+import {
   readThreadRecords,
   threadStatus,
   titleFrom,
@@ -223,6 +230,7 @@ class MaviStore {
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
   errors = $state<Record<string, string>>({});
+  loadingTimelines = $state<Record<string, boolean>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -263,6 +271,7 @@ class MaviStore {
     // When the host cannot be asked, sessions are left as they were: calling
     // them "not running" would invite a second agent on a live conversation.
     const live = await maviClient.list();
+    maviRecovery.resolve(HOST_RECOVERY_ID);
     const known = new Set(live.map((s) => s.id));
     for (const record of this.records) {
       if (record.sessionId && !known.has(record.sessionId)) record.sessionId = null;
@@ -537,6 +546,25 @@ class MaviStore {
     await this.#load(record);
   }
 
+  isLoading(key: string): boolean {
+    return Boolean(this.loadingTimelines[key]);
+  }
+
+  /** Re-reads a thread's transcript from the host; used by recovery retries. */
+  async reload(key: string): Promise<void> {
+    const record = this.record(key);
+    if (!record) {
+      maviRecovery.resolve(replayRecoveryId(key));
+      return;
+    }
+    if (!record.sessionId) {
+      if (!this.timelines[key]) this.timelines[key] = emptyThread();
+      maviRecovery.resolve(replayRecoveryId(key));
+      return;
+    }
+    await this.#load(record);
+  }
+
   /** Replays a thread's session once at a time: a second caller joins the first. */
   #load(record: ThreadRecord): Promise<void> {
     const running = this.#loads.get(record.key);
@@ -549,6 +577,7 @@ class MaviStore {
   async #replay(record: ThreadRecord): Promise<void> {
     if (!record.sessionId) return;
     this.#loading.add(record.key);
+    this.loadingTimelines[record.key] = true;
     const timeline = this.timelines[record.key] ?? emptyThread();
     try {
       const replay = await maviClient.events(record.sessionId, timeline.lastSeq);
@@ -558,12 +587,24 @@ class MaviStore {
       const live = this.timelines[record.key]!;
       for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
       this.#onSummary(replay.summary);
+      delete this.errors[record.key];
+      maviRecovery.resolve(replayRecoveryId(record.key));
     } catch (error) {
       if (!this.record(record.key)) return;
-      this.timelines[record.key] = timeline;
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      const message = error instanceof Error ? error.message : String(error);
+      this.errors[record.key] = message;
+      maviRecovery.report({
+        id: replayRecoveryId(record.key),
+        scope: "replay",
+        label: record.title,
+        message,
+        threadKey: record.key,
+        sessionId: record.sessionId,
+        retry: () => this.reload(record.key),
+      });
     } finally {
       this.#loading.delete(record.key);
+      delete this.loadingTimelines[record.key];
       const buffered = this.#buffer.get(record.key) ?? [];
       this.#buffer.delete(record.key);
       const live = this.timelines[record.key];
@@ -748,14 +789,32 @@ class MaviStore {
       this.queues[key] = [...(this.queues[key] ?? []), text];
       this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
       this.#saveUnsent();
+      delete this.errors[key];
+      maviRecovery.resolve(sendRecoveryId(key));
       return;
     }
     const shared = this.sharedContext[key] ?? [];
     const outgoing = composeWithSharedContext(text, shared);
     const inputs = toAttachmentInputs(items);
-    if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
-    else await maviClient.send(record.sessionId, outgoing);
-    this.#dropDelivered(key, shared);
+    try {
+      if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
+      else await maviClient.send(record.sessionId, outgoing);
+      this.#dropDelivered(key, shared);
+      delete this.errors[key];
+      maviRecovery.resolve(sendRecoveryId(key));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.errors[key] = message;
+      maviRecovery.report({
+        id: sendRecoveryId(key),
+        scope: "send",
+        label: record.title,
+        message,
+        threadKey: key,
+        sessionId: record.sessionId,
+      });
+      throw error;
+    }
   }
 
   /**
@@ -834,11 +893,19 @@ class MaviStore {
     this.#saveUnsent();
   }
 
+  /** Attempts to send any messages queued for a thread; used by recovery retries. */
+  flushQueue(key: string): Promise<void> {
+    return this.#flushQueue(key);
+  }
+
   async #flushQueue(key: string): Promise<void> {
     if (this.#flushing.has(key)) return;
     const queue = this.queues[key];
     const record = this.record(key);
-    if (!queue?.length || !record?.sessionId) return;
+    if (!queue?.length || !record?.sessionId) {
+      maviRecovery.resolve(queueRecoveryId(key));
+      return;
+    }
     const queuedAtts = this.queuedAttachments[key] ?? [];
     this.#flushing.add(key);
     try {
@@ -854,6 +921,7 @@ class MaviStore {
       else await maviClient.send(record.sessionId, outgoing);
       this.#dropDelivered(key, shared);
       delete this.errors[key];
+      maviRecovery.resolve(queueRecoveryId(key));
       this.#saveUnsent();
     } catch (error) {
       // Not sent (a turn the agent started itself, say): the messages go back
@@ -862,7 +930,17 @@ class MaviStore {
       const restoredAtts = queue.map((_, i) => queuedAtts[i] ?? []);
       this.queuedAttachments[key] = [...restoredAtts, ...(this.queuedAttachments[key] ?? [])];
       this.#saveUnsent();
-      this.errors[key] = error instanceof Error ? error.message : String(error);
+      const message = error instanceof Error ? error.message : String(error);
+      this.errors[key] = message;
+      maviRecovery.report({
+        id: queueRecoveryId(key),
+        scope: "queue",
+        label: record.title,
+        message,
+        threadKey: key,
+        sessionId: record.sessionId,
+        retry: () => this.flushQueue(key),
+      });
     } finally {
       this.#flushing.delete(key);
     }
@@ -987,9 +1065,11 @@ class MaviStore {
     delete this.sharedContext[key];
     this.#saveUnsent();
     delete this.errors[key];
+    delete this.loadingTimelines[key];
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
+    maviRecovery.clearThread(key, record?.sessionId);
     if (record?.sessionId) delete this.summaries[record.sessionId];
     let emptied = false;
     for (const pane of this.panes) {

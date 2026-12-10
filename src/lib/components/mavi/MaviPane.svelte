@@ -44,6 +44,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { maviRecovery, replayRecoveryId } from "../../mavi/recovery.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import {
     MAX_MAVI_ATTACHMENTS,
@@ -738,7 +739,29 @@
         </div>
       </div>
     {:else if record && !thread}
-      <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      {@const replayIssue = maviRecovery.get(replayRecoveryId(record.key))}
+      {#if replayIssue || (!maviStore.isLoading(record.key) && maviStore.errors[record.key])}
+        <div
+          class="flex-1 flex flex-col items-center justify-center gap-3 px-6 py-8 text-center"
+          data-testid="mavi-replay-unavailable"
+          role="status"
+        >
+          <p class="text-xs font-medium text-textPrimary">Couldn't load this conversation.</p>
+          <p class="text-meta text-textMuted max-w-md">{replayIssue?.message ?? maviStore.errors[record.key]}</p>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={replayIssue?.retrying ?? false}
+            data-testid="mavi-retry-load-btn"
+            onclick={() => void (replayIssue ? maviRecovery.retry(replayIssue.id) : maviStore.reload(record.key))}
+          >
+            {replayIssue?.retrying ? "Trying again…" : "Try again"}
+          </button>
+        </div>
+      {:else}
+        <p class="flex-1 text-xs text-textMuted text-center py-8" role="status">Loading the conversation…</p>
+      {/if}
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
@@ -766,9 +789,6 @@
           onOpenAttachment={openAttachmentFile}
         />
       {/key}
-      {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
-      {/if}
       {#if thread}
         <MaviProgress {thread} />
       {/if}
