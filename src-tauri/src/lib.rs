@@ -1032,6 +1032,7 @@ pub fn run() {
             cmd_mcp_info,
             cmd_agent_connect_plan,
             cmd_agent_connect_apply,
+            cmd_agent_connect_resolve_conflict,
             cmd_external_tools_status,
             cmd_external_tool_install,
             cmd_external_tool_install_cancel,
