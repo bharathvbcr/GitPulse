@@ -806,22 +806,23 @@ done
         host.shutdown();
     }
 
-    /// A sidecar that refuses a request without `repo_root` (E_BAD_ROOT): the
-    /// host must send one, and a request naming no repository never reaches it.
+    /// Native refinement requires `repo_path`, negotiates `work.assist.complete`
+    /// via `hello`, grounds via in-process DevMap, and persists a proposal
+    /// without mutating the task.
     #[cfg(unix)]
     #[test]
     fn refine_sends_the_root_and_refuses_a_request_without_one() {
         use std::os::unix::fs::PermissionsExt;
         let serial = test_serial();
         let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join("root-sidecar");
+        let binary = dir.path().join("assist-sidecar");
         let script = r#"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":"\([0-9]*\)".*/\1/p')
   case "$line" in
-    *'"op":"hello"'*) printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello","work.enhancements.refine"],"posture":"host"}}\n' "$id" ;;
-    *'"repo_root":"/'*) printf '{"id":"%s","ok":true,"result":{"ok":true,"saw_root":true}}\n' "$id" ;;
-    *) printf '{"id":"%s","ok":false,"error":{"code":"E_BAD_ROOT","message":"repo_root is required"}}\n' "$id" ;;
+    *'"op":"hello"'*) printf '{"id":"%s","ok":true,"result":{"protocol":1,"ops":["hello","work.assist.complete"],"posture":"host"}}\n' "$id" ;;
+    *'"op":"work.assist.complete"'*) printf '{"id":"%s","ok":true,"result":{"ok":true,"provider":"anthropic","model":"claude-test","text":"{\"acceptance_criteria\":[\"Handles empty input cleanly\"],\"split_into\":[],\"duplicate_of\":[],\"rationale\":\"ok\"}"}}\n' "$id" ;;
+    *) printf '{"id":"%s","ok":false,"error":{"code":"E_BAD_REQUEST","message":"unexpected op"}}\n' "$id" ;;
   esac
 done
 "#;
@@ -830,15 +831,30 @@ done
         let _binary = bind_test_binary(&serial, binary.to_str().unwrap());
         let host = state(&dir.path().join("workbench.sqlite"));
         let repo = git_repo();
-        let input = json!({"repo_path": repo.path().to_str().unwrap(), "id": "t", "request_id": "r", "expected_revision": 2});
+        host.request(
+            "repositories.put",
+            r#"{"id":"r","request_id":"repo-r","expected_revision":0,"name":"r","identity_key":"local:r"}"#,
+        )
+        .unwrap();
+        host.request(
+            "items.put",
+            r#"{"id":"t","request_id":"put-t","expected_revision":0,"title":"Refine me","status":"backlog","primary_repository_id":"r","repository_ids":["r"]}"#,
+        )
+        .unwrap();
+        let input = json!({"repo_path": repo.path().to_str().unwrap(), "id": "t", "request_id": "r", "expected_revision": 1});
         let ok = host
             .request("enhancements.refine", &input.to_string())
             .unwrap();
-        assert_eq!(ok["saw_root"], true, "{ok}");
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["applied"], false, "{ok}");
+        assert_eq!(
+            ok["proposal"]["acceptance_criteria"][0]["text"],
+            "Handles empty input cleanly"
+        );
         let error = host
             .request(
                 "enhancements.refine",
-                r#"{"id":"t","request_id":"r","expected_revision":2}"#,
+                r#"{"id":"t","request_id":"r","expected_revision":1}"#,
             )
             .unwrap_err();
         assert_eq!(
@@ -873,6 +889,27 @@ done
             .request("scans.get", r#"{"scan_id":"scan-1"}"#)
             .expect_err("an op the sidecar never advertised must be refused");
         assert!(!error.message.is_empty(), "{error:?}");
+        host.request(
+            "repositories.put",
+            r#"{"id":"r","request_id":"repo-r","expected_revision":0,"name":"r","identity_key":"local:r"}"#,
+        )
+        .unwrap();
+        host.request(
+            "items.put",
+            r#"{"id":"t-no-assist","request_id":"put-no-assist","expected_revision":0,"title":"Needs assist","status":"backlog","primary_repository_id":"r","repository_ids":["r"]}"#,
+        )
+        .unwrap();
+        let repo = git_repo();
+        let refine_err = host
+            .request(
+                "enhancements.refine",
+                &json!({"repo_path": repo.path().to_str().unwrap(), "id": "t-no-assist", "request_id": "r-no-assist", "expected_revision": 1}).to_string(),
+            )
+            .expect_err("refine must degrade cleanly when hello omits work.assist.complete");
+        assert!(
+            refine_err.message.contains("assist") || refine_err.message.contains("manvi"),
+            "{refine_err:?}"
+        );
         host.shutdown();
     }
 }
