@@ -244,18 +244,114 @@ pub fn spawn_once(
     spawn_once_recovering(name, subsystem, true, body)
 }
 
+/// Maximum number of concurrent `spawn_one_of_many` background threads allowed
+/// process-wide. Prevents runaway callers from spawning unbounded OS threads.
+pub const MAX_ONE_OF_MANY_CONCURRENT: usize = 64;
+
+/// A lightweight lock-free fixed concurrency semaphore for background threads.
+pub struct ConcurrencySemaphore {
+    active: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+impl ConcurrencySemaphore {
+    pub const fn new(limit: usize) -> Self {
+        Self {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    pub fn try_acquire(&'static self) -> Option<SemaphorePermit> {
+        let mut cur = self.active.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if cur >= self.limit {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(SemaphorePermit { sem: self }),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn active(&self) -> usize {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// RAII permit that releases a [`ConcurrencySemaphore`] slot when dropped
+/// (including on thread panic or spawn failure).
+pub struct SemaphorePermit {
+    sem: &'static ConcurrencySemaphore,
+}
+
+impl Drop for SemaphorePermit {
+    fn drop(&mut self) {
+        self.sem
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+static GLOBAL_ONE_OF_MANY_SEM: ConcurrencySemaphore =
+    ConcurrencySemaphore::new(MAX_ONE_OF_MANY_CONCURRENT);
+
 /// [`spawn_once`] for a subsystem that has several instances alive at once
 /// (the output writers, one per stream). A record is by subsystem
 /// name, not by thread, so a clean exit of one instance would clear the
 /// `stopped` record another instance's panic had just made: the failure was
 /// erased from Diagnostics by an unrelated thread finishing. This variant
 /// records a panic and never clears on a clean exit.
+///
+/// Bounded by [`MAX_ONE_OF_MANY_CONCURRENT`]: returns `WouldBlock` when the
+/// global background concurrency limit is saturated.
 pub fn spawn_one_of_many(
     name: impl Into<String>,
     subsystem: &'static str,
     body: impl FnOnce() + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
-    spawn_once_recovering(name, subsystem, false, body)
+    spawn_one_of_many_bounded(name, subsystem, &GLOBAL_ONE_OF_MANY_SEM, body)
+}
+
+/// Like [`spawn_one_of_many`], additionally bounded by a caller-supplied
+/// [`ConcurrencySemaphore`] (as well as the global semaphore).
+pub fn spawn_one_of_many_bounded(
+    name: impl Into<String>,
+    subsystem: &'static str,
+    sem: &'static ConcurrencySemaphore,
+    body: impl FnOnce() + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    let local_permit = sem.try_acquire().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            format!(
+                "background thread concurrency limit ({}) reached for {subsystem}",
+                sem.limit
+            ),
+        )
+    })?;
+    let global_permit = if std::ptr::eq(sem, &GLOBAL_ONE_OF_MANY_SEM) {
+        None
+    } else {
+        Some(GLOBAL_ONE_OF_MANY_SEM.try_acquire().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "global background thread concurrency limit ({MAX_ONE_OF_MANY_CONCURRENT}) reached for {subsystem}"
+                ),
+            )
+        })?)
+    };
+    spawn_once_recovering(name, subsystem, false, move || {
+        let _permits = (local_permit, global_permit);
+        body();
+    })
 }
 
 fn spawn_once_recovering(
@@ -336,6 +432,66 @@ mod tests {
             healthy_after: Duration::from_secs(60),
             max_fast_failures: max,
         }
+    }
+
+    #[test]
+    fn spawn_one_of_many_bounded_enforces_concurrency_limit_and_releases_on_exit_and_panic() {
+        static TEST_SEM: ConcurrencySemaphore = ConcurrencySemaphore::new(2);
+        let release = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for i in 0..2 {
+            let rel = release.clone();
+            let ent = entered.clone();
+            let h = spawn_one_of_many_bounded(
+                format!("bounded-test-{i}"),
+                "supervisor-bounded-test",
+                &TEST_SEM,
+                move || {
+                    ent.fetch_add(1, Ordering::SeqCst);
+                    while !rel.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    if i == 1 {
+                        panic!("intentional panic to verify permit release");
+                    }
+                },
+            )
+            .expect("first two spawns must acquire permits");
+            handles.push(h);
+        }
+
+        assert!(wait(Duration::from_secs(2), || entered
+            .load(Ordering::SeqCst)
+            == 2));
+        assert_eq!(TEST_SEM.active(), 2);
+
+        let third = spawn_one_of_many_bounded(
+            "bounded-test-overflow",
+            "supervisor-bounded-test",
+            &TEST_SEM,
+            || {},
+        );
+        let err = third.expect_err("third concurrent spawn must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        release.store(true, Ordering::SeqCst);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(TEST_SEM.active(), 0);
+
+        // Permits are usable again after both clean exit and panic.
+        let again = spawn_one_of_many_bounded(
+            "bounded-test-after",
+            "supervisor-bounded-test",
+            &TEST_SEM,
+            || {},
+        )
+        .expect("permit must be released after exit/panic");
+        again.join().unwrap();
+        assert_eq!(TEST_SEM.active(), 0);
     }
 
     #[test]

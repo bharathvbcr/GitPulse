@@ -1,5 +1,6 @@
 pub mod accessibility;
 pub mod actions;
+pub mod admission;
 pub mod awake;
 pub mod confirm;
 pub mod diagnostics;
@@ -61,6 +62,7 @@ pub struct DesktopState {
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+    pub admission: std::sync::Arc<admission::AdmissionController>,
 }
 
 #[derive(Clone, Serialize)]
@@ -722,6 +724,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         branch,
         prompt,
         task_id,
+        caller_id,
+        kickoff_depth,
         ..
     } = request
     else {
@@ -746,6 +750,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             prompt.as_deref(),
             task_id.as_deref(),
             permission_mode,
+            caller_id.as_deref(),
+            kickoff_depth.unwrap_or(0),
         );
     }
 
@@ -1009,6 +1015,10 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
 }
 
 #[cfg(target_os = "macos")]
+static MANAGED_KICKOFF_SEM: crate::supervisor::ConcurrencySemaphore =
+    crate::supervisor::ConcurrencySemaphore::new(8);
+
+#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn serve_kickoff_spawn<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -1020,17 +1030,41 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
     prompt: Option<&str>,
     task_id: Option<&str>,
     permission_mode: Option<&str>,
+    caller_id: Option<&str>,
+    reported_depth: u32,
 ) -> Result<serde_json::Value, String> {
     let chosen_provider = provider.unwrap_or("claude");
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
         return Err(format!("unsupported kickoff provider '{chosen_provider}'"));
     }
+    if !matches!(mode, "terminal" | "managed") {
+        return Err(format!("unsupported spawn surface '{mode}'"));
+    }
+    let admission = app
+        .try_state::<DesktopState>()
+        .map(|d| d.admission.clone())
+        .unwrap_or_else(|| std::sync::Arc::new(admission::AdmissionController::new()));
+    let grant = admission
+        .admit_kickoff_spawn(
+            &admission::KickoffAdmissionRequest {
+                repo,
+                task_id,
+                caller_id,
+                reported_depth,
+            },
+            std::time::Instant::now(),
+        )
+        .map_err(|refusal| refusal.format_error())?;
+
     match mode {
         "terminal" => {
-            let prompt_text = prompt
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .ok_or("terminal kickoff spawn requires a non-empty prompt")?;
+            let prompt_text = match prompt.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(p) => p,
+                None => {
+                    admission.rollback_kickoff_spawn(repo, task_id);
+                    return Err("terminal kickoff spawn requires a non-empty prompt".into());
+                }
+            };
             let payload = serde_json::json!({
                 "repo": repo,
                 "worktree_path": repo,
@@ -1039,11 +1073,14 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "prompt": prompt_text,
                 "permission_mode": permission_mode,
                 "auto_wake": true,
+                "kickoff_depth": grant.child_depth,
             });
             let main_was_live = !should_queue_for_main(app);
             let outcome = if main_was_live {
-                app.emit(AGENT_KICKOFF_EVENT, payload)
-                    .map_err(|e| format!("could not emit kickoff request: {e}"))?;
+                if let Err(e) = app.emit(AGENT_KICKOFF_EVENT, payload) {
+                    admission.rollback_kickoff_spawn(repo, task_id);
+                    return Err(format!("could not emit kickoff request: {e}"));
+                }
                 // The tab that spawns the terminal answers this event later, and
                 // may still queue or refuse it; nothing has launched yet.
                 "spawn_requested"
@@ -1071,21 +1108,36 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "branch": branch,
                 "permission_mode": permission_mode,
                 "auto_wake": true,
+                "kickoff_depth": grant.child_depth,
                 "delivery_outcome": outcome,
             }))
         }
         "managed" => {
-            let tid = task_id
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .ok_or("managed kickoff spawn requires task_id")?;
-            let wb = app
+            let tid = match task_id.map(str::trim).filter(|t| !t.is_empty()) {
+                Some(t) => t,
+                None => {
+                    admission.rollback_kickoff_spawn(repo, task_id);
+                    return Err("managed kickoff spawn requires task_id".into());
+                }
+            };
+            let wb = match app
                 .try_state::<crate::workbench::WorkbenchState>()
                 .map(|s| s.inner().clone())
-                .ok_or("workbench state is unavailable")?;
-            let (resolved_task_id, source_revision, repo_id, repo_revision) = wb
-                .resolve_task_for_kickoff(repo, tid)
-                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            {
+                Some(wb) => wb,
+                None => {
+                    admission.rollback_kickoff_spawn(repo, task_id);
+                    return Err("workbench state is unavailable".into());
+                }
+            };
+            let (resolved_task_id, source_revision, repo_id, repo_revision) =
+                match wb.resolve_task_for_kickoff(repo, tid) {
+                    Ok(resolved) => resolved,
+                    Err(e) => {
+                        admission.rollback_kickoff_spawn(repo, task_id);
+                        return Err(format!("{}: {}", e.code, e.message));
+                    }
+                };
             let chosen_permission = permission_mode.unwrap_or("edit");
             // If `repo` is already an isolated linked worktree provisioned for `branch`,
             // run directly inside it; otherwise ask `runs.prepare_managed` to provision a
@@ -1122,22 +1174,28 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "repo_path": repo,
                 "worktree": !already_linked_wt,
             });
-            let prepared = wb
-                .request("runs.prepare_managed", &prepare_body.to_string())
-                .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            let prepared = match wb.request("runs.prepare_managed", &prepare_body.to_string()) {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    admission.rollback_kickoff_spawn(repo, task_id);
+                    return Err(format!("{}: {}", e.code, e.message));
+                }
+            };
             let effective_cwd = prepared["item"]["cwd"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .unwrap_or(repo)
                 .to_string();
+            admission.register_managed_run_depth(&run_id, grant.child_depth);
             let launch_id = run_id.clone();
             let kickoff_prompt = prompt
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            crate::supervisor::spawn_one_of_many(
+            if let Err(e) = crate::supervisor::spawn_one_of_many_bounded(
                 "agent-kickoff-managed",
                 "agent-kickoff",
+                &MANAGED_KICKOFF_SEM,
                 move || {
                     let launch_body = serde_json::json!({
                         "id": launch_id,
@@ -1163,8 +1221,10 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                         );
                     }
                 },
-            )
-            .map_err(|e| format!("could not launch managed kickoff worker: {e}"))?;
+            ) {
+                admission.rollback_kickoff_spawn(repo, task_id);
+                return Err(format!("could not launch managed kickoff worker: {e}"));
+            }
             Ok(serde_json::json!({
                 "ok": true,
                 "spawn": "managed",
@@ -1173,6 +1233,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "branch": branch,
                 "worktree_path": effective_cwd,
                 "run_id": run_id,
+                "kickoff_depth": grant.child_depth,
                 // `runs.launch_managed` runs on the worker thread started above and
                 // only logs a failure, so the run has not started when this returns.
                 "delivery_outcome": "launch_scheduled",
@@ -2475,6 +2536,8 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                caller_id: None,
+                kickoff_depth: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2803,6 +2866,8 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            caller_id: None,
+            kickoff_depth: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");

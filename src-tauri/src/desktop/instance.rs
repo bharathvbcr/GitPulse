@@ -224,6 +224,10 @@ pub enum Request {
         prompt: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kickoff_depth: Option<u32>,
     },
     /// Asks the app owner to snapshot `refs/heads`, `refs/tags`, and
     /// `git stash create` under `refs/gitpulse/ops/<n>` before a gated agent
@@ -460,6 +464,8 @@ impl Request {
                 branch,
                 prompt,
                 task_id,
+                caller_id,
+                kickoff_depth: _,
             } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("deliver request id is empty, too long or not printable".into());
@@ -512,6 +518,14 @@ impl Request {
                         || tid.chars().any(char::is_control)
                     {
                         return Err("deliver task_id is empty, too long or not printable".into());
+                    }
+                }
+                if let Some(cid) = caller_id.as_deref() {
+                    if cid.is_empty()
+                        || cid.len() > MAX_NATIVE_ID
+                        || cid.chars().any(char::is_control)
+                    {
+                        return Err("deliver caller_id is empty, too long or not printable".into());
                     }
                 }
                 Ok(())

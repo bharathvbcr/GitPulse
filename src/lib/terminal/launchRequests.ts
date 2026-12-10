@@ -104,6 +104,8 @@ interface LaunchRequest {
   purpose?: LaunchPurpose;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
+  /** Incremented kickoff recursion depth from unattended kickoff requests. */
+  kickoffDepth?: number;
   complete(error?: string): void;
 }
 
@@ -195,7 +197,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
+      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode; kickoffDepth?: number },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
@@ -243,6 +245,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
           ...(options?.resume ? { resume: { ...options.resume } } : {}),
           ...(trimmedName ? { name: trimmedName } : {}),
           ...(options?.purpose ? { purpose: options.purpose } : {}),
+          ...(options?.permissionMode ? { permissionMode: options.permissionMode } : {}),
+          ...(options?.kickoffDepth !== undefined ? { kickoffDepth: options.kickoffDepth } : {}),
         },
         signal,
       );
@@ -403,6 +407,7 @@ export interface AgentKickoffRequest {
   branch?: string;
   worktreePath?: string;
   permissionMode?: PermissionMode;
+  kickoffDepth?: number;
 }
 
 export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest | null {
@@ -434,6 +439,18 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
     typeof raw.permission_mode === "string"
       ? PERMISSION_MODES.find((mode) => mode === raw.permission_mode)
       : undefined;
+  let kickoffDepth: number | undefined;
+  if (raw.kickoff_depth !== undefined && raw.kickoff_depth !== null) {
+    if (
+      typeof raw.kickoff_depth !== "number"
+      || !Number.isInteger(raw.kickoff_depth)
+      || raw.kickoff_depth < 0
+      || raw.kickoff_depth > 64
+    ) {
+      return null;
+    }
+    kickoffDepth = raw.kickoff_depth;
+  }
   return {
     repo: raw.repo,
     provider: raw.provider,
@@ -442,6 +459,7 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
     ...(branch ? { branch } : {}),
     ...(worktreePath ? { worktreePath } : {}),
     ...(permissionMode ? { permissionMode } : {}),
+    ...(kickoffDepth !== undefined ? { kickoffDepth } : {}),
   };
 }
 
@@ -478,6 +496,7 @@ export async function installAgentKickoffRequests(): Promise<UnlistenFn> {
             autoWake: next.autoWake,
             ...(next.branch ? { name: next.branch } : {}),
             ...(next.permissionMode ? { permissionMode: next.permissionMode } : {}),
+            ...(next.kickoffDepth !== undefined ? { kickoffDepth: next.kickoffDepth } : {}),
           });
         } catch (cause) {
           toastStore.error(`An agent kickoff session did not open: ${formatError(cause)}`);

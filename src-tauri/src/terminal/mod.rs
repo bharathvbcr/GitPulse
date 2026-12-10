@@ -2418,7 +2418,7 @@ fn build_pty_command(
     // `env` overrides are applied, so a Waylode or waylode-ptyd started
     // inside an existing agent shell never leaks a parent token or triggers a
     // nested-session error.
-    const SCRUB_ENV_KEYS: [&str; 20] = [
+    const SCRUB_ENV_KEYS: [&str; 22] = [
         crate::agent_env::CLAUDE_CODE,
         crate::agent_env::CLAUDE_CODE_ENTRYPOINT,
         orchestrate::SESSION_TOKEN_ENV,
@@ -2439,6 +2439,8 @@ fn build_pty_command(
         crate::sysload::LEGACY_RUN_ID_ENV,
         crate::hooks::AGENT_KIND_ENV,
         crate::hooks::LEGACY_AGENT_KIND_ENV,
+        crate::desktop::admission::KICKOFF_DEPTH_ENV,
+        crate::desktop::admission::LEGACY_KICKOFF_DEPTH_ENV,
     ];
     let inherited_scrub_vars: Vec<String> = cmd
         .iter_full_env_as_str()

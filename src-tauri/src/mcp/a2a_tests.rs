@@ -3449,6 +3449,8 @@ fn a_kickoff_with_no_desktop_owner_reports_this_builds_unreached_outcome() {
         "gp-a2a-unreached",
         "msg-unreached",
         None,
+        Some("tester"),
+        Some(0),
     )
     .expect("an unreachable owner is an outcome, not an error");
     // Literals per build, not `unreached_spawn_outcome(cfg!(..))`: that compares
@@ -3802,4 +3804,65 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
         }),
     )
     .expect("the owner sends as itself");
+}
+
+#[test]
+fn kickoff_agent_refuses_depth_3_before_creating_worktree_and_allows_depths_1_and_2() {
+    let (_dir, repo) = trusted_git_repo();
+    let serial = crate::test_support::env::env_serial();
+
+    // Depth 2 caller trying to spawn depth 3 must fail before creating any worktree.
+    {
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::desktop::admission::KICKOFF_DEPTH_ENV, "2");
+        let err = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo,
+                "from_agent": "claude:child2",
+                "to_agent": "claude:child3",
+                "task_id": "gp-depth-3",
+                "provider": "claude",
+                "spawn": "terminal",
+                "branch": "feat/depth-3-blocked",
+                "instructions": "should be refused before worktree creation",
+            }),
+        )
+        .expect_err("depth 2 -> 3 kickoff must be refused");
+        assert!(
+            err.contains("kickoff_depth_exceeded"),
+            "expected kickoff_depth_exceeded refusal, got: {err}"
+        );
+        let worktrees = crate::engine::worktree::list_worktrees_lite(&repo).unwrap();
+        assert_eq!(
+            worktrees.len(),
+            1,
+            "refused depth-3 kickoff must not create a worktree: {worktrees:?}"
+        );
+    }
+
+    // Depth 0 caller (spawning depth 1) and depth 1 caller (spawning depth 2) succeed.
+    for (env_depth, task_id, branch) in [
+        ("0", "gp-depth-1", "feat/depth-1-ok"),
+        ("1", "gp-depth-2", "feat/depth-2-ok"),
+    ] {
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::desktop::admission::KICKOFF_DEPTH_ENV, env_depth);
+        let res = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo,
+                "from_agent": "claude:parent",
+                "to_agent": "claude:worker",
+                "task_id": task_id,
+                "provider": "claude",
+                "spawn": "terminal",
+                "branch": branch,
+                "isolate_worktree": false,
+                "instructions": "legitimate delegated subtask",
+            }),
+        )
+        .unwrap_or_else(|e| panic!("depth {env_depth} kickoff should succeed: {e}"));
+        assert_eq!(res["ok"], true, "{res}");
+    }
 }
