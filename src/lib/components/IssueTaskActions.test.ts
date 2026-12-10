@@ -121,4 +121,15 @@ describe("IssueTaskActions task integration", () => {
     expect(source).toContain("<span>Try again</span>");
     expect(source).toContain("Task import paused");
   });
+
+  it("links imported issues with outbound_opt_in false and exposes Sync now and pending proposal indicator", () => {
+    expect(source).toContain("linkGitHubIssue({");
+    expect(source).toContain("outbound_opt_in: false");
+    expect(source).toContain("last_seen: issueInfoToSnapshot(issue)");
+    expect(source).toContain("listAllGitHubIssueSync");
+    expect(source).toContain("pollGitHubIssue({");
+    expect(source).toContain('data-testid="issue-sync-pending"');
+    expect(source).toContain('data-testid="issue-sync-now"');
+    expect(source).toContain("<span>Sync now</span>");
+  });
 });

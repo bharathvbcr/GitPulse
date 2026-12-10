@@ -28,7 +28,16 @@
   } from "../workbench/client";
   import { addableOpenTabs, attachRepositories, openAddActionLabel, openMembershipCandidates, pickerSelectionIds } from "../workbench/openMembership";
   import { quickAddRefusal, taskCreation } from "../workbench/taskCreation";
-  import { checkoutFlag, defaultRelinkIO, readCheckouts, relinkCheckout, type CheckoutHealth, type RelinkOutcome } from "../workbench/repositoryRelink";
+  import { checkoutFlag, currentLocation, defaultRelinkIO, readCheckouts, relinkCheckout, type CheckoutHealth, type RelinkOutcome } from "../workbench/repositoryRelink";
+  import { identityCommonDir } from "../workbench/openMembership";
+  import { pollGitHubIssue, type IssueSyncLink, type OutboxEntry } from "../workbench/githubSync";
+  import {
+    listAllGitHubIssueSync,
+    listAllOutboxEntries,
+    pollLinkedIssuesBatch,
+    syncChipForCard,
+    type PollTarget,
+  } from "../workbench/githubSyncUi";
   import { resolveGitRoot } from "../desktop/nativeShell";
   import { applyMove, moveWrites, navigatorOrder } from "../workbench/workspaceOrder";
   import { importSummary, importTabGroups, tabGroups } from "../workbench/workspaceImport";
@@ -142,6 +151,13 @@
   let lineageError = $state("");
   /** DAG dependency readiness for loaded cards (`items.readiness`). */
   let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
+  /** Linked GitHub issue sync records keyed by `task_id`. */
+  let syncLinks = $state<ReadonlyMap<string, IssueSyncLink>>(new Map());
+  /** Outbox entries grouped by `task_id` for concise card status chips. */
+  let outboxByTask = $state<ReadonlyMap<string, OutboxEntry[]>>(new Map());
+  /** Toolbar bulk-sync state (`Sync issues`). */
+  let syncingIssues = $state(false);
+  let syncIssuesProgress = $state<{ completed: number; total: number } | null>(null);
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
   let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
@@ -1071,12 +1087,94 @@
       if (generation === revision && !disposed) readiness = new Map();
     }
   }
-  /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
+  async function loadGitHubSyncState(generation: number) {
+    try {
+      const [links, outbox] = await Promise.all([
+        listAllGitHubIssueSync().catch(() => [] as IssueSyncLink[]),
+        listAllOutboxEntries().catch(() => [] as OutboxEntry[]),
+      ]);
+      if (generation !== revision || disposed) return;
+      syncLinks = new Map(links.map((item) => [item.task_id, item]));
+      const grouped = new Map<string, OutboxEntry[]>();
+      for (const entry of outbox) {
+        const list = grouped.get(entry.task_id);
+        if (list) list.push(entry);
+        else grouped.set(entry.task_id, [entry]);
+      }
+      outboxByTask = grouped;
+    } catch {
+      if (generation === revision && !disposed) {
+        syncLinks = new Map();
+        outboxByTask = new Map();
+      }
+    }
+  }
+  function resolveTaskRepoPath(card: Pick<TaskCard, "primary_repository_id">): string | null {
+    if (repositoryPath) return repositoryPath;
+    const checkout = checkouts.get(card.primary_repository_id);
+    if (checkout?.state === "available" && checkout.path) return checkout.path;
+    const repo = repositoryById.get(card.primary_repository_id);
+    if (repo && identityCommonDir(repo.identity_key)) return currentLocation(repo);
+    return $repoStore.currentPath ?? null;
+  }
+  async function syncLinkedIssues() {
+    if (syncingIssues || !initialized) return;
+    const targets: PollTarget[] = [];
+    const seen = new Set<string>();
+    for (const card of loadedCards) {
+      const link = syncLinks.get(card.id);
+      if (!link || seen.has(link.id)) continue;
+      const resolvedPath = resolveTaskRepoPath(card);
+      if (!resolvedPath) continue;
+      seen.add(link.id);
+      targets.push({ link, repoPath: resolvedPath });
+    }
+    if (targets.length === 0) {
+      announce = "No linked GitHub issues on this board to sync.";
+      toastStore.info("No linked GitHub issues on this board to sync.");
+      return;
+    }
+    syncingIssues = true;
+    syncIssuesProgress = { completed: 0, total: targets.length };
+    try {
+      const result = await pollLinkedIssuesBatch(
+        targets,
+        ({ link, repoPath }) => pollGitHubIssue({ id: link.id, repo_path: repoPath }),
+        {
+          concurrency: 4,
+          onProgress: (progress) => {
+            if (!disposed) syncIssuesProgress = { completed: progress.completed, total: progress.total };
+          },
+        },
+      );
+      if (disposed) return;
+      if (result.updated.length > 0) {
+        const next = new Map(syncLinks);
+        for (const item of result.updated) next.set(item.task_id, item);
+        syncLinks = next;
+      }
+      const summary = result.errors.length > 0
+        ? `Synced ${result.updated.length} of ${targets.length} linked issues (${result.proposals} update${result.proposals === 1 ? "" : "s"} pending, ${result.errors.length} failed).`
+        : result.proposals > 0
+          ? `Synced ${result.updated.length} linked issue${result.updated.length === 1 ? "" : "s"}: ${result.proposals} update${result.proposals === 1 ? "" : "s"} pending.`
+          : `Synced ${result.updated.length} linked issue${result.updated.length === 1 ? "" : "s"}. All up to date.`;
+      announce = summary;
+      if (result.errors.length > 0) toastStore.error(summary);
+      else toastStore.success(summary);
+    } finally {
+      if (!disposed) {
+        syncingIssues = false;
+        syncIssuesProgress = null;
+      }
+    }
+  }
+  /** Everything a card shows that the card list does not carry: its verdict, lineage, readiness, and GitHub sync status. */
   function loadCardReads(ids: string[], generation: number) {
     cardRun = Promise.all([
       loadVerdicts(ids, generation),
       loadLineage(ids, generation),
       loadReadiness(ids, generation),
+      loadGitHubSyncState(generation),
     ]).then(() => undefined);
   }
   /**
@@ -2714,6 +2812,7 @@
   {@const chrome = cardChrome(card, now)}
   {@const agents = agentsByTask.get(card.id)}
   {@const flag = checkoutFlag(checkouts.get(card.primary_repository_id))}
+  {@const syncChip = syncChipForCard(syncLinks.get(card.id), outboxByTask.get(card.id))}
   <button
     type="button"
     class="card bg-surface"
@@ -2742,6 +2841,7 @@
     {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><AlertTriangle size={10} aria-hidden="true" /> {flag.label}</span>{/if}
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
+    {#if syncChip}<span class="gp-chip sync-mark w-fit" data-kind="label" data-tone={syncChip.tone} data-testid="card-github-sync" data-sync-state={syncChip.state} title={syncChip.title}>{syncChip.label}</span>{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
     {#if face.repo && cardFields.has("repo")}<div class="card-repos">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</div>{/if}
@@ -2761,6 +2861,7 @@
   {@const chrome = cardChrome(card, now)}
   {@const agents = agentsByTask.get(card.id)}
   {@const flag = checkoutFlag(checkouts.get(card.primary_repository_id))}
+  {@const syncChip = syncChipForCard(syncLinks.get(card.id), outboxByTask.get(card.id))}
   <button
     type="button"
     class="row gp-card"
@@ -2783,6 +2884,7 @@
     {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}>{flag.label}</span>{/if}
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
+    {#if syncChip}<span class="gp-chip sync-mark" data-kind="label" data-tone={syncChip.tone} data-testid="card-github-sync" data-sync-state={syncChip.state} title={syncChip.title}>{syncChip.label}</span>{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
     {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
@@ -3101,6 +3203,21 @@
         </div>
         <div class="tool-group tool-group-end" role="group" aria-label="Manvi">
           <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-testid="task-sync-issues-btn"
+            disabled={!initialized || syncingIssues}
+            title="Poll linked GitHub issues on this board for remote updates"
+            onclick={() => void syncLinkedIssues()}
+          >
+            <RefreshCw size={12} class={syncingIssues ? "animate-spin" : ""} />
+            {#if syncingIssues && syncIssuesProgress}
+              Syncing {syncIssuesProgress.completed}/{syncIssuesProgress.total}…
+            {:else}
+              Sync issues
+            {/if}
+          </button>
           <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
           <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
           <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
@@ -3612,7 +3729,7 @@
       {#if session}
         {#key session.pane}
           <div id={TASK_EDITOR_PANE_ID} role="tabpanel" class="task-panel">
-            <TaskEditor bind:this={editorHandle} active={active && !actionDialog} value={session.value} seed={session.seed ?? null} initialStatus={session.status ?? "backlog"} {repositories} {workspaces} openTabs={openTabRefs} primary={creation.seed.primaryRepositoryId} home={creation.seed.homeWorkspaceId} onSaved={onEditorSaved} onClose={onEditorClose} />
+            <TaskEditor bind:this={editorHandle} active={active && !actionDialog} value={session.value} seed={session.seed ?? null} initialStatus={session.status ?? "backlog"} {repositories} {workspaces} openTabs={openTabRefs} primary={creation.seed.primaryRepositoryId} home={creation.seed.homeWorkspaceId} onSaved={onEditorSaved} onClose={onEditorClose} onSyncChanged={() => void loadGitHubSyncState(revision)} />
           </div>
         {/key}
       {/if}

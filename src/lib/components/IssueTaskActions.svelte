@@ -18,9 +18,20 @@
     batchCreateTasksFromIssues,
     createTaskFromIssue,
     findTaskForIssue,
+    linkedIssueNumber,
     listAllRepositoryTasks,
     TASK_CATALOG_UNREAD_MESSAGE,
   } from "../workbench/issueTask";
+  import {
+    linkGitHubIssue,
+    pollGitHubIssue,
+    type IssueSyncLink,
+  } from "../workbench/githubSync";
+  import {
+    issueInfoToSnapshot,
+    listAllGitHubIssueSync,
+    parseGitHubRepoSlug,
+  } from "../workbench/githubSyncUi";
 
   /**
    * The issue-to-task half of the Remote pane's Open issues block: report an
@@ -66,14 +77,17 @@
   /** The task catalog as read; `null` while loading or after a failed read, never "empty". */
   let repoTasks = $state<TaskCard[] | null>(null);
   let repoTasksError = $state<string | null>(null);
+  let repoRemoteSlug = $state<string | null>(null);
+  let syncLinksByTask = $state<ReadonlyMap<string, IssueSyncLink>>(new Map());
   let taskAddingNumber = $state<number | null>(null);
+  let pollingIssueNumber = $state<number | null>(null);
   let batchAdding = $state(false);
 
   const unimportedIssues = $derived(issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)));
   // Unknown, not zero: with no catalog every issue would look new.
   const unimportedCount = $derived(repoTasks === null ? 0 : unimportedIssues.length);
   const importPaused = $derived(repoTasks === null && issues.length > 0);
-  const working = $derived(reporting || batchAdding || taskAddingNumber !== null);
+  const working = $derived(reporting || batchAdding || taskAddingNumber !== null || pollingIssueNumber !== null);
 
   async function openExternal(url: string) {
     try {
@@ -138,6 +152,8 @@
     if (!repoPath) {
       repoTasks = null;
       repoTasksError = null;
+      repoRemoteSlug = null;
+      syncLinksByTask = new Map();
       return;
     }
     const currentGen = ++repoTasksGeneration;
@@ -145,9 +161,12 @@
       const registered = await registerRepository(repoPath);
       if ($repoStore.currentPath !== repoPath || !registered?.id || currentGen !== repoTasksGeneration) return;
       const tasks = await listAllRepositoryTasks(registered.id);
+      const links = await listAllGitHubIssueSync().catch(() => [] as IssueSyncLink[]);
       if ($repoStore.currentPath === repoPath && currentGen === repoTasksGeneration) {
         repoTasks = tasks;
         repoTasksError = null;
+        repoRemoteSlug = parseGitHubRepoSlug(registered.remote_url);
+        syncLinksByTask = new Map(links.map((item) => [item.task_id, item]));
       }
     } catch (err) {
       // Unknown, not empty: importing against a catalog that was not read
@@ -156,6 +175,59 @@
         repoTasks = null;
         repoTasksError = failure("read", "the task list", err);
       }
+    }
+  }
+
+  function resolveIssueSlug(issue: IssueInfo): string | null {
+    return parseGitHubRepoSlug(issue.url) ?? repoRemoteSlug;
+  }
+
+  function recordSyncLink(link: IssueSyncLink) {
+    const next = new Map(syncLinksByTask);
+    next.set(link.task_id, link);
+    syncLinksByTask = next;
+  }
+
+  async function linkCreatedTask(taskId: string, issue: IssueInfo): Promise<IssueSyncLink | null> {
+    const slug = resolveIssueSlug(issue);
+    if (!slug) return null;
+    const link = await linkGitHubIssue({
+      task_id: taskId,
+      repo_slug: slug,
+      issue_number: issue.number,
+      issue_url: issue.url || undefined,
+      outbound_opt_in: false,
+      last_seen: issueInfoToSnapshot(issue),
+    });
+    recordSyncLink(link);
+    return link;
+  }
+
+  async function syncIssueNow(issue: IssueInfo, link: IssueSyncLink) {
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath || working) return;
+    pollingIssueNumber = issue.number;
+    notice = null;
+    try {
+      const updated = await pollGitHubIssue({
+        id: link.id,
+        repo_path: repoPath,
+      });
+      if ($repoStore.currentPath !== repoPath) return;
+      recordSyncLink(updated);
+      if (updated.pending_proposal) {
+        const count = updated.pending_proposal.changed_fields.length;
+        toastStore.success(`Issue #${issue.number} has ${count} remote update${count === 1 ? "" : "s"} pending`);
+        say(`Issue #${issue.number} has ${count} changed field${count === 1 ? "" : "s"} waiting for review on the Tasks board.`, { tasks: true });
+      } else {
+        say(`Issue #${issue.number} is up to date with GitHub.`);
+      }
+    } catch (err) {
+      if ($repoStore.currentPath === repoPath) {
+        say(failure("sync", `issue #${issue.number}`, err), { tone: "danger" });
+      }
+    } finally {
+      pollingIssueNumber = null;
     }
   }
 
@@ -176,8 +248,17 @@
       const saved = await createTaskFromIssue(issue, repoPath);
       if ($repoStore.currentPath === repoPath) {
         repoTasks = [saved, ...(repoTasks ?? []).filter((t) => t.id !== saved.id)];
+        let linkWarning = "";
+        try {
+          await linkCreatedTask(saved.id, issue);
+        } catch (linkErr) {
+          linkWarning = ` (${failure("link", "GitHub sync", linkErr)})`;
+        }
         toastStore.success(`Created task for issue #${issue.number}`);
-        say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.`, { tasks: true });
+        say(`Task [#${issue.number}] created. Available on the Tasks board for agent handoff.${linkWarning}`, {
+          tone: linkWarning ? "danger" : "info",
+          tasks: true,
+        });
       }
     } catch (err) {
       if ($repoStore.currentPath === repoPath) say(failure("create", "the task", err), { tone: "danger" });
@@ -212,11 +293,29 @@
       const result = await batchCreateTasksFromIssues(pending, repoPath, repoTasks);
       if ($repoStore.currentPath === repoPath) {
         repoTasks = [...result.created, ...(repoTasks ?? [])];
+        const byNumber = new Map(pending.map((item) => [item.number, item]));
+        let linkFailures = 0;
+        for (const created of result.created) {
+          const num = linkedIssueNumber(created);
+          const matched = num !== null ? byNumber.get(num) : undefined;
+          if (!matched) continue;
+          try {
+            await linkCreatedTask(created.id, matched);
+          } catch {
+            linkFailures += 1;
+          }
+        }
         if (result.created.length > 0) {
           toastStore.success(
             `Created ${result.created.length} task${result.created.length === 1 ? "" : "s"} from GitHub issues`,
           );
-          say(`Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.`, { tasks: true });
+          const linkNote = linkFailures > 0
+            ? ` ${linkFailures} couldn't be linked for two-way sync.`
+            : "";
+          say(`Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.${linkNote}`, {
+            tone: linkFailures > 0 ? "danger" : "info",
+            tasks: true,
+          });
         }
         if (result.errors.length > 0) {
           say(`Added ${result.created.length} tasks. Couldn't add ${result.errors.length}. ${result.errors[0].error}`, { tone: "danger", tasks: result.created.length > 0 });
@@ -268,6 +367,8 @@
     untrack(() => {
       repoTasks = null;
       repoTasksError = null;
+      repoRemoteSlug = null;
+      syncLinksByTask = new Map();
       notice = null;
       reportOpen = false;
       if (repo) void loadRepoTasks(repo);
@@ -291,6 +392,7 @@
 
 {#snippet rowAction(issue: IssueInfo)}
   {@const inTask = findTaskForIssue(repoTasks, issue.number)}
+  {@const syncLink = inTask ? syncLinksByTask.get(inTask.id) : undefined}
   {#if inTask}
     <button
       type="button"
@@ -302,6 +404,37 @@
       <CheckCircle2 size={11} class="text-ok" />
       <span>In tasks</span>
     </button>
+    {#if syncLink?.pending_proposal}
+      <button
+        type="button"
+        class="gp-chip cursor-pointer gap-1"
+        data-tone="warn"
+        data-testid="issue-sync-pending"
+        onclick={openTasksView}
+        title={`Issue #${issue.number} has ${syncLink.pending_proposal.changed_fields.length} remote change(s) pending review.`}
+      >
+        <span>Update pending</span>
+      </button>
+    {/if}
+    {#if syncLink}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="issue-sync-now"
+        onclick={() => void syncIssueNow(issue, syncLink)}
+        disabled={working}
+        title={`Poll GitHub for updates to issue #${issue.number}`}
+      >
+        {#if pollingIssueNumber === issue.number}
+          <LoaderCircle size={11} class="animate-spin text-accent" />
+          <span>Syncing…</span>
+        {:else}
+          <RefreshCw size={11} />
+          <span>Sync now</span>
+        {/if}
+      </button>
+    {/if}
   {:else}
     <button
       type="button"
