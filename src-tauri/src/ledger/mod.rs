@@ -1762,6 +1762,17 @@ fn open(db_path: &Path) -> Result<Connection, LedgerError> {
         return Err(writer_too_old(db_path, stamped));
     }
 
+    // Enable incremental auto-vacuum on brand-new databases before WAL/schema
+    // initialization writes page 1 so freed pages can be reclaimed without a
+    // full rewrite.
+    let page_count: i64 = conn
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .unwrap_or(1);
+    if page_count == 0 {
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+            .map_err(|e| LedgerError::new("pragma_failed", format!("auto_vacuum: {e}")))?;
+    }
+
     // WAL lets a reader page the history while the writer appends. NORMAL
     // trades a fsync per commit for one per checkpoint; the ledger is a record
     // of actions that git has already made durable itself, so losing the last
@@ -5018,6 +5029,155 @@ fn prune_with_policy(
         }
     }
     report
+}
+
+/// Counts of companion-table rows pruned in one bounded maintenance pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CompanionPruneReport {
+    pub pulse_snapshots: usize,
+    pub fleet_history: usize,
+    pub land_identities: usize,
+    pub transcript_cursors: usize,
+    pub reflog_watermarks: usize,
+    pub catch_up_state: usize,
+    pub transcript_baselines: usize,
+}
+
+impl CompanionPruneReport {
+    pub(crate) fn total(&self) -> usize {
+        self.pulse_snapshots
+            + self.fleet_history
+            + self.land_identities
+            + self.transcript_cursors
+            + self.reflog_watermarks
+            + self.catch_up_state
+            + self.transcript_baselines
+    }
+}
+
+/// Prunes aged and orphaned rows from ledger companion tables in bounded
+/// batches on an already-open writable connection.
+///
+/// - `pulse_snapshots` and `fleet_history`: rows with `day < cutoff_day`.
+/// - `land_identities`: rows with `status != 'intent'` and `recorded_at < cutoff_utc`
+///   (`intent` rows are never touched so in-flight land operations remain recoverable).
+/// - `transcript_cursors`, `reflog_watermarks`, `catch_up_state`, and
+///   `transcript_baselines`: only when `active_worktree_keys` is `Some(keys)`
+///   and non-empty, deletes rows whose `worktree_key` is not in `keys`.
+pub(crate) fn prune_companion_tables_on_conn(
+    conn: &Connection,
+    active_worktree_keys: Option<&std::collections::HashSet<String>>,
+    now_ms: u64,
+    older_than_days: u32,
+    batch_limit: i64,
+) -> Result<CompanionPruneReport, LedgerError> {
+    let mut report = CompanionPruneReport::default();
+    let limit = batch_limit.max(1);
+    let age_ms = u64::from(older_than_days).saturating_mul(86_400_000);
+    let cutoff_utc = ids::iso8601_utc(now_ms.saturating_sub(age_ms));
+    let cutoff_day = utc_day(&cutoff_utc);
+    let failed = |e: rusqlite::Error| LedgerError::new("companion_prune_failed", e.to_string());
+
+    let has_pulse = has_table(conn, "pulse_snapshots")?;
+    let has_fleet_history = has_table(conn, "fleet_history")?;
+    let has_land_identities = has_table(conn, "land_identities")?;
+    let has_transcript_cursors = has_table(conn, "transcript_cursors")?;
+    let has_reflog_watermarks = has_table(conn, "reflog_watermarks")?;
+    let has_catch_up_state = has_table(conn, "catch_up_state")?;
+    let has_transcript_baselines = has_table(conn, "transcript_baselines")?;
+
+    let tx = write_tx(conn).map_err(failed)?;
+
+    if has_pulse {
+        report.pulse_snapshots = tx
+            .execute(
+                "DELETE FROM pulse_snapshots WHERE id IN (
+                     SELECT id FROM pulse_snapshots WHERE day < ?1 ORDER BY id LIMIT ?2
+                 )",
+                params![cutoff_day, limit],
+            )
+            .map_err(failed)?;
+    }
+
+    if has_fleet_history {
+        report.fleet_history = tx
+            .execute(
+                "DELETE FROM fleet_history WHERE rowid IN (
+                     SELECT rowid FROM fleet_history WHERE day < ?1 ORDER BY rowid LIMIT ?2
+                 )",
+                params![cutoff_day, limit],
+            )
+            .map_err(failed)?;
+    }
+
+    if has_land_identities {
+        // Never touch `status = 'intent'` rows: an in-flight land operation relies
+        // on its intent row for crash reconciliation.
+        report.land_identities = tx
+            .execute(
+                "DELETE FROM land_identities WHERE id IN (
+                     SELECT id FROM land_identities
+                     WHERE status != 'intent' AND recorded_at < ?1
+                     ORDER BY id LIMIT ?2
+                 )",
+                params![cutoff_utc, limit],
+            )
+            .map_err(failed)?;
+    }
+
+    if let Some(active) = active_worktree_keys.filter(|keys| !keys.is_empty()) {
+        let prune_by_worktree = |table: &str| -> Result<usize, LedgerError> {
+            let mut stmt = tx
+                .prepare(&format!("SELECT DISTINCT worktree_key FROM {table}"))
+                .map_err(failed)?;
+            let stale_keys: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(failed)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(failed)?
+                .into_iter()
+                .filter(|k| !active.contains(k))
+                .collect();
+            drop(stmt);
+
+            let mut removed = 0usize;
+            let mut remaining = limit;
+            for key in stale_keys {
+                if remaining <= 0 {
+                    break;
+                }
+                let deleted = tx
+                    .execute(
+                        &format!(
+                            "DELETE FROM {table} WHERE rowid IN (
+                                 SELECT rowid FROM {table} WHERE worktree_key = ?1 LIMIT ?2
+                             )"
+                        ),
+                        params![key, remaining],
+                    )
+                    .map_err(failed)?;
+                removed += deleted;
+                remaining = remaining.saturating_sub(i64::try_from(deleted).unwrap_or(remaining));
+            }
+            Ok(removed)
+        };
+
+        if has_transcript_cursors {
+            report.transcript_cursors = prune_by_worktree("transcript_cursors")?;
+        }
+        if has_reflog_watermarks {
+            report.reflog_watermarks = prune_by_worktree("reflog_watermarks")?;
+        }
+        if has_catch_up_state {
+            report.catch_up_state = prune_by_worktree("catch_up_state")?;
+        }
+        if has_transcript_baselines {
+            report.transcript_baselines = prune_by_worktree("transcript_baselines")?;
+        }
+    }
+
+    tx.commit().map_err(failed)?;
+    Ok(report)
 }
 
 /// The first sibling ledger holding a row [`consolidate_worktree_ledgers`] has

@@ -403,6 +403,15 @@ pub struct CleanerInventory {
     /// is a candidate or reaches a removal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub long_lived: Vec<super::long_lived::LongLivedItem>,
+    /// Per-repository `.devcouncil` SQLite stores (`ledger.sqlite` and
+    /// `transcript_fts.sqlite`), reporting on-disk size and reclaimable
+    /// freelist bytes. Measured read-only during inventory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sqlite_stores: Vec<super::sqlite_stores::SqliteStoreInfo>,
+    /// Canonical paths of repositories discovered during this inspection,
+    /// reused by the background SQLite hygiene pass. Internal only.
+    #[serde(skip)]
+    pub discovered_repos: BTreeSet<PathBuf>,
     /// Repositories whose inventory could not be enumerated at all, so no
     /// candidate from them can be trusted: the scan returned an error
     /// (including `REPOSITORY_TRUST_REQUIRED`), git declined to answer whether
@@ -1279,6 +1288,8 @@ impl Cleaner {
             kept: vec![],
             leaked_temp: vec![],
             long_lived: vec![],
+            sqlite_stores: vec![],
+            discovered_repos: found.repos.clone(),
             incomplete_repos: BTreeSet::new(),
             shed_repos: 0,
             unchecked_folders: 0,
@@ -1531,6 +1542,9 @@ impl Cleaner {
             for issue in leak_issues {
                 push_issue(&mut result.issues, issue);
             }
+        }
+        if measure {
+            result.sqlite_stores = super::sqlite_stores::inventory_repos(&discovered, &self.cancel);
         }
         result.candidates.sort_by(|a, b| {
             b.bytes
@@ -1945,6 +1959,7 @@ impl Cleaner {
                 ),
             );
         }
+        let discovered_repos = inventory.discovered_repos;
         let incomplete_repos = inventory.incomplete_repos;
         let (candidates, skipped) = eligible_candidates(inventory.candidates, &incomplete_repos);
         // The refusal below leans on this: a dropped candidate means its
@@ -2269,6 +2284,35 @@ impl Cleaner {
             if journal_failed {
                 return Err("Cleanup stopped because its journal could not be saved".into());
             }
+        }
+        if !self.cancel.load(Ordering::SeqCst) && !discovered_repos.is_empty() {
+            let sqlite_outcomes =
+                super::sqlite_stores::maintain_repos(&discovered_repos, &self.cancel);
+            for outcome in sqlite_outcomes {
+                for store in outcome.stores {
+                    if !store.compacted && !store.rebuilt && store.rows_pruned == 0 {
+                        continue;
+                    }
+                    let rel_path = Path::new(&store.path)
+                        .strip_prefix(&outcome.repo_path)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| store.path.clone());
+                    let row = CleanerItem {
+                        repo_path: outcome.repo_path.clone(),
+                        path: rel_path,
+                        status: "completed".into(),
+                        message: store.message,
+                        bytes_before: store.bytes_before,
+                        bytes_after: Some(store.bytes_after),
+                    };
+                    if run.items.len() < MAX_RUN_ITEMS {
+                        run.items.push(row);
+                    } else {
+                        run.unlisted = run.unlisted.saturating_add(1);
+                    }
+                }
+            }
+            self.record(run)?;
         }
         if run.unlisted > 0 {
             push_issue(
