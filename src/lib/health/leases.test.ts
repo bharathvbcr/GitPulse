@@ -124,6 +124,8 @@ describe("lease wording", () => {
     expect(parkOffered({ ...idle, terminal_session: null }, report)).toBe(false);
     expect(parkOffered({ ...idle, activity: { state: "unknown", why: "x" } }, report)).toBe(false);
     expect(parkOffered({ ...idle, activity: { state: "busy", why: "x" } }, report)).toBe(false);
+    expect(parkOffered({ ...idle, kind: "codex", park_blocked: null }, report)).toBe(true);
+    expect(parkOffered({ ...idle, kind: "grok", park_blocked: "grok cannot be resumed" }, report)).toBe(false);
   });
 });
 

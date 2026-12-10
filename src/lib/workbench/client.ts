@@ -845,7 +845,7 @@ export async function releaseTaskRun(id: string): Promise<RunRelease> {
   if (run.id !== id || (raw.released && (run.state !== "exited" || !run.outcome_uncertain))) return invalid();
   return { released: raw.released, reason: text(raw.reason), run };
 }
-export const RESUMABLE_PROVIDERS = ["claude", "agy"] as const;
+export const RESUMABLE_PROVIDERS = ["claude", "agy", "codex"] as const;
 export type ResumableProvider = (typeof RESUMABLE_PROVIDERS)[number];
 export type RunConversation =
   | { resumable: true; provider?: ResumableProvider; sessionId: string; cwd: string; mode: PermissionMode; reason: string }

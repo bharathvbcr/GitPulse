@@ -133,4 +133,50 @@ describe("terminal incidents", () => {
     expect(body).toContain('data-testid="health-ledger-row-error"');
     expect(body).toContain("Recorded working directory /missing/cwd no longer exists.");
   });
+
+  it("renders backend-driven capability badges for Codex (resumable) and Grok/shell (not restorable)", () => {
+    const base = (over: Partial<SessionLedgerOffer>): SessionLedgerOffer => ({
+      row_id: "row-1",
+      terminal_id: "term-1",
+      launcher: "codex",
+      native_id: "6f0a6d1e-1111-4222-8333-444455556661",
+      repo_path: "/work/repo",
+      start_dir: null,
+      cwd: "/work/repo",
+      mode: "edit",
+      started_at: 1000,
+      ended_at: 2000,
+      end_state: "lost",
+      signal: null,
+      resume_supported: true,
+      resumable: true,
+      reason: null,
+      last_error: null,
+      ...over,
+    });
+
+    setSessionLedgerViewForTest({
+      offers: [
+        base({ row_id: "row-codex", launcher: "codex", resume_supported: true, resumable: true }),
+        base({
+          row_id: "row-grok",
+          launcher: "grok",
+          native_id: null,
+          mode: null,
+          resume_supported: false,
+          resumable: false,
+          reason: "not restorable",
+        }),
+      ],
+      reopenable_count: 1,
+      unreadable_count: 0,
+    });
+
+    const { body } = render(TerminalIncidentsSection);
+    expect(body).toContain("Reopen 1 agent");
+    expect(body).toContain('data-testid="health-ledger-resume-supported"');
+    expect(body).toContain('data-resume-supported="true"');
+    expect(body).toContain('data-resume-supported="false"');
+    expect(body).toContain('data-testid="health-ledger-not-restorable"');
+  });
 });

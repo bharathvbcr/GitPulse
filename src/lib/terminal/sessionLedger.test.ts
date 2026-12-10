@@ -351,4 +351,66 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
       unreadable_count: 0,
     });
   });
+
+  it("reopens a Codex offer using backend resume_supported capability and refuses non-resumable providers like Grok", async () => {
+    const codexOffer = makeOffer({
+      row_id: "row-codex-1",
+      launcher: "codex",
+      native_id: UUID_1,
+      repo_path: "/work/repo",
+      start_dir: "apps/web",
+      cwd: "/work/repo/apps/web",
+      mode: "edit",
+      resume_supported: true,
+      resumable: true,
+    });
+    const grokOffer = makeOffer({
+      row_id: "row-grok-1",
+      launcher: "grok",
+      native_id: null,
+      resume_supported: false,
+      resumable: false,
+      reason: "not restorable",
+    });
+    setSessionLedgerViewForTest({ offers: [codexOffer, grokOffer], reopenable_count: 1, unreadable_count: 0 });
+
+    const enqueued: TaskTerminalRequest[] = [];
+    const repo = {
+      showRepositorySurface: () => {},
+      snapshot: () => ({ openTabs: [{ id: "tab-1", path: "/work/repo" }], activeTabId: "tab-1" }),
+      activateTab: async () => {},
+      openRepo: async () => true,
+      setTerminalOpen: () => true,
+      identity: { caseInsensitive: false },
+    };
+
+    const codexOutcome = await reopenSessionLedgerOffer(codexOffer, {
+      check: async () => ({ offer: codexOffer }),
+      repo,
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(codexOutcome).toEqual({ reopened: true, offer: codexOffer, error: null });
+    expect(enqueued).toEqual([
+      {
+        runId: "",
+        repoPath: "/work/repo",
+        provider: "codex",
+        title: "Codex",
+        startDir: "apps/web",
+        resume: {
+          sessionId: UUID_1,
+          mode: "edit",
+          ledgerRowId: "row-codex-1",
+        },
+      },
+    ]);
+
+    const grokOutcome = await reopenSessionLedgerOffer(grokOffer, {
+      check: async () => ({ offer: grokOffer }),
+      repo,
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(grokOutcome).toEqual({ reopened: false, offer: grokOffer, error: "not restorable" });
+    expect(enqueued).toHaveLength(1);
+  });
 });
