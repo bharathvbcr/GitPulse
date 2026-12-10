@@ -83,8 +83,12 @@ pub(crate) enum Signal {
         error: Option<String>,
         error_code: Option<String>,
     },
-    /// The agent's `system/status`, carrying an updated `permissionMode`.
-    StatusPermissionMode(String),
+    /// The agent's `system/status`, carrying an optional live `status` phase
+    /// (e.g. `"compacting"`) and/or an updated `permissionMode`.
+    Status {
+        status: Option<String>,
+        permission_mode: Option<String>,
+    },
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
     /// Nothing for the host to do.
@@ -200,14 +204,25 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
             }
         }
         "system" if value.get("subtype").and_then(Value::as_str) == Some("status") => {
-            match value
+            let status = value
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let permission_mode = value
                 .get("permissionMode")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                Some(mode) => Signal::StatusPermissionMode(mode.to_owned()),
-                None => Signal::None,
+                .map(str::to_owned);
+            if status.is_some() || permission_mode.is_some() {
+                Signal::Status {
+                    status,
+                    permission_mode,
+                }
+            } else {
+                Signal::None
             }
         }
         _ => Signal::None,
@@ -1984,10 +1999,19 @@ mod tests {
         let status_mode = r#"{"type":"system","subtype":"status","status":null,"permissionMode":"bypassPermissions"}"#;
         assert_eq!(
             classify(status_mode).0,
-            Signal::StatusPermissionMode("bypassPermissions".into())
+            Signal::Status {
+                status: None,
+                permission_mode: Some("bypassPermissions".into()),
+            }
         );
         let status_no_mode = r#"{"type":"system","subtype":"status","status":"compacting"}"#;
-        assert_eq!(classify(status_no_mode).0, Signal::None);
+        assert_eq!(
+            classify(status_no_mode).0,
+            Signal::Status {
+                status: Some("compacting".into()),
+                permission_mode: None,
+            }
+        );
         let status_blank_mode =
             r#"{"type":"system","subtype":"status","status":null,"permissionMode":"  "}"#;
         assert_eq!(classify(status_blank_mode).0, Signal::None);

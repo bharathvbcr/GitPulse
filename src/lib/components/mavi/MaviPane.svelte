@@ -770,7 +770,7 @@
         <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
       {/if}
       {#if thread}
-        <MaviProgress {thread} />
+        <MaviProgress {thread} {working} {root} />
       {/if}
       <MaviChildTabs threadKey={record.key} onAsk={(text) => maviStore.send(record.key, text)} />
       {#if running}

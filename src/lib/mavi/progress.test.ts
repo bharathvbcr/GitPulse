@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { applyLine, emptyThread } from "./reduce";
-import { elapsed, progressHeadline, PROGRESS_ROWS, threadProgress } from "./progress";
+import {
+  elapsed,
+  formatPhaseHeader,
+  progressHeadline,
+  PROGRESS_ROWS,
+  threadProgress,
+  unexplainedStallSecs,
+} from "./progress";
 
 const T0 = 1_795_890_000_000;
 
@@ -75,6 +82,80 @@ describe("threadProgress", () => {
     const [row] = threadProgress(state).items;
     expect(row!.since).toBeNull();
     expect(elapsed(row!.since, T0)).toBe("");
+  });
+
+  it("includes running foreground tools alongside subagents and background tasks in deterministic order and excludes completed tools", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: {
+          id: "m1",
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "done-1", name: "Read", input: { file_path: "/repo/a.ts" } },
+            { type: "tool_use", id: "tool-1", name: "Bash", input: { command: "bun test" } },
+          ],
+        },
+      }),
+      1,
+      T0 + 2_000,
+    );
+    applyLine(state, taskDone("done-1"), 2, T0 + 2_500);
+    applyLine(state, taskCall("sub-1", "Inspect parser"), 3, T0 + 2_000);
+    applyLine(state, backgroundList([{ task_id: "bg-1", description: "dev server", task_type: "local_bash" }]), 4, T0 + 2_000);
+
+    const progress = threadProgress(state, { working: true, root: "/repo" });
+    expect(progress.tools).toBe(1);
+    expect(progress.subagents).toBe(1);
+    expect(progress.background).toBe(1);
+    // Same timestamp tie-break: tool -> subagent -> background
+    expect(progress.items.map((i) => [i.kind, i.id])).toEqual([
+      ["tool", "tool-1"],
+      ["subagent", "sub-1"],
+      ["background", "bg:bg-1"],
+    ]);
+    expect(progressHeadline(progress)).toBe("1 tool, 1 subagent and 1 background task running");
+  });
+
+  it("formats wait countdowns and suppresses unexplained stall during expected waits", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1, at: T0 }), 1, T0);
+    applyLine(
+      state,
+      JSON.stringify({ type: "system", subtype: "status", status: "retrying", attempt: 2, max_attempts: 4, retry_after_ms: 14_000 }),
+      2,
+      T0 + 1_000,
+    );
+
+    const progress = threadProgress(state, { working: true });
+    expect(formatPhaseHeader(progress, true, T0 + 1_000)).toBe("Retrying in 14s (2/4)");
+    expect(unexplainedStallSecs(progress, true, T0 + 10_000)).toBeNull();
+    // 35s past the retry deadline with no new event surfaces unexplained stall.
+    expect(unexplainedStallSecs(progress, true, T0 + 50_000)).toBe(35);
+
+    // Compaction has no deadline and suppresses stall.
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: "compacting" }), 3, T0 + 51_000);
+    const compacting = threadProgress(state, { working: true });
+    expect(formatPhaseHeader(compacting, true, T0 + 90_000)).toBe("Compacting context");
+    expect(unexplainedStallSecs(compacting, true, T0 + 170_000)).toBeNull();
+
+    // Rate limit formats resets countdown.
+    applyLine(
+      state,
+      JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected", resetsAt: Math.floor((T0 + 212_000) / 1000) } }),
+      4,
+      T0 + 170_000,
+    );
+    const limited = threadProgress(state, { working: true });
+    expect(formatPhaseHeader(limited, true, T0 + 170_000)).toBe("Rate limited · resets in 42s");
+
+    // Normal working turn with >= 30s silence surfaces unexplained stall.
+    applyLine(state, JSON.stringify({ type: "system", subtype: "status", status: null }), 5, T0 + 220_000);
+    const silent = threadProgress(state, { working: true });
+    expect(unexplainedStallSecs(silent, true, T0 + 249_000)).toBeNull();
+    expect(unexplainedStallSecs(silent, true, T0 + 250_000)).toBe(30);
   });
 });
 
