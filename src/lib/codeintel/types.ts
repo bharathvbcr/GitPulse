@@ -161,6 +161,33 @@ export interface CodeintelResponse<T> {
   scope?: ScopeReport;
 }
 
+export interface CodeintelCoverageGapEntry {
+  path: string;
+  reason: string;
+  bytes?: number | null;
+  limit?: number | null;
+}
+
+export interface CodeintelCoverageGapSample {
+  total: number;
+  shown: number;
+  truncated: boolean;
+  paths: CodeintelCoverageGapEntry[];
+}
+
+export interface CodeintelCoverageGaps {
+  discovery_refused: CodeintelCoverageGapSample;
+  parse_failed: CodeintelCoverageGapSample;
+  pattern_recovered: CodeintelCoverageGapSample;
+  call_blind: CodeintelCoverageGapSample;
+  import_blind: CodeintelCoverageGapSample;
+  not_parsed: CodeintelCoverageGapSample;
+  partial_parse: CodeintelCoverageGapSample;
+  resolution_budget: CodeintelCoverageGapSample;
+  over_limit: CodeintelCoverageGapSample;
+  excluded_by_policy: CodeintelCoverageGapSample;
+}
+
 export interface CodeintelStatus {
   available: boolean;
   /** A stale generation can remain available for navigation. */
@@ -180,6 +207,9 @@ export interface CodeintelStatus {
   rebuild_required?: boolean;
   schema_outdated?: boolean;
   degraded_reason?: string | null;
+  coverage_gaps?: CodeintelCoverageGaps | null;
+  quarantined_count?: number | null;
+  resolution_rate?: Record<string, unknown> | null;
 }
 
 function optionalBoolean(value: unknown): boolean | null | undefined {
@@ -467,6 +497,69 @@ export function parseCodeintelFileSymbols(
   };
 }
 
+function parseCoverageGapSample(value: unknown): CodeintelCoverageGapSample {
+  if (!isRecord(value)) {
+    throw new Error("Code map: expected a coverage gap sample object");
+  }
+  const total = optionalFiniteNumber(value.total);
+  const shown = optionalFiniteNumber(value.shown);
+  if (typeof total !== "number" || typeof shown !== "number") {
+    throw new Error("Code map: coverage gap sample omitted total or shown");
+  }
+  if (!Array.isArray(value.paths)) {
+    throw new Error("Code map: coverage gap sample omitted paths");
+  }
+  const paths: CodeintelCoverageGapEntry[] = value.paths.map((entry) => {
+    if (!isRecord(entry) || typeof entry.path !== "string" || typeof entry.reason !== "string") {
+      throw new Error("Code map: invalid coverage gap entry");
+    }
+    const parsed: CodeintelCoverageGapEntry = {
+      path: entry.path,
+      reason: entry.reason,
+    };
+    if ("bytes" in entry) {
+      parsed.bytes = optionalFiniteNumber(entry.bytes);
+    }
+    if ("limit" in entry) {
+      parsed.limit = optionalFiniteNumber(entry.limit);
+    }
+    return parsed;
+  });
+  return {
+    total,
+    shown,
+    truncated: value.truncated === true,
+    paths,
+  };
+}
+
+function parseOptionalCoverageGaps(value: unknown): CodeintelCoverageGaps | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!isRecord(value)) {
+    throw new Error("Code map: expected a coverage_gaps object");
+  }
+  return {
+    discovery_refused: parseCoverageGapSample(value.discovery_refused),
+    parse_failed: parseCoverageGapSample(value.parse_failed),
+    pattern_recovered: parseCoverageGapSample(value.pattern_recovered),
+    call_blind: parseCoverageGapSample(value.call_blind),
+    import_blind: parseCoverageGapSample(value.import_blind),
+    not_parsed: parseCoverageGapSample(value.not_parsed),
+    partial_parse: parseCoverageGapSample(value.partial_parse),
+    resolution_budget: parseCoverageGapSample(value.resolution_budget),
+    over_limit: parseCoverageGapSample(value.over_limit),
+    excluded_by_policy: parseCoverageGapSample(value.excluded_by_policy),
+  };
+}
+
+function optionalRecord(value: unknown): Record<string, unknown> | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (isRecord(value)) return { ...value };
+  throw new Error("Code map: expected an object");
+}
+
 /**
  * Unwraps `cmd_codeintel_status`. A null IPC result used to become
  * `graph.value.available` in Health and crash the pane mid-scan.
@@ -516,6 +609,9 @@ export function parseCodeintelStatus(
     rebuild_required: optionalBoolean(value.rebuild_required) ?? undefined,
     schema_outdated: optionalBoolean(value.schema_outdated) ?? undefined,
     degraded_reason: boundStatusReason(optionalString(value.degraded_reason)),
+    coverage_gaps: parseOptionalCoverageGaps(value.coverage_gaps),
+    quarantined_count: optionalFiniteNumber(value.quarantined_count),
+    resolution_rate: optionalRecord(value.resolution_rate),
   };
 }
 

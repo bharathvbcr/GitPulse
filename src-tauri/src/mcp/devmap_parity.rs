@@ -393,7 +393,10 @@ fn status_output_schema() -> Value {
             "query_ready": { "type": "boolean" },
             "rebuild_required": { "type": "boolean" },
             "schema_outdated": { "type": "boolean" },
-            "degraded_reason": { "type": ["string", "null"] }
+            "degraded_reason": { "type": ["string", "null"] },
+            "coverage_gaps": { "type": ["object", "null"] },
+            "quarantined_count": { "type": ["integer", "null"] },
+            "resolution_rate": { "type": ["object", "null"] }
         },
         "required": [
             "available",
@@ -2009,5 +2012,60 @@ mod tests {
             item_props["evidence"].is_object(),
             "devmap_dead_symbols item schema missing 'evidence': {item_props}"
         );
+    }
+
+    #[test]
+    fn devmap_status_exposes_coverage_gaps_quarantined_count_and_resolution_rate() {
+        let repo = crate::codeintel::tests::repo_with_one_generation();
+        let conn = rusqlite::Connection::open(crate::codeintel::devmap_db_path(
+            repo.path().to_str().expect("utf8 path"),
+        ))
+        .expect("open fixture db");
+        conn.execute(
+            "UPDATE generations SET analysis_json = ?1 WHERE id = 1",
+            [json!({
+                "resolution_rate": {
+                    "resolved_sites": 5,
+                    "unresolved_sites": 1,
+                    "explained_sites": 1,
+                    "gross_permille": 833,
+                    "net_permille": 1000,
+                    "by_language": {}
+                }
+            })
+            .to_string()],
+        )
+        .expect("seed resolution_rate");
+        conn.close().expect("close fixture db");
+
+        let root = repo.path().to_string_lossy().into_owned();
+        let out = ask("devmap_status", json!({ "repo_path": root }));
+        assert_eq!(out["available"], true, "{out}");
+        assert_eq!(out["quarantined_count"], 0, "{out}");
+        assert_eq!(out["resolution_rate"]["resolved_sites"], 5, "{out}");
+        assert_eq!(out["resolution_rate"]["unresolved_sites"], 1, "{out}");
+        let gaps = &out["coverage_gaps"];
+        assert!(gaps.is_object(), "expected coverage_gaps object: {out}");
+        for key in [
+            "discovery_refused",
+            "parse_failed",
+            "pattern_recovered",
+            "call_blind",
+            "import_blind",
+            "not_parsed",
+            "partial_parse",
+            "resolution_budget",
+            "over_limit",
+            "excluded_by_policy",
+        ] {
+            assert!(
+                gaps[key].is_object(),
+                "expected coverage_gaps.{key} in devmap_status: {gaps}"
+            );
+            assert!(gaps[key]["total"].is_u64(), "{gaps}");
+            assert!(gaps[key]["shown"].is_u64(), "{gaps}");
+            assert!(gaps[key]["truncated"].is_boolean(), "{gaps}");
+            assert!(gaps[key]["paths"].is_array(), "{gaps}");
+        }
     }
 }
