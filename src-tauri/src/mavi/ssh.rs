@@ -273,6 +273,11 @@ pub(crate) fn run_remote(
     if !valid_host(host) {
         return Err("That is not a host name ssh accepts here.".into());
     }
+    if let Some(proxied) =
+        crate::bridge::client::try_mavi_ssh_run_remote(host, remote, deadline, max)
+    {
+        return proxied;
+    }
     let program = crate::engine::process::find_external_tool("ssh")
         .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
     let args = ssh_args(host, remote);
@@ -547,6 +552,27 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             "Give the directory as an absolute or ~/ path.".into(),
             None,
         );
+    }
+    if let Some(proxied) = crate::bridge::client::try_mavi_ssh_probe(host, dir) {
+        use crate::bridge::protocol::BridgeMaviProbeKind;
+        let kind = match proxied.kind {
+            BridgeMaviProbeKind::Ok => MaviProbeKind::Ok,
+            BridgeMaviProbeKind::AuthFailed => MaviProbeKind::AuthFailed,
+            BridgeMaviProbeKind::HostKey => MaviProbeKind::HostKey,
+            BridgeMaviProbeKind::Unreachable => MaviProbeKind::Unreachable,
+            BridgeMaviProbeKind::NoSuchDir => MaviProbeKind::NoSuchDir,
+            BridgeMaviProbeKind::AgentMissing => MaviProbeKind::AgentMissing,
+            BridgeMaviProbeKind::NotARepo => MaviProbeKind::NotARepo,
+            BridgeMaviProbeKind::Timeout => MaviProbeKind::Timeout,
+            BridgeMaviProbeKind::SshMissing => MaviProbeKind::SshMissing,
+            BridgeMaviProbeKind::Failed => MaviProbeKind::Failed,
+        };
+        return MaviProbe {
+            kind,
+            message: proxied.message,
+            root: proxied.root,
+            millis: proxied.millis,
+        };
     }
     use crate::engine::process::{self, Incomplete};
     let Some(program) = process::find_external_tool("ssh") else {

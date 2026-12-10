@@ -16,14 +16,25 @@ pub mod tunnel;
 #[cfg(test)]
 mod tests;
 
+use crate::bridge::state::{run_background_tick_loop, BridgeState};
 use config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
     KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
 };
-use revocations::{PlatformTrustAnchor, TrustAnchorError, TrustAnchorProvider};
+use ptyd_handoff::PtydHandoffCoordinator;
+use revocations::{
+    PlatformTrustAnchor, RevocationCache, TrustAnchorError, TrustAnchorProvider,
+    DEFAULT_REVOCATION_STALE_TTL,
+};
 use serde::Serialize;
 use std::path::Path;
-use tunnel::{now_unix_ms, now_unix_secs, write_remote_approval_state, RemoteApprovalState};
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+use tunnel::{
+    now_unix_ms, now_unix_secs, run_host_tunnel_once, write_remote_approval_state,
+    HostNoiseManager, HostTunnelParams, InboxSnapshotProvider, ReconnectBackoff,
+    RemoteApprovalState, StaticInboxSnapshotProvider, TunnelSessionEnd,
+};
 
 /// Structured NDJSON status report emitted by `wayloded --relay` on startup
 /// or `--once` health probe.
@@ -149,6 +160,29 @@ pub fn run_relay_with_trust_anchor(
         return 0;
     }
 
+    let identity_pub = match trust.pinned_identity_key_ed25519() {
+        Ok(pub_key) => pub_key,
+        Err(err) => {
+            log::error!(target: "wayloded", "refusing --relay startup: {err}");
+            return EXIT_CODE_FREE_OR_DISABLED;
+        }
+    };
+    let host_seed = match trust.host_device_ed25519_seed() {
+        Ok(seed) => seed,
+        Err(err) => {
+            log::error!(target: "wayloded", "refusing --relay startup: {err}");
+            return EXIT_CODE_FREE_OR_DISABLED;
+        }
+    };
+    let host_pub = waylode_protocol::crypto::ed25519_public_from_secret(&host_seed);
+    let host_device_id = format!(
+        "host-{}",
+        host_pub[..8]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -161,8 +195,65 @@ pub fn run_relay_with_trust_anchor(
         }
     };
 
+    let ptyd_handoff = Arc::new(PtydHandoffCoordinator::new());
+    let bridge_state = Arc::new(BridgeState::new_relay(Arc::clone(&ptyd_handoff)));
+    let revocations = Arc::new(Mutex::new(RevocationCache::new(
+        identity_pub,
+        DEFAULT_REVOCATION_STALE_TTL,
+    )));
+    let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new(host_device_id.clone(), 1)));
+    let snapshot_provider = StaticInboxSnapshotProvider::new(Vec::new());
+    let tunnel_params = HostTunnelParams {
+        relay_url: effective.relay_url.clone(),
+        host_device_id,
+        state_dir: config_dir.to_path_buf(),
+        after_epoch: 0,
+        after_seq: 0,
+    };
+
     rt.block_on(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sig_tx = shutdown_tx.clone();
+        let mut sig_rx = shutdown_rx.clone();
+        let sig_handle = tokio::spawn(async move {
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = sig_tx.send(true);
+                    }
+                    _ = crate::bridge::wait_unix_sigterm() => {
+                        let _ = sig_tx.send(true);
+                    }
+                    _ = sig_rx.changed() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {
+                        let _ = sig_tx.send(true);
+                    }
+                    _ = sig_rx.changed() => {}
+                }
+            }
+        });
+
+        let sock_path = crate::bridge::bridge_socket_path(config_dir);
+        let _ = run_relay_supervisor(
+            &sock_path,
+            &tunnel_params,
+            trust,
+            &revocations,
+            &noise_mgr,
+            &snapshot_provider,
+            bridge_state,
+            shutdown_tx,
+            shutdown_rx,
+        )
+        .await;
+
+        sig_handle.abort();
     });
     let _ = write_remote_approval_state(
         config_dir,
@@ -172,4 +263,97 @@ pub fn run_relay_with_trust_anchor(
         },
     );
     0
+}
+
+/// Unified Tokio supervisor running under one runtime for `wayloded --relay`:
+/// 1. Local private `0700` bridge Unix socket server (sharing [`PtydHandoffCoordinator`]).
+/// 2. Background 30-second runner kill-switch & parallel liveness tick loop.
+/// 3. Outbound host relay tunnel loop (`run_host_tunnel_once`) with jittered
+///    [`ReconnectBackoff`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_relay_supervisor(
+    bridge_socket_path: &Path,
+    tunnel_params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    bridge_state: Arc<BridgeState>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    let tick_state = Arc::clone(&bridge_state);
+    let tick_shutdown = shutdown_rx.clone();
+    let tick_handle = tokio::spawn(async move {
+        run_background_tick_loop(tick_state, tick_shutdown).await;
+    });
+
+    #[cfg(unix)]
+    let bridge_handle = {
+        let sock = bridge_socket_path.to_path_buf();
+        let st = Arc::clone(&bridge_state);
+        let tx = shutdown_tx.clone();
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Err(err) = crate::bridge::server::serve_bridge_socket(&sock, st, tx, rx).await {
+                log::warn!(target: "wayloded", "relay local bridge socket exited with error: {err}");
+            }
+        })
+    };
+    #[cfg(not(unix))]
+    let _ = bridge_socket_path;
+
+    let mut backoff = ReconnectBackoff::default();
+    let final_end = loop {
+        if *shutdown_rx.borrow() {
+            break TunnelSessionEnd::Shutdown;
+        }
+        let end = run_host_tunnel_once(
+            tunnel_params,
+            trust,
+            revocations,
+            noise_mgr,
+            snapshot_provider,
+            None,
+            None,
+            shutdown_rx.clone(),
+        )
+        .await;
+
+        match end {
+            TunnelSessionEnd::Shutdown
+            | TunnelSessionEnd::RevokedOrDowngraded(_)
+            | TunnelSessionEnd::KeychainLocked(_)
+            | TunnelSessionEnd::RevocationStale => {
+                let _ = shutdown_tx.send(true);
+                break end;
+            }
+            TunnelSessionEnd::GoingAway(ref reason)
+            | TunnelSessionEnd::TransportError(ref reason) => {
+                let delay = backoff.next_delay();
+                log::warn!(
+                    target: "wayloded",
+                    "host relay tunnel ended ({reason}); reconnecting in {}ms",
+                    delay.as_millis()
+                );
+                let mut wait_shutdown = shutdown_rx.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = wait_shutdown.changed() => {
+                        if *wait_shutdown.borrow() {
+                            break TunnelSessionEnd::Shutdown;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let _ = shutdown_tx.send(true);
+    let _ = tick_handle.await;
+    #[cfg(unix)]
+    {
+        let _ = bridge_handle.await;
+    }
+    final_end
 }

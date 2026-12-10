@@ -98,7 +98,7 @@ pub struct RunnerView {
 }
 
 /// One tracked session on a runner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerSession {
     pub id: String,
     pub runner_id: String,

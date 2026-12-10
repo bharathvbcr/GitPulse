@@ -55,7 +55,13 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
 /// Where remote runners stand on this machine; local state only, never an error.
 #[tauri::command(async)]
 pub async fn cmd_runner_status() -> Result<RunnerStatus, IpcError> {
-    off_thread(|| Ok(RunnerService::global().status())).await
+    off_thread(|| {
+        if let Some(status) = crate::bridge::client::try_runner_status() {
+            return Ok(status);
+        }
+        Ok(RunnerService::global().status())
+    })
+    .await
 }
 
 /// The registered runners.
@@ -260,6 +266,9 @@ pub async fn cmd_runner_sessions(
     repo_path: Option<String>,
 ) -> Result<Vec<RunnerSession>, IpcError> {
     off_thread(move || {
+        if let Some(sessions) = crate::bridge::client::try_runner_sessions(repo_path.as_deref()) {
+            return Ok(sessions);
+        }
         RunnerService::global()
             .sessions(repo_path.as_deref())
             .map_err(CommandError::from)

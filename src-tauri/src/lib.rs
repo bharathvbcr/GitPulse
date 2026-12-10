@@ -19,6 +19,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod bridge;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
@@ -559,6 +560,18 @@ pub fn run() {
                 // its insights and collision answers read, may vouch that a
                 // worktree is unchanged so its status is not read again.
                 watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
+            }
+            // Off the setup path: connect to (or auto-launch) the local
+            // `wayloded` bridge, verify version handshake, and complete
+            // `waylode-ptyd` takeover if `wayloded --relay` is running.
+            if let Err(error) = supervisor::spawn_once(
+                "wayloded-bridge-bootstrap",
+                "wayloded bridge bootstrap",
+                || {
+                    let _ = crate::bridge::client::bootstrap_desktop_bridge();
+                },
+            ) {
+                log::warn!(target: "wayloded", "wayloded bridge bootstrap did not start: {error}");
             }
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two

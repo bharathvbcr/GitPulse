@@ -81,24 +81,29 @@ wayloded — Waylode attribution and remote relay daemon
 
 USAGE:
     wayloded [OPTIONS] <REPO>...
+    wayloded --bridge [--once] [--config-dir <DIR>]
     wayloded --relay [--once] [--config-dir <DIR>]
 
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
+With --bridge, runs the local-only control-plane bridge (private 0700 Unix
+socket, MachineSupervisorRegistry, parallel runner liveness, and 30-second
+kill-switch ticks) strictly offline for relay traffic.
 With --relay, runs the outbound-only paid remote-control sidecar using its own
 single-owner lock (wayloded-relay.lock), reading workspace_registry and
-repository_trust dynamically. On the free tier or when remote_control opt-in is
-disabled, --relay refuses and exits with code 4 before opening any socket or
-network connection.
+repository_trust dynamically alongside the local desktop bridge socket. On the
+free tier or when remote_control opt-in is disabled, --relay refuses and exits
+with code 4 before opening any socket or network connection.
 
 ARGS:
     <REPO>...   Absolute paths to git repositories (at most 32; catch-up mode)
 
 OPTIONS:
     --interval <SECS>   Seconds between cycles (default 300, min 15, max 86400)
-    --once              Run one cycle (or relay preflight check) and exit
+    --once              Run one cycle (or bridge/relay preflight check) and exit
+    --bridge            Run local-only desktop SSH supervisor and IPC bridge (offline for relay)
     --relay             Run in outbound-only remote control relay mode (paid opt-in)
-    --config-dir <DIR>  Absolute config directory override for --relay mode
+    --config-dir <DIR>  Absolute config directory override for --bridge or --relay mode
     --version           Print version and exit
     --help              Print this message
 
@@ -164,10 +169,17 @@ struct RelayCliConfig {
     config_dir: Option<std::path::PathBuf>,
 }
 
+#[derive(Debug, PartialEq)]
+struct BridgeCliConfig {
+    once: bool,
+    config_dir: Option<std::path::PathBuf>,
+}
+
 /// What parsing the command line produced.
 #[derive(Debug, PartialEq)]
 enum Parsed {
     Run(Config),
+    Bridge(BridgeCliConfig),
     Relay(RelayCliConfig),
     Help,
     Version,
@@ -182,6 +194,7 @@ fn parse(argv: &[String]) -> Parsed {
     let mut interval = DEFAULT_INTERVAL;
     let mut interval_set = false;
     let mut once = false;
+    let mut bridge = false;
     let mut relay = false;
     let mut config_dir: Option<std::path::PathBuf> = None;
     let mut i = 0;
@@ -191,6 +204,7 @@ fn parse(argv: &[String]) -> Parsed {
             "--help" | "-h" => return Parsed::Help,
             "--version" | "-V" => return Parsed::Version,
             "--once" => once = true,
+            "--bridge" => bridge = true,
             "--relay" => relay = true,
             "--config-dir" => {
                 let Some(raw) = argv.get(i + 1) else {
@@ -238,6 +252,23 @@ fn parse(argv: &[String]) -> Parsed {
         i += 1;
     }
 
+    if bridge && relay {
+        return Parsed::Error("--bridge and --relay cannot be combined".into());
+    }
+
+    if bridge {
+        if !repos.is_empty() {
+            return Parsed::Error(
+                "--bridge serves local SSH supervision and runner ticks; do not pass <REPO> arguments"
+                    .into(),
+            );
+        }
+        if interval_set {
+            return Parsed::Error("--interval cannot be combined with --bridge".into());
+        }
+        return Parsed::Bridge(BridgeCliConfig { once, config_dir });
+    }
+
     if relay {
         if !repos.is_empty() {
             return Parsed::Error(
@@ -252,7 +283,7 @@ fn parse(argv: &[String]) -> Parsed {
     }
 
     if config_dir.is_some() {
-        return Parsed::Error("--config-dir is only valid with --relay".into());
+        return Parsed::Error("--config-dir is only valid with --bridge or --relay".into());
     }
 
     if repos.is_empty() {
@@ -489,6 +520,23 @@ fn main() {
         Parsed::Error(reason) => {
             log::error!(target: "wayloded", "{reason}; run wayloded --help for usage");
             waylode_lib::procguard::exit(2);
+        }
+        Parsed::Bridge(bridge_cfg) => {
+            let config_dir = match bridge_cfg
+                .config_dir
+                .or_else(waylode_lib::tool_config::default_config_dir)
+            {
+                Some(dir) => dir,
+                None => {
+                    log::error!(
+                        target: "wayloded",
+                        "application config directory unavailable; cannot start --bridge"
+                    );
+                    waylode_lib::procguard::exit(1);
+                }
+            };
+            let code = waylode_lib::bridge::run_local_bridge_mode(&config_dir, bridge_cfg.once);
+            waylode_lib::procguard::exit(code);
         }
         Parsed::Relay(relay_cfg) => {
             let config_dir = match relay_cfg
@@ -1080,5 +1128,33 @@ mod tests {
                 || state_json.contains("keychain_locked"),
             "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
         );
+    }
+
+    #[test]
+    fn bridge_mode_parses_options_and_rejects_conflicting_flags() {
+        assert_eq!(
+            parse(&args(&[
+                "--bridge",
+                "--once",
+                "--config-dir",
+                "/tmp/wl-cfg"
+            ])),
+            Parsed::Bridge(BridgeCliConfig {
+                once: true,
+                config_dir: Some(std::path::PathBuf::from("/tmp/wl-cfg")),
+            })
+        );
+        assert!(matches!(
+            parse(&args(&["--bridge", "--relay"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--bridge", "/tmp/some-repo"])),
+            Parsed::Error(_)
+        ));
+        assert!(matches!(
+            parse(&args(&["--bridge", "--interval", "60"])),
+            Parsed::Error(_)
+        ));
     }
 }

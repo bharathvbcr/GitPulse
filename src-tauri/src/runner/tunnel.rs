@@ -12,7 +12,8 @@ use crate::insights::InsightsSnapshot;
 use crate::ndjson::{read_frame, FrameError};
 use crate::procguard::{self, Registration};
 use crate::runner::error::Code;
-use crate::runner::ssh::{classify_failure, scrubbed_env_names, sh_quote};
+use crate::runner::ssh::{classify_failure, scrubbed_env_names};
+use crate::runner::transport::supervisor::{classify_disconnect, DisconnectCause};
 use crate::runner::transport::via::ViaTransport;
 use crate::runner::transport::{apply_no_window, valid_remote_dir, valid_ssh_destination};
 use crate::supervisor;
@@ -22,8 +23,8 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Default RPC request timeout when callers do not override it.
 pub const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -213,11 +214,70 @@ impl std::fmt::Display for TunnelError {
 
 impl std::error::Error for TunnelError {}
 
+/// Shared stderr tail buffer drained asynchronously from a transport child.
+#[derive(Clone, Default)]
+pub struct StderrTail {
+    inner: Arc<(Mutex<StderrState>, Condvar)>,
+}
+
+#[derive(Default)]
+struct StderrState {
+    text: String,
+    done: bool,
+}
+
+impl StderrTail {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_text(text: impl Into<String>) -> Self {
+        let tail = Self::new();
+        tail.finish(text.into());
+        tail
+    }
+
+    pub fn finish(&self, text: String) {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.text = text;
+        guard.done = true;
+        cv.notify_all();
+    }
+
+    pub fn wait_text(&self, timeout: Duration) -> String {
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.done && !timeout.is_zero() {
+            let deadline = Instant::now() + timeout;
+            while !guard.done {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, wait_res) = cv
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+        }
+        guard.text.clone()
+    }
+}
+
+/// Optional callback invoked when a transport session disconnects, carrying the
+/// classified [`DisconnectCause`] and raw stderr tail.
+pub type DisconnectObserver = Arc<dyn Fn(DisconnectCause, &str) + Send + Sync>;
+
 /// Live duplex stream pair for a single transport session.
 pub struct TransportStream {
     pub writer: Box<dyn Write + Send>,
     pub reader: Box<dyn BufRead + Send>,
     pub close_hook: Option<Box<dyn FnOnce() + Send>>,
+    pub stderr_tail: Option<StderrTail>,
 }
 
 /// Pluggable transport factory so production uses strict SSH while tests can
@@ -319,10 +379,10 @@ impl TunnelTransport for SshTunnelTransport {
                 transient: false,
             });
         };
-        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        let stderr_tail = StderrTail::new();
         if let Some(stderr) = child.stderr.take() {
-            let tail_sink = Arc::clone(&stderr_tail);
-            let _ = supervisor::spawn_one_of_many(
+            let tail_sink = stderr_tail.clone();
+            if supervisor::spawn_one_of_many(
                 "ssh-tunnel-stderr",
                 "ssh tunnel stderr drain",
                 move || {
@@ -330,9 +390,15 @@ impl TunnelTransport for SshTunnelTransport {
                     let mut buf = Vec::new();
                     let _ = stderr.take(16 * 1024).read_to_end(&mut buf);
                     let text = crate::runner::ssh::stderr_tail(&buf);
-                    *tail_sink.lock().unwrap_or_else(PoisonError::into_inner) = text;
+                    tail_sink.finish(text);
                 },
-            );
+            )
+            .is_err()
+            {
+                stderr_tail.finish(String::new());
+            }
+        } else {
+            stderr_tail.finish(String::new());
         }
 
         let child_slot = Arc::new(Mutex::new(Some((child, registration))));
@@ -347,14 +413,11 @@ impl TunnelTransport for SshTunnelTransport {
             }
         });
 
-        // Verify the process didn't fail synchronously (e.g. missing key/host error)
-        // by checking `try_wait` briefly if desired; handshake will also catch immediate EOF.
-        let _ = (stderr_tail, sh_quote);
-
         Ok(TransportStream {
             writer: Box::new(BufWriter::new(stdin)),
             reader: Box::new(BufReader::new(stdout)),
             close_hook: Some(close_hook),
+            stderr_tail: Some(stderr_tail),
         })
     }
 }
@@ -387,6 +450,9 @@ struct ActiveSession {
     pending: PendingMap,
     alive: Arc<AtomicBool>,
     close_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    stderr_tail: Option<StderrTail>,
+    disconnect_observer: Option<DisconnectObserver>,
+    notified: AtomicBool,
 }
 
 impl ActiveSession {
@@ -399,6 +465,35 @@ impl ActiveSession {
         for (_, tx) in waiters {
             let _ = tx.send(Err(error.clone()));
         }
+    }
+
+    fn close_classified(&self, fallback: TunnelError) -> TunnelError {
+        self.alive.store(false, Ordering::Release);
+        if let Some(hook) = lock(&self.close_hook).take() {
+            hook();
+        }
+        let stderr = self
+            .stderr_tail
+            .as_ref()
+            .map(|tail| tail.wait_text(Duration::from_millis(150)))
+            .unwrap_or_default();
+        let trimmed = stderr.trim();
+        let effective = if !trimmed.is_empty() {
+            classify_ssh_disconnect(trimmed)
+        } else {
+            fallback
+        };
+        if !self.notified.swap(true, Ordering::AcqRel) {
+            if let Some(observer) = &self.disconnect_observer {
+                let cause = classify_disconnect(trimmed, None);
+                observer(cause, trimmed);
+            }
+        }
+        let waiters: Vec<_> = lock(&self.pending).drain().collect();
+        for (_, tx) in waiters {
+            let _ = tx.send(Err(effective.clone()));
+        }
+        effective
     }
 }
 
@@ -415,6 +510,7 @@ pub struct RemoteWorkspaceClient {
     transport: Arc<dyn TunnelTransport>,
     request_timeout: Duration,
     reconnect_policy: ReconnectPolicy,
+    disconnect_observer: Option<DisconnectObserver>,
     next_id: AtomicU64,
     shutting_down: AtomicBool,
     session: Mutex<Option<Arc<ActiveSession>>>,
@@ -432,10 +528,19 @@ impl RemoteWorkspaceClient {
     /// Connects over strict OpenSSH using [`RemoteTunnelConfig`] and completes
     /// the `waylode-daemon/v1` handshake.
     pub fn connect_ssh(config: RemoteTunnelConfig) -> Result<Self, TunnelError> {
+        Self::connect_ssh_with_observer(config, None)
+    }
+
+    /// Connects over strict OpenSSH and notifies `observer` whenever a session
+    /// disconnects (passing the classified [`DisconnectCause`] and stderr tail).
+    pub fn connect_ssh_with_observer(
+        config: RemoteTunnelConfig,
+        observer: Option<DisconnectObserver>,
+    ) -> Result<Self, TunnelError> {
         let timeout = config.request_timeout;
         let policy = config.reconnect_policy.clone();
         let transport = Arc::new(SshTunnelTransport::new(config)?);
-        Self::connect_with_transport(transport, timeout, policy)
+        Self::connect_with_transport_and_observer(transport, timeout, policy, observer)
     }
 
     /// Connects using an arbitrary [`TunnelTransport`] (used by tests and custom transports).
@@ -444,10 +549,26 @@ impl RemoteWorkspaceClient {
         request_timeout: Duration,
         reconnect_policy: ReconnectPolicy,
     ) -> Result<Self, TunnelError> {
+        Self::connect_with_transport_and_observer(
+            transport,
+            request_timeout,
+            reconnect_policy,
+            None,
+        )
+    }
+
+    /// Connects using an arbitrary [`TunnelTransport`] and an optional disconnect observer.
+    pub fn connect_with_transport_and_observer(
+        transport: Arc<dyn TunnelTransport>,
+        request_timeout: Duration,
+        reconnect_policy: ReconnectPolicy,
+        disconnect_observer: Option<DisconnectObserver>,
+    ) -> Result<Self, TunnelError> {
         let client = Self {
             transport,
             request_timeout,
             reconnect_policy,
+            disconnect_observer,
             next_id: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
             session: Mutex::new(None),
@@ -478,6 +599,9 @@ impl RemoteWorkspaceClient {
             pending: Arc::clone(&pending),
             alive: Arc::clone(&alive),
             close_hook: Mutex::new(stream.close_hook),
+            stderr_tail: stream.stderr_tail,
+            disconnect_observer: self.disconnect_observer.clone(),
+            notified: AtomicBool::new(false),
         });
 
         let reader_session = Arc::clone(&session);
@@ -514,7 +638,7 @@ impl RemoteWorkspaceClient {
                         }
                     }
                     Ok(None) => {
-                        reader_session.close(TunnelError::Transport {
+                        let _ = reader_session.close_classified(TunnelError::Transport {
                             message: "remote daemon closed stdout".to_string(),
                             transient: true,
                         });
@@ -525,7 +649,7 @@ impl RemoteWorkspaceClient {
                         continue;
                     }
                     Err(FrameError::Io(io_err)) => {
-                        reader_session.close(TunnelError::Transport {
+                        let _ = reader_session.close_classified(TunnelError::Transport {
                             message: format!("remote daemon stdout read error: {io_err}"),
                             transient: true,
                         });
@@ -674,11 +798,10 @@ impl RemoteWorkspaceClient {
         };
         if let Err(err) = write_res {
             lock(&session.pending).remove(&id);
-            let transport_err = TunnelError::Transport {
+            let transport_err = session.close_classified(TunnelError::Transport {
                 message: format!("write failed: {err}"),
                 transient: true,
-            };
-            session.close(transport_err.clone());
+            });
             return Err(transport_err);
         }
 
@@ -993,6 +1116,7 @@ mod tests {
                 writer: Box::new(c2s_w),
                 reader: Box::new(BufReader::new(s2c_r)),
                 close_hook: None,
+                stderr_tail: None,
             })
         }
     }

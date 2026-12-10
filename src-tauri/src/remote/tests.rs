@@ -1891,3 +1891,139 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_relay_supervisor_runs_host_tunnel_and_ptyd_takeover_over_bridge_socket() {
+    use super::run_relay_supervisor;
+    use crate::bridge::client::{BridgeClient, BridgeConnectStatus};
+    use crate::bridge::state::BridgeState;
+    use crate::runner::service::{Deps, RunnerService};
+    use crate::runner::ssh::SshEnv;
+
+    let now = now_secs();
+    let (_id_seed, id_pub, _mob_p256, _mob_x, _cert, cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_seed = [0x55u8; 32];
+    let host_x = [0x77u8; 32];
+    let trust = InMemoryTrustAnchor::unlocked(id_pub, host_seed, host_x);
+
+    // Local mock WebSocket relay server that accepts the host's signed upgrade
+    // and notifies the test once the host tunnel is connected.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (connected_tx, connected_rx) = tokio::sync::oneshot::channel::<()>();
+    let relay_server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = connected_tx.send(());
+        // Hold the connection open until the host closes cleanly on shutdown.
+        while let Some(Ok(_msg)) = ws.next().await {}
+    });
+
+    let dir = tempfile::Builder::new()
+        .prefix("wl-rly-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let sock_path = crate::bridge::bridge_socket_path(dir.path());
+    let handoff = Arc::new(PtydHandoffCoordinator::new());
+    let stub_svc = RunnerService::new(Deps {
+        state_path: Some(dir.path().join("runners.json")),
+        ssh: SshEnv {
+            ssh: std::path::PathBuf::from("/usr/bin/false"),
+            config_file: Some(dir.path().join("ssh_config")),
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| false),
+        clock: Arc::new(|| 1_700_000_000_000),
+        max_bundle_bytes: 1024 * 1024,
+        provisioner: None,
+        tokens: Arc::new(crate::runner::mac_signin::NoTokens),
+    });
+    let bridge_state = Arc::new(BridgeState::with_service(
+        stub_svc,
+        Arc::clone(&handoff),
+        true,
+    ));
+
+    let revocations = Arc::new(Mutex::new(cache));
+    let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new("host-supervisor-test", 1)));
+    let snapshot_provider = StaticInboxSnapshotProvider::new(vec![]);
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-supervisor-test".into(),
+        state_dir: dir.path().to_path_buf(),
+        after_epoch: 0,
+        after_seq: 0,
+    };
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let client_sock = sock_path.clone();
+    let client_handoff = Arc::clone(&handoff);
+    let client_shutdown = shutdown_tx.clone();
+
+    let client_task = tokio::spawn(async move {
+        // Wait for the host tunnel to connect to our mock relay first.
+        tokio::time::timeout(Duration::from_secs(5), connected_rx)
+            .await
+            .expect("host tunnel must connect to mock relay")
+            .unwrap();
+
+        // Wait for the local bridge Unix socket to bind.
+        for _ in 0..50 {
+            if client_sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(client_sock.exists(), "relay bridge socket must be bound");
+
+        // Exercise desktop handshake + TakeoverPtyd over the private Unix socket.
+        let sock = client_sock.clone();
+        let (status, ack) = tokio::task::spawn_blocking(move || {
+            let client = BridgeClient::new(sock);
+            let status = client.handshake();
+            let ack = client.takeover_ptyd(4242).unwrap();
+            (status, ack)
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            matches!(
+                status,
+                BridgeConnectStatus::Connected {
+                    relay_active: true,
+                    ..
+                }
+            ),
+            "expected Connected(relay_active=true), got {status:?}"
+        );
+        assert!(!ack.released_prior_link);
+        assert!(
+            client_handoff.is_desktop_active(),
+            "TakeoverPtyd over bridge socket must mark desktop active in PtydHandoffCoordinator"
+        );
+
+        let _ = client_shutdown.send(true);
+    });
+
+    let end = run_relay_supervisor(
+        &sock_path,
+        &params,
+        &trust,
+        &revocations,
+        &noise_mgr,
+        &snapshot_provider,
+        bridge_state,
+        shutdown_tx,
+        shutdown_rx,
+    )
+    .await;
+
+    client_task.await.unwrap();
+    let _ = relay_server.await;
+    assert_eq!(end, TunnelSessionEnd::Shutdown);
+}
