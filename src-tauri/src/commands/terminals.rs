@@ -214,13 +214,27 @@ pub async fn cmd_terminal_transcript(
     run_id: Option<String>,
 ) -> Result<crate::terminal::TranscriptRead, String> {
     crate::terminal::control_async(&state, "terminal_transcript", move |state| {
-        crate::terminal::session_transcript(
+        let result = crate::terminal::session_transcript(
             state,
             &session_id,
             max_bytes.unwrap_or(crate::terminal::MAX_TRANSCRIPT_TAIL_BYTES),
             redact.unwrap_or(false),
             run_id.as_deref(),
-        )
+        );
+        if let Ok(crate::terminal::TranscriptRead::Found(ref tail)) = result {
+            if tail.settled {
+                if let Ok(sessions) = crate::terminal::list_sessions(state) {
+                    if let Some(listing) = sessions.iter().find(|s| s.id == session_id) {
+                        crate::ledger::transcript_fts::notify_terminal_transcript(
+                            &listing.repo,
+                            &session_id,
+                            tail.clone(),
+                        );
+                    }
+                }
+            }
+        }
+        result
     })
     .await
 }

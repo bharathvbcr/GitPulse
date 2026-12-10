@@ -54,6 +54,7 @@ function sampleTurn(overrides: Partial<TurnCheckpointSummary> = {}): TurnCheckpo
     deletions: 5,
     stats_complete: true,
     omissions: baseOmissions(),
+    touched_files: ["src/auth.rs"],
     ...overrides,
   };
 }
