@@ -95,10 +95,11 @@ fn unix_socket_append_query_permissions_and_redaction() {
     let _env = EnvRestore::set(Some(&sock), None);
 
     // Route writes and reads through ledger::* public APIs in daemon mode.
+    let fake_token = format!("{}_{}", "ghp", "123456789012345678901234567890123456");
     let id1 = ledger::append(sample_draft(
         &repo_str,
         "mcp.tool_call",
-        "token=ghp_123456789012345678901234567890123456",
+        &format!("token={fake_token}"),
     ))
     .unwrap();
     assert_eq!(id1, 1);
@@ -125,7 +126,7 @@ fn unix_socket_append_query_permissions_and_redaction() {
             .object
             .as_deref()
             .unwrap_or("")
-            .contains("ghp_1234567890"),
+            .contains(&fake_token[..14]),
         "secret must be redacted"
     );
     assert_eq!(tailed[1].action, "terminal.command");

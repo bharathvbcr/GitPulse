@@ -6568,10 +6568,8 @@ impl PtyLineBuffer {
                         self.bytes.pop();
                     }
                 }
-                byte if byte >= 0x20 => {
-                    if self.bytes.len() < MAX_CAPTURE_LINE_BYTES {
-                        self.bytes.push(byte);
-                    }
+                byte if byte >= 0x20 && self.bytes.len() < MAX_CAPTURE_LINE_BYTES => {
+                    self.bytes.push(byte);
                 }
                 _ => {}
             }

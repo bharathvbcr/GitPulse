@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use super::{
     canonical_repo, ensure_schema, event_from_row, ids, insert, prepare, redact, write_tx, Draft,
     EventPage, EventQuery, Freshness, LedgerError, LedgerEvent, LedgerStatus, DROPPED_SCOPE,
-    PRUNE_BATCH, STATE_DEGRADED, STATE_READABLE, STATE_RECORDING,
+    PRUNE_BATCH, SCHEMA_VERSION, STATE_DEGRADED, STATE_READABLE, STATE_RECORDING,
 };
 
 /// Environment variable pointing Waylode clients to the audit daemon socket.
@@ -188,33 +188,81 @@ pub fn degraded_status(socket_path: &Path, reason: String) -> LedgerStatus {
     }
 }
 
-/// Computes the deterministic SHA-256 hash for one event row chained from
-/// `prev_hash`.
-#[allow(clippy::too_many_arguments)]
-pub fn compute_row_hash(
-    prev_hash: &str,
-    ulid: &str,
-    ts_utc: &str,
-    repo_path: &str,
-    action: &str,
-    object: Option<&str>,
-    outcome: &str,
-    detail_json: Option<&str>,
-) -> String {
-    let mut hasher = Sha256::new();
-    for part in [
-        prev_hash,
-        ulid,
-        ts_utc,
-        repo_path,
-        action,
-        object.unwrap_or(""),
-        outcome,
-        detail_json.unwrap_or(""),
-    ] {
-        hasher.update(part.as_bytes());
-        hasher.update([0u8]);
+/// All integrity-relevant columns of one `events` row hashed into the
+/// daemon's per-row SHA-256 chain.
+pub struct RowHashFields<'a> {
+    pub ulid: &'a str,
+    pub ts_utc: &'a str,
+    pub schema_version: i64,
+    pub repo_path: &'a str,
+    pub worktree_path: Option<&'a str>,
+    pub actor_kind: &'a str,
+    pub actor_id: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub task_id: Option<&'a str>,
+    pub action: &'a str,
+    pub object: Option<&'a str>,
+    pub argv_json: Option<&'a str>,
+    pub outcome: &'a str,
+    pub verdict_json: Option<&'a str>,
+    pub before_ref: Option<&'a str>,
+    pub after_ref: Option<&'a str>,
+    pub duration_ms: Option<i64>,
+    pub detail_json: Option<&'a str>,
+    pub occurred_at: Option<&'a str>,
+    pub reflog_ordinal: Option<i64>,
+}
+
+fn update_str(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn update_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            update_str(hasher, v);
+        }
+        None => hasher.update([0u8]),
     }
+}
+
+fn update_opt_i64(hasher: &mut Sha256, value: Option<i64>) {
+    match value {
+        Some(v) => {
+            hasher.update([1u8]);
+            hasher.update(v.to_le_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+/// Computes the deterministic SHA-256 hash for one event row chained from
+/// `prev_hash`, covering every integrity-relevant column in `events`.
+pub fn compute_row_hash(prev_hash: &str, fields: &RowHashFields<'_>) -> String {
+    let mut hasher = Sha256::new();
+    update_str(&mut hasher, prev_hash);
+    update_str(&mut hasher, fields.ulid);
+    update_str(&mut hasher, fields.ts_utc);
+    hasher.update(fields.schema_version.to_le_bytes());
+    update_str(&mut hasher, fields.repo_path);
+    update_opt_str(&mut hasher, fields.worktree_path);
+    update_str(&mut hasher, fields.actor_kind);
+    update_opt_str(&mut hasher, fields.actor_id);
+    update_opt_str(&mut hasher, fields.session_id);
+    update_opt_str(&mut hasher, fields.task_id);
+    update_str(&mut hasher, fields.action);
+    update_opt_str(&mut hasher, fields.object);
+    update_opt_str(&mut hasher, fields.argv_json);
+    update_str(&mut hasher, fields.outcome);
+    update_opt_str(&mut hasher, fields.verdict_json);
+    update_opt_str(&mut hasher, fields.before_ref);
+    update_opt_str(&mut hasher, fields.after_ref);
+    update_opt_i64(&mut hasher, fields.duration_ms);
+    update_opt_str(&mut hasher, fields.detail_json);
+    update_opt_str(&mut hasher, fields.occurred_at);
+    update_opt_i64(&mut hasher, fields.reflog_ordinal);
     hex_lower(&hasher.finalize())
 }
 
@@ -317,7 +365,7 @@ pub enum Response {
         id: i64,
     },
     Status {
-        status: LedgerStatus,
+        status: Box<LedgerStatus>,
     },
     ExportCursor {
         cursor: Option<ExportCursor>,
@@ -488,13 +536,28 @@ impl AuditStore {
             let id = insert(&tx, &prepared)?;
             let row_hash = compute_row_hash(
                 &prev_hash,
-                &prepared.ulid,
-                &prepared.ts,
-                &prepared.repo_path,
-                &prepared.action,
-                prepared.object.as_deref(),
-                prepared.outcome,
-                prepared.detail.as_deref(),
+                &RowHashFields {
+                    ulid: &prepared.ulid,
+                    ts_utc: &prepared.ts,
+                    schema_version: SCHEMA_VERSION,
+                    repo_path: &prepared.repo_path,
+                    worktree_path: prepared.worktree_path.as_deref(),
+                    actor_kind: prepared.actor_kind,
+                    actor_id: prepared.actor_id.as_deref(),
+                    session_id: prepared.session_id.as_deref(),
+                    task_id: prepared.task_id.as_deref(),
+                    action: &prepared.action,
+                    object: prepared.object.as_deref(),
+                    argv_json: prepared.argv.as_deref(),
+                    outcome: prepared.outcome,
+                    verdict_json: prepared.verdict.as_deref(),
+                    before_ref: prepared.before_ref.as_deref(),
+                    after_ref: prepared.after_ref.as_deref(),
+                    duration_ms: prepared.duration_ms,
+                    detail_json: prepared.detail.as_deref(),
+                    occurred_at: prepared.occurred_at.as_deref(),
+                    reflog_ordinal: prepared.reflog_ordinal,
+                },
             );
             tx.execute(
                 "INSERT INTO event_hashes (event_id, prev_hash, row_hash) VALUES (?1, ?2, ?3)",
@@ -868,13 +931,28 @@ impl AuditStore {
                     let id = tx.last_insert_rowid();
                     let row_hash = compute_row_hash(
                         &prev_hash,
-                        &ulid,
-                        &ts_utc,
-                        &redacted_repo,
-                        &redacted_action,
-                        redacted_obj.as_deref(),
-                        &outcome,
-                        redacted_detail.as_deref(),
+                        &RowHashFields {
+                            ulid: &ulid,
+                            ts_utc: &ts_utc,
+                            schema_version,
+                            repo_path: &redacted_repo,
+                            worktree_path: redacted_wt.as_deref(),
+                            actor_kind: &actor_kind,
+                            actor_id: redacted_actor.as_deref(),
+                            session_id: redacted_session.as_deref(),
+                            task_id: redacted_task.as_deref(),
+                            action: &redacted_action,
+                            object: redacted_obj.as_deref(),
+                            argv_json: redacted_argv.as_deref(),
+                            outcome: &outcome,
+                            verdict_json: redacted_verdict.as_deref(),
+                            before_ref: redacted_before.as_deref(),
+                            after_ref: redacted_after.as_deref(),
+                            duration_ms,
+                            detail_json: redacted_detail.as_deref(),
+                            occurred_at: occurred_at.as_deref(),
+                            reflog_ordinal,
+                        },
                     );
                     tx.execute(
                         "INSERT INTO event_hashes (event_id, prev_hash, row_hash) VALUES (?1, ?2, ?3)",
@@ -915,45 +993,78 @@ impl AuditStore {
 
             let mut stmt = conn
                 .prepare(
-                    "SELECT e.id, e.ulid, e.ts_utc, e.repo_path, e.action, e.object,
-                            e.outcome, e.detail_json, h.prev_hash, h.row_hash
+                    "SELECT e.id, e.ulid, e.ts_utc, e.schema_version, e.repo_path,
+                            e.worktree_path, e.actor_kind, e.actor_id, e.session_id,
+                            e.task_id, e.action, e.object, e.argv_json, e.outcome,
+                            e.verdict_json, e.before_ref, e.after_ref, e.duration_ms,
+                            e.detail_json, e.occurred_at, e.reflog_ordinal,
+                            h.prev_hash, h.row_hash
                      FROM events e
                      LEFT JOIN event_hashes h ON h.event_id = e.id
                      ORDER BY e.id ASC",
                 )
                 .map_err(failed)?;
+            struct VerifyRow {
+                id: i64,
+                ulid: String,
+                ts_utc: String,
+                schema_version: i64,
+                repo_path: String,
+                worktree_path: Option<String>,
+                actor_kind: String,
+                actor_id: Option<String>,
+                session_id: Option<String>,
+                task_id: Option<String>,
+                action: String,
+                object: Option<String>,
+                argv_json: Option<String>,
+                outcome: String,
+                verdict_json: Option<String>,
+                before_ref: Option<String>,
+                after_ref: Option<String>,
+                duration_ms: Option<i64>,
+                detail_json: Option<String>,
+                occurred_at: Option<String>,
+                reflog_ordinal: Option<i64>,
+                stored_prev: Option<String>,
+                stored_hash: Option<String>,
+            }
             let rows = stmt
                 .query_map([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, Option<String>>(9)?,
-                    ))
+                    Ok(VerifyRow {
+                        id: row.get(0)?,
+                        ulid: row.get(1)?,
+                        ts_utc: row.get(2)?,
+                        schema_version: row.get(3)?,
+                        repo_path: row.get(4)?,
+                        worktree_path: row.get(5)?,
+                        actor_kind: row.get(6)?,
+                        actor_id: row.get(7)?,
+                        session_id: row.get(8)?,
+                        task_id: row.get(9)?,
+                        action: row.get(10)?,
+                        object: row.get(11)?,
+                        argv_json: row.get(12)?,
+                        outcome: row.get(13)?,
+                        verdict_json: row.get(14)?,
+                        before_ref: row.get(15)?,
+                        after_ref: row.get(16)?,
+                        duration_ms: row.get(17)?,
+                        detail_json: row.get(18)?,
+                        occurred_at: row.get(19)?,
+                        reflog_ordinal: row.get(20)?,
+                        stored_prev: row.get(21)?,
+                        stored_hash: row.get(22)?,
+                    })
                 })
                 .map_err(failed)?;
 
             let mut checked = 0usize;
             for item in rows {
-                let (
-                    id,
-                    ulid,
-                    ts_utc,
-                    row_repo,
-                    action,
-                    object,
-                    outcome,
-                    detail_json,
-                    stored_prev,
-                    stored_hash,
-                ) = item.map_err(failed)?;
-                let (Some(stored_prev), Some(stored_hash)) = (stored_prev, stored_hash) else {
+                let row = item.map_err(failed)?;
+                let id = row.id;
+                let (Some(stored_prev), Some(stored_hash)) = (row.stored_prev, row.stored_hash)
+                else {
                     return Ok(ChainVerifyReport {
                         verified: false,
                         checked_rows: checked,
@@ -973,13 +1084,28 @@ impl AuditStore {
                 }
                 let recomputed = compute_row_hash(
                     &stored_prev,
-                    &ulid,
-                    &ts_utc,
-                    &row_repo,
-                    &action,
-                    object.as_deref(),
-                    &outcome,
-                    detail_json.as_deref(),
+                    &RowHashFields {
+                        ulid: &row.ulid,
+                        ts_utc: &row.ts_utc,
+                        schema_version: row.schema_version,
+                        repo_path: &row.repo_path,
+                        worktree_path: row.worktree_path.as_deref(),
+                        actor_kind: &row.actor_kind,
+                        actor_id: row.actor_id.as_deref(),
+                        session_id: row.session_id.as_deref(),
+                        task_id: row.task_id.as_deref(),
+                        action: &row.action,
+                        object: row.object.as_deref(),
+                        argv_json: row.argv_json.as_deref(),
+                        outcome: &row.outcome,
+                        verdict_json: row.verdict_json.as_deref(),
+                        before_ref: row.before_ref.as_deref(),
+                        after_ref: row.after_ref.as_deref(),
+                        duration_ms: row.duration_ms,
+                        detail_json: row.detail_json.as_deref(),
+                        occurred_at: row.occurred_at.as_deref(),
+                        reflog_ordinal: row.reflog_ordinal,
+                    },
                 );
                 if recomputed != stored_hash {
                     return Ok(ChainVerifyReport {
@@ -1065,7 +1191,7 @@ impl AuditStore {
                 repo_path,
                 readonly,
             } => Response::Status {
-                status: self.status(&repo_path, readonly),
+                status: Box::new(self.status(&repo_path, readonly)),
             },
             Request::GetExportCursor {
                 repo_path,
@@ -1818,7 +1944,7 @@ impl AuditClient {
             repo_path: repo_path.to_string(),
             readonly,
         }) {
-            Ok(Response::Status { status }) => status,
+            Ok(Response::Status { status }) => *status,
             Ok(Response::Error { message, .. }) => degraded_status(&self.socket_path, message),
             Ok(other) => degraded_status(
                 &self.socket_path,
@@ -1986,11 +2112,8 @@ mod tests {
         assert_eq!(uid, current_uid());
 
         // Secret redaction inside the daemon prior to persistence.
-        let secret_draft = sample_draft(
-            &repo_str,
-            "mcp.tool_call",
-            "ghp_123456789012345678901234567890123456",
-        );
+        let fake_token = format!("{}_{}", "ghp", "123456789012345678901234567890123456");
+        let secret_draft = sample_draft(&repo_str, "mcp.tool_call", &fake_token);
         let id = client.append(secret_draft, 0).unwrap();
         assert_eq!(id, 1);
 
@@ -2008,7 +2131,7 @@ mod tests {
                 .object
                 .as_deref()
                 .unwrap_or("")
-                .contains("ghp_1234567890"),
+                .contains(&fake_token[..14]),
             "secret must be redacted before persistence"
         );
 
