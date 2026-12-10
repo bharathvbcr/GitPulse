@@ -167,6 +167,20 @@ function makeInvoke(overrides: Partial<Record<string, InvokeFn>> = {}): InvokeFn
       const path = String(args?.repoPath ?? "");
       return { path, name: path.split("/").pop(), is_bare: false } as never;
     }
+    if (cmd === "cmd_resolve_repos_batch") {
+      const paths = (args?.repoPaths as string[] | undefined) ?? [];
+      const results = [];
+      for (const path of paths) {
+        try {
+          const resolved = await invokeFn("cmd_resolve_repo", { repoPath: path });
+          results.push({ path, resolved });
+        } catch (err) {
+          const ipc = err instanceof IpcError ? { kind: err.kind, message: err.message, detail: err.detail } : { kind: "unclassified", message: err instanceof Error ? err.message : String(err) };
+          results.push({ path, error: ipc });
+        }
+      }
+      return results as never;
+    }
     if (cmd === "cmd_list_branches") {
       return snapshotFor(String(args?.repoPath)).branches as never;
     }
@@ -4809,10 +4823,17 @@ describe("repoStore tab grouping", () => {
       }),
     });
     const calls: string[] = [];
-    const invoke: InvokeFn = async (command) => {
+    const invoke: InvokeFn = async (command, args) => {
       calls.push(command);
-      if (command === "cmd_resolve_repo") {
-        throw new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: explicit approval required");
+      if (command === "cmd_resolve_repos_batch") {
+        const paths = (args?.repoPaths as string[] | undefined) ?? [];
+        return paths.map((path) => ({
+          path,
+          error: {
+            kind: "repository_trust_required",
+            message: "REPOSITORY_TRUST_REQUIRED: explicit approval required",
+          },
+        })) as never;
       }
       throw new Error(`unexpected ${command}`);
     };
@@ -4826,12 +4847,81 @@ describe("repoStore tab grouping", () => {
     await store.restoreWorkspace();
     expect(get(promptState)).toBeNull();
     const gitCalls = calls.filter((command) => command !== "cmd_set_recent_menu");
-    expect(gitCalls).toEqual(["cmd_resolve_repo", "cmd_resolve_repo"]);
+    expect(gitCalls).toEqual(["cmd_resolve_repos_batch"]);
     expect(get(store).openTabs.map((tab) => [tab.path, tab.group])).toEqual([
       ["/r/one", "devtools"],
       ["/r/two", "web"],
     ]);
     expect(get(store).collapsedGroups).toEqual(["web"]);
+  });
+
+  it("issues one cmd_resolve_repos_batch call and defers background hydration until deferBackgroundUntil resolves", async () => {
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: JSON.stringify({
+        version: 1,
+        epoch: 1,
+        tabs: [
+          { path: "/r/one", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/r/two", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+          { path: "/r/three", pinned: false, viewTab: "work", searchQuery: "", selectedBranch: null },
+        ],
+        activePath: "/r/two",
+        recents: [],
+        lastClosed: [],
+      }),
+    });
+    const batchCalls: string[][] = [];
+    const singleResolveCalls: string[] = [];
+    const watched: string[] = [];
+    const statusReads: string[] = [];
+    const invoke = makeInvoke({
+      cmd_resolve_repos_batch: async (_cmd, args) => {
+        const paths = (args?.repoPaths as string[]) ?? [];
+        batchCalls.push(paths);
+        return paths.map((path) => ({
+          path,
+          resolved: { path, name: path.split("/").pop() ?? "repo", is_bare: false },
+        })) as never;
+      },
+      cmd_resolve_repo: async (_cmd, args) => {
+        singleResolveCalls.push(String(args?.repoPath ?? ""));
+        throw new Error("should not call cmd_resolve_repo during restoreWorkspace");
+      },
+      cmd_watch_repo: async (_cmd, args) => {
+        const path = String(args?.repoPath ?? "");
+        watched.push(path);
+        return path as never;
+      },
+      cmd_get_status: async (_cmd, args) => {
+        const path = String(args?.repoPath ?? "");
+        statusReads.push(path);
+        return snapshotFor(path).statuses as never;
+      },
+    });
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: makeGraph().api,
+      filter: makeFilter(),
+    });
+    const readyGate = deferred<void>();
+    await store.restoreWorkspace({ deferBackgroundUntil: readyGate.promise });
+
+    // Exactly one batch resolve call, zero per-repo resolve calls.
+    expect(batchCalls).toEqual([["/r/one", "/r/two", "/r/three"]]);
+    expect(singleResolveCalls).toEqual([]);
+    // Only the active tab was watched and hydrated before main-ready.
+    expect(get(store).currentPath).toBe("/r/two");
+    expect(watched).toEqual(["/r/two"]);
+    expect(statusReads).toEqual(["/r/two"]);
+
+    // Once cmd_main_ready settles, admitted background tabs acquire watches and hydrate.
+    readyGate.resolve();
+    await vi.waitFor(() => {
+      expect(new Set(watched)).toEqual(new Set(["/r/one", "/r/two", "/r/three"]));
+      expect(new Set(statusReads)).toEqual(new Set(["/r/one", "/r/two", "/r/three"]));
+    });
   });
 });
 

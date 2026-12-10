@@ -9,6 +9,99 @@ pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcErro
     off_thread(move || crate::engine::resolve_repo_git_safe(&repo_path)).await
 }
 
+/// Per-path result returned by [`cmd_resolve_repos_batch`], preserving input order.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct BatchResolveItem {
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<ResolvedRepo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<IpcError>,
+}
+
+const MAX_BATCH_RESOLVE_WORKERS: usize = 8;
+
+fn resolve_one_for_batch(path: String) -> BatchResolveItem {
+    match crate::ipc_error::run_command_as(Some("cmd_resolve_repos_batch"), || {
+        crate::engine::resolve_repo_git_safe(&path)
+    }) {
+        Ok(resolved) => BatchResolveItem {
+            path,
+            resolved: Some(resolved),
+            error: None,
+        },
+        Err(error) => BatchResolveItem {
+            path,
+            resolved: None,
+            error: Some(error),
+        },
+    }
+}
+
+/// Resolves a list of repository paths in parallel on a bounded worker pool,
+/// returning per-path results in input order without letting a single failure
+/// (including trust refusals) fail the rest of the batch.
+pub fn resolve_repos_batch(repo_paths: Vec<String>) -> Vec<BatchResolveItem> {
+    let len = repo_paths.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    if len == 1 {
+        let path = repo_paths
+            .into_iter()
+            .next()
+            .expect("single-element vector has one item");
+        return vec![resolve_one_for_batch(path)];
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .min(MAX_BATCH_RESOLVE_WORKERS)
+        .min(len);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<BatchResolveItem>>> =
+        (0..len).map(|_| std::sync::Mutex::new(None)).collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= len {
+                    break;
+                }
+                let item = resolve_one_for_batch(repo_paths[idx].clone());
+                *slots[idx]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(item);
+            });
+        }
+    });
+
+    slots
+        .into_iter()
+        .zip(repo_paths)
+        .map(|(slot, path)| {
+            slot.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(|| BatchResolveItem {
+                    path,
+                    resolved: None,
+                    error: Some(IpcError::from("Repository resolution did not complete")),
+                })
+        })
+        .collect()
+}
+
+/// Resolves multiple persisted repository paths in one IPC round trip using a
+/// bounded worker pool, preserving input order and per-repository trust checks.
+#[tauri::command(async)]
+pub async fn cmd_resolve_repos_batch(
+    repo_paths: Vec<String>,
+) -> Result<Vec<BatchResolveItem>, IpcError> {
+    off_thread(move || Ok(resolve_repos_batch(repo_paths))).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_repository_trust(
     repo_path: String,
@@ -109,3 +202,7 @@ pub async fn cmd_unwatch_repo(
     let watcher_state = state.inner().clone();
     off_thread(move || unwatch(&watcher_state, repo_path).map_err(CommandError::from)).await
 }
+
+#[cfg(test)]
+#[path = "repo_tests.rs"]
+mod tests;

@@ -1,4 +1,6 @@
 import { get } from "svelte/store";
+import { mapItems } from "../async/pool";
+import { readIpcError } from "../ipc/invoke";
 import type { createCommitDraftStore } from "../stores/commitDraftStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { harnessStore } from "../stores/harnessStore";
@@ -114,7 +116,13 @@ export interface TabActionsDeps {
   hydration: Pick<
     ReturnType<typeof createHydrationController>,
     "resolvePath" | "resolvedFields" | "snapshotIsFresh" | "hydrate"
-  > & Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus">>;
+  > &
+    Partial<
+      Pick<
+        ReturnType<typeof createHydrationController>,
+        "cancelStatus" | "resolvePathsBatch"
+      >
+    >;
   statusPoller: Pick<
     ReturnType<typeof createStatusPoller>,
     "ensure" | "stop" | "rearm" | "resetDuration"
@@ -169,6 +177,7 @@ export function createTabActions(deps: TabActionsDeps) {
     deps.forgetRepository ?? ((path: string) => harnessStore.forgetRepository(path));
 
   let shortcutLocked = false;
+  let restoreRun = 0;
 
   function familyOfTab(id: string) {
     return familyFromCommonDir(deps.getInternal().sessions[id]?.commonDir, options);
@@ -356,6 +365,9 @@ export function createTabActions(deps: TabActionsDeps) {
       keepEpoch?: boolean;
       skipHydrate?: boolean;
       deferTrust?: boolean;
+      preResolved?:
+        | { ok: true; resolved: ResolvedRepo }
+        | { ok: false; error: unknown };
       restore?: {
         viewTab?: ViewTab;
         viewSections?: Record<string, string>;
@@ -372,7 +384,15 @@ export function createTabActions(deps: TabActionsDeps) {
     let resolved: ResolvedRepo | null = null;
     let deferredTrustMessage: string | null = null;
     try {
-      resolved = await hydration.resolvePath(rawPath);
+      if (extras.preResolved) {
+        if (extras.preResolved.ok) {
+          resolved = extras.preResolved.resolved;
+        } else {
+          throw extras.preResolved.error;
+        }
+      } else {
+        resolved = await hydration.resolvePath(rawPath);
+      }
     } catch (err: unknown) {
       const message = describeError(err, "repo");
       const refused = repositoryTrustRefused(err);
@@ -964,9 +984,18 @@ export function createTabActions(deps: TabActionsDeps) {
       deps.publish();
       deps.flushPersist();
     },
-    restoreWorkspace: async () => {
+    restoreWorkspace: async (restoreOptions?: {
+      /**
+       * When provided (e.g. main-window boot waiting on `cmd_main_ready`),
+       * admitted background tabs wait for this promise to settle before
+       * acquiring watches and hydrating in a bounded background queue.
+       */
+      deferBackgroundUntil?: Promise<unknown>;
+    }) => {
+      const currentRestoreRun = ++restoreRun;
       statusPoller.stop();
       const resumePersist = deps.suspendPersist();
+      const toRead: string[] = [];
       try {
         const persisted = loadPersistedWorkspace(storage, options);
         deps.resetLoadedWorkspace(persisted.epoch ?? 0);
@@ -992,9 +1021,35 @@ export function createTabActions(deps: TabActionsDeps) {
           await activateTab(id, { force: true });
         };
 
+        const batchResolved =
+          ordered.length > 0 && hydration.resolvePathsBatch
+            ? await hydration.resolvePathsBatch(ordered.map((tab) => tab.path))
+            : null;
+        const useBatch =
+          batchResolved !== null && batchResolved.length === ordered.length;
+
         const releasePublish = deps.holdPublish();
         try {
-          for (const tab of ordered) {
+          for (let i = 0; i < ordered.length; i += 1) {
+            const tab = ordered[i];
+            let preResolved:
+              | { ok: true; resolved: ResolvedRepo }
+              | { ok: false; error: unknown }
+              | undefined;
+            if (useBatch) {
+              const item = batchResolved[i];
+              if (item?.resolved) {
+                preResolved = { ok: true, resolved: item.resolved };
+              } else {
+                preResolved = {
+                  ok: false,
+                  error:
+                    readIpcError(item?.error) ??
+                    item?.error ??
+                    new Error("Repository is unavailable"),
+                };
+              }
+            }
             await openRepo(tab.path, {
               allowBroken: true,
               deferTrust: true,
@@ -1004,6 +1059,7 @@ export function createTabActions(deps: TabActionsDeps) {
               pinned: tab.pinned,
               group: tab.group ?? null,
               ...(tab.color ? { color: tab.color } : {}),
+              ...(preResolved ? { preResolved } : {}),
               restore: {
                 viewTab: tab.viewTab,
                 viewSections: tab.viewSections,
@@ -1058,7 +1114,6 @@ export function createTabActions(deps: TabActionsDeps) {
             deps.publish();
           }
         }
-        const toRead: string[] = [];
         const releaseParking = deps.holdPublish();
         try {
           for (const tab of deps.getInternal().workspace.tabs) {
@@ -1083,7 +1138,15 @@ export function createTabActions(deps: TabActionsDeps) {
         } finally {
           releaseParking();
         }
-        for (const id of toRead) {
+        statusPoller.ensure();
+      } finally {
+        resumePersist();
+      }
+
+      const hydrateBackgroundTabs = async () => {
+        if (toRead.length === 0 || restoreRun !== currentRestoreRun) return;
+        await mapItems(toRead, 2, async (id) => {
+          if (restoreRun !== currentRestoreRun) return;
           const session = deps.getInternal().sessions[id];
           if (
             !session ||
@@ -1091,18 +1154,24 @@ export function createTabActions(deps: TabActionsDeps) {
             session.error ||
             session.trustRequired
           ) {
-            continue;
+            return;
           }
           await watchCoordinator.acquireWatch(id, session.path, false);
+          if (restoreRun !== currentRestoreRun) return;
           if (watchCoordinator.hasWatch(id)) {
             await hydration.hydrate(id, session.path, session.generation);
           } else {
             deps.applyToSession(id, session.generation, { isLoading: false });
           }
-        }
-        statusPoller.ensure();
-      } finally {
-        resumePersist();
+        });
+      };
+
+      if (restoreOptions?.deferBackgroundUntil) {
+        void restoreOptions.deferBackgroundUntil
+          .catch(() => {})
+          .then(hydrateBackgroundTabs);
+      } else {
+        await hydrateBackgroundTabs();
       }
     },
     targetForPath: async (

@@ -116,10 +116,15 @@ export const onboardingStore = {
   }),
 };
 
-export async function refreshToolsStatus(): Promise<ToolsStatus | null> {
+export async function refreshToolsStatus(options?: {
+  forceRefresh?: boolean;
+}): Promise<ToolsStatus | null> {
+  const forceRefresh = options?.forceRefresh ?? true;
   try {
-    await refreshToolCapability();
-    const next = await getExternalToolsStatus();
+    if (forceRefresh) {
+      await refreshToolCapability();
+    }
+    const next = await getExternalToolsStatus({ forceRefresh });
     status.set(next);
     loadError.set(null);
     return next;
@@ -133,14 +138,30 @@ let toolsStatusFirstRead: Promise<ToolsStatus | null> | null = null;
 
 /**
  * The tools status for a surface that only needs it to exist: one read for
- * every caller, attempted once. A failed read is not retried from here (its
- * error is in `loadError`); `refreshToolsStatus` is what asks again.
+ * every caller, attempted once. Uses lightweight mode so inline notices do not
+ * invalidate `tool_capability` or spawn `probe_version` subprocesses. A failed
+ * read is not retried from here (its error is in `loadError`);
+ * `refreshToolsStatus` is what asks again.
  */
 export function ensureToolsStatus(): Promise<ToolsStatus | null> {
   const known = get(status);
   if (known) return Promise.resolve(known);
-  toolsStatusFirstRead ??= refreshToolsStatus();
+  toolsStatusFirstRead ??= refreshToolsStatus({ forceRefresh: false });
   return toolsStatusFirstRead;
+}
+
+/**
+ * Cold-start tool check: reads tool config first, skips status checks on
+ * returning launches (onboarding already dismissed or completed), and runs a
+ * lightweight cached status check on first-run launches.
+ */
+export async function initToolsOnLaunch(): Promise<void> {
+  const view = await refreshToolConfig();
+  if (!view) return;
+  if (view.config.onboarding.dismissed || view.config.onboarding.completed_at) {
+    return;
+  }
+  await refreshToolsStatus({ forceRefresh: false });
 }
 
 /** Test seam: forget the once-only first read. */

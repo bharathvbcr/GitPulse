@@ -1,4 +1,5 @@
 import { type PolicyVerdict } from "../stores/harnessStore";
+import { type IpcErrorKind } from "../ipc/invoke";
 import { type BranchInfo, type TagInfo } from "../branches/types";
 import { type FilterState } from "../stores/filterStore";
 import type { InvokeFn } from "../stores/graphStore";
@@ -98,6 +99,20 @@ export interface ResolvedRepo {
    * not read the metadata both leave the tab without a family.
    */
   common_dir?: string | null;
+}
+
+/** Structured per-path error returned inside a `cmd_resolve_repos_batch` item. */
+export interface BatchResolveError {
+  kind: IpcErrorKind;
+  message: string;
+  detail?: unknown;
+}
+
+/** Per-path result returned by `cmd_resolve_repos_batch`, matching input order. */
+export interface BatchResolveItem {
+  path: string;
+  resolved?: ResolvedRepo | null;
+  error?: BatchResolveError | null;
 }
 
 
