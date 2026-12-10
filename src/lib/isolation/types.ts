@@ -4,6 +4,17 @@
 
 export type IsolationPosture = "native" | "contained" | "container";
 
+export type SecurityPreset = "standard_local" | "strict_enterprise" | "legacy_native";
+
+export interface SecurityPresetDescriptor {
+  id: SecurityPreset;
+  name: string;
+  tagline: string;
+  description: string;
+  offline_capable: boolean;
+  policy: IsolationPolicy;
+}
+
 export type FloorTrustLevel = "none" | "local_advisory" | "enterprise_enforced";
 
 export type SandboxOwner =

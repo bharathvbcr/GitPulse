@@ -1005,6 +1005,19 @@
           </div>
           <button
             type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="open-security-posture-drawer"
+            title="Open the Security Posture quickstart drawer"
+            onclick={() => {
+              window.dispatchEvent(new CustomEvent("waylode:open-security-drawer"));
+            }}
+          >
+            <ShieldCheck size={13} class="text-accent" />
+            <span>Security Posture</span>
+          </button>
+          <button
+            type="button"
             class="gp-btn {modifiedOnly ? 'border-accent text-accent' : ''}"
             data-size="sm"
             aria-pressed={modifiedOnly}
@@ -1736,14 +1749,6 @@
                     <AgentDefaultsSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
-                  <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
-                    <IsolationSettingsSection
-                      active={isOpen && activeSection === "agents"}
-                      repoPath={$repoStore.currentPath}
-                    />
-                  </div>
-                </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
@@ -1928,11 +1933,6 @@
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
                   <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
                     <WatchScopeSetting />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
-                  <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
-                    <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
@@ -2125,11 +2125,26 @@
                 </section>
                 </div>
               {:else if entry.id === "permissions"}
-                <PermissionsSettings
-                  active={isOpen && activeSection === "permissions"}
-                  {shown}
-                  filtering={!filter.all}
-                />
+                <div class="flex flex-col gap-4">
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
+                    <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
+                      <IsolationSettingsSection
+                        active={isOpen && activeSection === "permissions"}
+                        repoPath={$repoStore.currentPath}
+                      />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
+                    <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
+                      <TrustedFoldersSetting active={isOpen && activeSection === "permissions"} />
+                    </div>
+                  </section>
+                  <PermissionsSettings
+                    active={isOpen && activeSection === "permissions"}
+                    {shown}
+                    filtering={!filter.all}
+                  />
+                </div>
               {:else if entry.id === "hygiene"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>

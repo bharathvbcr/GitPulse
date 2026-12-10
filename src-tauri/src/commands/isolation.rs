@@ -7,13 +7,17 @@ use crate::isolation::docker_api::OciCliBackend;
 use crate::isolation::egress_proxy::{EgressAuditEntry, EgressAuditLog};
 use crate::isolation::policy::{
     enforce_posture_floor, load_policy, save_policy, ContainerRuntimeKind, EgressMode,
-    EgressPolicy, IsolationPolicy, ResourceLimits,
+    EgressPolicy, IsolationPolicy, ResourceLimits, SecurityPreset, SecurityPresetDescriptor,
+    SignedEnterpriseFloorBundle,
 };
 use crate::isolation::reconcile::{current_boot_id, reconcile_managed_lanes, ReconcileReport};
 use std::collections::HashSet;
 use std::path::Path;
 
-use crate::isolation::effective::load_active_verified_floor;
+use crate::isolation::effective::{
+    load_active_verified_floor, unix_secs_now, ENTERPRISE_FLOOR_FILE, ENTERPRISE_KEY_ID_FILE,
+    ENTERPRISE_PUBKEY_FILE,
+};
 pub use crate::isolation::effective::{
     effective_isolation_policy, effective_isolation_policy_from_dir,
     effective_isolation_policy_with_floor, global_egress_audit_log, EnforcedIsolationPolicy,
@@ -379,6 +383,113 @@ pub async fn cmd_isolation_egress_log(
     limit: Option<usize>,
 ) -> Result<Vec<EgressAuditEntry>, IpcError> {
     off_thread(move || Ok(egress_audit_snapshot(global_egress_audit_log(), limit))).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_isolation_list_presets() -> Result<Vec<SecurityPresetDescriptor>, IpcError> {
+    Ok(SecurityPreset::catalog())
+}
+
+#[tauri::command(async)]
+pub async fn cmd_isolation_apply_preset(
+    preset: SecurityPreset,
+) -> Result<EnforcedIsolationPolicy, IpcError> {
+    off_thread(move || {
+        let config_dir = crate::tool_config::default_config_dir()
+            .ok_or_else(|| CommandError::plain("unable to resolve configuration directory"))?;
+        // Applying a preset routes through the same Rust-owned OS confirmation dialog
+        // whenever switching to `Legacy Native` or widening egress rules.
+        set_isolation_policy_in_dir(
+            &config_dir,
+            preset.to_policy(),
+            &crate::desktop::confirm::native,
+        )
+        .map_err(CommandError::plain)
+    })
+    .await
+}
+
+fn import_org_floor_in_dir(
+    config_dir: &Path,
+    bundle_path: &Path,
+    pubkey_path: &Path,
+    key_id: Option<&str>,
+) -> Result<EnforcedIsolationPolicy, String> {
+    use base64::Engine as _;
+    use ed25519_dalek::VerifyingKey;
+
+    let raw_bundle = std::fs::read_to_string(bundle_path)
+        .map_err(|e| format!("failed to read org floor bundle '{}': {e}", bundle_path.display()))?;
+    let bundle: SignedEnterpriseFloorBundle = serde_json::from_str(&raw_bundle)
+        .map_err(|e| format!("failed to parse org floor bundle: {e}"))?;
+
+    let raw_pubkey = std::fs::read_to_string(pubkey_path)
+        .map_err(|e| format!("failed to read org verifying key '{}': {e}", pubkey_path.display()))?;
+    let (pinned_id, pubkey_b64) = if let Some(explicit) = key_id.map(str::trim).filter(|s| !s.is_empty()) {
+        (Some(explicit.to_owned()), raw_pubkey.trim().to_owned())
+    } else if let Some((id, b64)) = raw_pubkey.trim().split_once(':') {
+        (Some(id.trim().to_owned()), b64.trim().to_owned())
+    } else {
+        (None, raw_pubkey.trim().to_owned())
+    };
+
+    if let Some(expected_id) = &pinned_id {
+        if bundle.key_id.trim() != expected_id {
+            return Err(format!(
+                "org floor bundle key_id '{}' does not match expected key_id '{expected_id}'",
+                bundle.key_id
+            ));
+        }
+    }
+
+    let key_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&pubkey_b64)
+        .map_err(|e| format!("invalid org verifying key base64: {e}"))?;
+    let key_arr: [u8; 32] = key_bytes
+        .try_into()
+        .map_err(|_| "org verifying key must be 32 bytes".to_owned())?;
+    let vk = VerifyingKey::from_bytes(&key_arr)
+        .map_err(|e| format!("invalid Ed25519 org verifying key: {e}"))?;
+
+    bundle.verify(&vk, unix_secs_now())?;
+
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| format!("failed to create config dir: {e}"))?;
+    std::fs::write(config_dir.join(ENTERPRISE_FLOOR_FILE), &raw_bundle)
+        .map_err(|e| format!("failed to persist org floor bundle: {e}"))?;
+    std::fs::write(config_dir.join(ENTERPRISE_PUBKEY_FILE), &pubkey_b64)
+        .map_err(|e| format!("failed to persist org verifying key: {e}"))?;
+    let key_id_file = config_dir.join(ENTERPRISE_KEY_ID_FILE);
+    if let Some(expected_id) = pinned_id {
+        std::fs::write(&key_id_file, expected_id)
+            .map_err(|e| format!("failed to persist org key_id: {e}"))?;
+    } else if key_id_file.exists() {
+        let _ = std::fs::remove_file(&key_id_file);
+    }
+
+    effective_isolation_policy_from_dir(Some(config_dir))
+}
+
+#[tauri::command(async)]
+pub async fn cmd_isolation_import_org_floor(
+    bundle_path: String,
+    pubkey_path: String,
+    key_id: Option<String>,
+) -> Result<EnforcedIsolationPolicy, IpcError> {
+    off_thread(move || {
+        let b = bundle_path.trim();
+        let p = pubkey_path.trim();
+        if b.is_empty() || p.is_empty() {
+            return Err(CommandError::plain(
+                "Both org floor bundle path and verifying key path are required.",
+            ));
+        }
+        let config_dir = crate::tool_config::default_config_dir()
+            .ok_or_else(|| CommandError::plain("unable to resolve configuration directory"))?;
+        import_org_floor_in_dir(&config_dir, Path::new(b), Path::new(p), key_id.as_deref())
+            .map_err(CommandError::plain)
+    })
+    .await
 }
 
 #[cfg(test)]

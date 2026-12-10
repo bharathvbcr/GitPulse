@@ -615,8 +615,12 @@ async function startManaged(
     }
     return { ok: true, run: started };
   } catch (cause) {
-    const error = `${startFailure(`managed ${label}`, explainError(cause))} Start or recover managed run retries this same run.`;
-    noteAttempt(run.id, "failed", error, deps.now());
+    const remediation = cause instanceof WorkbenchError ? cause.remediation : undefined;
+    const isContainerFallback = remediation?.action === "launch_container_terminal";
+    const error = isContainerFallback
+      ? startFailure(`managed ${label}`, explainError(cause))
+      : `${startFailure(`managed ${label}`, explainError(cause))} Start or recover managed run retries this same run.`;
+    noteAttempt(run.id, "failed", error, deps.now(), remediation);
     deps.toast.error(error);
     return { ok: false, run, error };
   }

@@ -33,7 +33,7 @@
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { attemptStartNote, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, stopWatchingAttempt, trustAttemptCheckout } from "../workbench/taskTerminal";
+  import { attemptStartNote, openAttemptCheckout, queuedTerminalNote, resumeTaskConversation, showAttemptTerminal, startPreparedAttempt, stopWatchingAttempt, trustAttemptCheckout } from "../workbench/taskTerminal";
   import { attemptWorktreeOffer, discardAttemptWorktree, mergeAttemptWorktree, mergeTargetLabel, reviewAttemptChanges } from "../workbench/attemptWorktree";
   import { describeCheckout } from "../terminal/checkoutLabel";
   import { asksForReader, attemptStage, checkoutChanges, monitorAttempt, orderMonitored, readPendingRequests, releasedNote, requestsLine, waitingLabel, type MonitorContext, type MonitoredAttempt, type PendingRequests } from "../workbench/taskSessions";
@@ -42,17 +42,22 @@
   import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
   import { formatRelativeTime } from "../format";
   import {
+    WorkbenchError,
     cancelTaskRun,
+    getRepository,
     getTaskRun,
     launchManagedRun,
     listPendingDecisions,
     listLiveTaskRuns,
     listTaskRuns,
+    newID,
+    prepareTaskRun,
     releaseTaskRun,
     stopManagedRun,
     type Repository,
     type Task,
     type TaskRun,
+    type WorkbenchRemediation,
   } from "../workbench/client";
   import {
     PROVIDER_LABELS,
@@ -419,6 +424,40 @@
    * attempt holds it (the button is disabled then, so this says so rather
    * than doing nothing if a press still arrives).
    */
+  let remediations = $state<Record<string, WorkbenchRemediation>>({});
+
+  async function launchContainerTerminalFallback(run: TaskRun, remediation: WorkbenchRemediation) {
+    return act(run, { label: "Launching containerized terminal", mutates: false }, async () => {
+      const repo = await getRepository(run.repository_id);
+      const repoPath = remediation.repo_path || run.cwd;
+      const prepared = await prepareTaskRun({
+        kind: "external_terminal",
+        id: newID(),
+        request_id: newID(),
+        task_id: task.id,
+        source_revision: task.revision,
+        repository_id: repo.id,
+        repository_revision: repo.revision,
+        repo_path: repoPath,
+        provider: run.provider,
+        permission_mode: run.permission_mode,
+        acknowledge_bypass: run.permission_mode === "bypass",
+      });
+      if (disposed) return;
+      admit(prepared);
+      const result = await startPreparedAttempt(prepared);
+      if (disposed) return;
+      if (result.ok) {
+        const next = { ...remediations };
+        delete next[run.id];
+        remediations = next;
+        say(run.id, "note", `Started containerized ${PROVIDER_LABELS[run.provider] ?? run.provider} terminal.`);
+      } else {
+        say(run.id, "error", result.error);
+      }
+    });
+  }
+
   async function act(run: Pick<TaskRun, "id">, how: { label: string; mutates: boolean }, work: () => Promise<void>) {
     if (!canAct(run.id, inflight, mutationHolder, how.mutates)) {
       if (!inflight[run.id]) say(run.id, "note", slotHeldNote(run.id, inflight, mutationHolder) ?? "Another run's action is running.");
@@ -429,6 +468,9 @@
     unsay(run.id);
     try { await work(); }
     catch (cause) {
+      if (!disposed && cause instanceof WorkbenchError && cause.remediation?.action === "launch_container_terminal") {
+        remediations = { ...remediations, [run.id]: cause.remediation };
+      }
       const [verb, object] = ACTION_FAILURES[how.label] ?? ["finish", "the action"];
       say(run.id, "error", failure(verb, object, cause));
     }
@@ -683,6 +725,21 @@
         <button class="gp-btn" data-size="sm" type="button" onclick={() => stopSession(run, session.record)} disabled={!free}>Stop conversation</button>
       {/each}
       {#if run.kind === "managed"}
+        {@const containerFallback = remediations[run.id] ?? ($attemptNotices.get(run.id)?.remediation?.action === "launch_container_terminal" ? $attemptNotices.get(run.id)?.remediation : undefined)}
+        {#if containerFallback}
+          <button
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            type="button"
+            data-testid="launch-container-terminal-fallback"
+            onclick={() => launchContainerTerminalFallback(run, containerFallback)}
+            disabled={!free}
+          >
+            <SquareTerminal size={12} />
+            {containerFallback.label ?? "Launch in containerized terminal"}
+          </button>
+        {/if}
         {#if ["prepared", "starting"].includes(run.state) && !expired}<button class="gp-btn" data-size="sm" type="button" onclick={() => resumeManaged(run)} disabled={!mayMutate}>Start or recover managed run</button>{/if}
         {#if ["starting", "running", "unresolved"].includes(run.state)}<button class="gp-btn" data-size="sm" type="button" onclick={() => stopManaged(run)} disabled={!free}>Stop managed run</button>{/if}
         <button class="gp-btn" data-size="sm" type="button" onclick={() => inspect(run)} disabled={!free}>View output and settings</button>{/if}

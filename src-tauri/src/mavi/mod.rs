@@ -372,7 +372,15 @@ fn start(
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
-    let claude_command_args = if request.backend == MaviBackend::Claude {
+    let isolation_policy = if request.host.is_none() {
+        Some(
+            crate::isolation::effective::effective_isolation_policy()
+                .map_err(CommandError::plain)?,
+        )
+    } else {
+        None
+    };
+    let mut claude_command_args = if request.backend == MaviBackend::Claude {
         Some(claude_args(&request)?)
     } else {
         None
@@ -385,10 +393,23 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let cmd = if let Some(args) = &claude_command_args {
+            let cmd = if let Some(raw_args) = claude_command_args.take() {
+                let args = if let Some(policy) = isolation_policy.as_ref() {
+                    let (isolated, _) = session::apply_contained_isolation_for_claude(
+                        raw_args,
+                        request.mode.trim(),
+                        &root,
+                        policy,
+                    )
+                    .map_err(CommandError::plain)?;
+                    isolated
+                } else {
+                    raw_args
+                };
+                claude_command_args = Some(args.clone());
                 let (program, path) = resolve("claude")?;
                 let mut command = command_for(&program, path);
-                command.args(args).current_dir(&root_text);
+                command.args(&args).current_dir(&root_text);
                 if let Some(owner) = owner_key_for(&request) {
                     command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
                 }
@@ -553,12 +574,21 @@ fn start(
             )?
         }
         MaviBackend::Codex => {
-            let (approval_policy, sandbox_mode) =
+            let (approval_policy, mut sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
             let (program, _) = resolve("codex")?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
             };
+            if let Some(policy) = isolation_policy.as_ref() {
+                session::enforce_isolation_for_codex(
+                    &mode,
+                    &mut sandbox_mode,
+                    Path::new(root),
+                    policy,
+                )
+                .map_err(CommandError::plain)?;
+            }
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
             cfg.program = PathBuf::from(program);
@@ -590,6 +620,10 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
+            if let Some(policy) = isolation_policy.as_ref() {
+                session::enforce_isolation_for_acp(&mut cfg, &mode, Path::new(&cwd), policy)
+                    .map_err(CommandError::plain)?;
+            }
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };

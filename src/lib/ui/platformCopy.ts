@@ -294,11 +294,11 @@ export function repositoryAccessGuidance(os: HostOS): string {
 }
 
 /**
- * Summary for the Privacy & Permissions section in Settings.
+ * Summary for the Security & Permissions section in Settings.
  * Centralized here so platform vocabulary stays inside `platformCopy.ts`.
  */
 export const PRIVACY_PERMISSIONS_SUMMARY =
-  "macOS privacy access, signing identity, trusted repositories, and what Waylode never requests.";
+  "Security presets, runtime isolation, trusted folders, macOS privacy access, signing identity, trusted repositories, and what Waylode never requests.";
 
 /** Advises the reader when macOS App Translocation is active. */
 export function translocationWarningCopy(): string {

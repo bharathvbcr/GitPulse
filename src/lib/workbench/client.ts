@@ -402,8 +402,23 @@ export async function acknowledgeNotification(id: string): Promise<void> {
   if (result.id !== id || result.revision !== current.revision + 1 || result.acknowledged_at === null) return invalid();
 }
 
+export interface WorkbenchRemediation {
+  action: string;
+  posture?: string;
+  run_id?: string;
+  provider?: string;
+  repo_path?: string;
+  label?: string;
+}
+
 export class WorkbenchError extends Error {
-  constructor(readonly code: string, message: string) { super(message); }
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly remediation?: WorkbenchRemediation,
+  ) {
+    super(message);
+  }
 }
 function invalid(): never { throw new WorkbenchError("protocol_error", "Task storage returned an invalid response."); }
 function object(value: unknown): Record<string, unknown> {
@@ -576,11 +591,26 @@ export function explainError(error: unknown): string {
 }
 export function newID(): string { return crypto.randomUUID(); }
 export const WORKBENCH_REQUEST_TIMEOUT_MS = 30_000;
+function parseRemediation(error: unknown): WorkbenchRemediation | undefined {
+  if (typeof error !== "object" || error === null || !("remediation" in error)) return undefined;
+  const raw = (error as { remediation?: unknown }).remediation;
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.action !== "string" || !rec.action) return undefined;
+  return {
+    action: rec.action,
+    ...(typeof rec.posture === "string" ? { posture: rec.posture } : {}),
+    ...(typeof rec.run_id === "string" ? { run_id: rec.run_id } : {}),
+    ...(typeof rec.provider === "string" ? { provider: rec.provider } : {}),
+    ...(typeof rec.repo_path === "string" ? { repo_path: rec.repo_path } : {}),
+    ...(typeof rec.label === "string" ? { label: rec.label } : {}),
+  };
+}
 export async function request(method: WorkbenchMethod | ProposalMethod, input: Record<string, unknown>, options?: IpcOptions): Promise<unknown> {
   try { return decodeJSON(await invoke<unknown>("cmd_workbench_request", { method, input: JSON.stringify(input) }, options)); }
   catch (error) {
     const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string" ? error.code : "transport_error";
-    throw new WorkbenchError(code, explainError(error));
+    throw new WorkbenchError(code, explainError(error), parseRemediation(error));
   }
 }
 function decodeJSON(value: unknown): unknown {

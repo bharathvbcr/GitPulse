@@ -194,15 +194,74 @@ fn attribute(state: &WorkbenchState, error: WorkbenchError) -> WorkbenchError {
     if !unknown {
         return error;
     }
-    WorkbenchError::new(
-        &error.code,
-        format!(
+    let error = WorkbenchError {
+        code: error.code,
+        message: format!(
             "{} This Manvi build does not report which managed adapters it has, so Waylode \
              could not check the provider before launching; the wording above may describe a \
              different provider than the one you chose. Updating Manvi is the usual fix.",
             error.message
         ),
-    )
+        remediation: error.remediation,
+    };
+    error
+}
+
+/// Validates and enforces the active runtime isolation posture for a managed Manvi run:
+/// - `Native`: allowed without additional sandbox constraints.
+/// - `Contained`: validates provider-first containment via
+///   [`crate::isolation::provider_sandbox::resolve_contained_strategy`] (refusing `bypass`
+///   permission mode and unsupported host/provider combinations fail-closed).
+/// - `Container`: fails closed with structured remediation metadata offering a one-click
+///   containerized terminal launch fallback.
+pub(crate) fn enforce_managed_run_isolation(
+    item: &Value,
+    run_id: &str,
+    policy: &crate::isolation::policy::IsolationPolicy,
+) -> Result<(), WorkbenchError> {
+    use crate::isolation::policy::IsolationPosture;
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, resolve_contained_strategy,
+    };
+
+    let provider = item["provider"].as_str().unwrap_or("unknown");
+    let permission_mode = item["permission_mode"].as_str();
+    let cwd = item["cwd"].as_str().unwrap_or_default();
+
+    match policy.posture {
+        IsolationPosture::Native => Ok(()),
+        IsolationPosture::Contained => {
+            let repo_root = std::path::Path::new(cwd);
+            let git_common_dir = item["git_common_dir"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| detect_git_common_dir_best_effort(repo_root));
+            let home_dir = super::terminal_command::home_dir_best_effort();
+            resolve_contained_strategy(
+                Some(provider),
+                permission_mode,
+                repo_root,
+                git_common_dir.as_deref(),
+                policy,
+                home_dir.as_deref(),
+            )
+            .map(|_| ())
+            .map_err(|reason| WorkbenchError::new("isolation_unsupported", reason))
+        }
+        IsolationPosture::Container => Err(WorkbenchError::with_remediation(
+            "isolation_unsupported",
+            "Managed Manvi runs do not execute inside a Container yet. Launch this task in a containerized terminal adapter instead, or switch runtime isolation to Standard Local (Contained).",
+            json!({
+                "action": "launch_container_terminal",
+                "posture": policy.posture.as_str(),
+                "run_id": run_id,
+                "provider": provider,
+                "repo_path": cwd,
+                "label": "Launch in containerized terminal",
+            }),
+        )),
+    }
 }
 
 fn launch_with(
@@ -224,19 +283,8 @@ fn launch_with(
         crate::isolation::effective::effective_isolation_policy().map_err(|msg| {
             release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
         })?;
-    if isolation_policy.posture != crate::isolation::policy::IsolationPosture::Native {
-        return Err(release_unclaimed(
-            state,
-            &id,
-            WorkbenchError::new(
-                "isolation_unsupported",
-                format!(
-                    "Managed Manvi runs execute in host-native posture and do not enforce '{}' runtime isolation; switch the attempt to a terminal adapter or set runtime isolation posture to Native.",
-                    isolation_policy.posture.as_str()
-                ),
-            ),
-        ));
-    }
+    enforce_managed_run_isolation(&row["item"], &id, &isolation_policy)
+        .map_err(|error| release_unclaimed(state, &id, error))?;
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
@@ -2071,5 +2119,45 @@ rl.on("line", (line) => {
         if let Err(panic) = outcome {
             std::panic::resume_unwind(panic);
         }
+    }
+
+    #[test]
+    fn managed_run_isolation_allows_contained_and_refuses_bypass_and_container_with_remediation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+
+        let item = json!({
+            "provider": "codex",
+            "permission_mode": "edit",
+            "cwd": root.to_string_lossy(),
+        });
+
+        let contained = crate::isolation::policy::IsolationPolicy::standard_local();
+        assert!(
+            enforce_managed_run_isolation(&item, "run-1", &contained).is_ok(),
+            "Contained posture should admit non-bypass managed Manvi runs"
+        );
+
+        let bypass_item = json!({
+            "provider": "codex",
+            "permission_mode": "bypass",
+            "cwd": root.to_string_lossy(),
+        });
+        let bypass_err = enforce_managed_run_isolation(&bypass_item, "run-2", &contained)
+            .expect_err("Contained posture must refuse bypass permission mode");
+        assert_eq!(bypass_err.code, "isolation_unsupported");
+
+        let container = crate::isolation::policy::IsolationPolicy::strict_enterprise();
+        let container_err = enforce_managed_run_isolation(&item, "run-3", &container)
+            .expect_err("Container posture must fail closed with remediation metadata");
+        assert_eq!(container_err.code, "isolation_unsupported");
+        let remediation = container_err
+            .remediation
+            .expect("Container posture error must include remediation metadata");
+        assert_eq!(remediation["action"], "launch_container_terminal");
+        assert_eq!(remediation["run_id"], "run-3");
+        assert_eq!(remediation["provider"], "codex");
+        assert_eq!(remediation["posture"], "container");
     }
 }

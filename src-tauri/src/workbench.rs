@@ -104,6 +104,8 @@ pub(crate) fn is_record_id(id: &str) -> bool {
 pub struct WorkbenchError {
     pub code: String,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remediation: Option<Value>,
 }
 
 impl WorkbenchError {
@@ -111,6 +113,19 @@ impl WorkbenchError {
         Self {
             code: code.into(),
             message: message.into(),
+            remediation: None,
+        }
+    }
+
+    pub(crate) fn with_remediation(
+        code: &str,
+        message: impl Into<String>,
+        remediation: Value,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            remediation: Some(remediation),
         }
     }
 }

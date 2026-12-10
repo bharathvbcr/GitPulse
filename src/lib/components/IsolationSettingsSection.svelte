@@ -1,9 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { AlertTriangle, RefreshCw, Shield, ShieldAlert, ShieldCheck } from "@lucide/svelte";
+  import { AlertTriangle, Check, KeyRound, RefreshCw, Shield, ShieldAlert, ShieldCheck } from "@lucide/svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import {
+    applySecurityPreset,
     auditDevcontainer,
+    detectSecurityPreset,
+    importOrgFloorBundle,
     isolationStore,
     loadEgressAuditLog,
     loadIsolationState,
@@ -16,6 +19,7 @@
     ContainerRuntimeKind,
     EgressMode,
     IsolationPosture,
+    SecurityPreset,
   } from "../isolation/types";
 
   let {
@@ -29,8 +33,12 @@
   let loaded = false;
   let lastAuditedRepo: string | null = null;
   let showAuditLog = $state(false);
+  let showOrgImport = $state(false);
+  let orgBundleText = $state("");
+  let orgImportSuccess = $state<string | null>(null);
 
   const view = $derived($isolationStore);
+  const activePreset = $derived(detectSecurityPreset(view.policy));
 
   const POSTURE_OPTIONS: readonly {
     value: IsolationPosture;
@@ -137,14 +145,33 @@
       await loadEgressAuditLog(25);
     }
   }
+
+  async function selectPreset(preset: SecurityPreset) {
+    orgImportSuccess = null;
+    await applySecurityPreset(preset);
+  }
+
+  async function submitOrgBundle() {
+    const trimmed = orgBundleText.trim();
+    if (!trimmed) return;
+    orgImportSuccess = null;
+    const res = await importOrgFloorBundle(trimmed);
+    if (res) {
+      orgImportSuccess = res.org_id
+        ? `Verified and applied Enterprise floor bundle (${res.org_id}).`
+        : "Verified and applied Enterprise floor bundle.";
+      orgBundleText = "";
+      showOrgImport = false;
+    }
+  }
 </script>
 
 <div class="flex flex-col gap-3">
   <div class="flex items-start justify-between gap-2">
     <div>
-      <h3 class="gp-label mb-1">Runtime isolation level</h3>
+      <h3 class="gp-label mb-1">Security presets &amp; runtime isolation</h3>
       <p class="text-textMuted text-micro leading-snug">
-        Controls how new agent and terminal sessions are sandboxed on this host. Provider sandboxes are never double-wrapped.
+        Pick a curated security posture or fine-tune runtime isolation below. Provider sandboxes are never double-wrapped.
       </p>
     </div>
     {#if view.floor && view.trustLevel === "enterprise_enforced"}
@@ -169,6 +196,34 @@
         Local floor (advisory): {view.floor.min_posture}
       </span>
     {/if}
+  </div>
+
+  <!-- Curated Security Presets -->
+  <div class="grid grid-cols-1 sm:grid-cols-3 gap-2" role="group" aria-label="Security presets" data-testid="security-preset-cards">
+    {#each view.presets as preset (preset.id)}
+      {@const selected = activePreset === preset.id}
+      <button
+        type="button"
+        disabled={view.saving}
+        onclick={() => void selectPreset(preset.id)}
+        data-testid={`security-preset-${preset.id}`}
+        aria-pressed={selected}
+        class="text-left rounded-xl border p-2.5 transition-colors flex flex-col gap-1 {selected
+          ? 'border-accent bg-accent/10'
+          : 'border-edge bg-surfaceHover/35 hover:border-textMuted/40'}"
+      >
+        <div class="flex items-center justify-between gap-1.5">
+          <span class="text-xs font-semibold text-textPrimary">{preset.name}</span>
+          {#if selected}
+            <span class="inline-flex items-center gap-0.5 text-meta font-medium text-accent">
+              <Check size={11} />
+              Active
+            </span>
+          {/if}
+        </div>
+        <span class="text-meta text-textMuted leading-snug">{preset.tagline}</span>
+      </button>
+    {/each}
   </div>
 
   {#if view.error}
@@ -364,4 +419,68 @@
       {/if}
     </div>
   {/if}
+
+  <!-- Optional Org Signer Bundle Import -->
+  <div class="pt-2 border-t border-edge/60 flex flex-col gap-2">
+    <div class="flex items-center justify-between gap-2">
+      <div class="flex items-center gap-1.5 text-micro text-textMuted">
+        <KeyRound size={12} class="shrink-0" />
+        <span>Organization enterprise floor bundle (optional, verified offline via Ed25519)</span>
+      </div>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="toggle-org-floor-import"
+        onclick={() => {
+          showOrgImport = !showOrgImport;
+          orgImportSuccess = null;
+        }}
+      >
+        {showOrgImport ? "Hide import" : "Import org signer bundle…"}
+      </button>
+    </div>
+
+    {#if orgImportSuccess}
+      <p class="text-micro text-success" role="status" data-testid="org-floor-import-success">
+        {orgImportSuccess}
+      </p>
+    {/if}
+
+    {#if showOrgImport}
+      <div class="flex flex-col gap-2" data-testid="org-floor-import-panel">
+        <textarea
+          rows="4"
+          class="gp-field gp-field-multi font-mono text-meta"
+          placeholder="Paste signed SignedEnterpriseFloorBundle JSON…"
+          bind:value={orgBundleText}
+          aria-label="Signed enterprise floor bundle JSON"
+        ></textarea>
+        <div class="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            onclick={() => {
+              showOrgImport = false;
+              orgBundleText = "";
+            }}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={view.saving || !orgBundleText.trim()}
+            onclick={() => void submitOrgBundle()}
+            data-testid="submit-org-floor-import"
+          >
+            Verify &amp; import bundle
+          </button>
+        </div>
+      </div>
+    {/if}
+  </div>
 </div>

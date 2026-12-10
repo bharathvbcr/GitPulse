@@ -166,6 +166,7 @@
   const loadRebaseModal = () => import("./lib/components/RebaseModal.svelte");
   const loadCloneModal = () => import("./lib/components/CloneModal.svelte");
   const loadSettingsModal = () => import("./lib/components/SettingsModal.svelte");
+  const loadSecurityPostureDrawer = () => import("./lib/components/SecurityPostureDrawer.svelte");
   const loadShortcutsModal = () => import("./lib/components/ShortcutsModal.svelte");
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
@@ -248,6 +249,7 @@
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
+  let isSecurityDrawerOpen = $state(false);
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
@@ -268,6 +270,7 @@
   let rebaseMounted = $state(false);
   let cloneMounted = $state(false);
   let settingsMounted = $state(false);
+  let securityDrawerMounted = $state(false);
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
@@ -299,10 +302,23 @@
     if (isRebaseModalOpen) rebaseMounted = true;
     if (isCloneModalOpen) cloneMounted = true;
     if (isSettingsModalOpen) settingsMounted = true;
+    if (isSecurityDrawerOpen) securityDrawerMounted = true;
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
+  });
+  // Auto-open the first-run Security Posture quickstart drawer once on first
+  // repository open when the user has not yet seen or dismissed it.
+  $effect(() => {
+    if (
+      !isPopoutMode &&
+      $repoStore.currentPath &&
+      !$interfaceStore.securityPosturePrompted &&
+      !isSecurityDrawerOpen
+    ) {
+      isSecurityDrawerOpen = true;
+    }
   });
   let dropActive = $state(false);
   const macos = isMacOS();
@@ -841,6 +857,11 @@
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
     track(() => window.removeEventListener("waylode:open-settings", openSettingsWithSection));
+    const openSecurityDrawer = () => {
+      isSecurityDrawerOpen = true;
+    };
+    window.addEventListener("waylode:open-security-drawer", openSecurityDrawer);
+    track(() => window.removeEventListener("waylode:open-security-drawer", openSecurityDrawer));
     window.addEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog);
     track(() => window.removeEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog));
     // The view bar's search runs the palette inline, outside this component:
@@ -2136,6 +2157,18 @@
     {/if}
     {#if settingsMounted}
       <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
+    {/if}
+    {#if securityDrawerMounted}
+      <LazyMount
+        load={loadSecurityPostureDrawer}
+        name="Security posture quickstart"
+        props={{
+          isOpen: isSecurityDrawerOpen,
+          repoPath: $repoStore.currentPath,
+          onClose: () => (isSecurityDrawerOpen = false),
+          onOpenFullSettings: () => void openSettingsSection("permissions"),
+        }}
+      />
     {/if}
     {#if shortcutsMounted}
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />

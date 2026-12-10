@@ -14,9 +14,68 @@ import type {
   IsolationPolicy,
   IsolationPosture,
   ReconcileReport,
+  SecurityPreset,
+  SecurityPresetDescriptor,
 } from "../isolation/types";
 
-export const DEFAULT_ISOLATION_POLICY: IsolationPolicy = {
+export const DEFAULT_AGENT_ALLOWED_DOMAINS: readonly string[] = [
+  "api.anthropic.com",
+  "api.openai.com",
+  "api.x.ai",
+  "generativelanguage.googleapis.com",
+  "github.com",
+  "api.github.com",
+  "registry.npmjs.org",
+  "crates.io",
+  "index.crates.io",
+  "static.crates.io",
+  "pypi.org",
+  "files.pythonhosted.org",
+];
+
+const DEFAULT_LIMITS = {
+  memory_mib: 4096,
+  cpus: 4,
+  pids_limit: 512,
+};
+
+export const STANDARD_LOCAL_POLICY: IsolationPolicy = {
+  posture: "contained",
+  runtime: "auto",
+  egress: {
+    mode: "allowlist",
+    allowed_domains: [...DEFAULT_AGENT_ALLOWED_DOMAINS],
+    deny_raw_ips: true,
+    inject_credential_origins: [],
+    credential_bindings: [],
+  },
+  limits: { ...DEFAULT_LIMITS },
+  deny_read: [],
+  deny_write: [],
+  writable_roots: [],
+  allow_devcontainer: false,
+  break_glass_devcontainer: false,
+};
+
+export const STRICT_ENTERPRISE_POLICY: IsolationPolicy = {
+  posture: "container",
+  runtime: "auto",
+  egress: {
+    mode: "allowlist",
+    allowed_domains: [...DEFAULT_AGENT_ALLOWED_DOMAINS],
+    deny_raw_ips: true,
+    inject_credential_origins: [],
+    credential_bindings: [],
+  },
+  limits: { ...DEFAULT_LIMITS },
+  deny_read: [],
+  deny_write: [],
+  writable_roots: [],
+  allow_devcontainer: false,
+  break_glass_devcontainer: false,
+};
+
+export const LEGACY_NATIVE_POLICY: IsolationPolicy = {
   posture: "native",
   runtime: "auto",
   egress: {
@@ -26,11 +85,7 @@ export const DEFAULT_ISOLATION_POLICY: IsolationPolicy = {
     inject_credential_origins: [],
     credential_bindings: [],
   },
-  limits: {
-    memory_mib: 4096,
-    cpus: 4,
-    pids_limit: 512,
-  },
+  limits: { ...DEFAULT_LIMITS },
   deny_read: [],
   deny_write: [],
   writable_roots: [],
@@ -38,9 +93,64 @@ export const DEFAULT_ISOLATION_POLICY: IsolationPolicy = {
   break_glass_devcontainer: false,
 };
 
+/** Safe default for new workspaces (`Standard Local`). Saved policies on disk are never overwritten on upgrade. */
+export const DEFAULT_ISOLATION_POLICY: IsolationPolicy = STANDARD_LOCAL_POLICY;
+
+export const SECURITY_PRESETS: readonly SecurityPresetDescriptor[] = [
+  {
+    id: "standard_local",
+    name: "Standard Local",
+    tagline: "Recommended · Contained sandbox + default allowlist",
+    description:
+      "Runs agents inside provider-first sandboxes or Waylode OS sandboxes (Seatbelt/bwrap) with the standard model & package registry egress allowlist. Works offline with zero sign-in.",
+    offline_capable: true,
+    policy: STANDARD_LOCAL_POLICY,
+  },
+  {
+    id: "strict_enterprise",
+    name: "Strict Enterprise",
+    tagline: "Container isolation + allowlist · Org floor ready",
+    description:
+      "Requires ephemeral OCI container or Apple microVM isolation with egress allowlisting and optional signed Enterprise floor enforcement. Managed runs fail closed with a containerized terminal fallback.",
+    offline_capable: true,
+    policy: STRICT_ENTERPRISE_POLICY,
+  },
+  {
+    id: "legacy_native",
+    name: "Legacy Native",
+    tagline: "Direct host execution · Open network",
+    description:
+      "Runs agents directly on the host with Waylode repository trust, command, and hook gates only. Switching down to Legacy Native requires an OS confirmation dialog.",
+    offline_capable: true,
+    policy: LEGACY_NATIVE_POLICY,
+  },
+];
+
+export function detectSecurityPreset(policy: IsolationPolicy): SecurityPreset | null {
+  if (policy.posture === "contained" && policy.egress.mode === "allowlist") {
+    return "standard_local";
+  }
+  if (
+    policy.posture === "container" &&
+    (policy.egress.mode === "allowlist" || policy.egress.mode === "deny_all")
+  ) {
+    return "strict_enterprise";
+  }
+  if (policy.posture === "native" && policy.egress.mode === "open") {
+    return "legacy_native";
+  }
+  return null;
+}
+
+export function presetPolicyFor(preset: SecurityPreset): IsolationPolicy {
+  const found = SECURITY_PRESETS.find((p) => p.id === preset);
+  return found ? structuredClone(found.policy) : structuredClone(STANDARD_LOCAL_POLICY);
+}
+
 export interface IsolationStoreState {
   savedPolicy: IsolationPolicy;
   policy: IsolationPolicy;
+  presets: readonly SecurityPresetDescriptor[];
   floor: EnterprisePostureFloor | null;
   trustLevel: FloorTrustLevel;
   orgId: string | null;
@@ -59,6 +169,7 @@ export interface IsolationStoreState {
 const INITIAL_STATE: IsolationStoreState = {
   savedPolicy: DEFAULT_ISOLATION_POLICY,
   policy: DEFAULT_ISOLATION_POLICY,
+  presets: SECURITY_PRESETS,
   floor: null,
   trustLevel: "none",
   orgId: null,
@@ -89,17 +200,21 @@ export async function loadIsolationState(repoPath?: string | null): Promise<void
   if (!isTauri()) return;
   store.update((s) => ({ ...s, loading: true, error: null }));
   try {
-    const [effectiveOnly, enforced, backends] = await Promise.all([
+    const [effectiveOnly, enforced, backends, presets] = await Promise.all([
       invoke<IsolationPolicy>("cmd_isolation_get_policy"),
       invoke<EnforcedIsolationPolicy>("cmd_isolation_enforce_floor", {
         requested: null,
       }),
       invoke<BackendProbe[]>("cmd_isolation_probe_backends"),
+      invoke<SecurityPresetDescriptor[]>("cmd_isolation_list_presets").catch(
+        () => SECURITY_PRESETS,
+      ),
     ]);
     store.update((s) => ({
       ...s,
       savedPolicy: enforced.saved_policy ?? effectiveOnly,
       policy: enforced.policy ?? effectiveOnly,
+      presets: presets.length > 0 ? presets : SECURITY_PRESETS,
       floor: enforced.floor ?? null,
       trustLevel: enforced.trust_level ?? "none",
       orgId: enforced.org_id ?? null,
@@ -116,6 +231,85 @@ export async function loadIsolationState(repoPath?: string | null): Promise<void
       loading: false,
       error: err instanceof Error ? err.message : String(err),
     }));
+  }
+}
+
+/**
+ * Applies a curated security preset (`standard_local`, `strict_enterprise`,
+ * or `legacy_native`). Downgrading to `legacy_native` or widening egress
+ * routes through the Rust-owned OS confirmation dialog.
+ */
+export async function applySecurityPreset(
+  preset: SecurityPreset,
+): Promise<EnforcedIsolationPolicy | null> {
+  if (!isTauri()) {
+    const next = presetPolicyFor(preset);
+    store.update((s) => ({ ...s, savedPolicy: next, policy: next, error: null }));
+    return null;
+  }
+  store.update((s) => ({ ...s, saving: true, error: null }));
+  try {
+    const result = await invoke<EnforcedIsolationPolicy>("cmd_isolation_apply_preset", {
+      preset,
+    });
+    store.update((s) => ({
+      ...s,
+      savedPolicy: result.saved_policy,
+      policy: result.policy,
+      floor: result.floor ?? null,
+      trustLevel: result.trust_level ?? "none",
+      orgId: result.org_id ?? null,
+      violations: result.violations ?? [],
+      saving: false,
+    }));
+    return result;
+  } catch (err) {
+    store.update((s) => ({
+      ...s,
+      saving: false,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
+  }
+}
+
+/**
+ * Imports and verifies a signed organization enterprise floor bundle JSON.
+ * Verification happens in Rust via `ed25519_dalek` before persisting.
+ */
+export async function importOrgFloorBundle(
+  bundleJson: string,
+): Promise<EnforcedIsolationPolicy | null> {
+  if (!isTauri()) {
+    store.update((s) => ({
+      ...s,
+      error: "Org floor bundle import requires the Waylode desktop runtime.",
+    }));
+    return null;
+  }
+  store.update((s) => ({ ...s, saving: true, error: null }));
+  try {
+    const result = await invoke<EnforcedIsolationPolicy>("cmd_isolation_import_org_floor", {
+      bundleJson,
+    });
+    store.update((s) => ({
+      ...s,
+      savedPolicy: result.saved_policy,
+      policy: result.policy,
+      floor: result.floor ?? null,
+      trustLevel: result.trust_level ?? "none",
+      orgId: result.org_id ?? null,
+      violations: result.violations ?? [],
+      saving: false,
+    }));
+    return result;
+  } catch (err) {
+    store.update((s) => ({
+      ...s,
+      saving: false,
+      error: err instanceof Error ? err.message : String(err),
+    }));
+    return null;
   }
 }
 

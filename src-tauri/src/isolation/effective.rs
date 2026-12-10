@@ -57,6 +57,56 @@ pub(crate) fn unix_secs_now() -> i64 {
         .unwrap_or(0)
 }
 
+/// Resolves the Windows managed enterprise floor directory (`%ProgramData%\Waylode\managed`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_managed_enterprise_dir(program_data: Option<&std::ffi::OsStr>) -> PathBuf {
+    let base = program_data
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("Waylode").join("managed")
+}
+
+/// Bitmask of NTFS file/directory access rights that allow writing, mutating, deleting,
+/// or taking ownership / changing ACLs on a managed policy file or directory.
+#[cfg(any(windows, test))]
+pub(crate) const WINDOWS_WRITE_OR_MUTATE_MASK: u32 =
+    0x0000_0002 // FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x0000_0010 // FILE_WRITE_EA
+    | 0x0000_0040 // FILE_DELETE_CHILD
+    | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+
+/// Pure policy check for Windows NTFS ownership and DACL entries so the decision
+/// logic is unit-tested on every host OS.
+///
+/// Requires:
+/// - `owner_is_admin`: owner SID is `BUILTIN\Administrators` or `NT AUTHORITY\SYSTEM`.
+/// - `dacl_present`: a non-NULL DACL exists (NULL DACL grants Everyone full control).
+/// - `allow_aces`: every `(trustee_is_admin, access_mask)` `ACCESS_ALLOWED_ACE` granting
+///   any bit in [`WINDOWS_WRITE_OR_MUTATE_MASK`] must belong to an admin/system SID.
+#[cfg(any(windows, test))]
+pub(crate) fn evaluate_windows_dacl_policy(
+    owner_is_admin: bool,
+    dacl_present: bool,
+    allow_aces: &[(bool, u32)],
+) -> bool {
+    if !owner_is_admin || !dacl_present {
+        return false;
+    }
+    for &(trustee_is_admin, mask) in allow_aces {
+        if !trustee_is_admin && (mask & WINDOWS_WRITE_OR_MUTATE_MASK) != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) fn managed_enterprise_dirs() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
@@ -68,7 +118,12 @@ pub(crate) fn managed_enterprise_dirs() -> Vec<PathBuf> {
     {
         vec![PathBuf::from("/etc/waylode")]
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let program_data = std::env::var_os("ProgramData");
+        vec![windows_managed_enterprise_dir(program_data.as_deref())]
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Vec::new()
     }
@@ -85,7 +140,152 @@ pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
     Ok(meta.uid() == 0 && (meta.mode() & 0o022) == 0)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HLOCAL};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        AclSizeInformation, CreateWellKnownSid, EqualSid, GetAce, GetAclInformation,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid, ACCESS_ALLOWED_ACE,
+        ACCESS_ALLOWED_ACE_TYPE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
+        DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID, PSECURITY_DESCRIPTOR,
+        SECURITY_MAX_SID_SIZE,
+    };
+    use windows_sys::Win32::System::Memory::LocalFree;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("failed to stat '{}': {e}", path.display()))?;
+    if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    {
+        return Ok(false);
+    }
+
+    struct LocalFreeGuard(HLOCAL);
+    impl Drop for LocalFreeGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    let mut admin_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut admin_len = admin_buf.len() as u32;
+    let mut system_buf = [0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut system_len = system_buf.len() as u32;
+    unsafe {
+        if CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            std::ptr::null_mut(),
+            admin_buf.as_mut_ptr().cast(),
+            &mut admin_len,
+        ) == 0
+        {
+            return Err("failed to construct BUILTIN\\Administrators SID".to_owned());
+        }
+        if CreateWellKnownSid(
+            WinLocalSystemSid,
+            std::ptr::null_mut(),
+            system_buf.as_mut_ptr().cast(),
+            &mut system_len,
+        ) == 0
+        {
+            return Err("failed to construct NT AUTHORITY\\SYSTEM SID".to_owned());
+        }
+    }
+    let admin_sid: PSID = admin_buf.as_mut_ptr().cast();
+    let system_sid: PSID = system_buf.as_mut_ptr().cast();
+    let is_admin_sid = |sid: PSID| -> bool {
+        if sid.is_null() {
+            return false;
+        }
+        unsafe { EqualSid(sid, admin_sid) != 0 || EqualSid(sid, system_sid) != 0 }
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut owner_sid: PSID = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let _guard = LocalFreeGuard(sd);
+    if status != ERROR_SUCCESS {
+        return Err(format!(
+            "GetNamedSecurityInfoW failed for '{}' with Win32 error {status}",
+            path.display()
+        ));
+    }
+
+    let owner_is_admin = is_admin_sid(owner_sid);
+    if dacl.is_null() {
+        return Ok(evaluate_windows_dacl_policy(owner_is_admin, false, &[]));
+    }
+
+    let mut size_info = ACL_SIZE_INFORMATION {
+        AceCount: 0,
+        AclBytesInUse: 0,
+        AclBytesFree: 0,
+    };
+    let ok = unsafe {
+        GetAclInformation(
+            dacl,
+            (&mut size_info as *mut ACL_SIZE_INFORMATION).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "GetAclInformation failed for '{}'",
+            path.display()
+        ));
+    }
+
+    let mut allow_aces = Vec::with_capacity(size_info.AceCount as usize);
+    for idx in 0..size_info.AceCount {
+        let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            return Err(format!(
+                "GetAce({idx}) failed for '{}'",
+                path.display()
+            ));
+        }
+        let header = unsafe { &*(ace_ptr as *const ACE_HEADER) };
+        if header.AceType as u32 == ACCESS_ALLOWED_ACE_TYPE {
+            let allow = unsafe { &*(ace_ptr as *const ACCESS_ALLOWED_ACE) };
+            let sid_ptr = std::ptr::addr_of!(allow.SidStart) as PSID;
+            allow_aces.push((is_admin_sid(sid_ptr), allow.Mask));
+        }
+    }
+
+    Ok(evaluate_windows_dacl_policy(
+        owner_is_admin,
+        true,
+        &allow_aces,
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn is_admin_owned_non_writable(_path: &Path) -> Result<bool, String> {
     Ok(false)
 }
@@ -261,4 +461,68 @@ pub fn effective_isolation_policy_with_floor() -> Result<EnforcedIsolationPolicy
 /// Resolves the effective isolation policy for spawning new terminals and agent runs.
 pub fn effective_isolation_policy() -> Result<IsolationPolicy, String> {
     Ok(effective_isolation_policy_with_floor()?.policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn windows_managed_enterprise_dir_uses_program_data_or_fallback() {
+        let custom = windows_managed_enterprise_dir(Some(OsStr::new(r"D:\ProgramData")));
+        assert_eq!(custom, PathBuf::from(r"D:\ProgramData").join("Waylode").join("managed"));
+
+        let fallback = windows_managed_enterprise_dir(None);
+        assert_eq!(fallback, PathBuf::from(r"C:\ProgramData").join("Waylode").join("managed"));
+
+        let empty = windows_managed_enterprise_dir(Some(OsStr::new("")));
+        assert_eq!(empty, PathBuf::from(r"C:\ProgramData").join("Waylode").join("managed"));
+    }
+
+    #[test]
+    fn windows_dacl_policy_accepts_admin_owned_read_only_for_users() {
+        // Admin/SYSTEM full control + standard Users read-only (FILE_READ_DATA | FILE_READ_EA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE)
+        const READ_ONLY_MASK: u32 = 0x0012_0089;
+        assert!(evaluate_windows_dacl_policy(
+            true,
+            true,
+            &[(true, 0x001F_01FF), (false, READ_ONLY_MASK)],
+        ));
+    }
+
+    #[test]
+    fn windows_dacl_policy_rejects_non_admin_owner_null_dacl_or_user_write_ace() {
+        const READ_ONLY_MASK: u32 = 0x0012_0089;
+        const FILE_WRITE_DATA: u32 = 0x0000_0002;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const WRITE_DAC: u32 = 0x0004_0000;
+
+        // Non-admin owner
+        assert!(!evaluate_windows_dacl_policy(
+            false,
+            true,
+            &[(true, 0x001F_01FF)],
+        ));
+        // Null DACL (world-writable)
+        assert!(!evaluate_windows_dacl_policy(true, false, &[]));
+        // Non-admin write ACE
+        assert!(!evaluate_windows_dacl_policy(
+            true,
+            true,
+            &[(true, 0x001F_01FF), (false, READ_ONLY_MASK | FILE_WRITE_DATA)],
+        ));
+        // Non-admin generic write ACE
+        assert!(!evaluate_windows_dacl_policy(
+            true,
+            true,
+            &[(true, 0x001F_01FF), (false, GENERIC_WRITE)],
+        ));
+        // Non-admin WRITE_DAC ACE (could grant themselves write later)
+        assert!(!evaluate_windows_dacl_policy(
+            true,
+            true,
+            &[(true, 0x001F_01FF), (false, WRITE_DAC)],
+        ));
+    }
 }

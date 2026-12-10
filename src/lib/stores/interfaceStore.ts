@@ -434,6 +434,11 @@ export interface InterfacePrefs extends AppearancePrefs {
    * is sent until a send button is pressed.
    */
   offerCrashReports: boolean;
+  /**
+   * Whether the first-run Security Posture quickstart drawer has already been
+   * shown on first repository open. Reopenable anytime from Settings.
+   */
+  securityPosturePrompted: boolean;
   /** Version whose update notice the user dismissed ("" means none). */
   dismissedUpdateVersion: string;
   /**
@@ -734,6 +739,7 @@ const DEFAULTS: InterfacePrefs = {
   checkForUpdates: false,
   lastUpdateCheckAt: 0,
   offerCrashReports: true,
+  securityPosturePrompted: false,
   dismissedUpdateVersion: "",
   includeBetaUpdates: false,
   autoRunCoverage: false,
@@ -1016,6 +1022,7 @@ function readPrefs(): InterfacePrefs {
       checkForUpdates: parsed.checkForUpdates === true,
       // The one opt-out here: only an explicit `false` turns the offer off.
       offerCrashReports: parsed.offerCrashReports !== false,
+      securityPosturePrompted: parsed.securityPosturePrompted === true,
       // Same rule: only an explicit `true` puts a user on the beta channel.
       includeBetaUpdates: parsed.includeBetaUpdates === true,
       // Same rule, and it matters more here: this one runs the repository's
@@ -1394,6 +1401,7 @@ function createInterfaceStore() {
     setCommitPaneHeight: (px: number) =>
       patch({ commitPaneHeight: clampPaneHeight(px, COMMIT_PANE_BOUNDS) }),
     setOfferCrashReports: (enabled: boolean) => patch({ offerCrashReports: enabled }),
+    setSecurityPosturePrompted: (prompted: boolean) => patch({ securityPosturePrompted: prompted }),
     setCheckForUpdates: (enabled: boolean) =>
       // Turning the check off also clears the dismissal, so re-enabling it
       // later reports honestly instead of staying silent about a version

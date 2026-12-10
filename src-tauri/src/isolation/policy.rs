@@ -319,7 +319,12 @@ pub fn recommend_container_limits(
 /// User- or workspace-configured isolation policy.
 ///
 /// Matches `#/$defs/isolationPolicy` in `protocols/isolation/v1.schema.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+///
+/// New workspaces default to [`IsolationPolicy::standard_local`] (`Contained`
+/// posture with [`EgressPolicy::default_agent_allowlist`]), while existing
+/// saved policies on disk deserialize their explicit `posture` and `egress`
+/// fields unchanged on upgrade.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolationPolicy {
     #[serde(default)]
     pub posture: IsolationPosture,
@@ -339,6 +344,149 @@ pub struct IsolationPolicy {
     pub allow_devcontainer: bool,
     #[serde(default, alias = "allow_break_glass_devcontainer")]
     pub break_glass_devcontainer: bool,
+}
+
+impl Default for IsolationPolicy {
+    fn default() -> Self {
+        Self::standard_local()
+    }
+}
+
+impl IsolationPolicy {
+    /// `Standard Local` preset: `Contained` posture with the default agent
+    /// domain allowlist. Safe offline default for new local workspaces.
+    pub fn standard_local() -> Self {
+        Self {
+            posture: IsolationPosture::Contained,
+            runtime: ContainerRuntimeKind::Auto,
+            egress: EgressPolicy::default_agent_allowlist(),
+            limits: ResourceLimits::default(),
+            deny_read: Vec::new(),
+            deny_write: Vec::new(),
+            writable_roots: Vec::new(),
+            allow_devcontainer: false,
+            break_glass_devcontainer: false,
+        }
+    }
+
+    /// `Strict Enterprise` preset: `Container` posture with the default agent
+    /// domain allowlist, ready to pair with a signed organization floor bundle.
+    pub fn strict_enterprise() -> Self {
+        Self {
+            posture: IsolationPosture::Container,
+            runtime: ContainerRuntimeKind::Auto,
+            egress: EgressPolicy::default_agent_allowlist(),
+            limits: ResourceLimits::default(),
+            deny_read: Vec::new(),
+            deny_write: Vec::new(),
+            writable_roots: Vec::new(),
+            allow_devcontainer: false,
+            break_glass_devcontainer: false,
+        }
+    }
+
+    /// `Legacy Native` preset: `Native` host execution with `Open` egress.
+    pub fn legacy_native() -> Self {
+        Self {
+            posture: IsolationPosture::Native,
+            runtime: ContainerRuntimeKind::Auto,
+            egress: EgressPolicy::default(),
+            limits: ResourceLimits::default(),
+            deny_read: Vec::new(),
+            deny_write: Vec::new(),
+            writable_roots: Vec::new(),
+            allow_devcontainer: false,
+            break_glass_devcontainer: false,
+        }
+    }
+}
+
+/// Curated one-click security posture presets backed by [`IsolationPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityPreset {
+    StandardLocal,
+    StrictEnterprise,
+    LegacyNative,
+}
+
+/// Wire descriptor for a curated [`SecurityPreset`] displayed in Settings and the quickstart drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecurityPresetDescriptor {
+    pub id: SecurityPreset,
+    pub label: String,
+    pub summary: String,
+    pub recommended: bool,
+    pub policy: IsolationPolicy,
+}
+
+impl SecurityPreset {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StandardLocal => "standard_local",
+            Self::StrictEnterprise => "strict_enterprise",
+            Self::LegacyNative => "legacy_native",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StandardLocal => "Standard Local",
+            Self::StrictEnterprise => "Strict Enterprise",
+            Self::LegacyNative => "Legacy Native",
+        }
+    }
+
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::StandardLocal => {
+                "Contained OS/provider sandbox with curated AI & package registry egress allowlist. Works offline with no account."
+            }
+            Self::StrictEnterprise => {
+                "Ephemeral container or microVM isolation with egress allowlist, ready for signed organization posture floors."
+            }
+            Self::LegacyNative => {
+                "Host-native execution with open network egress and Waylode trust/command gates only."
+            }
+        }
+    }
+
+    pub fn to_policy(self) -> IsolationPolicy {
+        match self {
+            Self::StandardLocal => IsolationPolicy::standard_local(),
+            Self::StrictEnterprise => IsolationPolicy::strict_enterprise(),
+            Self::LegacyNative => IsolationPolicy::legacy_native(),
+        }
+    }
+
+    /// Returns the matching preset when `policy`'s posture and egress mode match one of the
+    /// three curated presets (allowing custom domain additions within the same tier only if
+    /// exact preset policy matches).
+    pub fn detect(policy: &IsolationPolicy) -> Option<Self> {
+        match (policy.posture, policy.egress.mode) {
+            (IsolationPosture::Contained, EgressMode::Allowlist) => Some(Self::StandardLocal),
+            (IsolationPosture::Container, EgressMode::Allowlist) => Some(Self::StrictEnterprise),
+            (IsolationPosture::Native, EgressMode::Open) => Some(Self::LegacyNative),
+            _ => None,
+        }
+    }
+
+    pub fn catalog() -> Vec<SecurityPresetDescriptor> {
+        [
+            Self::StandardLocal,
+            Self::StrictEnterprise,
+            Self::LegacyNative,
+        ]
+        .into_iter()
+        .map(|preset| SecurityPresetDescriptor {
+            id: preset,
+            label: preset.label().to_owned(),
+            summary: preset.summary().to_owned(),
+            recommended: preset == Self::StandardLocal,
+            policy: preset.to_policy(),
+        })
+        .collect()
+    }
 }
 
 /// Effective isolation state resolved for a running or planned session.
@@ -1624,5 +1772,48 @@ mod tests {
 
         bundle.floor.min_posture = IsolationPosture::Native;
         assert!(bundle.verify(&vk, 1_500).is_err());
+    }
+
+    #[test]
+    fn new_workspace_defaults_to_standard_local_while_preserving_saved_legacy_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = load_policy(dir.path()).unwrap();
+        assert_eq!(fresh, IsolationPolicy::standard_local());
+        assert_eq!(fresh.posture, IsolationPosture::Contained);
+        assert_eq!(fresh.egress, EgressPolicy::default_agent_allowlist());
+        assert_eq!(
+            SecurityPreset::detect(&fresh),
+            Some(SecurityPreset::StandardLocal)
+        );
+
+        let legacy = IsolationPolicy::legacy_native();
+        save_policy(dir.path(), &legacy).unwrap();
+        let upgraded = load_policy(dir.path()).unwrap();
+        assert_eq!(upgraded.posture, IsolationPosture::Native);
+        assert_eq!(upgraded.egress.mode, EgressMode::Open);
+        assert_eq!(
+            SecurityPreset::detect(&upgraded),
+            Some(SecurityPreset::LegacyNative)
+        );
+    }
+
+    #[test]
+    fn security_preset_catalog_covers_all_three_curated_presets() {
+        let catalog = SecurityPreset::catalog();
+        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog[0].id, SecurityPreset::StandardLocal);
+        assert!(catalog[0].recommended);
+        assert_eq!(catalog[0].policy.posture, IsolationPosture::Contained);
+        assert_eq!(catalog[0].policy.egress.mode, EgressMode::Allowlist);
+
+        assert_eq!(catalog[1].id, SecurityPreset::StrictEnterprise);
+        assert!(!catalog[1].recommended);
+        assert_eq!(catalog[1].policy.posture, IsolationPosture::Container);
+        assert_eq!(catalog[1].policy.egress.mode, EgressMode::Allowlist);
+
+        assert_eq!(catalog[2].id, SecurityPreset::LegacyNative);
+        assert!(!catalog[2].recommended);
+        assert_eq!(catalog[2].policy.posture, IsolationPosture::Native);
+        assert_eq!(catalog[2].policy.egress.mode, EgressMode::Open);
     }
 }
