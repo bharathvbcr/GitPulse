@@ -577,6 +577,97 @@ describe("check:workflows", () => {
     }
   });
 
+  it("caches ~/.bun/install/cache with a pinned actions/cache step in every job running bun install, without saving on release workflow_dispatch", () => {
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    const pinnedCacheSha = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9";
+    let bunInstallingJobs = 0;
+
+    for (const wfName of workflowFiles(dir)) {
+      const text = readFileSync(path.join(dir, wfName), "utf8");
+      const jobsSection = text.split(/^jobs:\s*$/m)[1];
+      if (!jobsSection) continue;
+
+      const jobBlocks = jobsSection.split(/\n(?=  [a-zA-Z0-9_-]+:\s*$)/m).filter((b) => /^  [a-zA-Z0-9_-]+:\s*$/m.test(b));
+      for (const jobBlock of jobBlocks) {
+        const jobId = /^  ([a-zA-Z0-9_-]+):\s*$/m.exec(jobBlock)?.[1] ?? "unknown";
+        const stepsSection = jobBlock.split(/^    steps:\s*$/m)[1];
+        if (!stepsSection) continue;
+
+        const steps = stepsSection.split(/\n(?=      - )/).filter((s) => s.trim().startsWith("- "));
+        const firstBunInstallIdx = steps.findIndex((s) => /\bbun install\b/.test(s));
+        if (firstBunInstallIdx === -1) continue;
+
+        bunInstallingJobs += 1;
+        const bunCacheRestoreIdx = steps.findIndex(
+          (s) =>
+            s.includes("~/.bun/install/cache") &&
+            (wfName === "release.yml"
+              ? s.includes(`uses: actions/cache/restore@${pinnedCacheSha}`)
+              : s.includes(`uses: actions/cache@${pinnedCacheSha}`) ||
+                s.includes(`uses: actions/cache/restore@${pinnedCacheSha}`)),
+        );
+        expect(
+          bunCacheRestoreIdx,
+          `${wfName} job "${jobId}" must restore ~/.bun/install/cache with pinned actions/cache before bun install`,
+        ).toBeGreaterThanOrEqual(0);
+        expect(
+          bunCacheRestoreIdx,
+          `${wfName} job "${jobId}" must restore ~/.bun/install/cache before running bun install`,
+        ).toBeLessThan(firstBunInstallIdx);
+        expect(
+          steps[bunCacheRestoreIdx],
+          `${wfName} job "${jobId}" Bun cache step must include prefix restore-key`,
+        ).toContain("bun-${{ runner.os }}-${{ runner.arch }}-");
+
+        if (wfName === "release.yml") {
+          for (const step of steps) {
+            if (!step.includes("~/.bun/install/cache")) continue;
+            expect(
+              step,
+              `release.yml job "${jobId}" must not use combined actions/cache@ (which saves on workflow_dispatch)`,
+            ).not.toContain("uses: actions/cache@");
+            if (step.includes("uses: actions/cache/save@")) {
+              expect(
+                step,
+                `release.yml job "${jobId}" Bun cache save step must be pinned`,
+              ).toContain(`uses: actions/cache/save@${pinnedCacheSha}`);
+              expect(
+                step,
+                `release.yml job "${jobId}" must only save Bun cache on tag push, never workflow_dispatch`,
+              ).toMatch(/^\s+if:.*github\.event_name == 'push'/m);
+            }
+          }
+        }
+      }
+    }
+
+    expect(bunInstallingJobs).toBeGreaterThanOrEqual(21);
+  });
+
+  it("preserves Rust caches on failure in deep-checks, benches, and fuzz, caches waylode-worktree in deep-checks, and enables Go caching in gusset", () => {
+    const readWf = (name: string) =>
+      readFileSync(fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)), "utf8");
+
+    const deepChecks = readWf("deep-checks.yml");
+    const deepRustCache = deepChecks.split("uses: Swatinem/rust-cache@")[1]?.split("\n      - name:")[0] ?? "";
+    expect(deepRustCache).toContain("src-tauri");
+    expect(deepRustCache).toContain("crates/waylode-worktree");
+    expect(deepRustCache).toContain("cache-on-failure: true");
+
+    for (const wfName of ["benches.yml", "fuzz.yml"]) {
+      const rustCache = readWf(wfName).split("uses: Swatinem/rust-cache@")[1]?.split("\n      - name:")[0] ?? "";
+      expect(rustCache, `${wfName} Swatinem/rust-cache must set cache-on-failure: true`).toContain("cache-on-failure: true");
+    }
+
+    const ci = readWf("ci.yml");
+    const gussetJob = ci.slice(ci.indexOf("\n  gusset:"), ci.indexOf("\n  fixture-authors:"));
+    const gussetGoSetup = gussetJob.split("uses: actions/setup-go@")[1]?.split("\n      - name:")[0] ?? "";
+    expect(gussetGoSetup).toContain("cache: true");
+    expect(gussetGoSetup).toContain("cache-dependency-path:");
+    expect(gussetGoSetup).toContain("go/go.mod");
+    expect(gussetGoSetup).toContain("third_party/");
+  });
+
   it("names the tool on every taiki-e/install-action step, so a re-pinned ref still installs it", () => {
     // A per-tool ref (`@cargo-llvm-cov`) carries the tool in its name; a pinned
     // v2 commit installs only what `tool:` lists. #28 re-pinned coverage's step
