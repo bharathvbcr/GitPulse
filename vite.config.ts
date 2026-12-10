@@ -36,8 +36,13 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
  * It grew back to 778 KB (2 KB under the old 780 KB ceiling) by 2026-10-08.
  * Code and History then went lazy too, taking `main` to 564 KB, and the
  * ceiling came down to 640 KB so a tens-of-KB leak still trips it.
+ *
+ * Measured at 667 KB after adding the zero-dependency client Markdown
+ * renderer/sanitizer (`clientMarkdown.ts`), synchronous `MarkdownBody`
+ * adoption, `TaskEditor` split-pane preview, and `TaskManviAssist`
+ * side-by-side comparison (first-party code only; vendor chunks unchanged).
  */
-const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+const MAX_PRODUCTION_CHUNK_BYTES = 680_000;
 
 /**
  * Keep independently cacheable runtimes out of the application entry chunk.

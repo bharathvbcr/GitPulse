@@ -26,16 +26,24 @@ function svelteFiles(dir: string): string[] {
 
 const OWNER = "lib/components/MarkdownContent.svelte";
 
+const RENDERER_SYMBOLS = ["renderMarkDevMarkdown", "renderClientMarkdown"];
+
 describe("rendered Markdown reaches the document through MarkdownContent only", () => {
   const renderers = svelteFiles(SRC)
     .map((path) => ({ path: relative(SRC, path).split(sep).join("/"), text: readFileSync(path, "utf8") }))
-    .filter((file) => file.text.includes("renderMarkDevMarkdown"));
+    .filter((file) => RENDERER_SYMBOLS.some((symbol) => file.text.includes(symbol)));
 
   it("finds the renderers it guards", () => {
     // A sweep that matched nothing would pass vacuously.
     expect(renderers.map((file) => file.path).sort()).toEqual(
       expect.arrayContaining(["lib/components/MarkdownBody.svelte", "lib/components/files/MarkDevViewer.svelte"]),
     );
+  });
+
+  it("guards both the Rust IPC renderer and the client renderer", () => {
+    const bySymbol = (symbol: string) => renderers.filter((file) => file.text.includes(symbol)).map((file) => file.path);
+    expect(bySymbol("renderMarkDevMarkdown")).toContain("lib/components/files/MarkDevViewer.svelte");
+    expect(bySymbol("renderClientMarkdown")).toContain("lib/components/MarkdownBody.svelte");
   });
 
   it("no renderer inserts HTML itself", () => {

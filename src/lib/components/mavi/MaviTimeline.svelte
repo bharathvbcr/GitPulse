@@ -363,7 +363,7 @@
               {/if}
               {@render sharedFrom()}
               {#if parts.body}
-                <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+                <MarkdownBody source={parts.body} class="{textClass} text-textPrimary select-text" />
               {/if}
             </div>
           {:else}
@@ -374,17 +374,23 @@
                 {/if}
                 {@render sharedFrom()}
                 {#if parts.body}
-                  <div class="whitespace-pre-wrap select-text">{parts.body}</div>
+                  <MarkdownBody source={parts.body} class="{textClass} text-textPrimary select-text" />
                 {/if}
               </div>
             </div>
           {/if}
         {:else if row.item.kind === "assistant"}
+          {@const isStreaming = !row.item.final || Boolean(row.item.streaming)}
           <div class="mavi-row {textClass} text-textPrimary">
-            {#if row.item.final && !row.item.streaming}
-              <MarkdownBody source={row.item.text} class="{textClass} text-textPrimary select-text" />
-            {:else}
-              <div class="whitespace-pre-wrap select-text">{row.item.text}<span class="mavi-caret animate-pulse" aria-hidden="true"></span></div>
+            {#if row.item.text}
+              <MarkdownBody
+                source={row.item.text}
+                streaming={isStreaming}
+                class="{textClass} text-textPrimary select-text"
+              />
+            {/if}
+            {#if isStreaming}
+              <span class="mavi-caret animate-pulse" aria-hidden="true"></span>
             {/if}
           </div>
         {:else if row.item.kind === "thinking" && showThinking}
@@ -407,8 +413,8 @@
                 <span class="truncate">{firstThoughtLine(row.item.text)}</span>
               </button>
               {#if thoughtOpen}
-                <div class="mavi-thinking-body text-meta text-textMuted whitespace-pre-wrap select-text mt-1">
-                  {row.item.text}
+                <div class="mavi-thinking-body mt-1">
+                  <MarkdownBody source={row.item.text} class="text-meta text-textMuted select-text" />
                 </div>
               {/if}
             </div>

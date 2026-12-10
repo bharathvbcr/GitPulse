@@ -13,6 +13,7 @@
   import { askConfirm } from "../stores/modalStore";
   import TaskManviAssist from "./TaskManviAssist.svelte";
   import SettingToggle from "./SettingToggle.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
 
   let {
     taskId,
@@ -164,7 +165,13 @@
           {#each visibleDetails as row (row.key)}
             <div>
               <p class="text-meta text-textMuted">{row.label}</p>
-              <pre class="mt-0.5 whitespace-pre-wrap wrap-break-word max-h-32 overflow-auto rounded-lg border border-edge bg-background/50 px-2 py-1.5 {row.empty ? 'text-textMuted' : ''}">{row.value}</pre>
+              {#if row.key === "description" && !row.empty}
+                <div class="mt-0.5 max-h-32 overflow-auto rounded-lg border border-edge bg-background/50 px-2 py-1.5">
+                  <MarkdownBody source={row.value} class="text-xs text-textPrimary select-text" />
+                </div>
+              {:else}
+                <pre class="mt-0.5 whitespace-pre-wrap wrap-break-word max-h-32 overflow-auto rounded-lg border border-edge bg-background/50 px-2 py-1.5 {row.empty ? 'text-textMuted' : ''}">{row.value}</pre>
+              {/if}
             </div>
           {/each}
           {#if visibleDetails.length === 0}<p class="text-textMuted">No extra fields are filled in. Toggle empty fields to inspect them.</p>{/if}

@@ -11,6 +11,7 @@
    * chosen, so the conversation shows what the agent was told.
    */
   import { MessageCircleQuestion, Check, X } from "@lucide/svelte";
+  import MarkdownBody from "../MarkdownBody.svelte";
   import type { ToolItem } from "../../mavi/types";
   import { answersFromResult, buildAnswers, parseQuestions, type Pick } from "../../mavi/questions";
 
@@ -87,7 +88,7 @@
     <fieldset class="mt-2 mavi-q" disabled={!open || busy}>
       <legend class="text-sm text-textPrimary select-text">
         {#if q.header}<span class="mavi-q-head text-meta text-textMuted">{q.header}</span>{/if}
-        {q.question}
+        <MarkdownBody source={q.question} class="text-sm text-textPrimary select-text" />
       </legend>
       {#if open}
         <div class="mt-1 flex flex-col gap-1">
@@ -101,7 +102,7 @@
               />
               <span>
                 <span class="text-textPrimary">{option.label}</span>
-                {#if option.description}<span class="block text-meta text-textMuted">{option.description}</span>{/if}
+                {#if option.description}<span class="block"><MarkdownBody source={option.description} class="text-meta text-textMuted select-text" /></span>{/if}
               </span>
             </label>
           {/each}
@@ -125,7 +126,9 @@
     {#if declined}
       <p class="mt-1 text-meta text-textMuted">Nothing was chosen. The agent was told this is not consent.</p>
     {:else if !given && tool.result}
-      <p class="mt-1 text-xs text-textSecondary whitespace-pre-wrap select-text">{tool.result}</p>
+      <div class="mt-1">
+        <MarkdownBody source={tool.result} class="text-xs text-textSecondary select-text" />
+      </div>
     {/if}
   {:else}
     <footer class="flex items-center gap-2 mt-2">

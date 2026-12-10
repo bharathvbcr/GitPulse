@@ -50,6 +50,7 @@
   import { askConfirm } from "../stores/modalStore";
   import SettingToggle from "./SettingToggle.svelte";
   import Checkbox from "./Checkbox.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
 
   let {
@@ -186,6 +187,7 @@
   let epoch = 0;
   let lastStart = 0;
   let editing = $state(false);
+  let showRawProposal = $state(false);
   let chooseFields = $state(false);
   let revisionDraft = $state<Partial<Record<EnhancementField, string>>>({});
   let selecting = 0;
@@ -887,8 +889,36 @@
          the picker always changes what is on screen. -->
     {#if proposal}
         <article aria-label="Enhancement review">
-          <h3>{labels[proposal.state]}</h3>
-          <small>{proposal.provider} / {proposal.model} · source revision {proposal.source_revision}</small>
+          <div class="proposal-header">
+            <div class="min-w-0">
+              <h3>{labels[proposal.state]}</h3>
+              <small>{proposal.provider} / {proposal.model} · source revision {proposal.source_revision}</small>
+            </div>
+            {#if proposal.state === "ready" || proposal.state === "accepted" || proposal.state === "undone"}
+              <div
+                class="gp-segmented shrink-0"
+                role="group"
+                aria-label="Proposal view mode"
+              >
+                <button
+                  type="button"
+                  class="gp-seg-btn"
+                  data-testid="proposal-view-formatted"
+                  data-active={!showRawProposal ? "true" : "false"}
+                  aria-pressed={!showRawProposal}
+                  onclick={(event) => { event.stopPropagation(); showRawProposal = false; }}
+                >Formatted</button>
+                <button
+                  type="button"
+                  class="gp-seg-btn"
+                  data-testid="proposal-view-raw"
+                  data-active={showRawProposal ? "true" : "false"}
+                  aria-pressed={showRawProposal}
+                  onclick={(event) => { event.stopPropagation(); showRawProposal = true; }}
+                >Raw</button>
+              </div>
+            {/if}
+          </div>
           {#if applyBlock}<p class="warn" role="status">{applyBlock}</p>{/if}
           <!-- A greyed-out Accept with no reason beside it is a refusal the
                reader cannot act on. -->
@@ -907,10 +937,46 @@
                   <Checkbox label={field === "title" ? "Title" : "Description"} checked={proposal.state === "ready" ? selected.includes(field) : proposal.accepted_fields.includes(field)} disabled={disabled || controlsLocked || proposal.state !== "ready" || lockedFields.includes(field)} onchange={(next) => toggleSelected(field, next)} />
                 </div>
                 {#if quick && !chooseFields}<h4>{field === "title" ? "Title" : "Description"}</h4>{/if}
-                <details open={!quick}><summary>Original task</summary><pre>{proposal.source[field]}</pre></details>
-                {#if proposal.edited_fields.includes(field)}<small>Original suggestion</small><pre>{proposal.original_proposed?.[field]}</pre>{/if}
-                <small>{proposal.edited_fields.includes(field) ? "Edited suggestion" : "Suggestion"}</small>
-                <pre class="suggestion">{proposal.proposed[field]}</pre>
+                <div class="proposal-compare" class:proposal-compare-quick={quick} data-testid="proposal-compare-{field}">
+                  <details class="proposal-card proposal-source" open={!quick}>
+                    <summary class="gp-label proposal-card-label">Original task</summary>
+                    {#if showRawProposal}
+                      <pre>{proposal.source[field]}</pre>
+                    {:else if proposal.source[field]?.trim()}
+                      <div class="proposal-rendered">
+                        <MarkdownBody source={proposal.source[field]} class="text-xs text-textSecondary select-text" />
+                      </div>
+                    {:else}
+                      <p class="proposal-empty">Empty</p>
+                    {/if}
+                  </details>
+                  <div class="proposal-card proposal-suggested">
+                    <div class="gp-label proposal-card-label">{proposal.edited_fields.includes(field) ? "Edited suggestion" : "Suggestion"}</div>
+                    {#if showRawProposal}
+                      <pre class="suggestion">{proposal.proposed[field]}</pre>
+                    {:else if proposal.proposed[field]?.trim()}
+                      <div class="proposal-rendered">
+                        <MarkdownBody source={proposal.proposed[field]} class="text-xs text-textPrimary select-text" />
+                      </div>
+                    {:else}
+                      <p class="proposal-empty">Empty</p>
+                    {/if}
+                  </div>
+                </div>
+                {#if proposal.edited_fields.includes(field)}
+                  <details class="proposal-card proposal-original-suggestion">
+                    <summary class="gp-label proposal-card-label">Original suggestion</summary>
+                    {#if showRawProposal}
+                      <pre>{proposal.original_proposed?.[field]}</pre>
+                    {:else if proposal.original_proposed?.[field]?.trim()}
+                      <div class="proposal-rendered">
+                        <MarkdownBody source={proposal.original_proposed[field]} class="text-xs text-textMuted select-text" />
+                      </div>
+                    {:else}
+                      <p class="proposal-empty">Empty</p>
+                    {/if}
+                  </details>
+                {/if}
                 {#if editing}<label oninput={(event) => event.stopPropagation()} onchange={(event) => event.stopPropagation()}>Revised {field}<textarea class="gp-field-multi" bind:value={revisionDraft[field]} rows={field === "title" ? 2 : 5} maxlength={field === "title" ? 300 : 65536} disabled={acting || lockedFields.includes(field)}></textarea></label>{/if}
               </div>
             {/each}
@@ -968,6 +1034,16 @@
   .manvi-assist :global(.gp-notice){margin:8px 0 0;display:flex;align-items:center;gap:8px}
   .warn{font-size:var(--text-meta);margin:4px 0}
   .history-row{margin-top:12px;padding-top:10px}
+  .proposal-header{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;margin-bottom:6px}
+  .proposal-compare{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;margin:6px 0}
+  .proposal-compare-quick{grid-template-columns:1fr}
+  .proposal-card{min-width:0;padding:8px 10px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-md);background:rgb(var(--c-bg) / 0.5)}
+  .proposal-suggested{border-color:rgb(var(--c-accent) / 0.35);background:rgb(var(--c-accent) / 0.04)}
+  .proposal-original-suggestion{margin-top:6px}
+  .proposal-card-label{margin-bottom:6px}
+  .proposal-card summary.proposal-card-label{cursor:pointer}
+  .proposal-rendered{max-height:16rem;overflow:auto}
+  .proposal-empty{margin:0;font-size:var(--text-meta);color:rgb(var(--c-text-muted));font-style:italic}
   /* The picker takes the row's slack so a long label ellipsises rather than
      pushing Refresh and Load more onto their own line. */
   .history-label{flex:1;min-width:8rem;margin:0}

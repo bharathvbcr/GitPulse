@@ -16,6 +16,7 @@
   import { Sparkles } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Checkbox from "./Checkbox.svelte";
+  import MarkdownBody from "./MarkdownBody.svelte";
   import { explainError, getRefinement, getTask, newID, WorkbenchError, type RefinePart, type Task } from "../workbench/client";
   import { applyConflict, applyRefine, confirmReviewed, dismissRefine, refineDiff, requestRefine, selectableParts, type ApplyHeld, type RefineResult } from "../workbench/proposals";
   import { effectiveSelection } from "../workbench/taskModel";
@@ -153,7 +154,11 @@
           Not grounded in the code: {result.grounding.reason || result.grounding.status}. Treat these as unverified suggestions.
         {/if}
       </p>
-      {#if result.rationale}<p class="rationale">{result.rationale}</p>{/if}
+      {#if result.rationale}
+        <div class="rationale">
+          <MarkdownBody source={result.rationale} class="text-meta text-textSecondary select-text" />
+        </div>
+      {/if}
 
       {#if diff.criteria.length > 0}
         <h4 class="gp-label">Acceptance criteria</h4>
@@ -187,7 +192,11 @@
           {#each diff.splits as part, index}
             <li data-testid="task-refine-split-{index}">
               <strong>{part.title}</strong>
-              <pre>{part.description}</pre>
+              {#if part.description}
+                <div class="mt-1">
+                  <MarkdownBody source={part.description} class="text-meta text-textSecondary select-text" />
+                </div>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -235,5 +244,4 @@
   .held p,.held ul{margin:0}
   ins{text-decoration:none;color:rgb(var(--c-accent))}
   .cites{display:block;font-size:var(--text-micro);color:rgb(var(--c-text-muted))}
-  pre{margin:2px 0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--text-meta)}
 </style>

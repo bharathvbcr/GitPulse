@@ -81,7 +81,7 @@
     try {
       // --- what the renderer was asked -------------------------------------
       check("the viewer asks for its note's location", () => renders.some(r => r.repoPath === "/r/markdown" && r.filePath === "README.md"));
-      check("a commit body is rendered with no location", () => renders.some(r => r.repoPath === null && r.filePath === null));
+      check("a commit body renders synchronously on the client with zero IPC calls", () => renders.every(r => r.repoPath !== null && r.filePath !== null) && Boolean(commit()?.querySelector("h1")));
 
       // --- syntax is consumed, structure survives ----------------------------
       const text = page().textContent;
@@ -206,10 +206,25 @@
 ${row(['<a href="https://crates.io/crates/serde_json">serde_json</a>', "<code>1.0.128</code>", "1.0.132", "<strong>unmaintained_upstream_since_2024</strong>", "RUSTSEC-2026-0001", "2026-10-24", "<code>preview_many_walks_at_most_the_fanout_cap</code>", prose])}
 ${row(["tokio", "1.40.0", "1.41.1", "maintained", "none", "", "cancelling_the_token_stops_preview_many", `pinned by ${digest}`])}
 </tbody></table>`;
+      const wideMdTable = [
+        `| ${[...words, "Notes"].join(" | ")} |`,
+        `| ${[...words, "Notes"].map(() => "---").join(" | ")} |`,
+        `| [serde_json](https://crates.io/crates/serde_json) | \`1.0.128\` | 1.0.132 | **unmaintained_upstream_since_2024** | RUSTSEC-2026-0001 | 2026-10-24 | \`preview_many_walks_at_most_the_fanout_cap\` | ${prose.trim()} |`,
+        `| tokio | 1.40.0 | 1.41.1 | maintained | none | | cancelling_the_token_stops_preview_many | pinned by ${digest} |`,
+      ].join("\n");
+      const wideMd = [
+        wideMdTable,
+        "",
+        "- In a list item:",
+        ...wideMdTable.split("\n").map(line => `  ${line}`),
+        "",
+        "> [!NOTE]",
+        ...wideMdTable.split("\n").map(line => `> ${line}`),
+      ].join("\n");
       answer = () => ({ ...rendered, headings: [], frontmatter: [], html: `${wide}
 <ul><li><p>In a list item:</p>${wide}</li></ul>
 <div class="callout" data-callout="note" data-callout-type="note"><div class="callout-title"><span class="callout-title-inner">Note</span></div><div class="callout-content">${wide}</div></div>` });
-      host.update({ text: "wide table", commitBody: "wide table" });
+      host.update({ text: "wide table", commitBody: wideMd });
       await until(() => [page(), commit()].every(root => root.querySelectorAll("table").length === 3), 2000); await settle();
       const brokenWords = root => [...root.querySelectorAll("table :is(th, td)")].flatMap(cell => {
         const out = [], walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
@@ -249,7 +264,7 @@ ${row(["tokio", "1.40.0", "1.41.1", "maintained", "none", "", "cancelling_the_to
       host.update({ text: "# broken", commitBody: "# broken" });
       await until(() => /renderer exploded/.test(viewer().textContent), 2000); await settle();
       check("a failed re-render shows the reason and takes the old page down", () => /renderer exploded/.test(viewer().textContent) && !page().querySelector("h1, p, ul"));
-      check("a failed commit render falls back to the escaped source", () => target.querySelector('[data-host="commit"]').textContent.includes("# broken") && /renderer exploded/.test(target.querySelector('[data-host="commit"]').textContent));
+      check("a commit body still renders synchronously when Rust IPC fails", () => commit()?.querySelector("h1")?.textContent.includes("broken") && !/renderer exploded/.test(target.querySelector('[data-host="commit"]').textContent));
       answer = () => rendered;
       host.update({ filePath: "OTHER.md", text: source });
       await until(() => page().querySelector("h1"), 2000);
