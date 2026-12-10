@@ -10,10 +10,10 @@ import {
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
+  type MobileSessionSnapshot,
   type PairedDeviceInfo,
   type ProbeGap,
   type PtyConsentGrant,
-  type SessionSnapshot,
   type SignedApprovalDecision,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
@@ -24,6 +24,7 @@ import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
+export const STEERING_RPC_TIMEOUT_MS = 15_000;
 
 export type ConnectionState =
   | "disconnected"
@@ -34,10 +35,11 @@ export type ConnectionState =
 
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
+  readonly hostId: string | null;
   readonly hostEpoch: number;
   readonly lastSeq: number;
   readonly resyncing: boolean;
-  readonly sessions: readonly SessionSnapshot[];
+  readonly sessions: readonly MobileSessionSnapshot[];
   readonly openTickets: readonly ApprovalTicket[];
   readonly probeGaps: readonly ProbeGap[];
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
@@ -76,6 +78,13 @@ export interface ControlPlaneClientOptions {
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   readonly clearTimer?: (id: ReturnType<typeof setTimeout>) => void;
+  readonly steeringTimeoutMs?: number;
+}
+
+interface PendingSteeringRequest<T> {
+  readonly resolve: (resp: T) => void;
+  readonly reject: (err: Error) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
 }
 
 /**
@@ -129,6 +138,7 @@ export function isPtyInputUnlocked(params: {
 export class ControlPlaneClient {
   private state: ControlPlaneState = {
     connectionState: "disconnected",
+    hostId: null,
     hostEpoch: 0,
     lastSeq: 0,
     resyncing: false,
@@ -143,15 +153,19 @@ export class ControlPlaneClient {
   private tunnel: EncryptedTunnelSocket | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
+  private pendingSteeringPreviews = new Map<string, PendingSteeringRequest<SteeringPreviewResp>>();
+  private pendingSteeringConfirms = new Map<string, PendingSteeringRequest<SteeringConfirmResp>>();
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private resyncCounter = 0;
 
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
+  private readonly steeringTimeoutMs: number;
 
   constructor(private readonly options: ControlPlaneClientOptions) {
     assertSecureRelayUrl(options.relayWsBaseUrl);
@@ -168,6 +182,7 @@ export class ControlPlaneClient {
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+    this.steeringTimeoutMs = options.steeringTimeoutMs ?? STEERING_RPC_TIMEOUT_MS;
   }
 
   getState(): ControlPlaneState {
@@ -186,6 +201,25 @@ export class ControlPlaneClient {
     return () => {
       this.ptyOutputListeners.delete(listener);
     };
+  }
+
+  setPtyConsentGrant(grant: PtyConsentGrant): void {
+    this.setState({
+      ptyGrants: {
+        ...this.state.ptyGrants,
+        [grant.session_key]: grant,
+      },
+    });
+  }
+
+  clearPtyConsentGrant(sessionKey: string): void {
+    const nextGrants = { ...this.state.ptyGrants };
+    delete nextGrants[sessionKey];
+    this.setState({ ptyGrants: nextGrants });
+  }
+
+  setPairedDevices(devices: readonly PairedDeviceInfo[]): void {
+    this.setState({ pairedDevices: [...devices] });
   }
 
   connect(): void {
@@ -219,6 +253,9 @@ export class ControlPlaneClient {
 
     socket.onclose = (event) => {
       this.tunnel = null;
+      this.rejectPendingSteering(
+        event.reason || `Tunnel closed (code ${event.code}) before steering response arrived.`,
+      );
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
@@ -239,6 +276,7 @@ export class ControlPlaneClient {
   disconnect(): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.rejectPendingSteering("Tunnel disconnected before steering response arrived.");
     this.tunnel?.close(1000, "client_disconnect");
     this.tunnel = null;
     if (this.state.connectionState !== "revoked") {
@@ -247,11 +285,12 @@ export class ControlPlaneClient {
   }
 
   requestInboxSnapshot(): void {
+    this.resyncCounter += 1;
+    const requestId = `resync-${this.now()}-${this.resyncCounter}`;
     this.setState({ resyncing: true });
     this.sendControlFrame({
       type: "snapshot_resync_req",
-      after_epoch: this.state.hostEpoch,
-      after_seq: this.state.lastSeq,
+      request_id: requestId,
     });
   }
 
@@ -268,54 +307,32 @@ export class ControlPlaneClient {
   }
 
   async previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("Steering preview requires an idempotent request_id.");
+    }
     if (this.options.transport.previewSteering) {
       return this.options.transport.previewSteering(req);
     }
-    const session = this.state.sessions.find((s) => s.session_key === req.session_key);
-    if (!session) {
-      throw new Error(`Session not found: ${req.session_key}`);
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      throw new Error("Cannot preview steering: encrypted tunnel is not connected.");
     }
-    if (session.harness === "antigravity" && session.fully_idle) {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "queued_next_turn",
-        delivery_mode: "queued_next_turn",
-        queued_ttl_sec: session.capabilities.queued_steering_ttl_sec ?? 7200,
-        warning:
-          "Antigravity has no native idle wake. This message will wait in the mailbox up to 2 hours and alert if it expires.",
-      };
+    if (this.pendingSteeringPreviews.has(req.request_id)) {
+      throw new Error(`Steering preview request already in flight: ${req.request_id}`);
     }
-    if (session.capabilities.approval_channel === "codex_app_server") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "codex_turn_start",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.harness === "manvi") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "manvi_continue",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.fully_idle && session.harness === "claude") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "async_rewake",
-        delivery_mode: "wake_resume",
-      };
-    }
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      expect_route: "peer_inbox",
-      delivery_mode: "immediate",
-    };
+
+    return new Promise<SteeringPreviewResp>((resolve, reject) => {
+      const timer = this.scheduleTimer(() => {
+        if (this.pendingSteeringPreviews.delete(req.request_id)) {
+          reject(new Error(`Steering preview timed out for request ${req.request_id}.`));
+        }
+      }, this.steeringTimeoutMs);
+
+      this.pendingSteeringPreviews.set(req.request_id, { resolve, reject, timer });
+      this.sendControlFrame({
+        type: "steering_preview_req",
+        req,
+      });
+    });
   }
 
   async confirmSteering(req: SteeringConfirmReq): Promise<SteeringConfirmResp> {
@@ -337,21 +354,26 @@ export class ControlPlaneClient {
     if (this.options.transport.confirmSteering) {
       return this.options.transport.confirmSteering(req);
     }
-    this.sendControlFrame({
-      type: "steering_confirm_req",
-      ...req,
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      throw new Error("Cannot confirm steering: encrypted tunnel is not connected.");
+    }
+    if (this.pendingSteeringConfirms.has(req.request_id)) {
+      throw new Error(`Steering confirmation request already in flight: ${req.request_id}`);
+    }
+
+    return new Promise<SteeringConfirmResp>((resolve, reject) => {
+      const timer = this.scheduleTimer(() => {
+        if (this.pendingSteeringConfirms.delete(req.request_id)) {
+          reject(new Error(`Steering confirmation timed out for request ${req.request_id}.`));
+        }
+      }, this.steeringTimeoutMs);
+
+      this.pendingSteeringConfirms.set(req.request_id, { resolve, reject, timer });
+      this.sendControlFrame({
+        type: "steering_confirm_req",
+        req,
+      });
     });
-    const isQueued = req.expect_route === "queued_next_turn";
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      status: isQueued ? "queued" : "delivered",
-      route_used: req.expect_route,
-      expires_at: isQueued ? Math.floor(this.now() / 1000) + 7200 : undefined,
-      reason: isQueued
-        ? "Queued (next turn) — 2h TTL. You will be notified if it expires."
-        : `Delivered via ${req.expect_route} (hardware P-256 signed).`,
-    };
   }
 
   /**
@@ -387,7 +409,7 @@ export class ControlPlaneClient {
     this.sendControlFrame({
       type: "pty_input",
       session_key: sessionKey,
-      audit_id: grant.audit_id,
+      consent_grant_id: grant.audit_id,
       data_b64: dataB64,
     });
   }
@@ -395,11 +417,15 @@ export class ControlPlaneClient {
   async revokeDevice(deviceId: string): Promise<void> {
     if (this.options.transport.revokeDevice) {
       await this.options.transport.revokeDevice(deviceId);
+    } else if (this.options.transport.fetchJson) {
+      await this.options.transport.fetchJson<void>(
+        "DELETE",
+        `/v1/devices/${encodeURIComponent(deviceId)}`,
+      );
     } else {
-      this.sendControlFrame({
-        type: "device_revoke_req",
-        device_id: deviceId,
-      });
+      throw new Error(
+        "Cannot revoke device: transport does not implement revokeDevice or fetchJson.",
+      );
     }
     this.setState({
       pairedDevices: this.state.pairedDevices.map((d) =>
@@ -419,18 +445,12 @@ export class ControlPlaneClient {
     switch (event.type) {
       case "inbox_snapshot": {
         this.setState({
+          hostId: event.host_id,
           hostEpoch: event.host_epoch,
           lastSeq: event.seq,
           resyncing: false,
           sessions: [...event.sessions],
-          openTickets: [...event.open_tickets],
-          probeGaps: [...event.probe_gaps],
-          ptyGrants: event.pty_grants
-            ? Object.fromEntries(event.pty_grants.map((g) => [g.session_key, g]))
-            : this.state.ptyGrants,
-          pairedDevices: event.paired_devices
-            ? [...event.paired_devices]
-            : this.state.pairedDevices,
+          openTickets: [...event.open_approvals],
         });
         break;
       }
@@ -446,8 +466,7 @@ export class ControlPlaneClient {
           nextSessions.push(event.session);
         }
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          hostId: event.host_id,
           sessions: nextSessions,
         });
         break;
@@ -458,74 +477,57 @@ export class ControlPlaneClient {
           (t) => t.ticket_id !== event.ticket.ticket_id,
         );
         this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
           openTickets: [event.ticket, ...filtered],
         });
         break;
       }
 
       case "approval_resolved": {
-        const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
+        const { resolved } = event;
+        const remaining = this.state.openTickets.filter((t) => t.ticket_id !== resolved.ticket_id);
         this.setState({
-          hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
           openTickets: remaining,
         });
-        if (event.outcome === "not_applied") {
+        if (resolved.outcome === "not_applied") {
           this.pushBanner({
             severity: "warning",
             kind: "not_applied",
             title: "Decision Not Applied",
             message:
-              event.reason ??
-              `Ticket ${event.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
-            ticket_id: event.ticket_id,
+              resolved.reason ??
+              `Ticket ${resolved.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
+            ticket_id: resolved.ticket_id,
           });
         }
         break;
       }
 
+      case "steering_preview_resp": {
+        const pending = this.pendingSteeringPreviews.get(event.resp.request_id);
+        if (pending) {
+          this.pendingSteeringPreviews.delete(event.resp.request_id);
+          this.clearTimer(pending.timer);
+          pending.resolve(event.resp);
+        }
+        break;
+      }
+
+      case "steering_confirm_resp": {
+        const pending = this.pendingSteeringConfirms.get(event.resp.request_id);
+        if (pending) {
+          this.pendingSteeringConfirms.delete(event.resp.request_id);
+          this.clearTimer(pending.timer);
+          pending.resolve(event.resp);
+        }
+        break;
+      }
+
       case "steering_expired": {
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-        });
         this.pushBanner({
           severity: "warning",
           kind: "steering_expired",
           title: "Queued Steering Expired",
-          message: event.message,
-          session_key: event.session_key,
-        });
-        break;
-      }
-
-      case "pty_consent_granted": {
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-          ptyGrants: {
-            ...this.state.ptyGrants,
-            [event.grant.session_key]: event.grant,
-          },
-        });
-        break;
-      }
-
-      case "pty_consent_revoked": {
-        const nextGrants = { ...this.state.ptyGrants };
-        delete nextGrants[event.session_key];
-        this.setState({
-          hostEpoch: event.host_epoch,
-          lastSeq: Math.max(this.state.lastSeq, event.seq),
-          ptyGrants: nextGrants,
-        });
-        this.pushBanner({
-          severity: "info",
-          kind: "pty_locked",
-          title: "PTY Returned to Read-Only",
-          message: event.reason,
+          message: `Queued steering request ${event.request_id} expired undelivered at ${new Date(event.expired_at * 1000).toISOString()}.`,
           session_key: event.session_key,
         });
         break;
@@ -533,7 +535,7 @@ export class ControlPlaneClient {
 
       case "pty_output": {
         for (const listener of this.ptyOutputListeners) {
-          listener(event.session_key, event.chunk_b64);
+          listener(event.session_key, event.data_b64);
         }
         break;
       }
@@ -555,10 +557,10 @@ export class ControlPlaneClient {
       }
 
       case "revocation_list_update": {
-        const revokedSet = new Set(event.revocation_list.revoked_device_ids);
+        const revokedSet = new Set(event.list.revoked_device_ids);
         if (revokedSet.has(this.options.deviceId)) {
           this.handleRevocationOrDowngrade(
-            `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
+            `This device was revoked (SignedRevocationList v${event.list.version}).`,
           );
         } else {
           this.setState({
@@ -571,9 +573,10 @@ export class ControlPlaneClient {
       }
 
       case "approval_decide":
-      case "steering_preview_resp":
-      case "steering_confirm_resp":
+      case "steering_preview_req":
+      case "steering_confirm_req":
       case "snapshot_resync_req":
+      case "pty_input":
       case "ping":
       case "pong":
         break;
@@ -595,6 +598,7 @@ export class ControlPlaneClient {
   private handleRevocationOrDowngrade(reason: string): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
+    this.rejectPendingSteering(reason);
     this.tunnel?.close(1000, "revoked");
     this.tunnel = null;
     this.setState({
@@ -611,11 +615,26 @@ export class ControlPlaneClient {
     });
   }
 
-  private sendControlFrame(payload: Record<string, unknown>): void {
+  private rejectPendingSteering(reason: string): void {
+    const error = new Error(reason);
+    for (const entry of this.pendingSteeringPreviews.values()) {
+      this.clearTimer(entry.timer);
+      entry.reject(error);
+    }
+    this.pendingSteeringPreviews.clear();
+
+    for (const entry of this.pendingSteeringConfirms.values()) {
+      this.clearTimer(entry.timer);
+      entry.reject(error);
+    }
+    this.pendingSteeringConfirms.clear();
+  }
+
+  private sendControlFrame(payload: ControlPlaneEvent): void {
     if (!this.tunnel) {
       return;
     }
-    this.tunnel.sendEncryptedEvent(payload);
+    this.tunnel.sendEncryptedEvent(payload as unknown as Record<string, unknown>);
   }
 
   private scheduleReconnect(): void {
