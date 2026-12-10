@@ -128,11 +128,12 @@ describe("CommitTable graph horizontal overflow", () => {
 });
 
 describe("tag standing on graph chips", () => {
-  it("reuses the loaded tag listing instead of asking git again", () => {
+  it("reuses the shared ref-indexing store instead of asking git again or re-indexing inline", () => {
     // The graph reloads on every repo switch; a second command here would be a
-    // per-load cost for a chip. repoStore.tags already carries the comparison.
-    // How the standing attaches is graph/graphDecorations' (tested there).
-    expect(source).toContain("buildRefsByCommit($graphStore.refs, $repoStore.tags)");
+    // per-load cost for a chip. refsByCommitStore derives once from
+    // graphStore.refs + repoStore.tags and is shared with CommitGraphRail.
+    expect(source).toContain("$refsByCommitStore");
+    expect(source).not.toContain("buildRefsByCommit(");
     expect(source).not.toContain("cmd_tag_cleanup_plan");
     expect(source).not.toContain("cmd_list_tags");
   });

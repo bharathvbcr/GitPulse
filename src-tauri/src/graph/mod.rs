@@ -12,7 +12,11 @@ pub use ref_scope::{
     HiddenHistory, RefScope,
 };
 pub use refs::{
-    list_ref_decorations, probe_hidden_history, RefDecoration, RefKind, RefListing, REFS_OTHER_CAP,
+    list_ref_decorations, probe_hidden_history, RefDecoration, RefKind, RefListing,
+    HIDDEN_REF_SCAN_CAP, MAX_PARSED_REFS, REFS_OTHER_CAP, WINDOW_LOCAL_PAGE_CAP,
+    WINDOW_LOCAL_PER_COMMIT_CAP, WINDOW_OTHER_PAGE_CAP, WINDOW_OTHER_PER_COMMIT_CAP,
+    WINDOW_REMOTE_PAGE_CAP, WINDOW_REMOTE_PER_COMMIT_CAP, WINDOW_TAG_PAGE_CAP,
+    WINDOW_TAG_PER_COMMIT_CAP,
 };
 pub use simplify::{
     simplify_history, simplify_history_reporting, Simplified, MAX_REWRITTEN_PARENTS,

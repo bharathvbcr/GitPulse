@@ -16,11 +16,12 @@
   import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
   import { createCommitHover } from "../diff/commitHover";
   import type { CommitBody, CommitNote } from "../diff/compareTypes";
-  import { buildCloseTargets, buildRefsByCommit, countCommitsByAuthor } from "../graph/graphDecorations";
+  import { buildCloseTargets, countCommitsByAuthor } from "../graph/graphDecorations";
   import { invoke } from "../ipc/invoke";
   import { freshnessStore } from "../provenance/store";
   import { filterStore } from "../stores/filterStore";
   import { graphStore } from "../stores/graphStore";
+  import { refsByCommitStore } from "../stores/graphRefsStore";
   import { nextLoadLimit } from "../stores/graphLimits";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { formatError } from "../ui/formatError";
@@ -54,7 +55,7 @@
 
   // Nothing here costs IPC: the graph store already holds every row it drew.
   const rows = $derived($graphStore.rows);
-  const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  const refsByCommit = $derived($refsByCommitStore);
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);

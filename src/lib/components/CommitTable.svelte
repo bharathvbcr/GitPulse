@@ -2,6 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import { graphStore } from "../stores/graphStore";
+  import { refsByCommitStore } from "../stores/graphRefsStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
   import { filterStore } from "../stores/filterStore";
@@ -24,7 +25,6 @@
   import {
     authorCountFor as authorCountIn,
     buildCloseTargets,
-    buildRefsByCommit,
     countCommitsByAuthor,
   } from "../graph/graphDecorations";
   import { formatTimestamp } from "../ui/timestampStyle";
@@ -330,7 +330,7 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  let refsByCommit = $derived($refsByCommitStore);
 
   let totalCommits = $derived(filteredRows.length);
 
