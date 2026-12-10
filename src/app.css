@@ -914,6 +914,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     @apply outline-hidden;
     border-color: var(--field-focus-edge);
   }
+  &:focus-within {
+    border-color: var(--field-focus-edge);
+  }
   &::placeholder {
     -webkit-text-fill-color: rgb(var(--c-text-faint));
   }
@@ -925,7 +928,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   &[data-invalid]:not([data-invalid="false"]),
   &[aria-invalid="true"] {
     border-color: rgb(var(--c-danger));
-    &:focus {
+    &:focus,
+    &:focus-within {
       border-color: rgb(var(--c-danger));
     }
   }
