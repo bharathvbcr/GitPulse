@@ -16,7 +16,7 @@
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
   import { toastStore } from "../stores/toastStore";
-  import type { TaskScope, TaskView } from "../tasks/types";
+  import type { TaskLeasesView, TaskScope } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
   import { loadTaskScopes } from "../tasks/scopes";
   import { invoke } from "../ipc/invoke";
@@ -76,7 +76,7 @@
    * bound: every mutation inside it is then judged against that task's planned
    * files rather than against no plan at all.
    */
-  let taskView = $state<TaskView | null>(null);
+  let taskView = $state<TaskLeasesView | null>(null);
   let bindings = $state<Record<string, string | null>>({});
   /**
    * Why a worktree's binding could not be read, keyed by path. A row listed
@@ -315,7 +315,7 @@
    */
   async function loadTaskState(repo: string, list: WorktreeInfo[], guard: AsyncGuard) {
     try {
-      const view = await invoke<TaskView>("cmd_task_view", { repoPath: repo });
+      const view = await invoke<TaskLeasesView>("cmd_task_view", { repoPath: repo });
       if (!guard.isLive()) return;
       taskView = view;
       taskStateError = null;

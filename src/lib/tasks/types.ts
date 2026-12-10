@@ -93,6 +93,29 @@ export interface DevCouncilRun {
   commands_json: string;
 }
 
+/**
+ * Lease-only snapshot of a repository's DevCouncil state.
+ *
+ * Returned by `cmd_task_view` so desktop refreshes avoid reading and
+ * serializing unused `evidence`, `gaps`, and `verification_runs` rows.
+ */
+export interface TaskLeasesView {
+  /**
+   * False when this repository has no DevCouncil store — the ordinary case,
+   * and not a failure.
+   */
+  available: boolean;
+  store_path: string;
+  leases: TaskLease[];
+  /**
+   * Empty when the store could be read; otherwise why it could not.
+   *
+   * Separate from `available` so that "no store here" and "a store we failed
+   * to read" render differently. Only the second is a problem.
+   */
+  error: string;
+}
+
 /** What GitPulse can see of a repository's DevCouncil state. */
 export interface TaskView {
   /**
