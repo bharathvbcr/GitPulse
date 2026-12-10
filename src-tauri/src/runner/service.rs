@@ -20,6 +20,12 @@ use super::registry::{
     self, Origin, ProvisionerRecord, Runner, RunnersFile, Session, SessionState, SshRef, Tools,
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
+use super::transport::supervisor::{
+    classify_disconnect, DisconnectCause, MachineConnectionState, MachineStatusSnapshot,
+    MachineSupervisorRegistry,
+};
+use super::transport::RemotePosture;
+use super::tunnel::{MachineStateListener, RemoteTunnelConfig, RemoteWorkspaceClient, TunnelError};
 use super::types::{
     ApprovalList, ApprovalView, CloudVmView, EndedApproval, ProvisionBudgetView, RunnerProbe,
     RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
@@ -62,14 +68,20 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(180);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const KILL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounded timeout for plain BYOK `list_tmux` fallback probes inside `sessions()`.
+const FALLBACK_LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cooldown before retrying daemon tunnel auto-open on a runner observed without `waylode daemon`.
+const NON_DAEMON_RETRY_COOLDOWN_MS: i64 = 5 * 60 * 1000;
+/// Tauri event emitted whenever a runner's machine supervisor changes state.
+pub const MACHINE_STATE_EVENT: &str = "runner-machine-state";
 /// How long the Mac waits for the agent's pane to open the token pipe.
 const MAC_SIGNIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most a prompt may be.
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// A bundle bigger than this is not sent.
 pub const MAX_BUNDLE_BYTES: u64 = crate::engine::process::MAX_OUTPUT_BYTES as u64;
-/// How often the retry/cleanup tick looks.
-pub const TICK_INTERVAL: Duration = Duration::from_secs(30);
+/// How often the retry/cleanup and tunnel heartbeat tick looks.
+pub const TICK_INTERVAL: Duration = Duration::from_secs(15);
 const STARTUP_GRACE_MS: i64 = 2 * 60 * 1000;
 const MISS_SPACING_MS: i64 = 20 * 1000;
 const MISSES_TO_END: u32 = 3;
@@ -165,6 +177,14 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// Per-machine reconnect supervisor and heartbeat watchdog registry keyed by runner id.
+    supervisors: Arc<Mutex<MachineSupervisorRegistry>>,
+    /// Persistent `waylode daemon --serve-stdio` tunnels keyed by runner id.
+    tunnels: Mutex<BTreeMap<String, Arc<RemoteWorkspaceClient>>>,
+    /// Runners recently observed without `waylode daemon` (value = unix ms when marked).
+    non_daemon_runners: Mutex<BTreeMap<String, i64>>,
+    /// Optional per-service machine state listener (used by tests and custom hosts).
+    state_emitter: Mutex<Option<MachineStateListener>>,
     /// A test's stand-in for an OS that does not run remote runners, so the
     /// refusal is exercised on the platforms that do. Shared by every clone of
     /// the service, so a command run off the test's thread sees it too.
@@ -178,6 +198,39 @@ pub struct RunnerService {
 }
 
 static SERVICE: OnceLock<RunnerService> = OnceLock::new();
+
+#[cfg(feature = "gui")]
+static MACHINE_EVENT_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// Registers the Tauri `AppHandle` used to emit `runner-machine-state` events
+/// whenever a supervised runner transitions connection state.
+#[cfg(feature = "gui")]
+pub fn set_app_handle(handle: tauri::AppHandle) {
+    let _ = MACHINE_EVENT_APP.set(handle);
+}
+
+#[cfg(feature = "gui")]
+fn emit_global_machine_state(snapshot: &MachineStatusSnapshot) {
+    if let Some(app) = MACHINE_EVENT_APP.get() {
+        use tauri::Emitter as _;
+        if let Err(error) = app.emit(MACHINE_STATE_EVENT, snapshot) {
+            log::warn!(
+                target: "runner",
+                "failed to emit {MACHINE_STATE_EVENT} for {}: {error}",
+                snapshot.machine_id
+            );
+        }
+    }
+}
+
+#[cfg(not(feature = "gui"))]
+fn emit_global_machine_state(_snapshot: &MachineStatusSnapshot) {}
+
+enum TunnelLivenessOutcome {
+    Live(BTreeSet<String>),
+    Unreachable,
+    FallbackToTmux,
+}
 
 /// Whether remote runners run on this OS: only on Unix, where their contract
 /// holds (an OpenSSH client, POSIX shell scripts on both ends, unix sockets for
@@ -499,9 +552,270 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                supervisors: Arc::new(Mutex::new(MachineSupervisorRegistry::new())),
+                tunnels: Mutex::new(BTreeMap::new()),
+                non_daemon_runners: Mutex::new(BTreeMap::new()),
+                state_emitter: Mutex::new(None),
                 #[cfg(test)]
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
+        }
+    }
+
+    /// Registers a Tauri `AppHandle` for `runner-machine-state` event emission.
+    #[cfg(feature = "gui")]
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        set_app_handle(handle);
+    }
+
+    /// Installs an optional per-service listener invoked on machine state transitions.
+    pub fn set_machine_state_listener(&self, listener: Option<MachineStateListener>) {
+        *self
+            .shared
+            .state_emitter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = listener;
+    }
+
+    fn emit_machine_state(&self, snapshot: MachineStatusSnapshot) {
+        emit_global_machine_state(&snapshot);
+        let listener = self
+            .shared
+            .state_emitter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = listener {
+            cb(snapshot);
+        }
+    }
+
+    fn state_listener(&self) -> MachineStateListener {
+        let svc = self.clone();
+        Arc::new(move |snap| svc.emit_machine_state(snap))
+    }
+
+    fn now_ms_u64(&self) -> u64 {
+        u64::try_from(self.now_ms()).unwrap_or(0)
+    }
+
+    /// Returns the latest supervisor status snapshots for all tracked machines.
+    pub fn machine_statuses(&self) -> Vec<MachineStatusSnapshot> {
+        let now = self.now_ms_u64();
+        self.shared
+            .supervisors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .all_snapshots(now)
+    }
+
+    /// Shuts down and removes any persistent daemon tunnel for `runner_id`,
+    /// reaping its SSH child process via `procguard`.
+    pub fn shutdown_runner_tunnel(&self, runner_id: &str) {
+        if let Some(client) = self
+            .shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(runner_id)
+        {
+            client.shutdown();
+        }
+        self.shared
+            .non_daemon_runners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(runner_id);
+    }
+
+    /// Shuts down all persistent daemon tunnels (reaping every SSH child).
+    pub fn shutdown_tunnels(&self) {
+        let clients: Vec<Arc<RemoteWorkspaceClient>> = {
+            let mut guard = self
+                .shared
+                .tunnels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for client in clients {
+            client.shutdown();
+        }
+    }
+
+    fn has_active_tunnels(&self) -> bool {
+        !self
+            .shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    fn is_non_daemon_cached(&self, runner_id: &str, now_ms: i64) -> bool {
+        self.shared
+            .non_daemon_runners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(runner_id)
+            .is_some_and(|marked_at| {
+                now_ms.saturating_sub(*marked_at) < NON_DAEMON_RETRY_COOLDOWN_MS
+            })
+    }
+
+    fn mark_non_daemon(&self, runner_id: &str, now_ms: i64) {
+        self.shared
+            .non_daemon_runners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(runner_id.to_string(), now_ms);
+    }
+
+    fn tunnel_config_for(&self, runner: &Runner) -> RemoteTunnelConfig {
+        let env = self.env_for(runner);
+        let mut cfg = RemoteTunnelConfig::new(runner.alias.clone());
+        cfg.config_file = env.config_file;
+        cfg.known_hosts_file = env.known_hosts_file;
+        cfg.ssh_binary = Some(env.ssh);
+        cfg.request_timeout = FALLBACK_LIVENESS_TIMEOUT;
+        cfg
+    }
+
+    fn record_fallback_connected(&self, runner_id: &str) {
+        let now = self.now_ms_u64();
+        let snap = {
+            let mut reg = self
+                .shared
+                .supervisors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let sup = reg.ensure_machine(runner_id, RemotePosture::Ungated, now);
+            let prev = sup.state();
+            sup.on_connected(now);
+            (prev != MachineConnectionState::Connected).then(|| sup.snapshot(now))
+        };
+        if let Some(snap) = snap {
+            self.emit_machine_state(snap);
+        }
+    }
+
+    fn record_fallback_disconnected(&self, runner_id: &str, err: &RunnerRefusal) {
+        let now = self.now_ms_u64();
+        let cause = match err.code {
+            Code::SshAuthFailed => {
+                if err
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("too many authentication failures")
+                {
+                    DisconnectCause::TooManyAuthFailures
+                } else {
+                    DisconnectCause::AuthDenied
+                }
+            }
+            Code::HostKeyUnknown | Code::HostKeyChanged | Code::HostKeyAlgorithm => {
+                DisconnectCause::HostKeyRejected
+            }
+            _ => classify_disconnect(&err.message, None),
+        };
+        let snap = {
+            let mut reg = self
+                .shared
+                .supervisors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let sup = reg.ensure_machine(runner_id, RemotePosture::Ungated, now);
+            sup.on_disconnect(cause, now);
+            sup.snapshot(now)
+        };
+        self.emit_machine_state(snap);
+    }
+
+    /// Queries session liveness over an existing or newly opened persistent
+    /// `RemoteWorkspaceClient` tunnel when the runner is daemon-capable.
+    fn try_tunnel_liveness(&self, runner: &Runner) -> TunnelLivenessOutcome {
+        let existing = self
+            .shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&runner.id)
+            .cloned();
+
+        let client = if let Some(client) = existing {
+            client
+        } else {
+            let now = self.now_ms();
+            if self.is_non_daemon_cached(&runner.id, now) {
+                return TunnelLivenessOutcome::FallbackToTmux;
+            }
+            let daemon_capable = runner.last_probe.as_ref().is_some_and(|p| {
+                p.checks
+                    .iter()
+                    .any(|c| c.id == "waylode_tools" && c.status == super::types::CheckStatus::Pass)
+            });
+            if !daemon_capable {
+                return TunnelLivenessOutcome::FallbackToTmux;
+            }
+            let cfg = self.tunnel_config_for(runner);
+            match RemoteWorkspaceClient::connect_ssh_supervised(
+                cfg,
+                runner.id.clone(),
+                RemotePosture::Ungated,
+                Arc::clone(&self.shared.supervisors),
+                Some(self.state_listener()),
+            ) {
+                Ok(client) => {
+                    let client = Arc::new(client);
+                    let mut tunnels = self
+                        .shared
+                        .tunnels
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(prev) = tunnels.insert(runner.id.clone(), Arc::clone(&client)) {
+                        prev.shutdown();
+                    }
+                    client
+                }
+                Err(TunnelError::Refused {
+                    code:
+                        Code::SshAuthFailed
+                        | Code::HostKeyUnknown
+                        | Code::HostKeyChanged
+                        | Code::HostKeyAlgorithm,
+                    ..
+                }) => {
+                    return TunnelLivenessOutcome::Unreachable;
+                }
+                Err(TunnelError::Protocol(_)) => {
+                    return TunnelLivenessOutcome::Unreachable;
+                }
+                Err(_) => {
+                    self.mark_non_daemon(&runner.id, now);
+                    return TunnelLivenessOutcome::FallbackToTmux;
+                }
+            }
+        };
+
+        match client.ptyd_list_sessions() {
+            Ok(res) if res.available => TunnelLivenessOutcome::Live(live_sids_from_ptyd(&res)),
+            Ok(_) => TunnelLivenessOutcome::FallbackToTmux,
+            Err(TunnelError::Refused { .. } | TunnelError::Protocol(_)) => {
+                TunnelLivenessOutcome::Unreachable
+            }
+            Err(_) => {
+                let state = client.machine_snapshot().state;
+                if matches!(
+                    state,
+                    MachineConnectionState::NeedsLogin
+                        | MachineConnectionState::NeedsUpdate
+                        | MachineConnectionState::Unreachable
+                ) {
+                    TunnelLivenessOutcome::Unreachable
+                } else {
+                    TunnelLivenessOutcome::FallbackToTmux
+                }
+            }
         }
     }
 
@@ -776,13 +1090,23 @@ impl RunnerService {
         alias: &str,
         tools: &Tools,
     ) -> Result<BTreeSet<String>, RunnerRefusal> {
+        self.list_tmux_with_timeout(env, alias, tools, KILL_TIMEOUT)
+    }
+
+    fn list_tmux_with_timeout(
+        &self,
+        env: &SshEnv,
+        alias: &str,
+        tools: &Tools,
+        timeout: Duration,
+    ) -> Result<BTreeSet<String>, RunnerRefusal> {
         let remote = format!(
             "{} -L {} list-sessions",
             sh_quote(&tools.tmux)?,
             wire::TMUX_SOCKET
         );
         let argv = ssh::batch_argv(env, alias, &remote)?;
-        let run = ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?;
+        let run = ssh::run(env, &argv, None, timeout, ssh::MAX_OUTPUT)?;
         match run.status {
             0 => Ok(String::from_utf8_lossy(&run.stdout)
                 .lines()
@@ -1633,6 +1957,7 @@ impl RunnerService {
             let removed = file.runners.remove(pos);
             Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
         })?;
+        self.shutdown_runner_tunnel(runner_id);
         self.forget_approvals(runner_id);
         if let Some(path) = known_hosts_to_clean {
             self.remove_owned_known_hosts(&path);
@@ -1954,30 +2279,11 @@ impl RunnerService {
         Ok(stored)
     }
 
-    /// Asks the runner which tmux sessions it holds and records what that says
-    /// about each open session ([`record_miss`], [`record_seen`]). The listing
-    /// when the runner was asked; `None` when it could not be. A runner with no
-    /// open session is not asked and lists nothing.
-    fn refresh_liveness(&self, runner_id: &str) -> Result<Option<BTreeSet<String>>, RunnerRefusal> {
-        let file = self.load()?;
-        let runner = Self::runner_in(&file, runner_id)?.clone();
-        let Some(tools) = runner.tools.clone() else {
-            return Ok(None);
-        };
-        // An ended session is asked about again only when it was ended by
-        // misses (its count says so): a check that wrongly said "gone" is undone
-        // when tmux lists it, and one that was stopped is never asked.
-        let open = runner
-            .sessions
-            .iter()
-            .any(|s| s.state != SessionState::Ended || ended_by_misses(s));
-        if !open {
-            return Ok(Some(BTreeSet::new()));
-        }
-        let live = match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
-            Ok(live) => live,
-            Err(_) => return Ok(None),
-        };
+    fn apply_liveness_result(
+        &self,
+        runner_id: &str,
+        live: &BTreeSet<String>,
+    ) -> Result<(), RunnerRefusal> {
         let now = self.now_ms();
         self.update(|file| {
             if let Some(runner) = file.runners.iter_mut().find(|r| r.id == runner_id) {
@@ -1987,28 +2293,68 @@ impl RunnerService {
                         let revived = ended_by_misses(session);
                         record_seen(session);
                         if revived {
-                            // It was running all along: the misses that ended
-                            // it were wrong, so it is open again.
                             session.state = SessionState::Active;
                             session.active_since.get_or_insert(now);
                         }
-                        // Listed while no start here is running for it: a
-                        // start that died after its tab made the session. The
-                        // runner's word is the proof the first tab would give.
                         if session.state == SessionState::Starting && !being_started {
                             session.state = SessionState::Active;
                             session.active_since = Some(now);
                         }
                     } else if session.state != SessionState::StopPending {
-                        // A stop-pending session is ended only by the stop path,
-                        // once tmux itself says "not running" (`apply_stop`);
-                        // a listing that merely lacks it never ends it.
                         record_miss(session, now, being_started);
                     }
                 }
             }
             Ok(())
-        })?;
+        })
+    }
+
+    /// Asks the runner which sessions it holds (via persistent supervised daemon
+    /// tunnel when available, else `list_tmux` with `timeout`) and records what
+    /// that says about each open session ([`record_miss`], [`record_seen`]).
+    fn refresh_liveness(&self, runner_id: &str) -> Result<Option<BTreeSet<String>>, RunnerRefusal> {
+        self.refresh_liveness_with_timeout(runner_id, KILL_TIMEOUT)
+    }
+
+    fn refresh_liveness_with_timeout(
+        &self,
+        runner_id: &str,
+        fallback_timeout: Duration,
+    ) -> Result<Option<BTreeSet<String>>, RunnerRefusal> {
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?.clone();
+        let open = runner
+            .sessions
+            .iter()
+            .any(|s| s.state != SessionState::Ended || ended_by_misses(s));
+        if !open {
+            return Ok(Some(BTreeSet::new()));
+        }
+        let live = match self.try_tunnel_liveness(&runner) {
+            TunnelLivenessOutcome::Live(live) => live,
+            TunnelLivenessOutcome::Unreachable => return Ok(None),
+            TunnelLivenessOutcome::FallbackToTmux => {
+                let Some(tools) = runner.tools.clone() else {
+                    return Ok(None);
+                };
+                match self.list_tmux_with_timeout(
+                    &self.env_for(&runner),
+                    &runner.alias,
+                    &tools,
+                    fallback_timeout,
+                ) {
+                    Ok(live) => {
+                        self.record_fallback_connected(&runner.id);
+                        live
+                    }
+                    Err(err) => {
+                        self.record_fallback_disconnected(&runner.id, &err);
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        self.apply_liveness_result(runner_id, &live)?;
         Ok(Some(live))
     }
 
@@ -2084,6 +2430,7 @@ impl RunnerService {
             let removed = file.runners.remove(pos);
             Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
         })?;
+        self.shutdown_runner_tunnel(runner_id);
         self.forget_approvals(runner_id);
         if let Some(path) = known_hosts_to_clean {
             self.remove_owned_known_hosts(&path);
@@ -3473,23 +3820,45 @@ impl RunnerService {
     // ------------------------------------------------------------ sessions
 
     /// The tracked sessions (of `repo_path`'s repository when given), with each
-    /// runner asked once whether they still run. A runner that cannot be asked
-    /// says `unknown`, never `ended`.
+    /// daemon-capable runner queried over its supervised tunnel and plain BYOK
+    /// hosts probed in bounded parallel with a 5-second timeout. A runner that
+    /// cannot be asked says `unknown`, never `ended`.
     pub fn sessions(&self, repo_path: Option<&str>) -> Result<Vec<RunnerSession>, RunnerError> {
         self.gate_features(false)?;
         let filter: Option<PathBuf> = match repo_path {
             Some(path) => Some(validate_repo(path)?),
             None => None,
         };
-        let mut views = Vec::new();
         let ids: Vec<String> = self.load()?.runners.iter().map(|r| r.id.clone()).collect();
+        let ssh_usable = self.ssh_usable();
+        let mut liveness_by_runner: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
+
+        if ssh_usable && !ids.is_empty() {
+            let results: Mutex<BTreeMap<String, Option<BTreeSet<String>>>> =
+                Mutex::new(BTreeMap::new());
+            for chunk in ids.chunks(LIST_IDENTITY_FANOUT) {
+                std::thread::scope(|scope| {
+                    for id in chunk {
+                        let results = &results;
+                        scope.spawn(move || {
+                            let listed = self
+                                .refresh_liveness_with_timeout(id, FALLBACK_LIVENESS_TIMEOUT)
+                                .unwrap_or(None);
+                            results
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .insert(id.clone(), listed);
+                        });
+                    }
+                });
+            }
+            liveness_by_runner = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+        }
+
+        let file = self.load()?;
+        let mut views = Vec::new();
         for id in ids {
-            let listed = if self.ssh_usable() {
-                self.refresh_liveness(&id).unwrap_or(None)
-            } else {
-                None
-            };
-            let file = self.load()?;
+            let listed = liveness_by_runner.get(&id).and_then(|v| v.as_ref());
             let Ok(runner) = Self::runner_in(&file, &id) else {
                 continue;
             };
@@ -3499,9 +3868,7 @@ impl RunnerService {
                         continue;
                     }
                 }
-                // What the runner said, never more: a session it did not list
-                // is `unknown` until enough misses have recorded it ended.
-                let liveness = match &listed {
+                let liveness = match listed {
                     Some(live) if live.contains(&session.id) => "live",
                     Some(_) if session.state == SessionState::Ended => "ended",
                     Some(_) => "unknown",
@@ -3509,8 +3876,6 @@ impl RunnerService {
                 };
                 views.push(Self::session_view(runner, session, liveness));
             }
-            // Records another build wrote that this one cannot read: shown, so
-            // they are not silently lost, and never acted on.
             for record in &runner.unsupported {
                 let view = Self::unsupported_view(runner, record);
                 if let Some(wanted) = &filter {
@@ -3718,6 +4083,28 @@ impl RunnerService {
     /// not reach their runner. It acts only while the laptop is awake, GitPulse
     /// is running and the runner is reachable.
     pub fn tick_once(&self) -> TickReport {
+        // 1. Supervise all persistent daemon tunnels (heartbeat keepalives,
+        //    60-second silent-line detection, and backoff-gated reconnects).
+        let active_tunnels: Vec<(String, Arc<RemoteWorkspaceClient>)> = self
+            .shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(|(id, c)| (id.clone(), Arc::clone(c)))
+            .collect();
+        for (runner_id, client) in active_tunnels {
+            let (_verdict, _decision) = client.poll_heartbeat_now();
+            if !client.stats().connected {
+                if let Err(err) = client.try_reconnect_if_due() {
+                    log::debug!(
+                        target: "runner",
+                        "supervised tunnel reconnect deferred/failed for {runner_id}: {err}"
+                    );
+                }
+            }
+        }
+
         let mut report = TickReport::default();
         let file = match self.load() {
             Ok(file) => file,
@@ -4050,7 +4437,10 @@ pub fn start_tick() -> std::io::Result<std::thread::JoinHandle<()>> {
             // service, which records and logs that.
             Err(_) => true,
         };
-        if !busy {
+        let has_tunnels = SERVICE
+            .get()
+            .is_some_and(|service| service.has_active_tunnels());
+        if !busy && !has_tunnels {
             if let Some(service) = SERVICE.get() {
                 service.set_tick_problem(None);
             }
@@ -4065,6 +4455,22 @@ pub fn start_tick() -> std::io::Result<std::thread::JoinHandle<()>> {
             None => crate::supervisor::note_recovered(KILL_SWITCH_SUBSYSTEM),
         }
     })
+}
+
+fn live_sids_from_ptyd(res: &crate::daemon::protocol::PtydSessionsResult) -> BTreeSet<String> {
+    let mut live = BTreeSet::new();
+    for session in &res.sessions {
+        if let Some(sid) = wire::sid_of_tmux_session(&session.id) {
+            if is_session_id(sid) {
+                live.insert(sid.to_string());
+                continue;
+            }
+        }
+        if is_session_id(&session.id) {
+            live.insert(session.id.clone());
+        }
+    }
+    live
 }
 
 /// The name the kill-switch's degraded state is listed under. Not the thread's
