@@ -719,16 +719,21 @@ fn fingerprint(repo: &Path, private: &Path, common: &Path, probe: &Probe) -> Opt
         field(key, value.as_bytes());
     }
 
-    let replace = ref_cache::git_text(
-        repo,
-        &["refs/replace"],
-        &[
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)",
-            "refs/replace/",
-        ],
-    )
-    .ok()?;
+    let replace = match crate::engine::gix_refs::for_each_ref_name_and_oid(repo, &["refs/replace/"])
+    {
+        Ok(crate::engine::gix_refs::GixRead::Ok(text)) => text,
+        Ok(crate::engine::gix_refs::GixRead::Fallback(_)) => ref_cache::git_text(
+            repo,
+            &["refs/replace"],
+            &[
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)",
+                "refs/replace/",
+            ],
+        )
+        .ok()?,
+        Err(_) => return None,
+    };
     field("replace", replace.as_bytes());
 
     let mut files = vec![

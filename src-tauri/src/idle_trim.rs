@@ -74,6 +74,7 @@ pub fn run_idle_trim_for_epoch<R: tauri::Runtime>(
     let watchers_retired =
         crate::watcher::lifecycle::retire_hibernated_watchers(max_watcher_epoch).retired;
     let ref_cache_evicted = crate::engine::ref_cache::trim_idle();
+    let _gix_pool_evicted = crate::engine::gix_pool::trim_idle();
     let docs_vault_evicted = crate::docs::trim_idle_cache();
     let sqlite_trimmed = trim_idle_sqlite_stores(app);
     let os_allocator_trimmed = trim_os_allocator();

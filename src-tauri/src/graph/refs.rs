@@ -139,21 +139,33 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
         return Ok(HiddenHistory::default());
     }
 
-    let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
-    let listed = crate::engine::ref_cache::git_text(
+    let namespaces = match crate::engine::gix_refs::for_each_ref_names_capped(
         &repo,
-        all_refs,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            count_arg.as_str(),
-            "refs/",
-        ],
-    )?;
+        "refs/",
+        HIDDEN_REF_SCAN_CAP,
+    )? {
+        crate::engine::gix_refs::GixRead::Ok(names) => {
+            ref_scope::hidden_ref_namespaces(names.iter().map(String::as_str))
+        }
+        crate::engine::gix_refs::GixRead::Fallback(_) => {
+            let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
+            let listed = crate::engine::ref_cache::git_text(
+                &repo,
+                all_refs,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    count_arg.as_str(),
+                    "refs/",
+                ],
+            )?;
+            ref_scope::hidden_ref_namespaces(listed.lines())
+        }
+    };
     Ok(HiddenHistory {
         commits,
         capped: commits >= HIDDEN_PROBE_CAP,
-        namespaces: ref_scope::hidden_ref_namespaces(listed.lines()),
+        namespaces,
     })
 }
 
@@ -167,13 +179,18 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
     // creatordate so a CI-tagged monorepo with tens of thousands of them can
     // be capped to the newest REFS_TAG_CAP instead of shipping every chip on
     // every graph load.
-    let mut for_each_ref: Vec<&str> = vec![
-        "for-each-ref",
-        "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
-    ];
     let patterns = ref_scope::decoration_patterns(scope);
-    for_each_ref.extend_from_slice(patterns);
-    let raw = crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?;
+    let raw = match crate::engine::gix_refs::for_each_ref_decorations(&repo, patterns)? {
+        crate::engine::gix_refs::GixRead::Ok(text) => text,
+        crate::engine::gix_refs::GixRead::Fallback(_) => {
+            let mut for_each_ref: Vec<&str> = vec![
+                "for-each-ref",
+                "--format=%(objectname)%00%(refname)%00%(objecttype)%00%(*objectname)%00%(creatordate:unix)%01",
+            ];
+            for_each_ref.extend_from_slice(patterns);
+            crate::engine::ref_cache::git_text(&repo, patterns, &for_each_ref)?
+        }
+    };
     let remote_names = crate::engine::git_reader::configured_remote_names(&repo);
 
     // A detached HEAD makes this exit 1, which is an answer: no current
@@ -280,9 +297,13 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
     // A detached HEAD points at a commit no branch names; without this the
     // graph shows no "you are here" at all.
     if current_branch.is_empty() {
-        if let Ok(head) = with_spawn_source("graph.refs.detached_head", || {
-            git_text(&repo, &["rev-parse", "HEAD"])
-        }) {
+        let detached_head = match crate::engine::gix_refs::rev_parse_head(&repo) {
+            Ok(crate::engine::gix_refs::GixRead::Ok(head)) => Ok(head),
+            _ => with_spawn_source("graph.refs.detached_head", || {
+                git_text(&repo, &["rev-parse", "HEAD"])
+            }),
+        };
+        if let Ok(head) = detached_head {
             let head = head.trim().to_string();
             if !head.is_empty() {
                 decorations.push(RefDecoration {
