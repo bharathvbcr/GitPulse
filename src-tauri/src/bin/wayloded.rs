@@ -504,7 +504,32 @@ fn main() {
                     waylode_lib::procguard::exit(1);
                 }
             };
-            let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            let pinned_org_key = waylode_lib::remote::config::RemoteControlConfig::load_from_dir(
+                &config_dir,
+            )
+            .ok()
+            .filter(|cfg| cfg.org_policy_bundle.is_some())
+            .and_then(|cfg| {
+                let anchor = waylode_lib::remote::revocations::PlatformTrustAnchor::new(
+                    &cfg.keychain_access_group,
+                );
+                use waylode_lib::remote::revocations::TrustAnchorProvider as _;
+                match anchor.pinned_org_verifying_key() {
+                    Ok(key) => key,
+                    Err(err) => {
+                        log::error!(
+                            target: "wayloded",
+                            "failed to load pinned org verifying key from OS Keychain: {err}"
+                        );
+                        None
+                    }
+                }
+            });
+            let code = waylode_lib::remote::run_relay_mode(
+                &config_dir,
+                relay_cfg.once,
+                pinned_org_key.as_ref(),
+            );
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {

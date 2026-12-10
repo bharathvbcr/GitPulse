@@ -251,9 +251,14 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         "nonce_abc",
         NOW - 5,
         NOW + 120,
+        true,
     )
     .expect("signing bytes");
     assert!(signing_bytes.starts_with(b"gitpulse-approval/v1\n{"));
+    assert!(
+        String::from_utf8_lossy(&signing_bytes).contains("\"step_up_verified\":true"),
+        "signing bytes must cover step_up_verified"
+    );
 
     let decision = sign_approval_decision_software(
         &MOBILE_P256_SECRET,
@@ -265,8 +270,46 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         "nonce_abc",
         NOW - 5,
         NOW + 120,
+        true,
     )
     .expect("signed decision");
+    assert!(decision.step_up_verified);
+
+    // Tampering with step_up_verified MUST invalidate the P-256 signature.
+    let mut tampered_step_up = decision.clone();
+    tampered_step_up.step_up_verified = false;
+    let rev_list_check =
+        issue_revocation_list(&IDENTITY_SEED, 1, NOW - 30, NOW + 3600, vec![]).expect("rev list");
+    assert!(matches!(
+        verify_approval_decision(
+            &tampered_step_up,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list_check,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Also verify build_approval_signing_bytes matches approval_signing_bytes.
+    let ffi_signing_bytes = uniffi_api::build_approval_signing_bytes(
+        "dev_host_01",
+        "tkt_1001",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_abc",
+        NOW - 5,
+        NOW + 120,
+        true,
+    )
+    .expect("ffi signing bytes");
+    assert_eq!(ffi_signing_bytes, signing_bytes);
 
     let rev_list = issue_revocation_list(&IDENTITY_SEED, 1, NOW - 30, NOW + 3600, vec![])
         .expect("revocation list");
@@ -982,6 +1025,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
         "n2",
         NOW - 1,
         NOW + 60,
+        false,
     )
     .unwrap();
     assert!(matches!(
@@ -1256,6 +1300,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
 
     let decision_kind: ApprovalDecisionKind =
         serde_json::from_value(app_vec["decision"].clone()).unwrap();
+    let step_up_verified = app_vec["step_up_verified"].as_bool().unwrap_or(false);
     let signing_bytes = approval_signing_bytes(
         app_vec["host_id"].as_str().unwrap(),
         app_vec["ticket_id"].as_str().unwrap(),
@@ -1264,6 +1309,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
         app_vec["nonce"].as_str().unwrap(),
         app_vec["issued_at"].as_i64().unwrap(),
         app_vec["expires_at"].as_i64().unwrap(),
+        step_up_verified,
     )
     .unwrap();
     assert_eq!(
@@ -1290,6 +1336,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
         app_vec["nonce"].as_str().unwrap(),
         app_vec["issued_at"].as_i64().unwrap(),
         app_vec["expires_at"].as_i64().unwrap(),
+        step_up_verified,
     )
     .unwrap();
     // RFC 6979 deterministic ECDSA-P256 matches vector signature byte-for-byte.

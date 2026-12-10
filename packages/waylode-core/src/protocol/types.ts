@@ -127,6 +127,7 @@ export interface SignedApprovalDecision {
   nonce: string;
   issued_at: number;
   expires_at: number;
+  step_up_verified?: boolean;
   device_id: string;
   sig_p256_der_b64: string;
 }
@@ -139,6 +140,7 @@ const ALLOWED_DECISION_KEYS = new Set<string>([
   "nonce",
   "issued_at",
   "expires_at",
+  "step_up_verified",
   "device_id",
   "sig_p256_der_b64",
 ]);

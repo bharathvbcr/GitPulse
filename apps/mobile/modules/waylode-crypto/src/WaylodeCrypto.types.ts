@@ -76,6 +76,7 @@ export interface SignedApprovalDecision {
   readonly nonce: string;
   readonly issued_at: number;
   readonly expires_at: number;
+  readonly step_up_verified?: boolean;
   readonly device_id: string;
   readonly sig_p256_der_b64: string;
 }
@@ -225,6 +226,7 @@ const ALLOWED_SIGNED_DECISION_KEYS = new Set([
   "nonce",
   "issued_at",
   "expires_at",
+  "step_up_verified",
   "device_id",
   "sig_p256_der_b64",
 ]);
@@ -308,6 +310,10 @@ export function assertValidSignedApprovalDecision(
 
   if (typeof record.issued_at !== "number" || typeof record.expires_at !== "number") {
     throw new Error("Invalid SignedApprovalDecision: issued_at and expires_at must be numbers.");
+  }
+
+  if (record.step_up_verified !== undefined && typeof record.step_up_verified !== "boolean") {
+    throw new Error("Invalid SignedApprovalDecision: step_up_verified must be a boolean.");
   }
 
   assertNoRawKeyMaterial(record, "SignedApprovalDecision");

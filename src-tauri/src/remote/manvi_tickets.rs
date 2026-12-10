@@ -99,9 +99,6 @@ pub struct ManviMobileDecision {
     /// Must always be `false`; mobile is forbidden from caching Manvi grants.
     #[serde(default)]
     pub cache_requested: bool,
-    /// True when the mobile device performed biometric step-up verification.
-    #[serde(default)]
-    pub step_up_confirmed: bool,
 }
 
 /// Single-use, hash-bound, TTL'd Manvi override grant minted from a verified
@@ -394,22 +391,6 @@ impl ManviTicketBridge {
             );
             return Err(ManviTicketError::CachedGrantForbidden);
         }
-        if self.policy == RemoteApprovalPolicy::StepUp
-            && decision.signed.decision == ApprovalDecisionKind::AllowOnce
-            && !decision.step_up_confirmed
-        {
-            self.record_audit(
-                now_secs,
-                "decision_refused",
-                &decision.signed.ticket_id,
-                None,
-                Some(&decision.signed.device_id),
-                "",
-                &decision.signed.input_sha256,
-                "step_up_required",
-            );
-            return Err(ManviTicketError::StepUpRequired);
-        }
 
         // Peek open ticket to get expected hash & expiry before verifying signature.
         let expected_action_sha256 = {
@@ -444,6 +425,25 @@ impl ManviTicketBridge {
             now_secs,
         )
         .map_err(|e| ManviTicketError::ProtocolVerificationFailed(e.to_string()))?;
+
+        // Enforce Enterprise StepUp policy strictly against the P-256-signed
+        // `step_up_verified` claim (never an unsigned outer boolean).
+        if self.policy == RemoteApprovalPolicy::StepUp
+            && verified_kind == ApprovalDecisionKind::AllowOnce
+            && !decision.signed.step_up_verified
+        {
+            self.record_audit(
+                now_secs,
+                "decision_refused",
+                &decision.signed.ticket_id,
+                None,
+                Some(&decision.signed.device_id),
+                "",
+                &decision.signed.input_sha256,
+                "step_up_required",
+            );
+            return Err(ManviTicketError::StepUpRequired);
+        }
 
         // Commit nonce to prevent replays.
         {

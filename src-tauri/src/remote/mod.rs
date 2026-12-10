@@ -65,8 +65,71 @@ pub fn run_relay_mode(
         }
     };
 
+    // Production trust anchor ONLY — never falls back to an in-memory anchor!
+    let platform_trust = PlatformTrustAnchor::new(&cfg.keychain_access_group);
+    let keychain_org_key = if pinned_org_key.is_none() && cfg.org_policy_bundle.is_some() {
+        match platform_trust.pinned_org_verifying_key() {
+            Ok(key) => key,
+            Err(err) => {
+                log::error!(
+                    target: "wayloded",
+                    "failed to load pinned org verifying key from OS Keychain: {err}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let effective: EffectiveRelayConfig = match evaluate_relay_gate(
+        &cfg,
+        pinned_org_key.or(keychain_org_key.as_ref()),
+        now_unix_secs(),
+    ) {
+        Ok(effective) => effective,
+        Err(refusal) => {
+            log::error!(target: "wayloded", "{refusal}");
+            return refusal.exit_code();
+        }
+    };
+
+    run_relay_with_trust_anchor(config_dir, once, &effective, &platform_trust)
+}
+
+/// Runs the full relay startup gate and lifecycle against an explicit
+/// [`TrustAnchorProvider`] (loading `pinned_org_verifying_key` from `trust`
+/// before calling [`evaluate_relay_gate`]).
+pub fn run_relay_mode_with_trust_anchor(
+    config_dir: &Path,
+    once: bool,
+    trust: &dyn TrustAnchorProvider,
+) -> i32 {
+    let cfg = match RemoteControlConfig::load_from_dir(config_dir) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            log::error!(target: "wayloded", "failed to load remote-control config: {err}");
+            return 1;
+        }
+    };
+
+    let pinned_org_key = if cfg.org_policy_bundle.is_some() {
+        match trust.pinned_org_verifying_key() {
+            Ok(key) => key,
+            Err(err) => {
+                log::error!(
+                    target: "wayloded",
+                    "failed to load pinned org verifying key from trust anchor: {err}"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let effective: EffectiveRelayConfig =
-        match evaluate_relay_gate(&cfg, pinned_org_key, now_unix_secs()) {
+        match evaluate_relay_gate(&cfg, pinned_org_key.as_ref(), now_unix_secs()) {
             Ok(effective) => effective,
             Err(refusal) => {
                 log::error!(target: "wayloded", "{refusal}");
@@ -74,9 +137,7 @@ pub fn run_relay_mode(
             }
         };
 
-    // Production trust anchor ONLY — never falls back to an in-memory anchor!
-    let platform_trust = PlatformTrustAnchor::new(&effective.keychain_access_group);
-    run_relay_with_trust_anchor(config_dir, once, &effective, &platform_trust)
+    run_relay_with_trust_anchor(config_dir, once, &effective, trust)
 }
 
 /// Core relay lifecycle parameterized over [`TrustAnchorProvider`].
