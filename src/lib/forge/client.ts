@@ -45,6 +45,13 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+/** Envelope returned by Linear and Jira issue import commands. */
+export interface TrackerImportResult {
+  items: WorkbenchImportedTask[];
+  truncated: boolean;
+  total_count?: number;
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -84,8 +91,8 @@ export function postForgeNote(
 export function importLinearIssues(
   teamKey: string | null | undefined,
   limit = 20,
-): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_linear", {
+): Promise<TrackerImportResult> {
+  return invoke<TrackerImportResult>("cmd_tracker_import_linear", {
     teamKey: teamKey?.trim() ? teamKey.trim() : null,
     limit,
   });
@@ -96,8 +103,8 @@ export function importJiraIssues(params: {
   jql: string;
   email?: string | null;
   limit?: number;
-}): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_jira", {
+}): Promise<TrackerImportResult> {
+  return invoke<TrackerImportResult>("cmd_tracker_import_jira", {
     siteBaseUrl: params.siteBaseUrl.trim(),
     jql: params.jql.trim(),
     email: params.email?.trim() ? params.email.trim() : null,

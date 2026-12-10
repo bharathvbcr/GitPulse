@@ -338,6 +338,22 @@
           check("backend warnings are shown, not swallowed", () => text().includes("gh is older than 2.40"));
           check("the workflow truncation notice counts what was fetched, not the preview", () => text().includes("Showing 12 workflows; more exist."));
           check("the run truncation notice counts what was fetched, not the preview", () => text().includes("Showing the 15 most recent runs; older runs exist."));
+          check("truncated sections offer 'View all on GitHub' deep links", () => {
+            const prsLink = button("View all on GitHub", section("Open pull requests"));
+            const issuesLink = button("View all on GitHub", section("Open issues"));
+            const wfLink = button("View all on GitHub", section("Workflows"));
+            const runsLink = button("View all on GitHub", section("Workflow runs"));
+            if (!prsLink || !issuesLink || !wfLink || !runsLink) return false;
+            const before = opened.length;
+            prsLink.click();
+            issuesLink.click();
+            wfLink.click();
+            runsLink.click();
+            const added = opened.slice(before);
+            return added.includes("https://github.com/acme/app/pulls") &&
+              added.includes("https://github.com/acme/app/issues") &&
+              added.includes("https://github.com/acme/app/actions");
+          });
 
           // ---- the rail: deploy section first, previews second -------------
           const heading = (name) => $$("h3", stage).find((el) => words(el) === name);
@@ -348,7 +364,7 @@
             !!(firebase.compareDocumentPosition(heading("Workflow runs")) & Node.DOCUMENT_POSITION_FOLLOWING) &&
             !!(firebase.compareDocumentPosition(heading("Releases")) & Node.DOCUMENT_POSITION_FOLLOWING));
           const wfRows = () => $$("button[aria-label^='Dispatch ']", section("Workflows"));
-          const wfExpander = () => button("Show all 12 workflows") ?? button("Show fewer", section("Workflows"));
+          const wfExpander = () => button("Show 12 loaded workflows") ?? button("Show fewer", section("Workflows"));
           check("workflows preview five, with an expander that is collapsed", () =>
             wfRows().length === 5 && wfExpander()?.getAttribute("aria-expanded") === "false");
           const previewRowHeight = $("button[aria-label^='Dispatch ']", section("Workflows")).parentElement.getBoundingClientRect().height;
@@ -365,7 +381,7 @@
           const runsSection = () => section("Workflow runs");
           // The last such control in the section: the duration timeline above the
           // cards has an expander of its own.
-          const runExpander = () => $$("button", runsSection()).filter((el) => ["Show all 15 runs", "Show fewer"].includes(words(el))).at(-1);
+          const runExpander = () => $$("button", runsSection()).filter((el) => ["Show 15 loaded runs", "Show fewer"].includes(words(el))).at(-1);
           check("runs preview five cards, with a collapsed expander", () =>
             runTitles().length === 5 && runExpander()?.getAttribute("aria-expanded") === "false");
           check("the duration timeline measures every run the filter admits, not the five cards", () =>
@@ -402,6 +418,8 @@
             const list = $('[role="tablist"][aria-label="Pull request filter"]', stage);
             return !!list && list.classList.contains("gp-liquid-tabs") === isMacOS();
           });
+          check("truncated All pull requests facet renders N+ instead of bare fetch cap", () =>
+            words(facet("All")).endsWith("5+"));
           for (const label of ["Failing", "Drafts", "Awaiting review"]) {
             facet(label).click();
             await settle();

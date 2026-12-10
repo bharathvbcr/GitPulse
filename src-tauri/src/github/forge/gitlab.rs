@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePage, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -52,7 +53,11 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_response(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
@@ -72,7 +77,22 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
+    }
+}
+
+/// Builds a [`ForgePage`] from parsed GitLab items and pagination headers (`X-Total`, `X-Next-Page`).
+pub fn gitlab_page_from_headers<T>(
+    items: Vec<T>,
+    x_total: Option<u64>,
+    x_next_page: Option<&str>,
+) -> ForgePage<T> {
+    let has_next_page = x_next_page.map(str::trim).is_some_and(|s| !s.is_empty());
+    let exceeds_page = x_total.is_some_and(|total| total > items.len() as u64);
+    ForgePage {
+        items,
+        truncated: has_next_page || exceeds_page,
+        total_count: x_total,
     }
 }
 
@@ -84,19 +104,37 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+    ) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+        let resp = self.get_response(repo, "merge_requests?state=opened&per_page=30")?;
+        let items = parse_gitlab_mrs(&resp.body)?;
+        Ok(gitlab_page_from_headers(
+            items,
+            resp.x_total,
+            resp.x_next_page.as_deref(),
+        ))
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines?per_page=20")?;
-        parse_gitlab_pipelines(&body)
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<ForgePage<ForgePipelineRun>, CommandError> {
+        let resp = self.get_response(repo, "pipelines?per_page=20")?;
+        let items = parse_gitlab_pipelines(&resp.body)?;
+        Ok(gitlab_page_from_headers(
+            items,
+            resp.x_total,
+            resp.x_next_page.as_deref(),
+        ))
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
-        parse_gitlab_issues(&body)
+    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<ForgePage<ForgeIssue>, CommandError> {
+        let resp = self.get_response(repo, "issues?state=opened&per_page=30")?;
+        let items = parse_gitlab_issues(&resp.body)?;
+        Ok(gitlab_page_from_headers(
+            items,
+            resp.x_total,
+            resp.x_next_page.as_deref(),
+        ))
     }
 
     fn post_note(
@@ -381,5 +419,20 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn derives_gitlab_truncation_and_totals_from_headers() {
+        let capped = gitlab_page_from_headers(vec![1, 2, 3], Some(87), Some("2"));
+        assert!(capped.truncated);
+        assert_eq!(capped.total_count, Some(87));
+
+        let next_only = gitlab_page_from_headers(vec![1, 2], None, Some("2"));
+        assert!(next_only.truncated);
+        assert_eq!(next_only.total_count, None);
+
+        let complete = gitlab_page_from_headers(vec![1, 2], Some(2), Some(""));
+        assert!(!complete.truncated);
+        assert_eq!(complete.total_count, Some(2));
     }
 }

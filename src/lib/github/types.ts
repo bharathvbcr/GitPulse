@@ -96,6 +96,8 @@ export interface WorkflowsReport {
   cli_present: boolean;
   workflows: WorkflowInfo[];
   truncated: boolean;
+  /** Exact total number of workflows when known from the forge. */
+  total_count?: number;
   error: string | null;
 }
 
@@ -169,12 +171,16 @@ export interface GitHubContextBase {
   workflow_runs: WorkflowRunInfo[];
   releases: ReleaseInfo[];
   releases_truncated?: boolean;
+  /** Exact total number of releases when the forge reports one. */
+  releases_total_count?: number;
   releases_error?: string | null;
   error?: string | null;
   /** Set when the workflow-run listing could not run or be parsed. */
   runs_error?: string | null;
   /** True when more workflow runs exist than the display cap kept. */
   runs_truncated?: boolean;
+  /** Exact total number of workflow runs when the forge reports one. */
+  runs_total_count?: number;
   /**
    * Section-level degradations that did not fail the whole context (e.g. a
    * PR-listing parse failure). Empty while everything fetched cleanly.
@@ -256,10 +262,14 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  /** Exact total number of open pull requests when the forge reports one. */
+  prs_total_count?: number;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  /** Exact total number of open issues when the forge reports one. */
+  issues_total_count?: number;
   issues_error?: string | null;
 }

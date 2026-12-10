@@ -178,6 +178,24 @@ pub fn map_tracker_priority(raw: &str) -> &'static str {
     }
 }
 
+/// Envelope returned by Linear and Jira issue imports so callers know when the
+/// single-page fetch cap withheld additional matching issues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerImportResult {
+    pub items: Vec<WorkbenchImportedTask>,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
+}
+
+/// Parsed tracker issues along with upstream pagination metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerIssuePage {
+    pub items: Vec<TrackerIssue>,
+    pub truncated: bool,
+    pub total_count: Option<u64>,
+}
+
 // ---------------------------------------------------------------------------
 // Linear GraphQL Client & Parser
 // ---------------------------------------------------------------------------
@@ -187,7 +205,7 @@ pub fn map_tracker_priority(raw: &str) -> &'static str {
 pub fn fetch_linear_issues(
     team_key: Option<&str>,
     limit: usize,
-) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
+) -> Result<TrackerImportResult, CommandError> {
     let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
         .ok_or_else(|| {
             CommandError::from(
@@ -203,6 +221,7 @@ pub fn fetch_linear_issues(
                issues(first: $first, filter: { team: { key: { eq: $team } } }) { \
                  nodes { id identifier title description priorityLabel url updatedAt \
                    state { name type } assignee { name } labels { nodes { name } } } \
+                 pageInfo { hasNextPage } \
                } \
              }",
             serde_json::json!({ "team": team, "first": cap }),
@@ -213,6 +232,7 @@ pub fn fetch_linear_issues(
                issues(first: $first) { \
                  nodes { id identifier title description priorityLabel url updatedAt \
                    state { name type } assignee { name } labels { nodes { name } } } \
+                 pageInfo { hasNextPage } \
                } \
              }",
             serde_json::json!({ "first": cap }),
@@ -228,11 +248,16 @@ pub fn fetch_linear_issues(
             resp.status
         )));
     }
-    let issues = parse_linear_issues_response(&resp.body)?;
-    Ok(issues
-        .iter()
-        .map(map_tracker_issue_to_workbench_task)
-        .collect())
+    let page = parse_linear_issues_page(&resp.body)?;
+    Ok(TrackerImportResult {
+        items: page
+            .items
+            .iter()
+            .map(map_tracker_issue_to_workbench_task)
+            .collect(),
+        truncated: page.truncated,
+        total_count: page.total_count,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -255,9 +280,17 @@ struct LinearData {
 }
 
 #[derive(Debug, Deserialize)]
+struct LinearPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct LinearIssueConnection {
     #[serde(default)]
     nodes: Vec<LinearIssueNode>,
+    #[serde(rename = "pageInfo", default)]
+    page_info: Option<LinearPageInfo>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -301,8 +334,9 @@ struct LinearIssueNode {
     labels: Option<LinearLabels>,
 }
 
-/// Parses a Linear GraphQL `issues` response into normalized [`TrackerIssue`] entries.
-pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, CommandError> {
+/// Parses a Linear GraphQL `issues` response into normalized [`TrackerIssue`] entries
+/// along with `pageInfo.hasNextPage` truncation metadata.
+pub fn parse_linear_issues_page(bytes: &[u8]) -> Result<TrackerIssuePage, CommandError> {
     let parsed: LinearGraphQlResp = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Linear GraphQL response: {e}")))?;
     if !parsed.errors.is_empty() {
@@ -312,8 +346,14 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
             joined.join("; ")
         )));
     }
-    let nodes = parsed.data.map(|d| d.issues.nodes).unwrap_or_default();
-    Ok(nodes
+    let (nodes, truncated) = match parsed.data {
+        Some(d) => (
+            d.issues.nodes,
+            d.issues.page_info.map(|p| p.has_next_page).unwrap_or(false),
+        ),
+        None => (Vec::new(), false),
+    };
+    let items = nodes
         .into_iter()
         .map(|n| {
             let status_raw = n
@@ -344,7 +384,17 @@ pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, C
                 updated_at: n.updated_at,
             }
         })
-        .collect())
+        .collect();
+    Ok(TrackerIssuePage {
+        items,
+        truncated,
+        total_count: None,
+    })
+}
+
+/// Parses a Linear GraphQL `issues` response into normalized [`TrackerIssue`] entries.
+pub fn parse_linear_issues_response(bytes: &[u8]) -> Result<Vec<TrackerIssue>, CommandError> {
+    parse_linear_issues_page(bytes).map(|page| page.items)
 }
 
 // ---------------------------------------------------------------------------
@@ -357,7 +407,7 @@ pub fn fetch_jira_issues(
     jql: &str,
     email: Option<&str>,
     limit: usize,
-) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
+) -> Result<TrackerImportResult, CommandError> {
     let base = validate_https_api_base(site_base_url)?;
     let host = base.host_str().unwrap_or("jira").to_string();
     let token =
@@ -395,17 +445,28 @@ pub fn fetch_jira_issues(
             resp.status
         )));
     }
-    let issues = parse_jira_search_response(&resp.body, base.as_str().trim_end_matches('/'))?;
-    Ok(issues
-        .iter()
-        .map(map_tracker_issue_to_workbench_task)
-        .collect())
+    let page = parse_jira_search_page(&resp.body, base.as_str().trim_end_matches('/'))?;
+    Ok(TrackerImportResult {
+        items: page
+            .items
+            .iter()
+            .map(map_tracker_issue_to_workbench_task)
+            .collect(),
+        truncated: page.truncated,
+        total_count: page.total_count,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 struct JiraSearchResp {
     #[serde(default)]
     issues: Vec<JiraIssueRaw>,
+    #[serde(rename = "isLast", default)]
+    is_last: Option<bool>,
+    #[serde(rename = "nextPageToken", default)]
+    next_page_token: Option<String>,
+    #[serde(default)]
+    total: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -441,15 +502,22 @@ struct JiraIssueRaw {
     fields: JiraFields,
 }
 
-/// Parses a Jira REST v3 search response (including Atlassian Document Format descriptions).
-pub fn parse_jira_search_response(
+/// Parses a Jira REST v3 search response (including Atlassian Document Format descriptions)
+/// along with pagination metadata (`isLast`, `nextPageToken`, `total`).
+pub fn parse_jira_search_page(
     bytes: &[u8],
     site_base_url: &str,
-) -> Result<Vec<TrackerIssue>, CommandError> {
+) -> Result<TrackerIssuePage, CommandError> {
     let parsed: JiraSearchResp = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Jira REST v3 JSON: {e}")))?;
     let base = site_base_url.trim_end_matches('/');
-    Ok(parsed
+    let has_next_token = parsed
+        .next_page_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let total_count = parsed.total;
+    let items: Vec<TrackerIssue> = parsed
         .issues
         .into_iter()
         .map(|issue| {
@@ -482,7 +550,22 @@ pub fn parse_jira_search_response(
                 updated_at: issue.fields.updated,
             }
         })
-        .collect())
+        .collect();
+    let exceeds_page = total_count.is_some_and(|total| total > items.len() as u64);
+    let truncated = has_next_token || parsed.is_last == Some(false) || exceeds_page;
+    Ok(TrackerIssuePage {
+        items,
+        truncated,
+        total_count,
+    })
+}
+
+/// Parses a Jira REST v3 search response (including Atlassian Document Format descriptions).
+pub fn parse_jira_search_response(
+    bytes: &[u8],
+    site_base_url: &str,
+) -> Result<Vec<TrackerIssue>, CommandError> {
+    parse_jira_search_page(bytes, site_base_url).map(|page| page.items)
 }
 
 /// Extracts readable plain text from Jira's Atlassian Document Format (ADF) JSON tree
@@ -615,5 +698,53 @@ mod tests {
         assert_eq!(task.status, "done");
         assert_eq!(task.priority, "urgent");
         assert_eq!(task.outbox_seed.canonical_payload["state"], "closed");
+    }
+
+    #[test]
+    fn linear_and_jira_parsers_report_truncation_metadata() {
+        let linear_json = br#"{
+            "data": {
+                "issues": {
+                    "nodes": [{
+                        "id": "lin-1",
+                        "identifier": "ENG-1",
+                        "title": "First issue"
+                    }],
+                    "pageInfo": { "hasNextPage": true }
+                }
+            }
+        }"#;
+        let linear_page = parse_linear_issues_page(linear_json).unwrap();
+        assert_eq!(linear_page.items.len(), 1);
+        assert!(linear_page.truncated);
+        assert_eq!(linear_page.total_count, None);
+
+        let jira_jql_json = br#"{
+            "isLast": false,
+            "nextPageToken": "tok-page-2",
+            "issues": [{
+                "id": "101",
+                "key": "WAY-1",
+                "fields": { "summary": "First Jira issue" }
+            }]
+        }"#;
+        let jira_jql_page =
+            parse_jira_search_page(jira_jql_json, "https://acme.atlassian.net").unwrap();
+        assert_eq!(jira_jql_page.items.len(), 1);
+        assert!(jira_jql_page.truncated);
+        assert_eq!(jira_jql_page.total_count, None);
+
+        let jira_total_json = br#"{
+            "total": 124,
+            "issues": [{
+                "id": "102",
+                "key": "WAY-2",
+                "fields": { "summary": "Second Jira issue" }
+            }]
+        }"#;
+        let jira_total_page =
+            parse_jira_search_page(jira_total_json, "https://acme.atlassian.net").unwrap();
+        assert!(jira_total_page.truncated);
+        assert_eq!(jira_total_page.total_count, Some(124));
     }
 }

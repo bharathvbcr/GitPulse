@@ -63,6 +63,8 @@
   let jiraEmail = $state("");
   let fetchLimit = $state(20);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
+  let fetchedTruncated = $state(false);
+  let fetchedTotalCount = $state<number | null>(null);
   let selectedIds = $state<Set<string>>(new Set());
 
   $effect(() => {
@@ -157,8 +159,10 @@
     busy = true;
     error = null;
     notice = null;
+    fetchedTruncated = false;
+    fetchedTotalCount = null;
     try {
-      const items =
+      const result =
         trackerKind === "linear"
           ? await importLinearIssues(linearTeamKey || null, fetchLimit)
           : await importJiraIssues({
@@ -167,9 +171,20 @@
               email: jiraEmail || null,
               limit: fetchLimit,
             });
-      fetchedTasks = items;
-      selectedIds = new Set(items.map((item) => item.id));
-      notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
+      fetchedTasks = result.items;
+      fetchedTruncated = result.truncated;
+      fetchedTotalCount = result.total_count ?? null;
+      selectedIds = new Set(result.items.map((item) => item.id));
+      const trackerLabel = trackerKind === "linear" ? "Linear" : "Jira";
+      if (result.truncated) {
+        const totalLabel =
+          result.total_count != null && result.total_count >= result.items.length
+            ? result.total_count.toLocaleString()
+            : `${result.items.length}+`;
+        notice = `Fetched ${result.items.length} of ${totalLabel} matching issue(s) from ${trackerLabel}.`;
+      } else {
+        notice = `Fetched ${result.items.length} issue(s) from ${trackerLabel}.`;
+      }
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -381,7 +396,11 @@
                   class="gp-seg-btn"
                   aria-pressed={trackerKind === "linear"}
                   data-active={trackerKind === "linear"}
-                  onclick={() => (trackerKind = "linear")}
+                  onclick={() => {
+                    trackerKind = "linear";
+                    fetchedTruncated = false;
+                    fetchedTotalCount = null;
+                  }}
                 >
                   Linear
                 </button>
@@ -390,7 +409,11 @@
                   class="gp-seg-btn"
                   aria-pressed={trackerKind === "jira"}
                   data-active={trackerKind === "jira"}
-                  onclick={() => (trackerKind = "jira")}
+                  onclick={() => {
+                    trackerKind = "jira";
+                    fetchedTruncated = false;
+                    fetchedTotalCount = null;
+                  }}
                 >
                   Jira
                 </button>
@@ -436,6 +459,14 @@
 
           {#if fetchedTasks.length > 0}
             <div class="flex flex-col gap-2" data-testid="tracker-results">
+              {#if fetchedTruncated}
+                <div class="gp-notice" data-tone="warn" role="status" data-testid="tracker-truncation-warning">
+                  Showing {fetchedTasks.length} of {fetchedTotalCount != null && fetchedTotalCount >= fetchedTasks.length ? fetchedTotalCount.toLocaleString() : `${fetchedTasks.length}+`} matching issues.
+                  {trackerKind === "linear"
+                    ? "Narrow the Linear team filter to see more specific issues."
+                    : "Narrow the JQL filter to see more specific issues."}
+                </div>
+              {/if}
               <div class="flex items-center justify-between gap-2">
                 <span class="text-meta text-textMuted">{selectedIds.size} of {fetchedTasks.length} selected</span>
                 <button

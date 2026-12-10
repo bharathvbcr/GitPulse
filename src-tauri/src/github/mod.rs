@@ -144,6 +144,9 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    /// Exact total number of open pull requests when the forge reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_total_count: Option<u64>,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -151,6 +154,9 @@ pub struct GitHubContext {
     pub prs_error: Option<String>,
     pub issues: Vec<IssueInfo>,
     pub issues_truncated: bool,
+    /// Exact total number of open issues when the forge reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issues_total_count: Option<u64>,
     pub issues_error: Option<String>,
     pub workflow_runs: Vec<WorkflowRunInfo>,
     /// Set when the `gh` workflow-run listing could not run or be parsed,
@@ -160,10 +166,16 @@ pub struct GitHubContext {
     /// True when more workflow runs exist than the display cap kept.
     #[serde(default)]
     pub runs_truncated: bool,
+    /// Exact total number of workflow runs when the forge reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_total_count: Option<u64>,
     #[serde(default)]
     pub releases: Vec<ReleaseInfo>,
     #[serde(default)]
     pub releases_truncated: bool,
+    /// Exact total number of releases when the forge reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_total_count: Option<u64>,
     #[serde(default)]
     pub releases_error: Option<String>,
     pub error: Option<String>,
@@ -3181,15 +3193,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total_count: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total_count: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total_count: None,
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
@@ -3205,15 +3221,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total_count: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total_count: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total_count: None,
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
@@ -3231,15 +3251,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total_count: None,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
+            issues_total_count: None,
             runs_error: None,
             issues_error: None,
             workflow_runs: Vec::new(),
             runs_truncated: false,
+            runs_total_count: None,
             releases: Vec::new(),
             releases_truncated: false,
+            releases_total_count: None,
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
@@ -3371,15 +3395,19 @@ fn assemble_github_context(
         html_url,
         pull_requests,
         prs_truncated,
+        prs_total_count: None,
         prs_error: pr_error.map(CommandError::into_message),
         issues,
         issues_truncated,
+        issues_total_count: None,
         issues_error: issues_error.map(CommandError::into_message),
         workflow_runs,
         runs_error: runs_error.map(CommandError::into_message),
         runs_truncated,
+        runs_total_count: None,
         releases,
         releases_truncated,
+        releases_total_count: None,
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,

@@ -44,6 +44,9 @@ pub struct WorkflowsReport {
     pub cli_present: bool,
     pub workflows: Vec<WorkflowInfo>,
     pub truncated: bool,
+    /// Exact total number of workflows when known from the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -54,6 +57,7 @@ impl WorkflowsReport {
             cli_present,
             workflows: Vec::new(),
             truncated: false,
+            total_count: None,
             error,
         }
     }
@@ -298,6 +302,7 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
             cli_present: true,
             workflows,
             truncated,
+            total_count: None,
             error: None,
         },
         Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),

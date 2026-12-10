@@ -57,20 +57,22 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       body: "LGTM",
     });
 
-    invokeMock.mockResolvedValueOnce([]);
-    await importLinearIssues(" ENG ", 15);
+    invokeMock.mockResolvedValueOnce({ items: [], truncated: true });
+    const linearRes = await importLinearIssues(" ENG ", 15);
+    expect(linearRes).toEqual({ items: [], truncated: true });
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_linear", {
       teamKey: "ENG",
       limit: 15,
     });
 
-    invokeMock.mockResolvedValueOnce([]);
-    await importJiraIssues({
+    invokeMock.mockResolvedValueOnce({ items: [], truncated: true, total_count: 142 });
+    const jiraRes = await importJiraIssues({
       siteBaseUrl: "https://acme.atlassian.net",
       jql: "project = WAY",
       email: "ada@example.com",
       limit: 10,
     });
+    expect(jiraRes).toEqual({ items: [], truncated: true, total_count: 142 });
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_jira", {
       siteBaseUrl: "https://acme.atlassian.net",
       jql: "project = WAY",
