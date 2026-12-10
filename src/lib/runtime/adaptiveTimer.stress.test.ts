@@ -71,19 +71,91 @@ describe("createAdaptiveTimer", () => {
     expect(env.pending).toBe(1);
   });
 
-  it("does not arm while hidden, catches up once on return, and does not stack", () => {
+  it("does not arm while hidden, catches up asynchronously on return, and does not stack", () => {
+    let clock = 10_000;
     const env = fakeHost(true);
     let ticks = 0;
-    createAdaptiveTimer(() => (ticks += 1), 1_000, env.host);
+    createAdaptiveTimer(() => (ticks += 1), 1_000, env.host, {
+      now: () => clock,
+      focusJitterMs: 50,
+    });
     expect(env.pending).toBe(0);
+    env.setHidden(false);
+    // Focus return never ticks synchronously; it schedules a staggered catch-up.
+    expect(ticks).toBe(0);
+    expect(env.pending).toBe(1);
+    expect(env.delays()[0]).toBeGreaterThanOrEqual(1);
+    expect(env.delays()[0]).toBeLessThanOrEqual(50);
+    env.fireNext();
+    expect(ticks).toBe(1);
+    expect(env.pending).toBe(1);
+    expect(env.delays()).toEqual([1_000]);
+
+    // Hide and return after a full period has elapsed: schedules staggered catch-up again.
+    env.setHidden(true);
+    expect(env.pending).toBe(0);
+    clock += 1_500;
     env.setHidden(false);
     expect(ticks).toBe(1);
     expect(env.pending).toBe(1);
-    env.setHidden(true);
-    expect(env.pending).toBe(0);
-    env.setHidden(false);
+    expect(env.delays()[0]).toBeGreaterThanOrEqual(1);
+    expect(env.delays()[0]).toBeLessThanOrEqual(50);
+    env.fireNext();
     expect(ticks).toBe(2);
     expect(env.pending).toBe(1);
+  });
+
+  it("suppresses focus catch-up on quick blur/focus and re-arms for the remaining period", () => {
+    let clock = 5_000;
+    const env = fakeHost(false);
+    let ticks = 0;
+    createAdaptiveTimer(() => (ticks += 1), 1_000, env.host, { now: () => clock });
+    expect(env.delays()).toEqual([1_000]);
+
+    // Blur at +200ms, focus back at +350ms: 650ms remains, no tick yet.
+    clock += 200;
+    env.setHidden(true);
+    expect(env.pending).toBe(0);
+    clock += 150;
+    env.setHidden(false);
+    expect(ticks).toBe(0);
+    expect(env.delays()).toEqual([650]);
+
+    // Firing the remaining timeout ticks once and re-arms for the full period.
+    clock += 650;
+    env.fireNext();
+    expect(ticks).toBe(1);
+    expect(env.delays()).toEqual([1_000]);
+  });
+
+  it("clamps backward clock jumps to zero elapsed so the timer never stalls or goes negative", () => {
+    let clock = 10_000;
+    const env = fakeHost(false);
+    let ticks = 0;
+    createAdaptiveTimer(() => (ticks += 1), 1_000, env.host, { now: () => clock });
+    env.setHidden(true);
+    clock -= 5_000;
+    env.setHidden(false);
+    expect(ticks).toBe(0);
+    expect(env.delays()).toEqual([1_000]);
+  });
+
+  it("bounds default overdue focus stagger jitter to min(250, floor(baseMs * 0.1))", () => {
+    let clock = 0;
+    const env = fakeHost(false);
+    let ticks = 0;
+    createAdaptiveTimer(() => (ticks += 1), 10_000, env.host, { now: () => clock });
+    for (let i = 0; i < 50; i += 1) {
+      env.setHidden(true);
+      clock += 15_000;
+      env.setHidden(false);
+      expect(env.pending).toBe(1);
+      const delay = env.delays()[0]!;
+      expect(delay).toBeGreaterThanOrEqual(1);
+      expect(delay).toBeLessThanOrEqual(250);
+      env.fireNext();
+    }
+    expect(ticks).toBe(50);
   });
 
   it("stretches the next arm when the event loop is hard-late", () => {
@@ -187,25 +259,45 @@ describe("browser adaptive host", () => {
     };
   }
 
-  it("drops the timer on window blur and catches up once on focus", () => {
+  it("drops the timer on window blur, suppresses quick focus bursts, and catches up after an overdue blur", () => {
     const env = installBrowser(true);
     let ticks = 0;
-    const dispose = createAdaptiveTimer(() => { ticks += 1; }, 1_000);
+    const dispose = createAdaptiveTimer(() => { ticks += 1; }, 1_000, undefined, { focusJitterMs: 50 });
     expect(vi.getTimerCount()).toBe(1);
     expect(ticks).toBe(0);
+
+    // Quick blur/focus after 200ms: no immediate tick, re-armed for remaining 800ms.
     env.frame.dispatchEvent(new Event("blur"));
     expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(200);
+    env.frame.dispatchEvent(new Event("focus"));
     expect(ticks).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
+    // Duplicate focus while already armed does not stack or tick.
+    env.frame.dispatchEvent(new Event("focus"));
+    expect(ticks).toBe(0);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Remaining 800ms elapses -> ticks once.
+    vi.advanceTimersByTime(800);
+    expect(ticks).toBe(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Overdue blur (2000ms > 1000ms) -> focus schedules staggered async catch-up.
+    env.frame.dispatchEvent(new Event("blur"));
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(2_000);
     env.frame.dispatchEvent(new Event("focus"));
     expect(ticks).toBe(1);
     expect(vi.getTimerCount()).toBe(1);
-    env.frame.dispatchEvent(new Event("focus"));
-    expect(ticks).toBe(1);
+    vi.advanceTimersByTime(50);
+    expect(ticks).toBe(2);
     expect(vi.getTimerCount()).toBe(1);
+
     dispose();
     expect(vi.getTimerCount()).toBe(0);
     env.frame.dispatchEvent(new Event("focus"));
-    expect(ticks).toBe(1);
+    expect(ticks).toBe(2);
     expect(vi.getTimerCount()).toBe(0);
   });
 
