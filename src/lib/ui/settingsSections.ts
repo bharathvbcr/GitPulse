@@ -10,21 +10,12 @@ import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy"
  */
 export const SETTINGS_SECTION_IDS = [
   "appearance",
-  "layout",
-  "views",
-  "features",
-  "mods",
+  "workspace",
+  "git",
   "terminal",
-  "profiles",
-  "graph",
-  "diff",
-  "analysis",
-  "keybindings",
   "agents",
-  "permissions",
-  "hygiene",
-  "awake",
-  "updates",
+  "privacy",
+  "system",
 ] as const;
 
 export type SettingsSectionId = (typeof SETTINGS_SECTION_IDS)[number];
@@ -41,90 +32,81 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     id: "appearance",
     label: "Appearance",
-    summary: "Theme, colors, type, shape, material, motion and density.",
+    summary: "Theme, wallpaper, brand mark, colors, type, shape, material, motion, density, and interface.",
   },
   {
-    id: "layout",
-    label: "Layout",
-    summary: "Which parts of the window frame stay on screen.",
+    id: "workspace",
+    label: "Workspace & Views",
+    summary: "Window frame, header views, repository tabs, and feature toggles.",
   },
   {
-    id: "views",
-    label: "Views",
-    summary: "Which views the header lists. Hidden ones stay in the command palette.",
-  },
-  {
-    id: "features",
-    label: "Features",
-    summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
-  },
-  {
-    id: "mods",
-    label: "Mods",
-    summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
+    id: "git",
+    label: "Git & Code",
+    summary: "Commit graph, diff defaults, code display, repository analysis, and hygiene.",
   },
   {
     id: "terminal",
-    label: "Terminal",
-    summary: "Dock placement, fonts, scrollback buffers, input, and WebGL rendering.",
-  },
-  {
-    id: "profiles",
-    label: "Profiles & Sync",
-    summary: "Switch workspace presets or export and import portable settings.",
-  },
-  {
-    id: "graph",
-    label: "Commit graph",
-    summary: "Graph width, which refs are drawn and the author gutter.",
-  },
-  {
-    id: "diff",
-    label: "Diff & code",
-    summary: "How a diff opens, and how code is drawn everywhere.",
-  },
-  {
-    id: "analysis",
-    label: "Analysis",
-    summary: "Work Waylode may run against the repository itself.",
-  },
-  {
-    id: "keybindings",
-    label: "Keybindings",
-    summary: "Custom keymaps, Vim triage preset, tmux leader key, and dotfile config export/import.",
+    label: "Terminal & Shortcuts",
+    summary: "Dock placement, fonts, scrollback, input, rendering, and custom keybindings.",
   },
   {
     id: "agents",
-    label: "Agents",
+    label: "Agents & AI",
     summary:
       "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
   },
   {
-    id: "permissions",
-    label: "Privacy & Permissions",
-    summary: PRIVACY_PERMISSIONS_SUMMARY,
+    id: "privacy",
+    label: "Power & Privacy",
+    summary: `${PRIVACY_PERMISSIONS_SUMMARY} ${KEEP_AWAKE_SUMMARY}`,
   },
   {
-    id: "hygiene",
-    label: "Repository hygiene",
-    summary:
-      "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
-  },
-  {
-    id: "awake",
-    label: "Keep Awake",
-    summary: KEEP_AWAKE_SUMMARY,
-  },
-  {
-    id: "updates",
-    label: "Updates",
-    summary: "Whether Waylode checks its own repository for releases.",
+    id: "system",
+    label: "System & Sync",
+    summary: "Workspace presets, config export and import, diagnostics, crash reports, mods, and updates.",
   },
 ];
+
+export interface ResolvedSettingsSection {
+  readonly section: SettingsSectionId;
+  /** Optional subsection group label to scroll into view after switching domains. */
+  readonly group?: string;
+}
+
+/**
+ * Legacy section IDs preserved so existing `waylode:open-settings` callers,
+ * command palette actions, and native tray triggers continue to land on the
+ * right canonical domain and subsection.
+ */
+const LEGACY_SECTION_ALIASES: Readonly<Record<string, ResolvedSettingsSection>> = {
+  layout: { section: "workspace", group: "Background and startup" },
+  views: { section: "workspace", group: "Header and views" },
+  features: { section: "workspace", group: "Feature toggles" },
+  graph: { section: "git", group: "Commit graph" },
+  diff: { section: "git", group: "Diff and code" },
+  analysis: { section: "git", group: "Repository analysis" },
+  hygiene: { section: "git", group: "Repository hygiene" },
+  keybindings: { section: "terminal", group: "Keybindings" },
+  permissions: { section: "privacy", group: "Install & signing" },
+  awake: { section: "privacy", group: "Session status" },
+  profiles: { section: "system", group: "Workspace presets" },
+  mods: { section: "system", group: "Installed mods & Safe Mode" },
+  updates: { section: "system", group: "Releases" },
+};
 
 export function isSettingsSectionId(value: unknown): value is SettingsSectionId {
   return (
     typeof value === "string" &&
     (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Resolves either a canonical domain ID or a legacy section alias to its
+ * canonical `SettingsSectionId` and optional target group label.
+ */
+export function resolveSettingsSection(rawId: unknown): ResolvedSettingsSection | null {
+  if (typeof rawId !== "string" || rawId.length === 0) return null;
+  if (isSettingsSectionId(rawId)) return { section: rawId };
+  return LEGACY_SECTION_ALIASES[rawId] ?? null;
 }

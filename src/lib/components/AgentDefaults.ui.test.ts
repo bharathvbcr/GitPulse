@@ -18,7 +18,7 @@ const panel = readFileSync(join(here, "AgentDefaultsSettings.svelte"), "utf8");
 const limit = readFileSync(join(here, "AgentLimitSetting.svelte"), "utf8");
 const sources = readFileSync(join(here, "AgentSettingSourcesSetting.svelte"), "utf8");
 const session = readFileSync(join(here, "TerminalSession.svelte"), "utf8");
-const modal = readFileSync(join(here, "SettingsModal.svelte"), "utf8");
+const modal = readFileSync(join(here, "settings", "AgentsSettingsPanel.svelte"), "utf8");
 
 /**
  * Markup and script comments removed, repeated until nothing changes: one
