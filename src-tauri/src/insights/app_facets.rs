@@ -527,7 +527,7 @@ fn serve_with_observer(
     // duplicate second read, while a cached live-session observation is always
     // refreshed before a positive verdict is returned.
     let positive = positive_parties(&derived.collisions);
-    let parties: Vec<String> = positive
+    let mut parties: Vec<String> = positive
         .iter()
         .filter(|party| stamps.was_from_memory(party))
         .cloned()
@@ -543,6 +543,18 @@ fn serve_with_observer(
             observation = fresh;
             obs_age = Duration::ZERO;
             adopted_fresh_obs = true;
+            if let Ok(list) = &read.listed {
+                // Re-select status rereads against the refreshed observation so
+                // any newly discovered dirty shared worktree is also re-read
+                // from disk instead of served from memory.
+                let refreshed_live = super::live_in(&observation, list);
+                let refreshed_collisions =
+                    super::collision_from_list(list, &refreshed_live, Some(&clock));
+                parties = positive_parties(&refreshed_collisions)
+                    .into_iter()
+                    .filter(|party| stamps.was_from_memory(party))
+                    .collect();
+            }
         }
     }
     if !parties.is_empty() {
