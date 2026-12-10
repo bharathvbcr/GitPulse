@@ -63,7 +63,7 @@
   import { taskAgentSummaries, type TaskAgentSummary } from "../workbench/taskSessions";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
-  import { checkTasksReadiness, type ReadinessCheck } from "../workbench/readiness";
+  import { createCardStatusController, readinessBadgeState, RETRY_CHECKS_LABEL } from "../workbench/cardStatusController";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { sessionActivity } from "../terminal/sessionActivity";
   import { DEFERRED_DELETE_MS, TaskBatch, UNDO_OFFER_MS, bounded, defer, describeTaskAction, MAX_TASK_SELECTION, type TaskAction, type TaskChanges, type UndoPlan } from "../workbench/taskActions";
@@ -87,8 +87,7 @@
   import TaskActionDialog from "./TaskActionDialog.svelte";
   import TaskMergeDialog from "./TaskMergeDialog.svelte";
   import CardVerdict from "./CardVerdict.svelte";
-  import { getBoardVerdicts, sameVerdicts, type CardVerdict as Verdict } from "../workbench/verification";
-  import { childProgressLabel, getBoardLineage, sameLineage, withLineage, type CardLineage } from "../workbench/lineage";
+  import { childProgressLabel, withLineage } from "../workbench/lineage";
   import { mergeEligibility } from "../workbench/taskMerge";
   import TaskEditor from "./TaskEditor.svelte";
   import WorkspaceEditor from "./WorkspaceEditor.svelte";
@@ -133,14 +132,25 @@
   let repositoryCursor = $state<string | null>(null), workspaceCursor = $state<string | null>(null);
   let repositoryTotal = $state(0), workspaceTotal = $state(0);
   let columns = $state<Partial<Record<TaskStatus, Page<TaskCard>>>>({});
-  /** Verification verdicts for the cards loaded, read once per board load. */
-  let verdicts = $state<ReadonlyMap<string, Verdict>>(new Map());
-  let verdictError = $state("");
-  /** Each loaded card's parent and subtask progress, read with the verdicts. A card absent here is unknown, not childless. */
-  let lineage = $state<ReadonlyMap<string, CardLineage>>(new Map());
-  let lineageError = $state("");
-  /** DAG dependency readiness for loaded cards (`items.readiness`). */
-  let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
+  /** Reactive status controller for loaded cards: verdicts, lineage, and readiness. */
+  const cardStatus = createCardStatusController({ onHeld: () => background.schedule() });
+  let statusGeneration = $state(0);
+  let statusBoardKey = $state("");
+  const boardCardIds = $derived.by(() => {
+    const seen = new Set<string>();
+    for (const page of Object.values(columns)) {
+      if (!page) continue;
+      for (const card of page.items) seen.add(card.id);
+    }
+    return [...seen];
+  });
+  $effect(() => {
+    const generation = statusGeneration;
+    const key = statusBoardKey;
+    const ids = boardCardIds;
+    if (generation <= 0 || !key) return;
+    untrack(() => cardStatus.sync({ ids, generation, boardKey: key }));
+  });
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
   let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
@@ -342,13 +352,14 @@
    * time instead of blanking it and raising a banner above the board. `held`
    * is when the answer still on screen was read, or null while it is current.
    */
-  const boardGrace = createBusyGrace(), verdictGrace = createBusyGrace(), lineageGrace = createBusyGrace(), catalogGrace = createBusyGrace();
-  let held = $state<Record<"board" | "verdicts" | "lineage" | "catalog", number | null>>({ board: null, verdicts: null, lineage: null, catalog: null });
-  const heldSince = $derived(Math.min(...Object.values(held).filter((at): at is number => at !== null)));
+  const boardGrace = createBusyGrace(), catalogGrace = createBusyGrace();
+  let held = $state<Record<"board" | "catalog", number | null>>({ board: null, catalog: null });
+  const heldSince = $derived(Math.min(...[held.board, held.catalog, $cardStatus.held.verdicts, $cardStatus.held.lineage, $cardStatus.held.readiness].filter((at): at is number => at !== null)));
   const paused = $derived(Number.isFinite(heldSince));
   function forgetHeld() {
-    for (const grace of [boardGrace, verdictGrace, lineageGrace, catalogGrace]) grace.forget();
-    held = { board: null, verdicts: null, lineage: null, catalog: null };
+    for (const grace of [boardGrace, catalogGrace]) grace.forget();
+    held = { board: null, catalog: null };
+    cardStatus.forgetGrace();
   }
   /**
    * A paging control (Load more, Load all) that was pressed and is working. It
@@ -888,6 +899,7 @@
         if (candidatesComplete(set) && JSON.stringify(current.scope) === JSON.stringify(target)) inProgressCount = (pages.in_progress?.items ?? []).filter((card) => !hiddenHere(card)).length;
         keepSelected(pages);
         settled(quiet);
+        statusGeneration = generation; statusBoardKey = key;
         void fillBoard(generation, key, target, current);
         return "applied";
       }
@@ -912,7 +924,7 @@
       inProgressCount = columns.in_progress?.total ?? 0;
       keepSelected(read);
       settled(quiet);
-      void loadCardReads(pages.flatMap(([, page]) => page.items.map((card) => card.id)), generation);
+      statusGeneration = generation; statusBoardKey = key;
       void fillBoard(generation, key, target, current);
       return "applied";
     } catch (cause) {
@@ -968,7 +980,6 @@
     // Taken only by a fill that runs: one that returned above must not keep an
     // older fill's finally from clearing `filling`.
     const ticket = ++fillTicket;
-    let grew = false;
     filling = true;
     try {
       if (current.mode === "search") {
@@ -996,7 +1007,7 @@
           if (!live()) return false;
           // A page that read back what the column already shows draws nothing.
           if (samePage(columns[status], page)) return true;
-          columns = { ...columns, [status]: page }; grew = true; return true;
+          columns = { ...columns, [status]: page }; return true;
         },
         live,
         budget: MAX_CANDIDATES,
@@ -1012,10 +1023,6 @@
       if (!stale() && !(error && !refreshError)) { error = failure("load", "all tasks", cause); refreshError = true; }
     } finally {
       if (ticket === fillTicket) filling = false;
-      // The cards it added need their verdicts and subtask counts, whether or
-      // not it read to the end: a card shown without them must not look like
-      // one nobody checked. The read before the fill asked for its own.
-      if (grew && !stale()) void loadCardReads(Object.values(columns).flatMap((page) => page?.items.map((card) => card.id) ?? []), generation);
     }
   }
   /** Drops from the selection what the read no longer holds; an unchanged selection keeps its identity. */
@@ -1023,68 +1030,6 @@
     const kept = [...selected].filter((id) => loadedHas(id, pages));
     if (kept.length !== selected.size) selected = new Set(kept);
   }
-  /**
-   * One batched read of the verdicts for every card just loaded. A failure is
-   * shown, never drawn as "no verdicts": a card that was verified and failed
-   * must not look like one nobody checked.
-   */
-  async function loadVerdicts(ids: string[], generation: number) {
-    try {
-      const read = await getBoardVerdicts(ids);
-      if (generation === revision && !disposed) { if (!sameVerdicts(verdicts, read)) verdicts = read; verdictError = ""; verdictGrace.succeeded(); held.verdicts = null; }
-    } catch (cause) {
-      if (generation !== revision || disposed) return;
-      // A busy refusal keeps the chips on screen for a bounded grace (`busyGrace.ts`); anything else clears them and says so.
-      const holding = verdictGrace.failed(cause);
-      held.verdicts = verdictGrace.held();
-      if (holding) background.schedule();
-      else { verdicts = new Map(); verdictError = explainError(cause); }
-    }
-  }
-  /**
-   * One batched read of each loaded card's parent and subtask progress. A
-   * failure is shown, never drawn as "no subtasks": a parent with open
-   * subtasks must not look like a task with none.
-   */
-  async function loadLineage(ids: string[], generation: number) {
-    try {
-      const read = await getBoardLineage(ids);
-      if (generation === revision && !disposed) { if (!sameLineage(lineage, read)) lineage = read; lineageError = ""; lineageGrace.succeeded(); held.lineage = null; }
-    } catch (cause) {
-      if (generation !== revision || disposed) return;
-      const holding = lineageGrace.failed(cause);
-      held.lineage = lineageGrace.held();
-      if (holding) background.schedule();
-      else { lineage = new Map(); lineageError = explainError(cause); }
-    }
-  }
-  async function loadReadiness(ids: string[], generation: number) {
-    if (ids.length === 0) {
-      if (generation === revision && !disposed) readiness = new Map();
-      return;
-    }
-    try {
-      const read = await checkTasksReadiness(ids);
-      if (generation === revision && !disposed) readiness = new Map(read);
-    } catch {
-      if (generation === revision && !disposed) readiness = new Map();
-    }
-  }
-  /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
-  function loadCardReads(ids: string[], generation: number) {
-    cardRun = Promise.all([
-      loadVerdicts(ids, generation),
-      loadLineage(ids, generation),
-      loadReadiness(ids, generation),
-    ]).then(() => undefined);
-  }
-  /**
-   * The latest card reads. The background read awaits them, as it does the fill,
-   * so a refusal they held through (`busyGrace.ts`) makes that read "failed" and
-   * the live loader asks again with backoff; a read held from anywhere else
-   * (after a write, Load more, the fill) asks the loader for that read.
-   */
-  let cardRun: Promise<void> = Promise.resolve();
   /**
    * A task write finished; tell the archive dock to reload.
    *
@@ -1160,10 +1105,11 @@
       // The fill that read started runs inside this read, so a change that
       // lands meanwhile is read once after it rather than restarting it.
       await fillRun;
-      await cardRun;
+      await tick();
+      await cardStatus.waitForPending();
       await loadUnread();
       // Chips held through a refusal are stale: the loader asks again, backing off, until they land or the grace ends.
-      return failed || outcome === "failed" || held.verdicts !== null || held.lineage !== null ? "failed" : undefined;
+      return failed || outcome === "failed" || cardStatus.hasHeld() ? "failed" : undefined;
     },
     onError: (cause) => { if (!disposed) liveNotice = `${failure("keep", "live updates running", cause)} Use Refresh.`; },
   });
@@ -1254,7 +1200,7 @@
     listeners.track(stopClock);
     listeners.track(bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground));
     return () => {
-      disposed = true; suggestWatch.reset(); revision++; unreadRevision++; initializationRevision++; openingRevision++; pendingUpdate?.stop(); background.dispose(); clearTimeout(undoTimer); clearTimeout(skipClickTimer); dropFrame.cancel(); listeners.dispose();
+      disposed = true; cardStatus.dispose(); suggestWatch.reset(); revision++; unreadRevision++; initializationRevision++; openingRevision++; pendingUpdate?.stop(); background.dispose(); clearTimeout(undoTimer); clearTimeout(skipClickTimer); dropFrame.cancel(); listeners.dispose();
       // Leaving the board ends the undo window rather than dropping it: the
       // reader saw these tasks go, so they go.
       if (pendingDelete && !pendingDelete.running) void commitPendingDelete();
@@ -1270,7 +1216,7 @@
     if (untrack(() => loadedKey) !== boardKey) { forgetHeld(); deferredPaging = null; }
     loading = true;
     const timer = setTimeout(() => { void loadBoard(target, current); void loadUnread(target); }, 250);
-    return () => { clearTimeout(timer); revision++; };
+    return () => { clearTimeout(timer); revision++; cardStatus.cancel(); };
   });
   // ---- Where each repository's checkout is -------------------------------
   // Read before anyone acts, so a moved or deleted checkout is marked on its
@@ -1294,7 +1240,11 @@
     const copy = describeFailure({ verb: "read", object }, noteCause(reason));
     return [copy.headline, consequence, copy.detail].filter(Boolean).join(" ");
   }
-  const hasReadNotes = $derived(Boolean(verdictError || lineageError || $boardAgents.error));
+  const hasCardStatusError = $derived(Boolean($cardStatus.verdictError || $cardStatus.lineageError || $cardStatus.readinessError));
+  const hasReadNotes = $derived(Boolean(hasCardStatusError || $boardAgents.error));
+  async function retryCardStatusChecks() {
+    await cardStatus.retryFailed();
+  }
   $effect(() => {
     checkoutToken;
     void checkoutKey;
@@ -1783,7 +1733,6 @@
       if (generation !== revision || disposed || key !== boardKey) return;
       const items = [...new Map([...(columns[status]?.items ?? []), ...result.items].map((item) => [item.id, item])).values()];
       columns = { ...columns, [status]: { ...result, items, shown: items.length } };
-      loadCardReads(Object.values(columns).flatMap((page) => page?.items.map((card) => card.id) ?? []), generation);
     } catch (cause) { if (generation === revision && !disposed) error = failure("load", "more tasks", cause); }
     finally { paging = false; if (generation === revision && !disposed) loading = false; }
   }
@@ -1814,7 +1763,6 @@
           return !stopLoadingAll;
         },
       });
-      if (!stale()) loadCardReads(Object.values(columns).flatMap((one) => one?.items.map((card) => card.id) ?? []), generation);
     } catch (cause) { if (generation === revision && !disposed) error = failure("load", "all tasks", cause); }
     finally { loadingAll = null; paging = false; if (generation === revision && !disposed) loading = false; }
   }
@@ -2740,7 +2688,7 @@
     </div>
     {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><AlertTriangle size={10} aria-hidden="true" /> {flag.label}</span>{/if}
-    {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
+    {#if $cardStatus.verdicts.get(card.id)}<CardVerdict verdict={$cardStatus.verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
     {#if face.repo && cardFields.has("repo")}<div class="card-repos">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</div>{/if}
@@ -2781,7 +2729,7 @@
     <span class="row-title">{face.title}</span>{#if selected.has(card.id)}<span class="sr-only">, selected</span>{/if}
     {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}>{flag.label}</span>{/if}
-    {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
+    {#if $cardStatus.verdicts.get(card.id)}<CardVerdict verdict={$cardStatus.verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
     {@render readinessMark(card)}
     {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
@@ -2792,22 +2740,21 @@
   </button>
 {/snippet}
 {#snippet readinessMark(card: TaskCard)}
-  {@const check = readiness.get(card.id)}
-  {#if check?.ok && !check.readiness.ready}
-    {@const blockerCount = check.readiness.blocked_by.length}
-    {@const blockerNames = check.readiness.blocked_by.map((b) => b.title || b.id).join(", ")}
-    {@const detail = blockerCount > 0
-      ? `Blocked by ${blockerCount} task${blockerCount === 1 ? "" : "s"}: ${blockerNames}`
-      : `${check.readiness.open_subtask_count} open subtask${check.readiness.open_subtask_count === 1 ? "" : "s"}`}
-    <span class="gp-chip" data-kind="label" data-tone="warn" data-testid="card-blocked" title={detail}>
-      {blockerCount > 0 ? `Blocked (${blockerCount})` : `Subtasks (${check.readiness.open_subtask_count})`}
+  {@const badge = readinessBadgeState($cardStatus.readiness.get(card.id), $cardStatus.readinessError)}
+  {#if badge?.kind === "blocked"}
+    <span class="gp-chip" data-kind="label" data-tone="warn" data-testid="card-blocked" title={badge.title}>
+      {badge.label}
+    </span>
+  {:else if badge?.kind === "unknown"}
+    <span class="gp-chip border-dashed" data-kind="label" data-tone="unknown" data-testid="card-readiness-unknown" title={badge.title}>
+      {badge.label}
     </span>
   {/if}
 {/snippet}
 {#snippet lineageMarks(card: TaskCard)}
   <!-- Where the card sits in a task tree. A card the lineage read did not name
        shows neither mark: unknown is not "no subtasks". -->
-  {@const known = withLineage(card, lineage)}
+  {@const known = withLineage(card, $cardStatus.lineage)}
   {@const progress = childProgressLabel(known.children)}
   {@const parentTitle = known.parent_item_id ? loadedTitles.get(known.parent_item_id) : undefined}
   {#if known.parent_item_id}<span class="card-lineage" data-testid="card-parent" data-parent-id={known.parent_item_id} title={parentTitle ? `Subtask of ${parentTitle}` : "Subtask of a task that is not loaded on this board"}><CornerDownRight size={10} aria-hidden="true" /> Subtask of {parentTitle ?? "another task"}</span>{/if}
@@ -3374,13 +3321,19 @@
     <div role="status" aria-live="polite" aria-atomic="false">
       {#if hasReadNotes}
         <div class="mx-3 mt-2">
-          <ul class="read-notes gp-notice" data-tone="warn" aria-label="Board details not read" data-testid="board-read-notes">
-            <!-- Cards carry no agent marks while this stands: an old reading would
-                 claim agents nobody checked. -->
-            {#if verdictError}<li class="agents-unread" data-testid="board-verdicts-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("verification verdicts", verdictError, "Cards show none.")}</span></li>{/if}
-            {#if lineageError}<li class="agents-unread" data-testid="board-lineage-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("subtask progress", lineageError, "Cards show none.")}</span></li>{/if}
-            {#if $boardAgents.error}<li class="agents-unread" data-testid="board-agents-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("which agents are working on these tasks", $boardAgents.error, "")}</span></li>{/if}
-          </ul>
+          <div class="read-notes-banner gp-notice" data-tone="warn" data-testid="board-read-notes">
+            <ul class="read-notes" aria-label="Board details not read">
+              <!-- Cards carry no agent marks while this stands: an old reading would
+                   claim agents nobody checked. -->
+              {#if $cardStatus.verdictError}<li class="agents-unread" data-testid="board-verdicts-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("verification verdicts", $cardStatus.verdictError, "Cards show none.")}</span></li>{/if}
+              {#if $cardStatus.lineageError}<li class="agents-unread" data-testid="board-lineage-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("subtask progress", $cardStatus.lineageError, "Cards show none.")}</span></li>{/if}
+              {#if $cardStatus.readinessError}<li class="agents-unread" data-testid="board-readiness-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("task readiness", $cardStatus.readinessError, "Cards mark readiness as unknown.")}</span></li>{/if}
+              {#if $boardAgents.error}<li class="agents-unread" data-testid="board-agents-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("which agents are working on these tasks", $boardAgents.error, "")}</span></li>{/if}
+            </ul>
+            {#if hasCardStatusError}
+              <button type="button" class="gp-btn shrink-0" data-size="sm" data-testid="board-retry-checks" disabled={$cardStatus.retrying} onclick={() => void retryCardStatusChecks()}>{RETRY_CHECKS_LABEL}</button>
+            {/if}
+          </div>
         </div>
       {/if}
     </div>
@@ -3816,7 +3769,8 @@
   .list{padding:12px;overflow:auto;flex:1}
   /* The card skin is gp-notice (app.css); this is only the row inside it. */
   .banner{display:flex;align-items:center;justify-content:space-between;gap:10px}
-  .read-notes{list-style:none;display:flex;flex-direction:column;gap:4px;color:rgb(var(--c-text-muted))}
+  .read-notes-banner{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+  .read-notes{list-style:none;display:flex;flex-direction:column;gap:4px;flex:1;min-width:0;margin:0;padding:0;color:rgb(var(--c-text-muted))}
   .read-notes li{display:flex;align-items:flex-start;gap:8px;font-size:var(--text-meta);line-height:1.45}
   .read-notes li :global(svg){flex-shrink:0;margin-top:2px;color:rgb(var(--c-warn))}
   .error{color:rgb(var(--c-danger))}
