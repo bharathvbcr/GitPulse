@@ -90,12 +90,16 @@ pub enum IpcErrorKind {
     /// none of the supported ones for `Auto`. `detail.editor` is the choice
     /// that was asked for; the frontend points at the editor setting.
     EditorNotFound,
+    /// The load governor refused an agent launch under severe host pressure or
+    /// the live session cap. `detail` carries the site, binding resource, and
+    /// reason; the UI offers Retry and "Admit anyway".
+    HostPressure,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -107,6 +111,7 @@ impl IpcErrorKind {
         Self::ReadCancelled,
         Self::SecretScanBlocked,
         Self::EditorNotFound,
+        Self::HostPressure,
     ];
 }
 
@@ -327,6 +332,20 @@ impl From<String> for CommandError {
 impl From<&str> for CommandError {
     fn from(message: &str) -> Self {
         Self::plain(message)
+    }
+}
+
+impl From<crate::sysload::Refused> for CommandError {
+    fn from(refused: crate::sysload::Refused) -> Self {
+        Self::typed_with_detail(
+            IpcErrorKind::HostPressure,
+            refused.message(),
+            serde_json::json!({
+                "site": refused.site.name(),
+                "binding": refused.verdict.binding,
+                "reason": refused.verdict.reason,
+            }),
+        )
     }
 }
 

@@ -92,6 +92,9 @@ fn admit_is_asked_only_where_a_launch_starts() {
     assert_eq!(
         sites,
         [
+            // Local Mavi agent starts (Claude, Codex, and ACP); remote SSH
+            // starts stay outside local host-memory refusal.
+            "src/mavi/mod.rs:start",
             // The PTY of an agent CLI: the app's side of every spawn, whichever
             // backend holds the PTY, because the governor's "Admit anyway"
             // override lives in the app (docs/TERMINAL_HOST.md, row 9).

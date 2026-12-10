@@ -49,10 +49,105 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::State;
 
-/// The most threads alive at once.
-const MAX_LIVE: usize = 12;
-/// The most sessions (live or ended) the host remembers.
-const MAX_KEPT: usize = 48;
+/// Returns the current tier-scaled Mavi capacity budgets from `ResourceProfile`.
+fn resource_budgets() -> crate::sysload::ResourceBudgets {
+    crate::sysload::profile().budgets
+}
+
+/// The agent-kind environment value for a local Mavi backend.
+fn agent_kind_for(backend: MaviBackend) -> &'static str {
+    match backend {
+        MaviBackend::Claude => "claude",
+        MaviBackend::Codex => "codex",
+        MaviBackend::Acp => "acp",
+    }
+}
+
+/// Applies session attribution (`WAYLODE_SESSION_ID`, `GITPULSE_SESSION_ID`),
+/// `WAYLODE_AGENT_KIND` / `GITPULSE_AGENT_KIND`, and Unix build-lease
+/// environment overrides to a local `Command` (Claude).
+fn apply_local_command_env(
+    command: &mut Command,
+    session_id: &str,
+    backend: MaviBackend,
+    existing_path: Option<&std::ffi::OsStr>,
+) {
+    let kind = agent_kind_for(backend);
+    command.env(crate::alerts::bridge::SESSION_ENV, session_id);
+    command.env(crate::alerts::bridge::LEGACY_SESSION_ENV, session_id);
+    command.env(crate::hooks::AGENT_KIND_ENV, kind);
+    command.env(crate::hooks::LEGACY_AGENT_KIND_ENV, kind);
+    for (name, value) in crate::sysload::lease::agent_launch_env(existing_path) {
+        match value {
+            Some(value) => {
+                command.env(name, value);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+}
+
+trait StringEnvMap {
+    fn set_env(&mut self, key: String, value: String);
+    fn unset_env(&mut self, key: &str);
+}
+
+impl StringEnvMap for HashMap<String, String> {
+    fn set_env(&mut self, key: String, value: String) {
+        self.insert(key, value);
+    }
+
+    fn unset_env(&mut self, key: &str) {
+        self.remove(key);
+    }
+}
+
+impl StringEnvMap for std::collections::BTreeMap<String, String> {
+    fn set_env(&mut self, key: String, value: String) {
+        self.insert(key, value);
+    }
+
+    fn unset_env(&mut self, key: &str) {
+        self.remove(key);
+    }
+}
+
+/// Applies session attribution (`WAYLODE_SESSION_ID`, `GITPULSE_SESSION_ID`),
+/// `WAYLODE_AGENT_KIND` / `GITPULSE_AGENT_KIND`, and Unix build-lease
+/// environment overrides to a local environment map (Codex or ACP).
+fn apply_local_env_map(
+    env: &mut impl StringEnvMap,
+    session_id: &str,
+    backend: MaviBackend,
+    existing_path: Option<&std::ffi::OsStr>,
+) {
+    let kind = agent_kind_for(backend);
+    env.set_env(
+        crate::alerts::bridge::SESSION_ENV.to_owned(),
+        session_id.to_owned(),
+    );
+    env.set_env(
+        crate::alerts::bridge::LEGACY_SESSION_ENV.to_owned(),
+        session_id.to_owned(),
+    );
+    env.set_env(crate::hooks::AGENT_KIND_ENV.to_owned(), kind.to_owned());
+    env.set_env(
+        crate::hooks::LEGACY_AGENT_KIND_ENV.to_owned(),
+        kind.to_owned(),
+    );
+    for (name, value) in crate::sysload::lease::agent_launch_env(existing_path) {
+        match value {
+            Some(value) => {
+                env.set_env(name.to_owned(), value.to_string_lossy().into_owned());
+            }
+            None => {
+                env.unset_env(name);
+            }
+        }
+    }
+}
 
 /// The arguments that put Claude Code in Mavi's structured mode.
 ///
@@ -330,6 +425,10 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
         crate::alerts::bridge::LEGACY_SESSION_ENV,
         crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV,
         crate::terminal::orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
+        crate::hooks::AGENT_KIND_ENV,
+        crate::hooks::LEGACY_AGENT_KIND_ENV,
+        crate::hooks::lease_env::BIN_ENV,
+        crate::hooks::lease_env::LEGACY_BIN_ENV,
     ] {
         command.env_remove(name);
     }
@@ -377,7 +476,7 @@ fn start(
     } else {
         None
     };
-    let (target, claude_command) = match (&request.repo_path, &request.host) {
+    let target = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
             crate::repository_trust::require(&root)?;
@@ -385,23 +484,18 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let cmd = if let Some(args) = &claude_command_args {
-                let (program, path) = resolve("claude")?;
-                let mut command = command_for(&program, path);
-                command.args(args).current_dir(&root_text);
-                if let Some(owner) = owner_key_for(&request) {
-                    command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
-                }
-                Some(command)
-            } else {
-                None
-            };
-            (MaviTarget::Local { root: root_text }, cmd)
+            // Gate local Mavi launches through the load governor before
+            // resolving binaries, claiming worktrees, or spawning Claude,
+            // Codex, or ACP. Remote SSH launches stay outside local refusal.
+            crate::sysload::admit(crate::sysload::Site::MaviStart, &root_text)?;
+            MaviTarget::Local { root: root_text }
         }
         (None, Some(host)) => {
-            let args = claude_command_args.as_ref().ok_or_else(|| {
-                CommandError::plain("SSH is supported only for Claude Mavi threads.")
-            })?;
+            if claude_command_args.is_none() {
+                return Err(CommandError::plain(
+                    "SSH is supported only for Claude Mavi threads.",
+                ));
+            }
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -413,19 +507,10 @@ fn start(
                     "Give the remote directory as an absolute or ~/ path.",
                 ));
             }
-            let (program, path) = resolve("ssh")?;
-            let mut command = ssh_command(&program, path);
-            command.args(ssh::ssh_args(
-                host,
-                &ssh::remote_command(&dir, "claude", args),
-            ));
-            (
-                MaviTarget::Ssh {
-                    host: host.clone(),
-                    dir,
-                },
-                Some(command),
-            )
+            MaviTarget::Ssh {
+                host: host.clone(),
+                dir,
+            }
         }
         _ => {
             return Err(CommandError::plain(
@@ -433,6 +518,11 @@ fn start(
             ))
         }
     };
+    let budgets = resource_budgets();
+    let max_live = budgets.mavi_max_live as usize;
+    let max_kept = budgets.mavi_max_kept as usize;
+    let ring_max_bytes =
+        usize::try_from(budgets.mavi_ring_max_bytes).unwrap_or(session::RING_MAX_BYTES);
     let resume_id = request
         .resume
         .as_deref()
@@ -486,9 +576,9 @@ fn start(
                 ));
             }
         }
-        if sessions.values().filter(|s| s.is_live()).count() + starting.len() >= MAX_LIVE {
+        if sessions.values().filter(|s| s.is_live()).count() + starting.len() >= max_live {
             return Err(CommandError::plain(format!(
-                "{MAX_LIVE} Mavi threads are already running. Stop one first."
+                "{max_live} Mavi threads are already running. Stop one first."
             )));
         }
         for key in &keys {
@@ -513,7 +603,33 @@ fn start(
     let session = match request.backend {
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
+            let command = match &target {
+                MaviTarget::Local { root } => {
+                    let (program, path) = resolve("claude")?;
+                    let existing_path = path.clone().or_else(|| std::env::var_os("PATH"));
+                    let mut command = command_for(&program, path);
+                    command.args(&args).current_dir(root);
+                    if let Some(owner) = owner_key_for(&request) {
+                        command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
+                    }
+                    apply_local_command_env(
+                        &mut command,
+                        &id,
+                        MaviBackend::Claude,
+                        existing_path.as_deref(),
+                    );
+                    command
+                }
+                MaviTarget::Ssh { host, dir } => {
+                    let (program, path) = resolve("ssh")?;
+                    let mut command = ssh_command(&program, path);
+                    command.args(ssh::ssh_args(
+                        host,
+                        &ssh::remote_command(dir, "claude", &args),
+                    ));
+                    command
+                }
+            };
             let mut history = earlier_turns(&request, &target)?;
             history.resumed = resume_id;
             let reconnect = match &target {
@@ -522,7 +638,6 @@ fn start(
                     let host = host.clone();
                     let dir = dir.clone();
                     let base_request = request.clone();
-                    let _ = args;
                     let factory: session::ReconnectFactory =
                         Arc::new(move |observed_conv_id, current_mode| {
                             let args =
@@ -550,21 +665,38 @@ fn start(
                 emit,
                 history,
                 reconnect,
+                ring_max_bytes,
             )?
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =
                 codex::codex_policy_for_mode(&mode, request.acknowledged)?;
-            let (program, _) = resolve("codex")?;
+            let (program, path) = resolve("codex")?;
             let MaviTarget::Local { root } = &target else {
                 return Err(CommandError::plain("Codex requires a local worktree."));
             };
+            let existing_path = path.clone().or_else(|| std::env::var_os("PATH"));
+            let mut env = HashMap::new();
+            if let Some(p) = &path {
+                env.insert("PATH".to_owned(), p.to_string_lossy().into_owned());
+            }
+            apply_local_env_map(&mut env, &id, MaviBackend::Codex, existing_path.as_deref());
             let mut cfg =
                 crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+            cfg.env = Some(env);
+            Session::spawn_codex(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                emit,
+                resume_id,
+                ring_max_bytes,
+            )?
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -590,21 +722,48 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+            let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+            let existing_path = cfg
+                .env
+                .get("PATH")
+                .map(std::ffi::OsString::from)
+                .or_else(|| {
+                    crate::engine::process::extended_child_path(
+                        std::env::var_os("PATH").as_deref(),
+                        home.as_deref(),
+                    )
+                })
+                .or_else(|| std::env::var_os("PATH"));
+            apply_local_env_map(
+                &mut cfg.env,
+                &id,
+                MaviBackend::Acp,
+                existing_path.as_deref(),
+            );
+            Session::spawn_acp(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cfg,
+                cwd,
+                emit,
+                ring_max_bytes,
+            )?
         }
     };
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
     // Forget the oldest ended threads past the bound.
-    if sessions.len() > MAX_KEPT {
+    if sessions.len() > max_kept {
         let mut ended: Vec<(u64, String)> = sessions
             .values()
             .filter(|s| !s.is_live())
             .map(|s| (s.started_at_ms, s.id.clone()))
             .collect();
         ended.sort();
-        for (_, old) in ended.into_iter().take(sessions.len() - MAX_KEPT) {
+        for (_, old) in ended.into_iter().take(sessions.len() - max_kept) {
             sessions.remove(&old);
         }
     }
@@ -1233,5 +1392,234 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[test]
+    fn severe_pressure_refuses_local_claude_codex_and_acp_with_host_pressure_and_allows_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut init = std::process::Command::new("git");
+        crate::test_support::pin_git(&mut init);
+        assert!(init
+            .args(["init", "-b", "main"])
+            .current_dir(dir.path())
+            .output()
+            .expect("git init")
+            .status
+            .success());
+        crate::test_support::trust_repo(dir.path());
+        let repo = dir.path().to_string_lossy().into_owned();
+        let state = MaviState::default();
+        let emit: session::Emit = std::sync::Arc::new(|_, _| {});
+
+        let _pressed = crate::sysload::inject_governor(
+            crate::sysload::GovernorInput::test_pressure(crate::sysload::Level::Critical),
+        );
+
+        for (backend, launcher_id) in [
+            (MaviBackend::Claude, None),
+            (MaviBackend::Codex, None),
+            (MaviBackend::Acp, Some("custom-acp".to_string())),
+        ] {
+            let req = StartRequest {
+                repo_path: Some(repo.clone()),
+                host: None,
+                dir: None,
+                mode: "ask".into(),
+                acknowledged: false,
+                resume: None,
+                model: None,
+                thread_key: None,
+                backend,
+                launcher_id,
+            };
+            let err = start(&state, req, emit.clone())
+                .expect_err("severe pressure must refuse local Mavi launch");
+            assert_eq!(
+                err.kind(),
+                crate::ipc_error::IpcErrorKind::HostPressure,
+                "backend {backend:?} should fail with HostPressure, got: {err:?}"
+            );
+            assert!(
+                state.sessions.lock().unwrap().is_empty(),
+                "refused launch must not register a session"
+            );
+        }
+
+        // Remote SSH Mavi launches are NOT governed by local host memory pressure.
+        let ssh_req = StartRequest {
+            repo_path: None,
+            host: Some("bad host with spaces".into()),
+            dir: Some("/srv/app".into()),
+            mode: "ask".into(),
+            acknowledged: false,
+            resume: None,
+            model: None,
+            thread_key: None,
+            backend: MaviBackend::Claude,
+            launcher_id: None,
+        };
+        let ssh_err = start(&state, ssh_req, emit.clone()).expect_err("invalid ssh host fails");
+        assert_ne!(
+            ssh_err.kind(),
+            crate::ipc_error::IpcErrorKind::HostPressure,
+            "SSH Mavi launch must not be refused by local host memory pressure"
+        );
+
+        // Clearing pressure lets local Mavi past the admission gate
+        // (it then proceeds to binary/profile resolution, not HostPressure).
+        drop(_pressed);
+        let _calm = crate::sysload::inject_governor(crate::sysload::GovernorInput::test_pressure(
+            crate::sysload::Level::Normal,
+        ));
+        let after_calm = start(
+            &state,
+            StartRequest {
+                repo_path: Some(repo),
+                host: None,
+                dir: None,
+                mode: "ask".into(),
+                acknowledged: false,
+                resume: None,
+                model: None,
+                thread_key: None,
+                backend: MaviBackend::Acp,
+                launcher_id: Some("nonexistent-profile-after-calm".into()),
+            },
+            emit,
+        )
+        .expect_err("nonexistent ACP profile fails after passing governor");
+        assert_ne!(
+            after_calm.kind(),
+            crate::ipc_error::IpcErrorKind::HostPressure,
+            "clearing pressure must allow local launch past the governor gate"
+        );
+    }
+
+    #[test]
+    fn local_env_injection_sets_session_id_agent_kind_and_unix_lease_bin() {
+        let mut codex_env = HashMap::new();
+        apply_local_env_map(
+            &mut codex_env,
+            "mavi-sess-codex",
+            MaviBackend::Codex,
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+        );
+        assert_eq!(
+            codex_env
+                .get(crate::alerts::bridge::SESSION_ENV)
+                .map(String::as_str),
+            Some("mavi-sess-codex")
+        );
+        assert_eq!(
+            codex_env
+                .get(crate::alerts::bridge::LEGACY_SESSION_ENV)
+                .map(String::as_str),
+            Some("mavi-sess-codex")
+        );
+        assert_eq!(
+            codex_env
+                .get(crate::hooks::AGENT_KIND_ENV)
+                .map(String::as_str),
+            Some("codex")
+        );
+
+        let mut acp_env = std::collections::BTreeMap::new();
+        apply_local_env_map(
+            &mut acp_env,
+            "mavi-sess-acp",
+            MaviBackend::Acp,
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+        );
+        assert_eq!(
+            acp_env
+                .get(crate::alerts::bridge::SESSION_ENV)
+                .map(String::as_str),
+            Some("mavi-sess-acp")
+        );
+        assert_eq!(
+            acp_env
+                .get(crate::hooks::AGENT_KIND_ENV)
+                .map(String::as_str),
+            Some("acp")
+        );
+
+        let expected_lease: HashMap<_, _> =
+            crate::sysload::lease::agent_launch_env(Some(std::ffi::OsStr::new("/usr/bin:/bin")))
+                .into_iter()
+                .collect();
+        match expected_lease.get(crate::hooks::lease_env::BIN_ENV) {
+            Some(Some(expected_bin)) => {
+                let expected = expected_bin.to_string_lossy().into_owned();
+                assert_eq!(
+                    codex_env.get(crate::hooks::lease_env::BIN_ENV),
+                    Some(&expected)
+                );
+                assert_eq!(
+                    acp_env.get(crate::hooks::lease_env::BIN_ENV),
+                    Some(&expected)
+                );
+                assert!(
+                    codex_env
+                        .get("PATH")
+                        .is_some_and(|p| p.starts_with(&expected)),
+                    "PATH should prepend lease-bin directory"
+                );
+            }
+            _ => {
+                assert!(!codex_env.contains_key(crate::hooks::lease_env::BIN_ENV));
+                assert!(!acp_env.contains_key(crate::hooks::lease_env::BIN_ENV));
+            }
+        }
+
+        // Local Claude command gets session + agent kind env via apply_local_command_env,
+        // while SSH command_for strips inherited session/agent/lease vars and does not inject them.
+        let mut local_cmd = command_for(
+            "/usr/bin/claude",
+            Some(std::ffi::OsString::from("/usr/bin:/bin")),
+        );
+        apply_local_command_env(
+            &mut local_cmd,
+            "mavi-sess-claude",
+            MaviBackend::Claude,
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+        );
+        let local_envs: HashMap<_, _> = local_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            local_envs.get(crate::alerts::bridge::SESSION_ENV),
+            Some(&Some("mavi-sess-claude".to_string()))
+        );
+        assert_eq!(
+            local_envs.get(crate::hooks::AGENT_KIND_ENV),
+            Some(&Some("claude".to_string()))
+        );
+
+        let ssh_cmd = command_for("ssh", None);
+        let ssh_envs: HashMap<_, _> = ssh_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ssh_envs.get(crate::alerts::bridge::SESSION_ENV),
+            Some(&None),
+            "SSH command must remove inherited SESSION_ENV"
+        );
+        assert_eq!(
+            ssh_envs.get(crate::hooks::AGENT_KIND_ENV),
+            Some(&None),
+            "SSH command must remove inherited AGENT_KIND_ENV"
+        );
     }
 }

@@ -22,6 +22,12 @@ export interface ResourceBudgets {
   gpu_hide_grace_ms: number;
   /** Repositories whose commit-graph rows stay in memory. */
   graph_cache_repositories: number;
+  /** Live Mavi agent threads allowed at once. */
+  mavi_max_live: number;
+  /** Total Mavi sessions (live or ended) remembered in memory. */
+  mavi_max_kept: number;
+  /** Maximum live replay-ring bytes per Mavi session. */
+  mavi_ring_max_bytes: number;
 }
 
 /**
@@ -39,6 +45,9 @@ export const COMPACT_BUDGETS: ResourceBudgets = {
   gpu_contexts: 2,
   gpu_hide_grace_ms: 15_000,
   graph_cache_repositories: 2,
+  mavi_max_live: 3,
+  mavi_max_kept: 12,
+  mavi_ring_max_bytes: 4 * 1024 * 1024,
 };
 
 /**

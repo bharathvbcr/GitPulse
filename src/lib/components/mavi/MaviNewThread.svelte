@@ -46,6 +46,8 @@
     type TriggerKind,
   } from "../../mavi/composerTriggers";
   import { isTauri } from "../../platform";
+  import { ipcErrorKind } from "../../ipc/invoke";
+  import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../../stores/hostLoadStore";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
@@ -314,6 +316,7 @@
 
   let starting = $state(false);
   let error = $state<string | null>(null);
+  let refusedByPressure = $state(false);
 
   function fit() {
     if (!promptEl) return;
@@ -619,10 +622,22 @@
     void attachFiles(images);
   }
 
+  async function admitAndRetry() {
+    if (starting) return;
+    try {
+      await admitAnyway();
+    } catch (cause) {
+      error = cause instanceof Error ? cause.message : String(cause);
+      return;
+    }
+    await start();
+  }
+
   async function start() {
     if (!ready || starting) return;
     starting = true;
     error = null;
+    refusedByPressure = false;
     try {
       const finalMessage = message.trim();
       if (agent === "agy") {
@@ -667,6 +682,7 @@
       onStarted(key);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
+      refusedByPressure = ipcErrorKind(e) === HOST_PRESSURE_REFUSAL;
     } finally {
       starting = false;
     }
@@ -1139,6 +1155,12 @@
 
   {#if error}
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
+  {/if}
+  {#if refusedByPressure}
+    <div class="w-full flex items-center gap-2" data-testid="mavi-pressure-actions">
+      <button type="button" class="gp-btn" data-size="sm" disabled={starting} onclick={() => void start()}>Try again</button>
+      <button type="button" class="gp-btn" data-size="sm" disabled={starting} onclick={() => void admitAndRetry()}>Admit anyway</button>
+    </div>
   {/if}
 
   {#if where === "ssh" && agent === "claude"}

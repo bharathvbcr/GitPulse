@@ -1399,17 +1399,25 @@ pub enum Site {
     EnsureRoom,
     /// Before an agent's PTY is opened.
     PtySpawn,
+    /// Before a local Mavi agent session is spawned.
+    MaviStart,
 }
 
 impl Site {
     /// Every gated site, for the contract test.
-    pub const ALL: [Site; 3] = [Site::CheckoutProbe, Site::EnsureRoom, Site::PtySpawn];
+    pub const ALL: [Site; 4] = [
+        Site::CheckoutProbe,
+        Site::EnsureRoom,
+        Site::PtySpawn,
+        Site::MaviStart,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::CheckoutProbe => "checkout_probe",
             Self::EnsureRoom => "ensure_room",
             Self::PtySpawn => "pty_spawn",
+            Self::MaviStart => "mavi_start",
         }
     }
 }

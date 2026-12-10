@@ -33,10 +33,15 @@ pub(crate) const STATUS_EVENT: &str = "mavi-status";
 /// re-render per token.
 const COALESCE: Duration = Duration::from_millis(40);
 const MAX_BATCH: usize = 256;
-/// The replay ring's bounds. Deltas are never kept (see `wire::Prepared`), so
-/// this holds hundreds of turns of finished blocks.
-const RING_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// The replay ring's default live bounds (matches `ProfileTier::Roomy`).
+/// Deltas are never kept (see `wire::Prepared`), so this holds hundreds of
+/// turns of finished blocks.
+pub(crate) const RING_MAX_BYTES: usize = 24 * 1024 * 1024;
 const RING_MAX_ENTRIES: usize = 20_000;
+/// Bounded tail retained after a session exits so ended sessions keep their
+/// exit status and closing context while releasing bulk replay memory.
+pub(crate) const ENDED_RING_MAX_BYTES: usize = 64 * 1024;
+pub(crate) const ENDED_RING_MAX_ENTRIES: usize = 64;
 /// A line past this is discarded while it is read, never buffered whole.
 const MAX_READ_LINE: usize = 32 * 1024 * 1024;
 const MAX_STDERR_LINES: usize = 200;
@@ -155,6 +160,7 @@ struct Core {
     mode: String,
     ring: VecDeque<MaviEntry>,
     ring_bytes: usize,
+    ring_max_bytes: usize,
     next_seq: u64,
     pending: wire::Pending,
     phase: MaviPhase,
@@ -279,7 +285,17 @@ impl Session {
         emit: Emit,
         history: super::history::History,
     ) -> Result<Arc<Session>, String> {
-        Self::spawn_with_reconnect(id, target, mode, model, command, emit, history, None)
+        Self::spawn_with_reconnect(
+            id,
+            target,
+            mode,
+            model,
+            command,
+            emit,
+            history,
+            None,
+            RING_MAX_BYTES,
+        )
     }
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
@@ -294,6 +310,7 @@ impl Session {
         emit: Emit,
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
+        ring_max_bytes: usize,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
         command
@@ -333,6 +350,7 @@ impl Session {
                 mode,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
+                ring_max_bytes: ring_max_bytes.max(1),
                 next_seq: 1,
                 pending: wire::Pending::default(),
                 phase: MaviPhase::Ready,
@@ -401,6 +419,7 @@ impl Session {
         config: crate::remote::codex_app_server::CodexLaunchConfig,
         emit: Emit,
         resumed: Option<String>,
+        ring_max_bytes: usize,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -413,12 +432,14 @@ impl Session {
             emit,
             resumed.clone(),
             ctrl_tx,
+            ring_max_bytes,
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
@@ -427,6 +448,7 @@ impl Session {
         config: crate::acp::AcpLaunchConfig,
         cwd: String,
         emit: Emit,
+        ring_max_bytes: usize,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
@@ -439,6 +461,7 @@ impl Session {
             emit,
             None,
             ctrl_tx,
+            ring_max_bytes,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
@@ -454,6 +477,7 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
+        ring_max_bytes: usize,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
         let session = Arc::new(Session {
@@ -474,6 +498,7 @@ impl Session {
                 mode,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
+                ring_max_bytes: ring_max_bytes.max(1),
                 next_seq: 1,
                 pending: wire::Pending::default(),
                 phase: MaviPhase::Ready,
@@ -758,7 +783,7 @@ impl Session {
         if keep {
             core.ring_bytes += entry.line.len();
             core.ring.push_back(entry.clone());
-            while core.ring_bytes > RING_MAX_BYTES || core.ring.len() > RING_MAX_ENTRIES {
+            while core.ring_bytes > core.ring_max_bytes || core.ring.len() > RING_MAX_ENTRIES {
                 match core.ring.pop_front() {
                     Some(old) => core.ring_bytes -= old.line.len(),
                     None => break,
@@ -766,6 +791,22 @@ impl Session {
             }
         }
         entry
+    }
+
+    /// Trims an ended session's replay ring down to a small bounded tail while
+    /// preserving at least the final `mavi_exit` marker, releasing bulk heap
+    /// memory immediately.
+    fn compact_ended_ring(core: &mut Core) {
+        core.ring_max_bytes = core.ring_max_bytes.min(ENDED_RING_MAX_BYTES);
+        while core.ring.len() > 1
+            && (core.ring_bytes > core.ring_max_bytes || core.ring.len() > ENDED_RING_MAX_ENTRIES)
+        {
+            match core.ring.pop_front() {
+                Some(old) => core.ring_bytes = core.ring_bytes.saturating_sub(old.line.len()),
+                None => break,
+            }
+        }
+        core.ring.shrink_to_fit();
     }
 
     fn emit_entries(&self, entries: Vec<MaviEntry>) {
@@ -1331,14 +1372,16 @@ impl Session {
                             .rev()
                             .cloned()
                             .collect();
-                        Self::push(
+                        let entry = Self::push(
                             &mut core,
                             wire::synthetic(
                                 "mavi_exit",
                                 json!({"exit": exit, "ok": ok, "stderr": tail}),
                             ),
                             true,
-                        )
+                        );
+                        Self::compact_ended_ring(&mut core);
+                        entry
                     };
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
                     batch.push(entry);
@@ -2226,6 +2269,7 @@ read hold
             emit,
             super::super::history::History::default(),
             Some(policy),
+            RING_MAX_BYTES,
         )
         .unwrap();
 
@@ -2306,6 +2350,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            RING_MAX_BYTES,
         )
         .unwrap();
         let switched = session.set_mode("inspect".into(), "plan").unwrap();
@@ -2359,6 +2404,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            RING_MAX_BYTES,
         )
         .unwrap();
         wait_for(&seen, |s| {
@@ -2400,6 +2446,7 @@ exit 255
             emit2,
             super::super::history::History::default(),
             Some(policy2),
+            RING_MAX_BYTES,
         )
         .unwrap();
         wait_for(&seen2, |s| {
@@ -2481,6 +2528,7 @@ exit 255
             emit,
             super::super::history::History::default(),
             Some(policy),
+            RING_MAX_BYTES,
         )
         .unwrap();
         assert!(
@@ -3259,6 +3307,7 @@ done
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(5),
+            env: None,
         };
         let (emit, seen) = collector();
         let session = Session::spawn_codex(
@@ -3271,6 +3320,7 @@ done
             cfg,
             emit,
             None,
+            RING_MAX_BYTES,
         )
         .unwrap();
 
@@ -3326,5 +3376,94 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_ring_respects_profile_budget_and_compacts_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        // Emit 120 JSON lines (~2 KiB each = ~240 KiB total), then wait for a
+        // line on stdin so we can inspect the live ring before exit, then exit.
+        let script = r#"
+i=0
+pad=$(printf '%02048d' 0)
+while [ $i -lt 120 ]; do
+  printf '{"type":"assistant","i":%d,"pad":"%s"}\n' "$i" "$pad"
+  i=$((i + 1))
+done
+printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0}\n'
+read _hold
+exit 0
+"#;
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]).current_dir(dir.path());
+        let (emit, seen) = collector();
+        // Live budget of 128 KiB (well below 240 KiB emitted, well above ENDED_RING_MAX_BYTES).
+        let live_budget = 128 * 1024;
+        let session = Session::spawn_with_reconnect(
+            "ring-budget-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+            None,
+            live_budget,
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let (entries, _) = session.replay(0);
+                entries.iter().any(|e| e.line.contains("\"result\""))
+            }
+        ));
+
+        // While live, the ring is bounded by live_budget (not the 24 MiB default).
+        let (live_len, live_bytes) = {
+            let core = session.core.lock().unwrap();
+            (core.ring.len(), core.ring_bytes)
+        };
+        assert!(
+            live_bytes <= live_budget,
+            "live ring bytes {live_bytes} exceeded live budget {live_budget}"
+        );
+        assert!(
+            live_bytes > ENDED_RING_MAX_BYTES,
+            "live ring ({live_bytes} bytes, {live_len} entries) should exceed ended budget before exit"
+        );
+
+        // Ending the session compacts the ring below ENDED_RING_MAX_BYTES and
+        // ENDED_RING_MAX_ENTRIES while retaining the mavi_exit marker.
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+
+        let (entries, _) = session.replay(0);
+        let (ended_len, ended_bytes) = {
+            let core = session.core.lock().unwrap();
+            (core.ring.len(), core.ring_bytes)
+        };
+        assert!(
+            ended_len <= ENDED_RING_MAX_ENTRIES,
+            "ended ring entries {ended_len} exceeded {ENDED_RING_MAX_ENTRIES}"
+        );
+        assert!(
+            ended_bytes <= ENDED_RING_MAX_BYTES,
+            "ended ring bytes {ended_bytes} exceeded {ENDED_RING_MAX_BYTES}"
+        );
+        assert!(
+            entries
+                .last()
+                .is_some_and(|e| e.line.contains("\"mavi_exit\"")),
+            "compacted ended ring must preserve the mavi_exit marker"
+        );
+        let _ = seen;
     }
 }

@@ -4170,6 +4170,44 @@ fn putting_back_leaves_alone_what_was_born_before_the_slowing_and_what_is_under_
     );
 }
 
+#[test]
+fn local_mavi_acp_session_child_build_is_automatically_frozen_at_rung_b() {
+    let table = ReliefTable {
+        sessions: vec![ReliefSession {
+            kind: crate::sysload::AgentKind::Acp,
+            root: ReliefProc {
+                exempt: true,
+                ..proc(500, 1, "my-custom-acp-agent", 400)
+            },
+            launched: true,
+            terminal_session_id: Some("mavi-acp-1".into()),
+            run_id: None,
+            members: vec![
+                proc(501, 500, "zsh", 10),
+                proc(502, 501, "cargo", 700),
+                proc(503, 502, "rustc", 400),
+            ],
+        }],
+    };
+    let mut rig = Rig::new(SupervisorMode::Act);
+    live_all(&rig, &table);
+    rig.ticks(
+        ENTER_SAMPLES as usize + SEVERE_SAMPLES as usize,
+        rising(512),
+        &table,
+    );
+    let frozen = rig.fake.stops();
+    assert!(
+        frozen.contains(&502) && frozen.contains(&503),
+        "launched Mavi ACP child build should be frozen automatically at Rung B, got stops: {frozen:?}"
+    );
+    assert!(
+        rig.relief.status.offers.is_empty(),
+        "launched Mavi ACP session must not be downgraded to a manual offer: {:?}",
+        rig.relief.status.offers
+    );
+}
+
 #[path = "relief_tests/review.rs"]
 mod review;
 #[path = "relief_tests/rung_c.rs"]

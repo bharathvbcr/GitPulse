@@ -41,6 +41,8 @@
   import { focusTerminalSession } from "../../terminal/sessionFocus";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
+  import { ipcErrorKind } from "../../ipc/invoke";
+  import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../../stores/hostLoadStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
@@ -115,6 +117,7 @@
   let composing = $state(false);
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
+  let resumeRefusedByPressure = $state(false);
   let resuming = $state(false);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
@@ -178,6 +181,7 @@
     pendingHandoff = null;
     resumeAck = false;
     resumeError = null;
+    resumeRefusedByPressure = false;
   }
 
   // A different thread in this pane (the rail, a toast's "Open") starts clean.
@@ -223,13 +227,29 @@
     if (!record || moving) return;
     moving = true;
     resumeError = null;
+    resumeRefusedByPressure = false;
     try {
       const result = await bringBackToMavi(record.key, record.mode === "bypass" ? resumeAck : false);
-      if (!result.ok) resumeError = result.reason;
-      else resumeAck = false;
+      if (!result.ok) {
+        resumeError = result.reason;
+        resumeRefusedByPressure = ipcErrorKind(result.cause) === HOST_PRESSURE_REFUSAL;
+      } else {
+        resumeAck = false;
+      }
     } finally {
       moving = false;
     }
+  }
+
+  async function admitAndBringBack() {
+    if (!record || moving) return;
+    try {
+      await admitAnyway();
+    } catch (cause) {
+      resumeError = cause instanceof Error ? cause.message : String(cause);
+      return;
+    }
+    await bringBack();
   }
 
   async function showTerminalTab() {
@@ -540,22 +560,39 @@
     if (!record || resuming) return;
     resuming = true;
     resumeError = null;
+    resumeRefusedByPressure = false;
     try {
       const ack = record.mode === "bypass" ? resumeAck : false;
       if (record.conversationId) {
         // Refuses while a terminal tab still runs this conversation.
         const result = await bringBackToMavi(record.key, ack);
-        if (!result.ok) resumeError = result.reason;
-        else resumeAck = false;
+        if (!result.ok) {
+          resumeError = result.reason;
+          resumeRefusedByPressure = ipcErrorKind(result.cause) === HOST_PRESSURE_REFUSAL;
+        } else {
+          resumeAck = false;
+        }
       } else {
         await maviStore.resume(record.key, ack);
         resumeAck = false;
       }
     } catch (e) {
       resumeError = e instanceof Error ? e.message : String(e);
+      resumeRefusedByPressure = ipcErrorKind(e) === HOST_PRESSURE_REFUSAL;
     } finally {
       resuming = false;
     }
+  }
+
+  async function admitAndResume() {
+    if (!record || resuming) return;
+    try {
+      await admitAnyway();
+    } catch (cause) {
+      resumeError = cause instanceof Error ? cause.message : String(cause);
+      return;
+    }
+    await resume();
   }
 </script>
 
@@ -837,6 +874,12 @@
                   <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Mavi
                 </button>
                 {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
+                {#if resumeRefusedByPressure}
+                  <div class="w-full flex items-center justify-center gap-2" data-testid="mavi-bringback-pressure-actions">
+                    <button type="button" class="gp-btn" data-size="sm" disabled={moving} onclick={() => void bringBack()}>Try again</button>
+                    <button type="button" class="gp-btn" data-size="sm" disabled={moving} onclick={() => void admitAndBringBack()}>Admit anyway</button>
+                  </div>
+                {/if}
               </div>
             </div>
           </div>
@@ -888,6 +931,12 @@
                   {#if record.conversationId}<RotateCcw size={12} aria-hidden="true" /> Resume{:else}<Play size={12} aria-hidden="true" /> Start again{/if}
                 </button>
                 {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
+                {#if resumeRefusedByPressure}
+                  <div class="w-full flex items-center justify-center gap-2" data-testid="mavi-resume-pressure-actions">
+                    <button type="button" class="gp-btn" data-size="sm" disabled={resuming} onclick={() => void resume()}>Try again</button>
+                    <button type="button" class="gp-btn" data-size="sm" disabled={resuming} onclick={() => void admitAndResume()}>Admit anyway</button>
+                  </div>
+                {/if}
               </div>
             </div>
           </div>

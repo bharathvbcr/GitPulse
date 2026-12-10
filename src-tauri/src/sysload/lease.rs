@@ -729,6 +729,43 @@ pub fn path_with_bin_first(bin: &Path, existing: Option<&std::ffi::OsStr>) -> st
     std::env::join_paths(&entries).unwrap_or_else(|_| bin.as_os_str().to_os_string())
 }
 
+/// Whether agent child processes launched by Waylode should receive the
+/// `<config>/lease-bin` PATH prefix and `WAYLODE_LEASE_BIN` environment.
+///
+/// The lease-bin links are POSIX shell wrappers (`hooks::lease_wrapper`), so
+/// this is Unix-only; elsewhere nothing is injected.
+pub fn should_enable_launch_env() -> bool {
+    #[cfg(unix)]
+    {
+        let steward_settings = crate::tool_config::manvi_steward_settings();
+        let (steward_forced, _) = crate::harness::steward::env_override_of(
+            std::env::var(crate::harness::steward::STEWARD_ENV)
+                .ok()
+                .as_deref(),
+        );
+        // The steward can only slow builds when Manvi is configured, so a user
+        // without Manvi keeps exactly the PATH their lease setting gives.
+        crate::hooks::lease_wrapper::should_inject_lease_bin(
+            crate::tool_config::host_load_leases().mode,
+            crate::harness::steward::any_slow_policy_enabled(&steward_settings, steward_forced)
+                && crate::harness::steward::manvi_ready_cached(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Computes the build-lease environment overrides for a locally launched agent
+/// using the current config directory and Unix enablement settings.
+pub fn agent_launch_env(
+    existing_path: Option<&std::ffi::OsStr>,
+) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    let config = crate::tool_config::default_config_dir();
+    launch_env(config.as_deref(), existing_path, should_enable_launch_env())
+}
+
 /// What a session GitPulse launches is given so its builds go through the
 /// wrapper: `PATH` led by [`bin_dir`] and `GITPULSE_LEASE_BIN`. `None` for a
 /// value means "remove it": a stale one inherited from a parent GitPulse must
