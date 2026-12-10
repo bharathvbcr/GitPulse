@@ -45,7 +45,7 @@ impl BitbucketProvider {
     /// Formats either `Bearer <token>` or `Basic <base64(user:app_password)>` when the stored
     /// credential is in `username:app_password` form.
     fn auth_header_value(host: &str) -> Option<String> {
-        let raw = lookup_forge_token(BITBUCKET_KEYCHAIN_SERVICE, host, BITBUCKET_TOKEN_ENVS)?;
+        let raw = lookup_forge_token(BITBUCKET_KEYCHAIN_SERVICE, host, BITBUCKET_TOKEN_ENVS, true)?;
         if raw.contains(':') {
             let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
             Some(format!("Basic {encoded}"))

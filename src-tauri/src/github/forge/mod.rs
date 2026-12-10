@@ -208,23 +208,48 @@ pub trait ForgeProvider: Send + Sync {
     ) -> Result<ForgeNoteReceipt, CommandError>;
 }
 
-/// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
-/// `gitlab.*` and explicitly configured self-hosted GitLab domains), and Bitbucket.
+/// Normalizes a forge or tracker hostname for case-insensitive allowlist comparison
+/// (trims whitespace, strips trailing DNS root dots, and lowercases ASCII).
+pub(crate) fn normalize_forge_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Returns `true` when `host` is canonical `gitlab.com`, a subdomain of `gitlab.com`,
+/// or explicitly listed in `self_hosted_gitlab_hosts`.
+pub fn is_trusted_gitlab_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> bool {
+    let h = normalize_forge_host(host);
+    if h.is_empty() {
+        return false;
+    }
+    h == "gitlab.com"
+        || h.ends_with(".gitlab.com")
+        || self_hosted_gitlab_hosts
+            .iter()
+            .any(|configured| normalize_forge_host(configured) == h)
+}
+
+/// Returns `true` when `host` matches an explicitly allowlisted Jira host.
+pub fn is_trusted_jira_host(host: &str, allowed_jira_hosts: &[String]) -> bool {
+    let h = normalize_forge_host(host);
+    if h.is_empty() {
+        return false;
+    }
+    allowed_jira_hosts
+        .iter()
+        .any(|configured| normalize_forge_host(configured) == h)
+}
+
+/// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (`gitlab.com`,
+/// `*.gitlab.com`, and explicitly configured self-hosted GitLab domains), and Bitbucket.
 pub fn classify_forge_host(host: &str, self_hosted_gitlab_hosts: &[String]) -> Option<ForgeKind> {
-    let h = host.trim().to_ascii_lowercase();
+    let h = normalize_forge_host(host);
     if h.is_empty() {
         return None;
     }
     if is_github_host(&h) {
         return Some(ForgeKind::GitHub);
     }
-    if h == "gitlab.com"
-        || h.ends_with(".gitlab.com")
-        || h.starts_with("gitlab.")
-        || self_hosted_gitlab_hosts
-            .iter()
-            .any(|configured| configured.trim().eq_ignore_ascii_case(&h))
-    {
+    if is_trusted_gitlab_host(&h, self_hosted_gitlab_hosts) {
         return Some(ForgeKind::GitLab);
     }
     if h == "bitbucket.org" || h.ends_with(".bitbucket.org") {
@@ -281,13 +306,14 @@ pub fn classify_remote_url(url: &str, self_hosted_gitlab_hosts: &[String]) -> Op
         }
     }
 
-    if !is_valid_forge_host(host) {
+    let normalized_host = normalize_forge_host(host);
+    if !is_valid_forge_host(&normalized_host) {
         return None;
     }
-    let canonical_host = if host.eq_ignore_ascii_case("ssh.github.com") {
+    let canonical_host = if normalized_host == "ssh.github.com" {
         "github.com".to_string()
     } else {
-        host.to_ascii_lowercase()
+        normalized_host
     };
 
     let kind = classify_forge_host(&canonical_host, self_hosted_gitlab_hosts)?;
@@ -367,7 +393,18 @@ pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
     std::env::var("WAYLODE_GITLAB_HOSTS")
         .unwrap_or_default()
         .split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
+        .map(normalize_forge_host)
+        .filter(|s| !s.is_empty() && is_valid_forge_host(s))
+        .collect()
+}
+
+/// Reads configured Jira hosts allowed to use ambient `JIRA_API_TOKEN` fallback
+/// from `WAYLODE_JIRA_HOSTS` (comma-separated).
+pub fn configured_jira_hosts() -> Vec<String> {
+    std::env::var("WAYLODE_JIRA_HOSTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(normalize_forge_host)
         .filter(|s| !s.is_empty() && is_valid_forge_host(s))
         .collect()
 }
@@ -574,16 +611,21 @@ pub(crate) fn validate_forge_token(raw: &str) -> Result<&str, String> {
 }
 
 /// Looks up a forge or tracker token via the OS Keychain first (non-interactive, zero GUI prompts),
-/// then falls back to the supplied environment variable names.
+/// then falls back to the supplied environment variable names only when `allow_env_fallback` is true.
 pub(crate) fn lookup_forge_token(
     service: &str,
     account: &str,
     env_vars: &[&str],
+    allow_env_fallback: bool,
 ) -> Option<Zeroizing<String>> {
     if let Ok(Some(secret)) = keychain::load_non_interactive(service, account) {
         if validate_forge_token(&secret).is_ok() {
             return Some(Zeroizing::new(secret.trim().to_string()));
         }
+    }
+
+    if !allow_env_fallback {
+        return None;
     }
 
     for var in env_vars {
@@ -682,6 +724,41 @@ fn forge_http_client() -> Result<reqwest::Client, CommandError> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_env {
+    use std::sync::{Mutex, MutexGuard};
+
+    pub(crate) static FORGE_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) fn lock() -> MutexGuard<'static, ()> {
+        FORGE_ENV_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) struct ScopedEnvVar {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl ScopedEnvVar {
+        pub(crate) fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var(key).ok();
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for ScopedEnvVar {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(val) => std::env::set_var(self.key, val),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -729,8 +806,18 @@ mod tests {
         assert_eq!(self_gl.kind, ForgeKind::GitLab);
         assert_eq!(self_gl.host, "git.corp.example");
 
-        let auto_gl = classify_remote_url("git@gitlab.acme.org:team/service.git", &[]).unwrap();
-        assert_eq!(auto_gl.kind, ForgeKind::GitLab);
+        assert!(
+            classify_remote_url("git@gitlab.acme.org:team/service.git", &[]).is_none(),
+            "unconfigured gitlab.* host must not auto-classify"
+        );
+
+        let configured_gl = classify_remote_url(
+            "git@GitLab.Acme.Org.:team/service.git",
+            &["gitlab.acme.org".to_string()],
+        )
+        .unwrap();
+        assert_eq!(configured_gl.kind, ForgeKind::GitLab);
+        assert_eq!(configured_gl.host, "gitlab.acme.org");
 
         let bb =
             classify_remote_url("https://user:secret@bitbucket.org/acme/web.git", &[]).unwrap();
@@ -738,6 +825,52 @@ mod tests {
         assert_eq!(bb.host, "bitbucket.org");
         assert_eq!(bb.slug(), "acme/web");
         assert!(!bb.html_url().contains("secret"));
+    }
+
+    #[test]
+    fn host_trust_helpers_normalize_case_and_trailing_dots() {
+        assert!(is_trusted_gitlab_host("gitlab.com", &[]));
+        assert!(is_trusted_gitlab_host("GitLab.Com.", &[]));
+        assert!(is_trusted_gitlab_host("sub.gitlab.com.", &[]));
+        assert!(!is_trusted_gitlab_host("gitlab.untrusted.invalid", &[]));
+        assert!(!is_trusted_gitlab_host("notgitlab.com", &[]));
+        assert!(!is_trusted_gitlab_host("gitlab.com.evil.invalid", &[]));
+        assert!(is_trusted_gitlab_host(
+            "GITLAB.ACME.ORG.",
+            &["gitlab.acme.org.".to_string()]
+        ));
+
+        assert!(!is_trusted_jira_host("jira.untrusted.invalid", &[]));
+        assert!(is_trusted_jira_host(
+            "Acme.Atlassian.Net.",
+            &["acme.atlassian.net".to_string()]
+        ));
+    }
+
+    #[test]
+    fn lookup_forge_token_gates_ambient_env_fallback() {
+        let _lock = test_env::lock();
+        let _tok = test_env::ScopedEnvVar::set("WAYLODE_TEST_AMBIENT_TOKEN", "canary-inert-0000");
+
+        assert!(
+            lookup_forge_token(
+                "com.gitpulse.desktop.test.nonexistent",
+                "untrusted.invalid",
+                &["WAYLODE_TEST_AMBIENT_TOKEN"],
+                false,
+            )
+            .is_none(),
+            "env fallback must not run when allow_env_fallback is false"
+        );
+
+        let token = lookup_forge_token(
+            "com.gitpulse.desktop.test.nonexistent",
+            "trusted.example",
+            &["WAYLODE_TEST_AMBIENT_TOKEN"],
+            true,
+        )
+        .expect("env fallback should run when allow_env_fallback is true");
+        assert_eq!(token.as_str(), "canary-inert-0000");
     }
 
     #[test]
