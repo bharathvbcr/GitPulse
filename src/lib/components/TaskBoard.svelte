@@ -3226,11 +3226,13 @@
             <button type="button" class="gp-seg-btn" data-active={sort === "board"} aria-pressed={sort === "board"} title="Matches in the board's own order, where cards can be moved." onclick={() => { sort = "board"; }}>Board order</button>
           </div>
         {/if}
-        {#if parsedQuery.problems.length}
-          <ul class="query-problems" role="status" aria-live="polite" data-testid="task-query-problems">
-            {#each parsedQuery.problems as problem}<li><AlertTriangle size={11} aria-hidden="true" /> {problem}</li>{/each}
-          </ul>
-        {/if}
+        <div class="query-problems-region" role="status" aria-live="polite">
+          {#if parsedQuery.problems.length}
+            <ul class="query-problems" data-testid="task-query-problems">
+              {#each parsedQuery.problems as problem}<li><AlertTriangle size={11} aria-hidden="true" /> {problem}</li>{/each}
+            </ul>
+          {/if}
+        </div>
         {#if showSearchHelp}
           <dl id="task-search-help" class="query-help" data-testid="task-search-help">
             <div><dt>words</dt><dd>Every word must match: titles, labels, type, owner and repository (word forms, related words, close spellings), and descriptions through the store</dd></div>
@@ -3372,15 +3374,17 @@
     <!-- One card for every board detail that could not be read, so the
          reasons line up instead of trailing off the pane edge. A cause the red
          notice above already states is pointed at, not repeated. -->
-    {#if hasReadNotes}
-      <ul class="read-notes gp-notice gp-notice-warn" aria-label="Board details not read" data-testid="board-read-notes">
-        <!-- Cards carry no agent marks while this stands: an old reading would
-             claim agents nobody checked. -->
-        {#if verdictError}<li class="agents-unread" role="status" data-testid="board-verdicts-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("verification verdicts", verdictError, "Cards show none.")}</span></li>{/if}
-        {#if lineageError}<li class="agents-unread" role="status" data-testid="board-lineage-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("subtask progress", lineageError, "Cards show none.")}</span></li>{/if}
-        {#if $boardAgents.error}<li class="agents-unread" role="status" data-testid="board-agents-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("which agents are working on these tasks", $boardAgents.error, "")}</span></li>{/if}
-      </ul>
-    {/if}
+    <div role="status" aria-live="polite">
+      {#if hasReadNotes}
+        <ul class="read-notes gp-notice gp-notice-warn" aria-label="Board details not read" data-testid="board-read-notes">
+          <!-- Cards carry no agent marks while this stands: an old reading would
+               claim agents nobody checked. -->
+          {#if verdictError}<li class="agents-unread" data-testid="board-verdicts-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("verification verdicts", verdictError, "Cards show none.")}</span></li>{/if}
+          {#if lineageError}<li class="agents-unread" data-testid="board-lineage-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("subtask progress", lineageError, "Cards show none.")}</span></li>{/if}
+          {#if $boardAgents.error}<li class="agents-unread" data-testid="board-agents-error"><CircleAlert size={12} aria-hidden="true" /><span>{readNote("which agents are working on these tasks", $boardAgents.error, "")}</span></li>{/if}
+        </ul>
+      {/if}
+    </div>
     <!-- A check that could not run is said, not shown as a healthy checkout:
          those rows and cards carry no mark either way. -->
     {#if uncheckedCheckouts.length}
@@ -3737,7 +3741,8 @@
   .query-term{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
   .query-term.negated span{text-decoration:line-through}
   .query-coverage{font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
-  .query-problems{flex-basis:100%;margin:0;padding:0;list-style:none;font-size:var(--text-meta);color:rgb(var(--c-warn))}
+  .query-problems-region{flex-basis:100%}
+  .query-problems{margin:0;padding:0;list-style:none;font-size:var(--text-meta);color:rgb(var(--c-warn))}
   .query-help{flex-basis:100%;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:2px 14px;margin:0;font-size:var(--text-meta)}
   .query-help div{display:flex;gap:8px}
   .query-help dt{min-width:130px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
