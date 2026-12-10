@@ -5,9 +5,11 @@
 use super::protocol::LegacyPtydSummary;
 use super::protocol::{
     clamp_timeout_ms, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
-    HandshakeParams, HandshakeResult, HostPressureSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
-    WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    HandshakeParams, HandshakeResult, HostPressureSummary, MaviFileDiffParams, MaviFileDiffResult,
+    MaviFingerprintParams, MaviFingerprintResult, MaviPathState, PingResult, PtydAvailability,
+    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, RunnerListSessionsResult,
+    RunnerTmuxLivenessParams, RunnerTmuxLivenessResult, ToolAvailability, WorktreesResult,
+    PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 use super::DaemonConfig;
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};
@@ -61,6 +63,10 @@ pub(crate) fn dispatch_request(
         "codeintel.search" => handle_codeintel_search(req.params, config),
         "codeintel.impact" => handle_codeintel_impact(req.params, config, timeout),
         "ptyd.list_sessions" => handle_ptyd_list_sessions(config, timeout),
+        "runner.list_sessions" => handle_runner_list_sessions(req.params, config, timeout),
+        "runner.tmux_liveness" => handle_runner_tmux_liveness(req.params, timeout),
+        "mavi.file_diff" => handle_mavi_file_diff(req.params, config),
+        "mavi.fingerprint" => handle_mavi_fingerprint(req.params, config),
         other => Err(RpcError::method_not_found(other)),
     };
 
@@ -424,6 +430,195 @@ fn handle_ptyd_list_sessions(
         sessions: Vec::new(),
         legacy_hosts: Vec::new(),
         note: Some("waylode-ptyd Unix socket host is not used on this platform".to_string()),
+    };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn valid_tmux_binary(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 4096
+        && !raw.starts_with('-')
+        && !raw.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+        && !Path::new(raw)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+}
+
+fn valid_tmux_socket(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && !raw.starts_with('-')
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn is_runner_session_id(sid: &str) -> bool {
+    sid.len() == 16 && sid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn probe_tmux_liveness(
+    params: &RunnerTmuxLivenessParams,
+    timeout: Duration,
+) -> Result<RunnerTmuxLivenessResult, RpcError> {
+    let tmux_bin = match params.tmux_binary.as_deref().map(str::trim) {
+        Some(bin) if !bin.is_empty() => {
+            if !valid_tmux_binary(bin) {
+                return Err(RpcError::invalid_params("invalid tmux binary path"));
+            }
+            bin.to_string()
+        }
+        _ => match crate::engine::process::find_external_tool("tmux") {
+            Some(found) => found,
+            None => {
+                return Ok(RunnerTmuxLivenessResult {
+                    live_sessions: Vec::new(),
+                    tmux_available: false,
+                    server_running: false,
+                });
+            }
+        },
+    };
+
+    let socket = match params.socket_name.as_deref().map(str::trim) {
+        Some(sock) if !sock.is_empty() => {
+            if !valid_tmux_socket(sock) {
+                return Err(RpcError::invalid_params("invalid tmux socket name"));
+            }
+            sock.to_string()
+        }
+        _ => crate::runner::wire::TMUX_SOCKET.to_string(),
+    };
+
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cmd = crate::engine::process::build_capture_command(
+        &tmux_bin,
+        &["-L", &socket, "list-sessions"],
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    let run = crate::engine::process::run_bounded_capped(
+        cmd,
+        "tmux",
+        timeout.min(Duration::from_secs(15)),
+        None,
+        64 * 1024,
+    )
+    .map_err(|e| {
+        RpcError::internal(format!("failed to run tmux list-sessions: {}", e.message()))
+    })?;
+
+    if run.success {
+        let mut live: Vec<String> = String::from_utf8_lossy(&run.stdout)
+            .lines()
+            .filter_map(|line| line.split(':').next())
+            .filter_map(crate::runner::wire::sid_of_tmux_session)
+            .filter(|sid| is_runner_session_id(sid))
+            .map(str::to_string)
+            .collect();
+        live.sort();
+        live.dedup();
+        return Ok(RunnerTmuxLivenessResult {
+            live_sessions: live,
+            tmux_available: true,
+            server_running: true,
+        });
+    }
+
+    let stderr_lower = String::from_utf8_lossy(&run.stderr).to_ascii_lowercase();
+    if stderr_lower.contains("no server running")
+        || stderr_lower.contains("no such file or directory")
+    {
+        return Ok(RunnerTmuxLivenessResult {
+            live_sessions: Vec::new(),
+            tmux_available: true,
+            server_running: false,
+        });
+    }
+
+    Err(RpcError::internal(format!(
+        "tmux list-sessions failed: {}",
+        String::from_utf8_lossy(&run.stderr).trim()
+    )))
+}
+
+fn handle_runner_tmux_liveness(params: Value, timeout: Duration) -> Result<Value, RpcError> {
+    let req: RunnerTmuxLivenessParams = parse_params(params, true)?;
+    let reply = probe_tmux_liveness(&req, timeout)?;
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_runner_list_sessions(
+    params: Value,
+    config: &DaemonConfig,
+    timeout: Duration,
+) -> Result<Value, RpcError> {
+    let req: RunnerTmuxLivenessParams = parse_params(params, true)?;
+    let tmux = probe_tmux_liveness(&req, timeout)?;
+    let ptyd_sessions = handle_ptyd_list_sessions(config, timeout)
+        .ok()
+        .and_then(|val| serde_json::from_value::<PtydSessionsResult>(val).ok())
+        .map(|res| res.sessions)
+        .unwrap_or_default();
+    let reply = RunnerListSessionsResult {
+        live_sessions: tmux.live_sessions,
+        tmux_available: tmux.tmux_available,
+        server_running: tmux.server_running,
+        ptyd_sessions,
+    };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_mavi_file_diff(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: MaviFileDiffParams = parse_required_params(params)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    if !crate::mavi::ssh::valid_remote_path(&req.path) {
+        return Err(RpcError::path_traversal_refused(
+            "file path is outside the repository or invalid",
+        ));
+    }
+    let root_str = canonical.to_string_lossy();
+    let rel_path = if req.path.starts_with('/') {
+        crate::mavi::worktree::relative_text(&root_str, &req.path).ok_or_else(|| {
+            RpcError::path_traversal_refused("file path must reside inside the trusted repository")
+        })?
+    } else {
+        req.path.clone()
+    };
+    let (patch, truncated) = crate::mavi::worktree::file_diff(&canonical, &rel_path)
+        .map_err(RpcError::invalid_params)?;
+    let reply = MaviFileDiffResult { patch, truncated };
+    serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+fn handle_mavi_fingerprint(params: Value, config: &DaemonConfig) -> Result<Value, RpcError> {
+    let req: MaviFingerprintParams = parse_params(params, true)?;
+    let canonical = resolve_trusted_repo(req.repo_path.as_deref(), config.default_repo.as_deref())?;
+    let root_str = canonical.to_string_lossy().into_owned();
+    let fp = crate::mavi::worktree::fingerprint(&canonical).map_err(RpcError::internal)?;
+    let paths = fp
+        .paths
+        .into_iter()
+        .map(|(rel, st)| {
+            let abs = format!("{}/{rel}", root_str.trim_end_matches('/'));
+            (
+                abs,
+                MaviPathState {
+                    code: st.code,
+                    len: st.len,
+                    mtime_ns: st.mtime_ns,
+                },
+            )
+        })
+        .collect();
+    let reply = MaviFingerprintResult {
+        is_git_repo: true,
+        root: root_str,
+        paths,
+        partial: fp.partial,
     };
     serde_json::to_value(reply).map_err(|e| RpcError::internal(e.to_string()))
 }

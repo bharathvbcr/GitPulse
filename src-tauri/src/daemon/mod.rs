@@ -14,8 +14,10 @@ mod tests;
 pub use handlers::{collect_capabilities, resolve_trusted_repo};
 pub use protocol::{
     CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities, HandshakeParams,
-    HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult, PtydAvailability,
-    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
+    HandshakeResult, HostPressureSummary, LegacyPtydSummary, MaviFileDiffParams,
+    MaviFileDiffResult, MaviFingerprintParams, MaviFingerprintResult, MaviPathState, PingResult,
+    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
+    RunnerListSessionsResult, RunnerTmuxLivenessParams, RunnerTmuxLivenessResult, ToolAvailability,
     WorktreesResult, DEFAULT_TIMEOUT_MS, MAX_FRAME_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
     PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
