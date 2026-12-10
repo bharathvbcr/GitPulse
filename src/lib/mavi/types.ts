@@ -33,7 +33,14 @@ export interface HarnessDescriptor {
 }
 
 /** The host's phase for a thread (`Phase` in session.rs). */
-export type MaviPhase = "ready" | "idle" | "working" | "approval" | "rate_limited" | "ended";
+export type MaviPhase =
+  | "ready"
+  | "idle"
+  | "working"
+  | "approval"
+  | "rate_limited"
+  | "reconnecting"
+  | "ended";
 
 /** Host-owned rate-limit cooldown metadata (`MaviRateLimit` in session.rs). */
 export interface MaviRateLimit {

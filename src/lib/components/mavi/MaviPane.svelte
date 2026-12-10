@@ -386,15 +386,30 @@
     return rec?.target.kind === "local" ? rec.target.root : $currentRepoPath;
   }
 
+  const SSH_DIR_REJECT_MSG =
+    "Directory attachments are not supported on remote SSH threads; attach individual files instead.";
+
+  function filterSshDirectories(key: string, items: readonly MaviAttachmentDraft[]): MaviAttachmentDraft[] {
+    const rec = maviStore.record(key);
+    if (rec?.target.kind !== "ssh") return [...items];
+    const allowed = items.filter((item) => item.kind !== "directory");
+    if (allowed.length < items.length) {
+      toastStore.warning(SSH_DIR_REJECT_MSG);
+    }
+    return allowed;
+  }
+
   async function pickFilesForThread(key: string) {
     try {
       const picked = await maviClient.pickFiles(root ?? $currentRepoPath);
       if (picked.length === 0) return;
       const targetRoot = targetRootFor(key);
-      mergeDraftAttachments(
+      const drafts = filterSshDirectories(
         key,
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
+      if (drafts.length === 0) return;
+      mergeDraftAttachments(key, drafts);
     } catch (e) {
       toastStore.warning(`Couldn't pick files: ${describeError(e, "mavi")}`);
     }
@@ -413,11 +428,11 @@
     try {
       const inspected = await maviClient.inspectAttachments(toInspect);
       const targetRoot = targetRootFor(key);
-      mergeDraftAttachments(
+      const drafts = filterSshDirectories(
         key,
         inspected.map((info) => attachmentDraftFromInfo(info, targetRoot)),
-        skipped,
       );
+      mergeDraftAttachments(key, drafts, skipped);
     } catch (e) {
       toastStore.warning(`Couldn't attach files: ${describeError(e, "mavi")}`);
     }
@@ -524,6 +539,7 @@
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let rateLimited = $derived(summary?.phase === "rate_limited");
   let rateLimit = $derived(rateLimited ? (summary?.rate_limit ?? null) : null);
+  let reconnecting = $derived(summary?.phase === "reconnecting" || !!summary?.reconnecting);
   let running = $derived(!!summary && summary.phase !== "ended");
   let isClaudeThread = $derived((activeHarness ? activeHarness.id === "claude" : true) && (!summary || summary.backend === "claude"));
   let reconfiguring = $derived(record ? !!maviStore.reconfiguring[record.key] : false);
@@ -540,6 +556,7 @@
     }
     return null;
   });
+  let uploading = $derived(record ? maviStore.uploading[record.key] ?? null : null);
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
   let fallbackBranch = $derived(
@@ -1017,6 +1034,20 @@
           />
         </div>
       {/if}
+      {#if reconnecting}
+        <div class="mavi-lane">
+          <p class="mavi-status-banner gp-notice text-meta" data-tone="warn" data-testid="mavi-reconnecting-banner" role="status">
+            SSH connection interrupted — reconnecting… Messages you send will queue until the connection is restored.
+          </p>
+        </div>
+      {/if}
+      {#if uploading && record.target.kind === "ssh"}
+        <div class="mavi-lane">
+          <p class="mavi-status-banner gp-notice text-meta" data-tone="info" data-testid="mavi-uploading-banner" role="status">
+            Uploading {uploading.count === 1 ? "1 attachment" : `${uploading.count} attachments`} to {record.target.host}…
+          </p>
+        </div>
+      {/if}
       {#if thread}
         <MaviProgress {thread} />
       {/if}
@@ -1036,6 +1067,8 @@
             bind:this={composerRef}
             {working}
             {rateLimited}
+            {reconnecting}
+            uploadingCount={uploading?.count ?? 0}
             queue={maviStore.queues[record.key] ?? []}
             queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
             pendingApprovals={offScreenApprovals}
@@ -1211,5 +1244,9 @@
   .mavi-drop-overlay {
     border: 2px dashed rgb(var(--c-accent) / 0.65);
     background: rgb(var(--c-accent) / 0.08);
+  }
+  .mavi-status-banner {
+    margin: 6px 0 2px;
+    padding: 6px 10px;
   }
 </style>

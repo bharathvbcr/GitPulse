@@ -1057,6 +1057,269 @@ fn push_file_reference(
     });
 }
 
+/// Error returned when a user attempts to attach a directory on a remote SSH thread.
+pub(crate) const SSH_DIRECTORY_ATTACHMENT_ERROR: &str =
+    "Directory attachments are not supported on remote SSH threads; attach individual files instead.";
+
+/// A local attachment already staged onto a remote SSH host.
+#[derive(Debug, Clone)]
+pub(crate) struct StagedRemoteAttachment {
+    pub remote_path: String,
+    pub kind: String,
+    pub mime_type: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub warning: Option<String>,
+}
+
+/// Source bytes or local path for an attachment that needs SSH staging.
+#[derive(Debug, Clone)]
+pub(crate) enum RemoteStageSource {
+    LocalFile(String),
+    Bytes(Vec<u8>),
+}
+
+/// One attachment scheduled for SSH staging before a remote turn is sent.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteStageItem {
+    pub index: usize,
+    pub name: String,
+    pub kind: String,
+    pub mime_type: Option<String>,
+    pub source: RemoteStageSource,
+    pub warning: Option<String>,
+}
+
+/// Classifies attachments for a remote SSH turn and returns those that must be
+/// staged onto the remote host (non-image regular files and oversized/non-inline
+/// images), enforcing per-file and per-turn upload caps and rejecting directories.
+pub(crate) fn plan_remote_staging(
+    attachments: &[MaviAttachmentInput],
+    max_file_bytes: u64,
+    max_turn_bytes: u64,
+) -> Result<Vec<RemoteStageItem>, String> {
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "Attach at most {MAX_ATTACHMENTS} items per message."
+        ));
+    }
+    let mut items: Vec<RemoteStageItem> = Vec::new();
+    let mut total_inline_image_bytes: usize = 0;
+    let mut total_staged_bytes: u64 = 0;
+
+    let mut reserve_staged = |name: &str, size: u64| -> Result<(), String> {
+        if size > max_file_bytes {
+            return Err(format!(
+                "Attachment {name} exceeds the {} MiB SSH upload limit.",
+                max_file_bytes / (1024 * 1024)
+            ));
+        }
+        total_staged_bytes = total_staged_bytes.saturating_add(size);
+        if total_staged_bytes > max_turn_bytes {
+            return Err(format!(
+                "Total SSH attachment uploads exceed the {} MiB per-turn limit.",
+                max_turn_bytes / (1024 * 1024)
+            ));
+        }
+        Ok(())
+    };
+
+    for (index, att) in attachments.iter().enumerate() {
+        if att.name.trim().is_empty() || att.name.chars().any(is_control_c0_del_c1) {
+            return Err("Attachment name is empty or contains invalid characters.".into());
+        }
+        if let Some(path) = att.path.as_deref() {
+            validate_attachment_path(path)?;
+        }
+        match att.kind.as_str() {
+            "directory" => return Err(SSH_DIRECTORY_ATTACHMENT_ERROR.into()),
+            // Element context is framed inline as text; nothing to stage.
+            "element_context" => {}
+            "file" => {
+                let Some(path) = att.path.as_deref() else {
+                    return Err(format!(
+                        "Attached file {} has no local path to stage onto the remote host.",
+                        att.name
+                    ));
+                };
+                let meta = std::fs::metadata(path)
+                    .map_err(|e| format!("Couldn't inspect attached file {}: {e}", att.name))?;
+                if meta.is_dir() {
+                    return Err(SSH_DIRECTORY_ATTACHMENT_ERROR.into());
+                }
+                if !meta.is_file() {
+                    return Err(format!(
+                        "Attached file {} is not a regular file and cannot be staged over SSH.",
+                        att.name
+                    ));
+                }
+                reserve_staged(&att.name, meta.len())?;
+                items.push(RemoteStageItem {
+                    index,
+                    name: att.name.clone(),
+                    kind: "file".into(),
+                    mime_type: att.mime_type.clone(),
+                    source: RemoteStageSource::LocalFile(path.to_owned()),
+                    warning: None,
+                });
+            }
+            "image" => {
+                if let Some(raw_b64) = att.data_base64.as_deref() {
+                    if raw_b64.trim().is_empty() || raw_b64.chars().any(char::is_control) {
+                        return Err(format!("Invalid base64 image data for {}.", att.name));
+                    }
+                    let max_b64_len = (max_file_bytes as usize / 3 + 2) * 4;
+                    if raw_b64.len() > max_b64_len {
+                        return Err(format!(
+                            "Attachment {} exceeds the {} MiB SSH upload limit.",
+                            att.name,
+                            max_file_bytes / (1024 * 1024)
+                        ));
+                    }
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(raw_b64)
+                        .map_err(|_| format!("Invalid base64 image data for {}.", att.name))?;
+                    let mime = detect_image_mime(&bytes);
+                    if mime.is_some()
+                        && bytes.len() <= MAX_IMAGE_BYTES
+                        && total_inline_image_bytes + bytes.len() <= MAX_TOTAL_IMAGE_BYTES
+                    {
+                        total_inline_image_bytes += bytes.len();
+                        continue;
+                    }
+                    let size = bytes.len() as u64;
+                    reserve_staged(&att.name, size)?;
+                    let (kind, warning) = if bytes.len() > MAX_IMAGE_BYTES {
+                        (
+                            "image".to_owned(),
+                            Some(
+                                "Image exceeds 5 MiB limit and was staged on the remote host."
+                                    .into(),
+                            ),
+                        )
+                    } else if mime.is_none() {
+                        (
+                            "file".to_owned(),
+                            Some(
+                                "Image format is not supported for inline preview; staged on the remote host."
+                                    .into(),
+                            ),
+                        )
+                    } else {
+                        (
+                            "image".to_owned(),
+                            Some(
+                                "Total inline image size exceeds 20 MiB; staged on the remote host."
+                                    .into(),
+                            ),
+                        )
+                    };
+                    items.push(RemoteStageItem {
+                        index,
+                        name: att.name.clone(),
+                        kind,
+                        mime_type: mime.map(str::to_owned).or_else(|| att.mime_type.clone()),
+                        source: RemoteStageSource::Bytes(bytes),
+                        warning,
+                    });
+                } else if let Some(path) = att.path.as_deref() {
+                    let file = std::fs::File::open(path)
+                        .map_err(|e| format!("Couldn't read attached image {}: {e}", att.name))?;
+                    let meta = file.metadata().map_err(|e| {
+                        format!("Couldn't inspect attached image {}: {e}", att.name)
+                    })?;
+                    if meta.is_dir() {
+                        return Err(SSH_DIRECTORY_ATTACHMENT_ERROR.into());
+                    }
+                    if !meta.is_file() {
+                        return Err(format!(
+                            "Attached image {} is not a regular file.",
+                            att.name
+                        ));
+                    }
+                    if meta.len() > MAX_IMAGE_BYTES as u64 {
+                        reserve_staged(&att.name, meta.len())?;
+                        let mut head = Vec::with_capacity(12);
+                        let _ = (&file).take(12).read_to_end(&mut head);
+                        let mime = detect_image_mime(&head)
+                            .map(str::to_owned)
+                            .or_else(|| att.mime_type.clone());
+                        items.push(RemoteStageItem {
+                            index,
+                            name: att.name.clone(),
+                            kind: "image".into(),
+                            mime_type: mime,
+                            source: RemoteStageSource::LocalFile(path.to_owned()),
+                            warning: Some(
+                                "Image exceeds 5 MiB limit and was staged on the remote host."
+                                    .into(),
+                            ),
+                        });
+                        continue;
+                    }
+                    let cap = usize::try_from(meta.len())
+                        .unwrap_or(MAX_IMAGE_BYTES + 1)
+                        .min(MAX_IMAGE_BYTES + 1);
+                    let mut buf = Vec::with_capacity(cap);
+                    file.take(MAX_IMAGE_BYTES as u64 + 1)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| format!("Couldn't read attached image {}: {e}", att.name))?;
+                    let mime = detect_image_mime(&buf);
+                    if buf.len() <= MAX_IMAGE_BYTES
+                        && mime.is_some()
+                        && total_inline_image_bytes + buf.len() <= MAX_TOTAL_IMAGE_BYTES
+                    {
+                        total_inline_image_bytes += buf.len();
+                        continue;
+                    }
+                    let size = meta.len().max(buf.len() as u64);
+                    reserve_staged(&att.name, size)?;
+                    let (kind, warning) = if buf.len() > MAX_IMAGE_BYTES {
+                        (
+                            "image".to_owned(),
+                            Some(
+                                "Image exceeds 5 MiB limit and was staged on the remote host."
+                                    .into(),
+                            ),
+                        )
+                    } else if mime.is_none() {
+                        (
+                            "file".to_owned(),
+                            Some(
+                                "Image format couldn't be verified; staged on the remote host."
+                                    .into(),
+                            ),
+                        )
+                    } else {
+                        (
+                            "image".to_owned(),
+                            Some(
+                                "Total inline image size exceeds 20 MiB; staged on the remote host."
+                                    .into(),
+                            ),
+                        )
+                    };
+                    items.push(RemoteStageItem {
+                        index,
+                        name: att.name.clone(),
+                        kind,
+                        mime_type: mime.map(str::to_owned).or_else(|| att.mime_type.clone()),
+                        source: RemoteStageSource::LocalFile(path.to_owned()),
+                        warning,
+                    });
+                } else {
+                    return Err(format!(
+                        "Attached image {} has neither a path nor image data.",
+                        att.name
+                    ));
+                }
+            }
+            other => return Err(format!("Unsupported attachment kind: {other}")),
+        }
+    }
+
+    Ok(items)
+}
+
 /// A user turn with optional file/image/element-context attachments.
 ///
 /// Returns the serialized `stream-json` line to write to the agent's stdin and
@@ -1066,6 +1329,25 @@ pub(crate) fn user_message_with_attachments(
     text: &str,
     attachments: &[MaviAttachmentInput],
     local_root: Option<&str>,
+) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    user_message_with_attachments_inner(text, attachments, local_root, None)
+}
+
+/// A user turn for a remote SSH thread where non-inline attachments have been
+/// staged onto the remote host.
+pub(crate) fn user_message_with_attachments_remote(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    staged: &HashMap<usize, StagedRemoteAttachment>,
+) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    user_message_with_attachments_inner(text, attachments, None, Some(staged))
+}
+
+fn user_message_with_attachments_inner(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    local_root: Option<&str>,
+    staged_remote: Option<&HashMap<usize, StagedRemoteAttachment>>,
 ) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
     let text = text.trim_end();
     if text.trim().is_empty() && attachments.is_empty() {
@@ -1086,15 +1368,41 @@ pub(crate) fn user_message_with_attachments(
     let mut timeline: Vec<MaviAttachmentInfo> = Vec::with_capacity(attachments.len());
     let mut total_image_bytes: usize = 0;
 
-    for att in attachments {
+    for (index, att) in attachments.iter().enumerate() {
         if att.name.trim().is_empty() || att.name.chars().any(is_control_c0_del_c1) {
             return Err("Attachment name is empty or contains invalid characters.".into());
         }
         if let Some(path) = att.path.as_deref() {
             validate_attachment_path(path)?;
         }
+        if let Some(staged) = staged_remote.and_then(|map| map.get(&index)) {
+            validate_attachment_path(&staged.remote_path)?;
+            let staged_input = MaviAttachmentInput {
+                path: Some(staged.remote_path.clone()),
+                name: att.name.clone(),
+                kind: staged.kind.clone(),
+                mime_type: staged.mime_type.clone(),
+                data_base64: None,
+                size_bytes: staged.size_bytes,
+                element_context: None,
+            };
+            push_file_reference(
+                &mut ref_lines,
+                &mut timeline,
+                &staged_input,
+                None,
+                &staged.kind,
+                staged.mime_type.clone(),
+                staged.size_bytes,
+                staged.warning.clone(),
+            );
+            continue;
+        }
         match att.kind.as_str() {
             "directory" => {
+                if local_root.is_none() {
+                    return Err(SSH_DIRECTORY_ATTACHMENT_ERROR.into());
+                }
                 push_file_reference(
                     &mut ref_lines,
                     &mut timeline,
@@ -1107,6 +1415,12 @@ pub(crate) fn user_message_with_attachments(
                 );
             }
             "file" => {
+                if staged_remote.is_some() {
+                    return Err(format!(
+                        "Attached file {} was not staged for remote SSH delivery; please retry.",
+                        att.name
+                    ));
+                }
                 let missing_warning = att
                     .path
                     .as_deref()
@@ -1224,7 +1538,7 @@ pub(crate) fn user_message_with_attachments(
                             "data": canonical_b64,
                         }
                     }));
-                    if att.path.is_some() {
+                    if local_root.is_some() && att.path.is_some() {
                         let shown = display_attachment_path(att, local_root);
                         ref_lines.push(format!("- {shown} (image, attached inline)"));
                     }
@@ -1251,6 +1565,12 @@ pub(crate) fn user_message_with_attachments(
                         ));
                     }
                     if meta.len() > MAX_IMAGE_BYTES as u64 {
+                        if staged_remote.is_some() {
+                            return Err(format!(
+                                "Attached image {} changed size before SSH staging completed; please retry.",
+                                att.name
+                            ));
+                        }
                         let mut head = Vec::with_capacity(12);
                         let _ = (&file).take(12).read_to_end(&mut head);
                         let mime = detect_image_mime(&head)
@@ -1279,6 +1599,12 @@ pub(crate) fn user_message_with_attachments(
                         .read_to_end(&mut buf)
                         .map_err(|e| format!("Couldn't read attached image {}: {e}", att.name))?;
                     if buf.len() > MAX_IMAGE_BYTES {
+                        if staged_remote.is_some() {
+                            return Err(format!(
+                                "Attached image {} changed size before SSH staging completed; please retry.",
+                                att.name
+                            ));
+                        }
                         let mime = detect_image_mime(&buf)
                             .map(str::to_owned)
                             .or_else(|| att.mime_type.clone());
@@ -1298,6 +1624,12 @@ pub(crate) fn user_message_with_attachments(
                         continue;
                     }
                     let Some(mime) = detect_image_mime(&buf) else {
+                        if staged_remote.is_some() {
+                            return Err(format!(
+                                "Attached image {} changed before SSH staging completed; please retry.",
+                                att.name
+                            ));
+                        }
                         push_file_reference(
                             &mut ref_lines,
                             &mut timeline,
@@ -1314,6 +1646,12 @@ pub(crate) fn user_message_with_attachments(
                         continue;
                     };
                     if total_image_bytes + buf.len() > MAX_TOTAL_IMAGE_BYTES {
+                        if staged_remote.is_some() {
+                            return Err(format!(
+                                "Attached image {} exceeded inline budget before SSH staging completed; please retry.",
+                                att.name
+                            ));
+                        }
                         push_file_reference(
                             &mut ref_lines,
                             &mut timeline,
@@ -1339,8 +1677,10 @@ pub(crate) fn user_message_with_attachments(
                             "data": b64,
                         }
                     }));
-                    let shown = display_attachment_path(att, local_root);
-                    ref_lines.push(format!("- {shown} (image, attached inline)"));
+                    if local_root.is_some() {
+                        let shown = display_attachment_path(att, local_root);
+                        ref_lines.push(format!("- {shown} (image, attached inline)"));
+                    }
                     timeline.push(MaviAttachmentInfo {
                         path: att.path.clone(),
                         name: att.name.clone(),
@@ -2575,6 +2915,117 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(legacy.element_context, None);
+    }
+
+    #[test]
+    fn remote_ssh_attachments_reject_directories_omit_local_inline_paths_and_use_staged_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("small.png");
+        std::fs::write(&img, TINY_PNG).unwrap();
+        let log = dir.path().join("trace.log");
+        std::fs::write(&log, b"panic at main.rs:42\n").unwrap();
+        let big = dir.path().join("huge.png");
+        let mut big_bytes = TINY_PNG.to_vec();
+        big_bytes.resize(MAX_IMAGE_BYTES + 1, 0);
+        std::fs::write(&big, &big_bytes).unwrap();
+
+        // Directory attachment rejected for remote SSH (local_root = None).
+        let dir_att = vec![MaviAttachmentInput {
+            path: Some(dir.path().to_string_lossy().into_owned()),
+            name: "folder".into(),
+            kind: "directory".into(),
+            mime_type: None,
+            data_base64: None,
+            size_bytes: None,
+            element_context: None,
+        }];
+        let err = user_message_with_attachments("check", &dir_att, None).unwrap_err();
+        assert_eq!(err, SSH_DIRECTORY_ATTACHMENT_ERROR);
+        assert_eq!(
+            plan_remote_staging(&dir_att, 20 * 1024 * 1024, 50 * 1024 * 1024).unwrap_err(),
+            SSH_DIRECTORY_ATTACHMENT_ERROR
+        );
+
+        // Plan staging: small image stays inline, file and oversized image are staged.
+        let mixed = vec![
+            MaviAttachmentInput {
+                path: Some(img.to_string_lossy().into_owned()),
+                name: "small.png".into(),
+                kind: "image".into(),
+                mime_type: Some("image/png".into()),
+                data_base64: None,
+                size_bytes: Some(TINY_PNG.len() as u64),
+                element_context: None,
+            },
+            MaviAttachmentInput {
+                path: Some(log.to_string_lossy().into_owned()),
+                name: "trace.log".into(),
+                kind: "file".into(),
+                mime_type: Some("text/plain".into()),
+                data_base64: None,
+                size_bytes: Some(21),
+                element_context: None,
+            },
+            MaviAttachmentInput {
+                path: Some(big.to_string_lossy().into_owned()),
+                name: "huge.png".into(),
+                kind: "image".into(),
+                mime_type: Some("image/png".into()),
+                data_base64: None,
+                size_bytes: Some(big_bytes.len() as u64),
+                element_context: None,
+            },
+        ];
+        let plan = plan_remote_staging(&mixed, 20 * 1024 * 1024, 50 * 1024 * 1024).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].index, 1);
+        assert_eq!(plan[1].index, 2);
+
+        let mut staged = HashMap::new();
+        staged.insert(
+            1,
+            StagedRemoteAttachment {
+                remote_path: "/tmp/mavi-attachments/s1/0-trace.log".into(),
+                kind: "file".into(),
+                mime_type: Some("text/plain".into()),
+                size_bytes: Some(21),
+                warning: None,
+            },
+        );
+        staged.insert(
+            2,
+            StagedRemoteAttachment {
+                remote_path: "/tmp/mavi-attachments/s1/1-huge.png".into(),
+                kind: "image".into(),
+                mime_type: Some("image/png".into()),
+                size_bytes: Some(big_bytes.len() as u64),
+                warning: Some(
+                    "Image exceeds 5 MiB limit and was staged on the remote host.".into(),
+                ),
+            },
+        );
+        let (line, timeline) =
+            user_message_with_attachments_remote("Debug this", &mixed, &staged).unwrap();
+        let val: Value = serde_json::from_str(&line).unwrap();
+        let content = val["message"]["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        let prompt = content[1]["text"].as_str().unwrap();
+        assert!(prompt.contains("- /tmp/mavi-attachments/s1/0-trace.log (file)"));
+        assert!(prompt.contains("- /tmp/mavi-attachments/s1/1-huge.png (file)"));
+        assert!(
+            !prompt.contains(&dir.path().to_string_lossy().into_owned()),
+            "remote prompt must never leak local paths: {prompt}"
+        );
+        assert_eq!(timeline.len(), 3);
+        assert_eq!(
+            timeline[1].path.as_deref(),
+            Some("/tmp/mavi-attachments/s1/0-trace.log")
+        );
+        assert_eq!(
+            timeline[2].path.as_deref(),
+            Some("/tmp/mavi-attachments/s1/1-huge.png")
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ import {
   ownedMaviWorktreeOf,
   disambiguatedTargetLabels,
   readThreadRecords,
+  STATUS_LABEL,
   statusTone,
   targetGroupKey,
   targetLabel,
@@ -318,5 +319,17 @@ describe("labels", () => {
     expect(threadStatus(rec, idleSummary, null, true, 0)).toBe("idle");
     expect(threadStatus(rec, idleSummary, null, true, 2)).toBe("needs_you");
     expect(threadStatus(rec, { ...idleSummary, phase: "working" }, null, true, 1)).toBe("needs_you");
+  });
+
+  it("maps reconnecting phase to reconnecting status with warn tone", () => {
+    const status = threadStatus(
+      { seenAt: 0 },
+      { phase: "reconnecting", last_activity_ms: 10, background_tasks: 0, exit_ok: false },
+      null,
+      false,
+    );
+    expect(status).toBe("reconnecting");
+    expect(STATUS_LABEL[status]).toBe("Reconnecting");
+    expect(statusTone(status)).toBe("warn");
   });
 });

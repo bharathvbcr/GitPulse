@@ -373,6 +373,8 @@ class MaviStore {
   diffOrigin = $state<DiffMaviOrigin | null>(null);
   errors = $state<Record<string, MaviError>>({});
   reconfiguring = $state<Record<string, boolean>>({});
+  /** Active SSH attachment staging upload progress per thread key. */
+  uploading = $state<Record<string, { count: number } | undefined>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -1343,7 +1345,11 @@ class MaviStore {
     const summary = this.summaries[record.sessionId];
     if (
       summary &&
-      (summary.phase === "working" || summary.phase === "approval" || summary.phase === "rate_limited" || summary.reconnecting)
+      (summary.phase === "working" ||
+        summary.phase === "approval" ||
+        summary.phase === "rate_limited" ||
+        summary.phase === "reconnecting" ||
+        summary.reconnecting)
     ) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
       this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
@@ -1353,8 +1359,14 @@ class MaviStore {
     const shared = this.sharedContext[key] ?? [];
     const outgoing = composeWithSharedContext(text, shared);
     const inputs = toAttachmentInputs(items);
-    if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
-    else await maviClient.send(record.sessionId, outgoing);
+    const trackUpload = record.target.kind === "ssh" && inputs.length > 0;
+    if (trackUpload) this.uploading[key] = { count: inputs.length };
+    try {
+      if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
+      else await maviClient.send(record.sessionId, outgoing);
+    } finally {
+      if (trackUpload) delete this.uploading[key];
+    }
     this.#dropDelivered(key, shared);
   }
 
@@ -1532,8 +1544,11 @@ class MaviStore {
     const summary = this.summaryOf(record);
     if (summary?.phase === "rate_limited") return;
     if (summary?.reconnecting) return;
+    // Only between turns: a reconnecting or busy agent keeps the queue intact.
+    if (summary && summary.phase !== "idle" && summary.phase !== "ready") return;
     const queuedAtts = this.queuedAttachments[key] ?? [];
     this.#flushing.add(key);
+    let trackUpload = false;
     try {
       // All queued messages go as one turn, in the order they were written.
       const text = queue.filter((q) => q.trim().length > 0).join("\n\n");
@@ -1543,6 +1558,8 @@ class MaviStore {
       const shared = this.sharedContext[key] ?? [];
       const outgoing = composeWithSharedContext(text, shared);
       const inputs = toAttachmentInputs(mergedAtts);
+      trackUpload = record.target.kind === "ssh" && inputs.length > 0;
+      if (trackUpload) this.uploading[key] = { count: inputs.length };
       if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
       else await maviClient.send(record.sessionId, outgoing);
       this.#dropDelivered(key, shared);
@@ -1562,6 +1579,7 @@ class MaviStore {
         { retryable: false },
       );
     } finally {
+      if (trackUpload) delete this.uploading[key];
       this.#flushing.delete(key);
     }
   }
@@ -1794,6 +1812,7 @@ class MaviStore {
     this.#saveUnsent();
     delete this.errors[key];
     delete this.reconfiguring[key];
+    delete this.uploading[key];
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);

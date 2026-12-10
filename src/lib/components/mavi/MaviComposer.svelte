@@ -59,6 +59,8 @@
     disabled = false,
     working,
     rateLimited = false,
+    reconnecting = false,
+    uploadingCount = 0,
     queue,
     queuedAttachments = [],
     pendingApprovals,
@@ -102,6 +104,8 @@
     disabled?: boolean;
     working: boolean;
     rateLimited?: boolean;
+    reconnecting?: boolean;
+    uploadingCount?: number;
     queue: readonly string[];
     queuedAttachments?: readonly (readonly MaviAttachmentDraft[])[];
     /** Open requests not on screen now; the bar points at them. */
@@ -185,7 +189,7 @@
   let loadedRepoPath = "";
   let modelsRequested = false;
 
-  let queueing = $derived(working || rateLimited);
+  let queueing = $derived(working || rateLimited || reconnecting);
   let effectivePlaceholder = $derived(
     rateLimited && placeholder === "Ask for a change… / commands · @ files · & agents"
       ? "Queue a follow-up message while paused… / commands · @ files · & agents"
@@ -193,7 +197,18 @@
   );
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
+  let isUploading = $derived(uploadingCount > 0 || (sending && remote && attachments.length > 0));
   let hintText = $derived.by(() => {
+    if (isUploading) {
+      return uploadingCount > 1
+        ? `Uploading ${uploadingCount} attachments over SSH…`
+        : "Uploading attachment over SSH…";
+    }
+    if (reconnecting) {
+      return sendKey === "mod_enter"
+        ? `Reconnecting SSH… ${modChord} queues · Enter new line`
+        : "Reconnecting SSH… Enter queues · Shift+Enter new line";
+    }
     if (rateLimited) {
       return sendKey === "mod_enter"
         ? `${modChord} queues while paused · Enter new line`
@@ -206,6 +221,8 @@
   });
   let sendTitle = $derived.by(() => {
     const keyLabel = sendKey === "mod_enter" ? modChord : "Enter";
+    if (isUploading) return "Uploading attachments over SSH…";
+    if (reconnecting) return `Queue until SSH reconnects (${keyLabel})`;
     if (rateLimited) return `Queue for when the session resumes (${keyLabel})`;
     return working ? `Queue for when this turn ends (${keyLabel})` : `Send (${keyLabel})`;
   });
@@ -685,7 +702,7 @@
             {/if}
             <span>Queued ({queue.length})</span>
           </button>
-          <span>{queueExpanded ? "Edit, reorder, or steer immediately" : rateLimited ? "Sends after the session resumes" : "Sends when this turn ends"}</span>
+          <span>{queueExpanded ? "Edit, reorder, or steer immediately" : reconnecting ? "Sends when reconnected" : rateLimited ? "Sends after the session resumes" : "Sends when this turn ends"}</span>
         </div>
         <ul
           class="mavi-queue-list"
@@ -962,8 +979,8 @@
               place="above"
               requireBypassAck={true}
               {remote}
-              {disabled}
-              disabledReason={modeSwitchDisabledReason}
+              disabled={disabled || reconnecting}
+              disabledReason={reconnecting ? "Wait for the SSH connection to come back before changing mode." : modeSwitchDisabledReason}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
@@ -1046,7 +1063,7 @@
             onclick={send}
             title={sendTitle}
           >
-            <ArrowUp size={12} aria-hidden="true" /> {queueing ? "Queue" : "Send"}
+            <ArrowUp size={12} aria-hidden="true" /> {isUploading ? "Uploading…" : queueing ? "Queue" : "Send"}
           </button>
         </div>
         {#if error}
