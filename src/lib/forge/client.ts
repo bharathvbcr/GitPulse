@@ -45,6 +45,8 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+export type ForgeSectionTab = "requests" | "issues" | "pipelines";
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -59,6 +61,50 @@ export function forgeKindLabel(kind: ForgeKind): string {
 
 export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
+}
+
+/** Native request identifier prefix: `!` for GitLab MRs, `#` for Bitbucket/GitHub PRs. */
+export function forgePrPrefix(kind: ForgeKind): "!" | "#" {
+  return kind === "git_lab" ? "!" : "#";
+}
+
+/** Formats a pull or merge request number with the forge's native prefix. */
+export function formatForgePrNumber(kind: ForgeKind, number: number): string {
+  return `${forgePrPrefix(kind)}${number}`;
+}
+
+/** Semantic chip tone for a forge pipeline or CI status/conclusion string. */
+export function forgePipelineBadgeTone(
+  status: string,
+  conclusion = "",
+  outcome?: string,
+): "ok" | "danger" | "warn" | "neutral" {
+  const normalizedOutcome = (outcome ?? "").trim().toLowerCase();
+  if (normalizedOutcome === "passed") return "ok";
+  if (normalizedOutcome === "failed") return "danger";
+  if (normalizedOutcome === "in_flight" || normalizedOutcome === "needs_person") return "warn";
+  if (normalizedOutcome === "cancelled") return "neutral";
+
+  const value = (conclusion || status).trim().toLowerCase();
+  if (value === "success" || value === "passed" || value === "completed") return "ok";
+  if (value === "failure" || value === "failed" || value === "error" || value === "timed_out") return "danger";
+  if (
+    value === "running" ||
+    value === "pending" ||
+    value === "in_progress" ||
+    value === "queued" ||
+    value === "waiting" ||
+    value === "created" ||
+    value === "manual"
+  ) {
+    return "warn";
+  }
+  return "neutral";
+}
+
+/** True when `cmd_github_context` returned its standard error for repositories without a GitHub remote. */
+export function isNoGitHubRemoteError(error: string | null | undefined): boolean {
+  return (error ?? "").trim() === "No GitHub remote configured";
 }
 
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {

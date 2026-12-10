@@ -9,10 +9,14 @@ import {
   buildWorkbenchTaskFromImport,
   discoverForgeRemote,
   forgeKindLabel,
+  forgePipelineBadgeTone,
   forgePrNoun,
+  forgePrPrefix,
+  formatForgePrNumber,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
+  isNoGitHubRemoteError,
   loadForgeContext,
   postForgeNote,
   type ForgeRepoRef,
@@ -24,12 +28,36 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     invokeMock.mockReset();
   });
 
-  it("formats forge labels and nouns accurately", () => {
+  it("formats forge labels, nouns, and native request prefixes accurately", () => {
     expect(forgeKindLabel("git_lab")).toBe("GitLab");
     expect(forgeKindLabel("bitbucket")).toBe("Bitbucket");
     expect(forgeKindLabel("git_hub")).toBe("GitHub");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
+    expect(forgePrPrefix("git_lab")).toBe("!");
+    expect(forgePrPrefix("bitbucket")).toBe("#");
+    expect(forgePrPrefix("git_hub")).toBe("#");
+    expect(formatForgePrNumber("git_lab", 42)).toBe("!42");
+    expect(formatForgePrNumber("bitbucket", 7)).toBe("#7");
+  });
+
+  it("maps pipeline statuses and outcomes to semantic badge tones", () => {
+    expect(forgePipelineBadgeTone("completed", "success", "passed")).toBe("ok");
+    expect(forgePipelineBadgeTone("completed", "failure", "failed")).toBe("danger");
+    expect(forgePipelineBadgeTone("in_progress", "", "in_flight")).toBe("warn");
+    expect(forgePipelineBadgeTone("completed", "cancelled", "cancelled")).toBe("neutral");
+    expect(forgePipelineBadgeTone("running")).toBe("warn");
+    expect(forgePipelineBadgeTone("passed")).toBe("ok");
+    expect(forgePipelineBadgeTone("failed")).toBe("danger");
+    expect(forgePipelineBadgeTone("unknown")).toBe("neutral");
+  });
+
+  it("identifies the standard No GitHub remote configured error", () => {
+    expect(isNoGitHubRemoteError("No GitHub remote configured")).toBe(true);
+    expect(isNoGitHubRemoteError("  No GitHub remote configured  ")).toBe(true);
+    expect(isNoGitHubRemoteError("gh: network is unreachable")).toBe(false);
+    expect(isNoGitHubRemoteError(null)).toBe(false);
+    expect(isNoGitHubRemoteError(undefined)).toBe(false);
   });
 
   it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {
