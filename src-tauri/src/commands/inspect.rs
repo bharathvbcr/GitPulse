@@ -378,11 +378,24 @@ pub async fn cmd_get_folder_file_blob(
     .await
 }
 
+/// Lists repository tags newest-first with optional offset/limit pagination.
+///
+/// Omitting `limit` keeps the default cap (`TAG_LIST_CAP`) so initial hydration
+/// stays bounded. Passing `limit: Some(0)` requests all remaining tags from
+/// `offset` onward.
 #[tauri::command(async)]
 pub async fn cmd_list_tags(
     repo_path: String,
+    offset: Option<usize>,
+    limit: Option<usize>,
 ) -> Result<crate::engine::git_reader::TagList, IpcError> {
-    off_thread(move || GitReader::list_tags(&repo_path)).await
+    let effective_limit = match limit {
+        None => Some(crate::engine::git_reader::TAG_LIST_CAP),
+        Some(0) => None,
+        Some(n) => Some(n),
+    };
+    off_thread(move || GitReader::list_tags_page(&repo_path, offset.unwrap_or(0), effective_limit))
+        .await
 }
 
 #[tauri::command(async)]

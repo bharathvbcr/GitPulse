@@ -85,7 +85,11 @@ pub struct TagCleanupPlan {
     /// Base every tag was measured against. `None` means no comparison was
     /// possible, and then nothing is proposed for deletion.
     pub compared_to: Option<String>,
+    /// True total number of tags in the repository before any scan limit.
     pub total_tags: usize,
+    /// Number of tags inspected in this plan. Every bucket count below sums to
+    /// `scanned_tags`, which is less than `total_tags` when `truncated` is true.
+    pub scanned_tags: usize,
     /// Tags git could not measure — an old git, or a tag that does not peel to
     /// a commit. Never proposed for deletion, never counted as retained work.
     pub uncompared_tags: usize,
@@ -107,8 +111,19 @@ pub struct TagCleanupPlan {
 /// Deliberately no total commit count: two tags on the same lane share commits,
 /// so summing their ahead counts would report more commits than exist. Each row
 /// carries its own exact count instead.
-pub fn tag_cleanup_plan(repo_path: &str) -> Result<TagCleanupPlan, CommandError> {
-    let listed = GitReader::list_tags(repo_path)?;
+///
+/// `limit`: `None` scans the default `TAG_LIST_CAP` newest tags, `Some(0)` scans
+/// every tag in the repository, and `Some(n)` scans up to `n` newest tags.
+pub fn tag_cleanup_plan(
+    repo_path: &str,
+    limit: Option<usize>,
+) -> Result<TagCleanupPlan, CommandError> {
+    let effective_limit = match limit {
+        None => Some(crate::engine::git_reader::TAG_LIST_CAP),
+        Some(0) => None,
+        Some(n) => Some(n),
+    };
+    let listed = GitReader::list_tags_page(repo_path, 0, effective_limit)?;
 
     let mut compared_to: Option<String> = None;
     let mut uncompared_tags = 0usize;
@@ -149,7 +164,8 @@ pub fn tag_cleanup_plan(repo_path: &str) -> Result<TagCleanupPlan, CommandError>
 
     Ok(TagCleanupPlan {
         compared_to,
-        total_tags: listed.tags.len(),
+        total_tags: listed.total_count,
+        scanned_tags: listed.tags.len(),
         uncompared_tags,
         retained_count,
         deletable_count,
@@ -1028,10 +1044,11 @@ mod tests {
         commit_file(dir.path(), "next.txt", "next", "feat: main moves on");
 
         let path = dir.path().to_str().expect("utf8 path");
-        let plan = tag_cleanup_plan(path).expect("tag plan");
+        let plan = tag_cleanup_plan(path, None).expect("tag plan");
 
         assert_eq!(plan.compared_to.as_deref(), Some("main"));
         assert_eq!(plan.total_tags, 2);
+        assert_eq!(plan.scanned_tags, 2);
         assert_eq!(plan.uncompared_tags, 0);
         assert_eq!(plan.retained_count, 1);
         assert_eq!(plan.deletable_count, 1);
@@ -1068,9 +1085,11 @@ mod tests {
         );
         git(dir.path(), &["tag", "ordinary"]);
 
-        let plan = tag_cleanup_plan(dir.path().to_str().expect("utf8 path")).expect("tag plan");
+        let plan =
+            tag_cleanup_plan(dir.path().to_str().expect("utf8 path"), None).expect("tag plan");
 
         assert_eq!(plan.total_tags, 2);
+        assert_eq!(plan.scanned_tags, 2);
         assert_eq!(plan.uncompared_tags, 1);
         // Proposing an unexamined tag for deletion is the failure this pins.
         assert_eq!(plan.deletable_count, 1);
@@ -1078,8 +1097,8 @@ mod tests {
         assert!(plan.retained.iter().all(|r| r.name != "blobbed"));
         assert_eq!(
             plan.uncompared_tags + plan.retained_count + plan.deletable_count,
-            plan.total_tags,
-            "every tag lands in exactly one bucket"
+            plan.scanned_tags,
+            "every scanned tag lands in exactly one bucket"
         );
     }
 
@@ -1089,11 +1108,43 @@ mod tests {
         git(dir.path(), &["init", "-b", "main"]);
         commit_file(dir.path(), "base.txt", "base", "feat: initial");
 
-        let plan = tag_cleanup_plan(dir.path().to_str().expect("utf8 path")).expect("tag plan");
+        let plan =
+            tag_cleanup_plan(dir.path().to_str().expect("utf8 path"), None).expect("tag plan");
         assert_eq!(plan.total_tags, 0);
+        assert_eq!(plan.scanned_tags, 0);
         assert_eq!(plan.compared_to, None);
         assert!(plan.candidates.is_empty());
         assert!(plan.retained.is_empty());
+    }
+
+    #[test]
+    fn tag_cleanup_plan_reports_true_total_when_capped_and_supports_full_scan() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        git(dir.path(), &["init", "-b", "main"]);
+        commit_file(dir.path(), "base.txt", "base", "feat: initial");
+        for i in 0..5 {
+            git(dir.path(), &["tag", &format!("v0.{i}")]);
+        }
+        let path = dir.path().to_str().expect("utf8 path");
+
+        let capped = tag_cleanup_plan(path, Some(2)).expect("capped tag plan");
+        assert_eq!(capped.total_tags, 5);
+        assert_eq!(capped.scanned_tags, 2);
+        assert!(capped.truncated);
+        assert_eq!(
+            capped.uncompared_tags + capped.retained_count + capped.deletable_count,
+            capped.scanned_tags,
+            "bucket counts must sum to scanned_tags even when truncated"
+        );
+
+        let full = tag_cleanup_plan(path, Some(0)).expect("full tag plan");
+        assert_eq!(full.total_tags, 5);
+        assert_eq!(full.scanned_tags, 5);
+        assert!(!full.truncated);
+        assert_eq!(
+            full.uncompared_tags + full.retained_count + full.deletable_count,
+            full.scanned_tags
+        );
     }
 
     #[test]

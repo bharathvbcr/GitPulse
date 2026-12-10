@@ -4005,6 +4005,113 @@ describe("repoStore tag list honesty", () => {
     expect(state.tags).toEqual([]);
     expect(state.tagsFailed).toBe(true);
   });
+
+  it("paginates tags via loadMoreTags, exposes tagsTotalCount, and deduplicates by name", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_tags: async (_cmd, args) => {
+          calls.push(args ?? {});
+          const offset = Number((args as { offset?: number } | undefined)?.offset ?? 0);
+          const limit = (args as { limit?: number } | undefined)?.limit;
+          if (offset === 0) {
+            return {
+              tags: [
+                { name: "v3", commit_id: "c3" },
+                { name: "v2", commit_id: "c2" },
+              ],
+              truncated: true,
+              total_count: 4,
+            } as never;
+          }
+          if (limit === 0) {
+            return {
+              tags: [
+                // Overlap with v2 simulates refs shifting between page fetches.
+                { name: "v2", commit_id: "c2" },
+                { name: "v1", commit_id: "c1" },
+                { name: "v0", commit_id: "c0" },
+              ],
+              truncated: false,
+              total_count: 4,
+            } as never;
+          }
+          return {
+            tags: [{ name: "v1", commit_id: "c1" }],
+            truncated: true,
+            total_count: 4,
+          } as never;
+        },
+      }),
+    );
+
+    await store.openRepo("/r/paginated-tags");
+    let state = get(store);
+    expect(state.tags.map((t) => t.name)).toEqual(["v3", "v2"]);
+    expect(state.tagsTotalCount).toBe(4);
+    expect(state.tagsTruncated).toBe(true);
+    expect(state.tagsLoadingMore).toBe(false);
+
+    await store.loadMoreTags(false);
+    state = get(store);
+    expect(state.tags.map((t) => t.name)).toEqual(["v3", "v2", "v1"]);
+    expect(state.tagsTotalCount).toBe(4);
+    expect(state.tagsTruncated).toBe(true);
+    expect(calls[1]).toEqual({ repoPath: "/r/paginated-tags", offset: 2, limit: 400 });
+
+    await store.loadMoreTags(true);
+    state = get(store);
+    expect(state.tags.map((t) => t.name)).toEqual(["v3", "v2", "v1", "v0"]);
+    expect(state.tagsTotalCount).toBe(4);
+    expect(state.tagsTruncated).toBe(false);
+    expect(state.tagsLoadingMore).toBe(false);
+    expect(calls[2]).toEqual({ repoPath: "/r/paginated-tags", offset: 3, limit: 0 });
+  });
+
+  it("ignores stale loadMoreTags responses after switching repositories", async () => {
+    let resolvePage!: (value: unknown) => void;
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_tags: async (_cmd, args) => {
+          const repoPath = (args as { repoPath?: string } | undefined)?.repoPath;
+          const offset = Number((args as { offset?: number } | undefined)?.offset ?? 0);
+          if (repoPath === "/r/first" && offset > 0) {
+            return await new Promise((resolve) => {
+              resolvePage = resolve;
+            });
+          }
+          if (repoPath === "/r/first") {
+            return {
+              tags: [{ name: "first-1", commit_id: "a1" }],
+              truncated: true,
+              total_count: 2,
+            } as never;
+          }
+          return {
+            tags: [{ name: "second-1", commit_id: "b1" }],
+            truncated: false,
+            total_count: 1,
+          } as never;
+        },
+      }),
+    );
+
+    await store.openRepo("/r/first");
+    const pending = store.loadMoreTags(false);
+    await store.openRepo("/r/second");
+    resolvePage({
+      tags: [{ name: "first-2", commit_id: "a2" }],
+      truncated: false,
+      total_count: 2,
+    });
+    await pending;
+
+    const state = get(store);
+    expect(state.currentPath).toBe("/r/second");
+    expect(state.tags.map((t) => t.name)).toEqual(["second-1"]);
+    expect(state.tagsTotalCount).toBe(1);
+    expect(state.tagsLoadingMore).toBe(false);
+  });
 });
 
 describe("repoStore tag actions", () => {

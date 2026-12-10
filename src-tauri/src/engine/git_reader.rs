@@ -36,9 +36,10 @@ const MAX_CARRY_BASES: usize = 4;
 
 /// Sidebar tag ceiling: newest-first via `--sort=-creatordate`, then cut here
 /// so a 10k-tag monorepo cannot ship megabytes over IPC. The payload says
-/// when it was cut (`TagList.truncated`); omitting that flag is how "the
-/// newest 400" comes to look like the whole history.
-const TAG_LIST_CAP: usize = 400;
+/// when it was cut (`TagList.truncated`) and carries the true total
+/// (`TagList.total_count`); omitting either is how "the newest 400" comes to
+/// look like the whole history.
+pub(crate) const TAG_LIST_CAP: usize = 400;
 
 /// Commit graph ref decoration tag ceiling: newest-first, capped so massive tag histories do not bloat the graph payload.
 pub const REFS_TAG_CAP: usize = 200;
@@ -167,6 +168,8 @@ pub struct TagInfo {
 pub struct TagList {
     pub tags: Vec<TagInfo>,
     pub truncated: bool,
+    /// Total number of tags in the repository before offset/limit slicing.
+    pub total_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2135,6 +2138,18 @@ impl GitReader {
     }
 
     pub fn list_tags(repo_path: &str) -> Result<TagList, CommandError> {
+        Self::list_tags_page(repo_path, 0, Some(TAG_LIST_CAP))
+    }
+
+    /// Lists tags newest-first with offset/limit pagination while preserving
+    /// the true `total_count` before slicing. `limit: None` returns every
+    /// remaining tag from `offset` onward; an `offset` past `total_count`
+    /// clamps cleanly and returns an empty page.
+    pub fn list_tags_page(
+        repo_path: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<TagList, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         // A tag row could name a commit but never say where that commit stood.
         // Work parked on a tag (`retired/...`) sits on no branch, so the branch
@@ -2181,9 +2196,19 @@ impl GitReader {
                 compared_to: measured.map(|(_, name)| name),
             });
         }
-        let truncated = tags.len() > TAG_LIST_CAP;
-        tags.truncate(TAG_LIST_CAP);
-        Ok(TagList { tags, truncated })
+        let total_count = tags.len();
+        let start = offset.min(total_count);
+        let end = match limit {
+            Some(n) => start.saturating_add(n).min(total_count),
+            None => total_count,
+        };
+        let truncated = end < total_count;
+        let page = tags.drain(start..end).collect();
+        Ok(TagList {
+            tags: page,
+            truncated,
+            total_count,
+        })
     }
 
     pub fn get_reflog(
@@ -10400,13 +10425,45 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert!(stdin_cmd.wait().unwrap().success());
         drop(stdin_cmd);
 
-        let listed = GitReader::list_tags(&dir.path().to_string_lossy()).expect("tags");
+        let repo_path = dir.path().to_string_lossy().to_string();
+        let listed = GitReader::list_tags(&repo_path).expect("tags");
         assert_eq!(listed.tags.len(), TAG_LIST_CAP, "payload must be capped");
+        assert_eq!(
+            listed.total_count,
+            TAG_LIST_CAP + 7,
+            "total_count must expose the true tag count before truncation"
+        );
         assert!(
             listed.truncated,
             "a cap that hid older tags must say so, not look like the whole history"
         );
         assert!(listed.tags.iter().all(|t| t.name.starts_with("bulk-")));
+
+        // Page 2 picks up the remaining 7 tags with no overlap and truncated=false.
+        let page2 = GitReader::list_tags_page(&repo_path, TAG_LIST_CAP, Some(TAG_LIST_CAP))
+            .expect("second page");
+        assert_eq!(page2.tags.len(), 7);
+        assert_eq!(page2.total_count, TAG_LIST_CAP + 7);
+        assert!(!page2.truncated);
+        let first_names: std::collections::HashSet<&str> =
+            listed.tags.iter().map(|t| t.name.as_str()).collect();
+        assert!(page2
+            .tags
+            .iter()
+            .all(|t| !first_names.contains(t.name.as_str())));
+
+        // Unbounded limit (None) returns all tags from offset 0.
+        let all = GitReader::list_tags_page(&repo_path, 0, None).expect("all tags");
+        assert_eq!(all.tags.len(), TAG_LIST_CAP + 7);
+        assert_eq!(all.total_count, TAG_LIST_CAP + 7);
+        assert!(!all.truncated);
+
+        // Offset past total_count clamps cleanly to an empty page.
+        let past_end = GitReader::list_tags_page(&repo_path, TAG_LIST_CAP + 100, Some(50))
+            .expect("past end page");
+        assert!(past_end.tags.is_empty());
+        assert_eq!(past_end.total_count, TAG_LIST_CAP + 7);
+        assert!(!past_end.truncated);
     }
 
     #[test]

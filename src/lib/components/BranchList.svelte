@@ -199,7 +199,9 @@
   let statsFailed = $derived($repoStore.statsFailed ?? false);
 
   // Grouping, filtering, and flattening pipeline
-  let groupedSections = $derived(groupBranches($repoStore.branches, $repoStore.tags, pinnedNames));
+  let groupedSections = $derived(
+    groupBranches($repoStore.branches, $repoStore.tags, pinnedNames, $repoStore.tagsTotalCount)
+  );
   let filteredSections = $derived(filterBranchSections(groupedSections, debouncedQuery, activeTab));
   let allRows = $derived(flattenRows(filteredSections, isCollapsed));
 
@@ -1349,10 +1351,35 @@
       <span>The tag list couldn't be read, so this may not be complete.</span>
     </p>
   {:else if $repoStore.tagsTruncated}
-    <p class="px-2 {gapBand} flex items-start gap-1.5 text-meta text-warn">
-      <AlertTriangle size={11} class="mt-0.5 shrink-0" />
-      <span>Showing the newest {$repoStore.tags.length} tags. Older tags exist and are not listed.</span>
-    </p>
+    <div class="px-2 {gapBand} flex flex-col gap-1 text-meta text-warn" role="status">
+      <p class="flex items-start gap-1.5">
+        <AlertTriangle size={11} class="mt-0.5 shrink-0" />
+        <span>
+          Showing {$repoStore.tags.length} of {Math.max($repoStore.tagsTotalCount, $repoStore.tags.length)} tags.
+        </span>
+      </p>
+      <div class="flex items-center gap-1.5 pl-4">
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={$repoStore.tagsLoadingMore}
+          onclick={() => void repoStore.loadMoreTags(false)}
+        >
+          {$repoStore.tagsLoadingMore ? "Loading…" : "Show more"}
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-variant="ghost"
+          disabled={$repoStore.tagsLoadingMore}
+          onclick={() => void repoStore.loadMoreTags(true)}
+        >
+          Show all
+        </button>
+      </div>
+    </div>
   {/if}
 
   <!-- Search Box -->

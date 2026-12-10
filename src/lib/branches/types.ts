@@ -107,6 +107,8 @@ export interface TagInfo {
 export interface TagList {
   tags: TagInfo[];
   truncated: boolean;
+  /** True total tag count in the repository before offset/limit slicing. */
+  total_count: number;
 }
 
 /**
@@ -119,19 +121,20 @@ export interface TagList {
 export function parseTagList(value: unknown): {
   tags: TagInfo[];
   truncated: boolean;
+  total_count: number;
   failed: boolean;
 } {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    return { tags: [], truncated: false, failed: true };
+    return { tags: [], truncated: false, total_count: 0, failed: true };
   }
-  const rec = value as { tags?: unknown; truncated?: unknown };
+  const rec = value as { tags?: unknown; truncated?: unknown; total_count?: unknown };
   if (!Array.isArray(rec.tags) || typeof rec.truncated !== "boolean") {
-    return { tags: [], truncated: false, failed: true };
+    return { tags: [], truncated: false, total_count: 0, failed: true };
   }
   const tags: TagInfo[] = [];
   for (const item of rec.tags) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
-      return { tags: [], truncated: false, failed: true };
+      return { tags: [], truncated: false, total_count: 0, failed: true };
     }
     const t = item as {
       name?: unknown;
@@ -142,7 +145,7 @@ export function parseTagList(value: unknown): {
       compared_to?: unknown;
     };
     if (typeof t.name !== "string" || typeof t.commit_id !== "string") {
-      return { tags: [], truncated: false, failed: true };
+      return { tags: [], truncated: false, total_count: 0, failed: true };
     }
     // Present-but-wrong is a corrupt payload, same as a missing name. Absent
     // is a payload from a build that did not measure tags: that must land as
@@ -154,7 +157,7 @@ export function parseTagList(value: unknown): {
       (behind !== undefined && typeof behind !== "number") ||
       (t.compared_to !== undefined && t.compared_to !== null && typeof t.compared_to !== "string")
     ) {
-      return { tags: [], truncated: false, failed: true };
+      return { tags: [], truncated: false, total_count: 0, failed: true };
     }
     tags.push({
       name: t.name,
@@ -165,7 +168,20 @@ export function parseTagList(value: unknown): {
       compared_to: typeof t.compared_to === "string" ? t.compared_to : null,
     });
   }
-  return { tags, truncated: rec.truncated, failed: false };
+  // Absent total_count falls back to the slice length for backwards
+  // compatibility; present-but-invalid fails closed.
+  let totalCount = tags.length;
+  if (rec.total_count !== undefined) {
+    if (
+      typeof rec.total_count !== "number" ||
+      !Number.isInteger(rec.total_count) ||
+      rec.total_count < tags.length
+    ) {
+      return { tags: [], truncated: false, total_count: 0, failed: true };
+    }
+    totalCount = rec.total_count;
+  }
+  return { tags, truncated: rec.truncated, total_count: totalCount, failed: false };
 }
 
 export interface BranchFolder {
