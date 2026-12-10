@@ -24,6 +24,9 @@ describe("gitpulseManualChunk", () => {
     expect(
       gitpulseManualChunk("/repo/node_modules/@lucide/svelte/dist/icons/bug.js"),
     ).toBeUndefined();
+    expect(
+      gitpulseManualChunk("/repo/node_modules/@waylode/core/src/diff/wordDiff.ts"),
+    ).toBeUndefined();
     expect(gitpulseManualChunk("/repo/node_modules/svelte/src/internal/client/index.js")).toBe(
       "vendor-svelte",
     );

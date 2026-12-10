@@ -1,3 +1,4 @@
+import { defaultCapabilitiesForHarness } from "@waylode/core/capabilities";
 import { describe, expect, it } from "vitest";
 import type { AgentRow } from "./plane";
 import type { MaviAgentRow } from "../mavi/agentsRows";
@@ -14,11 +15,12 @@ import {
 } from "./viewModel";
 
 function makeRow(over: Partial<AgentRow> = {}): AgentRow {
+  const capabilities = defaultCapabilitiesForHarness("claude");
   return {
     id: "row-1",
     parentId: null,
     children: [],
-    rollup: { descendants: 0, live: 0, attention: [], unobserved: 0, subagents: 0 },
+    rollup: { descendants: 0, live: 0, attention: [], unobserved: 0, subagents: 0, liveSubagents: 0 },
     attentionObserved: true,
     repoPath: "/code/alpha",
     repoLabel: "alpha",
@@ -49,6 +51,11 @@ function makeRow(over: Partial<AgentRow> = {}): AgentRow {
     taskRunId: null,
     outsideSessions: 0,
     activeSubagents: [],
+    approvalChannel: capabilities.approval_channel,
+    capabilities,
+    capabilityBadges: [],
+    ungated: capabilities.ungated,
+    queuedSteeringCount: 0,
     ...over,
   };
 }
