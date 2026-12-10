@@ -1328,9 +1328,9 @@ if (params.has("check")) {
     check("closing restores focus to the task card", document.activeElement === card("task-2"));
 
     card("task-1").click(); await wait(editor);
-    card("task-2").click(); await wait(() => root.querySelectorAll('[aria-label="Open tasks"] [role="tab"]').length === 2);
-    check("opening a second task keeps both in the tab strip", root.querySelectorAll('[aria-label="Open tasks"] [role="tab"]').length === 2 && Boolean(card("task-1")?.hasAttribute("data-open-task")) && Boolean(card("task-2")?.hasAttribute("data-open-task")));
-    const activeTab = [...root.querySelectorAll('[aria-label="Open tasks"] [role="tab"]')].find(tab => tab.getAttribute("aria-selected") === "true");
+    card("task-2").click(); await wait(() => root.querySelectorAll('[aria-label="Open tasks"] [data-task-tab]').length === 2);
+    check("opening a second task keeps both in the tab strip", root.querySelectorAll('[aria-label="Open tasks"] [data-task-tab]').length === 2 && Boolean(card("task-1")?.hasAttribute("data-open-task")) && Boolean(card("task-2")?.hasAttribute("data-open-task")));
+    const activeTab = [...root.querySelectorAll('[aria-label="Open tasks"] [data-task-tab]')].find(tab => tab.getAttribute("aria-current") === "page");
     activeTab?.parentElement?.querySelector('[data-testid="task-tab-close"]')?.click();
     await wait(() => field("Title")?.value === "Saved task title");
     check("closing the active tab activates its neighbor", Boolean(editor()) && field("Title")?.value === "Saved task title");
@@ -3477,7 +3477,7 @@ if (params.has("check")) {
       guardStep = "discard";
       confirmAnswer = true; confirmations = 0;
       card("task-1").click();
-      await wait(() => root.querySelector('[data-task-tab="task-1"][aria-selected="true"]') && editor() && !revisedTitle());
+      await wait(() => root.querySelector('[data-task-tab="task-1"][aria-current="page"]') && editor() && !revisedTitle());
       check("Discard edits on that prompt leaves for the task asked for", confirmations === 1 && !revisedTitle());
       await click("Close task details"); await settle(100);
       for (const tab of [...root.querySelectorAll('[data-testid="task-tab-close"]')]) { tab.click(); await settle(80); }

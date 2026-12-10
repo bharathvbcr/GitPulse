@@ -454,7 +454,7 @@ async function run(){
   await show("RepoTabBar");
   const requestRevocation=async(path)=>{
    const name=path.split("/").pop();
-   const shell=[...surface.querySelectorAll('[data-tab-shell-index]')].find(node=>node.querySelector('[role="tab"]')?.textContent.includes(name));
+   const shell=[...surface.querySelectorAll('[data-tab-shell-index]')].find(node=>node.querySelector('button[data-tab-id]')?.textContent.includes(name));
    shell.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,clientX:30,clientY:30}));await tick();
    const action=[...document.querySelectorAll('[data-repo-menu] [role="menuitem"]')].find(node=>node.textContent.trim()==="Revoke repository trust…");
    action.click();

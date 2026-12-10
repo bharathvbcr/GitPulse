@@ -251,7 +251,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
       Boolean(host.querySelector("[data-find-trigger]")) &&
       Boolean(host.querySelector("[data-goto-line-trigger]")));
 
-    const chordHost = host.querySelector('[role="tab"]') ?? button("Edit");
+    const chordHost = host.querySelector("[data-editor-tab]") ?? button("Edit");
     chordHost.focus();
     const findChord = new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true, cancelable: true });
     chordHost.dispatchEvent(findChord);
@@ -645,7 +645,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     const sidebar = mount(SidebarPane, { target: side });
     // A row's text starts with its language logo's label, so match the name anywhere in it.
     const row = name => [...side.querySelectorAll('[role="treeitem"]')].find(el => el.textContent.includes(name));
-    const tabFor = path => [...host.querySelectorAll('[role="tab"]')].find(el => (el.getAttribute("title") ?? "").startsWith(path));
+    const tabFor = path => [...host.querySelectorAll("[data-editor-tab]")].find(el => (el.getAttribute("title") ?? "").startsWith(path));
     const isPreview = path => (tabFor(path)?.getAttribute("title") ?? "").includes("(preview");
     await until(() => Boolean(row("third.ts")), "the sidebar tree lists the widened fixture");
     // The palette's "Reveal active file in explorer" posts a tree reveal request: a folded folder
@@ -822,7 +822,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
     const splitArea = () => splitHost.querySelector("textarea");
     const splitBanner = () => splitHost.querySelector('[data-testid="editor-conflict"]');
     const typeIn = async (area, value) => { area.value = value; area.dispatchEvent(new Event("input", { bubbles: true })); await tick(); };
-    const splitTab = () => [...host.querySelectorAll('[role="tab"]')].find(el => (el.getAttribute("title") ?? "").startsWith(splitFile));
+    const splitTab = () => [...host.querySelectorAll("[data-editor-tab]")].find(el => (el.getAttribute("title") ?? "").startsWith(splitFile));
     const tabDirty = () => Boolean(splitTab()?.getAttribute("title")?.includes("Unsaved"));
     const draftPathsNow = () => unsavedEditorDrafts().filter(r => r.repo === root).flatMap(r => r.paths).filter(p => p === splitFile);
     // A window for a thing that must NOT happen; waiting on it would never end.
@@ -879,7 +879,7 @@ const type = async value => { const area = textarea(); area.value = value; area.
 
     // Closing the Code page's tab while the split shows the file: the draft is
     // the split's now, so nothing is asked and nothing is lost.
-    splitTab().querySelector('button[aria-label^="Close"]').click();
+    splitTab().closest('[role="group"]').querySelector('button[aria-label^="Close"]').click();
     await settle();
     check("closing the Code tab asks nothing while a split shows the file", () => get(promptState) === null && !splitTab());
     if (get(promptState)) completePrompt(false);

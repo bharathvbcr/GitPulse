@@ -82,7 +82,11 @@ export function handleTablistKeydown(
  * tabbable but does not move focus on its own — without this the arrow key
  * would change the selection under a focus ring that stayed put.
  */
-export function focusTabAt(container: HTMLElement | null | undefined, index: number): void {
-  const tabs = container?.querySelectorAll<HTMLElement>('[role="tab"]');
+export function focusTabAt(
+  container: HTMLElement | null | undefined,
+  index: number,
+  selector = '[role="tab"]',
+): void {
+  const tabs = container?.querySelectorAll<HTMLElement>(selector);
   tabs?.[index]?.focus();
 }

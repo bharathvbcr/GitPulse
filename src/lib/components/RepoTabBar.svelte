@@ -567,7 +567,7 @@
   function onContext(e: MouseEvent, id: string) {
     e.preventDefault();
     menuOpener = e.currentTarget instanceof HTMLElement
-      ? e.currentTarget.querySelector<HTMLElement>('[role="tab"]')
+      ? e.currentTarget.querySelector<HTMLElement>("button[data-tab-id]")
       : null;
     menu = { x: e.clientX, y: e.clientY, id };
     menuPage = "root";
@@ -878,7 +878,7 @@
   }
 
   function focusTabById(id: string) {
-    const tabs = scroller?.querySelectorAll<HTMLElement>('[role="tab"][data-tab-id]') ?? [];
+    const tabs = scroller?.querySelectorAll<HTMLElement>("button[data-tab-id]") ?? [];
     const match = Array.from(tabs).find((el) => el.dataset.tabId === id);
     match?.focus();
   }
@@ -928,7 +928,7 @@
     const focusId = info.current.id;
     window.setTimeout(() => {
       const head = scroller?.querySelector<HTMLElement>(`[data-stack-head="${CSS.escape(info.key)}"]`);
-      (open ? scroller?.querySelector<HTMLElement>(`[role="tab"][data-tab-id="${CSS.escape(focusId)}"]`) : head)?.focus();
+      (open ? scroller?.querySelector<HTMLElement>(`button[data-tab-id="${CSS.escape(focusId)}"]`) : head)?.focus();
     }, 0);
   }
 
@@ -1004,7 +1004,7 @@
   async function closeTabFromKeyboard(id: string, index: number) {
     await repoStore.closeTab(id);
     window.setTimeout(() => {
-      const tabs = scroller?.querySelectorAll<HTMLElement>("[data-tab-index], [data-stack-head][role='tab']") ?? [];
+      const tabs = scroller?.querySelectorAll<HTMLElement>("[data-tab-index], button[data-stack-head][data-tab-id]") ?? [];
       (tabs[Math.min(index, tabs.length - 1)] ?? scroller)?.focus();
     }, 0);
   }
@@ -1307,12 +1307,11 @@
   {@const surfaceCount = spec.count ?? 0}
   <!-- The tab and its close control are siblings, as a repository tab's are:
        a second target inside a tab is how a close gets mis-hit. -->
-  <div class="{surfaceChipClass(spec.open)} pr-1!" data-testid="{spec.id}-tab-chip" data-surface={spec.id}>
+  <div role="group" class="{surfaceChipClass(spec.open)} pr-1!" data-testid="{spec.id}-tab-chip" data-surface={spec.id}>
     <button
       type="button"
-      role="tab"
       class="flex items-center gap-1.5 flex-1 bg-transparent border-0 p-0 text-inherit font-medium"
-      aria-selected={spec.open}
+      aria-current={spec.open ? "page" : undefined}
       aria-label={surfaceCount > 0 ? `${spec.label}, ${surfaceCount} ${spec.countNoun ?? ""}`.trim() : spec.label}
       tabindex={spec.open || fallbackStop === spec.id ? 0 : -1}
       data-surface-tab={spec.id}
@@ -1369,7 +1368,7 @@
 {#snippet groupHead(info?: GroupHeaderItem)}
   {#if info}
     <div
-      role="presentation"
+      role="group"
       class="group relative flex items-center shrink-0"
       data-group-header={info.group}
       ondragover={(e) => onGroupDragOver(e, info.group, info.isCollapsed)}
@@ -1445,7 +1444,7 @@
   {@const colorInfo = tabColorInfo(tab)}
   {@const dropHere = dropTarget?.unit === `tab:${tab.id}`}
   <div
-    role="presentation"
+    role="group"
     data-tab-id={tab.id}
     data-tab-shell-index={index}
     data-drop-unit
@@ -1488,9 +1487,8 @@
     {/if}
     <button
     type="button"
-    role="tab"
       tabindex={tab.isActive && viewingRepo ? 0 : -1}
-      aria-selected={tab.isActive && viewingRepo}
+      aria-current={tab.isActive && viewingRepo ? "page" : undefined}
       aria-keyshortcuts="Enter p Delete Control+Shift+ArrowLeft Control+Shift+ArrowRight"
       data-active-repo={tab.isActive ? "true" : "false"}
       data-tab-index={index}
@@ -1608,7 +1606,7 @@
        the checkout it shows plus a switcher for the rest; unfolded, it is a
        label in front of the checkouts' own tabs. -->
   <div
-    role="presentation"
+    role="group"
     data-stack-shell={info.key}
     data-drop-unit
     data-drop-stack={info.key}
@@ -1659,9 +1657,8 @@
       {/if}
       <button
         type="button"
-        role="tab"
         tabindex={info.hasActiveTab && viewingRepo ? 0 : -1}
-        aria-selected={info.hasActiveTab && viewingRepo}
+        aria-current={info.hasActiveTab && viewingRepo ? "page" : undefined}
         aria-label={stackAriaLabel(info)}
         aria-keyshortcuts="Enter ArrowDown + Control+Shift+ArrowLeft Control+Shift+ArrowRight"
         data-stack-head={info.key}
@@ -1758,7 +1755,8 @@
   <div class="relative flex min-w-0 flex-1 items-center gap-1.5 self-stretch text-xs" data-repo-strip>
     <div
       bind:this={tablist}
-      role="tablist"
+      role="toolbar"
+      aria-orientation="horizontal"
       tabindex="-1"
       aria-label="Workspace"
       data-workspace-tablist

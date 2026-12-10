@@ -5543,6 +5543,7 @@
              it, so the wrapper itself must not take focus or a role. -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
+          role="group"
           data-terminal-tab={tab.id}
           data-group-id={groupMeta?.group.id}
           data-active={isActiveTab ? "true" : "false"}
@@ -5681,10 +5682,9 @@
           {/if}
           <button
             type="button"
-            role="tab"
             id={`terminal-tab-${tab.id}`}
             aria-controls={`terminal-pane-${tab.id}`}
-            aria-selected={isActiveTab}
+            aria-current={isActiveTab ? "page" : undefined}
             tabindex={isActiveTab ? 0 : -1}
             draggable={!isRenamingThisTab}
             ondragstart={(event) => {
@@ -5751,7 +5751,8 @@
         data-terminal-tab-scroller
         data-crowded={crowdedTabStrip(tabState.tabs.length) ? "true" : "false"}
         class="terminal-tab-scroller h-full flex items-stretch gap-1 overflow-x-auto overflow-y-hidden"
-        role="tablist"
+        role="toolbar"
+        aria-orientation="horizontal"
         aria-label="Terminal sessions"
         ondragover={(event) => {
           if (event.target !== event.currentTarget) return;
@@ -5796,6 +5797,7 @@
           {@const groupAtt = groupAttentions[segment.group.id]}
           {@const groupDropHint = tabStripDropHint?.groupId === segment.group.id ? tabStripDropHint.mode : null}
           <div
+            role="group"
             data-testid="terminal-tab-group"
             data-group-id={segment.group.id}
             data-group-active={isGroupActive ? "true" : "false"}

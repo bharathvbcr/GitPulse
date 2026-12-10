@@ -397,7 +397,7 @@ import { adoptOutput } from "./tauriMocks";
   // session splits it beside the one that was active, so several can be
   // visible at once; the first visible one is not the one brought forward.
   const session = () => {
-    const tab = [...document.querySelectorAll('[role=tab][aria-selected="true"]')].find(seen);
+    const tab = [...document.querySelectorAll('button.terminal-tab-label[aria-current="page"]')].find(seen);
     const panel = tab && document.getElementById(tab.getAttribute("aria-controls"));
     return panel?.querySelector("[data-browser-session]") ?? null;
   };
@@ -429,7 +429,7 @@ import { adoptOutput } from "./tauriMocks";
       byLabel("New Browser session").click();
       await wait(() => session(), "a browser tab");
       const id = session().dataset.browserSession;
-      check("+ opens a browser tab, labelled Browser, and starts no process", () => byText("[role=tab]", "Browser") && spawns.length === spawnsBefore);
+      check("+ opens a browser tab, labelled Browser, and starts no process", () => byText("button.terminal-tab-label", "Browser") && spawns.length === spawnsBefore);
       check("Nothing is opened before an address is given", () => of("cmd_browser_open").length === 0);
       check("The address bar offers a local default", () => byLabel("Address").value === "http://localhost:3000/");
       [...document.querySelectorAll('[data-testid="dock-overflow"]')].find((el) => el.getClientRects().length).click();
@@ -455,8 +455,8 @@ import { adoptOutput } from "./tauriMocks";
       await emit("browser-pane", { id, kind: "loaded", url: "http://localhost:5173/home" });
       await emit("browser-pane", { id, kind: "title", title: "My App" });
       await emit("browser-pane", { id: "someone-else", kind: "title", title: "Not this tab" });
-      await wait(() => byText("[role=tab]", "My App"), "the page title on the tab");
-      check("The page's title names the tab, and another session's does not", () => byText("[role=tab]", "My App") && !byText("[role=tab]", "Not this tab"));
+      await wait(() => byText("button.terminal-tab-label", "My App"), "the page title on the tab");
+      check("The page's title names the tab, and another session's does not", () => byText("button.terminal-tab-label", "My App") && !byText("button.terminal-tab-label", "Not this tab"));
       check("The address bar follows the page", () => byLabel("Address").value === "http://localhost:5173/home");
       await emit("browser-pane", { id, kind: "refused", url: "https://example.com/" });
       await wait(() => session().querySelector("[data-testid=browser-session-error]"), "the refusal");
@@ -566,11 +566,11 @@ import { adoptOutput } from "./tauriMocks";
       host().setVisible(true);
       await wait(() => lastVisible() === true, "the page to return with the dock");
 
-      const shellTab = [...document.querySelectorAll("[role=tab]")].find(el => seen(el) && el.textContent.trim() !== "My App");
+      const shellTab = [...document.querySelectorAll("button.terminal-tab-label")].find(el => seen(el) && el.textContent.trim() !== "My App");
       shellTab.click();
       await wait(() => lastVisible() === false, "the page to hide behind another tab");
       check("Another tab in front hides it", () => lastVisible() === false);
-      byText("[role=tab]", "My App").click();
+      byText("button.terminal-tab-label", "My App").click();
       await wait(() => lastVisible() === true, "the page to return with its tab");
       check("Its own tab brings it back", () => lastVisible() === true);
       check("Visibility was only ever sent when it changed", () => of("cmd_browser_set_visible").every((c, i, all) => i === 0 || c.args.visible !== all[i - 1].args.visible));
@@ -809,14 +809,14 @@ import { adoptOutput } from "./tauriMocks";
         !document.querySelector('[data-testid="browser-pick-overlay"]'),
       );
 
-      byText("[role=tab]", "My App").click();
+      byText("button.terminal-tab-label", "My App").click();
       await wait(() => lastVisible() === true, "My App tab back in front after sending");
 
       // ---- closing ------------------------------------------------------------
       byLabel("Close My App").click();
       await wait(() => of("cmd_browser_close").some(c => c.args.id === id), "the close command");
       await tick();
-      check("× closes the page without a question, and the tab goes", () => !document.querySelector("[role=alertdialog], [role=dialog]") && !byText("[role=tab]", "My App"));
+      check("× closes the page without a question, and the tab goes", () => !document.querySelector("[role=alertdialog], [role=dialog]") && !byText("button.terminal-tab-label", "My App"));
 
       // ---- a refused open ---------------------------------------------------
       byLabel("New Browser session").click();
@@ -856,13 +856,13 @@ import { adoptOutput } from "./tauriMocks";
       check("Two agents asking at once each get a session on their address, in order, with nothing refused",
         () => agentOpens[0].args.url === "http://localhost:7001/" && agentOpens[1].args.url === "http://localhost:7002/" && notices.length === 0);
       await emit("browser-pane", { id: agentOpens[0].args.id, kind: "loaded", url: "http://localhost:7001/" });
-      const tabsBefore = [...document.querySelectorAll("[role=tab]")].filter(seen).length;
+      const tabsBefore = [...document.querySelectorAll("button.terminal-tab-label")].filter(seen).length;
       const navigationsBefore = of("cmd_browser_navigate").length;
       queue.push({ repo: "/fixture/GitPulse", url: "http://localhost:7001" });
       await queue.settled();
       await wait(() => of("cmd_browser_navigate").length === navigationsBefore + 1, "the reused session to load again");
       check("Asking again for an open address brings its session forward and loads it again, with no new tab",
-        () => [...document.querySelectorAll("[role=tab]")].filter(seen).length === tabsBefore
+        () => [...document.querySelectorAll("button.terminal-tab-label")].filter(seen).length === tabsBefore
           && of("cmd_browser_navigate").at(-1).args.id === agentOpens[0].args.id
           && session()?.dataset.browserSession === agentOpens[0].args.id);
 

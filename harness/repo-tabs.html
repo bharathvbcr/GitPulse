@@ -171,7 +171,8 @@
       // The one tablist: surfaces and repositories (aria-label "Workspace").
       // `scroller` is the part of it that scrolls, which is where overflow,
       // the fade and the cue live.
-      const strip = () => $('[role="tablist"][aria-label="Workspace"]');
+      const strip = () => $('[role="toolbar"][aria-label="Workspace"]');
+      const stripTabs = () => $$("button[data-surface-tab], button[data-tab-id]", strip());
       const scroller = () => $("[data-repo-strip-scroller]");
       const announcement = () => $("[data-move-announcement]");
       const shells = () => $$("[data-stack-shell]", strip());
@@ -223,9 +224,9 @@
           check("the GitPulse stack names the repository and counts its checkouts", () =>
             head("GitPulse").textContent.includes("GitPulse") && switcher("GitPulse").textContent.trim().startsWith("3"));
           check("the folded stack is the selected tab while its primary checkout is active", () =>
-            head("GitPulse").getAttribute("role") === "tab" && head("GitPulse").getAttribute("aria-selected") === "true");
+            head("GitPulse").tagName === "BUTTON" && head("GitPulse").getAttribute("aria-current") === "page");
           check("the strip keeps exactly one roving tab stop", () =>
-            $$('[role="tab"]', strip()).filter((el) => el.tabIndex === 0).length === 1);
+            stripTabs().filter((el) => el.tabIndex === 0).length === 1);
           check("a hidden checkout's uncommitted work still shows on the folded stack", () =>
             !!$("span.bg-warn", switcher("GitPulse")));
           check("the folded stack is one line high", () =>
@@ -262,16 +263,16 @@
             const api = listings.filter((path) => path === API || path === API_FEATURE).length;
             return gitpulse === 1 && api === 1;
           });
-          check("the title bar is one tablist, Workspace, and holds Fleet, Agents and Tasks as tabs before the repositories", () => {
-            const tabs = $$('[role="tab"]', strip());
+          check("the title bar is one toolbar, Workspace, and holds Fleet, Agents and Tasks as buttons before the repositories", () => {
+            const tabs = stripTabs();
             const surfaces = tabs.filter((el) => el.hasAttribute("data-surface-tab"));
-            return $$('[role="tablist"]').length === 1 && surfaces.map((el) => el.dataset.surfaceTab).join() === "fleet,agents,tasks" &&
+            return $$('[role="toolbar"][aria-label="Workspace"]').length === 1 && surfaces.map((el) => el.dataset.surfaceTab).join() === "fleet,agents,tasks" &&
               tabs.indexOf(surfaces[2]) < tabs.findIndex((el) => el.hasAttribute("data-tab-id")) &&
-              surfaces.every((el) => el.getAttribute("aria-selected") === "false" && el.tabIndex === -1);
+              surfaces.every((el) => !el.hasAttribute("aria-current") && el.tabIndex === -1);
           });
           check("one repository tab is selected and it is the one roving stop", () => {
-            const tabs = $$('[role="tab"]', strip());
-            return tabs.filter((el) => el.getAttribute("aria-selected") === "true").length === 1 &&
+            const tabs = stripTabs();
+            return tabs.filter((el) => el.getAttribute("aria-current") === "page").length === 1 &&
               tabs.filter((el) => el.tabIndex === 0).length === 1;
           });
 
@@ -345,8 +346,8 @@
             key: String(n), code: `Digit${n}`, metaKey: hostMac, ctrlKey: !hostMac, bubbles: true, cancelable: true, ...init,
           }));
           // Repository tabs only: Fleet, Agents and Tasks are chips in the same tablist.
-          const drawnTabs = () => $$('[role="tab"]', strip()).filter((el) => !/^(Fleet|Agents|Tasks)\b/.test(el.getAttribute("aria-label") ?? ""));
-          const selectedTab = () => drawnTabs().find((el) => el.getAttribute("aria-selected") === "true");
+          const drawnTabs = () => stripTabs().filter((el) => !/^(Fleet|Agents|Tasks)\b/.test(el.getAttribute("aria-label") ?? ""));
+          const selectedTab = () => drawnTabs().find((el) => el.getAttribute("aria-current") === "page");
           // This page mocks Tauri, so the webview stands down for these chords as
           // it does in the app: the native menu owns them. The webview path
           // (browser builds) is exercised with the Tauri marker hidden.
@@ -420,7 +421,7 @@
           head("GitPulse").click();
           await settle();
           check("clicking the unfolded header folds it back into one tab", () =>
-            unfolded().length === 0 && head("GitPulse").getAttribute("role") === "tab");
+            unfolded().length === 0 && head("GitPulse").hasAttribute("data-tab-id"));
           check("folded, the repository takes less room than its checkouts did", () =>
             stackShell("GitPulse").getBoundingClientRect().width < unfoldedWidth / 2);
 
@@ -510,7 +511,7 @@
           repoStore.ungroupTabs();
           await settle();
           const rec = (path) => get(repoStore).openTabs.find((t) => t.path === path);
-          const tabBtn = (path) => $(`[role="tab"][data-tab-id="${CSS.escape(rec(path).id)}"]`, strip());
+          const tabBtn = (path) => $(`button[data-tab-id="${CSS.escape(rec(path).id)}"]`, strip());
           const shellOf = (path) => tabBtn(path).closest("[data-tab-shell-index]");
           const contextAt = (el) => {
             const box = el.getBoundingClientRect();
@@ -577,15 +578,15 @@
             writes[1] === WT_B && get(repoStore).error === null);
 
           // ---- tabs: roving stop, close outside the tab, keyboard ----------
-          check("every tab is a button and the tablist itself is not a tab stop", () =>
-            $$('[role="tab"]', strip()).every((el) => el.tagName === "BUTTON") && strip().tabIndex === -1);
+          check("every tab is a button and the toolbar itself is not a tab stop", () =>
+            stripTabs().every((el) => el.tagName === "BUTTON") && strip().tabIndex === -1);
           check("close controls sit beside their tab, never inside it, and are not tab stops", () => {
             const closes = $$("[data-tab-close]", strip());
-            return closes.length === pills().length && closes.every((el) => !el.closest('[role="tab"]') && el.tabIndex === -1);
+            return closes.length === pills().length && closes.every((el) => !el.closest("button[data-tab-id]") && el.tabIndex === -1);
           });
           check("exactly one tab is the roving stop, and it is the active one", () => {
-            const stops = $$('[role="tab"]', strip()).filter((el) => el.tabIndex === 0);
-            return stops.length === 1 && stops[0].getAttribute("aria-selected") === "true";
+            const stops = stripTabs().filter((el) => el.tabIndex === 0);
+            return stops.length === 1 && stops[0].getAttribute("aria-current") === "page";
           });
           check("a tab advertises its keyboard commands, and has no native tooltip (the hover card replaced it)", () =>
             tabBtn(WT_B).getAttribute("aria-keyshortcuts") === "Enter p Delete Control+Shift+ArrowLeft Control+Shift+ArrowRight" &&
@@ -782,10 +783,10 @@
           tasksMain.click();
           await settle();
           check("clicking the Tasks chip opens Tasks and pins the chip", () =>
-            get(interfaceStore).globalSurface === "tasks" && tasksMain.getAttribute("aria-selected") === "true");
-          check("with a surface open, it is the one selected tab and the one roving stop, not the repository", () => {
-            const tabs = $$('[role="tab"]', strip());
-            return tabs.filter((el) => el.getAttribute("aria-selected") === "true").length === 1 && tasksMain.tabIndex === 0 &&
+            get(interfaceStore).globalSurface === "tasks" && tasksMain.getAttribute("aria-current") === "page");
+          check("with a surface open, it is the one current item and the one roving stop, not the repository", () => {
+            const tabs = stripTabs();
+            return tabs.filter((el) => el.getAttribute("aria-current") === "page").length === 1 && tasksMain.tabIndex === 0 &&
               tabs.filter((el) => el.tabIndex === 0).length === 1;
           });
           tasksMain.click();
@@ -1050,7 +1051,7 @@
           await repoStore.openRepo(PROBE, { activate: false });
           await settle(); await wait(20);
           const openAfterOpen = openLeft();
-          const probeShown = !!$(`[role="tab"][data-tab-id="${CSS.escape(rec(PROBE).id)}"]`, strip());
+          const probeShown = !!$(`button[data-tab-id="${CSS.escape(rec(PROBE).id)}"]`, strip());
           await repoStore.closeTab(rec(PROBE).id);
           await settle(); await wait(20);
           const openAfterClose = openLeft();
@@ -1099,7 +1100,7 @@
           await settle();
           const openMs = Math.round(performance.now() - startedAt);
           const tabFor = (path) => get(repoStore).openTabs.find((t) => t.path === path);
-          const domTab = (path) => $(`[role="tab"][data-tab-id="${CSS.escape(tabFor(path).id)}"]`, strip());
+          const domTab = (path) => $(`button[data-tab-id="${CSS.escape(tabFor(path).id)}"]`, strip());
           console.log(`[repo-tabs] opened ${MANY} repositories in ${openMs} ms`);
           check(`opens ${MANY} more repositories with no refusal`, () =>
             get(repoStore).openTabs.length === before + MANY && !get(repoStore).error);

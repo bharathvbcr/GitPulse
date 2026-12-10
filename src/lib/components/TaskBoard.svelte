@@ -1535,7 +1535,7 @@
     const target = taskTabs.tabs[move.index];
     if (!target) return;
     void focusOpenTab(target.id);
-    focusTabAt(tabStrip, move.index);
+    focusTabAt(tabStrip, move.index, "[data-task-tab]");
   }
   /**
    * Move a workspace one place up or down the navigator (`workspaceOrder.ts`).
@@ -3565,27 +3565,24 @@
         <div
           bind:this={tabStrip}
           class="task-tab-strip gp-header-scroll"
-          role="tablist"
+          role="toolbar"
+          aria-orientation="horizontal"
           aria-label="Open tasks"
           tabindex="-1"
           onkeydown={onTaskTabStripKeydown}
         >
           {#each taskTabs.tabs as tab (tab.id)}
             {@const isActive = tab.id === taskTabs.activeId}
-            <div class="task-tab-shell" class:is-active={isActive} class:is-draft={tab.draft}>
-              <div
-                role="tab"
+            <div class="task-tab-shell" role="group" class:is-active={isActive} class:is-draft={tab.draft}>
+              <button
+                type="button"
                 data-task-tab={tab.id}
                 tabindex={isActive ? 0 : -1}
-                aria-selected={isActive}
+                aria-current={isActive ? "page" : undefined}
                 aria-controls={TASK_EDITOR_PANE_ID}
                 title={tab.draft ? `${taskTabLabel(tab)} (draft)` : tab.title}
                 onclick={() => void focusOpenTab(tab.id)}
                 onkeydown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    void focusOpenTab(tab.id);
-                  }
                   if (e.key === "Delete" || e.key === "Backspace") {
                     e.preventDefault();
                     void closeOpenTab(tab.id);
@@ -3594,7 +3591,7 @@
               >
                 {#if !tab.draft}<span class="tab-pip" data-status={tab.status ?? "backlog"}></span>{/if}
                 <span class="tab-title">{taskTabLabel(tab)}</span>
-              </div>
+              </button>
               <button
                 type="button"
                 class="gp-icon-btn" data-size="sm" data-tone="danger"
@@ -3788,8 +3785,8 @@
   .task-tab-strip{display:flex;align-items:stretch;gap:4px;min-width:0;overflow-x:auto;padding:6px 8px}
   .task-tab-shell{display:flex;align-items:center;gap:2px;flex-shrink:0;max-width:190px;border-radius:var(--gp-r-full);border:1px solid transparent;padding:0 2px 0 8px}
   .task-tab-shell.is-active{border-color:rgb(var(--c-accent) / 0.35);background:color-mix(in srgb,rgb(var(--c-accent)) 12%,transparent)}
-  .task-tab-shell.is-draft [role="tab"]{font-style:italic}
-  .task-tab-shell [role="tab"]{display:flex;align-items:center;gap:6px;min-width:0;flex:1;padding:5px 0;cursor:pointer;font-size:var(--text-meta)}
+  .task-tab-shell.is-draft [data-task-tab]{font-style:italic}
+  .task-tab-shell [data-task-tab]{display:flex;align-items:center;gap:6px;min-width:0;flex:1;padding:5px 0;background:transparent;border:0;color:inherit;text-align:left;cursor:pointer;font-size:var(--text-meta)}
   .task-tab-shell .gp-icon-btn{flex-shrink:0}
   .tab-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
   .tab-pip{width:6px;height:6px;border-radius:var(--gp-r-full);flex-shrink:0;background:rgb(var(--c-accent))}

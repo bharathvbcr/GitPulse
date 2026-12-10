@@ -48,6 +48,9 @@ describe("handleTablistKeydown", () => {
 describe("every tablist in the app implements the pattern it announces", () => {
   const TABLISTS: Array<[string, string]> = [
     ["ViewSectionTabs.svelte", "section switcher"],
+  ];
+
+  const CLOSABLE_TOOLBARS: Array<[string, string]> = [
     ["FileViewer.svelte", "open-file strip"],
     ["TaskBoard.svelte", "open-task strip"],
   ];
@@ -59,12 +62,21 @@ describe("every tablist in the app implements the pattern it announces", () => {
     expect(source).toContain("onkeydown={");
   });
 
-  it.each(TABLISTS)("%s uses a roving tabindex", (file) => {
+  it.each(CLOSABLE_TOOLBARS)("%s exposes a horizontal toolbar with arrow-key roving focus", (file) => {
+    const source = read(file);
+    const markup = source.replace(/<!--[\s\S]*?-->/g, "");
+    expect(markup).toContain('role="toolbar"');
+    expect(markup).not.toContain('role="tablist"');
+    expect(source).toContain("handleTablistKeydown");
+    expect(source).toContain("onkeydown={");
+  });
+
+  it.each([...TABLISTS, ...CLOSABLE_TOOLBARS])("%s uses a roving tabindex", (file) => {
     const source = read(file);
     expect(source).toMatch(/tabindex=\{(props\.tabindex|isActive \? 0 : -1|active \? 0 : -1)\}/);
   });
 
-  it.each(TABLISTS)("%s points its tabs at a panel", (file) => {
+  it.each([...TABLISTS, ...CLOSABLE_TOOLBARS])("%s points its tabs at a panel", (file) => {
     expect(read(file)).toContain("aria-controls=");
   });
 
