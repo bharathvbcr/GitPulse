@@ -235,14 +235,67 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  start_line: number | null;
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestReviewComment[];
+  comments_truncated: boolean;
+}
+
+/** Mirrors `PullRequestThreadsReport` in src-tauri/src/github/mod.rs. */
+export interface PullRequestThreadsReport {
+  number: number;
+  pull_request_id: string;
+  threads: PullRequestReviewThread[];
+  total_count: number;
+  truncated: boolean;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
+export type PrDiffSide = "LEFT" | "RIGHT";
+
+/** Mirrors `PrInlineReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PrInlineReviewComment {
+  path: string;
+  line: number;
+  start_line?: number;
+  side: PrDiffSide;
+  body: string;
+}
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "reply_thread"; number: number; thread_id: string; body: string }
+  | { kind: "resolve_thread"; number: number; thread_id: string; resolved: boolean }
+  | {
+      kind: "review_with_comments";
+      number: number;
+      pull_request_id: string;
+      head_oid: string;
+      verdict: PrReviewVerdict;
+      body: string;
+      comments: PrInlineReviewComment[];
+    };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

@@ -195,5 +195,58 @@ export function describePrAction(
         destructive: true,
       };
     }
+    case "reply_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Reply to Review Thread",
+        message: [
+          `Post a reply on a review thread in ${subject}?`,
+          `Reply:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post Reply",
+        destructive: false,
+      };
+    }
+    case "resolve_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const verb = action.resolved ? "Resolve" : "Unresolve";
+      return {
+        title: `${verb} Review Thread`,
+        message: [
+          `${verb} this review thread on ${subject}?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: verb,
+        destructive: false,
+      };
+    }
+    case "review_with_comments": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const lines = [
+        `${VERDICT_LABEL[action.verdict]} ${subject} (pinned to ${shortHash(action.head_oid)})?`,
+        action.body.trim() ? `Review text:\n${action.body.trim()}` : "No summary review text.",
+      ];
+      if (action.comments.length > 0) {
+        const preview = action.comments
+          .slice(0, 8)
+          .map((c) => {
+            const loc = c.start_line && c.start_line < c.line ? `${c.path}:${c.start_line}-${c.line}` : `${c.path}:${c.line}`;
+            return `• ${loc}: ${c.body.trim()}`;
+          })
+          .join("\n");
+        const more = action.comments.length > 8 ? `\n…and ${action.comments.length - 8} more` : "";
+        lines.push(
+          `Inline comments (${action.comments.length}):\n${preview}${more}`,
+        );
+      }
+      lines.push(published);
+      return {
+        title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
+        message: lines.join("\n\n"),
+        confirmLabel: action.verdict === "approve" ? "Approve" : "Submit Review",
+        destructive: false,
+      };
+    }
   }
 }

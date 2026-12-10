@@ -75,6 +75,58 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
   });
+
+  it("describes thread replies, resolutions, and batched inline reviews with pinned head", () => {
+    const reply = describePrAction(
+      { kind: "reply_thread", number: 7, thread_id: "PRRT_1", body: "Fixed in latest commit." },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(reply.title).toBe("Reply to Review Thread");
+    expect(reply.message).toContain("Fixed in latest commit.");
+    expect(reply.message).toContain("published on GitHub (acme/gitpulse)");
+
+    const resolve = describePrAction(
+      { kind: "resolve_thread", number: 7, thread_id: "PRRT_1", resolved: true },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(resolve.title).toBe("Resolve Review Thread");
+    expect(resolve.confirmLabel).toBe("Resolve");
+    expect(resolve.message).toContain("published on GitHub (acme/gitpulse)");
+
+    const unresolve = describePrAction(
+      { kind: "resolve_thread", number: 7, thread_id: "PRRT_1", resolved: false },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(unresolve.title).toBe("Unresolve Review Thread");
+    expect(unresolve.confirmLabel).toBe("Unresolve");
+
+    const batched = describePrAction(
+      {
+        kind: "review_with_comments",
+        number: 7,
+        pull_request_id: "PR_1",
+        head_oid: pr.head_oid,
+        verdict: "request_changes",
+        body: "Two small issues",
+        comments: [
+          { path: "src/auth.ts", line: 11, side: "RIGHT", body: "Use DomainError" },
+          { path: "src/db.ts", line: 42, start_line: 40, side: "RIGHT", body: "Close connection" },
+        ],
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(batched.title).toBe("Submit Review");
+    expect(batched.message).toContain("pinned to ccccccc");
+    expect(batched.message).toContain("Two small issues");
+    expect(batched.message).toContain("Inline comments (2):");
+    expect(batched.message).toContain("src/auth.ts:11: Use DomainError");
+    expect(batched.message).toContain("src/db.ts:40-42: Close connection");
+    expect(batched.message).toContain("published on GitHub (acme/gitpulse)");
+  });
 });
 
 const opened: PrWorktreeOpened = {

@@ -198,6 +198,16 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Paginated GraphQL review threads for one pull request. Read-only and
+/// ungated, loaded on demand when the Files tab is opened.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_threads(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestThreadsReport, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_threads(&repo_path, number)).await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

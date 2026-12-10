@@ -22,11 +22,20 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrDiffSide,
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestReviewThread,
+    PullRequestThreadsReport,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
+    dispatchReviewThreadToAgent,
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
@@ -179,8 +188,18 @@
   let loadedDiffKey = "";
   let sendingComments = $state(false);
 
+  let threadsReport = $state<PullRequestThreadsReport | null>(null);
+  let threadsLoading = $state(false);
+  let threadsError = $state<string | null>(null);
+  let threadsGuard: AsyncGuard | null = null;
+  let loadedThreadsKey = "";
+  let batchReviewOpen = $state(false);
+  let batchVerdict = $state<PrReviewVerdict>("comment");
+
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const reviewThreads = $derived(threadsReport?.threads ?? []);
+  const unresolvedThreadCount = $derived(reviewThreads.filter((t) => !t.is_resolved).length);
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -214,6 +233,119 @@
     }
   }
 
+  async function sendThreadToAgent(thread: PullRequestReviewThread, target: "terminal" | "mavi") {
+    if (sendingComments) return;
+    sendingComments = true;
+    try {
+      const res = await dispatchReviewThreadToAgent(
+        thread,
+        { target, checkout: repoPath, prNumber: number },
+        {
+          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
+          sendToMavi: (text) => composeMaviThread(text),
+        },
+      );
+      if (res.sent) {
+        toastStore.success(
+          target === "mavi"
+            ? `Opened Mavi composer with review thread on ${thread.path}.`
+            : `Sent review thread on ${thread.path} to agent.`,
+        );
+      }
+    } finally {
+      sendingComments = false;
+    }
+  }
+
+  async function replyToThread(threadId: string, body: string): Promise<boolean> {
+    if (busy || locked) return false;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(
+        repoPath,
+        { kind: "reply_thread", number, thread_id: threadId, body },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return false;
+      onChanged(withVerdict("Posted reply to review thread.", result.policy));
+      await loadThreads(true);
+      return true;
+    } catch (error) {
+      actionError = failure("reply to", "the review thread", error);
+      return false;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function resolveThread(threadId: string, resolved: boolean): Promise<boolean> {
+    if (busy || locked) return false;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrAction(
+        repoPath,
+        { kind: "resolve_thread", number, thread_id: threadId, resolved },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return false;
+      onChanged(withVerdict(resolved ? "Resolved review thread." : "Unresolved review thread.", result.policy));
+      await loadThreads(true);
+      return true;
+    } catch (error) {
+      actionError = failure(resolved ? "resolve" : "unresolve", "the review thread", error);
+      return false;
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function submitBatchedReview() {
+    if (busy || locked || !detail || !threadsReport?.pull_request_id) return;
+    if (batchVerdict !== "approve" && !reviewBody.trim() && prComments.length === 0) return;
+    busy = true;
+    actionError = null;
+    try {
+      const inlineComments = prComments.map((c) => {
+        const side: PrDiffSide = c.side === "old" ? "LEFT" : "RIGHT";
+        return {
+          path: c.filePath,
+          line: c.endLine,
+          ...(c.startLine < c.endLine ? { start_line: c.startLine } : {}),
+          side,
+          body: c.note,
+        };
+      });
+      const result = await confirmAndRunPrAction(
+        repoPath,
+        {
+          kind: "review_with_comments",
+          number,
+          pull_request_id: threadsReport.pull_request_id,
+          head_oid: detail.head_oid,
+          verdict: batchVerdict,
+          body: reviewBody,
+          comments: inlineComments,
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      reviewCommentsStore.clearScope(reviewScopeKey);
+      reviewBody = "";
+      batchReviewOpen = false;
+      onChanged(withVerdict("Submitted review to GitHub.", result.policy));
+      await Promise.all([load(), loadThreads(true)]);
+    } catch (error) {
+      actionError = failure("submit", "the review", error);
+    } finally {
+      busy = false;
+    }
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
@@ -235,21 +367,52 @@
     }
   }
 
+  async function loadThreads(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedThreadsKey === key && threadsReport !== null) return;
+    threadsGuard?.cancel();
+    const guard = createAsyncGuard();
+    threadsGuard = guard;
+    threadsLoading = true;
+    threadsError = null;
+    try {
+      const next = await invoke<PullRequestThreadsReport>("cmd_github_pr_threads", { repoPath, number });
+      if (guard.isLive()) {
+        threadsReport = next;
+        loadedThreadsKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+      }
+    } catch (error) {
+      if (guard.isLive()) threadsError = failure("load", `#${number} review threads`, error);
+    } finally {
+      if (guard.isLive()) threadsLoading = false;
+    }
+  }
+
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadThreads();
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    threadsGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    threadsReport = null;
+    threadsLoading = false;
+    threadsError = null;
+    loadedThreadsKey = "";
+    batchReviewOpen = false;
     return () => {
       diffGuard?.cancel();
+      threadsGuard?.cancel();
     };
   });
 
@@ -257,6 +420,9 @@
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
+    }
+    if (activeTab === "files" && detail && loadedThreadsKey !== "" && loadedThreadsKey !== key && !threadsLoading && !threadsError) {
+      void loadThreads();
     }
   });
 </script>
@@ -277,6 +443,11 @@
       <span>CI {detail.ci_status}</span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
+      {#if threadsReport !== null}
+        <span data-testid="pr-unresolved-threads-count" class={unresolvedThreadCount > 0 ? "text-warn" : "text-textMuted"}>
+          {unresolvedThreadCount} unresolved {unresolvedThreadCount === 1 ? "thread" : "threads"}
+        </span>
+      {/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
     <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
@@ -326,41 +497,123 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
+        {#if threadsError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert" data-testid="pr-threads-error">
+            <span class="min-w-0 flex-1">{threadsError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadThreads(true)}>Try again</button>
+          </div>
+        {:else if threadsReport?.truncated}
+          <div class="gp-notice" data-tone="warn" data-testid="pr-threads-truncated">
+            Showing {reviewThreads.length} of {threadsReport.total_count} review threads (truncated). Open on GitHub to view the rest.
+          </div>
+        {/if}
         {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
-            <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-            </span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments"
-              onclick={() => void sendPrCommentsToAgent("terminal")}
-            >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-            </button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments-mavi"
-              onclick={() => void sendPrCommentsToAgent("mavi")}
-            >
-              Send to Mavi
-            </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
+          <div class="space-y-2">
+            <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
+              <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
+                {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+              </span>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                disabled={sendingComments}
+                data-testid="pr-send-review-comments"
+                onclick={() => void sendPrCommentsToAgent("terminal")}
+              >
+                Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+              </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={sendingComments}
+                data-testid="pr-send-review-comments-mavi"
+                onclick={() => void sendPrCommentsToAgent("mavi")}
+              >
+                Send to Mavi
+              </button>
+              {#if open}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={busy || locked || !threadsReport?.pull_request_id}
+                  title={!threadsReport?.pull_request_id ? "Waiting for GitHub review thread metadata" : "Publish anchored comments as a GitHub review"}
+                  data-testid="pr-submit-review-toggle"
+                  onclick={() => (batchReviewOpen = !batchReviewOpen)}
+                >
+                  Submit review to GitHub
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                onclick={() => {
+                  reviewCommentsStore.clearScope(reviewScopeKey);
+                  batchReviewOpen = false;
+                }}
+              >
+                Clear
+              </button>
+            </div>
+            {#if open && batchReviewOpen}
+              <div class="rounded-lg border border-border bg-surface p-2.5 space-y-2" data-testid="pr-batch-review-form">
+                <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted">
+                  <span>
+                    Publish {prComments.length} anchored {prComments.length === 1 ? "comment" : "comments"} pinned to <span class="font-mono">{shortHash(detail.head_oid)}</span>
+                  </span>
+                  <label class="flex items-center gap-1.5">
+                    Verdict
+                    <select
+                      class="gp-select"
+                      bind:value={batchVerdict}
+                      disabled={busy || locked}
+                      aria-label={`Review verdict for #${number}`}
+                      data-testid="pr-batch-review-verdict"
+                    >
+                      <option value="comment">Comment</option>
+                      <option value="approve">Approve</option>
+                      <option value="request_changes">Request changes</option>
+                    </select>
+                  </label>
+                </div>
+                <textarea
+                  class="gp-field-multi w-full min-h-14 font-sans"
+                  placeholder="Optional summary review comment"
+                  aria-label={`Summary review comment for #${number}`}
+                  bind:value={reviewBody}
+                  disabled={busy || locked}
+                  data-testid="pr-batch-review-body"
+                ></textarea>
+                <div class="flex items-center justify-end gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    disabled={busy || locked}
+                    onclick={() => (batchReviewOpen = false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="primary"
+                    data-size="sm"
+                    disabled={busy || locked || !threadsReport?.pull_request_id}
+                    data-testid="pr-batch-review-submit"
+                    onclick={() => void submitBatchedReview()}
+                  >
+                    Publish review…
+                  </button>
+                </div>
+              </div>
+            {/if}
           </div>
         {/if}
         <UnifiedPatchView
@@ -371,6 +624,11 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          {reviewThreads}
+          threadActionBusy={busy || locked}
+          onReplyThread={replyToThread}
+          onResolveThread={resolveThread}
+          onSendThreadToAgent={sendThreadToAgent}
         />
       {/if}
     {:else}

@@ -186,3 +186,68 @@ export async function dispatchReviewCommentsToAgent(
   const ok = await deps.sendToTerminal(text, options.checkout);
   return { sent: ok, text };
 }
+
+export interface GitHubReviewThreadPromptInput {
+  readonly path: string;
+  readonly line: number | null;
+  readonly original_line: number | null;
+  readonly start_line: number | null;
+  readonly is_outdated: boolean;
+  readonly comments: readonly { readonly author: string; readonly body: string }[];
+}
+
+/**
+ * Formats one GitHub PR review thread into a control-char-safe prompt capped
+ * to `AGENT_MESSAGE_MAX_BYTES` for dispatch to a local terminal or Mavi.
+ */
+export function formatReviewThreadForAgent(
+  thread: GitHubReviewThreadPromptInput,
+  options: { prNumber?: number } = {},
+): string {
+  const safePath = safeText(thread.path);
+  const effectiveLine = thread.line ?? thread.original_line;
+  const loc =
+    effectiveLine !== null
+      ? thread.start_line && thread.start_line < effectiveLine
+        ? `${safePath}:${thread.start_line}-${effectiveLine}`
+        : `${safePath}:${effectiveLine}`
+      : safePath;
+  const header = options.prNumber
+    ? `Please address this GitHub review thread on PR #${options.prNumber} at ${loc}${thread.is_outdated ? " (outdated line)" : ""}:`
+    : `Please address this GitHub review thread at ${loc}${thread.is_outdated ? " (outdated line)" : ""}:`;
+
+  const encoder = new TextEncoder();
+  const parts: string[] = [header];
+  for (const comment of thread.comments) {
+    const author = safeText(comment.author || "reviewer");
+    const body = safeText(comment.body.trim());
+    if (!body) continue;
+    const block = `@${author}:\n${body}`;
+    const candidate = `${parts.join("\n\n")}\n\n${block}`;
+    if (encoder.encode(candidate).length <= AGENT_MESSAGE_MAX_BYTES) {
+      parts.push(block);
+    } else {
+      break;
+    }
+  }
+  return parts.join("\n\n");
+}
+
+export async function dispatchReviewThreadToAgent(
+  thread: GitHubReviewThreadPromptInput,
+  options: {
+    target?: "terminal" | "mavi";
+    checkout?: string;
+    prNumber?: number;
+  },
+  deps: ReviewCommentDispatchDeps,
+): Promise<{ sent: boolean; text: string }> {
+  const text = formatReviewThreadForAgent(thread, { prNumber: options.prNumber });
+  if (!text) return { sent: false, text: "" };
+  if (options.target === "mavi") {
+    deps.sendToMavi(text);
+    return { sent: true, text };
+  }
+  const ok = await deps.sendToTerminal(text, options.checkout);
+  return { sent: ok, text };
+}

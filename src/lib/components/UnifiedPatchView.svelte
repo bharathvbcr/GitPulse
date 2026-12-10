@@ -2,6 +2,8 @@
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { PullRequestReviewThread } from "../github/types";
+  import ReviewThreadCard from "./github/ReviewThreadCard.svelte";
 
   interface Props {
     patch: string;
@@ -13,6 +15,11 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    reviewThreads?: readonly PullRequestReviewThread[];
+    threadActionBusy?: boolean;
+    onReplyThread?: (threadId: string, body: string) => Promise<boolean>;
+    onResolveThread?: (threadId: string, resolved: boolean) => Promise<boolean>;
+    onSendThreadToAgent?: (thread: PullRequestReviewThread, target: "terminal" | "mavi") => void;
   }
 
   let {
@@ -25,6 +32,11 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    reviewThreads = [],
+    threadActionBusy = false,
+    onReplyThread,
+    onResolveThread,
+    onSendThreadToAgent,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -61,6 +73,90 @@
   }
 
   const files = $derived(splitUnifiedPatch(patch));
+
+  /**
+   * Partitions GitHub review threads into inline line-anchored threads vs
+   * outdated/unmapped threads (outdated line, missing line, or file/line
+   * outside the current diff payload such as beyond the 512 KB diff cap).
+   */
+  const threadPlacement = $derived.by(() => {
+    const lineBuckets = new Map<string, PullRequestReviewThread[]>();
+    const perFileCounts = new Map<string, { total: number; unresolved: number }>();
+    const unmapped: PullRequestReviewThread[] = [];
+
+    if (reviewThreads.length === 0) {
+      return { lineBuckets, perFileCounts, unmapped };
+    }
+
+    // Index every available (filePath, diffSide, lineNumber) in the parsed diff.
+    const availableKeys = new Map<string, string>();
+    for (const file of files) {
+      for (const hunk of file.hunks) {
+        for (const line of hunk.lines) {
+          if (line.kind === "meta") continue;
+          if (line.oldLine !== null && line.oldLine !== undefined && (line.kind === "del" || line.kind === "ctx")) {
+            availableKeys.set(`${file.path}:LEFT:${line.oldLine}`, file.path);
+            if (file.oldPath && file.oldPath !== file.path) {
+              availableKeys.set(`${file.oldPath}:LEFT:${line.oldLine}`, file.path);
+            }
+          }
+          if (line.newLine !== null && line.newLine !== undefined && (line.kind === "add" || line.kind === "ctx")) {
+            availableKeys.set(`${file.path}:RIGHT:${line.newLine}`, file.path);
+          }
+        }
+      }
+    }
+
+    for (const thread of reviewThreads) {
+      if (thread.is_outdated || thread.line === null) {
+        unmapped.push(thread);
+        continue;
+      }
+      const side = thread.diff_side === "LEFT" ? "LEFT" : "RIGHT";
+      const lookupKey = `${thread.path}:${side}:${thread.line}`;
+      const matchedFilePath = availableKeys.get(lookupKey);
+      if (!matchedFilePath) {
+        unmapped.push(thread);
+        continue;
+      }
+      const bucketKey = `${matchedFilePath}:${side}:${thread.line}`;
+      const existing = lineBuckets.get(bucketKey);
+      if (existing) existing.push(thread);
+      else lineBuckets.set(bucketKey, [thread]);
+
+      const stats = perFileCounts.get(matchedFilePath) ?? { total: 0, unresolved: 0 };
+      stats.total += 1;
+      if (!thread.is_resolved) stats.unresolved += 1;
+      perFileCounts.set(matchedFilePath, stats);
+    }
+
+    return { lineBuckets, perFileCounts, unmapped };
+  });
+
+  let unmappedExpanded = $state(true);
+
+  function threadsForLine(
+    filePath: string,
+    oldLine: number | null | undefined,
+    newLine: number | null | undefined,
+    kind: string,
+  ): PullRequestReviewThread[] {
+    if (kind === "meta" || threadPlacement.lineBuckets.size === 0) return [];
+    const matched: PullRequestReviewThread[] = [];
+    if ((kind === "del" || kind === "ctx") && oldLine != null) {
+      const left = threadPlacement.lineBuckets.get(`${filePath}:LEFT:${oldLine}`);
+      if (left) matched.push(...left);
+    }
+    if ((kind === "add" || kind === "ctx") && newLine != null) {
+      const right = threadPlacement.lineBuckets.get(`${filePath}:RIGHT:${newLine}`);
+      if (right) matched.push(...right);
+    }
+    return matched;
+  }
+
+  function fileThreadStats(filePath: string): { total: number; unresolved: number } {
+    return threadPlacement.perFileCounts.get(filePath) ?? { total: 0, unresolved: 0 };
+  }
   let fileFilter = $state("");
   const indexedFiles = $derived.by(() => {
     const query = fileFilter.trim().toLowerCase();
@@ -160,6 +256,48 @@
     </div>
   {/if}
 
+  {#if threadPlacement.unmapped.length > 0}
+    <div
+      class="rounded-lg border border-warn/35 bg-warn/10 overflow-hidden"
+      data-testid="unified-unmapped-threads-banner"
+    >
+      <button
+        type="button"
+        class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left text-micro text-textPrimary hover:bg-warn/15 transition-colors"
+        aria-expanded={unmappedExpanded}
+        onclick={() => (unmappedExpanded = !unmappedExpanded)}
+      >
+        <span class="flex items-center gap-1.5 font-sans">
+          {#if unmappedExpanded}
+            <ChevronDown size={13} class="shrink-0 text-textMuted" />
+          {:else}
+            <ChevronRight size={13} class="shrink-0 text-textMuted" />
+          {/if}
+          <span>
+            {threadPlacement.unmapped.length} outdated or unmapped review {threadPlacement.unmapped.length === 1 ? "thread" : "threads"}
+          </span>
+        </span>
+        <span class="gp-chip" data-tone="warn">
+          {threadPlacement.unmapped.filter((t) => !t.is_resolved).length} unresolved
+        </span>
+      </button>
+      {#if unmappedExpanded}
+        <div class="pb-1.5 space-y-1">
+          {#each threadPlacement.unmapped as thread (thread.id)}
+            <ReviewThreadCard
+              {thread}
+              showLocation={true}
+              busy={threadActionBusy}
+              onReply={onReplyThread}
+              onResolve={onResolveThread}
+              onSendToAgent={onSendThreadToAgent}
+            />
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   {#if files.length === 0}
     <div class="flex items-center gap-2 rounded border border-border px-3 py-3 text-textMuted">
       <FileDiff size={14} />
@@ -201,6 +339,7 @@
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
         {@const open = isExpanded(key)}
+        {@const fThreads = fileThreadStats(file.path)}
         <div class="rounded border border-border bg-background overflow-hidden">
           <button
             type="button"
@@ -223,6 +362,15 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if fThreads.total > 0}
+                <span
+                  class="gp-chip"
+                  data-tone={fThreads.unresolved > 0 ? "warn" : "ok"}
+                  data-testid="unified-file-thread-count"
+                >
+                  {fThreads.total} {fThreads.total === 1 ? "thread" : "threads"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -267,6 +415,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineThreads = threadsForLine(file.path, line.oldLine, line.newLine, line.kind)}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -302,6 +451,15 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineThreads as thread (thread.id)}
+                        <ReviewThreadCard
+                          {thread}
+                          busy={threadActionBusy}
+                          onReply={onReplyThread}
+                          onResolve={onResolveThread}
+                          onSendToAgent={onSendThreadToAgent}
+                        />
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">

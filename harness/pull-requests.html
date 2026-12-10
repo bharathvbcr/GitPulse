@@ -38,15 +38,102 @@
       let refuseNext = null;
       /** #10's first read fails, with gh's words; the read after Try again succeeds. */
       let failView10 = true;
+      const SAMPLE_PATCH = [
+        "diff --git a/src/search.ts b/src/search.ts",
+        "index 1111111..2222222 100644",
+        "--- a/src/search.ts",
+        "+++ b/src/search.ts",
+        "@@ -10,2 +10,4 @@ export function search(query: string) {",
+        "   const trimmed = query.trim();",
+        "+  if (!trimmed) return [];",
+        "+  return index.find(trimmed);",
+        " }",
+      ].join("\n");
+      let threadResolved = false;
+      const threadsFixture = number => ({
+        number,
+        pull_request_id: `PR_kwDO${number}`,
+        total_count: 3,
+        truncated: false,
+        threads: [
+          {
+            id: "PRRT_unresolved_1",
+            path: "src/search.ts",
+            line: 11,
+            original_line: 11,
+            start_line: null,
+            diff_side: "RIGHT",
+            is_resolved: threadResolved,
+            is_outdated: false,
+            comments: [
+              {
+                id: "PRRC_1",
+                author: "teammate",
+                body: "Consider normalizing Unicode whitespace before trimming.",
+                created_at: "2026-04-01T10:00:00Z",
+                url: "https://github.com/acme/gitpulse/pull/7#discussion_r1",
+              },
+            ],
+            comments_truncated: false,
+          },
+          {
+            id: "PRRT_resolved_1",
+            path: "src/search.ts",
+            line: 10,
+            original_line: 10,
+            start_line: null,
+            diff_side: "RIGHT",
+            is_resolved: true,
+            is_outdated: false,
+            comments: [
+              {
+                id: "PRRC_2",
+                author: "reviewer",
+                body: "Looks good after rename.",
+                created_at: "2026-04-01T09:00:00Z",
+                url: "https://github.com/acme/gitpulse/pull/7#discussion_r2",
+              },
+            ],
+            comments_truncated: false,
+          },
+          {
+            id: "PRRT_outdated_1",
+            path: "src/legacy.ts",
+            line: null,
+            original_line: 44,
+            start_line: null,
+            diff_side: "RIGHT",
+            is_resolved: false,
+            is_outdated: true,
+            comments: [
+              {
+                id: "PRRC_3",
+                author: "carol",
+                body: "Old helper was removed in the latest push.",
+                created_at: "2026-04-01T08:00:00Z",
+                url: "https://github.com/acme/gitpulse/pull/7#discussion_r3",
+              },
+            ],
+            comments_truncated: false,
+          },
+        ],
+      });
       mockIPC((cmd, args) => {
         switch (cmd) {
           case "cmd_github_pr_view":
             views += 1;
             if (args.number === 10 && failView10) { failView10 = false; throw new Error("gh: HTTP 502 from api.github.com"); }
             return detail(args.number);
+          case "cmd_github_pr_diff":
+            return { number: args.number, patch: SAMPLE_PATCH, truncated: false, total_bytes: SAMPLE_PATCH.length };
+          case "cmd_github_pr_threads":
+            return threadsFixture(args.number);
           case "cmd_github_pr_action":
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
+            if (args.action.kind === "resolve_thread" && args.action.thread_id === "PRRT_unresolved_1") {
+              threadResolved = args.action.resolved;
+            }
             return { policy: null, output: `done ${args.action.kind}` };
           case "cmd_github_open_pr_worktree":
             sent.push({ kind: "worktree", number: args.number, cowCaches: args.cowCaches, runHooks: args.runHooks });
@@ -220,6 +307,58 @@
             sent.at(-1).kind === "worktree" && sent.at(-1).number === 9 &&
             sent.at(-1).cowCaches === true && sent.at(-1).runHooks === false &&
             sent.filter(action => action.kind === "checkout").length === 1);
+
+          // --- Files tab: inline GraphQL review threads & batched review -----
+          const filesTab = [...open.querySelectorAll('button[role="tab"]')].find(node => node.textContent.includes("Files"));
+          filesTab.click();
+          await until(() => open.querySelector('[data-thread-id="PRRT_unresolved_1"]'));
+          check("PR header shows unresolved thread count after loading Files tab", () =>
+            open.querySelector('[data-testid="pr-unresolved-threads-count"]')?.textContent.includes("2 unresolved threads"));
+          check("unresolved inline thread renders expanded under its diff line", () =>
+            open.querySelector('[data-thread-id="PRRT_unresolved_1"]')?.textContent.includes("Consider normalizing Unicode whitespace"));
+          check("resolved thread starts collapsed as a one-line summary toggle", () =>
+            open.querySelector('[data-thread-id="PRRT_resolved_1"] [data-testid="gh-review-thread-toggle"]')?.getAttribute("aria-expanded") === "false");
+          check("outdated thread renders in the top unmapped banner", () =>
+            open.querySelector('[data-testid="unified-unmapped-threads-banner"]')?.textContent.includes("src/legacy.ts:44"));
+
+          // Resolve the inline thread through confirmation modal
+          const sentBeforeResolve = sent.length;
+          open.querySelector('[data-thread-id="PRRT_unresolved_1"] [data-testid="gh-thread-resolve-action"]').click();
+          await until(() => !!prompt());
+          check("resolving a thread asks for confirmation first", () =>
+            prompt().options.title === "Resolve Review Thread" && sent.length === sentBeforeResolve);
+          completePrompt(true);
+          await until(() => sent.length === sentBeforeResolve + 1);
+          check("and sends resolve_thread with thread_id and resolved=true", () =>
+            sent[sentBeforeResolve].kind === "resolve_thread" &&
+            sent[sentBeforeResolve].thread_id === "PRRT_unresolved_1" &&
+            sent[sentBeforeResolve].resolved === true);
+
+          // Add an anchored local comment and publish a batched review to GitHub
+          open.querySelector('[data-testid="unified-line-comment-btn"]').click();
+          await until(() => open.querySelector('[data-testid="unified-comment-composer"] textarea'));
+          await set(open.querySelector('[data-testid="unified-comment-composer"] textarea'), "Guard against empty index");
+          button(open.querySelector('[data-testid="unified-comment-composer"]'), "Add comment").click();
+          await until(() => open.querySelector('[data-testid="pr-submit-review-toggle"]'));
+          open.querySelector('[data-testid="pr-submit-review-toggle"]').click();
+          await until(() => open.querySelector('[data-testid="pr-batch-review-form"]'));
+          await set(open.querySelector('[data-testid="pr-batch-review-verdict"]'), "request_changes", "change");
+          await set(open.querySelector('[data-testid="pr-batch-review-body"]'), "One small safeguard needed");
+          const sentBeforeBatch = sent.length;
+          open.querySelector('[data-testid="pr-batch-review-submit"]').click();
+          await until(() => !!prompt());
+          check("batched review confirmation names the verdict, pinned head, and inline comment", () =>
+            prompt().options.message.includes("pinned to ccccccc") &&
+            prompt().options.message.includes("Guard against empty index") &&
+            sent.length === sentBeforeBatch);
+          completePrompt(true);
+          await until(() => sent.length === sentBeforeBatch + 1);
+          check("batched review sends review_with_comments and clears local queue", () =>
+            sent[sentBeforeBatch].kind === "review_with_comments" &&
+            sent[sentBeforeBatch].verdict === "request_changes" &&
+            sent[sentBeforeBatch].head_oid === HEAD &&
+            sent[sentBeforeBatch].comments.length === 1 &&
+            !open.querySelector('[data-testid="pr-review-comments-bar"]'));
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();
