@@ -7,16 +7,20 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 
 [features]
-default = ["mathml", "mermaid"]
+default = ["mathml", "highlight", "mermaid"]
 # Typesets `$…$` / `$$…$$` as MathML so browsers draw real math without
 # script. Without it, math renders as its LaTeX source in a code element.
 mathml = ["dep:pulldown-latex"]
 # Renders `mermaid` fenced code blocks as sanitized inline SVG without
 # client JavaScript. Without it, Mermaid blocks stay as plain code fences.
 mermaid = []
+# Syntax-highlights fenced code blocks with tree-sitter grammars. Without it,
+# fenced code blocks render as plain HTML-escaped text.
+highlight = ["dep:markdev-highlight"]
 
 [dependencies]
 markdev-md = { path = "../markdev-md" }
+markdev-highlight = { path = "../markdev-highlight", optional = true }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html", "simd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1" }

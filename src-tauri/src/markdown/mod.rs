@@ -276,6 +276,49 @@ mod tests {
     }
 
     #[test]
+    fn math_renders_as_mathml_with_source_fallback_on_invalid_latex() {
+        let inline = html("Euler: $e^{i\\pi} + 1 = 0$");
+        assert!(inline.contains("<math"), "{inline}");
+        assert!(inline.contains("</math>"), "{inline}");
+
+        let display = html("$$\n\\frac{1}{3}\n$$");
+        assert!(display.contains("<math"), "{display}");
+        assert!(display.contains("<mfrac>"), "{display}");
+
+        let fence = html("```math\nx^2 + y^2 = z^2\n```");
+        assert!(fence.contains("<math"), "{fence}");
+
+        let invalid = html("$\\definitelyNotARealMacro{x}$");
+        assert!(invalid.contains("math-source"), "{invalid}");
+        assert!(!invalid.contains("<math"), "{invalid}");
+    }
+
+    #[test]
+    fn fenced_code_blocks_emit_syntax_highlight_spans() {
+        let rust = html("```rust\nfn main() {\n    let x = \"hi\";\n}\n```");
+        assert!(
+            rust.contains("<pre><code class=\"language-rust\">"),
+            "{rust}"
+        );
+        assert!(
+            rust.contains("<span class=\"hl-keyword\">fn</span>"),
+            "{rust}"
+        );
+        assert!(
+            rust.contains("<span class=\"hl-string\">&quot;hi&quot;</span>"),
+            "{rust}"
+        );
+
+        let ts = html("```ts\ninterface Item { id: number }\n```");
+        assert!(ts.contains("<pre><code class=\"language-ts\">"), "{ts}");
+        assert!(
+            ts.contains("<span class=\"hl-keyword\">interface</span>"),
+            "{ts}"
+        );
+        assert!(ts.contains("<span class=\"hl-type\">Item</span>"), "{ts}");
+    }
+
+    #[test]
     fn the_outline_names_the_ids_the_page_carries() {
         let rendered = render(
             "# Intro\n\n## Intro\n\nSetext\n===\n\n```\n# not a heading\n```",
