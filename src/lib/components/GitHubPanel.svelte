@@ -113,24 +113,48 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    loadGitLabContext,
+    runGitLabPipelineAction,
+    runGitLabPrAction,
+    type ForgeRepoRef,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
+  const loadBitbucketDrawer = () => import("./forge/ForgeWorkbenchDrawer.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
+  let bitbucketDrawerOpen = $state(false);
+  let bitbucketDrawerMounted = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let gitlabReadOnly = $state(false);
+  let gitlabSetupNotice = $state<string | null>(null);
+  const isGitLab = $derived(discoveredForge?.kind === "git_lab");
+  const isBitbucket = $derived(discoveredForge?.kind === "bitbucket");
+  const activeCliForge = $derived<"git_hub" | "git_lab">(isGitLab ? "git_lab" : "git_hub");
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
+  });
+  $effect(() => {
+    if (bitbucketDrawerOpen) bitbucketDrawerMounted = true;
   });
   $effect(() => {
     const repo = $currentRepoPath;
     if (!repo) {
       discoveredForge = null;
+      gitlabReadOnly = false;
+      gitlabSetupNotice = null;
       return;
     }
     void discoverForgeRemote(repo).then(
       (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
+        if ($currentRepoPath !== repo) return;
+        const prevKind = discoveredForge?.kind ?? null;
+        discoveredForge = ref;
+        if (ref?.kind === "git_lab" && prevKind !== "git_lab") {
+          void loadFor(repo, true);
+        }
       },
       () => {},
     );
@@ -461,6 +485,25 @@
     inflight = guard;
     loading = true;
     try {
+      if (discoveredForge?.kind === "git_lab") {
+        const next = await loadGitLabContext(repo);
+        if (!guard.isLive()) return;
+        gitlabReadOnly = next.read_only_fallback;
+        gitlabSetupNotice = next.setup_notice;
+        if (next.error && ctx && !ctx.error) {
+          reportRefreshFailure(next.error);
+          return;
+        }
+        ctx = next;
+        liveRuns = null;
+        livePoll?.reset();
+        fetchedAt = Date.now();
+        velocityNow = Date.now();
+        ctxCache.set(repo, next);
+        return;
+      }
+      gitlabReadOnly = false;
+      gitlabSetupNotice = null;
       const next = await readGitHubContext<GitHubContext>(repo, { force });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
@@ -575,6 +618,10 @@
     if (!repo) return;
     actionNotice = null;
     actionError = null;
+    if (isGitLab) {
+      await loadFor(repo);
+      return;
+    }
     await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
   }
 
@@ -767,12 +814,18 @@
 
   async function checkoutPr(number: number) {
     const repo = $repoStore.currentPath;
-    if (!repo || prActionsLocked) return;
+    if (!repo || prActionsLocked || (isGitLab && gitlabReadOnly)) return;
     // Track per-id so concurrent checkouts cannot clobber each other's
     // spinner state; while any is running every button is disabled.
     checkingOut.add(number);
     try {
-      const result = await checkoutPullRequestInPlace(repo, number);
+      const result = isGitLab
+        ? await (async () => {
+            const res = await runGitLabPrAction(repo, { kind: "checkout", number });
+            harnessStore.recordVerdict(res.policy, repo);
+            return res;
+          })()
+        : await checkoutPullRequestInPlace(repo, number);
       if ($repoStore.currentPath !== repo) return;
       await repoStore.refresh(repo);
       if ($repoStore.currentPath !== repo) return;
@@ -781,10 +834,13 @@
       // still showed the selection. The backend applies every query term,
       // so the reload answers exactly what the scheduler keys on.
       await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch);
-      actionNotice = withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy);
+      actionNotice = withVerdict(
+        result.output || `Checked out ${isGitLab ? `merge request !${number}` : `pull request #${number}`} in place.`,
+        result.policy,
+      );
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) {
-        repoStore.setError(failure("check out", `pull request #${number}`, err));
+        repoStore.setError(failure("check out", `${isGitLab ? `merge request !${number}` : `pull request #${number}`}`, err));
       }
     } finally {
       // Clear only this id unconditionally: this component remounts per repo
@@ -855,22 +911,47 @@
     }
   }
 
+  async function triggerGitLabPipeline() {
+    const repo = $repoStore.currentPath;
+    if (!repo || triggering || busyRunAction || gitlabReadOnly) return;
+    const refName = dispatchRef.trim() || $repoStore.currentBranch || "";
+    if (!refName) {
+      actionError = "Enter a branch or tag to run a pipeline against.";
+      return;
+    }
+    triggering = true;
+    actionError = null;
+    actionNotice = null;
+    try {
+      const result = await runGitLabPipelineAction(repo, { kind: "trigger", git_ref: refName });
+      fileVerdict(result, repo);
+      actionNotice = actionMessage(result, `Triggered GitLab pipeline on ${refName}.`);
+      await loadFor(repo);
+    } catch (err: unknown) {
+      actionError = failure("trigger", "the GitLab pipeline", err);
+    } finally {
+      triggering = false;
+    }
+  }
+
   async function rerunRun(run: WorkflowRunInfo) {
     const repo = $repoStore.currentPath;
-    if (!repo || busyRunAction || triggering) return;
+    if (!repo || busyRunAction || triggering || (isGitLab && gitlabReadOnly)) return;
     busyRunAction = `rerun:${run.id}`;
     actionError = null;
     actionNotice = null;
     try {
-      const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
-        repoPath: repo,
-        runId: run.id,
-      });
+      const result = isGitLab
+        ? await runGitLabPipelineAction(repo, { kind: "retry", pipeline_id: run.id })
+        : await invoke<Guarded<string>>("cmd_github_rerun_run", {
+            repoPath: repo,
+            runId: run.id,
+          });
       fileVerdict(result, repo);
       actionNotice = actionMessage(result, `Re-running “${run.title || run.name}”.`);
       await loadFor(repo);
     } catch (err: unknown) {
-      actionError = failure("re-run", "the workflow run", err);
+      actionError = failure("re-run", isGitLab ? "the pipeline" : "the workflow run", err);
     } finally {
       busyRunAction = null;
     }
@@ -878,15 +959,17 @@
 
   async function cancelRun(run: WorkflowRunInfo) {
     const repo = $repoStore.currentPath;
-    if (!repo || busyRunAction || triggering) return;
+    if (!repo || busyRunAction || triggering || (isGitLab && gitlabReadOnly)) return;
     busyRunAction = `cancel:${run.id}`;
     actionError = null;
     actionNotice = null;
     try {
-      const result = await invoke<Guarded<string>>("cmd_github_cancel_run", {
-        repoPath: repo,
-        runId: run.id,
-      });
+      const result = isGitLab
+        ? await runGitLabPipelineAction(repo, { kind: "cancel", pipeline_id: run.id })
+        : await invoke<Guarded<string>>("cmd_github_cancel_run", {
+            repoPath: repo,
+            runId: run.id,
+          });
       fileVerdict(result, repo);
       actionNotice = actionMessage(
         result,
@@ -894,7 +977,7 @@
       );
       await loadFor(repo);
     } catch (err: unknown) {
-      actionError = failure("cancel", "the workflow run", err);
+      actionError = failure("cancel", isGitLab ? "the pipeline" : "the workflow run", err);
     } finally {
       busyRunAction = null;
     }
@@ -976,6 +1059,20 @@
           {ciRunning ? "Running…" : "Run CI locally"}
         </span>
       </button>
+      {#if isBitbucket}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          onclick={() => (bitbucketDrawerOpen = !bitbucketDrawerOpen)}
+          data-testid="open-bitbucket-drawer-btn"
+        >
+          <span class="inline-flex items-center gap-1.5">
+            <GitPullRequest size={13} />
+            {bitbucketDrawerOpen ? "Close Bitbucket Drawer" : "Open Bitbucket Drawer"}
+          </span>
+        </button>
+      {/if}
       <button
         type="button"
         class="gp-btn"
@@ -1000,19 +1097,24 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
-    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
+  {#if isBitbucket && discoveredForge}
+    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="bitbucket-forge-banner">
       <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
+        Detected Bitbucket remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>. Review diffs, approve, and merge PRs in the docked Bitbucket drawer.
       </span>
       <button
         type="button"
-        class="gp-btn"
+        class="gp-btn shrink-0"
         data-size="sm"
-        onclick={() => (forgeModalOpen = true)}
+        data-variant="primary"
+        onclick={() => (bitbucketDrawerOpen = true)}
       >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
+        Open Bitbucket Drawer
       </button>
+    </div>
+  {:else if isGitLab && gitlabSetupNotice}
+    <div class="gp-notice" data-tone="warn" role="status" data-testid="gitlab-setup-notice">
+      <div class="min-w-0 flex-1 text-meta">{gitlabSetupNotice}</div>
     </div>
   {/if}
   <!-- The local pipeline's own result. It used to be a full-width banner at
@@ -1118,7 +1220,25 @@
        with gh missing, signed out or rate limited. -->
   <OutgoingCommitReview />
 
-  {#if (loading && !ctx) || (workflowsLoading && !workflows)}
+  {#if isBitbucket}
+    <div class="gp-card p-4 flex items-center justify-between gap-3 bg-surface">
+      <div class="min-w-0">
+        <div class="text-sm font-medium text-textPrimary">Bitbucket Pull Requests</div>
+        <div class="text-meta text-textMuted mt-0.5">
+          This repository uses Bitbucket ({discoveredForge?.full_path}). Use the docked side drawer to inspect diffstats, review unified diffs, comment, approve, and merge.
+        </div>
+      </div>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-variant="primary"
+        data-size="sm"
+        onclick={() => (bitbucketDrawerOpen = true)}
+      >
+        Open Bitbucket Drawer
+      </button>
+    </div>
+  {:else if (loading && !ctx) || (!isGitLab && workflowsLoading && !workflows)}
     <div class="space-y-4">
       <Skeleton variant="card" count={2} />
       <div class="space-y-2 pt-2">
@@ -1171,7 +1291,7 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">{isGitLab ? "Open merge requests" : "Open pull requests"}</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
@@ -1183,8 +1303,10 @@
                 class="gp-btn flex items-center gap-1"
                 data-size="sm"
                 aria-expanded={creatingPr}
+                disabled={isGitLab && gitlabReadOnly}
+                title={isGitLab && gitlabReadOnly ? "Install and authenticate glab to create merge requests" : undefined}
                 onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              ><Plus size={12} /> {isGitLab ? "New merge request" : "New pull request"}</button>
             </div>
           </div>
           {#if creatingPr && $repoStore.currentPath}
@@ -1193,6 +1315,7 @@
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
               defaultBase={$repoStore.defaultBranch ?? "main"}
+              forge={activeCliForge}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
             />
@@ -1310,27 +1433,29 @@
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={expandedPr === pr.number}
                         title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
-                        aria-label={`${expandedPr === pr.number ? "Hide" : "Show"} details for pull request #${pr.number}`}
+                        aria-label={`${expandedPr === pr.number ? "Hide" : "Show"} details for ${isGitLab ? `merge request !${pr.number}` : `pull request #${pr.number}`}`}
                       >
                         {#if expandedPr === pr.number}<ChevronDown size={14} />{:else}<ChevronRight size={14} />{/if}
                       </button>
-                      <button
-                        type="button"
-                        onclick={() => void openPrWorktree(pr.number)}
-                        disabled={prActionsLocked}
-                        class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
-                        aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
-                      >
-                        <FolderGit2 size={14} />
-                      </button>
+                      {#if !isGitLab}
+                        <button
+                          type="button"
+                          onclick={() => void openPrWorktree(pr.number)}
+                          disabled={prActionsLocked}
+                          class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
+                          title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
+                          aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
+                        >
+                          <FolderGit2 size={14} />
+                        </button>
+                      {/if}
                       <button
                         type="button"
                         onclick={() => void checkoutPr(pr.number)}
-                        disabled={prActionsLocked}
+                        disabled={prActionsLocked || (isGitLab && gitlabReadOnly)}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
-                        aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout pull request #${pr.number} in place`}
+                        title={isGitLab && gitlabReadOnly ? "Install and authenticate glab to check out" : checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
+                        aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout ${isGitLab ? `merge request !${pr.number}` : `pull request #${pr.number}`} in place`}
                       >
                         <GitBranch size={14} />
                       </button>
@@ -1338,8 +1463,8 @@
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title={isGitLab ? "Open on GitLab" : "Open on GitHub"}
+                        aria-label={`Open ${isGitLab ? `MR !${pr.number} on GitLab` : `PR #${pr.number} on GitHub`}`}
                       >
                         <ExternalLink size={14} />
                       </button>
@@ -1350,6 +1475,8 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      forge={activeCliForge}
+                      readOnly={isGitLab && gitlabReadOnly}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
@@ -1584,6 +1711,32 @@
             counts them. The filter case already has its own empty state, with
             an action to clear the filter, so let that one speak alone.
           -->
+          {#if isGitLab}
+            <div class="mb-2 flex items-center gap-1.5">
+              <input
+                type="text"
+                class="gp-field flex-1 text-micro font-mono"
+                data-size="sm"
+                placeholder="Branch or tag (e.g. main)"
+                aria-label="GitLab pipeline ref"
+                bind:value={dispatchRef}
+                disabled={triggering || gitlabReadOnly}
+              />
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                data-variant="primary"
+                disabled={triggering || busyRunAction !== null || gitlabReadOnly}
+                title={gitlabReadOnly ? "Install and authenticate glab to trigger pipelines" : "Run GitLab CI pipeline"}
+                onclick={() => void triggerGitLabPipeline()}
+                data-testid="gitlab-trigger-pipeline-btn"
+              >
+                <Play size={11} />
+                <span>{triggering ? "Starting…" : "Run pipeline"}</span>
+              </button>
+            </div>
+          {/if}
           {#if visibleRuns.length > 0}
             <div class="mb-2 min-w-0">
               <DeliveryTimeline
@@ -1638,9 +1791,9 @@
                       <button
                         type="button"
                         onclick={() => void cancelRun(run)}
-                        disabled={busyRunAction !== null || triggering}
+                        disabled={busyRunAction !== null || triggering || (isGitLab && gitlabReadOnly)}
                         class="gp-icon-btn" data-tone="danger"
-                        title={busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
+                        title={isGitLab && gitlabReadOnly ? "Install and authenticate glab to cancel pipelines" : busyRunAction === `cancel:${run.id}` ? "Canceling…" : "Cancel run"}
                         aria-label={busyRunAction === `cancel:${run.id}` ? `Canceling run ${run.title || run.name}` : `Cancel run ${run.title || run.name}`}
                       >
                         <Square size={13} />
@@ -1649,9 +1802,9 @@
                       <button
                         type="button"
                         onclick={() => void rerunRun(run)}
-                        disabled={busyRunAction !== null || triggering}
+                        disabled={busyRunAction !== null || triggering || (isGitLab && gitlabReadOnly)}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
+                        title={isGitLab && gitlabReadOnly ? "Install and authenticate glab to retry pipelines" : busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
                         aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
                       >
                         <RotateCcw size={13} />
@@ -1786,6 +1939,17 @@
         isOpen: forgeModalOpen,
         initialTab: "forge",
         onClose: () => (forgeModalOpen = false),
+      }}
+    />
+  {/if}
+  {#if bitbucketDrawerMounted}
+    <LazyMount
+      load={loadBitbucketDrawer}
+      name="Bitbucket Workbench"
+      props={{
+        isOpen: bitbucketDrawerOpen,
+        repo: isBitbucket ? discoveredForge : null,
+        onClose: () => (bitbucketDrawerOpen = false),
       }}
     />
   {/if}

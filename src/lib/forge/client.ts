@@ -1,5 +1,6 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, PullRequestDetail, PullRequestDiff } from "../github/types";
+import type { Guarded } from "../stores/harnessStore";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -17,6 +18,52 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+/** Mirrors Rust `GitLabContext` (`#[serde(flatten)]` over `GitHubContext`). */
+export interface GitLabContext extends GitHubContext {
+  cli_authenticated: boolean;
+  read_only_fallback: boolean;
+  setup_notice: string | null;
+}
+
+/** Mirrors Rust `GitLabPrAction` (`#[serde(tag = "kind", rename_all = "snake_case")]`). */
+export type GitLabPrAction =
+  | { kind: "create"; title: string; body: string; base: string; draft: boolean }
+  | { kind: "approve"; number: number }
+  | { kind: "comment"; number: number; body: string }
+  | { kind: "merge"; number: number; squash: boolean; delete_branch: boolean; sha?: string | null }
+  | { kind: "checkout"; number: number };
+
+/** Mirrors Rust `GitLabPipelineAction` (`#[serde(tag = "kind", rename_all = "snake_case")]`). */
+export type GitLabPipelineAction =
+  | { kind: "trigger"; git_ref: string }
+  | { kind: "retry"; pipeline_id: number }
+  | { kind: "cancel"; pipeline_id: number };
+
+/** Mirrors Rust `BitbucketDiffStatEntry`. */
+export interface BitbucketDiffStatEntry {
+  path: string;
+  status: string;
+  lines_added: number;
+  lines_removed: number;
+}
+
+/** Mirrors Rust `BitbucketApprovalReceipt`. */
+export interface BitbucketApprovalReceipt {
+  approved: boolean;
+  user: string;
+  role: string;
+  state: string;
+}
+
+/** Mirrors Rust `BitbucketMergeReceipt`. */
+export interface BitbucketMergeReceipt {
+  id: number;
+  state: string;
+  title: string;
+  merge_commit_hash: string;
+  url: string | null;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -78,6 +125,71 @@ export function postForgeNote(
     repo,
     prNumber,
     body,
+  });
+}
+
+export function loadGitLabContext(repoPath: string): Promise<GitLabContext> {
+  return invoke<GitLabContext>("cmd_gitlab_context", { repoPath });
+}
+
+export function viewGitLabMr(repoPath: string, number: number): Promise<PullRequestDetail> {
+  return invoke<PullRequestDetail>("cmd_gitlab_mr_view", { repoPath, number });
+}
+
+export function fetchGitLabMrDiff(repoPath: string, number: number): Promise<PullRequestDiff> {
+  return invoke<PullRequestDiff>("cmd_gitlab_mr_diff", { repoPath, number });
+}
+
+export function runGitLabPrAction(
+  repoPath: string,
+  action: GitLabPrAction,
+): Promise<Guarded<string>> {
+  return invoke<Guarded<string>>("cmd_gitlab_pr_action", { repoPath, action });
+}
+
+export function runGitLabPipelineAction(
+  repoPath: string,
+  action: GitLabPipelineAction,
+): Promise<Guarded<string>> {
+  return invoke<Guarded<string>>("cmd_gitlab_pipeline_action", { repoPath, action });
+}
+
+export function fetchBitbucketPrDiffstat(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<BitbucketDiffStatEntry[]> {
+  return invoke<BitbucketDiffStatEntry[]>("cmd_bitbucket_pr_diffstat", { repo, prNumber });
+}
+
+export function fetchBitbucketPrDiff(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<PullRequestDiff> {
+  return invoke<PullRequestDiff>("cmd_bitbucket_pr_diff", { repo, prNumber });
+}
+
+export function approveBitbucketPr(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<BitbucketApprovalReceipt> {
+  return invoke<BitbucketApprovalReceipt>("cmd_bitbucket_pr_approve", { repo, prNumber });
+}
+
+export function mergeBitbucketPr(
+  repo: ForgeRepoRef,
+  prNumber: number,
+  options: {
+    mergeStrategy?: "merge_commit" | "squash" | "fast_forward" | null;
+    closeSourceBranch?: boolean;
+    message?: string | null;
+  } = {},
+): Promise<BitbucketMergeReceipt> {
+  return invoke<BitbucketMergeReceipt>("cmd_bitbucket_pr_merge", {
+    repo,
+    prNumber,
+    mergeStrategy: options.mergeStrategy ?? null,
+    closeSourceBranch: options.closeSourceBranch ?? false,
+    message: options.message ?? null,
   });
 }
 

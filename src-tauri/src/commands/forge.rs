@@ -296,6 +296,85 @@ pub async fn cmd_github_cancel_run(
     .await
 }
 
+/// Loads GitLab context via `glab` CLI when installed and authenticated, or
+/// falls back to read-only REST v4 listings with an actionable setup notice.
+#[tauri::command(async)]
+pub async fn cmd_gitlab_context(
+    repo_path: String,
+) -> crate::github::forge::glab_cli::GitLabContext {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::forge::glab_cli::load_gitlab_context(
+            &repo_path,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(crate::github::forge::glab_cli::GitLabContext::unavailable)
+}
+
+/// One GitLab merge request in detail (`glab mr view`). Read-only.
+#[tauri::command(async)]
+pub async fn cmd_gitlab_mr_view(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestDetail, IpcError> {
+    off_thread(move || crate::github::forge::glab_cli::view_gitlab_mr(&repo_path, number)).await
+}
+
+/// Unified diff for one GitLab merge request (`glab mr diff`). Read-only.
+#[tauri::command(async)]
+pub async fn cmd_gitlab_mr_diff(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || crate::github::forge::glab_cli::fetch_gitlab_mr_diff(&repo_path, number))
+        .await
+}
+
+/// Runs a mutating `glab mr` action (create, approve, comment, merge, checkout).
+/// The argv is built once, judged by the command gate, and executed verbatim.
+#[tauri::command(async)]
+pub async fn cmd_gitlab_pr_action(
+    repo_path: String,
+    action: crate::github::forge::glab_cli::GitLabPrAction,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let remote = crate::github::forge::glab_cli::discover_gitlab_remote(&repo_path)?;
+        let head = match action {
+            crate::github::forge::glab_cli::GitLabPrAction::Create { .. } => {
+                GitReader::current_branch(&repo_path)?
+            }
+            _ => None,
+        };
+        let argv =
+            crate::github::forge::glab_cli::glab_pr_action_argv(&remote, &action, head.as_deref())?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::forge::glab_cli::run_glab_pr_action(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Runs a mutating `glab ci` pipeline action (trigger, retry, cancel).
+/// The argv is built once, judged by the command gate, and executed verbatim.
+#[tauri::command(async)]
+pub async fn cmd_gitlab_pipeline_action(
+    repo_path: String,
+    action: crate::github::forge::glab_cli::GitLabPipelineAction,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let remote = crate::github::forge::glab_cli::discover_gitlab_remote(&repo_path)?;
+        let argv = crate::github::forge::glab_cli::glab_pipeline_action_argv(&remote, &action)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::forge::glab_cli::run_glab_pipeline_action(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// What the working tree says about this repository's Firebase setup.
 ///
 /// Reads `.firebaserc` and `firebase.json` plus a bounded `firebase --version`
@@ -493,4 +572,56 @@ pub async fn cmd_ci_local(
         Ok::<_, CommandError>(report)
     })
     .await
+}
+
+#[cfg(test)]
+mod gitlab_gate_tests {
+    use super::*;
+    use crate::github::forge::glab_cli::{
+        glab_pipeline_action_argv, glab_pr_action_argv, GitLabPipelineAction, GitLabPrAction,
+    };
+    use crate::github::forge::{ForgeKind, ForgeRepoRef};
+
+    #[test]
+    fn glab_mr_and_pipeline_actions_pass_exact_argv_to_command_gate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_path = dir.path().to_str().expect("utf8 path");
+        let remote = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".into(),
+            owner: "acme/platform".into(),
+            name: "core".into(),
+            full_path: "acme/platform/core".into(),
+        };
+
+        let mr_argv = glab_pr_action_argv(&remote, &GitLabPrAction::Approve { number: 12 }, None)
+            .expect("mr argv");
+        let mr_refs: Vec<&str> = mr_argv.iter().map(String::as_str).collect();
+        // Calling `guard` on the exact argv proves the gate evaluates the glab command.
+        let mr_target = match guard(repo_path, &mr_refs) {
+            Ok(verdict) => verdict.target,
+            Err(err) => err,
+        };
+        assert!(
+            mr_target.contains("glab mr approve 12 -R gitlab.com/acme/platform/core"),
+            "gate output should record exact glab mr approve target, got: {mr_target}"
+        );
+
+        let ci_argv = glab_pipeline_action_argv(
+            &remote,
+            &GitLabPipelineAction::Trigger {
+                git_ref: "main".into(),
+            },
+        )
+        .expect("ci argv");
+        let ci_refs: Vec<&str> = ci_argv.iter().map(String::as_str).collect();
+        let ci_target = match guard(repo_path, &ci_refs) {
+            Ok(verdict) => verdict.target,
+            Err(err) => err,
+        };
+        assert!(
+            ci_target.contains("glab ci run --branch main -R gitlab.com/acme/platform/core"),
+            "gate output should record exact glab ci run target, got: {ci_target}"
+        );
+    }
 }

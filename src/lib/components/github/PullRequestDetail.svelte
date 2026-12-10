@@ -14,7 +14,14 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
-  import { verdictLabel } from "../../stores/harnessStore";
+  import { harnessStore, verdictLabel } from "../../stores/harnessStore";
+  import { askConfirm } from "../../stores/modalStore";
+  import {
+    fetchGitLabMrDiff,
+    runGitLabPrAction,
+    viewGitLabMr,
+    type GitLabPrAction,
+  } from "../../forge/client";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
@@ -44,6 +51,8 @@
     repoPath,
     number,
     slug,
+    forge = "git_hub",
+    readOnly = false,
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +62,8 @@
     repoPath: string;
     number: number;
     slug: string;
+    forge?: "git_hub" | "git_lab";
+    readOnly?: boolean;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -70,10 +81,14 @@
     onBusyChange?: (busy: boolean) => void;
   } = $props();
 
+  const isGitLab = $derived(forge === "git_lab");
+  const prefix = $derived(isGitLab ? "!" : "#");
+
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
   let actionError = $state<string | null>(null);
   let busy = $state(false);
+  const writeDisabled = $derived(busy || locked || readOnly);
   let reviewBody = $state("");
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
@@ -96,10 +111,12 @@
     inflight = guard;
     loadError = null;
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next = isGitLab
+        ? await viewGitLabMr(repoPath, number)
+        : await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) detail = next;
     } catch (error) {
-      if (guard.isLive()) loadError = failure("load", `#${number}`, error);
+      if (guard.isLive()) loadError = failure("load", `${prefix}${number}`, error);
     }
   }
 
@@ -132,22 +149,56 @@
     }
   }
 
-  async function checkoutInPlace() {
-    if (busy || locked) return;
+  async function runGitLab(action: GitLabPrAction, confirmTitle: string, confirmMessage: string, confirmLabel: string, destructive: boolean, done: string) {
+    if (writeDisabled) return;
+    const confirmed = await askConfirm({
+      title: confirmTitle,
+      message: confirmMessage,
+      confirmLabel,
+      destructive,
+    });
+    if (!confirmed) return;
     busy = true;
     actionError = null;
     try {
-      const result = await checkoutPullRequestInPlace(repoPath, number);
-      onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      const result = await runGitLabPrAction(repoPath, action);
+      harnessStore.recordVerdict(result.policy, repoPath);
+      harnessStore.recordAction({ repoPath, kind: `mr-${action.kind}`, label: `mr ${action.kind} !${number}`, ok: true });
+      reviewBody = "";
+      onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
+      await load();
     } catch (error) {
-      actionError = failure("check out", `#${number}`, error);
+      harnessStore.recordAction({ repoPath, kind: `mr-${action.kind}`, label: `mr ${action.kind} !${number}`, ok: false });
+      actionError = action.kind === "merge"
+        ? failure("merge", `!${number}`, error)
+        : failure("submit", "the review", error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function checkoutInPlace() {
+    if (writeDisabled) return;
+    busy = true;
+    actionError = null;
+    try {
+      if (isGitLab) {
+        const result = await runGitLabPrAction(repoPath, { kind: "checkout", number });
+        harnessStore.recordVerdict(result.policy, repoPath);
+        onCheckedOut(withVerdict(result.output || `Checked out merge request !${number} in place.`, result.policy));
+      } else {
+        const result = await checkoutPullRequestInPlace(repoPath, number);
+        onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      }
+    } catch (error) {
+      actionError = failure("check out", `${prefix}${number}`, error);
     } finally {
       busy = false;
     }
   }
 
   async function openInWorktree() {
-    if (busy || locked) return;
+    if (busy || locked || isGitLab) return;
     busy = true;
     actionError = null;
     try {
@@ -161,11 +212,50 @@
   }
 
   function review(verdict: PrReviewVerdict) {
+    if (isGitLab) {
+      if (verdict === "approve") {
+        void runGitLab(
+          { kind: "approve", number },
+          "Approve Merge Request",
+          `Approve !${number}${detail ? ` ${detail.title}` : ""} on GitLab (${slug}) via glab?`,
+          "Approve",
+          false,
+          `Approved !${number}.`,
+        );
+      } else {
+        void runGitLab(
+          { kind: "comment", number, body: reviewBody },
+          "Post Merge Request Note",
+          `Post a note on !${number}${detail ? ` ${detail.title}` : ""} on GitLab (${slug}) via glab?\n\n${reviewBody.trim()}`,
+          "Post Note",
+          false,
+          `Commented on !${number}.`,
+        );
+      }
+      return;
+    }
     void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.");
   }
 
   function merge() {
     if (!detail) return;
+    if (isGitLab) {
+      void runGitLab(
+        {
+          kind: "merge",
+          number,
+          squash: mergeMethod === "squash",
+          delete_branch: deleteBranch,
+          sha: detail.head_oid || null,
+        },
+        "Merge Merge Request",
+        `Merge !${number} ${detail.title} (${detail.head_ref} → ${detail.base_ref}) on GitLab (${slug}) via glab? This cannot be undone from here.`,
+        "Merge",
+        true,
+        `Merged !${number}.`,
+      );
+      return;
+    }
     void run(
       { kind: "merge", number, method: mergeMethod, delete_branch: deleteBranch, head_oid: detail.head_oid },
       `Merged #${number}.`,
@@ -223,13 +313,15 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = isGitLab
+        ? await fetchGitLabMrDiff(repoPath, number)
+        : await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (guard.isLive()) diffError = failure("load", `${prefix}${number} files`, error);
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
@@ -384,18 +476,21 @@
     {/if}
 
     <div class="flex flex-wrap gap-1.5">
+      {#if !isGitLab}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={busy || locked}
+          onclick={() => void openInWorktree()}
+        >Open in new worktree</button>
+      {/if}
       <button
         type="button"
         class="gp-btn"
         data-size="sm"
-        disabled={busy || locked}
-        onclick={() => void openInWorktree()}
-      >Open in new worktree</button>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        disabled={busy || locked}
+        disabled={writeDisabled}
+        title={readOnly ? "Install and authenticate glab to check out merge requests" : undefined}
         onclick={() => void checkoutInPlace()}
       >Checkout in place</button>
     </div>
@@ -404,28 +499,30 @@
       <div class="space-y-1.5">
         <textarea
           class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
+          placeholder={isGitLab ? "Merge request note (required to comment)" : "Review comment (required to comment or request changes)"}
+          aria-label={`Review comment for ${prefix}${number}`}
           bind:value={reviewBody}
-          disabled={busy || locked}
+          disabled={writeDisabled}
         ></textarea>
         <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={writeDisabled} onclick={() => review("approve")}>Approve…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={writeDisabled || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
+          {#if !isGitLab}
+            <button type="button" class="gp-btn" data-size="sm" disabled={writeDisabled || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          {/if}
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2 pt-3">
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
           Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
+          <select class="gp-select" bind:value={mergeMethod} disabled={writeDisabled} aria-label={`Merge method for ${prefix}${number}`}>
             <option value="squash">squash</option>
             <option value="merge">merge commit</option>
-            <option value="rebase">rebase</option>
+            {#if !isGitLab}<option value="rebase">rebase</option>{/if}
           </select>
         </label>
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
+          <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={writeDisabled} onchange={(next) => (deleteBranch = next)} />
           delete branch
         </label>
         <button
@@ -433,8 +530,8 @@
           class="gp-btn"
           data-variant="danger"
           data-size="sm"
-          disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
+          disabled={writeDisabled || detail.is_draft}
+          title={readOnly ? "Install and authenticate glab to merge" : detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
           onclick={merge}
         >Merge…</button>
       </div>

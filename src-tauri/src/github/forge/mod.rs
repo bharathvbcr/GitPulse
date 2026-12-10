@@ -6,6 +6,7 @@
 
 pub mod bitbucket;
 pub mod gitlab;
+pub mod glab_cli;
 pub mod keychain;
 pub mod trackers;
 
@@ -612,9 +613,13 @@ pub(crate) fn forge_http_request(
 ) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let mut req = client.request(method, url);
+    let has_accept = headers
+        .iter()
+        .any(|&(name, _, _)| name.eq_ignore_ascii_case("accept"));
+    if !has_accept {
+        req = req.header(header::ACCEPT, "application/json");
+    }
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;

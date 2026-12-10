@@ -414,8 +414,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 482 with the nine GitLab CLI (context, mr_view, mr_diff, pr_action,
+    // pipeline_action) and Bitbucket drawer (pr_diffstat, pr_diff, pr_approve,
+    // pr_merge) commands.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(482);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

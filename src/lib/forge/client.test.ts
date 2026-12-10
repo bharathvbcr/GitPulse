@@ -6,15 +6,24 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  approveBitbucketPr,
   buildWorkbenchTaskFromImport,
   discoverForgeRemote,
+  fetchBitbucketPrDiff,
+  fetchBitbucketPrDiffstat,
+  fetchGitLabMrDiff,
   forgeKindLabel,
   forgePrNoun,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
+  loadGitLabContext,
+  mergeBitbucketPr,
   postForgeNote,
+  runGitLabPipelineAction,
+  runGitLabPrAction,
+  viewGitLabMr,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -113,5 +122,72 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
+  });
+
+  it("invokes GitLab CLI and Bitbucket drawer commands with exact Rust arg names", async () => {
+    const bbRepo: ForgeRepoRef = {
+      kind: "bitbucket",
+      host: "bitbucket.org",
+      owner: "acme",
+      name: "web",
+      full_path: "acme/web",
+    };
+
+    invokeMock.mockResolvedValueOnce({ available: true, cli_authenticated: true, read_only_fallback: false, setup_notice: null });
+    await loadGitLabContext("/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_gitlab_context", { repoPath: "/repo" });
+
+    invokeMock.mockResolvedValueOnce({ number: 12, title: "MR" });
+    await viewGitLabMr("/repo", 12);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_gitlab_mr_view", { repoPath: "/repo", number: 12 });
+
+    invokeMock.mockResolvedValueOnce({ number: 12, patch: "", truncated: false, total_bytes: 0 });
+    await fetchGitLabMrDiff("/repo", 12);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_gitlab_mr_diff", { repoPath: "/repo", number: 12 });
+
+    invokeMock.mockResolvedValueOnce({ policy: null, output: "approved" });
+    await runGitLabPrAction("/repo", { kind: "approve", number: 12 });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_gitlab_pr_action", {
+      repoPath: "/repo",
+      action: { kind: "approve", number: 12 },
+    });
+
+    invokeMock.mockResolvedValueOnce({ policy: null, output: "triggered" });
+    await runGitLabPipelineAction("/repo", { kind: "trigger", git_ref: "main" });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_gitlab_pipeline_action", {
+      repoPath: "/repo",
+      action: { kind: "trigger", git_ref: "main" },
+    });
+
+    invokeMock.mockResolvedValueOnce([]);
+    await fetchBitbucketPrDiffstat(bbRepo, 7);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_bitbucket_pr_diffstat", {
+      repo: bbRepo,
+      prNumber: 7,
+    });
+
+    invokeMock.mockResolvedValueOnce({ number: 7, patch: "", truncated: false, total_bytes: 0 });
+    await fetchBitbucketPrDiff(bbRepo, 7);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_bitbucket_pr_diff", {
+      repo: bbRepo,
+      prNumber: 7,
+    });
+
+    invokeMock.mockResolvedValueOnce({ approved: true, user: "ada", role: "PARTICIPANT", state: "approved" });
+    await approveBitbucketPr(bbRepo, 7);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_bitbucket_pr_approve", {
+      repo: bbRepo,
+      prNumber: 7,
+    });
+
+    invokeMock.mockResolvedValueOnce({ id: 7, state: "MERGED", title: "PR", merge_commit_hash: "abc", url: null });
+    await mergeBitbucketPr(bbRepo, 7, { mergeStrategy: "squash", closeSourceBranch: true, message: "Ship" });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_bitbucket_pr_merge", {
+      repo: bbRepo,
+      prNumber: 7,
+      mergeStrategy: "squash",
+      closeSourceBranch: true,
+      message: "Ship",
+    });
   });
 });

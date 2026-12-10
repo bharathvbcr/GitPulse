@@ -25,6 +25,25 @@ pub struct BitbucketDiffStatEntry {
     pub lines_removed: u64,
 }
 
+/// Receipt returned by Bitbucket's `POST /pullrequests/{id}/approve` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitbucketApprovalReceipt {
+    pub approved: bool,
+    pub user: String,
+    pub role: String,
+    pub state: String,
+}
+
+/// Receipt returned by Bitbucket's `POST /pullrequests/{id}/merge` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BitbucketMergeReceipt {
+    pub id: u64,
+    pub state: String,
+    pub title: String,
+    pub merge_commit_hash: String,
+    pub url: Option<String>,
+}
+
 /// Bitbucket 2.0 REST [`ForgeProvider`] implementation.
 #[derive(Debug, Default, Clone)]
 pub struct BitbucketProvider;
@@ -85,8 +104,131 @@ impl BitbucketProvider {
         repo: &ForgeRepoRef,
         pr_id: u64,
     ) -> Result<Vec<BitbucketDiffStatEntry>, CommandError> {
+        if pr_id == 0 {
+            return Err(CommandError::from("Invalid Bitbucket pull request number"));
+        }
         let body = self.get_json(repo, &format!("pullrequests/{pr_id}/diffstat?pagelen=100"))?;
         parse_bitbucket_diffstat(&body)
+    }
+
+    /// Fetches the unified diff patch for a Bitbucket pull request (`GET /pullrequests/{id}/diff`).
+    pub fn fetch_pr_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_id: u64,
+    ) -> Result<crate::github::PullRequestDiff, CommandError> {
+        if pr_id == 0 {
+            return Err(CommandError::from("Invalid Bitbucket pull request number"));
+        }
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_id}/diff"))?;
+        let auth = Self::auth_header_value(&repo.host);
+        let mut headers = vec![("Accept", "text/plain", false)];
+        if let Some(ref value) = auth {
+            headers.push(("Authorization", value.as_str(), true));
+        }
+        let resp = forge_http_request(Method::GET, url, &headers, None)?;
+        if resp.status == 401 || resp.status == 403 {
+            return Err(CommandError::from(format!(
+                "Bitbucket authentication required for {} (HTTP {}). Store a token in Keychain or set BITBUCKET_TOKEN.",
+                repo.slug(),
+                resp.status
+            )));
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket diff request failed with HTTP {} for {}",
+                resp.status,
+                repo.slug()
+            )));
+        }
+        let raw = String::from_utf8_lossy(&resp.body);
+        Ok(crate::github::parse_pr_diff(pr_id, &raw))
+    }
+
+    /// Approves a Bitbucket pull request (`POST /pullrequests/{id}/approve`).
+    pub fn approve_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_id: u64,
+    ) -> Result<BitbucketApprovalReceipt, CommandError> {
+        if pr_id == 0 {
+            return Err(CommandError::from("Invalid Bitbucket pull request number"));
+        }
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Approving a Bitbucket pull request requires a token in Keychain or BITBUCKET_TOKEN",
+            )
+        })?;
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_id}/approve"))?;
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, None)?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket PR approval failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_bitbucket_approval(&resp.body)
+    }
+
+    /// Merges a Bitbucket pull request (`POST /pullrequests/{id}/merge`).
+    pub fn merge_pr(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_id: u64,
+        merge_strategy: Option<&str>,
+        close_source_branch: bool,
+        message: Option<&str>,
+    ) -> Result<BitbucketMergeReceipt, CommandError> {
+        if pr_id == 0 {
+            return Err(CommandError::from("Invalid Bitbucket pull request number"));
+        }
+        let strategy = match merge_strategy.map(str::trim).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(s @ ("merge_commit" | "squash" | "fast_forward")) => Some(s),
+            Some(other) => {
+                return Err(CommandError::from(format!(
+                    "Unsupported Bitbucket merge strategy '{other}'"
+                )));
+            }
+        };
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Merging a Bitbucket pull request requires a token in Keychain or BITBUCKET_TOKEN",
+            )
+        })?;
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{pr_id}/merge"))?;
+        let mut payload = serde_json::Map::new();
+        payload.insert(
+            "type".to_string(),
+            serde_json::Value::String("pullrequest".to_string()),
+        );
+        payload.insert(
+            "close_source_branch".to_string(),
+            serde_json::Value::Bool(close_source_branch),
+        );
+        if let Some(s) = strategy {
+            payload.insert(
+                "merge_strategy".to_string(),
+                serde_json::Value::String(s.to_string()),
+            );
+        }
+        if let Some(msg) = message.map(str::trim).filter(|m| !m.is_empty()) {
+            payload.insert(
+                "message".to_string(),
+                serde_json::Value::String(msg.to_string()),
+            );
+        }
+        let body_val = serde_json::Value::Object(payload);
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, Some(&body_val))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket PR merge failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_bitbucket_merge(&resp.body)
     }
 }
 
@@ -297,6 +439,37 @@ struct BbCommentRaw {
     links: Option<BbLinks>,
 }
 
+#[derive(Debug, Deserialize)]
+struct BbApprovalRaw {
+    #[serde(default)]
+    approved: bool,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    user: Option<BbAuthor>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BbMergeCommit {
+    #[serde(default)]
+    hash: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct BbMergeRaw {
+    id: u64,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    merge_commit: Option<BbMergeCommit>,
+    #[serde(default)]
+    links: Option<BbLinks>,
+}
+
 pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
     let page: BbPage<BbPrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR JSON: {e}")))?;
@@ -466,6 +639,39 @@ pub fn parse_bitbucket_comment(bytes: &[u8]) -> Result<ForgeNoteReceipt, Command
     })
 }
 
+pub fn parse_bitbucket_approval(bytes: &[u8]) -> Result<BitbucketApprovalReceipt, CommandError> {
+    let raw: BbApprovalRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket approval JSON: {e}")))?;
+    let user = raw
+        .user
+        .map(|u| {
+            if !u.nickname.is_empty() {
+                u.nickname
+            } else {
+                u.display_name
+            }
+        })
+        .unwrap_or_default();
+    Ok(BitbucketApprovalReceipt {
+        approved: raw.approved,
+        user,
+        role: raw.role,
+        state: raw.state,
+    })
+}
+
+pub fn parse_bitbucket_merge(bytes: &[u8]) -> Result<BitbucketMergeReceipt, CommandError> {
+    let raw: BbMergeRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket merge JSON: {e}")))?;
+    Ok(BitbucketMergeReceipt {
+        id: raw.id,
+        state: raw.state.to_ascii_uppercase(),
+        title: raw.title,
+        merge_commit_hash: raw.merge_commit.map(|c| c.hash).unwrap_or_default(),
+        url: raw.links.and_then(|l| l.html).map(|h| h.href),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +719,48 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn parses_bitbucket_approve_and_merge_responses() {
+        let approval = parse_bitbucket_approval(
+            br#"{"approved":true,"role":"PARTICIPANT","state":"approved","user":{"nickname":"ada","display_name":"Ada Lovelace"}}"#,
+        )
+        .unwrap();
+        assert!(approval.approved);
+        assert_eq!(approval.user, "ada");
+        assert_eq!(approval.role, "PARTICIPANT");
+        assert_eq!(approval.state, "approved");
+
+        let merged = parse_bitbucket_merge(
+            br#"{"id":12,"state":"MERGED","title":"Add Bitbucket drawer","merge_commit":{"hash":"deadbeef1234"},"links":{"html":{"href":"https://bitbucket.org/acme/app/pull-requests/12"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(merged.id, 12);
+        assert_eq!(merged.state, "MERGED");
+        assert_eq!(merged.title, "Add Bitbucket drawer");
+        assert_eq!(merged.merge_commit_hash, "deadbeef1234");
+        assert_eq!(
+            merged.url.as_deref(),
+            Some("https://bitbucket.org/acme/app/pull-requests/12")
+        );
+    }
+
+    #[test]
+    fn bitbucket_merge_rejects_invalid_strategy_and_zero_pr_id() {
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::Bitbucket,
+            host: "bitbucket.org".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+        let provider = BitbucketProvider::new();
+        assert!(provider.fetch_pr_diffstat(&repo, 0).is_err());
+        assert!(provider.fetch_pr_diff(&repo, 0).is_err());
+        assert!(provider.approve_pr(&repo, 0).is_err());
+        assert!(provider
+            .merge_pr(&repo, 12, Some("invalid_strategy"), false, None)
+            .is_err());
     }
 }

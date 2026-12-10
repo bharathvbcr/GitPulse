@@ -593,6 +593,84 @@ pub async fn cmd_forge_post_note(
     .await
 }
 
+/// Fetch per-file diffstat for a Bitbucket pull request via REST 2.0.
+#[tauri::command(async)]
+pub async fn cmd_bitbucket_pr_diffstat(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<Vec<crate::github::forge::bitbucket::BitbucketDiffStatEntry>, IpcError> {
+    off_thread(move || {
+        if repo.kind != crate::github::forge::ForgeKind::Bitbucket {
+            return Err(CommandError::plain(
+                "Bitbucket diffstat requires a Bitbucket repository.",
+            ));
+        }
+        crate::github::forge::bitbucket::BitbucketProvider::new()
+            .fetch_pr_diffstat(&repo, pr_number)
+    })
+    .await
+}
+
+/// Fetch unified diff for a Bitbucket pull request via REST 2.0.
+#[tauri::command(async)]
+pub async fn cmd_bitbucket_pr_diff(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || {
+        if repo.kind != crate::github::forge::ForgeKind::Bitbucket {
+            return Err(CommandError::plain(
+                "Bitbucket diff requires a Bitbucket repository.",
+            ));
+        }
+        crate::github::forge::bitbucket::BitbucketProvider::new().fetch_pr_diff(&repo, pr_number)
+    })
+    .await
+}
+
+/// Approve a Bitbucket pull request via REST 2.0.
+#[tauri::command(async)]
+pub async fn cmd_bitbucket_pr_approve(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<crate::github::forge::bitbucket::BitbucketApprovalReceipt, IpcError> {
+    off_thread(move || {
+        if repo.kind != crate::github::forge::ForgeKind::Bitbucket {
+            return Err(CommandError::plain(
+                "Bitbucket approval requires a Bitbucket repository.",
+            ));
+        }
+        crate::github::forge::bitbucket::BitbucketProvider::new().approve_pr(&repo, pr_number)
+    })
+    .await
+}
+
+/// Merge a Bitbucket pull request via REST 2.0.
+#[tauri::command(async)]
+pub async fn cmd_bitbucket_pr_merge(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    merge_strategy: Option<String>,
+    close_source_branch: bool,
+    message: Option<String>,
+) -> Result<crate::github::forge::bitbucket::BitbucketMergeReceipt, IpcError> {
+    off_thread(move || {
+        if repo.kind != crate::github::forge::ForgeKind::Bitbucket {
+            return Err(CommandError::plain(
+                "Bitbucket merge requires a Bitbucket repository.",
+            ));
+        }
+        crate::github::forge::bitbucket::BitbucketProvider::new().merge_pr(
+            &repo,
+            pr_number,
+            merge_strategy.as_deref(),
+            close_source_branch,
+            message.as_deref(),
+        )
+    })
+    .await
+}
+
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(
