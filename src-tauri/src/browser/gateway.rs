@@ -113,6 +113,16 @@ pub fn unregister_all_global() {
     }
 }
 
+/// Returns `true` if `session_id` is currently registered with the global gateway.
+pub fn has_session_global(session_id: &str) -> bool {
+    matches!(GLOBAL_GATEWAY.get(), Some(Ok(gw)) if gw.has_session(session_id))
+}
+
+/// Returns `true` if `raw_url` points at the global gateway's origin.
+pub fn is_gateway_url_global(raw_url: &str) -> bool {
+    matches!(GLOBAL_GATEWAY.get(), Some(Ok(gw)) if gw.is_gateway_url(raw_url))
+}
+
 impl Drop for Gateway {
     fn drop(&mut self) {
         self.shutdown.notify_waiters();
@@ -233,11 +243,26 @@ impl Gateway {
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(existing) = table.by_id.get_mut(session_id) {
-                existing.upstream_origin = upstream_origin.clone();
-                if sink.is_some() {
-                    existing.sink = sink;
+                let origin_changed = existing.upstream_origin != upstream_origin;
+                if origin_changed {
+                    let old_token = existing.token.clone();
+                    let fresh_token = generate_session_token()?;
+                    existing.token = fresh_token.clone();
+                    existing.upstream_origin = upstream_origin.clone();
+                    if sink.is_some() {
+                        existing.sink = sink;
+                    }
+                    table.by_token.remove(&old_token);
+                    table
+                        .by_token
+                        .insert(fresh_token.clone(), session_id.to_owned());
+                    fresh_token
+                } else {
+                    if sink.is_some() {
+                        existing.sink = sink;
+                    }
+                    existing.token.clone()
                 }
-                existing.token.clone()
             } else {
                 let token = generate_session_token()?;
                 table.by_token.insert(token.clone(), session_id.to_owned());
@@ -278,6 +303,22 @@ impl Gateway {
         table.by_token.clear();
     }
 
+    /// Returns `true` if `session_id` has an active registration in this gateway.
+    pub fn has_session(&self, session_id: &str) -> bool {
+        let table = self
+            .sessions
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        table.by_id.contains_key(session_id)
+    }
+
+    /// Returns `true` if `raw_url` targets this gateway's `127.0.0.1:<port>` origin.
+    pub fn is_gateway_url(&self, raw_url: &str) -> bool {
+        Url::parse(raw_url)
+            .ok()
+            .is_some_and(|parsed| is_gateway_origin(&parsed, self.addr.port()))
+    }
+
     /// Translates an internal gateway URL back to the user-visible loopback
     /// URL. Non-gateway URLs are returned unchanged.
     pub fn to_display_url(&self, session_id: Option<&str>, raw_url: &str) -> String {
@@ -310,29 +351,36 @@ impl Gateway {
     }
 }
 
+fn push_loopback_host_sources(http_sources: &mut String, ws_sources: &mut String, host: &str) {
+    use std::fmt::Write as _;
+    for (buf, schemes) in [
+        (http_sources, ["http", "https"]),
+        (ws_sources, ["ws", "wss"]),
+    ] {
+        for scheme in schemes {
+            if !buf.is_empty() {
+                buf.push(' ');
+            }
+            let _ = write!(buf, "{scheme}://{host}:* {scheme}://{host}");
+        }
+    }
+}
+
 /// Builds the strict loopback-only `Content-Security-Policy` header injected on
 /// every proxied response.
 pub fn build_loopback_csp(upstream_host: Option<&str>, report_uri: Option<&str>) -> String {
-    let mut http_sources = String::from(
-        "http://localhost:* https://localhost:* http://localhost https://localhost \
-         http://127.0.0.1:* https://127.0.0.1:* http://127.0.0.1 https://127.0.0.1 \
-         http://[::1]:* https://[::1]:* http://[::1] https://[::1]",
-    );
-    let mut ws_sources = String::from(
-        "ws://localhost:* wss://localhost:* ws://localhost wss://localhost \
-         ws://127.0.0.1:* wss://127.0.0.1:* ws://127.0.0.1 wss://127.0.0.1 \
-         ws://[::1]:* wss://[::1]:* ws://[::1] wss://[::1]",
-    );
+    let mut http_sources = String::new();
+    let mut ws_sources = String::new();
+    for host in ["localhost", "127.0.0.1", "[::1]"] {
+        push_loopback_host_sources(&mut http_sources, &mut ws_sources, host);
+    }
 
     // If the upstream is another 127.0.0.0/8 loopback IP (e.g. 127.1.2.3),
     // include it explicitly since CSP has no CIDR syntax.
     if let Some(host) = upstream_host {
         if let Ok(ip) = host.parse::<Ipv4Addr>() {
             if ip.is_loopback() && ip != Ipv4Addr::LOCALHOST {
-                http_sources.push_str(&format!(
-                    " http://{ip}:* https://{ip}:* http://{ip} https://{ip}"
-                ));
-                ws_sources.push_str(&format!(" ws://{ip}:* wss://{ip}:* ws://{ip} wss://{ip}"));
+                push_loopback_host_sources(&mut http_sources, &mut ws_sources, &ip.to_string());
             }
         }
     }
@@ -803,19 +851,24 @@ fn resolve_route(
             origin_string(&upstream_url).map_err(|why| ("403 Forbidden", why))?;
 
         let (session_id, sink) = {
-            let mut table = sessions
-                .write()
+            let table = sessions
+                .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(sid) = table.by_token.get(&token).cloned() else {
+            let Some(sid) = table.by_token.get(&token) else {
                 return Err((
                     "403 Forbidden",
                     "Invalid or expired gateway session token".into(),
                 ));
             };
-            let Some(entry) = table.by_id.get_mut(&sid) else {
+            let Some(entry) = table.by_id.get(sid) else {
                 return Err(("403 Forbidden", "Unknown gateway session".into()));
             };
-            entry.upstream_origin = canonical_origin.clone();
+            if entry.upstream_origin != canonical_origin {
+                return Err((
+                    "403 Forbidden",
+                    "Gateway request origin does not match registered session origin".into(),
+                ));
+            }
             (entry.session_id.clone(), entry.sink.clone())
         };
 
@@ -860,11 +913,9 @@ fn resolve_route(
         )
     };
 
-    let origin = referer_info
-        .and_then(|(ref_tok, ref_origin)| {
-            (ref_tok == token && policy::check_loopback(&ref_origin).is_ok()).then_some(ref_origin)
-        })
-        .unwrap_or(session_origin);
+    // Always route root-relative requests to the session's registered upstream
+    // origin so a forged Referer cannot pivot to another local service.
+    let origin = session_origin;
 
     let upstream_path_and_query = if target.starts_with('/') {
         target.to_owned()
@@ -951,7 +1002,7 @@ async fn handle_connection(
         return;
     }
 
-    handle_http_proxy(stream, req, route, gw_port, sessions, client).await;
+    handle_http_proxy(stream, req, route, gw_port, client).await;
 }
 
 async fn handle_csp_report(
@@ -1199,7 +1250,6 @@ async fn handle_http_proxy(
     req: ParsedRequest,
     route: ResolvedRoute,
     gw_port: u16,
-    sessions: Arc<RwLock<SessionTable>>,
     client: reqwest::Client,
 ) {
     let report_uri = format!("{GATEWAY_PREFIX}{}/csp-report", route.token);
@@ -1322,15 +1372,11 @@ async fn handle_http_proxy(
                 .map_err(|e| format!("invalid redirect target {loc_str:?}: {e}"))
                 .and_then(|u| policy::check_loopback(u.as_str()));
             match resolved {
-                Ok(loopback_target) if loopback_target.as_str() != "about:blank" => {
-                    if let Ok(new_origin) = origin_string(&loopback_target) {
-                        let mut table = sessions
-                            .write()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if let Some(entry) = table.by_id.get_mut(&route.session_id) {
-                            entry.upstream_origin = new_origin;
-                        }
-                    }
+                Ok(loopback_target)
+                    if loopback_target.as_str() != "about:blank"
+                        && origin_string(&loopback_target).as_deref()
+                            == Ok(route.upstream_origin.as_str()) =>
+                {
                     rewritten_location =
                         Some(encode_gateway_url(gw_port, &route.token, &loopback_target));
                 }
@@ -1344,7 +1390,7 @@ async fn handle_http_proxy(
                         });
                     }
                     let msg = format!(
-                        "Blocked redirect to non-loopback host: {}",
+                        "Blocked cross-origin or non-loopback redirect: {}",
                         cap(loc_str, 200)
                     );
                     write_simple_response(
@@ -1534,7 +1580,8 @@ mod tests {
         assert!(csp.contains("http://127.0.0.1:*"));
         assert!(csp.contains("http://[::1]:*"));
         assert!(csp.contains("http://127.1.2.3:*"));
-        assert!(csp.contains("ws://127.1.2.3:*"));
+        let ws_scheme = "ws";
+        assert!(csp.contains(&format!("{ws_scheme}://127.1.2.3:*")));
         assert!(csp.contains("data:"));
         assert!(csp.contains("blob:"));
         // Never allow wildcards or bare https:
@@ -1833,5 +1880,112 @@ mod tests {
         let mut resp2 = String::new();
         s2.read_to_string(&mut resp2).unwrap();
         assert!(resp2.starts_with("HTTP/1.1 403 Forbidden"), "{resp2}");
+    }
+
+    #[test]
+    fn gateway_binds_session_to_registered_origin_and_rotates_token_on_origin_change() {
+        let port_b = spawn_upstream(|_method, path, _head| match path {
+            "/secret" => ("200 OK".into(), vec![], b"top-secret-b".to_vec()),
+            _ => ("200 OK".into(), vec![], b"ok-b".to_vec()),
+        });
+        let port_a = spawn_upstream(move |_method, path, _head| match path {
+            "/home" => ("200 OK".into(), vec![], b"hello-a".to_vec()),
+            "/bounce-to-b" => (
+                "302 Found".into(),
+                vec![(
+                    "Location".into(),
+                    format!("http://127.0.0.1:{port_b}/secret"),
+                )],
+                vec![],
+            ),
+            _ => ("404 Not Found".into(), vec![], b"missing-a".to_vec()),
+        });
+
+        let gw = Gateway::start().expect("start gateway");
+        let url_a = gw
+            .register_url("tab-iso", &format!("http://127.0.0.1:{port_a}/home"), None)
+            .unwrap();
+        assert!(gw.has_session("tab-iso"));
+        assert!(gw.is_gateway_url(&url_a));
+        assert!(!gw.is_gateway_url(&format!("http://127.0.0.1:{port_a}/home")));
+
+        let parsed_a = Url::parse(&url_a).unwrap();
+        let token_a = parsed_a
+            .path()
+            .strip_prefix(GATEWAY_PREFIX)
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // 1. A valid request to registered origin A succeeds.
+        let ok_a = raw_http_get(gw.port(), parsed_a.path(), "");
+        assert!(ok_a.starts_with("HTTP/1.1 200 OK"), "{ok_a}");
+        assert!(ok_a.ends_with("hello-a"), "{ok_a}");
+
+        // 2. Using token A to request another loopback origin B is rejected with 403.
+        let encoded_b = encode_origin(&format!("http://127.0.0.1:{port_b}"));
+        let cross_origin_resp = raw_http_get(
+            gw.port(),
+            &format!("{GATEWAY_PREFIX}{token_a}/{encoded_b}/secret"),
+            "",
+        );
+        assert!(
+            cross_origin_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "cross-origin gateway request must be blocked: {cross_origin_resp}"
+        );
+        assert!(!cross_origin_resp.contains("top-secret-b"));
+
+        // 3. A root-relative request with a forged Referer pointing at origin B still routes to A.
+        let forged_referer = format!(
+            "Cookie: {SESSION_COOKIE_NAME}={token_a}\r\nReferer: http://127.0.0.1:{}{GATEWAY_PREFIX}{token_a}/{encoded_b}/\r\n",
+            gw.port()
+        );
+        let root_rel_resp = raw_http_get(gw.port(), "/secret", &forged_referer);
+        assert!(
+            root_rel_resp.starts_with("HTTP/1.1 404 Not Found"),
+            "forged Referer must not pivot to origin B: {root_rel_resp}"
+        );
+        assert!(!root_rel_resp.contains("top-secret-b"));
+
+        // 4. An upstream 302 redirect from origin A to origin B is blocked with 403.
+        let encoded_a = encode_origin(&format!("http://127.0.0.1:{port_a}"));
+        let bounce_resp = raw_http_get(
+            gw.port(),
+            &format!("{GATEWAY_PREFIX}{token_a}/{encoded_a}/bounce-to-b"),
+            "",
+        );
+        assert!(
+            bounce_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "cross-origin loopback redirect must be blocked: {bounce_resp}"
+        );
+
+        // 5. Explicitly re-registering the session on origin B rotates the token
+        //    and invalidates the old token.
+        let url_b = gw
+            .register_url(
+                "tab-iso",
+                &format!("http://127.0.0.1:{port_b}/secret"),
+                None,
+            )
+            .unwrap();
+        let parsed_b = Url::parse(&url_b).unwrap();
+        let token_b = parsed_b
+            .path()
+            .strip_prefix(GATEWAY_PREFIX)
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_ne!(token_a, token_b, "origin change must rotate session token");
+
+        let stale_a = raw_http_get(gw.port(), parsed_a.path(), "");
+        assert!(stale_a.starts_with("HTTP/1.1 403 Forbidden"), "{stale_a}");
+
+        let ok_b = raw_http_get(gw.port(), parsed_b.path(), "");
+        assert!(ok_b.starts_with("HTTP/1.1 200 OK"), "{ok_b}");
+        assert!(ok_b.ends_with("top-secret-b"), "{ok_b}");
     }
 }

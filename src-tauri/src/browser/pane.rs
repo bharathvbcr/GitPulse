@@ -64,7 +64,9 @@ fn builder(
         .with_incognito(true)
         .with_devtools(cfg!(debug_assertions))
         // Asked for every frame's navigations, so a remote iframe is refused;
-        // the refusal is reported, since it is otherwise silent.
+        // the refusal is reported, since it is otherwise silent. For panes
+        // managed by the CSP gateway, any direct loopback navigation that would
+        // bypass the gateway is re-routed through the gateway so CSP stays enforced.
         .with_navigation_handler(move |url| {
             let allowed = policy::allows_navigation(&url);
             if !allowed {
@@ -74,8 +76,26 @@ fn builder(
                     },
                     &nav_id,
                 );
+                return false;
             }
-            allowed
+            if url != "about:blank"
+                && gateway::has_session_global(&nav_id)
+                && !gateway::is_gateway_url_global(&url)
+            {
+                if let Ok(gw_url) =
+                    gateway::global().and_then(|gw| gw.register_url(&nav_id, &url, None))
+                {
+                    PANES.with(|panes| {
+                        if let Ok(map) = panes.try_borrow() {
+                            if let Some(webview) = map.get(&nav_id) {
+                                let _ = webview.load_url(&gw_url);
+                            }
+                        }
+                    });
+                }
+                return false;
+            }
+            true
         })
         .with_on_page_load_handler(move |event, url| {
             let display = gateway::display_url(Some(&load_id), &url);

@@ -1,23 +1,23 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { isLoopbackUrl, normalizeAddress, unwrapGatewayUrl } from "../browser/browserSession";
+import { resolveExternalOpenUrl } from "../browser/browserSession";
 
 describe("BrowserSession openOutside loopback guard", () => {
-  it("guards openOutside with unwrapGatewayUrl and isLoopbackUrl before calling openExternal", () => {
+  it("delegates openOutside to resolveExternalOpenUrl and returns early when !resolved.ok", () => {
     const source = readFileSync(new URL("./BrowserSession.svelte", import.meta.url), "utf8");
     const fnStart = source.indexOf("async function openOutside()");
     expect(fnStart).toBeGreaterThan(-1);
     const fnEnd = source.indexOf("\n  }", fnStart);
     const body = source.slice(fnStart, fnEnd);
 
-    const unwrapIdx = body.indexOf("unwrapGatewayUrl(");
-    const checkIdx = body.indexOf("isLoopbackUrl(");
-    const openIdx = body.indexOf("openExternal(");
+    const resolveIdx = body.indexOf("resolveExternalOpenUrl(");
+    const guardIdx = body.indexOf("if (!resolved.ok)");
+    const openIdx = body.indexOf("openExternal(resolved.url)");
 
-    expect(unwrapIdx).toBeGreaterThan(-1);
-    expect(checkIdx).toBeGreaterThan(unwrapIdx);
-    expect(openIdx).toBeGreaterThan(checkIdx);
-    expect(body).toContain("error =");
+    expect(resolveIdx).toBeGreaterThan(-1);
+    expect(guardIdx).toBeGreaterThan(resolveIdx);
+    expect(openIdx).toBeGreaterThan(guardIdx);
+    expect(body).toContain("error = resolved.error;");
     expect(body).toContain("return;");
   });
 
@@ -29,33 +29,28 @@ describe("BrowserSession openOutside loopback guard", () => {
   });
 
   it("blocks non-loopback addresses and unwraps gateway URLs to loopback for openOutside", () => {
-    const resolveForOutside = (address: string) => {
-      const normalized = normalizeAddress(address);
-      const url = unwrapGatewayUrl(normalized);
-      return { url, allowed: isLoopbackUrl(url) };
-    };
+    expect(resolveExternalOpenUrl("   ")).toBeNull();
 
-    expect(resolveForOutside("https://example.com/")).toEqual({
-      url: "https://example.com/",
-      allowed: false,
-    });
-    expect(resolveForOutside("http://localhost.evil.com/")).toEqual({
-      url: "http://localhost.evil.com/",
-      allowed: false,
-    });
-    expect(resolveForOutside("file:///etc/passwd")).toEqual({
-      url: "file:///etc/passwd",
-      allowed: false,
-    });
-    expect(resolveForOutside("5173/app")).toEqual({
+    const ext = resolveExternalOpenUrl("https://example.com/");
+    expect(ext).toMatchObject({ ok: false });
+    if (ext && !ext.ok) {
+      expect(ext.error).toContain("Blocked https://example.com/");
+    }
+
+    expect(resolveExternalOpenUrl("http://localhost.evil.com/")).toMatchObject({ ok: false });
+    expect(resolveExternalOpenUrl("file:///etc/passwd")).toMatchObject({ ok: false });
+
+    expect(resolveExternalOpenUrl("5173/app")).toEqual({
+      ok: true,
       url: "http://localhost:5173/app",
-      allowed: true,
     });
 
     const b64 = Buffer.from("http://localhost:3000", "utf8").toString("base64url");
-    expect(resolveForOutside(`http://127.0.0.1:49152/__waylode_gw/tok123/${b64}/dash`)).toEqual({
+    expect(
+      resolveExternalOpenUrl(`http://127.0.0.1:49152/__waylode_gw/tok123/${b64}/dash`),
+    ).toEqual({
+      ok: true,
       url: "http://localhost:3000/dash",
-      allowed: true,
     });
   });
 });

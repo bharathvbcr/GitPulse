@@ -38,7 +38,6 @@
   import {
     browserIpc,
     cropSnapshotToElementBase64,
-    isLoopbackUrl,
     isOccluded,
     lastAddress,
     normalizeAddress,
@@ -46,6 +45,7 @@
     overlapsRect,
     paneShown,
     rememberAddress,
+    resolveExternalOpenUrl,
     sameBounds,
     samplePoints,
     toWindowPoints,
@@ -441,18 +441,17 @@
 
   /** The address bar's address in the system browser, for what this session cannot do. */
   async function openOutside() {
-    const normalized = normalizeAddress(address);
-    if (!normalized) return;
-    const url = unwrapGatewayUrl(normalized);
-    if (!isLoopbackUrl(url)) {
-      error = `Blocked ${url.slice(0, 200)}: only local development server URLs can be opened from a browser session.`;
+    const resolved = resolveExternalOpenUrl(address);
+    if (!resolved) return;
+    if (!resolved.ok) {
+      error = resolved.error;
       return;
     }
     error = null;
     try {
-      await openExternal(url);
+      await openExternal(resolved.url);
     } catch (cause) {
-      error = `Couldn't open ${url} in your browser. ${describeError(cause, "browser")}`;
+      error = `Couldn't open ${resolved.url} in your browser. ${describeError(cause, "browser")}`;
     }
   }
 

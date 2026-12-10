@@ -351,6 +351,26 @@ export function unwrapGatewayUrl(raw: string): string {
   return `${origin.replace(/\/+$/, "")}${restPath}${parsed.search}${parsed.hash}`;
 }
 
+/**
+ * Validates and resolves the address-bar value before opening it in the system
+ * browser. Unwraps internal gateway URLs back to their visible loopback URL and
+ * refuses any non-loopback target.
+ */
+export function resolveExternalOpenUrl(
+  address: string,
+): { ok: true; url: string } | { ok: false; error: string } | null {
+  const normalized = normalizeAddress(address);
+  if (!normalized) return null;
+  const url = unwrapGatewayUrl(normalized);
+  if (!isLoopbackUrl(url)) {
+    return {
+      ok: false,
+      error: `Blocked ${url.slice(0, 200)}: only local development server URLs can be opened from a browser session.`,
+    };
+  }
+  return { ok: true, url };
+}
+
 /** What the address bar offers before anything has been typed. */
 export const DEFAULT_ADDRESS = "http://localhost:3000/";
 

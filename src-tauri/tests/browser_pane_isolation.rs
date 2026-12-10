@@ -1201,8 +1201,17 @@ mod mac {
                     format!("csp: external fetch, XHR, WebSocket, img, script, and stylesheet are all blocked ({r})"),
                 );
                 check.that(
-                    r["violations"].as_array().is_some_and(|v| !v.is_empty()),
-                    "csp: browser CSP engine emitted securitypolicyviolation events",
+                    r["violations"].as_array().is_some_and(|v| {
+                        v.iter().any(|entry| {
+                            entry["directive"]
+                                .as_str()
+                                .is_some_and(|d| d.starts_with("connect-src"))
+                        })
+                    }),
+                    format!(
+                        "csp: browser CSP engine emitted connect-src securitypolicyviolation ({})",
+                        r["violations"]
+                    ),
                 );
             }
             Err(e) => check.that(false, format!("csp gateway probe: {e}")),
