@@ -702,8 +702,26 @@
             ipcLog, aiCalls, runs, knobs, tick, healthReport, secretsReport, remount, detach, attach, setAutoScanSettleMsForTest, AUTO_SCAN_SETTLE_MS,
             setMode: next => { mode = next; }, setGithub: next => { githubMode = next; },
           });
-          const { runHostLoadChecks } = await import("./healthChecks.js");
-          await runHostLoadChecks({ check, root, section, has, flat, wait, until, tick, knobs, remount });
+          check("HealthPanel does not render host-load or terminal-incidents", () =>
+            !section("host-load") && !section("terminal-incidents") && !root.querySelector('[data-testid="host-load"]'));
+
+          const HostOpsDrawer = (await import("../src/lib/components/HostOpsDrawer.svelte")).default;
+          await detach();
+          let drawer = mount(HostOpsDrawer, { target: root, props: { isOpen: true, onClose: () => {} } });
+          await tick();
+          const drawerRemount = async () => {
+            await unmount(drawer);
+            drawer = mount(HostOpsDrawer, { target: root, props: { isOpen: true, onClose: () => {} } });
+            await tick();
+          };
+          const drawerSection = id => root.querySelector(`[data-host-ops-section="${id}"]`);
+          try {
+            const { runHostLoadChecks } = await import("./healthChecks.js");
+            await runHostLoadChecks({ check, root, section: drawerSection, has, flat, wait, until, tick, knobs, remount: drawerRemount });
+          } finally {
+            await unmount(drawer);
+            await attach();
+          }
           check("no unhandled runtime errors", () => errors.length === 0);
           checksButton.textContent = `${results.length}/${results.length} health checks passed`;
         } catch (error) {

@@ -442,6 +442,23 @@ describe("command catalog and context", () => {
     await commands.find(command => command.id === "move_tab_right")?.action(); expect(move).toHaveBeenLastCalledWith("b", 1);
     await helpCommands(() => {}).find(command => command.id === "help_map_docs")?.action(); expect(navigate).toHaveBeenLastCalledWith("code", "map");
   });
+
+  it("offers Open Host Operations without requiring an open repository and dispatches gitpulse:host-ops", async () => {
+    const dispatched: string[] = [];
+    vi.stubGlobal("window", {
+      dispatchEvent: (event: Event) => {
+        dispatched.push(event.type);
+        return true;
+      },
+    });
+    const commands = buildCommands(snapshot({ currentPath: null, openTabs: [] }), () => {});
+    const hostOps = commands.find((command) => command.id === "host_ops");
+    expect(hostOps).toBeDefined();
+    expect(hostOps?.disabledReason).toBeUndefined();
+    expect(hostOps?.closeBefore).toBe(true);
+    await hostOps?.action();
+    expect(dispatched).toEqual(["gitpulse:host-ops"]);
+  });
 });
 
 describe("palette labels agree with the native menu", () => {

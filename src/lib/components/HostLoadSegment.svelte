@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     Battery,
     Cpu,
@@ -26,9 +26,9 @@
     hostLoadHistory,
     hostLoadPulse,
     hostLoadStatus,
+    startHostLoad,
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
-  import { repoStore } from "../stores/repoStore";
   import { LAYERS } from "../ui/layers";
   import { fileManagerName } from "../ui/platformCopy";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
@@ -40,13 +40,20 @@
   let {
     open = $bindable(false),
     detail = "full",
+    place = "above",
   }: {
     open?: boolean;
     detail?: BottomBarDetail;
+    /** Popover side relative to the trigger ("above" in the status bar, "below" in the title bar). */
+    place?: "above" | "below";
   } = $props();
 
   let triggerEl = $state<HTMLButtonElement | null>(null);
-  let openHealthBtnEl = $state<HTMLButtonElement | null>(null);
+  let openHostOpsBtnEl = $state<HTMLButtonElement | null>(null);
+
+  onMount(() => {
+    startHostLoad();
+  });
 
   let bar = $derived(bottomBarMetrics($hostLoadPulse, detail, reliefChipInput($hostRelief)));
   let panelModel = $derived(
@@ -55,7 +62,7 @@
 
   function openPanel(): void {
     open = true;
-    void tick().then(() => openHealthBtnEl?.focus());
+    void tick().then(() => openHostOpsBtnEl?.focus());
   }
 
   function closePanel(restoreFocus = false): void {
@@ -68,9 +75,10 @@
     else openPanel();
   }
 
-  function openHealthView(): void {
-    repoStore.setActiveTab("insights", "health");
+  function openHostOps(): void {
+    const returnFocusTo = triggerEl;
     closePanel(false);
+    window.dispatchEvent(new CustomEvent("gitpulse:host-ops", { detail: { returnFocusTo } }));
   }
 
   $effect(() => {
@@ -92,7 +100,7 @@
       kind: "element" as const,
       element: triggerEl,
       gap: 6,
-      place: "above" as const,
+      place,
       align: "end" as const,
     },
     dismiss: {
@@ -304,14 +312,14 @@
           </div>
         </div>
         <button
-          bind:this={openHealthBtnEl}
+          bind:this={openHostOpsBtnEl}
           type="button"
-          onclick={openHealthView}
+          onclick={openHostOps}
           class="gp-btn shrink-0"
           data-size="sm"
-          data-testid="host-load-open-health"
+          data-testid="host-load-open-host-ops"
         >
-          Open Health
+          Open Host Operations
         </button>
       </div>
 

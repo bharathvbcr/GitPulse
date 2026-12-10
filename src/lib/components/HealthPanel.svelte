@@ -115,12 +115,9 @@
   import { keyedList } from "../ui/eachKeys";
   import HealthSection from "./health/HealthSection.svelte";
   import HealthTable from "./health/HealthTable.svelte";
-  import HostLoadSection from "./health/HostLoadSection.svelte";
   import HealthSummaryCard from "./health/HealthSummaryCard.svelte";
   import GithubAlertsSection from "./health/GithubAlertsSection.svelte";
   import AlertLinkButton from "./health/AlertLinkButton.svelte";
-  import TerminalIncidentsSection from "./health/TerminalIncidentsSection.svelte";
-  import HostReliefSection from "./health/HostReliefSection.svelte";
   import SecretsSection from "./health/SecretsSection.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { runManviAction } from "../terminal/manviAction";
@@ -2035,16 +2032,6 @@
             <div class="min-w-0 flex-1">No dead-code result for this repository yet.</div>
           </div>
         {/if}
-      </HealthSection>
-
-      <TerminalIncidentsSection />
-
-      <!-- Machine-wide, not this repository's: the same readings under every
-           repository's Health. Last, because it is context for the findings
-           above rather than one of them. -->
-      <HealthSection id="host-load">
-        <HostLoadSection />
-        <HostReliefSection />
       </HealthSection>
     {:else}
       <EmptyState icon={FolderOpen} title="Open a repository to scan dependency health" />

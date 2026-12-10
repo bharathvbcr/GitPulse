@@ -46,6 +46,7 @@ function sourceFiles(dir: string): string[] {
 // bytes against the 640000 budget: they draw only with a second repository open.
 const DEFERRED = [
   "HostLoadSegment",
+  "HostOpsDrawer",
   "WorkspaceActions",
   "LanguageSegment",
   "mods/SlotHost",

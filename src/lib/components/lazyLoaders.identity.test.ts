@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   loadBlastRadiusPanel,
   loadHostLoadSegment,
+  loadHostOpsDrawer,
   loadInterruptedAgentsNotice,
   loadLanguageSegment,
   loadMergeBranchDialog,
@@ -24,6 +25,7 @@ const CASES = [
   ["InterruptedAgentsNotice", loadInterruptedAgentsNotice, () => import("./InterruptedAgentsNotice.svelte")],
   ["ViewGuideArt", loadViewGuideArt, () => import("./ViewGuideArt.svelte")],
   ["HostLoadSegment", loadHostLoadSegment, () => import("./HostLoadSegment.svelte")],
+  ["HostOpsDrawer", loadHostOpsDrawer, () => import("./HostOpsDrawer.svelte")],
   ["RepoLogoBrowser", loadRepoLogoBrowser, () => import("./RepoLogoBrowser.svelte")],
   ["RepoLogoChoices", loadRepoLogoChoices, () => import("./RepoLogoChoices.svelte")],
   ["BlastRadiusPanel", loadBlastRadiusPanel, () => import("./BlastRadiusPanel.svelte")],

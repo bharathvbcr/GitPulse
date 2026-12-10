@@ -110,7 +110,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadCrashReportDialog, loadHostLoadSegment, loadHostOpsDrawer, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -251,6 +251,8 @@
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
+  let isHostOpsOpen = $state(false);
+  let hostOpsReturnFocus = $state<HTMLElement | null>(null);
 
   // The one route to a page of the project's GitHub site: the Help menu and the
   // Diagnostics modal's "Report an issue" both come through here.
@@ -270,6 +272,7 @@
   let settingsMounted = $state(false);
   let shortcutsMounted = $state(false);
   let diagnosticsMounted = $state(false);
+  let hostOpsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let setupWizardMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
@@ -301,6 +304,7 @@
     if (isSettingsModalOpen) settingsMounted = true;
     if (isShortcutsOpen) shortcutsMounted = true;
     if (isDiagnosticsOpen) diagnosticsMounted = true;
+    if (isHostOpsOpen) hostOpsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
   });
@@ -335,6 +339,7 @@
   // mounted, but 0 high, under the other surfaces, hence the surface term.
   let statusBarShown = $state(false);
   const manviInStatusBar = $derived($interfaceStore.globalSurface === "repository" && statusBarShown);
+  const hostLoadInStatusBar = $derived($interfaceStore.globalSurface === "repository" && statusBarShown);
 
   // --- fleet keep-alive -----------------------------------------------------
   // Fleet is workspace-scoped, so it sits BESIDE the repository pane rather
@@ -733,6 +738,7 @@
         isSettingsModalOpen ||
         isShortcutsOpen ||
         isDiagnosticsOpen ||
+        isHostOpsOpen ||
         isBranchCleanupOpen ||
         get(setupWizard).open,
       onFlushBeforeHibernate: flushBeforeExit,
@@ -795,6 +801,15 @@
     };
     window.addEventListener("gitpulse:diagnostics", openDiagnostics);
     track(() => window.removeEventListener("gitpulse:diagnostics", openDiagnostics));
+
+    // The status-bar System load popover and command palette open Host Operations through this window event.
+    const openHostOps = (event: Event) => {
+      const trigger = (event as CustomEvent<{ returnFocusTo?: unknown }>).detail?.returnFocusTo;
+      hostOpsReturnFocus = typeof HTMLElement !== "undefined" && trigger instanceof HTMLElement ? trigger : null;
+      isHostOpsOpen = true;
+    };
+    window.addEventListener("gitpulse:host-ops", openHostOps);
+    track(() => window.removeEventListener("gitpulse:host-ops", openHostOps));
 
     // Every feature assumes a git it can drive. Say so once, plainly, rather
     // than letting the first command fail with "no such program" or an
@@ -1812,6 +1827,13 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
+      {#if !hostLoadInStatusBar && $interfaceStore.statusBarWidgets.host_load && !elementHidden("host-load", $featureStore.disabled)}
+        <LazyMount
+          load={loadHostLoadSegment}
+          name="The host load strip"
+          props={{ detail: $interfaceStore.statusBarMode === "full" ? "full" : "minimal", place: "below" }}
+        />
+      {/if}
       {#if !elementHidden("manvi", $featureStore.disabled)}
         {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
           <HarnessBadge variant="compact" />
@@ -2145,6 +2167,20 @@
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
+    {/if}
+    {#if hostOpsMounted}
+      <LazyMount
+        load={loadHostOpsDrawer}
+        name="Host operations"
+        props={{
+          isOpen: isHostOpsOpen,
+          returnFocusTo: hostOpsReturnFocus,
+          onClose: () => {
+            isHostOpsOpen = false;
+            hostOpsReturnFocus = null;
+          },
+        }}
+      />
     {/if}
     <LeaderHud />
     <Tooltip />

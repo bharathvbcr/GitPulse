@@ -21,6 +21,7 @@ export const loadInterruptedAgentsNotice: MountLoader = () => import("./Interrup
 export const loadCrashReportDialog: MountLoader = () => import("./CrashReportDialog.svelte");
 export const loadViewGuideArt: MountLoader = () => import("./ViewGuideArt.svelte");
 export const loadHostLoadSegment: MountLoader = () => import("./HostLoadSegment.svelte");
+export const loadHostOpsDrawer: MountLoader = () => import("./HostOpsDrawer.svelte");
 export const loadRepoLogoBrowser: MountLoader = () => import("./RepoLogoBrowser.svelte");
 export const loadRepoLogoChoices: MountLoader = () => import("./RepoLogoChoices.svelte");
 export const loadBlastRadiusPanel: MountLoader = () => import("./BlastRadiusPanel.svelte");

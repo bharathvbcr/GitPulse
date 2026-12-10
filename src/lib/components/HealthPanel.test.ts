@@ -56,6 +56,25 @@ describe("HealthPanel rendering", () => {
       "Outdated npm packages",
     );
   });
+
+  it("contains only the 11 per-repository audit sections and omits machine-wide host controls", () => {
+    expect(HEALTH_SECTIONS.map((s) => s.id)).toEqual([
+      "summary",
+      "plan",
+      "vulnerabilities",
+      "dependabot",
+      "code-scanning",
+      "secrets",
+      "issues",
+      "outdated",
+      "packages",
+      "code-graph",
+      "dead-code",
+    ]);
+    expect(source).not.toContain("<TerminalIncidentsSection");
+    expect(source).not.toContain("<HostLoadSection");
+    expect(source).not.toContain("<HostReliefSection");
+  });
 });
 
 /**
@@ -121,7 +140,7 @@ describe("HealthPanel missing-code-map notice", () => {
     const graphCard = source.slice(source.indexOf('<HealthSection id="code-graph">'), source.indexOf('id="dead-code"'));
     expect(graphCard).toContain("<MissingToolNotice");
     expect(graphCard).toContain("graph={codegraph}");
-    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("<TerminalIncidentsSection"));
+    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("Open a repository to scan dependency health"));
     expect(deadCard).toContain("<MissingToolNotice");
     // The raw reason is no longer printed inline.
     expect(graphCard).not.toContain("({codegraph.reason})");
