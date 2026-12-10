@@ -1096,30 +1096,39 @@ jobs:
           import { spawnSync } from "node:child_process";
           import { createHash } from "node:crypto";
           import { readFileSync, writeFileSync } from "node:fs";
-          import { parseTag, supplementNames } from "./scripts/check-release-assets.mjs";
+          import { expectedAssetNames, expectedInstallerNames, supplementNames } from "./scripts/check-release-assets.mjs";
+          import { parseTag } from "./scripts/check-release-version.mjs";
+          import { formatChecksumsManifest } from "./scripts/release-state.mjs";
 
-          const parsed = parseTag(process.env.RELEASE_TAG ?? "");
-          if (!parsed.ok) throw new Error(`Invalid RELEASE_TAG: ${process.env.RELEASE_TAG ?? ""}`);
+          const tag = process.env.RELEASE_TAG ?? "";
+          const commit = process.env.RELEASE_COMMIT ?? "";
+          const parsed = parseTag(tag);
+          if (!parsed.ok) throw new Error(`Invalid RELEASE_TAG: ${tag}`);
           const names = supplementNames(parsed.version);
-          const supplements = new Set(Object.values(names));
+          const expectedAll = expectedAssetNames(parsed.version);
+          const expectedInstallers = expectedInstallerNames(parsed.version);
+          const expectedSet = new Set(expectedAll);
           const repo = process.env.GH_REPO;
           const releaseId = process.env.RELEASE_ID;
           const res = spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
           if (res.status !== 0) throw new Error(`Failed to fetch draft release ${releaseId}: ${res.stderr}`);
           const release = JSON.parse(res.stdout);
+          if (release.draft !== true || release.tag_name !== tag || release.target_commitish !== commit) {
+            throw new Error(`Draft release ${releaseId} metadata does not match ${tag} (${commit})`);
+          }
           const assets = Array.isArray(release.assets) ? release.assets : [];
           const byName = new Map();
-          const allLines = [];
-          const installerLines = [];
-          for (const asset of [...assets].sort((a, b) => String(a.name).localeCompare(String(b.name)))) {
+          for (const asset of assets) {
             const name = String(asset.name ?? "");
+            if (!name || byName.has(name)) throw new Error(`Duplicate or unnamed release asset: ${name || "<unnamed>"}`);
+            if (asset.state !== "uploaded") throw new Error(`Release asset ${name} is not uploaded (state=${String(asset.state)})`);
             const match = /^sha256:([0-9a-f]{64})$/.exec(String(asset.digest ?? ""));
-            if (!name || !match) throw new Error(`Release asset ${name || "<unnamed>"} is missing a valid sha256 digest`);
-            const hex = match[1];
-            byName.set(name, hex);
-            allLines.push(`${hex}  ${name}`);
-            if (!supplements.has(name)) installerLines.push(`${hex}  ${name}`);
+            if (!match) throw new Error(`Release asset ${name} is missing a valid sha256 digest`);
+            if (!expectedSet.has(name)) throw new Error(`Unexpected release asset ${name}`);
+            byName.set(name, match[1]);
           }
+          const missing = expectedAll.filter((name) => !byName.has(name));
+          if (missing.length > 0) throw new Error(`Draft release is missing expected assets: ${missing.join(", ")}`);
           const sha256File = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
           if (byName.get(names.spdx) !== sha256File(process.env.RELEASE_SBOM_SPDX)) {
             throw new Error(`Uploaded ${names.spdx} digest does not match local SBOM`);
@@ -1127,12 +1136,17 @@ jobs:
           if (byName.get(names.cargo) !== sha256File(process.env.RELEASE_SBOM_CARGO)) {
             throw new Error(`Uploaded ${names.cargo} digest does not match local SBOM`);
           }
-          if (!byName.has(names.checksums)) {
-            throw new Error(`Draft release is missing ${names.checksums}`);
+          const expectedSums = formatChecksumsManifest(
+            expectedAll
+              .filter((name) => name !== names.checksums)
+              .map((name) => ({ name, digest: `sha256:${byName.get(name)}` })),
+          );
+          const expectedSumsSha = createHash("sha256").update(expectedSums, "utf8").digest("hex");
+          if (byName.get(names.checksums) !== expectedSumsSha) {
+            throw new Error(`Uploaded ${names.checksums} digest does not match verified asset digests`);
           }
-          if (installerLines.length === 0) {
-            throw new Error("Draft release contains no installer assets to attest");
-          }
+          const allLines = expectedAll.map((name) => `${byName.get(name)}  ${name}`);
+          const installerLines = expectedInstallers.map((name) => `${byName.get(name)}  ${name}`);
           writeFileSync(process.env.ATTESTATION_SUBJECTS, `${allLines.join("\n")}\n`, "utf8");
           writeFileSync(process.env.INSTALLER_SUBJECTS, `${installerLines.join("\n")}\n`, "utf8");
           NODE

@@ -499,19 +499,36 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(attest).toContain("upload-release-assets: false");
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   const uploadIdx = attest.indexOf("run: node scripts/release-state.mjs attest");
-  const provenanceIdx = attest.indexOf(
+  const prepareSubjectsIdx = attest.indexOf("- name: Prepare Attestation Subjects");
+  const provenanceIdx = attest.indexOf("- name: Attest Build Provenance");
+  const spdxStepIdx = attest.indexOf("- name: Attest SPDX SBOM");
+  const cdxStepIdx = attest.indexOf("- name: Attest CycloneDX SBOM");
+  expect(uploadIdx).toBeGreaterThan(-1);
+  expect(prepareSubjectsIdx).toBeGreaterThan(uploadIdx);
+  expect(provenanceIdx).toBeGreaterThan(prepareSubjectsIdx);
+  expect(spdxStepIdx).toBeGreaterThan(provenanceIdx);
+  expect(cdxStepIdx).toBeGreaterThan(spdxStepIdx);
+  const prepareStep = attest.slice(prepareSubjectsIdx, provenanceIdx);
+  expect(prepareStep).toContain('import { parseTag } from "./scripts/check-release-version.mjs";');
+  expect(prepareStep).toContain("expectedAssetNames");
+  expect(prepareStep).toContain("expectedInstallerNames");
+  const provenanceStep = attest.slice(provenanceIdx, spdxStepIdx);
+  expect(provenanceStep).toContain(
     "uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2",
   );
-  const spdxAttestIdx = attest.indexOf("sbom-path: ${{ runner.temp }}/sbom.spdx.json");
-  const cdxAttestIdx = attest.indexOf("sbom-path: ${{ runner.temp }}/sbom.cargo.cdx.json");
-  expect(uploadIdx).toBeGreaterThan(-1);
-  expect(provenanceIdx).toBeGreaterThan(uploadIdx);
-  expect(attest).toContain("subject-checksums: ${{ runner.temp }}/attestation-subjects.txt");
-  expect(spdxAttestIdx).toBeGreaterThan(provenanceIdx);
-  expect(cdxAttestIdx).toBeGreaterThan(provenanceIdx);
-  expect(attest).toContain(
+  expect(provenanceStep).toContain("subject-checksums: ${{ runner.temp }}/attestation-subjects.txt");
+  const spdxStep = attest.slice(spdxStepIdx, cdxStepIdx);
+  expect(spdxStep).toContain(
     "uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0",
   );
+  expect(spdxStep).toContain("subject-checksums: ${{ runner.temp }}/installer-subjects.txt");
+  expect(spdxStep).toContain("sbom-path: ${{ runner.temp }}/sbom.spdx.json");
+  const cdxStep = attest.slice(cdxStepIdx);
+  expect(cdxStep).toContain(
+    "uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0",
+  );
+  expect(cdxStep).toContain("subject-checksums: ${{ runner.temp }}/installer-subjects.txt");
+  expect(cdxStep).toContain("sbom-path: ${{ runner.temp }}/sbom.cargo.cdx.json");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("needs: [preflight, tests, prepare, release, macos-frontend, macos-arch, macos-bundle, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
