@@ -100,6 +100,23 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local verification (core, mobile, and portable E2E)
+
+`packages/waylode-core` and `apps/mobile` keep standalone lockfiles (they are not root Bun workspaces). Before running `bun run ci:local` or the individual subpackage checks on a fresh checkout, install their dependencies explicitly:
+
+```bash
+bun install --frozen-lockfile --cwd packages/waylode-core
+bun install --frozen-lockfile --cwd apps/mobile
+```
+
+Then run the full local gate (`bun run ci:local`) or invoke individual root scripts:
+
+- `bun run check:core` — typecheck `packages/waylode-core`
+- `bun run test:core` — run `packages/waylode-core` tests
+- `bun run check:mobile` — typecheck `apps/mobile`
+- `bun run test:mobile` — run `apps/mobile` tests
+- `bun run test:e2e:portable` — run the portable `tests/e2e` tier2–tier5 Vitest suites
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

@@ -158,6 +158,11 @@ describe("release workflow contracts", () => {
     expect(tests).toContain("run: bun run check:ipc");
     expect(tests).toContain("run: bun run check:types");
     expect(tests).toContain("run: bun run check:brand-assets");
+    expect(tests).toContain("run: bun run check:core");
+    expect(tests).toContain("run: bun run test:core");
+    expect(tests).toContain("run: bun run check:mobile");
+    expect(tests).toContain("run: bun run test:mobile");
+    expect(tests).toContain("run: bun run test:e2e:portable");
     expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
     expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
     expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");

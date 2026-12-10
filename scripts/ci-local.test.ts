@@ -60,6 +60,25 @@ function npmScripts(text: string): Set<string> {
   return found;
 }
 
+/**
+ * Unwrapped `bun --cwd <dir> <cmd>` or `bun x vitest` / `bunx vitest` commands
+ * in workflow YAML. Because `npmScripts` matches only `bun run <script>`, an
+ * unwrapped command bypasses `ci:local` parity enforcement; push workflows must
+ * route checks through named root `package.json` scripts instead.
+ * (`bun install --frozen-lockfile --cwd <dir>` is dependency installation and
+ * does not match `\bbun\s+--cwd\b`.)
+ */
+function unwrappedBunChecks(text: string): string[] {
+  const found: string[] = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/#.*$/, "");
+    for (const match of line.matchAll(/\b(?:bun\s+--cwd\s+\S+\s+\S+|bun\s+x\s+vitest\b|bunx\s+vitest\b)/g)) {
+      found.push(match[0]);
+    }
+  }
+  return found;
+}
+
 const PUSH_WORKFLOWS = ["ci.yml", "coverage.yml"];
 const ALL_WORKFLOWS = ["ci.yml", "coverage.yml", "release.yml", "e2e-desktop.yml"];
 
@@ -90,6 +109,54 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     const local = gateScripts();
     const missing = [...remote].filter((script) => !local.has(script)).sort();
     expect(missing).toEqual([]);
+  });
+
+  it("rejects unwrapped bun --cwd and bun x vitest commands in push workflows", () => {
+    // Verify the detector catches unwrapped commands while allowing `bun install --frozen-lockfile --cwd ...`.
+    expect(
+      unwrappedBunChecks([
+        "run: bun install --frozen-lockfile --cwd packages/waylode-core",
+        "# comment mentioning bun --cwd apps/mobile test and bun x vitest",
+        "run: bun run test:core",
+      ].join("\n")),
+    ).toEqual([]);
+    expect(
+      unwrappedBunChecks([
+        "bun --cwd packages/waylode-core typecheck",
+        "bun --cwd apps/mobile test",
+        "bun x vitest run --config vitest.e2e.config.ts",
+        "bunx vitest run",
+      ].join("\n")),
+    ).toEqual([
+      "bun --cwd packages/waylode-core typecheck",
+      "bun --cwd apps/mobile test",
+      "bun x vitest",
+      "bunx vitest",
+    ]);
+
+    for (const file of PUSH_WORKFLOWS) {
+      expect(unwrappedBunChecks(workflow(file)), `unwrapped bun check in ${file}`).toEqual([]);
+    }
+  });
+
+  it("runs core, mobile, and portable E2E suites through named root scripts after build", () => {
+    const buildIdx = GATES.findIndex((gate) => gate.id === "build");
+    expect(buildIdx).toBeGreaterThan(-1);
+    const expected: [string, string][] = [
+      ["core-typecheck", "check:core"],
+      ["core-tests", "test:core"],
+      ["mobile-typecheck", "check:mobile"],
+      ["mobile-tests", "test:mobile"],
+      ["e2e-portable", "test:e2e:portable"],
+    ];
+    for (const [id, script] of expected) {
+      const idx = GATES.findIndex((gate) => gate.id === id);
+      expect(idx, `missing gate ${id}`).toBeGreaterThan(buildIdx);
+      const gate = GATES[idx];
+      expect(gate.program).toBe("bun");
+      expect(gate.args).toEqual(["run", script]);
+      expect(gate.covers).toEqual([`bun run ${script}`]);
+    }
   });
 
   it("claims no coverage of a step the workflows no longer run", () => {

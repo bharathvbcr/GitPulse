@@ -129,27 +129,28 @@ jobs:
           path: coverage/lcov.info
           if-no-files-found: error
 
-      - name: Core Package Typecheck & Tests (waylode-core)
-        run: |
-          bun install --frozen-lockfile --cwd packages/waylode-core
-          bun --cwd packages/waylode-core typecheck
-          bun --cwd packages/waylode-core test
+      - name: Install Core Package Dependencies (waylode-core)
+        run: bun install --frozen-lockfile --cwd packages/waylode-core
 
-      - name: Mobile App Typecheck & Tests (apps/mobile)
-        run: |
-          bun install --frozen-lockfile --cwd apps/mobile
-          bun --cwd apps/mobile typecheck
-          bun --cwd apps/mobile test
+      - name: Core Package Typecheck (waylode-core)
+        run: bun run check:core
+
+      - name: Core Package Tests (waylode-core)
+        run: bun run test:core
+
+      - name: Install Mobile App Dependencies (apps/mobile)
+        run: bun install --frozen-lockfile --cwd apps/mobile
+
+      - name: Mobile App Typecheck (apps/mobile)
+        run: bun run check:mobile
+
+      - name: Mobile App Tests (apps/mobile)
+        run: bun run test:mobile
 
       # tier1-feature-coverage.test.ts invokes Cargo and assumes sibling local
       # checkouts (DevCouncil), so hosted coverage runs the portable tier2..tier5 E2E suites.
       - name: E2E Portable Suites (Vitest)
-        run: |
-          bun x vitest run --config vitest.e2e.config.ts \
-            tests/e2e/tier2-boundary-corner.test.ts \
-            tests/e2e/tier3-cross-feature.test.ts \
-            tests/e2e/tier4-application-scenarios.test.ts \
-            tests/e2e/tier5-adversarial-hardening.test.ts
+        run: bun run test:e2e:portable
 
       # The worktree-overlay, agent-bus radar and worktree-seed tests drive the
       # real `devmap` CLI, which no runner has: without it they fail with
