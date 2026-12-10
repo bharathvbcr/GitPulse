@@ -10,6 +10,7 @@
   import { sameRepo, isCaseInsensitiveFs, displayName } from "../repos/paths";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { createScrimGuard } from "../ui/scrimGuard";
   import { LAYERS } from "../ui/layers";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { shellOwnsKey } from "../keyboard/terminalFocus";
@@ -238,6 +239,8 @@
     inputEl?.focus();
   }
 
+  const scrim = createScrimGuard(close);
+
   function changePage(next: number) {
     page = Math.max(0, Math.min(next, pageCount - 1));
     highlighted = 0;
@@ -407,9 +410,10 @@
   {/if}
 {:else if isOpen}
   <div role="dialog" aria-modal="true" aria-labelledby="command-palette-title" data-command-palette tabindex="-1"
-    onclick={event => { if (event.target === event.currentTarget) close(); }}
+    onpointerdown={scrim.onpointerdown}
+    onclick={scrim.onclick}
     onkeydown={event => event.stopPropagation()}
-    in:fade={backdropFade()} out:fade={handingOff ? { duration: 0 } : backdropFadeOut()} class="gp-scrim palette-scrim bg-black/40" style="z-index: {LAYERS.MODAL}">
+    in:fade={backdropFade()} out:fade={handingOff ? { duration: 0 } : backdropFadeOut()} class="gp-scrim palette-scrim bg-black/50" style="z-index: {LAYERS.MODAL}">
     <!-- Immediate teardown restores focus before a follow-on prompt mounts. -->
     <div use:trapFocus={{ initial: () => inputEl ?? null }} in:scale={cardScale()} out:scale={handingOff ? { duration: 0 } : cardScaleOut()} class="palette-card gp-card bg-surface text-textPrimary border border-edgeStrong shadow-float">
       <header class="palette-header">

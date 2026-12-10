@@ -3,6 +3,8 @@
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { createScrimGuard } from "../ui/scrimGuard";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import {
     ALTERNATE_ANSWER,
@@ -55,11 +57,13 @@
   }
 
   function handleKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
+    if (isDialogEscape(event)) {
       event.preventDefault();
       cancelPrompt();
     }
   }
+
+  const scrim = createScrimGuard(cancelPrompt);
 </script>
 
 {#if pending && options}
@@ -68,11 +72,12 @@
     aria-modal="true"
     aria-label={options.title}
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && cancelPrompt()}
+    onpointerdown={scrim.onpointerdown}
+    onclick={scrim.onclick}
     onkeydown={handleKeydown}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
     style="z-index: {LAYERS.PROMPT}"
   >
     <!-- autofocus:false — the $effect below focuses the input or confirm

@@ -12,6 +12,8 @@
     cardScaleOut,
   } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { createScrimGuard } from "../ui/scrimGuard";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
   import { Download, FolderOpen, Check } from "@lucide/svelte";
@@ -101,6 +103,8 @@
   function requestClose() {
     guardedDismiss(isCloning, onClose);
   }
+
+  const scrim = createScrimGuard(requestClose);
 </script>
 
 {#if isOpen}
@@ -109,11 +113,12 @@
     aria-modal="true"
     aria-labelledby="clone-modal-title"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
+    onpointerdown={scrim.onpointerdown}
+    onclick={scrim.onclick}
+    onkeydown={(e) => isDialogEscape(e) && requestClose()}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
     style="z-index: {LAYERS.MODAL}"
   >
     <div

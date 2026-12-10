@@ -17,6 +17,7 @@
   import { Merge, X } from "@lucide/svelte";
   import { portal } from "../dom/portal";
   import { trapFocus } from "../ui/focusTrap";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
   import { fade, scale } from "svelte/transition";
@@ -56,7 +57,7 @@
   function close() { if (!busy) onClose(); }
   function key(event: KeyboardEvent) {
     event.stopPropagation();
-    if (event.key === "Escape") { event.preventDefault(); close(); }
+    if (isDialogEscape(event)) { event.preventDefault(); close(); }
   }
 </script>
 

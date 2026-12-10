@@ -13,6 +13,7 @@
     cardScaleOut,
   } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { createScrimGuard } from "../ui/scrimGuard";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
   import { LAYERS } from "../ui/layers";
@@ -929,6 +930,7 @@
       title: `Render a tab as ${width} columns`,
     }));
 
+  const scrim = createScrimGuard(() => onClose?.());
 </script>
 
 {#if isOpen}
@@ -937,7 +939,8 @@
     aria-modal="true"
     aria-labelledby="settings-modal-title"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
+    onpointerdown={scrim.onpointerdown}
+    onclick={scrim.onclick}
     onkeydown={(e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
@@ -949,7 +952,7 @@
     }}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim {peekPreview ? 'bg-black/5' : 'bg-black/40'} flex items-center justify-center p-4 select-none gp-gpu transition-colors"
+    class="gp-scrim {peekPreview ? 'bg-black/5' : 'bg-black/50'} flex items-center justify-center p-4 select-none gp-gpu transition-colors"
     style="z-index: {LAYERS.MODAL}"
   >
     <div

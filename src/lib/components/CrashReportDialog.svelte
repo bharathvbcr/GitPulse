@@ -10,6 +10,7 @@
    * than one that may be offered again at the next launch, and says so.
    */
   import { onMount } from "svelte";
+  import { fade, scale } from "svelte/transition";
   import { AlertTriangle, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { toastStore } from "../stores/toastStore";
@@ -19,6 +20,8 @@
   import { trapFocus } from "../ui/focusTrap";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import Checkbox from "./Checkbox.svelte";
   import {
     buildReport,
@@ -267,12 +270,24 @@
     aria-modal="true"
     aria-labelledby="crash-report-title"
     aria-describedby="crash-report-description"
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4"
+    tabindex="-1"
+    onkeydown={(e) => {
+      if (isDialogEscape(e) && !busy) {
+        e.preventDefault();
+        e.stopPropagation();
+        void resolve(false);
+      }
+    }}
+    in:fade={backdropFade()}
+    out:fade={backdropFadeOut()}
+    class="gp-scrim bg-black/50 flex items-center justify-center p-4"
     style="z-index: {LAYERS.MODAL}"
     data-testid="crash-report-dialog"
   >
     <div
       use:trapFocus={{ autofocus: false }}
+      in:scale={cardScale()}
+      out:scale={cardScaleOut()}
       class="gp-card w-full max-w-2xl max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
     >
       <div class="p-5 pb-3 flex items-start justify-between gap-3">

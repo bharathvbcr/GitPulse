@@ -84,6 +84,8 @@
     cardScaleOut,
   } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
+  import { createScrimGuard } from "../ui/scrimGuard";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
   import { copyText } from "../desktop/clipboard";
@@ -554,6 +556,8 @@
       logBusy = null;
     }
   }
+
+  const scrim = createScrimGuard(() => onClose?.());
 </script>
 
 {#if isOpen}
@@ -562,11 +566,12 @@
     aria-modal="true"
     aria-label="Diagnostics"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => e.key === "Escape" && onClose?.()}
+    onpointerdown={scrim.onpointerdown}
+    onclick={scrim.onclick}
+    onkeydown={(e) => isDialogEscape(e) && onClose?.()}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
     style="z-index: {LAYERS.MODAL}"
   >
     <div

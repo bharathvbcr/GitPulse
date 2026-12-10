@@ -12,6 +12,8 @@
   } from "../ui/transitions";
   import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
   import { trapFocus } from "../ui/focusTrap";
+  import { createScrimGuard } from "../ui/scrimGuard";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
@@ -127,6 +129,8 @@
       });
     }
   }
+
+  const scrim = createScrimGuard(requestClose);
 </script>
 
 {#if isOpen}
@@ -135,11 +139,12 @@
     aria-modal="true"
     aria-labelledby="rebase-modal-title"
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && requestClose()}
-    onkeydown={(e) => e.key === "Escape" && requestClose()}
+    onpointerdown={scrim.onpointerdown}
+    onclick={scrim.onclick}
+    onkeydown={(e) => isDialogEscape(e) && requestClose()}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
     style="z-index: {LAYERS.MODAL}"
   >
     <!-- Modal Card -->

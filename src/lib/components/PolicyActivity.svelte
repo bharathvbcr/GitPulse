@@ -31,8 +31,11 @@
     type CapabilityGrant,
     type PolicyDryRunResult,
   } from "../harness/policySimulator";
+  import { fade, scale } from "svelte/transition";
   import { LAYERS } from "../ui/layers";
   import { trapFocus } from "../ui/focusTrap";
+  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
+  import { isDialogEscape } from "../keyboard/dialogEscape";
 
   /**
    * Policy activity, as a disclosure on Work → Overview: the grant ledger and
@@ -664,16 +667,28 @@
 
 {#if grantModalOpen}
   <div
-    class="fixed inset-0 gp-scrim flex items-center justify-center p-4"
+    class="fixed inset-0 gp-scrim bg-black/50 flex items-center justify-center p-4"
     style:z-index={LAYERS.MODAL}
     role="dialog"
     aria-modal="true"
     aria-label="Grant scoped capability"
+    tabindex="-1"
     data-testid="policy-grant-modal"
+    onkeydown={(e) => {
+      if (isDialogEscape(e) && !grantSubmitting) {
+        e.preventDefault();
+        e.stopPropagation();
+        grantModalOpen = false;
+      }
+    }}
+    in:fade={backdropFade()}
+    out:fade={backdropFadeOut()}
     use:trapFocus
   >
     <form
       class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"
+      in:scale={cardScale()}
+      out:scale={cardScaleOut()}
       onsubmit={submitCapabilityGrant}
     >
       <div class="flex items-center justify-between gap-2">
