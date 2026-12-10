@@ -219,6 +219,51 @@ operation records closed on 2026-10-08, below). Physical Windows/Linux execution
 sleep/wake/display testing remain separate from these deterministic queue and
 filesystem tests.
 
+## Native rendering budgets
+
+The appearance pipeline (`src/lib/ui/appearance/apply.ts`), slider controls
+(`src/lib/components/Slider.svelte`), and macOS native rendering switches
+(`src/lib/desktop/nativeRendering.ts`) enforce explicit frontend rendering
+budgets so customization stays responsive and power-efficient under load:
+
+- **Themes and custom palettes.** `installAppearance` subscribes through the
+  narrow `appearancePrefs` selector (`src/lib/stores/interfaceStore.ts`), so
+  unrelated interface preference updates trigger zero `planAppearance` runs and
+  zero root DOM mutations. `writeAppearance` diffs against the previous
+  `AppearancePlan` and skips `setProperty`, `removeProperty`, `setAttribute`,
+  and `removeAttribute` for unchanged entries. Palette derivation
+  (`deriveTokens`) is memoized by theme, active custom or mod theme colors, and
+  resolved accent.
+- **Glass materials.** The 4.5:1 WCAG text-contrast proof (`measureFloor` in
+  `src/lib/ui/appearance/materialModel.ts`) is computed once at load for the
+  shipped dark/light palettes and memoized per `(theme, custom/mod theme,
+  accent, fieldLevel, fieldHue)` for active custom or mod themes. Dragging the
+  material intensity or float blur slider reuses the cached floor without
+  re-running the contrast sweep, and `Slider.svelte` + `installAppearance`
+  coalesce rapid `oninput` bursts to at most one root style write per animation
+  frame.
+- **Float blur.** Backdrop blur applies only to floating surfaces (`.gp-menu`,
+  `shadow-float`, `shadow-pop`), never to full-viewport scrims (one blur per
+  dialog). Radius is clamped to `0..40 px` (`FLOAT_BLUR_MAX`), and `0 px`
+  stamps `data-float-blur="off"` (`backdrop-filter: none`, avoiding a zero-blur
+  backdrop root). When `hostLoadPulse` is enabled and reports battery power,
+  serious/critical thermal state, memory pressure or compressor thrash, or CPU
+  load above `BUSY_LOAD` (`0.75` per logical core), `hostHeadroom`
+  (`src/lib/ui/appearance/hostHeadroom.ts`) steps float blur down to
+  `data-float-blur="off"` with a visible notice in Settings and restores the
+  saved radius automatically once headroom returns.
+- **120 Hz rendering.** Opt-in macOS high-refresh rendering (`highRefresh` via
+  `cmd_native_rendering_apply`) is gated by both host capability and
+  `hostHeadroom`. Under battery, serious/critical thermal state, memory
+  pressure, or CPU load above `BUSY_LOAD`, `requestFor` withholds `highRefresh`
+  without mutating the user's saved preference, surfaces the reason in
+  `AppearanceSettings.svelte`, and reconciles back to the saved preference once
+  headroom returns.
+- **Mods.** Enabled Tier 1+ mod theme layers flow through the same memoized
+  `deriveTokens` and `measureFloor` caches and diffed `writeAppearance` writer
+  as imported custom themes, so active mod themes do not multiply per-frame
+  style recalculation or contrast sweeps during slider drags.
+
 Closed since (2026-10-07):
 
 - **Scope deferral covers repository state and metrics.** Repository-state
