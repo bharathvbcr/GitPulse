@@ -207,8 +207,19 @@ export interface CodeintelStatus {
   rebuild_required?: boolean;
   schema_outdated?: boolean;
   degraded_reason?: string | null;
-  coverage_gaps?: CodeintelCoverageGaps | null;
+  /**
+   * `serde_json::Value` on the Rust side, so the wire twin is `unknown`;
+   * `parseCodeintelStatus` narrows it to {@link CodeintelCoverageGaps}.
+   */
+  coverage_gaps?: unknown | null;
   quarantined_count?: number | null;
+  /** `serde_json::Value` on the Rust side; `parseCodeintelStatus` narrows it to an object. */
+  resolution_rate?: unknown | null;
+}
+
+/** What `parseCodeintelStatus` returns: the wire status with its JSON fields narrowed. */
+export interface ParsedCodeintelStatus extends CodeintelStatus {
+  coverage_gaps?: CodeintelCoverageGaps | null;
   resolution_rate?: Record<string, unknown> | null;
 }
 
@@ -567,7 +578,7 @@ function optionalRecord(value: unknown): Record<string, unknown> | null | undefi
 export function parseCodeintelStatus(
   value: unknown,
   command = "cmd_codeintel_status",
-): CodeintelStatus {
+): ParsedCodeintelStatus {
   if (!isRecord(value)) {
     throw new Error(`${command} returned no payload`);
   }

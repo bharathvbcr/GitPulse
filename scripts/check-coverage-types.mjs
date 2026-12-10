@@ -587,6 +587,13 @@ function normalizeRustType(type) {
   const map = /^(?:BTreeMap|HashMap|IndexMap)<String,(.*)>$/.exec(stripTypePath(compact));
   if (map) return `Record<string,${normalizeRustType(map[1])}>`;
   if (compact === "String" || compact === "&str" || compact === "str") return "string";
+  // `serde_json::Value` is any JSON value: Rust makes no claim about its
+  // shape, so its only honest TypeScript twin is `unknown`. Only the
+  // qualified spelling is read this way; a bare `Value` stays a named token,
+  // since it may be some other module's struct. A TS twin that wants a
+  // precise shape declares `unknown` on the wire interface and narrows it in
+  // a parser, rather than claiming a shape the Rust side never promised.
+  if (compact === "serde_json::Value") return "unknown";
   // serde writes a path as a JSON string (and refuses one that is not UTF-8),
   // so `PathBuf` meets TypeScript's `string`.
   if (stripTypePath(compact) === "PathBuf") return "string";

@@ -439,6 +439,25 @@ describe("wire-shape normalization", () => {
     expect(rust?.get("d")?.type).toBe("string[]");
   });
 
+  it("reads a qualified serde_json::Value as unknown, and only unknown matches it", () => {
+    const rust = structOf(
+      `pub struct J { pub a: serde_json::Value, pub b: Option<serde_json::Value>, pub c: Value }`,
+      "J",
+    );
+    expect(rust?.get("a")?.type).toBe("unknown");
+    expect(rust?.get("b")?.type).toBe("null|unknown");
+    // A bare `Value` may be any module's struct, so it stays a named token.
+    expect(rust?.get("c")?.type).toBe("Value");
+    const ts = parseTsInterfaces(
+      `export interface J { a: unknown; b: unknown | null; c: Record<string, unknown> | null }`,
+      ["J"],
+    ).interfaces.get("J")?.props;
+    expect(ts?.get("a")?.type).toBe(rust?.get("a")?.type);
+    expect(ts?.get("b")?.type).toBe(rust?.get("b")?.type);
+    // A precise TS shape is a claim Rust never made: still drift.
+    expect(ts?.get("c")?.type).not.toBe(rust?.get("b")?.type);
+  });
+
   it("reads a string-keyed map as the Record its TypeScript twin declares, value type included", () => {
     const rust = structOf(
       `pub struct V {
