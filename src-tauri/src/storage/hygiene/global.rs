@@ -379,6 +379,10 @@ pub struct CleanerCandidate {
 const SCOPE_REPOSITORY: &str = "repository";
 const SCOPE_WORKTREE_CACHE: &str = "worktree-cache";
 const SCOPE_PRUNE_WORKTREE: &str = "prune-worktree";
+const PROVIDER_DEVMAP_BASES: &str = "devmap-bases";
+/// Short wait on `<common_git_dir>/devmap/bases/.lock` so background hygiene
+/// yields cleanly when a worktree provision is actively publishing a base.
+const DEVMAP_BASES_LOCK_WAIT: Duration = Duration::from_secs(2);
 fn repository_scope() -> String {
     SCOPE_REPOSITORY.into()
 }
@@ -670,13 +674,15 @@ impl Cleaner {
     fn long_lived_report(&self, config: &CleanerConfig, inventory: &mut CleanerInventory) {
         let home = self.long_lived_home();
         let claude_dirs = self.long_lived_claude_dirs(&mut inventory.issues);
-        inventory.long_lived = super::long_lived::report(
+        let mut items = super::long_lived::report(
             &config.long_lived_paths,
             &config.roots,
             &home,
             &claude_dirs,
             &self.cancel,
         );
+        items.append(&mut inventory.long_lived);
+        inventory.long_lived = items;
     }
     /// The live Claude sessions, read now.
     fn agent_live(&self) -> super::agent::LiveSessions {
@@ -722,6 +728,15 @@ impl Cleaner {
         #[cfg(test)]
         if let Some(check) = self.quiet_override {
             return check(&candidate.repo_path);
+        }
+        if candidate.provider == PROVIDER_DEVMAP_BASES {
+            if let Some(reason) = scheduled_wait_reason() {
+                return Err(CommandError::typed(
+                    IpcErrorKind::DeferredUnderLoad,
+                    format!("Host shedding background work ({reason})"),
+                ));
+            }
+            return Ok(());
         }
         match candidate.scope.as_str() {
             SCOPE_WORKTREE_CACHE => {
@@ -1287,6 +1302,7 @@ impl Cleaner {
         };
         let start = Instant::now();
         let discovered: BTreeSet<PathBuf> = found.repos.clone();
+        let mut seen_bases_dirs: BTreeSet<PathBuf> = BTreeSet::new();
         // The agent scratch scope reads the process table and the agent
         // detectors once for the whole inspection; a check that cannot run
         // keeps what it guards, so a failure here only costs candidates.
@@ -1505,6 +1521,35 @@ impl Cleaner {
             );
             if measure {
                 result.long_lived.extend(unstacked);
+            }
+            if let Some((_common_git_dir, bases_report, long_lived_item)) =
+                inventory_devmap_bases_for_repo(
+                    &repo,
+                    &excludes,
+                    &mut seen_bases_dirs,
+                    &mut result.issues,
+                )
+            {
+                if measure {
+                    result.long_lived.push(long_lived_item);
+                }
+                if scopes.worktree_caches {
+                    let policy = devmap_bases_policy(scopes, None);
+                    let (prunable_bytes, evidence) =
+                        estimate_prunable_devmap_bases(&bases_report, &policy);
+                    if prunable_bytes > 0 && result.candidates.len() < 512 {
+                        result.candidates.push(CleanerCandidate {
+                            repo_path: repo_path.into(),
+                            path: bases_report.bases_dir,
+                            provider: PROVIDER_DEVMAP_BASES.into(),
+                            bytes: prunable_bytes,
+                            scope: SCOPE_WORKTREE_CACHE.into(),
+                            private_bytes: Some(prunable_bytes),
+                            branch: None,
+                            evidence,
+                        });
+                    }
+                }
             }
         }
         if let Some(agent) = agent.as_mut() {
@@ -2174,6 +2219,68 @@ impl Cleaner {
                     row.bytes_after = Some(0);
                     return Ok(());
                 }
+                if candidate.provider == PROVIDER_DEVMAP_BASES {
+                    let remaining = config.max_run_bytes.saturating_sub(attempted);
+                    if remaining == 0 {
+                        return Err("Candidate exceeds the remaining byte budget".into());
+                    }
+                    attempted_targets += 1;
+                    row.status = "running".into();
+                    run.items.push(row.clone());
+                    if let Err(error) = self.record(run) {
+                        journal_failed = true;
+                        return Err(error);
+                    }
+                    let _mutation_lock = self.lock("mutation.lock")?;
+                    self.still_authorized(config, &run.id)?;
+                    self.quiet_tree(&candidate, scopes)?;
+                    if discovery::roots(&config.exclusions, true)?
+                        .iter()
+                        .any(|p| Path::new(&candidate.path).starts_with(p))
+                    {
+                        return Err("Target is excluded".into());
+                    }
+                    gate(&candidate.repo_path, None, &candidate.path)?;
+                    self.still_authorized(config, &run.id)?;
+                    let common_git_dir =
+                        devmap_query::common_git_dir_for_checkout(Path::new(&candidate.repo_path))
+                            .ok_or_else(|| {
+                                CommandError::from("Repository common git directory unavailable")
+                            })?;
+                    let expected_bases_dir = devmap_query::bases_root_dir(&common_git_dir);
+                    if expected_bases_dir != Path::new(&candidate.path) {
+                        return Err(
+                            "Candidate path does not match repository DevMap bases directory"
+                                .into(),
+                        );
+                    }
+                    let policy = devmap_bases_policy(scopes, Some(remaining));
+                    let report = devmap_query::prune_bases_waiting(
+                        &common_git_dir,
+                        &policy,
+                        DEVMAP_BASES_LOCK_WAIT,
+                    )
+                    .map_err(|err| {
+                        CommandError::from(format!("DevMap base pruning yielded cleanly: {err}"))
+                    })?;
+                    attempted = attempted.saturating_add(report.reclaimed_bytes);
+                    row.status = "completed".into();
+                    row.bytes_before = report.before_bytes;
+                    row.bytes_after = Some(report.after_bytes);
+                    row.message = format!(
+                        "Pruned DevMap base snapshots: reclaimed {} bytes (removed {} snapshot(s), {} stale stage dir(s); {} snapshot(s) remaining{}).",
+                        report.reclaimed_bytes,
+                        report.removed_snapshots.len(),
+                        report.removed_stage_dirs,
+                        report.after_snapshot_count,
+                        if report.budget_limited {
+                            ", stopped at run byte budget"
+                        } else {
+                            ""
+                        }
+                    );
+                    return Ok(());
+                }
                 let retention = if candidate.scope == SCOPE_WORKTREE_CACHE {
                     scopes.worktree_idle_days
                 } else {
@@ -2651,6 +2758,9 @@ pub(crate) fn quiet_worktree(worktree: &str, branch: Option<&str>) -> Result<(),
 /// What one state refusal covers, so a refusal is asked once per run per
 /// tree it judges: the repository, the producing project, or the worktree.
 fn veto_key(candidate: &CleanerCandidate, scopes: ReclaimScopes) -> String {
+    if candidate.provider == PROVIDER_DEVMAP_BASES {
+        return format!("devmap-bases\0{}", candidate.path);
+    }
     match candidate.scope.as_str() {
         SCOPE_PRUNE_WORKTREE => candidate.path.clone(),
         super::agent::SCOPE_SESSION => candidate.path.clone(),
@@ -2898,6 +3008,163 @@ pub(super) fn detect_oversized_unstacked_devcouncil_for_repo(
         }
     }
     items
+}
+
+/// Builds the bounded DevMap base pruning policy derived from the cleaner's
+/// `worktree_caches` scope and remaining run byte budget.
+pub(super) fn devmap_bases_policy(
+    scopes: ReclaimScopes,
+    max_reclaim_bytes: Option<u64>,
+) -> devmap_query::PruneBasesPolicy {
+    devmap_query::PruneBasesPolicy {
+        max_bytes: Some(devmap_query::DEFAULT_BASES_MAX_BYTES),
+        max_age_secs: Some(u64::from(scopes.worktree_idle_days).saturating_mul(86_400)),
+        prune_superseded: true,
+        prune_orphaned_donors: true,
+        stage_grace_secs: devmap_query::DEFAULT_STAGE_GRACE_SECS,
+        max_reclaim_bytes,
+        now_unix_ms: None,
+    }
+}
+
+/// Estimates how many bytes under `<common_git_dir>/devmap/bases/` would be
+/// reclaimed under `policy` without taking `_bases_lock` or mutating disk.
+pub(super) fn estimate_prunable_devmap_bases(
+    report: &devmap_query::BasesInventoryReport,
+    policy: &devmap_query::PruneBasesPolicy,
+) -> (u64, Vec<String>) {
+    let now_ms = policy
+        .now_unix_ms
+        .unwrap_or_else(|| super::now().saturating_mul(1000));
+    let stage_grace_ms = policy.stage_grace_secs.saturating_mul(1000);
+    let max_age_ms = policy.max_age_secs.map(|s| s.saturating_mul(1000));
+
+    let mut prunable_bytes = 0u64;
+    let mut remaining_bytes = report.total_bytes;
+    let mut stale_stages = 0usize;
+    for stage in &report.stage_dirs {
+        if now_ms.saturating_sub(stage.mtime_unix_ms) >= stage_grace_ms {
+            stale_stages += 1;
+            prunable_bytes = prunable_bytes.saturating_add(stage.bytes);
+            remaining_bytes = remaining_bytes.saturating_sub(stage.bytes);
+        }
+    }
+
+    let mut superseded = 0usize;
+    let mut orphaned = 0usize;
+    let mut expired = 0usize;
+    let mut kept = Vec::new();
+    for snap in &report.snapshots {
+        let is_expired =
+            max_age_ms.is_some_and(|limit| now_ms.saturating_sub(snap.created_at_unix_ms) > limit);
+        if policy.prune_superseded && snap.superseded {
+            superseded += 1;
+            prunable_bytes = prunable_bytes.saturating_add(snap.bytes);
+            remaining_bytes = remaining_bytes.saturating_sub(snap.bytes);
+        } else if policy.prune_orphaned_donors && snap.orphaned_donor {
+            orphaned += 1;
+            prunable_bytes = prunable_bytes.saturating_add(snap.bytes);
+            remaining_bytes = remaining_bytes.saturating_sub(snap.bytes);
+        } else if is_expired {
+            expired += 1;
+            prunable_bytes = prunable_bytes.saturating_add(snap.bytes);
+            remaining_bytes = remaining_bytes.saturating_sub(snap.bytes);
+        } else {
+            kept.push(snap);
+        }
+    }
+
+    let mut over_budget = 0usize;
+    if let Some(max_bytes) = policy.max_bytes {
+        for snap in kept {
+            if remaining_bytes > max_bytes {
+                over_budget += 1;
+                prunable_bytes = prunable_bytes.saturating_add(snap.bytes);
+                remaining_bytes = remaining_bytes.saturating_sub(snap.bytes);
+            }
+        }
+    }
+
+    let mut evidence = Vec::new();
+    if superseded > 0 {
+        evidence.push(format!("{superseded} superseded snapshot(s)"));
+    }
+    if orphaned > 0 {
+        evidence.push(format!("{orphaned} orphaned-donor snapshot(s)"));
+    }
+    if expired > 0 {
+        evidence.push(format!("{expired} expired snapshot(s)"));
+    }
+    if over_budget > 0 {
+        evidence.push(format!("{over_budget} over-budget snapshot(s)"));
+    }
+    if stale_stages > 0 {
+        evidence.push(format!("{stale_stages} stale staging dir(s)"));
+    }
+    (prunable_bytes, evidence)
+}
+
+/// Inventories `<common_git_dir>/devmap/bases/` for a discovered repository
+/// without relaxing `.git` protection in generic tree sweeps.
+pub(super) fn inventory_devmap_bases_for_repo(
+    repo: &Path,
+    excludes: &[PathBuf],
+    seen_bases_dirs: &mut BTreeSet<PathBuf>,
+    issues: &mut Vec<String>,
+) -> Option<(
+    PathBuf,
+    devmap_query::BasesInventoryReport,
+    super::long_lived::LongLivedItem,
+)> {
+    let common_git_dir = devmap_query::common_git_dir_for_checkout(repo)?;
+    let bases_dir = devmap_query::bases_root_dir(&common_git_dir);
+    if !bases_dir.is_dir() {
+        return None;
+    }
+    if excludes
+        .iter()
+        .any(|e| repo.starts_with(e) || bases_dir.starts_with(e))
+    {
+        return None;
+    }
+    let canon_bases = crate::engine::process::canonicalize_plain(&bases_dir).unwrap_or(bases_dir);
+    if !seen_bases_dirs.insert(canon_bases) {
+        return None;
+    }
+    match devmap_query::inventory_bases(&common_git_dir) {
+        Ok(report) if report.snapshot_count > 0 || report.stage_dir_count > 0 => {
+            let label = if report.stage_dir_count > 0 {
+                format!(
+                    "DevMap shared base snapshots ({} snapshot(s), {} staging dir(s))",
+                    report.snapshot_count, report.stage_dir_count
+                )
+            } else {
+                format!(
+                    "DevMap shared base snapshots ({} snapshot(s))",
+                    report.snapshot_count
+                )
+            };
+            let item = super::long_lived::LongLivedItem {
+                label,
+                path: report.bases_dir.clone(),
+                bytes: Some(report.total_bytes),
+                at_least: false,
+                error: None,
+            };
+            Some((common_git_dir, report, item))
+        }
+        Ok(_) => None,
+        Err(err) => {
+            push_issue(
+                issues,
+                format!(
+                    "{}: could not inventory DevMap base snapshots: {err}",
+                    repo.display()
+                ),
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]

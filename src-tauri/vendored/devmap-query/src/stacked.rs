@@ -290,6 +290,107 @@ pub struct GcBasesReport {
     pub removed_generations: Vec<u32>,
 }
 
+/// Default maximum retained bytes under `<common_git_dir>/devmap/bases/` (1 GiB).
+pub const DEFAULT_BASES_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default maximum age in seconds for retained base snapshots (14 days).
+pub const DEFAULT_BASES_MAX_AGE_SECS: u64 = 14 * 86_400;
+/// Grace window before an abandoned `.stage-*` directory is considered stale (1 hour).
+pub const DEFAULT_STAGE_GRACE_SECS: u64 = 60 * 60;
+
+/// Metadata for a single `gen-<G>-<head12>-<src8>` base snapshot directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseSnapshotEntry {
+    pub dir_name: String,
+    pub generation_id: u32,
+    pub source_tag: String,
+    pub bytes: u64,
+    pub created_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_root: Option<String>,
+    pub orphaned_donor: bool,
+    pub superseded: bool,
+}
+
+/// Metadata for a `.stage-*` staging directory inside `<common_git_dir>/devmap/bases/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageDirEntry {
+    pub dir_name: String,
+    pub bytes: u64,
+    pub mtime_unix_ms: u64,
+}
+
+/// Read-only inventory of `<common_git_dir>/devmap/bases/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasesInventoryReport {
+    pub bases_dir: String,
+    pub snapshot_count: usize,
+    pub total_bytes: u64,
+    pub stage_dir_count: usize,
+    pub stage_bytes: u64,
+    pub superseded_count: usize,
+    pub orphaned_donor_count: usize,
+    pub snapshots: Vec<BaseSnapshotEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_dirs: Vec<StageDirEntry>,
+}
+
+/// Policy bounds for pruning `<common_git_dir>/devmap/bases/` under `_bases_lock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneBasesPolicy {
+    /// Maximum total bytes to retain under `bases/`. When exceeded, oldest
+    /// snapshots are evicted until usage is at or below this cap.
+    pub max_bytes: Option<u64>,
+    /// Maximum age in seconds for retained snapshots. Snapshots older than this
+    /// are pruned regardless of whether they are the newest for their donor.
+    pub max_age_secs: Option<u64>,
+    /// Prune snapshots superseded by a newer generation from the same donor.
+    pub prune_superseded: bool,
+    /// Prune snapshots whose `BaseManifest.source_repo_root` no longer exists.
+    pub prune_orphaned_donors: bool,
+    /// Minimum age in seconds before a `.stage-*` directory is reclaimed as stale.
+    pub stage_grace_secs: u64,
+    /// Optional upper bound on bytes reclaimed in a single run (for hygiene
+    /// `max_run_bytes` budgeting).
+    pub max_reclaim_bytes: Option<u64>,
+    /// Optional clock override in unix milliseconds (defaults to wall clock).
+    pub now_unix_ms: Option<u64>,
+}
+
+impl Default for PruneBasesPolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes: Some(DEFAULT_BASES_MAX_BYTES),
+            max_age_secs: Some(DEFAULT_BASES_MAX_AGE_SECS),
+            prune_superseded: true,
+            prune_orphaned_donors: true,
+            stage_grace_secs: DEFAULT_STAGE_GRACE_SECS,
+            max_reclaim_bytes: None,
+            now_unix_ms: None,
+        }
+    }
+}
+
+/// Result of a bounded pruning pass over `<common_git_dir>/devmap/bases/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneBasesReport {
+    pub bases_dir: String,
+    pub before_snapshot_count: usize,
+    pub before_bytes: u64,
+    pub after_snapshot_count: usize,
+    pub after_bytes: u64,
+    pub reclaimed_bytes: u64,
+    pub removed_snapshots: Vec<String>,
+    pub removed_superseded: usize,
+    pub removed_orphaned_donors: usize,
+    pub removed_expired: usize,
+    pub removed_over_budget: usize,
+    pub removed_stage_dirs: usize,
+    pub reclaimed_stage_bytes: u64,
+    pub retained_generations: Vec<u32>,
+    pub removed_generations: Vec<u32>,
+    pub budget_limited: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackedStatus {
     pub worktree_root: String,
@@ -416,6 +517,13 @@ fn lock_bases(common_git_dir: &Path, wait: std::time::Duration) -> Result<Ordere
 
 pub fn bases_root_dir(common_git_dir: &Path) -> PathBuf {
     common_git_dir.join("devmap").join("bases")
+}
+
+/// Resolve the canonical common `.git` directory for a registered checkout or
+/// linked worktree, matching the resolution used by [`publish_base_snapshot`].
+pub fn common_git_dir_for_checkout(repo_root: &Path) -> Option<PathBuf> {
+    let canon = repo_root.canonicalize().ok()?;
+    registered_common_git_dir(&canon)
 }
 
 pub fn base_generation_dir(common_git_dir: &Path, key: &BaseKey) -> PathBuf {
@@ -1601,6 +1709,347 @@ pub fn gc_unused_bases_waiting(
     Ok(GcBasesReport {
         retained_generations,
         removed_generations,
+    })
+}
+
+fn path_mtime_unix_ms(path: &Path) -> u64 {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn dir_size_no_follow(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(path) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            if let Ok(entries) = fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    total
+}
+
+fn is_orphaned_donor_root(source_repo_root: &str) -> bool {
+    let p = Path::new(source_repo_root);
+    !p.is_absolute() || !p.is_dir()
+}
+
+fn scan_bases_dir(bases_dir: &Path) -> Result<BasesInventoryReport> {
+    let mut snapshots: Vec<BaseSnapshotEntry> = Vec::new();
+    let mut stage_dirs: Vec<StageDirEntry> = Vec::new();
+
+    for entry in fs::read_dir(bases_dir)
+        .with_context(|| format!("cannot read bases directory {}", bases_dir.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+
+        if let Some((gen_id, src8)) = parse_base_dir_name(name_str) {
+            let bytes = dir_size_no_follow(&path);
+            let mtime_ms = path_mtime_unix_ms(&path);
+            let manifest = read_base_manifest(&path).ok();
+            let created_at_unix_ms = manifest
+                .as_ref()
+                .map(|m| m.created_at_unix_ms)
+                .unwrap_or(mtime_ms);
+            let source_repo_root = manifest.map(|m| m.source_repo_root);
+            let orphaned_donor = source_repo_root
+                .as_deref()
+                .is_some_and(is_orphaned_donor_root);
+            snapshots.push(BaseSnapshotEntry {
+                dir_name: name_str.to_string(),
+                generation_id: gen_id,
+                source_tag: src8,
+                bytes,
+                created_at_unix_ms,
+                source_repo_root,
+                orphaned_donor,
+                superseded: false,
+            });
+        } else if name_str.starts_with(".stage-") {
+            let bytes = dir_size_no_follow(&path);
+            let mtime_unix_ms = path_mtime_unix_ms(&path);
+            stage_dirs.push(StageDirEntry {
+                dir_name: name_str.to_string(),
+                bytes,
+                mtime_unix_ms,
+            });
+        }
+    }
+
+    let mut newest_per_source: BTreeMap<String, u32> = BTreeMap::new();
+    for snap in &snapshots {
+        let slot = newest_per_source
+            .entry(snap.source_tag.clone())
+            .or_insert(snap.generation_id);
+        *slot = (*slot).max(snap.generation_id);
+    }
+
+    let mut superseded_count = 0usize;
+    let mut orphaned_donor_count = 0usize;
+    let mut snapshot_bytes = 0u64;
+    for snap in &mut snapshots {
+        if newest_per_source.get(&snap.source_tag) != Some(&snap.generation_id) {
+            snap.superseded = true;
+            superseded_count += 1;
+        }
+        if snap.orphaned_donor {
+            orphaned_donor_count += 1;
+        }
+        snapshot_bytes = snapshot_bytes.saturating_add(snap.bytes);
+    }
+
+    snapshots.sort_by(|a, b| {
+        (a.created_at_unix_ms, a.generation_id, &a.dir_name).cmp(&(
+            b.created_at_unix_ms,
+            b.generation_id,
+            &b.dir_name,
+        ))
+    });
+    stage_dirs.sort_by(|a, b| (a.mtime_unix_ms, &a.dir_name).cmp(&(b.mtime_unix_ms, &b.dir_name)));
+
+    let stage_bytes = stage_dirs
+        .iter()
+        .fold(0u64, |acc, d| acc.saturating_add(d.bytes));
+
+    Ok(BasesInventoryReport {
+        bases_dir: bases_dir.to_string_lossy().into_owned(),
+        snapshot_count: snapshots.len(),
+        total_bytes: snapshot_bytes.saturating_add(stage_bytes),
+        stage_dir_count: stage_dirs.len(),
+        stage_bytes,
+        superseded_count,
+        orphaned_donor_count,
+        snapshots,
+        stage_dirs,
+    })
+}
+
+/// Read-only inventory of `<common_git_dir>/devmap/bases/`: measures published
+/// `gen-<G>-<head12>-<src8>` snapshots and `.stage-*` staging directories,
+/// classifies superseded generations and orphaned donors via
+/// `BaseManifest.source_repo_root`, and never creates or mutates any files.
+pub fn inventory_bases(common_git_dir: &Path) -> Result<BasesInventoryReport> {
+    let common_canon = common_git_dir
+        .canonicalize()
+        .with_context(|| format!("cannot canonicalize {}", common_git_dir.display()))?;
+    let bases_dir = bases_root_dir(&common_canon);
+    if !bases_dir.is_dir() {
+        return Ok(BasesInventoryReport {
+            bases_dir: bases_dir.to_string_lossy().into_owned(),
+            snapshot_count: 0,
+            total_bytes: 0,
+            stage_dir_count: 0,
+            stage_bytes: 0,
+            superseded_count: 0,
+            orphaned_donor_count: 0,
+            snapshots: Vec::new(),
+            stage_dirs: Vec::new(),
+        });
+    }
+    scan_bases_dir(&bases_dir)
+}
+
+/// Policy-bounded pruning of `<common_git_dir>/devmap/bases/` under `_bases_lock`.
+///
+/// Active stacked lanes serve their own private clone under
+/// `<state>/codeintel/stack/`, so pruning shared cache entries under `bases/`
+/// never invalidates or touches any active worktree lane.
+pub fn prune_bases(common_git_dir: &Path, policy: &PruneBasesPolicy) -> Result<PruneBasesReport> {
+    prune_bases_waiting(common_git_dir, policy, BASES_LOCK_WAIT)
+}
+
+/// [`prune_bases`] with an explicit `_bases_lock` wait timeout, allowing
+/// callers (such as background hygiene sweeps and tests) to yield cleanly when
+/// a concurrent publish holds the lock.
+pub fn prune_bases_waiting(
+    common_git_dir: &Path,
+    policy: &PruneBasesPolicy,
+    wait: std::time::Duration,
+) -> Result<PruneBasesReport> {
+    let common_canon = common_git_dir
+        .canonicalize()
+        .with_context(|| format!("cannot canonicalize {}", common_git_dir.display()))?;
+    let bases_dir = bases_root_dir(&common_canon);
+    if !bases_dir.is_dir() {
+        return Ok(PruneBasesReport {
+            bases_dir: bases_dir.to_string_lossy().into_owned(),
+            before_snapshot_count: 0,
+            before_bytes: 0,
+            after_snapshot_count: 0,
+            after_bytes: 0,
+            reclaimed_bytes: 0,
+            removed_snapshots: Vec::new(),
+            removed_superseded: 0,
+            removed_orphaned_donors: 0,
+            removed_expired: 0,
+            removed_over_budget: 0,
+            removed_stage_dirs: 0,
+            reclaimed_stage_bytes: 0,
+            retained_generations: Vec::new(),
+            removed_generations: Vec::new(),
+            budget_limited: false,
+        });
+    }
+
+    let _bases_lock = lock_bases(&common_canon, wait)?;
+    let inventory = scan_bases_dir(&bases_dir)?;
+    let now_ms = policy.now_unix_ms.unwrap_or_else(now_unix_ms);
+    let stage_grace_ms = policy.stage_grace_secs.saturating_mul(1000);
+    let max_age_ms = policy.max_age_secs.map(|s| s.saturating_mul(1000));
+
+    let before_snapshot_count = inventory.snapshot_count;
+    let before_bytes = inventory.total_bytes;
+    let mut remaining_bytes = before_bytes;
+    let mut reclaimed_bytes = 0u64;
+    let mut removed_stage_dirs = 0usize;
+    let mut reclaimed_stage_bytes = 0u64;
+    let mut removed_snapshots = Vec::new();
+    let mut removed_superseded = 0usize;
+    let mut removed_orphaned_donors = 0usize;
+    let mut removed_expired = 0usize;
+    let mut removed_over_budget = 0usize;
+    let mut removed_generations = Vec::new();
+    let mut budget_limited = false;
+
+    let fits_reclaim_budget = |reclaimed: u64, candidate: u64| -> bool {
+        policy
+            .max_reclaim_bytes
+            .is_none_or(|cap| reclaimed.saturating_add(candidate) <= cap)
+    };
+
+    // Phase 1: Reclaim stale `.stage-*` directories past the grace window.
+    for stage in &inventory.stage_dirs {
+        let age_ms = now_ms.saturating_sub(stage.mtime_unix_ms);
+        if age_ms < stage_grace_ms {
+            continue;
+        }
+        if !fits_reclaim_budget(reclaimed_bytes, stage.bytes) {
+            budget_limited = true;
+            continue;
+        }
+        let stage_path = bases_dir.join(&stage.dir_name);
+        remove_readonly_tree(&stage_path)
+            .with_context(|| format!("cannot remove stale stage dir {}", stage_path.display()))?;
+        removed_stage_dirs += 1;
+        reclaimed_stage_bytes = reclaimed_stage_bytes.saturating_add(stage.bytes);
+        reclaimed_bytes = reclaimed_bytes.saturating_add(stage.bytes);
+        remaining_bytes = remaining_bytes.saturating_sub(stage.bytes);
+    }
+
+    // Phase 2: Reclaim superseded, orphaned-donor, and expired snapshots (oldest first).
+    let mut kept_snapshots: Vec<BaseSnapshotEntry> = Vec::with_capacity(inventory.snapshots.len());
+    for snap in inventory.snapshots {
+        let expired =
+            max_age_ms.is_some_and(|limit| now_ms.saturating_sub(snap.created_at_unix_ms) > limit);
+        let reason = if policy.prune_superseded && snap.superseded {
+            Some(0u8)
+        } else if policy.prune_orphaned_donors && snap.orphaned_donor {
+            Some(1u8)
+        } else if expired {
+            Some(2u8)
+        } else {
+            None
+        };
+
+        if let Some(kind) = reason {
+            if !fits_reclaim_budget(reclaimed_bytes, snap.bytes) {
+                budget_limited = true;
+                kept_snapshots.push(snap);
+                continue;
+            }
+            let snap_path = bases_dir.join(&snap.dir_name);
+            remove_readonly_tree(&snap_path)
+                .with_context(|| format!("cannot remove base snapshot {}", snap_path.display()))?;
+            match kind {
+                0 => removed_superseded += 1,
+                1 => removed_orphaned_donors += 1,
+                _ => removed_expired += 1,
+            }
+            removed_snapshots.push(snap.dir_name);
+            removed_generations.push(snap.generation_id);
+            reclaimed_bytes = reclaimed_bytes.saturating_add(snap.bytes);
+            remaining_bytes = remaining_bytes.saturating_sub(snap.bytes);
+        } else {
+            kept_snapshots.push(snap);
+        }
+    }
+
+    // Phase 3: Enforce max_bytes cap by evicting oldest remaining snapshots.
+    let mut retained_snapshots: Vec<BaseSnapshotEntry> = Vec::with_capacity(kept_snapshots.len());
+    if let Some(max_bytes) = policy.max_bytes {
+        for snap in kept_snapshots {
+            if remaining_bytes > max_bytes {
+                if !fits_reclaim_budget(reclaimed_bytes, snap.bytes) {
+                    budget_limited = true;
+                    retained_snapshots.push(snap);
+                    continue;
+                }
+                let snap_path = bases_dir.join(&snap.dir_name);
+                remove_readonly_tree(&snap_path).with_context(|| {
+                    format!(
+                        "cannot remove over-budget base snapshot {}",
+                        snap_path.display()
+                    )
+                })?;
+                removed_over_budget += 1;
+                removed_snapshots.push(snap.dir_name);
+                removed_generations.push(snap.generation_id);
+                reclaimed_bytes = reclaimed_bytes.saturating_add(snap.bytes);
+                remaining_bytes = remaining_bytes.saturating_sub(snap.bytes);
+            } else {
+                retained_snapshots.push(snap);
+            }
+        }
+    } else {
+        retained_snapshots = kept_snapshots;
+    }
+
+    let retained_generations = retained_snapshots.iter().map(|s| s.generation_id).collect();
+    let after_snapshot_count = retained_snapshots.len();
+
+    Ok(PruneBasesReport {
+        bases_dir: bases_dir.to_string_lossy().into_owned(),
+        before_snapshot_count,
+        before_bytes,
+        after_snapshot_count,
+        after_bytes: remaining_bytes,
+        reclaimed_bytes,
+        removed_snapshots,
+        removed_superseded,
+        removed_orphaned_donors,
+        removed_expired,
+        removed_over_budget,
+        removed_stage_dirs,
+        reclaimed_stage_bytes,
+        retained_generations,
+        removed_generations,
+        budget_limited,
     })
 }
 

@@ -176,6 +176,12 @@ SUBCOMMANDS:
       --prune            Evict oldest blobs and invalidated manifests above --max-bytes
       --max-bytes <n>    Maximum retained blob bytes when --prune is set (default: 4 GiB)
 
+    bases-stats          Inspect or prune <git-common-dir>/devmap/bases shared DevMap snapshots
+      --repo <path>      Repository checkout path (required)
+      --prune            Prune superseded, orphaned-donor, expired, over-budget snapshots and stale .stage-* dirs
+      --max-bytes <n>    Maximum retained snapshot bytes when --prune is set (default: 1 GiB)
+      --max-age-days <n> Optional maximum snapshot age in days when --prune is set
+
     campaign             Enforce formal multi-lane leases, SHA-256 BULLETIN & sole-integrator commits
       --repo <path>      Repository checkout path (required)
       --action <act>     init | status | audit | register-lane | acquire-lease | release-lease | bulletin | stage | integrate
@@ -346,6 +352,12 @@ enum Subcommand {
         repo: String,
         prune: bool,
         max_bytes: Option<u64>,
+    },
+    BasesStats {
+        repo: String,
+        prune: bool,
+        max_bytes: Option<u64>,
+        max_age_days: Option<u64>,
     },
     Campaign(Box<CampaignArgs>),
     LandBatch {
@@ -925,6 +937,46 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 repo: require_flag(repo, "--repo", "cache-stats").map_err(map_err)?,
                 prune,
                 max_bytes,
+            }
+        }
+        "bases-stats" => {
+            let mut repo = None;
+            let mut prune = false;
+            let mut max_bytes = None;
+            let mut max_age_days = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--repo" => repo = Some(take_val(rest, &mut i, "--repo").map_err(map_err)?),
+                    "--prune" => prune = true,
+                    "--max-bytes" => {
+                        let raw = take_val(rest, &mut i, "--max-bytes").map_err(map_err)?;
+                        let parsed = raw.parse::<u64>().map_err(|_| {
+                            (json_mode, format!("invalid u64 for --max-bytes: {raw:?}"))
+                        })?;
+                        max_bytes = Some(parsed);
+                    }
+                    "--max-age-days" => {
+                        let raw = take_val(rest, &mut i, "--max-age-days").map_err(map_err)?;
+                        let parsed = raw.parse::<u64>().map_err(|_| {
+                            (
+                                json_mode,
+                                format!("invalid u64 for --max-age-days: {raw:?}"),
+                            )
+                        })?;
+                        max_age_days = Some(parsed);
+                    }
+                    other => {
+                        return Err((json_mode, format!("unknown flag for bases-stats: {other}")))
+                    }
+                }
+                i += 1;
+            }
+            Subcommand::BasesStats {
+                repo: require_flag(repo, "--repo", "bases-stats").map_err(map_err)?,
+                prune,
+                max_bytes,
+                max_age_days,
             }
         }
         "campaign" => {
@@ -2017,6 +2069,52 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 "ok": true,
                 "report": report,
             }))
+        }
+        Subcommand::BasesStats {
+            repo,
+            prune,
+            max_bytes,
+            max_age_days,
+        } => {
+            waylode_lib::repository_trust::require(Path::new(&repo))
+                .map_err(CommandError::into_message)?;
+            let family =
+                resolve_worktree_family(&repo, &repo).map_err(CommandError::into_message)?;
+            let common_git_dir = devmap_query::common_git_dir_for_checkout(Path::new(
+                &family.worktree,
+            ))
+            .ok_or_else(|| {
+                format!(
+                    "cannot resolve common git directory for {}",
+                    family.worktree.display()
+                )
+            })?;
+            if prune {
+                let policy = devmap_query::PruneBasesPolicy {
+                    max_bytes: Some(max_bytes.unwrap_or(devmap_query::DEFAULT_BASES_MAX_BYTES)),
+                    max_age_secs: max_age_days.map(|days| days.saturating_mul(86_400)),
+                    prune_superseded: true,
+                    prune_orphaned_donors: true,
+                    stage_grace_secs: devmap_query::DEFAULT_STAGE_GRACE_SECS,
+                    max_reclaim_bytes: None,
+                    now_unix_ms: None,
+                };
+                let report = devmap_query::prune_bases(&common_git_dir, &policy)
+                    .map_err(|err| err.to_string())?;
+                Ok(json!({
+                    "ok": true,
+                    "pruned": true,
+                    "report": report,
+                }))
+            } else {
+                let report = devmap_query::inventory_bases(&common_git_dir)
+                    .map_err(|err| err.to_string())?;
+                Ok(json!({
+                    "ok": true,
+                    "pruned": false,
+                    "report": report,
+                }))
+            }
         }
         Subcommand::Campaign(camp) => {
             let CampaignArgs {
@@ -3332,5 +3430,170 @@ mod tests {
         assert_eq!(batch["outcomes"][2]["ok"], json!(true));
         assert_eq!(run_git(repo, &["show", "main:one.txt"]), "one");
         assert_eq!(run_git(repo, &["show", "main:two.txt"]), "two");
+    }
+
+    #[test]
+    fn parse_cli_supports_bases_stats_flags_and_rejects_bad_values() {
+        let parsed = parse_cli(&vec_str(&[
+            "--json",
+            "bases-stats",
+            "--repo",
+            "/tmp/repo",
+            "--prune",
+            "--max-bytes",
+            "1048576",
+            "--max-age-days",
+            "7",
+        ]))
+        .expect("bases-stats");
+        assert_eq!(
+            parsed,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::BasesStats {
+                    repo: "/tmp/repo".to_string(),
+                    prune: true,
+                    max_bytes: Some(1_048_576),
+                    max_age_days: Some(7),
+                },
+            }
+        );
+
+        let bad_bytes = parse_cli(&vec_str(&[
+            "bases-stats",
+            "--repo",
+            "/tmp/repo",
+            "--max-bytes",
+            "not-a-u64",
+        ]))
+        .expect_err("invalid --max-bytes must fail");
+        assert!(bad_bytes.1.contains("invalid u64 for --max-bytes"));
+
+        let bad_days = parse_cli(&vec_str(&[
+            "bases-stats",
+            "--repo",
+            "/tmp/repo",
+            "--max-age-days",
+            "oops",
+        ]))
+        .expect_err("invalid --max-age-days must fail");
+        assert!(bad_days.1.contains("invalid u64 for --max-age-days"));
+    }
+
+    #[test]
+    fn bases_stats_cli_prunes_to_max_bytes_and_preserves_active_stacked_lane() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let anchor = tmp.path().join("anchor");
+        std::fs::create_dir_all(&anchor).unwrap();
+        run_git(&anchor, &["init", "-q", "-b", "main"]);
+        run_git(&anchor, &["config", "user.name", "Test"]);
+        run_git(&anchor, &["config", "user.email", "test@example.com"]);
+        std::fs::write(anchor.join(".gitignore"), ".devcouncil/\n").unwrap();
+        run_git(&anchor, &["add", ".gitignore"]);
+        run_git(&anchor, &["commit", "-q", "-m", "init"]);
+        let head = run_git(&anchor, &["rev-parse", "HEAD"]);
+
+        // Seed a minimal valid DevMap store in the anchor so a real stacked lane can be provisioned.
+        let anchor_canon = anchor.canonicalize().unwrap();
+        let db_path = devmap_extract::paths::store_path(&anchor_canon);
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let store = devmap_store::Store::open(&db_path).expect("open anchor store");
+            store.bind_repo_root(&anchor_canon).expect("bind_repo_root");
+            drop(store);
+            let conn = rusqlite::Connection::open(&db_path).expect("open sqlite");
+            conn.execute(
+                "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+                 VALUES (1, 0.0, ?1, ?2, ?3)",
+                (
+                    &head,
+                    r#"{"total_files":0,"total_symbols":0,"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                    anchor_canon.to_string_lossy().as_ref(),
+                ),
+            )
+            .expect("insert generation");
+        }
+
+        // Create a linked worktree and provision a real stacked lane from the anchor.
+        let linked = tmp.path().join("lane-1");
+        run_git(
+            &anchor,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/stacked-lane",
+                linked.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let linked_canon = linked.canonicalize().unwrap();
+        let lease = devmap_query::provision_stacked_worktree(&anchor_canon, &linked_canon)
+            .expect("provision stacked worktree");
+        assert_eq!(lease.generation_id, 1);
+
+        // Add an extra orphaned snapshot under <common_git_dir>/devmap/bases/ to verify multi-snapshot pruning.
+        let common_git = devmap_query::common_git_dir_for_checkout(&anchor_canon).unwrap();
+        let bases_dir = devmap_query::bases_root_dir(&common_git);
+        let extra_dir = bases_dir.join("gen-9-dddddddddddd-99999999");
+        std::fs::create_dir_all(&extra_dir).unwrap();
+        std::fs::write(extra_dir.join("base.sqlite"), vec![b'a'; 32_768]).unwrap();
+        let orphan_manifest = devmap_query::BaseManifest {
+            format_version: devmap_query::STACK_FORMAT_VERSION,
+            generation_id: 9,
+            schema_version: devmap_store::schema::CURRENT_SCHEMA_VERSION,
+            source_repo_root: tmp
+                .path()
+                .join("deleted-donor")
+                .to_string_lossy()
+                .into_owned(),
+            head_sha: head.clone(),
+            epoch: "e".repeat(32),
+            created_at_unix_ms: 1_000,
+            base_sqlite_sha256: "f".repeat(64),
+            csr_sha256: None,
+        };
+        std::fs::write(
+            extra_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&orphan_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let repo_str = anchor_canon.to_string_lossy().into_owned();
+        let _trust = SessionTrustGuard::grant(&repo_str);
+
+        // 1. Read-only inspection reports both snapshots.
+        let inspected = execute_subcommand(Subcommand::BasesStats {
+            repo: repo_str.clone(),
+            prune: false,
+            max_bytes: None,
+            max_age_days: None,
+        })
+        .expect("bases-stats inspect");
+        assert_eq!(inspected["ok"], json!(true));
+        assert_eq!(inspected["pruned"], json!(false));
+        assert_eq!(inspected["report"]["snapshot_count"], json!(2));
+        assert_eq!(inspected["report"]["orphaned_donor_count"], json!(1));
+        assert!(inspected["report"]["total_bytes"].as_u64().unwrap() >= 32_768);
+
+        // 2. CLI prune with --max-bytes 0 removes ALL shared entries under <common_git_dir>/devmap/bases/.
+        let pruned = execute_subcommand(Subcommand::BasesStats {
+            repo: repo_str,
+            prune: true,
+            max_bytes: Some(0),
+            max_age_days: None,
+        })
+        .expect("bases-stats --prune --max-bytes 0");
+        assert_eq!(pruned["ok"], json!(true));
+        assert_eq!(pruned["pruned"], json!(true));
+        assert_eq!(pruned["report"]["after_snapshot_count"], json!(0));
+        assert_eq!(pruned["report"]["after_bytes"], json!(0));
+        assert!(pruned["report"]["reclaimed_bytes"].as_u64().unwrap() >= 32_768);
+
+        // 3. Active stacked lane remains openable and queryable because its private <state>/codeintel/stack/ clone is untouched.
+        let stacked = devmap_query::StackedStore::open(&linked_canon)
+            .expect("active stacked lane must remain queryable after pruning shared bases");
+        assert_eq!(stacked.lease().generation_id, 1);
     }
 }
