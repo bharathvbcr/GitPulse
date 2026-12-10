@@ -25,7 +25,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `reason` of a `running` row whose session an older-protocol terminal host holds.
@@ -324,6 +324,99 @@ struct LedgerState {
     early_exits: std::collections::VecDeque<EarlyExit>,
 }
 
+struct EmitCoalescerState {
+    running: bool,
+    pending: bool,
+}
+
+/// Coalesces rapid `emit_view` triggers onto a single background worker so
+/// bursts produce at most one active scan and one queued follow-up scan.
+struct EmitCoalescer {
+    state: Mutex<EmitCoalescerState>,
+}
+
+impl EmitCoalescer {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(EmitCoalescerState {
+                running: false,
+                pending: false,
+            }),
+        }
+    }
+
+    fn schedule<F>(self: &Arc<Self>, work: F)
+    where
+        F: Fn() + Send + 'static,
+    {
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.running {
+                guard.pending = true;
+                return;
+            }
+            guard.running = true;
+            guard.pending = false;
+        }
+
+        let coalescer = Arc::clone(self);
+        let spawned = crate::supervisor::spawn_one_of_many(
+            "terminal-ledger-emit",
+            "terminal session ledger view",
+            move || {
+                struct RunningGuard<'a> {
+                    coalescer: &'a EmitCoalescer,
+                    armed: bool,
+                }
+                impl Drop for RunningGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            let mut guard = self
+                                .coalescer
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            guard.running = false;
+                            guard.pending = false;
+                        }
+                    }
+                }
+
+                let mut running_guard = RunningGuard {
+                    coalescer: &coalescer,
+                    armed: true,
+                };
+                loop {
+                    work();
+                    let mut guard = coalescer
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.pending {
+                        guard.pending = false;
+                    } else {
+                        guard.running = false;
+                        running_guard.armed = false;
+                        break;
+                    }
+                }
+            },
+        );
+        if let Err(error) = spawned {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.running = false;
+            guard.pending = false;
+            log::warn!(target: "terminal", "ledger view emitter did not start: {error}");
+        }
+    }
+}
+
 /// Thread-safe, bounded durable store for hosted terminal tab recovery rows.
 pub struct SessionLedger {
     path: Option<PathBuf>,
@@ -347,6 +440,8 @@ pub struct SessionLedger {
     /// (or may hold) them: terminal id to the reason shown. Rebuilt on every
     /// reconcile, never persisted.
     elsewhere: Mutex<HashMap<String, &'static str>>,
+    /// Coalesces bursts of `emit_view` calls onto a single background worker.
+    emit_coalescer: Arc<EmitCoalescer>,
 }
 
 /// What a close needs to know about a session, from its ledger row.
@@ -375,6 +470,7 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            emit_coalescer: Arc::new(EmitCoalescer::new()),
         }
     }
 
@@ -426,6 +522,7 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            emit_coalescer: Arc::new(EmitCoalescer::new()),
         };
         // Before anything can deliver an exit: rows an older build recorded
         // as clean for sessions whose outcome it never saw become offers.
@@ -1244,21 +1341,24 @@ impl SessionLedger {
     /// Attaches a per-row error when Reopen fails (e.g., gone `cwd`) without
     /// withdrawing the row so it stays listed (`S2-03`).
     pub fn record_reopen_failure(&self, row_id: &str, error: String) -> Option<SessionLedgerOffer> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut updated: Option<StoredRow> = None;
-        for entry in &mut guard.entries {
-            let Entry::Valid(row) = entry else { continue };
-            if row.row_id == row_id && !row.withdrawn {
-                row.last_error = Some(error.clone());
-                updated = Some(row.as_ref().clone());
-                break;
+        let row = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut updated: Option<StoredRow> = None;
+            for entry in &mut guard.entries {
+                let Entry::Valid(row) = entry else { continue };
+                if row.row_id == row_id && !row.withdrawn {
+                    row.last_error = Some(error.clone());
+                    updated = Some(row.as_ref().clone());
+                    break;
+                }
             }
-        }
-        let row = updated?;
-        self.persist_locked(&guard.entries);
+            let row = updated?;
+            self.persist_locked(&guard.entries);
+            row
+        };
         Some(project_valid_row(&row, |prov, sid| {
             conversation::check_session_resumability(prov, Some(sid), Path::new(&row.cwd))
         }))
@@ -1266,6 +1366,7 @@ impl SessionLedger {
 
     /// Verifies right now whether `row_id` can be reopened (`check_reopen`
     /// with an injected transcript probe for deterministic testing).
+    #[cfg(test)]
     pub(crate) fn check_reopen_with<F>(
         &self,
         row_id: &str,
@@ -1274,78 +1375,138 @@ impl SessionLedger {
     where
         F: FnMut(&str, &str) -> conversation::Transcript,
     {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut found: Option<SessionLedgerOffer> = None;
-        let mut dirty = false;
-        for entry in &mut guard.entries {
-            match entry {
-                Entry::Corrupt {
-                    row_id: id, detail, ..
-                }
-                | Entry::UnsupportedVersion {
-                    row_id: id, detail, ..
-                } if id == row_id => {
-                    found = Some(project_corrupt_row(id, detail));
-                    break;
-                }
-                Entry::Valid(row) if row.row_id == row_id && !row.withdrawn => {
-                    let check = conversation::check_session_resumability_with(
-                        &row.launcher,
-                        row.native_id.as_deref(),
-                        Path::new(&row.cwd),
-                        |prov, sid| probe(prov, sid),
-                    );
-                    if !check.resumable {
-                        if row.last_error != check.reason {
-                            row.last_error = check.reason.clone();
-                            dirty = true;
-                        }
-                    } else if row.last_error.take().is_some() {
-                        dirty = true;
-                    }
-                    found = Some(project_valid_row_with_status(row, check));
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if dirty {
-            self.persist_locked(&guard.entries);
-        }
-        found
-            .map(|offer| SessionReopenCheck { offer })
-            .ok_or_else(|| format!("Session ledger row {row_id:?} was not found."))
+        self.check_reopen_with_checkout(row_id, |prov, sid, _cwd| probe(prov, sid))
     }
 
-    /// Verifies right now whether `row_id` can be reopened against real disk
-    /// transcripts and checkout paths.
-    pub fn check_reopen(&self, row_id: &str) -> Result<SessionReopenCheck, String> {
-        let configs = conversation::claude_config_dirs();
-        let agy_homes = conversation::antigravity_homes();
-        self.check_reopen_with(row_id, |provider, sid| {
-            probe_with_dirs(&configs, &agy_homes, provider, sid)
+    fn check_reopen_with_checkout<F>(
+        &self,
+        row_id: &str,
+        mut probe: F,
+    ) -> Result<SessionReopenCheck, String>
+    where
+        F: FnMut(&str, &str, &Path) -> conversation::Transcript,
+    {
+        let mut target_row = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut target: Option<StoredRow> = None;
+            for entry in &guard.entries {
+                match entry {
+                    Entry::Corrupt {
+                        row_id: id, detail, ..
+                    }
+                    | Entry::UnsupportedVersion {
+                        row_id: id, detail, ..
+                    } if id == row_id => {
+                        return Ok(SessionReopenCheck {
+                            offer: project_corrupt_row(id, detail),
+                        });
+                    }
+                    Entry::Valid(row) if row.row_id == row_id && !row.withdrawn => {
+                        target = Some(row.as_ref().clone());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            target.ok_or_else(|| format!("Session ledger row {row_id:?} was not found."))?
+        };
+
+        let cwd = Path::new(&target_row.cwd);
+        let check = conversation::check_session_resumability_with(
+            &target_row.launcher,
+            target_row.native_id.as_deref(),
+            cwd,
+            |prov, sid| probe(prov, sid, cwd),
+        );
+
+        let desired_last_error = if !check.resumable {
+            check.reason.clone()
+        } else {
+            None
+        };
+        if target_row.last_error != desired_last_error {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut dirty = false;
+            for entry in &mut guard.entries {
+                if let Entry::Valid(row) = entry {
+                    if row.row_id == row_id && !row.withdrawn {
+                        if row.last_error != desired_last_error {
+                            row.last_error = desired_last_error.clone();
+                            dirty = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if dirty {
+                self.persist_locked(&guard.entries);
+            }
+            target_row.last_error = desired_last_error;
+        }
+
+        Ok(SessionReopenCheck {
+            offer: project_valid_row_with_status(&target_row, check),
         })
     }
 
+    pub(crate) fn check_reopen_in_dirs(
+        &self,
+        row_id: &str,
+        configs: &conversation::ClaudeConfigDirs,
+        agy_homes: &[PathBuf],
+    ) -> Result<SessionReopenCheck, String> {
+        self.check_reopen_with_checkout(row_id, |provider, sid, cwd| {
+            probe_fresh_with_dirs(configs, agy_homes, provider, sid, Some(cwd))
+        })
+    }
+
+    /// Verifies right now whether `row_id` can be reopened against real disk
+    /// transcripts and checkout paths, bypassing and refreshing the shared
+    /// transcript cache for the requested session.
+    pub fn check_reopen(&self, row_id: &str) -> Result<SessionReopenCheck, String> {
+        let configs = conversation::claude_config_dirs();
+        let agy_homes = conversation::antigravity_homes();
+        self.check_reopen_in_dirs(row_id, &configs, &agy_homes)
+    }
+
     /// Projects the durable ledger with an injected transcript probe (for tests).
+    #[cfg(test)]
     pub(crate) fn view_with<F>(&self, mut probe: F) -> SessionLedgerView
     where
         F: FnMut(&str, &str) -> conversation::Transcript,
     {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if settle_reopens(&mut guard.entries, now_ms()) {
-            self.persist_locked(&guard.entries);
-        }
+        self.view_with_checkout(|prov, sid, _cwd| probe(prov, sid))
+    }
+
+    fn view_with_checkout<F>(&self, mut probe: F) -> SessionLedgerView
+    where
+        F: FnMut(&str, &str, &Path) -> conversation::Transcript,
+    {
+        let (entries, load_error, elsewhere) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if settle_reopens(&mut guard.entries, now_ms()) {
+                self.persist_locked(&guard.entries);
+            }
+            let elsewhere = self
+                .elsewhere
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            (guard.entries.clone(), guard.load_error.clone(), elsewhere)
+        };
+
         // Rows an unconfirmed reopen is standing in for: hidden while it runs
         // even when they name no conversation (agy's continue sentinel).
-        let reopening: HashSet<&str> = guard
-            .entries
+        let reopening: HashSet<&str> = entries
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Valid(row) if row.resume_unconfirmed && !row.withdrawn => {
@@ -1354,13 +1515,8 @@ impl SessionLedger {
                 _ => None,
             })
             .collect();
-        let elsewhere = self
-            .elsewhere
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
         let mut offers = Vec::new();
-        if let Some(err) = &guard.load_error {
+        if let Some(err) = &load_error {
             offers.push(project_corrupt_row("corrupt-ledger-file", err));
         }
         // Cache repeated (provider, session_id) transcript filesystem probes within one view build.
@@ -1369,8 +1525,7 @@ impl SessionLedger {
         // conversation that is running again offers nothing. A conversation
         // continued in a later tab that then ended cleanly, or was closed,
         // must not be offered again from an older row.
-        let mut taken: HashSet<(String, String)> = guard
-            .entries
+        let mut taken: HashSet<(String, String)> = entries
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Valid(row)
@@ -1381,7 +1536,7 @@ impl SessionLedger {
                 _ => None,
             })
             .collect();
-        for entry in guard.entries.iter().rev() {
+        for entry in entries.iter().rev() {
             match entry {
                 Entry::Corrupt { row_id, detail, .. }
                 | Entry::UnsupportedVersion { row_id, detail, .. } => {
@@ -1417,17 +1572,18 @@ impl SessionLedger {
                     {
                         continue;
                     }
+                    let row_cwd = Path::new(&row.cwd);
                     let offer = project_valid_row(row, |prov, sid| {
                         conversation::check_session_resumability_with(
                             prov,
                             Some(sid),
-                            Path::new(&row.cwd),
+                            row_cwd,
                             |p, s| {
                                 let key = (p.to_owned(), s.to_owned());
                                 if let Some(hit) = cache.get(&key) {
                                     return clone_transcript(hit);
                                 }
-                                let fresh = probe(p, s);
+                                let fresh = probe(p, s, row_cwd);
                                 cache.insert(key, clone_transcript(&fresh));
                                 fresh
                             },
@@ -1450,18 +1606,44 @@ impl SessionLedger {
         }
     }
 
+    pub(crate) fn view_in_dirs(
+        &self,
+        configs: &conversation::ClaudeConfigDirs,
+        agy_homes: &[PathBuf],
+    ) -> SessionLedgerView {
+        self.view_with_checkout(|provider, sid, cwd| {
+            probe_cached_with_dirs(configs, agy_homes, provider, sid, Some(cwd))
+        })
+    }
+
     /// Projects the durable ledger against live transcript directories on disk.
     pub fn view(&self) -> SessionLedgerView {
         let configs = conversation::claude_config_dirs();
         let agy_homes = conversation::antigravity_homes();
-        self.view_with(|provider, sid| probe_with_dirs(&configs, &agy_homes, provider, sid))
+        self.view_in_dirs(&configs, &agy_homes)
     }
 
-    /// Emits `SESSION_LEDGER_EVENT` to all webview listeners with the current view.
+    /// Schedules a coalesced background projection and emits `SESSION_LEDGER_EVENT`
+    /// to all webview listeners without blocking the caller.
     #[cfg(feature = "gui")]
-    pub fn emit_view<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>) {
+    pub fn emit_view<R: tauri::Runtime>(self: &Arc<Self>, app: &tauri::AppHandle<R>) {
+        let ledger = Arc::clone(self);
+        let app = app.clone();
+        self.emit_coalescer.schedule(move || {
+            let snapshot = ledger.view();
+            ledger.emit_snapshot(&app, &snapshot);
+        });
+    }
+
+    /// Emits a precomputed `SessionLedgerView` snapshot via `SESSION_LEDGER_EVENT`
+    /// without re-scanning the ledger.
+    #[cfg(feature = "gui")]
+    pub fn emit_snapshot<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        snapshot: &SessionLedgerView,
+    ) {
         use tauri::Emitter as _;
-        let snapshot = self.view();
         if let Err(error) = app.emit(SESSION_LEDGER_EVENT, snapshot) {
             log::warn!(target: "terminal", "failed to emit {SESSION_LEDGER_EVENT}: {error}");
         }
@@ -1508,16 +1690,31 @@ fn clone_transcript(t: &conversation::Transcript) -> conversation::Transcript {
     }
 }
 
-fn probe_with_dirs(
+fn probe_cached_with_dirs(
     configs: &conversation::ClaudeConfigDirs,
     agy_homes: &[PathBuf],
     provider: &str,
     sid: &str,
+    checkout: Option<&Path>,
 ) -> conversation::Transcript {
     if provider == "agy" || provider == "antigravity" {
-        conversation::search_antigravity_homes(agy_homes, sid)
+        conversation::probe_antigravity_cached(agy_homes, sid)
     } else {
-        conversation::search_claude_configs(configs, sid)
+        conversation::probe_claude_cached(configs, sid, checkout)
+    }
+}
+
+fn probe_fresh_with_dirs(
+    configs: &conversation::ClaudeConfigDirs,
+    agy_homes: &[PathBuf],
+    provider: &str,
+    sid: &str,
+    checkout: Option<&Path>,
+) -> conversation::Transcript {
+    if provider == "agy" || provider == "antigravity" {
+        conversation::probe_antigravity_fresh(agy_homes, sid)
+    } else {
+        conversation::probe_claude_fresh(configs, sid, checkout)
     }
 }
 
@@ -3566,5 +3763,245 @@ mod tests {
             serde_json::from_str(line).expect("preserved v2 row must remain valid JSON");
         assert_eq!(reparsed["v"], 2);
         assert_eq!(reparsed["payload"], padding);
+    }
+
+    #[test]
+    fn view_with_releases_state_lock_before_probing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let ledger = Arc::new(SessionLedger::open(dir.path().join(SESSION_LEDGER_FILE)));
+        ledger.record_spawn(spawn_spec(
+            "term-slow-view",
+            "claude",
+            Some(UUID_1),
+            &repo,
+            None,
+        ));
+        assert!(ledger.record_exit(
+            "term-slow-view",
+            ExitFacts::reaped(false, None, Some("SIGKILL"))
+        ));
+        ledger.record_spawn(spawn_spec("term-live", "claude", Some(UUID_2), &repo, None));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let ledger_bg = Arc::clone(&ledger);
+        let handle = std::thread::spawn(move || {
+            ledger_bg.view_with(move |_prov, _sid| {
+                let _ = entered_tx.send(());
+                release_rx.recv().unwrap();
+                Transcript::Found
+            })
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("view_with should enter injected probe");
+
+        // All contending ledger operations must complete while view_with is blocked in probe.
+        assert!(ledger.brief("term-live").is_some());
+        assert!(!ledger.is_protected("term-live"));
+        ledger.record_spawn(spawn_spec(
+            "term-concurrent",
+            "claude",
+            Some(UUID_3),
+            &repo,
+            None,
+        ));
+        assert!(ledger.record_exit(
+            "term-concurrent",
+            ExitFacts::reaped(true, None, Some("SIGKILL"))
+        ));
+
+        release_tx.send(()).unwrap();
+        let view = handle.join().unwrap();
+        assert_eq!(view.offers.len(), 1);
+        assert!(view.offers[0].resumable);
+    }
+
+    #[test]
+    fn check_reopen_with_releases_state_lock_before_probing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let ledger = Arc::new(SessionLedger::open(dir.path().join(SESSION_LEDGER_FILE)));
+        ledger.record_spawn(spawn_spec(
+            "term-check",
+            "claude",
+            Some(UUID_1),
+            &repo,
+            None,
+        ));
+        assert!(ledger.record_exit(
+            "term-check",
+            ExitFacts::reaped(false, None, Some("SIGKILL"))
+        ));
+        ledger.record_spawn(spawn_spec(
+            "term-live-2",
+            "claude",
+            Some(UUID_2),
+            &repo,
+            None,
+        ));
+        let row_id = ledger.row_id_for_terminal("term-check").unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let ledger_bg = Arc::clone(&ledger);
+        let row_id_bg = row_id.clone();
+        let handle = std::thread::spawn(move || {
+            ledger_bg.check_reopen_with(&row_id_bg, move |_prov, _sid| {
+                let _ = entered_tx.send(());
+                release_rx.recv().unwrap();
+                Transcript::Absent
+            })
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("check_reopen_with should enter injected probe");
+
+        // All contending ledger operations must complete while check_reopen_with is blocked in probe.
+        assert!(ledger.brief("term-live-2").is_some());
+        assert!(!ledger.is_protected("term-live-2"));
+        ledger.record_spawn(spawn_spec(
+            "term-concurrent-2",
+            "claude",
+            Some(UUID_3),
+            &repo,
+            None,
+        ));
+        assert!(ledger.record_exit(
+            "term-concurrent-2",
+            ExitFacts::reaped(true, None, Some("SIGKILL"))
+        ));
+
+        release_tx.send(()).unwrap();
+        let check = handle.join().unwrap().unwrap();
+        assert!(!check.offer.resumable);
+        assert!(check.offer.last_error.is_some());
+    }
+
+    #[test]
+    fn check_reopen_detects_newly_deleted_and_created_transcript_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let config_dir = dir.path().join("claude-cfg");
+        let proj_dir = config_dir
+            .join("projects")
+            .join(conversation::claude_project_dir_name(&repo));
+        fs::create_dir_all(&proj_dir).unwrap();
+
+        let sid = "77777777-7777-4777-8777-777777777777";
+        let transcript_file = proj_dir.join(format!("{sid}.jsonl"));
+        fs::write(&transcript_file, "{}\n").unwrap();
+
+        let configs = conversation::ClaudeConfigDirs {
+            dirs: vec![config_dir],
+            error: None,
+        };
+        let ledger = SessionLedger::open(dir.path().join(SESSION_LEDGER_FILE));
+        ledger.record_spawn(spawn_spec(
+            "term-fresh-check",
+            "claude",
+            Some(sid),
+            &repo,
+            None,
+        ));
+        assert!(ledger.record_exit(
+            "term-fresh-check",
+            ExitFacts::reaped(false, None, Some("SIGKILL"))
+        ));
+        let row_id = ledger.row_id_for_terminal("term-fresh-check").unwrap();
+
+        // Warm the shared TTL cache with Found via view_in_dirs.
+        let initial = ledger.view_in_dirs(&configs, &[]);
+        assert_eq!(initial.offers.len(), 1);
+        assert!(initial.offers[0].resumable);
+
+        // Delete the transcript file and immediately verify check_reopen detects it without waiting for TTL.
+        fs::remove_file(&transcript_file).unwrap();
+        let after_delete = ledger.check_reopen_in_dirs(&row_id, &configs, &[]).unwrap();
+        assert!(!after_delete.offer.resumable);
+
+        // Recreate the transcript file and immediately verify check_reopen detects it without waiting for TTL.
+        fs::write(&transcript_file, "{}\n").unwrap();
+        let after_create = ledger.check_reopen_in_dirs(&row_id, &configs, &[]).unwrap();
+        assert!(after_create.offer.resumable);
+    }
+
+    #[test]
+    fn emit_coalescer_coalesces_burst_into_bounded_runs_without_blocking() {
+        let coalescer = Arc::new(EmitCoalescer::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (first_started_tx, first_started_rx) = std::sync::mpsc::channel();
+        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
+        let release_first_rx = Arc::new(Mutex::new(Some(release_first_rx)));
+        let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+        let (third_done_tx, third_done_rx) = std::sync::mpsc::channel();
+
+        let make_work = {
+            let runs = Arc::clone(&runs);
+            let first_started_tx = first_started_tx.clone();
+            let release_first_rx = Arc::clone(&release_first_rx);
+            let second_done_tx = second_done_tx.clone();
+            let third_done_tx = third_done_tx.clone();
+            move || {
+                let n = runs.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let _ = first_started_tx.send(());
+                    if let Some(rx) = release_first_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                } else if n == 2 {
+                    let _ = second_done_tx.send(());
+                } else if n == 3 {
+                    let _ = third_done_tx.send(());
+                }
+            }
+        };
+
+        coalescer.schedule(make_work.clone());
+        first_started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("first coalesced run should start");
+
+        // Fire a burst of 40 concurrent triggers while run #1 is active.
+        let mut threads = Vec::new();
+        for _ in 0..40 {
+            let c = Arc::clone(&coalescer);
+            let w = make_work.clone();
+            threads.push(std::thread::spawn(move || {
+                c.schedule(w);
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        // None of the burst callers blocked; run #1 is still held.
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        // Release run #1; the entire burst of 40 triggers must coalesce into a single follow-up run (#2).
+        release_first_tx.send(()).unwrap();
+        second_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("coalesced follow-up run should execute");
+
+        // Give the worker a brief moment to go idle and verify no extra runs happened.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        // Once idle, a new schedule starts a fresh run (#3).
+        coalescer.schedule(make_work);
+        third_done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("post-idle schedule should execute");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
     }
 }
