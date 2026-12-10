@@ -463,6 +463,7 @@ test = false
 
 [[bench]]
 name = "command_timings"
+required-features = ["gui"]
 harness = false
 test = false
 
