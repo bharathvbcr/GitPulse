@@ -138,7 +138,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                 "cwd": ended.cwd,
             }),
         );
-        if self.session_ledger.record_exit(
+        let ledger_changed = self.session_ledger.record_exit(
             &ended.payload.id,
             session_ledger::ExitFacts {
                 ended_by_gitpulse: ended.ended_by_gitpulse,
@@ -147,9 +147,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                 error: ended.payload.error.as_deref(),
                 reaped: ended.payload.reaped,
             },
-        ) {
-            self.session_ledger.emit_view(&self.app);
-        }
+        );
         incident::report_exit(
             &self.incidents,
             &self.app,
@@ -161,5 +159,87 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
         if let Err(e) = self.app.emit("terminal-exit", ended.payload) {
             log::warn!(target: "terminal", "failed to emit terminal-exit event: {e}");
         }
+        if ledger_changed {
+            self.session_ledger.emit_view(&self.app);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tauri::Listener as _;
+
+    #[test]
+    fn exit_emits_terminal_exit_before_async_ledger_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let ledger = Arc::new(session_ledger::SessionLedger::open(
+            dir.path().join(session_ledger::SESSION_LEDGER_FILE),
+        ));
+        ledger.record_spawn(session_ledger::NewSessionRow {
+            terminal_id: "term-order-1".into(),
+            launcher: "claude".into(),
+            native_id: Some("88888888-8888-4888-8888-888888888888".into()),
+            repo_path: repo.to_string_lossy().into_owned(),
+            start_dir: Some(repo.to_string_lossy().into_owned()),
+            cwd: repo.to_string_lossy().into_owned(),
+            mode: Some("edit".into()),
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let (ledger_tx, ledger_rx) = std::sync::mpsc::channel();
+        {
+            let order = Arc::clone(&order);
+            app.listen("terminal-exit", move |_| {
+                order.lock().unwrap().push("terminal-exit");
+            });
+        }
+        {
+            let order = Arc::clone(&order);
+            app.listen(session_ledger::SESSION_LEDGER_EVENT, move |_| {
+                order.lock().unwrap().push("session-ledger");
+                let _ = ledger_tx.send(());
+            });
+        }
+
+        let events = AppEvents::new(
+            app.handle(),
+            Arc::new(incident::Recorder::default()),
+            Arc::clone(&ledger),
+        );
+        events.exit(SessionEnded {
+            payload: TerminalExitPayload {
+                id: "term-order-1".into(),
+                exit_code: None,
+                signal: "SIGKILL".into(),
+                error: None,
+                reaped: true,
+                ended_by_gitpulse: false,
+            },
+            ended_by_gitpulse: false,
+            program: "claude".into(),
+            cwd: repo.to_string_lossy().into_owned(),
+        });
+
+        // terminal-exit must already have been emitted synchronously by the time exit() returns.
+        assert_eq!(
+            order.lock().unwrap().first().copied(),
+            Some("terminal-exit")
+        );
+
+        // The coalesced background ledger emission arrives afterwards.
+        ledger_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("coalesced session ledger event should be emitted");
+        let events_seen = order.lock().unwrap().clone();
+        assert_eq!(events_seen[0], "terminal-exit");
+        assert!(events_seen.contains(&"session-ledger"));
     }
 }
