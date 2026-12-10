@@ -33,6 +33,20 @@ it.each(["AGENTS.md", "CLAUDE.md"])("%s is DevMap-pivotal, Waylode-branded, and 
   expect(guide).toContain("Waylode uses");
 });
 
+it.each(["AGENTS.md", "CLAUDE.md"])("%s documents local verification commands, git hooks, and CONTRIBUTING.md", (name) => {
+  const guide = readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+  expect(guide).toContain("git config core.hooksPath .githooks");
+  expect(guide).toContain("bun run ci:local");
+  expect(guide).toContain("CONTRIBUTING.md");
+  expect(guide).toContain("bun run check");
+  expect(guide).toContain("bun run test");
+  expect(guide).toContain("bun run design:gate");
+  expect(guide).toContain("bun run build");
+  expect(guide).toContain("cargo fmt");
+  expect(guide).toContain("cargo clippy");
+  expect(guide).toContain("cargo test");
+});
+
 it("keeps the bundled DevMap skills and plugin marketplace available to Git", () => {
   const published = ["devmap", "devmap-debugging", "devmap-exploring", "devmap-impact", "devmap-refactoring"]
     .map((skill) => `.agents/skills/${skill}/SKILL.md`);

@@ -100,6 +100,21 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local verification and CI parity
+
+Configure the repository's Git hooks once per clone before committing or pushing:
+
+- `git config core.hooksPath .githooks`
+
+Run the full local CI gate before opening or updating a pull request (see [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, contract checks, and full local verification instructions):
+
+- `bun run ci:local` — runs the local CI suite matching GitHub Actions workflows. It requires `cargo-llvm-cov`, `cargo-nextest`, and `actionlint` (per [CONTRIBUTING.md](CONTRIBUTING.md)) and skips the macOS-only WKWebView gate on Linux.
+
+While iterating, or in minimal environments where the full `bun run ci:local` toolchain is unavailable, run the relevant targeted checks and explicitly report any gate that could not run:
+
+- Frontend checks: `bun run check`, `bun run test`, `bun run design:gate`, `bun run build`
+- Rust checks: `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`, `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`, `cargo test --manifest-path src-tauri/Cargo.toml`
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
