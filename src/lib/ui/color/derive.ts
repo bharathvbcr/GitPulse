@@ -18,10 +18,12 @@ import { TEXT_MIN, ensureContrast } from "./guard";
 import {
   clampToGamut,
   contrastRatio,
+  formatHex,
   formatTriplet,
   normalizeHue,
   oklchToRgb,
   parseHex,
+  relativeLuminance,
   rgbToOklch,
   type Oklch,
   type Rgb,
@@ -75,6 +77,48 @@ export const SYNTAX_KEYS = [
 ] as const;
 
 export type SyntaxKey = (typeof SYNTAX_KEYS)[number];
+
+/**
+ * The 16 terminal ANSI roles (`--gp-ansi-*`). Derived in OKLCH from the theme
+ * base and appearance and guarded against the derived terminal background so
+ * every normal and bright hue stays legible and distinct.
+ */
+export const ANSI_KEYS = [
+  "--gp-ansi-black",
+  "--gp-ansi-red",
+  "--gp-ansi-green",
+  "--gp-ansi-yellow",
+  "--gp-ansi-blue",
+  "--gp-ansi-magenta",
+  "--gp-ansi-cyan",
+  "--gp-ansi-white",
+  "--gp-ansi-bright-black",
+  "--gp-ansi-bright-red",
+  "--gp-ansi-bright-green",
+  "--gp-ansi-bright-yellow",
+  "--gp-ansi-bright-blue",
+  "--gp-ansi-bright-magenta",
+  "--gp-ansi-bright-cyan",
+  "--gp-ansi-bright-white",
+] as const;
+
+export type AnsiKey = (typeof ANSI_KEYS)[number];
+
+/** Chromatic ANSI hues in OKLCH degrees, aligned with the status & syntax hues. */
+const ANSI_CHROMATIC_SPECS = [
+  { normal: "--gp-ansi-red", bright: "--gp-ansi-bright-red", h: 22, darkC: 0.145, lightC: 0.15 },
+  { normal: "--gp-ansi-green", bright: "--gp-ansi-bright-green", h: 150, darkC: 0.135, lightC: 0.13 },
+  { normal: "--gp-ansi-yellow", bright: "--gp-ansi-bright-yellow", h: 85, darkC: 0.135, lightC: 0.115 },
+  { normal: "--gp-ansi-blue", bright: "--gp-ansi-bright-blue", h: 250, darkC: 0.14, lightC: 0.15 },
+  { normal: "--gp-ansi-magenta", bright: "--gp-ansi-bright-magenta", h: 305, darkC: 0.135, lightC: 0.15 },
+  { normal: "--gp-ansi-cyan", bright: "--gp-ansi-bright-cyan", h: 205, darkC: 0.11, lightC: 0.095 },
+] as const satisfies readonly {
+  readonly normal: AnsiKey;
+  readonly bright: AnsiKey;
+  readonly h: number;
+  readonly darkC: number;
+  readonly lightC: number;
+}[];
 
 /**
  * The syntax colours app.css ships, per appearance, as the OKLCH it declares.
@@ -244,7 +288,7 @@ export function ladderOffsets(appearance: Appearance): Readonly<Record<LadderRol
 }
 
 export interface GuardReportEntry {
-  readonly key: TokenKey | SyntaxKey;
+  readonly key: TokenKey | SyntaxKey | AnsiKey;
   /** The colour before the guard, as `#rrggbb`. */
   readonly requested: Rgb;
   readonly minimum: number;
@@ -268,6 +312,8 @@ export type DeriveResult =
       readonly tokens: Readonly<Record<TokenKey, string>>;
       /** `rgb()` colours for the code roles, each held to 4.5:1 on the derived code background. */
       readonly syntax: Readonly<Record<SyntaxKey, string>>;
+      /** `#rrggbb` colours for all 16 terminal ANSI roles, guarded against the terminal background. */
+      readonly ansi: Readonly<Record<AnsiKey, string>>;
       /** One entry per guarded token: what the guard measured and whether it moved. */
       readonly report: readonly GuardReportEntry[];
     }
@@ -339,7 +385,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   const border = oklchToRgb(placeAt(anchor, offsets.border, scale));
   const surfaces: readonly Rgb[] = [bg, surface, surfaceHover];
 
-  const resolved = new Map<TokenKey | SyntaxKey, Rgb>([
+  const resolved = new Map<TokenKey | SyntaxKey | AnsiKey, Rgb>([
     ["--c-bg", bg],
     ["--c-surface", surface],
     ["--c-surface-hover", surfaceHover],
@@ -349,7 +395,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
 
   /** Runs `requested` through the guard against the worst of `against`. */
   const guard = (
-    key: TokenKey | SyntaxKey,
+    key: TokenKey | SyntaxKey | AnsiKey,
     requested: Rgb,
     against: readonly Rgb[],
     minimum: number,
@@ -448,6 +494,93 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     }
   }
 
+  // Terminal ANSI 16-color palette, derived in OKLCH from the theme base and
+  // guarded against the derived terminal background (`surface`).
+  if (failures.length === 0) {
+    const terminalGround: readonly Rgb[] = [surface];
+    const darkGround = relativeLuminance(surface) < 0.18;
+    const neutralHue = anchor.h;
+    const neutralChroma = Math.min(anchor.c, 0.015);
+    const sameRgb = (a: Rgb, b: Rgb): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+
+    if (darkGround) {
+      const black = guard(
+        "--gp-ansi-black",
+        oklchToRgb(clampToGamut({ l: 0.58, c: neutralChroma, h: neutralHue })),
+        terminalGround,
+        TEXT_MIN,
+      );
+      const blackL = rgbToOklch(black).l;
+      const brightBlack = guard(
+        "--gp-ansi-bright-black",
+        oklchToRgb(clampToGamut({ l: Math.min(0.8, blackL + 0.11), c: neutralChroma * 1.1, h: neutralHue })),
+        terminalGround,
+        TEXT_MIN,
+      );
+      const brightBlackL = rgbToOklch(brightBlack).l;
+      guard(
+        "--gp-ansi-white",
+        oklchToRgb(clampToGamut({ l: Math.min(0.92, Math.max(0.87, brightBlackL + 0.12)), c: neutralChroma * 0.7, h: neutralHue })),
+        terminalGround,
+        TEXT_MIN,
+      );
+      guard(
+        "--gp-ansi-bright-white",
+        oklchToRgb(clampToGamut({ l: 0.98, c: neutralChroma * 0.25, h: neutralHue })),
+        terminalGround,
+        TEXT_MIN,
+      );
+    } else {
+      const white = guard(
+        "--gp-ansi-white",
+        oklchToRgb(clampToGamut({ l: 0.52, c: neutralChroma * 0.8, h: neutralHue })),
+        terminalGround,
+        TEXT_MIN,
+      );
+      const whiteL = rgbToOklch(white).l;
+      const brightBlack = guard(
+        "--gp-ansi-bright-black",
+        oklchToRgb(clampToGamut({ l: Math.max(0.28, whiteL - 0.12), c: neutralChroma * 1.1, h: neutralHue })),
+        terminalGround,
+        TEXT_MIN,
+      );
+      const brightBlackL = rgbToOklch(brightBlack).l;
+      guard(
+        "--gp-ansi-black",
+        oklchToRgb(clampToGamut({ l: Math.max(0.18, brightBlackL - 0.14), c: neutralChroma, h: neutralHue })),
+        terminalGround,
+        TEXT_MIN,
+      );
+      guard(
+        "--gp-ansi-bright-white",
+        oklchToRgb(clampToGamut({ l: 0.1, c: neutralChroma * 0.25, h: neutralHue })),
+        terminalGround,
+        TEXT_MIN,
+      );
+    }
+
+    for (const spec of ANSI_CHROMATIC_SPECS) {
+      const normalStart: Oklch = darkGround
+        ? { l: 0.72, c: spec.darkC, h: spec.h }
+        : { l: 0.48, c: spec.lightC, h: spec.h };
+      const normalRgb = guard(spec.normal, oklchToRgb(clampToGamut(normalStart)), terminalGround, TEXT_MIN);
+      const normalLch = rgbToOklch(normalRgb);
+      let brightStart: Oklch = darkGround
+        ? { l: Math.min(0.94, Math.max(0.84, normalLch.l + 0.1)), c: Math.min(0.2, spec.darkC + 0.025), h: spec.h }
+        : { l: Math.max(0.24, normalLch.l - 0.1), c: Math.min(0.22, spec.lightC + 0.03), h: spec.h };
+      let brightCandidate = oklchToRgb(clampToGamut(brightStart));
+      if (sameRgb(normalRgb, brightCandidate)) {
+        brightStart = {
+          l: darkGround ? Math.min(0.97, normalLch.l + 0.06) : Math.max(0.14, normalLch.l - 0.06),
+          c: brightStart.c,
+          h: spec.h,
+        };
+        brightCandidate = oklchToRgb(clampToGamut(brightStart));
+      }
+      guard(spec.bright, brightCandidate, terminalGround, TEXT_MIN);
+    }
+  }
+
   if (failures.length > 0) return { ok: false, failures };
 
   // Every key is set above; a missing one is a bug in this function, not input.
@@ -495,5 +628,28 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     "--c-syntax-variable": pickSyntax("--c-syntax-variable"),
     "--c-syntax-punctuation": pickSyntax("--c-syntax-punctuation"),
   };
-  return { ok: true, tokens, syntax, report };
+  const pickAnsi = (key: AnsiKey): string => {
+    const rgb = resolved.get(key);
+    if (!rgb) throw new Error(`deriveTokens did not produce ${key}`);
+    return formatHex(rgb);
+  };
+  const ansi: Record<AnsiKey, string> = {
+    "--gp-ansi-black": pickAnsi("--gp-ansi-black"),
+    "--gp-ansi-red": pickAnsi("--gp-ansi-red"),
+    "--gp-ansi-green": pickAnsi("--gp-ansi-green"),
+    "--gp-ansi-yellow": pickAnsi("--gp-ansi-yellow"),
+    "--gp-ansi-blue": pickAnsi("--gp-ansi-blue"),
+    "--gp-ansi-magenta": pickAnsi("--gp-ansi-magenta"),
+    "--gp-ansi-cyan": pickAnsi("--gp-ansi-cyan"),
+    "--gp-ansi-white": pickAnsi("--gp-ansi-white"),
+    "--gp-ansi-bright-black": pickAnsi("--gp-ansi-bright-black"),
+    "--gp-ansi-bright-red": pickAnsi("--gp-ansi-bright-red"),
+    "--gp-ansi-bright-green": pickAnsi("--gp-ansi-bright-green"),
+    "--gp-ansi-bright-yellow": pickAnsi("--gp-ansi-bright-yellow"),
+    "--gp-ansi-bright-blue": pickAnsi("--gp-ansi-bright-blue"),
+    "--gp-ansi-bright-magenta": pickAnsi("--gp-ansi-bright-magenta"),
+    "--gp-ansi-bright-cyan": pickAnsi("--gp-ansi-bright-cyan"),
+    "--gp-ansi-bright-white": pickAnsi("--gp-ansi-bright-white"),
+  };
+  return { ok: true, tokens, syntax, ansi, report };
 }

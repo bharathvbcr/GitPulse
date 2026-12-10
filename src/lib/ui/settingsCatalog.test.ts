@@ -252,5 +252,10 @@ describe("search on a host missing a capability", () => {
     expect(matchSettings("dock accessory").settings).toContain("hide-dock");
     expect(matchSettings("logo mark").settings).toContain("appearance.logoStyle");
     expect(matchSettings("cobalt lodestar oxblood gilded").settings).toContain("appearance.logoPalette");
+    expect(matchSettings("line height").settings).toContain("terminal-type");
+    expect(matchSettings("minimum contrast").settings).toContain("terminal-type");
+    expect(matchSettings("font family").settings).toContain("terminal-type");
+    expect(matchSettings("cursor style").settings).toContain("terminal-input");
+    expect(matchSettings("cursor blink").settings).toContain("terminal-input");
   });
 });

@@ -30,6 +30,7 @@ import {
   type AccentId,
 } from "../accents";
 import {
+  ANSI_KEYS,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SYNTAX_KEYS,
@@ -491,6 +492,9 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
           if (hex) vars[`--c-syntax-${key}`] = hex;
         }
       }
+      // The terminal ANSI colours follow the palette: guarded against its own
+      // terminal background, then any explicit customTheme.ansi entries override.
+      for (const key of ANSI_KEYS) vars[key] = result.ansi[key];
       if (customTheme.ansi) {
         for (const key of ANSI_COLOR_KEYS) {
           const hex = customTheme.ansi[key];

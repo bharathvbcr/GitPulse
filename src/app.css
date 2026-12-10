@@ -1137,23 +1137,24 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.8 0.1 280);
     --c-syntax-punctuation: oklch(0.76 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
-    --gp-ansi-red: rgb(var(--c-danger));
-    --gp-ansi-green: rgb(var(--c-ok));
-    --gp-ansi-yellow: rgb(var(--c-warn));
-    --gp-ansi-blue: rgb(var(--c-info));
-    --gp-ansi-magenta: var(--c-syntax-keyword);
-    --gp-ansi-cyan: var(--c-syntax-type);
-    --gp-ansi-white: rgb(var(--c-text));
-    --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    /* Terminal ANSI defaults (derived in OKLCH from shipped dark surface, >= 4.5:1;
+       overridden by derived theme presets, `.waylode-theme.json`, or mod themes). */
+    --gp-ansi-black: #80838d;
+    --gp-ansi-red: #f27c7b;
+    --gp-ansi-green: #5fbc76;
+    --gp-ansi-yellow: #cb9d2a;
+    --gp-ansi-blue: #59aaf8;
+    --gp-ansi-magenta: #b88ee8;
+    --gp-ansi-cyan: #36b8c5;
+    --gp-ansi-white: #d1d4db;
+    --gp-ansi-bright-black: #a1a5b0;
+    --gp-ansi-bright-red: #ffb4b1;
+    --gp-ansi-bright-green: #74e791;
+    --gp-ansi-bright-yellow: #fac131;
+    --gp-ansi-bright-blue: #a2cfff;
+    --gp-ansi-bright-magenta: #d9baff;
+    --gp-ansi-bright-cyan: #32e3f4;
+    --gp-ansi-bright-white: #f7f8fb;
 
     /* Elevation. Soft, layered, low-contrast — bubbles, not boxes. */
     /* The drop alone, for a surface whose top edge joins another (the view
@@ -1226,23 +1227,24 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-syntax-variable: oklch(0.475 0.15 280);
     --c-syntax-punctuation: oklch(0.45 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
-    --gp-ansi-red: rgb(var(--c-danger));
-    --gp-ansi-green: rgb(var(--c-ok));
-    --gp-ansi-yellow: rgb(var(--c-warn));
-    --gp-ansi-blue: rgb(var(--c-info));
-    --gp-ansi-magenta: var(--c-syntax-keyword);
-    --gp-ansi-cyan: var(--c-syntax-type);
-    --gp-ansi-white: rgb(var(--c-text));
-    --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    /* Terminal ANSI defaults (derived in OKLCH from shipped light surface, >= 4.5:1;
+       overridden by derived theme presets, `.waylode-theme.json`, or mod themes). */
+    --gp-ansi-black: #242429;
+    --gp-ansi-red: #a12f35;
+    --gp-ansi-green: #067132;
+    --gp-ansi-yellow: #775800;
+    --gp-ansi-blue: #0060a6;
+    --gp-ansi-magenta: #7241a0;
+    --gp-ansi-cyan: #006b74;
+    --gp-ansi-white: #68696d;
+    --gp-ansi-bright-black: #47484d;
+    --gp-ansi-bright-red: #810019;
+    --gp-ansi-bright-green: #005121;
+    --gp-ansi-bright-yellow: #553e00;
+    --gp-ansi-bright-blue: #004479;
+    --gp-ansi-bright-magenta: #5a138c;
+    --gp-ansi-bright-cyan: #004c53;
+    --gp-ansi-bright-white: #030304;
 
     --shadow-card-drop: 0 1px 2px rgb(38 46 76 / 0.06), 0 12px 32px -20px rgb(38 46 76 / 0.25);
     --shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.8), var(--shadow-card-drop);
@@ -1498,6 +1500,44 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     :root {
       --ring-focus: 0 0 0 3px rgb(var(--c-accent));
       --field-focus-edge: rgb(var(--c-accent));
+    }
+    /* High-contrast terminal ANSI overrides (>= 7:1 WCAG AAA against shipped surfaces). */
+    :root,
+    html.dark {
+      --gp-ansi-black: #a1a5ab;
+      --gp-ansi-red: #ffa09c;
+      --gp-ansi-green: #79d68f;
+      --gp-ansi-yellow: #e5b64a;
+      --gp-ansi-blue: #89c3ff;
+      --gp-ansi-magenta: #d1a8ff;
+      --gp-ansi-cyan: #56d2df;
+      --gp-ansi-white: #dbdee3;
+      --gp-ansi-bright-black: #bbbec5;
+      --gp-ansi-bright-red: #ffcdca;
+      --gp-ansi-bright-green: #85f8a1;
+      --gp-ansi-bright-yellow: #ffd479;
+      --gp-ansi-bright-blue: #c0deff;
+      --gp-ansi-bright-magenta: #e5d0ff;
+      --gp-ansi-bright-cyan: #6ef1ff;
+      --gp-ansi-bright-white: #ffffff;
+    }
+    html.light {
+      --gp-ansi-black: #191b20;
+      --gp-ansi-red: #86101f;
+      --gp-ansi-green: #005724;
+      --gp-ansi-yellow: #5c4300;
+      --gp-ansi-blue: #004982;
+      --gp-ansi-magenta: #5b2987;
+      --gp-ansi-cyan: #005259;
+      --gp-ansi-white: #505358;
+      --gp-ansi-bright-black: #36383e;
+      --gp-ansi-bright-red: #5c000f;
+      --gp-ansi-bright-green: #003815;
+      --gp-ansi-bright-yellow: #3c2b00;
+      --gp-ansi-bright-blue: #002f56;
+      --gp-ansi-bright-magenta: #41006a;
+      --gp-ansi-bright-cyan: #00353a;
+      --gp-ansi-bright-white: #000000;
     }
     /* System accessibility wins (DESIGN_LANGUAGE rule 8): a user who asked
        for more contrast gets the field's ring back, opaque. */

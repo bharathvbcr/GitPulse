@@ -105,13 +105,12 @@
     const accent = v("--accent-color", "#809eff");
     const fg = v("--text-primary", "#e9edf8");
     const bg = hexColor(v("--bg-terminal", "#141a29"));
-    const muted = v("--text-muted", "#8b949e");
-    const red = v("--gp-ansi-red", v("--color-danger", "#f87171"));
-    const green = v("--gp-ansi-green", v("--color-ok", "#34d399"));
-    const yellow = v("--gp-ansi-yellow", v("--color-warn", "#fbbf24"));
-    const blue = v("--gp-ansi-blue", v("--color-info", "#60a5fa"));
-    const magenta = v("--gp-ansi-magenta", v("--c-syntax-keyword", "#c084fc"));
-    const cyan = v("--gp-ansi-cyan", v("--c-syntax-type", "#22d3ee"));
+    const red = v("--gp-ansi-red", v("--color-danger", "#f27c7b"));
+    const green = v("--gp-ansi-green", v("--color-ok", "#5fbc76"));
+    const yellow = v("--gp-ansi-yellow", v("--color-warn", "#cb9d2a"));
+    const blue = v("--gp-ansi-blue", v("--color-info", "#59aaf8"));
+    const magenta = v("--gp-ansi-magenta", v("--c-syntax-keyword", "#b88ee8"));
+    const cyan = v("--gp-ansi-cyan", v("--c-syntax-type", "#36b8c5"));
     return {
       background: bg,
       foreground: fg,
@@ -120,22 +119,22 @@
       // opaque even when the surface behind it does not.
       cursorAccent: v("--bg-surface", "#141a29"),
       selectionBackground: hexWithAlpha(accent, 0.32),
-      black: v("--gp-ansi-black", v("--bg-surface", "#1e293b")),
+      black: v("--gp-ansi-black", "#80838d"),
       red,
       green,
       yellow,
       blue,
       magenta,
       cyan,
-      white: v("--gp-ansi-white", fg),
-      brightBlack: v("--gp-ansi-bright-black", muted),
-      brightRed: v("--gp-ansi-bright-red", red),
-      brightGreen: v("--gp-ansi-bright-green", green),
-      brightYellow: v("--gp-ansi-bright-yellow", yellow),
-      brightBlue: v("--gp-ansi-bright-blue", blue),
-      brightMagenta: v("--gp-ansi-bright-magenta", magenta),
-      brightCyan: v("--gp-ansi-bright-cyan", cyan),
-      brightWhite: v("--gp-ansi-bright-white", fg),
+      white: v("--gp-ansi-white", "#d1d4db"),
+      brightBlack: v("--gp-ansi-bright-black", "#a1a5b0"),
+      brightRed: v("--gp-ansi-bright-red", "#ffb4b1"),
+      brightGreen: v("--gp-ansi-bright-green", "#74e791"),
+      brightYellow: v("--gp-ansi-bright-yellow", "#fac131"),
+      brightBlue: v("--gp-ansi-bright-blue", "#a2cfff"),
+      brightMagenta: v("--gp-ansi-bright-magenta", "#d9baff"),
+      brightCyan: v("--gp-ansi-bright-cyan", "#32e3f4"),
+      brightWhite: v("--gp-ansi-bright-white", "#f7f8fb"),
     };
   }
 
@@ -466,11 +465,13 @@
   import { renderBlockChip, type BlockChipAction } from "../terminal/blockChip";
   import { formatDroppedPathsForSession } from "../terminal/dropFormatting";
   import {
-    agentPromptKeymap, clampTerminalFontSize, commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, spawnGridSize, terminalScrollbackFor,
-    terminalViewChord, terminalSearchSummary,
+    agentPromptKeymap, clampTerminalFontSize, clampTerminalLineHeight, clampTerminalMinimumContrastRatio,
+    commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, sanitizeTerminalCursorStyle,
+    spawnGridSize, terminalScrollbackFor, terminalViewChord, terminalSearchSummary,
     TERMINAL_FONT_DEFAULT, TERMINAL_FONT_MIN, TERMINAL_FONT_MAX,
     SEARCH_HIGHLIGHT_LIMIT, SEARCH_QUERY_LIMIT,
   } from "../terminal/viewControls";
+  import { fontStack, normalizeFamily } from "../ui/appearance/fonts";
 
   /**
    * One interactive PTY: a shell or agent CLI, its xterm, and nothing else.
@@ -876,16 +877,17 @@
   const DEFAULT_TERM_FONT_STACK =
     "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
 
-  function resolvedTermFontFamily(): string {
-    if (typeof document === "undefined" || typeof getComputedStyle !== "function") {
-      return DEFAULT_TERM_FONT_STACK;
+  function resolvedTermFontFamily(overrideFamily?: string): string {
+    const override = normalizeFamily(overrideFamily ?? get(interfaceStore).terminalFontFamily) ?? "";
+    let baseStack = DEFAULT_TERM_FONT_STACK;
+    if (typeof document !== "undefined" && typeof getComputedStyle === "function") {
+      const css = getComputedStyle(document.documentElement);
+      baseStack =
+        css.getPropertyValue("--gp-font-mono").trim() ||
+        css.getPropertyValue("--font-mono").trim() ||
+        DEFAULT_TERM_FONT_STACK;
     }
-    const css = getComputedStyle(document.documentElement);
-    return (
-      css.getPropertyValue("--gp-font-mono").trim() ||
-      css.getPropertyValue("--font-mono").trim() ||
-      DEFAULT_TERM_FONT_STACK
-    );
+    return override ? fontStack(override, baseStack) : baseStack;
   }
 
   function applyTheme() {
@@ -1434,12 +1436,14 @@
     const created = new XTerm({
       fontFamily: resolvedTermFontFamily(),
       fontSize,
-      lineHeight: 1.15,
+      lineHeight: clampTerminalLineHeight(get(interfaceStore).terminalLineHeight),
+      minimumContrastRatio: clampTerminalMinimumContrastRatio(get(interfaceStore).terminalMinimumContrastRatio),
       ...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta),
       // The official search addon uses xterm's proposed decoration API.
       allowProposedApi: true,
       logger: xtermLogger,
-      cursorBlink: true,
+      cursorStyle: sanitizeTerminalCursorStyle(get(interfaceStore).terminalCursorStyle),
+      cursorBlink: get(interfaceStore).terminalCursorBlink,
       convertEol: false,
       theme: termTheme(),
       // Required before `open()` for a non-opaque background, and not
@@ -3382,6 +3386,49 @@
     if (!term) return;
     term.options.macOptionIsMeta = options.macOptionIsMeta;
     term.options.macOptionClickForcesSelection = options.macOptionClickForcesSelection;
+  });
+
+  /** Terminal font family override updates live sessions, clears the WebGL atlas, and refits metrics. */
+  $effect(() => {
+    const family = $interfaceStore.terminalFontFamily;
+    untrack(() => {
+      if (!term) return;
+      const nextFont = resolvedTermFontFamily(family);
+      if (term.options.fontFamily === nextFont) return;
+      term.options.fontFamily = nextFont;
+      gpu?.clearAtlas();
+      refitAfterMetricsChange();
+    });
+  });
+
+  /** Line height updates live sessions, clears the WebGL atlas, and refits metrics. */
+  $effect(() => {
+    const nextLineHeight = clampTerminalLineHeight($interfaceStore.terminalLineHeight);
+    untrack(() => {
+      if (!term || term.options.lineHeight === nextLineHeight) return;
+      term.options.lineHeight = nextLineHeight;
+      gpu?.clearAtlas();
+      refitAfterMetricsChange();
+    });
+  });
+
+  /** Minimum contrast ratio updates live sessions and clears the WebGL glyph atlas. */
+  $effect(() => {
+    const nextContrast = clampTerminalMinimumContrastRatio($interfaceStore.terminalMinimumContrastRatio);
+    untrack(() => {
+      if (!term || term.options.minimumContrastRatio === nextContrast) return;
+      term.options.minimumContrastRatio = nextContrast;
+      gpu?.clearAtlas();
+    });
+  });
+
+  /** Cursor style and blink follow Settings on live sessions without restarting shells. */
+  $effect(() => {
+    const style = sanitizeTerminalCursorStyle($interfaceStore.terminalCursorStyle);
+    const blink = $interfaceStore.terminalCursorBlink;
+    if (!term) return;
+    term.options.cursorStyle = style;
+    term.options.cursorBlink = blink;
   });
 
   /** Keep the cross-repository session record's title and durable backend ledger aligned with live OSC and custom tab titles. */

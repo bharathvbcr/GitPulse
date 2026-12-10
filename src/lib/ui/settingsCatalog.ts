@@ -766,14 +766,16 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "terminal-type",
     section: "terminal",
-    label: "Terminal font size & scrollback",
-    keywords: "terminal font size text scrollback rows lines buffer history shell agent session memory",
+    label: "Terminal typography, contrast & scrollback",
+    keywords:
+      "terminal font family size text line height spacing minimum contrast ratio wcag scrollback rows lines buffer history shell agent session memory",
   },
   {
     id: "terminal-input",
     section: "terminal",
-    label: "Terminal input & rendering",
-    keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
+    label: "Terminal cursor, input & rendering",
+    keywords:
+      "terminal cursor style shape block underline bar beam blink blinking steady copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
   },
   {
     id: "profiles-presets",
@@ -843,6 +845,11 @@ export const SECTION_RESET_FIELDS: Partial<
   terminal: [
     "terminalDockPosition",
     "terminalFontSize",
+    "terminalFontFamily",
+    "terminalLineHeight",
+    "terminalMinimumContrastRatio",
+    "terminalCursorStyle",
+    "terminalCursorBlink",
     "terminalScrollback",
     "terminalAgentScrollback",
     "terminalLauncher",
@@ -882,7 +889,15 @@ export function isSectionModified(
         !prefs.statusBarWidgets.manvi
       );
     case "terminal":
-      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu;
+      return (
+        prefs.terminalDockPosition !== "bottom" ||
+        !prefs.terminalGpu ||
+        prefs.terminalFontFamily !== "" ||
+        prefs.terminalLineHeight !== 1.15 ||
+        prefs.terminalMinimumContrastRatio !== 1 ||
+        prefs.terminalCursorStyle !== "block" ||
+        !prefs.terminalCursorBlink
+      );
     case "appearance":
       return (
         prefs.accent !== "blue" ||
