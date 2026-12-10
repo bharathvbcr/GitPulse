@@ -1101,3 +1101,39 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("coverage thresholds in reports and agent prompts", () => {
+  it("prints default 80/50 thresholds when omitted and custom thresholds when provided", () => {
+    const base = representativeReport();
+    expect(formatCoverageReport(base, "/repos/acme")).toContain(
+      "Thresholds: pass >= 80%, warn >= 50%",
+    );
+    expect(formatCoverageReport(base, "/repos/acme", [], { pass: 90, warn: 65 })).toContain(
+      "Thresholds: pass >= 90%, warn >= 65%",
+    );
+  });
+
+  it("includes active thresholds in agent prompts with and without a scan snapshot", () => {
+    const base = representativeReport();
+    const withReport = formatCoverageAgentPrompt(base, "/repos/acme", [], false, undefined, {
+      pass: 92,
+      warn: 70,
+    });
+    expect(withReport).toContain("Thresholds: pass >= 92%, warn >= 70%");
+
+    const withoutReport = formatCoverageAgentPrompt(null, "/repos/acme", [], false, undefined, {
+      pass: 85,
+      warn: 60,
+    });
+    expect(withoutReport).toContain("Thresholds: pass >= 85%, warn >= 60%");
+  });
+
+  it("includes active thresholds in GitHub issue drafts and clamps inverted inputs", () => {
+    const draft = buildCoverageIssueDraft(representativeReport(), "/repos/acme", null, {
+      pass: 40,
+      warn: 75,
+    });
+    expect(draft.body).toContain("Thresholds: pass >= 40%, warn >= 40%");
+  });
+});
+

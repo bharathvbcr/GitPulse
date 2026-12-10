@@ -1518,4 +1518,95 @@ describe("interfaceStore schema versioning and forward compatibility", () => {
       vi.resetModules();
     }
   });
+
+  it("validates workspace coverage thresholds, clamps out-of-range values, and keeps warn <= pass", () => {
+    expect(get(interfaceStore).coveragePassThreshold).toBe(80);
+    expect(get(interfaceStore).coverageWarnThreshold).toBe(50);
+    expect(get(interfaceStore).coverageRepoThresholds).toEqual({});
+
+    interfaceStore.setCoverageThresholds(85, 60);
+    expect(get(interfaceStore).coveragePassThreshold).toBe(85);
+    expect(get(interfaceStore).coverageWarnThreshold).toBe(60);
+
+    // Lowering pass below warn pulls warn down to match pass.
+    interfaceStore.setCoveragePassThreshold(40);
+    expect(get(interfaceStore).coveragePassThreshold).toBe(40);
+    expect(get(interfaceStore).coverageWarnThreshold).toBe(40);
+
+    // Raising warn above pass clamps warn to pass.
+    interfaceStore.setCoverageWarnThreshold(75);
+    expect(get(interfaceStore).coveragePassThreshold).toBe(40);
+    expect(get(interfaceStore).coverageWarnThreshold).toBe(40);
+
+    // Out-of-range values clamp to [0, 100].
+    interfaceStore.setCoverageThresholds(140, -15);
+    expect(get(interfaceStore).coveragePassThreshold).toBe(100);
+    expect(get(interfaceStore).coverageWarnThreshold).toBe(0);
+  });
+
+  it("stores, normalizes, isolates, and clears per-repository coverage threshold overrides", () => {
+    interfaceStore.setCoverageThresholds(85, 60);
+    interfaceStore.setRepoCoverageThresholds("/repos/strict/", { pass: 90 });
+    expect(get(interfaceStore).coverageRepoThresholds).toEqual({
+      "/repos/strict": { pass: 90, warn: 60 },
+    });
+
+    // Updating the same repo via a different spelling updates the same normalized key.
+    interfaceStore.setRepoCoverageThresholds("/repos/strict//", { warn: 70 });
+    expect(get(interfaceStore).coverageRepoThresholds).toEqual({
+      "/repos/strict": { pass: 90, warn: 70 },
+    });
+
+    // Setting a second repo does not affect the first.
+    interfaceStore.setRepoCoverageThresholds("/repos/relaxed", { pass: 65, warn: 75 });
+    expect(get(interfaceStore).coverageRepoThresholds).toEqual({
+      "/repos/strict": { pass: 90, warn: 70 },
+      "/repos/relaxed": { pass: 65, warn: 65 },
+    });
+
+    interfaceStore.clearRepoCoverageThresholds("/repos/strict/");
+    expect(get(interfaceStore).coverageRepoThresholds).toEqual({
+      "/repos/relaxed": { pass: 65, warn: 65 },
+    });
+  });
+
+  it("migrates persisted preferences without threshold fields to 80/50 defaults and persists overrides across reloads", async () => {
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    try {
+      const storage = memoryStorage({
+        gitpulse_interface_prefs: JSON.stringify({
+          schemaVersion: 1,
+          autoRunCoverage: true,
+        }),
+      });
+      Object.defineProperty(globalThis, "window", {
+        value: { localStorage: storage },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const firstMod = await import("../interfaceStore");
+      const migrated = get(firstMod.interfaceStore);
+      expect(migrated.coveragePassThreshold).toBe(80);
+      expect(migrated.coverageWarnThreshold).toBe(50);
+      expect(migrated.coverageRepoThresholds).toEqual({});
+
+      firstMod.interfaceStore.setCoverageThresholds(85, 60);
+      firstMod.interfaceStore.setRepoCoverageThresholds("/repos/alpha/", { pass: 92, warn: 75 });
+      firstMod.interfaceStore.flush();
+
+      vi.resetModules();
+      const reloadedMod = await import("../interfaceStore");
+      const reloaded = get(reloadedMod.interfaceStore);
+      expect(reloaded.coveragePassThreshold).toBe(85);
+      expect(reloaded.coverageWarnThreshold).toBe(60);
+      expect(reloaded.coverageRepoThresholds).toEqual({
+        "/repos/alpha": { pass: 92, warn: 75 },
+      });
+    } finally {
+      if (restore) Object.defineProperty(globalThis, "window", restore);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
+  });
 });

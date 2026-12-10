@@ -14,6 +14,13 @@ import {
   type GraphWidthMode,
 } from "../graph/graphLayout";
 import { VIEW_TABS, type ViewTab } from "../repos/persist";
+import { normalizeRepoPath } from "../repos/paths";
+import {
+  DEFAULT_COVERAGE_PASS_THRESHOLD,
+  DEFAULT_COVERAGE_WARN_THRESHOLD,
+  normalizeCoverageThresholds,
+  type CoverageThresholds,
+} from "../coverage/thresholds";
 import { isRefScope, type RefScope } from "../graph/refScope";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
@@ -449,6 +456,21 @@ export interface InterfacePrefs extends AppearancePrefs {
    */
   autoRunCoverage: boolean;
   /**
+   * Workspace default percentage at or above which coverage renders green.
+   * Clamped to `[0, 100]` and always kept `>= coverageWarnThreshold`.
+   */
+  coveragePassThreshold: number;
+  /**
+   * Workspace default percentage at or above which coverage renders amber.
+   * Clamped to `[0, coveragePassThreshold]`.
+   */
+  coverageWarnThreshold: number;
+  /**
+   * Per-repository coverage threshold overrides keyed by normalized repository
+   * path (`normalizeRepoPath`).
+   */
+  coverageRepoThresholds: Record<string, CoverageThresholds>;
+  /**
    * Automatic GitHub Dependabot and code scanning fetch when a repository
    * opens. On by default: the same `gh` CLI path the Health panel already
    * uses. Critical and high findings toast; a check that did not run does
@@ -737,6 +759,9 @@ const DEFAULTS: InterfacePrefs = {
   dismissedUpdateVersion: "",
   includeBetaUpdates: false,
   autoRunCoverage: false,
+  coveragePassThreshold: DEFAULT_COVERAGE_PASS_THRESHOLD,
+  coverageWarnThreshold: DEFAULT_COVERAGE_WARN_THRESHOLD,
+  coverageRepoThresholds: {},
   autoScanGithubAlerts: true,
   bellAsksForReader: false,
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
@@ -783,6 +808,31 @@ function sanitizeCoachMarks(value: unknown): Record<string, boolean> {
   return out;
 }
 
+const MAX_COVERAGE_REPO_THRESHOLDS = 128;
+
+function sanitizeCoverageRepoThresholds(
+  value: unknown,
+  fallback: Readonly<CoverageThresholds>,
+): Record<string, CoverageThresholds> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, CoverageThresholds> = {};
+  let count = 0;
+  for (const [rawKey, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (UNSAFE_OBJECT_KEYS.has(rawKey)) continue;
+    const normalized = normalizeRepoPath(rawKey);
+    if (!normalized || UNSAFE_OBJECT_KEYS.has(normalized)) continue;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const record = entry as Record<string, unknown>;
+    out[normalized] = normalizeCoverageThresholds(
+      { pass: record.pass, warn: record.warn },
+      fallback,
+    );
+    count += 1;
+    if (count >= MAX_COVERAGE_REPO_THRESHOLDS) break;
+  }
+  return out;
+}
+
 /**
  * A copy no caller can use to mutate DEFAULTS. The nested array and record
  * survive a spread by reference, so `{ ...DEFAULTS }` alone would hand every
@@ -806,6 +856,7 @@ function freshDefaults(): InterfacePrefs {
     taskBoards: {},
     taskHandoff: { ...DEFAULTS.taskHandoff },
     seenCoachMarks: { ...DEFAULTS.seenCoachMarks },
+    coverageRepoThresholds: {},
   };
 }
 
@@ -1021,6 +1072,20 @@ function readPrefs(): InterfacePrefs {
       // Same rule, and it matters more here: this one runs the repository's
       // test suites and writes files into the working tree.
       autoRunCoverage: parsed.autoRunCoverage === true,
+      ...(() => {
+        const defaults = normalizeCoverageThresholds({
+          pass: parsed.coveragePassThreshold,
+          warn: parsed.coverageWarnThreshold,
+        });
+        return {
+          coveragePassThreshold: defaults.pass,
+          coverageWarnThreshold: defaults.warn,
+          coverageRepoThresholds: sanitizeCoverageRepoThresholds(
+            parsed.coverageRepoThresholds,
+            defaults,
+          ),
+        };
+      })(),
       // Missing key follows the default (on). Only an explicit false
       // disables launch scans; a corrupt value does not quietly opt out
       // of a check the Health panel still offers by hand.
@@ -1268,6 +1333,73 @@ function createInterfaceStore() {
     zoomOut: () => patch((prefs) => ({ uiFontScale: clampScale(prefs.uiFontScale - 0.05) })),
     resetZoom: () => patch({ uiFontScale: DEFAULTS.uiFontScale }),
     setAutoRunCoverage: (enabled: boolean) => patch({ autoRunCoverage: enabled }),
+    setCoverageThresholds: (pass: number, warn: number) =>
+      patch((prefs) => {
+        const next = normalizeCoverageThresholds(
+          { pass, warn },
+          { pass: prefs.coveragePassThreshold, warn: prefs.coverageWarnThreshold },
+        );
+        return {
+          coveragePassThreshold: next.pass,
+          coverageWarnThreshold: next.warn,
+        };
+      }),
+    setCoveragePassThreshold: (pass: number) =>
+      patch((prefs) => {
+        const next = normalizeCoverageThresholds(
+          { pass, warn: prefs.coverageWarnThreshold },
+          { pass: prefs.coveragePassThreshold, warn: prefs.coverageWarnThreshold },
+        );
+        return {
+          coveragePassThreshold: next.pass,
+          coverageWarnThreshold: next.warn,
+        };
+      }),
+    setCoverageWarnThreshold: (warn: number) =>
+      patch((prefs) => {
+        const next = normalizeCoverageThresholds(
+          { pass: prefs.coveragePassThreshold, warn },
+          { pass: prefs.coveragePassThreshold, warn: prefs.coverageWarnThreshold },
+        );
+        return {
+          coveragePassThreshold: next.pass,
+          coverageWarnThreshold: next.warn,
+        };
+      }),
+    setRepoCoverageThresholds: (repoPath: string, thresholds: Partial<CoverageThresholds>) =>
+      patch((prefs) => {
+        const key = normalizeRepoPath(repoPath);
+        if (!key || UNSAFE_OBJECT_KEYS.has(key)) return {};
+        const existing = prefs.coverageRepoThresholds[key];
+        const base = existing ?? {
+          pass: prefs.coveragePassThreshold,
+          warn: prefs.coverageWarnThreshold,
+        };
+        const next = normalizeCoverageThresholds(
+          {
+            pass: thresholds.pass ?? base.pass,
+            warn: thresholds.warn ?? base.warn,
+          },
+          base,
+        );
+        if (existing && existing.pass === next.pass && existing.warn === next.warn) return {};
+        return {
+          coverageRepoThresholds: {
+            ...prefs.coverageRepoThresholds,
+            [key]: next,
+          },
+        };
+      }),
+    clearRepoCoverageThresholds: (repoPath: string) =>
+      patch((prefs) => {
+        const key = normalizeRepoPath(repoPath);
+        if (!key || !Object.prototype.hasOwnProperty.call(prefs.coverageRepoThresholds, key)) {
+          return {};
+        }
+        const next = { ...prefs.coverageRepoThresholds };
+        delete next[key];
+        return { coverageRepoThresholds: next };
+      }),
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),

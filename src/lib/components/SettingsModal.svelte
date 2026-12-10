@@ -81,6 +81,10 @@
     isSectionModified,
   } from "../ui/settingsCatalog";
   import {
+    DEFAULT_COVERAGE_PASS_THRESHOLD,
+    DEFAULT_COVERAGE_WARN_THRESHOLD,
+  } from "../coverage/thresholds";
+  import {
     groupTooltip,
     sectionTooltip,
     visibleGroups,
@@ -1692,30 +1696,134 @@
                   </section>
                 </div>
               {:else if entry.id === "analysis"}
-                <section
-                  class="gp-card p-4 flex flex-col gap-1"
-                  hidden={!any(["auto-github-alerts", "auto-coverage"])}
-                >
-                  <h3 class="gp-label mb-1">When a repository opens</h3>
-                  <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
-                    <SettingToggle
-                      label="Check GitHub alerts on launch"
-                      description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
-                      ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
-                      checked={$interfaceStore.autoScanGithubAlerts}
-                      onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
-                    />
-                  </div>
-                  <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
-                    <SettingToggle
-                      label="Generate coverage automatically"
-                      description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
-                      ariaLabel="Automatically generate coverage for repositories that have none"
-                      checked={$interfaceStore.autoRunCoverage}
-                      onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
-                    />
-                  </div>
-                </section>
+                <div class="flex flex-col gap-4">
+                  <section
+                    class="gp-card p-4 flex flex-col gap-1"
+                    hidden={!any(["auto-github-alerts", "auto-coverage"])}
+                  >
+                    <h3 class="gp-label mb-1">When a repository opens</h3>
+                    <div data-setting="auto-github-alerts" hidden={!shown("auto-github-alerts")}>
+                      <SettingToggle
+                        label="Check GitHub alerts on launch"
+                        description="On by default. When a repository opens, Waylode uses the GitHub CLI, its credentials, and the network to fetch Dependabot and code scanning alerts. Critical and high findings raise a warning. A check that did not run is listed in Health, never toasted as an all-clear."
+                        ariaLabel="Automatically check GitHub Dependabot and code scanning alerts when a repository opens"
+                        checked={$interfaceStore.autoScanGithubAlerts}
+                        onchange={(next) => interfaceStore.setAutoScanGithubAlerts(next)}
+                      />
+                    </div>
+                    <div data-setting="auto-coverage" hidden={!shown("auto-coverage")}>
+                      <SettingToggle
+                        label="Generate coverage automatically"
+                        description="Off by default. When on, opening a repository with missing coverage runs its test suites once per session — minutes of CPU on a large repository — and writes coverage artifacts into the working tree. A run that only completes because files were excluded is always labelled, never reported as a clean result."
+                        ariaLabel="Automatically generate coverage for repositories that have none"
+                        checked={$interfaceStore.autoRunCoverage}
+                        onchange={(next) => interfaceStore.setAutoRunCoverage(next)}
+                      />
+                    </div>
+                  </section>
+                  <section
+                    class="gp-card p-4 flex flex-col gap-3"
+                    hidden={!any(["coverage-thresholds"])}
+                  >
+                    <div
+                      data-setting="coverage-thresholds"
+                      hidden={!shown("coverage-thresholds")}
+                      class="flex flex-col gap-3"
+                    >
+                      <div class="flex items-start justify-between gap-4">
+                        <div class="space-y-1">
+                          <h3 class="gp-label">Coverage thresholds</h3>
+                          <p class="text-textMuted text-micro">
+                            Workspace defaults for Coverage indicators, the below-threshold filter, and exported reports. Individual repositories can override these inline in the Coverage panel.
+                          </p>
+                        </div>
+                        {#if $interfaceStore.coveragePassThreshold !== DEFAULT_COVERAGE_PASS_THRESHOLD || $interfaceStore.coverageWarnThreshold !== DEFAULT_COVERAGE_WARN_THRESHOLD}
+                          <button
+                            type="button"
+                            class="gp-btn shrink-0"
+                            data-variant="ghost"
+                            data-size="sm"
+                            onclick={() =>
+                              interfaceStore.setCoverageThresholds(
+                                DEFAULT_COVERAGE_PASS_THRESHOLD,
+                                DEFAULT_COVERAGE_WARN_THRESHOLD,
+                              )}
+                          >Reset defaults</button>
+                        {/if}
+                      </div>
+                      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <label class="flex items-center justify-between gap-3 text-xs text-textPrimary">
+                          <span class="flex items-center gap-1.5 font-medium">
+                            <span class="w-2 h-2 rounded-full bg-ok shrink-0"></span>
+                            Pass floor
+                          </span>
+                          <span class="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              step={1}
+                              aria-label="Default coverage pass threshold"
+                              data-testid="settings-coverage-pass-threshold"
+                              class="gp-field text-xs w-20 text-right tabular-nums"
+                              data-size="sm"
+                              value={$interfaceStore.coveragePassThreshold}
+                              oninput={(e) => {
+                                const raw = (e.currentTarget as HTMLInputElement).value;
+                                if (raw === "") return;
+                                const parsed = Number(raw);
+                                if (Number.isFinite(parsed)) interfaceStore.setCoveragePassThreshold(parsed);
+                              }}
+                              onchange={(e) => {
+                                const input = e.currentTarget as HTMLInputElement;
+                                const parsed = Number(input.value);
+                                if (input.value !== "" && Number.isFinite(parsed)) {
+                                  interfaceStore.setCoveragePassThreshold(parsed);
+                                }
+                                input.value = String($interfaceStore.coveragePassThreshold);
+                              }}
+                            />
+                            <span class="text-textMuted">%</span>
+                          </span>
+                        </label>
+                        <label class="flex items-center justify-between gap-3 text-xs text-textPrimary">
+                          <span class="flex items-center gap-1.5 font-medium">
+                            <span class="w-2 h-2 rounded-full bg-warn shrink-0"></span>
+                            Warn floor
+                          </span>
+                          <span class="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={0}
+                              max={$interfaceStore.coveragePassThreshold}
+                              step={1}
+                              aria-label="Default coverage warn threshold"
+                              data-testid="settings-coverage-warn-threshold"
+                              class="gp-field text-xs w-20 text-right tabular-nums"
+                              data-size="sm"
+                              value={$interfaceStore.coverageWarnThreshold}
+                              oninput={(e) => {
+                                const raw = (e.currentTarget as HTMLInputElement).value;
+                                if (raw === "") return;
+                                const parsed = Number(raw);
+                                if (Number.isFinite(parsed)) interfaceStore.setCoverageWarnThreshold(parsed);
+                              }}
+                              onchange={(e) => {
+                                const input = e.currentTarget as HTMLInputElement;
+                                const parsed = Number(input.value);
+                                if (input.value !== "" && Number.isFinite(parsed)) {
+                                  interfaceStore.setCoverageWarnThreshold(parsed);
+                                }
+                                input.value = String($interfaceStore.coverageWarnThreshold);
+                              }}
+                            />
+                            <span class="text-textMuted">%</span>
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                  </section>
+                </div>
               {:else if entry.id === "keybindings"}
                 <div class="flex flex-col gap-4">
                   <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>

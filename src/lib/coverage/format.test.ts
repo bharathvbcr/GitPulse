@@ -8,6 +8,19 @@ describe("coverage format helpers", () => {
     expect(coverageBarColor(49.9)).toBe("#f87171");
   });
 
+  it("honors custom pass and warn thresholds and clamps invalid values", () => {
+    expect(coverageBarColor(84, 90, 50)).toBe("#fbbf24");
+    expect(coverageBarColor(90, 90, 50)).toBe("#34d399");
+    expect(coverageBarColor(59.9, 85, 60)).toBe("#f87171");
+    expect(coverageBarColor(60, 85, 60)).toBe("#fbbf24");
+    // Warn higher than pass clamps warn down to pass.
+    expect(coverageBarColor(40, 40, 80)).toBe("#34d399");
+    expect(coverageBarColor(39.9, 40, 80)).toBe("#f87171");
+    // Out-of-range thresholds clamp to [0, 100].
+    expect(coverageBarColor(100, 150, -10)).toBe("#34d399");
+    expect(coverageBarColor(0, 150, -10)).toBe("#fbbf24");
+  });
+
   it("classifies line hits for the blame gutter", () => {
     expect(coverageHitClass(undefined)).toBe("");
     expect(coverageHitClass(3)).toBe("bg-ok/15");

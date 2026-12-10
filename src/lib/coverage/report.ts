@@ -1,5 +1,9 @@
 import { formatCoveragePercent } from "./format";
 import { coverageCommandsAreCumulative } from "./scripts";
+import {
+  normalizeCoverageThresholds,
+  type CoverageThresholds,
+} from "./thresholds";
 import { observedTotal } from "../scan/limits";
 import { boundAgentPrompt, clipUtf8, safeText } from "../terminal/agentPromptText";
 import type {
@@ -124,8 +128,10 @@ export function formatCoverageReport(
   report: CoverageReport,
   repoPath: string,
   exclusions: readonly CoverageExclusionNotice[] = [],
+  thresholds?: Partial<CoverageThresholds>,
 ): string {
   const data = (report ?? {}) as Partial<CoverageReport>;
+  const activeThresholds = normalizeCoverageThresholds(thresholds);
   const languageRows = safeList(data.languages);
   const fileRows = safeList(data.files);
   const artifactRows = safeList(data.artifacts);
@@ -167,7 +173,12 @@ export function formatCoverageReport(
     );
   }
   if (marks.length > 0) overall += ` [RECOVERED RUN — ${marks.join("; ")}]`;
-  out.push("", "OVERALL", overall);
+  out.push(
+    "",
+    "OVERALL",
+    overall,
+    `Thresholds: pass >= ${activeThresholds.pass}%, warn >= ${activeThresholds.warn}%`,
+  );
 
   if (recovered.length > 0) {
     out.push("", "RECOVERED RUNS (the totals above do not cover the following)");
@@ -346,7 +357,9 @@ export function formatCoverageAgentPrompt(
   exclusions: readonly CoverageExclusionNotice[] = [],
   scanFailed = false,
   focus?: CoverageAgentFocus,
+  thresholds?: Partial<CoverageThresholds>,
 ): string {
+  const activeThresholds = normalizeCoverageThresholds(thresholds);
   const instructions = [
     focus ? "Improve test coverage for the selected file, then generate artifacts that Waylode can read." : "Generate test coverage artifacts that Waylode can read for this repository.",
     "",
@@ -361,6 +374,7 @@ export function formatCoverageAgentPrompt(
   const families = safeList(report?.families).filter((family) => family && typeof family === "object");
   const context = [
     `Repository: ${safeText(repoPath)}`,
+    `Thresholds: pass >= ${activeThresholds.pass}%, warn >= ${activeThresholds.warn}%`,
     ...(scanFailed ? ["The last scan failed; any snapshot below is previous data, not a fresh measurement."] : []),
     ...(focus ? [
       `Selected file: ${safeText(focus.file.path)} (${safeText(focus.file.language)}). ` + (focus.file.lines_found > 0
@@ -379,7 +393,7 @@ export function formatCoverageAgentPrompt(
       `paths ${safeStrings(family.expected_paths).join(", ") || "unknown — inspect the test configuration"}`),
     ...(families.length ? [] : ["No language plan is available. Discover languages from source and manifests before choosing a compatible exporter."]),
     "",
-    report ? formatCoverageReport(report, repoPath, exclusions) : "No scan snapshot is available. Coverage is unmeasured.",
+    report ? formatCoverageReport(report, repoPath, exclusions, activeThresholds) : "No scan snapshot is available. Coverage is unmeasured.",
   ].join("\n");
   return boundAgentPrompt(instructions, context,
     "\n\n[Waylode context clipped; inspect the repository for the remaining languages, paths and coverage details.]");
@@ -397,6 +411,7 @@ export function buildCoverageIssueDraft(
   report: CoverageReport,
   repoPath: string,
   manviAnalysis?: string | null,
+  thresholds?: Partial<CoverageThresholds>,
 ): CoverageIssueDraft {
   const data = (report ?? {}) as Partial<CoverageReport>;
   const partial = data.truncated === true ? " (partial scan)" : "";
@@ -410,7 +425,7 @@ export function buildCoverageIssueDraft(
 
   // The first rendered line contains the local path and is useful only for the
   // local model/clipboard. Drop it before this content crosses to GitHub.
-  const snapshot = formatCoverageReport(report, "")
+  const snapshot = formatCoverageReport(report, "", [], thresholds)
     .split("\n")
     .slice(1)
     .join("\n")

@@ -96,6 +96,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "diff", label: "Code display", settings: ["tab-width", "preferred-editor"] },
 
   { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
+  { section: "analysis", label: "Coverage thresholds", settings: ["coverage-thresholds"] },
 
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
   {
