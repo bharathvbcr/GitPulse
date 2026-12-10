@@ -6,9 +6,9 @@ import { presetById } from "../../ui/appearance/presets";
 import { MAX_SAVED_THEMES } from "../../ui/appearance/savedThemes";
 import { APPEARANCE_DEFAULTS } from "../../ui/appearance/apply";
 import { themeToPatch } from "../../ui/appearance/themeFile";
-import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "../../ui/appearance/themeSchema";
+import { THEME_SCHEMA_ID, validateTheme, type WaylodeTheme } from "../../ui/appearance/themeSchema";
 
-function theme(name: string, appearance: "dark" | "light" = "dark"): GitPulseTheme {
+function theme(name: string, appearance: "dark" | "light" = "dark"): WaylodeTheme {
   const checked = validateTheme({ schema: THEME_SCHEMA_ID, name, appearance, colors: { base: "#101418", accent: "#4cc9ff" } });
   if (!checked.ok) throw new Error("fixture invalid");
   return checked.theme;

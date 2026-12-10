@@ -265,10 +265,13 @@
     const openHandler = () => {
       isOpen = true;
     };
+    window.addEventListener("waylode:shortcuts", openHandler);
+    // TODO(waylode-event-migration Phase 2): Remove temporary gitpulse:shortcuts shim.
     window.addEventListener("gitpulse:shortcuts", openHandler);
 
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("waylode:shortcuts", openHandler);
       window.removeEventListener("gitpulse:shortcuts", openHandler);
     };
   });

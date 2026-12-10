@@ -102,4 +102,12 @@ describe("ShortcutsModal", () => {
     expect(body).toContain("Symbols — Search");
     expect(body).toContain("Files — Search");
   });
+
+  it("listens for waylode:shortcuts alongside the temporary gitpulse:shortcuts shim and cleans up both", () => {
+    const source = readFileSync(new URL("./ShortcutsModal.svelte", import.meta.url), "utf8");
+    expect(source).toContain('window.addEventListener("waylode:shortcuts", openHandler)');
+    expect(source).toContain('window.removeEventListener("waylode:shortcuts", openHandler)');
+    expect(source).toContain('window.addEventListener("gitpulse:shortcuts", openHandler)');
+    expect(source).toContain('window.removeEventListener("gitpulse:shortcuts", openHandler)');
+  });
 });

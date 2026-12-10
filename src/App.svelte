@@ -793,6 +793,9 @@
     const openDiagnostics = () => {
       isDiagnosticsOpen = true;
     };
+    window.addEventListener("waylode:diagnostics", openDiagnostics);
+    track(() => window.removeEventListener("waylode:diagnostics", openDiagnostics));
+    // TODO(waylode-event-migration Phase 2): Remove temporary gitpulse:diagnostics shim.
     window.addEventListener("gitpulse:diagnostics", openDiagnostics);
     track(() => window.removeEventListener("gitpulse:diagnostics", openDiagnostics));
 
@@ -813,6 +816,9 @@
     const openShortcuts = () => {
       isShortcutsOpen = true;
     };
+    window.addEventListener("waylode:shortcuts", openShortcuts);
+    track(() => window.removeEventListener("waylode:shortcuts", openShortcuts));
+    // TODO(waylode-event-migration Phase 2): Remove temporary gitpulse:shortcuts shim.
     window.addEventListener("gitpulse:shortcuts", openShortcuts);
     track(() => window.removeEventListener("gitpulse:shortcuts", openShortcuts));
 
@@ -824,23 +830,27 @@
     window.addEventListener("gitpulse:palette", openDeferredPalette);
     track(() => window.removeEventListener("gitpulse:palette", openDeferredPalette));
 
-    const openSettings = () => {
-      isSettingsModalOpen = true;
-    };
-    window.addEventListener("gitpulse:settings", openSettings);
-    track(() => window.removeEventListener("gitpulse:settings", openSettings));
-
-    const openSettingsWithSection = (event: Event) => {
+    const openSettings = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (typeof section !== "string" || section.length === 0) return;
+      if (typeof section !== "string" || section.length === 0) {
+        isSettingsModalOpen = true;
+        return;
+      }
       const typed = section as SettingsSectionId;
       requestedSettingsSection = typed;
       if (!isSettingsModalOpen) {
         void openSettingsSection(typed);
       }
     };
-    window.addEventListener("waylode:open-settings", openSettingsWithSection);
-    track(() => window.removeEventListener("waylode:open-settings", openSettingsWithSection));
+    window.addEventListener("waylode:open-settings", openSettings);
+    track(() => window.removeEventListener("waylode:open-settings", openSettings));
+    // TODO(waylode-event-migration Phase 2): Remove temporary gitpulse:settings shim.
+    window.addEventListener("gitpulse:settings", openSettings);
+    track(() => window.removeEventListener("gitpulse:settings", openSettings));
+
+    window.addEventListener("waylode:branch-cleanup", openBranchCleanupDialog);
+    track(() => window.removeEventListener("waylode:branch-cleanup", openBranchCleanupDialog));
+    // TODO(waylode-event-migration Phase 2): Remove temporary gitpulse:branch-cleanup shim.
     window.addEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog);
     track(() => window.removeEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog));
     // The view bar's search runs the palette inline, outside this component:

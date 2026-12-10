@@ -77,7 +77,7 @@ export interface ThemeColors {
   readonly textMuted?: string;
 }
 
-export interface GitPulseTheme {
+export interface WaylodeTheme {
   readonly schema: typeof THEME_SCHEMA_ID;
   readonly name: string;
   readonly appearance: ThemeAppearance;
@@ -89,6 +89,12 @@ export interface GitPulseTheme {
   readonly syntax?: Readonly<Partial<Record<ThemeSyntaxKey, string>>>;
 }
 
+/**
+ * @deprecated Use {@link WaylodeTheme} instead.
+ * TODO(waylode-event-migration Phase 2): Remove this alias once in-flight branches have rebased.
+ */
+export type GitPulseTheme = WaylodeTheme;
+
 export interface ThemeError {
   readonly path: string;
   readonly message: string;
@@ -97,7 +103,7 @@ export interface ThemeError {
 export type ThemeValidation =
   | {
       readonly ok: true;
-      readonly theme: GitPulseTheme;
+      readonly theme: WaylodeTheme;
       /** Unknown keys that were dropped, as dotted paths. */
       readonly ignoredKeys: readonly string[];
     }
@@ -294,7 +300,7 @@ function readColors(reader: Reader, input: unknown): ThemeColors | undefined {
   };
 }
 
-function readField(reader: Reader, input: unknown): GitPulseTheme["field"] {
+function readField(reader: Reader, input: unknown): WaylodeTheme["field"] {
   const object = reader.keysOf(input, "field", ["hues", "gain"]);
   if (!object) return undefined;
   const huesInput = reader.own(object, "hues");
@@ -311,7 +317,7 @@ function readField(reader: Reader, input: unknown): GitPulseTheme["field"] {
   return hues !== undefined && gain !== undefined ? { hues, gain } : undefined;
 }
 
-function readShape(reader: Reader, input: unknown): GitPulseTheme["shape"] {
+function readShape(reader: Reader, input: unknown): WaylodeTheme["shape"] {
   const object = reader.keysOf(input, "shape", ["radiusScale"]);
   if (!object) return undefined;
   const scaleInput = reader.required(object, "radiusScale", "shape.radiusScale");
@@ -320,7 +326,7 @@ function readShape(reader: Reader, input: unknown): GitPulseTheme["shape"] {
   return radiusScale === undefined ? undefined : { radiusScale };
 }
 
-function readFonts(reader: Reader, input: unknown): GitPulseTheme["fonts"] {
+function readFonts(reader: Reader, input: unknown): WaylodeTheme["fonts"] {
   const object = reader.keysOf(input, "fonts", ["ui", "mono"]);
   if (!object) return undefined;
   const uiInput = reader.required(object, "ui", "fonts.ui");
@@ -398,7 +404,7 @@ export function validateTheme(input: unknown): ThemeValidation {
   if (reader.errors.length > 0 || name === undefined || appearance === undefined || colors === undefined) {
     return { ok: false, errors: reader.errors };
   }
-  const theme: GitPulseTheme = {
+  const theme: WaylodeTheme = {
     schema: THEME_SCHEMA_ID,
     name,
     appearance,
@@ -413,7 +419,7 @@ export function validateTheme(input: unknown): ThemeValidation {
 }
 
 export type ThemeExport =
-  | { readonly ok: true; readonly theme: GitPulseTheme; readonly json: string }
+  | { readonly ok: true; readonly theme: WaylodeTheme; readonly json: string }
   | { readonly ok: false; readonly errors: readonly ThemeError[] };
 
 /**
@@ -421,7 +427,7 @@ export type ThemeExport =
  * `validateTheme` before it is returned, so what is written is exactly what an
  * import would accept, and the returned theme is the validator's output.
  */
-export function exportTheme(inputs: Omit<GitPulseTheme, "schema">): ThemeExport {
+export function exportTheme(inputs: Omit<WaylodeTheme, "schema">): ThemeExport {
   const candidate: Record<string, unknown> = { ...inputs, schema: THEME_SCHEMA_ID };
   const checked = validateTheme(candidate);
   if (!checked.ok) return checked;

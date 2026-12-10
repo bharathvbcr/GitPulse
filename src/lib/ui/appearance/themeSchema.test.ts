@@ -4,7 +4,7 @@ import {
   THEME_SCHEMA_ID,
   exportTheme,
   validateTheme,
-  type GitPulseTheme,
+  type WaylodeTheme,
 } from "./themeSchema";
 
 const MINIMAL = {
@@ -392,7 +392,7 @@ describe("validateTheme: prototype pollution and exotic objects", () => {
 });
 
 describe("exportTheme", () => {
-  const inputs: Omit<GitPulseTheme, "schema"> = {
+  const inputs: Omit<WaylodeTheme, "schema"> = {
     name: "Round trip",
     appearance: "dark",
     colors: { base: "#0b0e17", accent: "#809eff", contrast: 0.5, ok: "#33cc77" },
@@ -425,7 +425,7 @@ describe("exportTheme", () => {
   });
 
   it("does not let a caller override the schema id", () => {
-    const exported = exportTheme({ ...inputs, schema: "other" } as Omit<GitPulseTheme, "schema">);
+    const exported = exportTheme({ ...inputs, schema: "other" } as Omit<WaylodeTheme, "schema">);
     expect(exported.ok && exported.theme.schema).toBe(THEME_SCHEMA_ID);
   });
 });

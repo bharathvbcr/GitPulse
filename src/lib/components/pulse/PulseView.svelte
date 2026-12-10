@@ -415,7 +415,7 @@
             </button>
             <button
               type="button"
-              onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:diagnostics"))}
+              onclick={() => window.dispatchEvent(new CustomEvent("waylode:diagnostics"))}
               class="gp-btn"
               data-variant="secondary"
               data-size="sm"

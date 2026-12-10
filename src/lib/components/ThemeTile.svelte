@@ -1,13 +1,13 @@
 <script lang="ts">
   import { themePreview } from "../ui/appearance/presets";
-  import type { GitPulseTheme } from "../ui/appearance/themeSchema";
+  import type { WaylodeTheme } from "../ui/appearance/themeSchema";
 
   /**
    * A miniature window in a theme's own derived palette (after the contrast
    * guard): a title bar, a sidebar and three rows over the wallpaper, if any.
    * Drawn by the preset gallery and the My themes shelf.
    */
-  let { theme, backdrop = null }: { theme: GitPulseTheme; backdrop?: string | null } = $props();
+  let { theme, backdrop = null }: { theme: WaylodeTheme; backdrop?: string | null } = $props();
   const c = $derived(themePreview(theme));
 </script>
 
