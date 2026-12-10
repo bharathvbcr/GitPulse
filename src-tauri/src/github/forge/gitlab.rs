@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePage, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -14,6 +15,12 @@ use url::Url;
 
 pub const GITLAB_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.gitlab";
 const GITLAB_TOKEN_ENVS: &[&str] = &["GITLAB_TOKEN", "GL_TOKEN"];
+/// Single-page fetch cap for GitLab merge requests (GitLab REST v4 page maximum).
+pub const GITLAB_MR_PER_PAGE: usize = 100;
+/// Single-page fetch cap for GitLab issues (GitLab REST v4 page maximum).
+pub const GITLAB_ISSUE_PER_PAGE: usize = 100;
+/// Single-page fetch cap for GitLab pipelines.
+pub const GITLAB_PIPELINE_PER_PAGE: usize = 50;
 
 /// GitLab REST v4 [`ForgeProvider`] implementation supporting gitlab.com and self-hosted GitLab.
 #[derive(Debug, Default, Clone)]
@@ -52,7 +59,11 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_page(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
@@ -72,8 +83,19 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
     }
+}
+
+/// Derives `(truncated, total_count)` from GitLab REST v4 `X-Next-Page` and `X-Total` headers.
+pub(crate) fn gitlab_pagination_from_headers(
+    next_page: Option<&str>,
+    total: Option<u64>,
+    loaded: usize,
+) -> (bool, Option<u64>) {
+    let has_next = next_page.is_some_and(|s| !s.trim().is_empty());
+    let truncated = has_next || total.is_some_and(|t| t > loaded as u64);
+    (truncated, total)
 }
 
 impl ForgeProvider for GitLabProvider {
@@ -84,19 +106,46 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+    ) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+        let suffix = format!("merge_requests?state=opened&per_page={GITLAB_MR_PER_PAGE}");
+        let resp = self.get_page(repo, &suffix)?;
+        let items = parse_gitlab_mrs(&resp.body)?;
+        let (truncated, total_count) =
+            gitlab_pagination_from_headers(resp.next_page.as_deref(), resp.total, items.len());
+        Ok(ForgePage {
+            items,
+            truncated,
+            total_count,
+        })
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines?per_page=20")?;
-        parse_gitlab_pipelines(&body)
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<ForgePage<ForgePipelineRun>, CommandError> {
+        let suffix = format!("pipelines?per_page={GITLAB_PIPELINE_PER_PAGE}");
+        let resp = self.get_page(repo, &suffix)?;
+        let items = parse_gitlab_pipelines(&resp.body)?;
+        let (truncated, total_count) =
+            gitlab_pagination_from_headers(resp.next_page.as_deref(), resp.total, items.len());
+        Ok(ForgePage {
+            items,
+            truncated,
+            total_count,
+        })
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
-        parse_gitlab_issues(&body)
+    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<ForgePage<ForgeIssue>, CommandError> {
+        let suffix = format!("issues?state=opened&per_page={GITLAB_ISSUE_PER_PAGE}");
+        let resp = self.get_page(repo, &suffix)?;
+        let items = parse_gitlab_issues(&resp.body)?;
+        let (truncated, total_count) =
+            gitlab_pagination_from_headers(resp.next_page.as_deref(), resp.total, items.len());
+        Ok(ForgePage {
+            items,
+            truncated,
+            total_count,
+        })
     }
 
     fn post_note(
@@ -381,5 +430,29 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn raises_gitlab_page_sizes_and_parses_pagination_headers() {
+        assert_eq!(GITLAB_MR_PER_PAGE, 100);
+        assert_eq!(GITLAB_ISSUE_PER_PAGE, 100);
+        assert_eq!(GITLAB_PIPELINE_PER_PAGE, 50);
+
+        assert_eq!(
+            gitlab_pagination_from_headers(Some("2"), Some(240), 100),
+            (true, Some(240))
+        );
+        assert_eq!(
+            gitlab_pagination_from_headers(None, Some(85), 85),
+            (false, Some(85))
+        );
+        assert_eq!(
+            gitlab_pagination_from_headers(Some("2"), None, 100),
+            (true, None)
+        );
+        assert_eq!(
+            gitlab_pagination_from_headers(Some(""), Some(120), 100),
+            (true, Some(120))
+        );
     }
 }

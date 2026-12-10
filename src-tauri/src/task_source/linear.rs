@@ -66,7 +66,7 @@ impl LinearTransport for LiveLinearTransport {
         config: &LinearSourceConfig,
         filter: &TaskFilter,
     ) -> Result<Vec<TrackerIssue>, TaskSourceError> {
-        let limit = filter.limit.unwrap_or(25).clamp(1, 50);
+        let limit = filter.limit.unwrap_or(25).clamp(1, 100);
         let tasks = fetch_linear_issues(config.team_key.as_deref(), limit)
             .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
         Ok(tasks

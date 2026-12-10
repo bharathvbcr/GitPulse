@@ -90,6 +90,10 @@
     filterIssues,
     filterPullRequests,
     filterReleases,
+    forgeSectionUrl,
+    formatPrFacetCount,
+    formatSectionCount,
+    formatTruncationMessage,
     PR_FACET_LABELS,
     PR_FACETS,
     prFacetCounts,
@@ -304,6 +308,10 @@
     (ctx?.releases.length ?? 0) > 0 && visibleReleases.length === 0,
   );
   const prFilterOn = $derived(prFacet !== "all" || prQuery.trim() !== "");
+  const prsExternalUrl = $derived(forgeSectionUrl(ctx?.html_url ?? "", "pulls", "git_hub"));
+  const issuesExternalUrl = $derived(forgeSectionUrl(ctx?.html_url ?? "", "issues", "git_hub"));
+  const actionsExternalUrl = $derived(forgeSectionUrl(ctx?.html_url ?? "", "actions", "git_hub"));
+  const releasesExternalUrl = $derived(forgeSectionUrl(ctx?.html_url ?? "", "releases", "git_hub"));
 
   /** When the context on screen was fetched; drives the staleness stamp. */
   let fetchedAt = $state<number | null>(null);
@@ -1171,11 +1179,23 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open pull requests</h3>
+              {#if !ctx.prs_error && ctx.pull_requests.length > 0}
+                <span
+                  class="gp-chip"
+                  data-kind="count"
+                  data-tone={ctx.prs_truncated ? "warn" : "neutral"}
+                  data-testid="prs-count-chip"
+                >
+                  {formatSectionCount(ctx.pull_requests.length, Boolean(ctx.prs_truncated), ctx.prs_total_count)}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                  {visiblePrs.length} of {formatSectionCount(ctx.pull_requests.length, Boolean(ctx.prs_truncated), ctx.prs_total_count)}
                 </span>
               {/if}
               <button
@@ -1243,7 +1263,7 @@
                         out:sendSelection={{ key: "pr-facet" }}
                       ></span>
                     {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{formatPrFacetCount(candidate, prCounts[candidate], ctx.pull_requests.length, Boolean(ctx.prs_truncated), ctx.prs_total_count)}</span></span>
                   </button>
                 {/each}
               </div>
@@ -1362,14 +1382,39 @@
               </div>
             {/if}
             {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+              <div class="gp-notice mt-2 justify-between gap-2" data-tone="warn" role="status" data-testid="prs-truncated-banner">
+                <span>{formatTruncationMessage("open pull requests", ctx.pull_requests.length, ctx.prs_total_count)}</span>
+                {#if prsExternalUrl}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0 flex items-center gap-1"
+                    data-size="sm"
+                    onclick={() => openExternal(prsExternalUrl)}
+                  >
+                    <ExternalLink size={12} />
+                    <span>Open all on GitHub</span>
+                  </button>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if !ctx.issues_error && ctx.issues.length > 0}
+                <span
+                  class="gp-chip"
+                  data-kind="count"
+                  data-tone={ctx.issues_truncated ? "warn" : "neutral"}
+                  data-testid="issues-count-chip"
+                >
+                  {formatSectionCount(ctx.issues.length, ctx.issues_truncated, ctx.issues_total_count)}
+                </span>
+              {/if}
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -1437,7 +1482,20 @@
             </div>
           {/if}
           {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+            <div class="gp-notice mt-2 justify-between gap-2" data-tone="warn" role="status" data-testid="issues-truncated-banner">
+              <span>{formatTruncationMessage("open issues", c.issues.length, c.issues_total_count)}</span>
+              {#if issuesExternalUrl}
+                <button
+                  type="button"
+                  class="gp-btn shrink-0 flex items-center gap-1"
+                  data-size="sm"
+                  onclick={() => openExternal(issuesExternalUrl)}
+                >
+                  <ExternalLink size={12} />
+                  <span>Open all on GitHub</span>
+                </button>
+              {/if}
+            </div>
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1448,7 +1506,18 @@
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
         <section>
-          <h3 class="gp-label mb-2">Workflows</h3>
+          <div class="flex items-center gap-2 mb-2">
+            <h3 class="gp-label">Workflows</h3>
+            {#if workflows && !workflows.error && workflows.workflows.length > 0}
+              <span
+                class="gp-chip"
+                data-kind="count"
+                data-tone={workflows.truncated ? "warn" : "neutral"}
+              >
+                {formatSectionCount(workflows.workflows.length, workflows.truncated)}
+              </span>
+            {/if}
+          </div>
           {#if workflows?.error}
             <div class="gp-notice" data-tone="unknown" role="status">
               Workflow listing unavailable: {workflows.error}
@@ -1514,7 +1583,20 @@
               bind:expanded={workflowsExpanded}
             />
             {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
+              <div class="gp-notice mt-2 justify-between gap-2" data-tone="warn" role="status">
+                <span>{formatTruncationMessage("workflows", workflows.workflows.length)}</span>
+                {#if actionsExternalUrl}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0 flex items-center gap-1"
+                    data-size="sm"
+                    onclick={() => openExternal(actionsExternalUrl)}
+                  >
+                    <ExternalLink size={12} />
+                    <span>Open all on GitHub</span>
+                  </button>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
@@ -1536,7 +1618,18 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Workflow runs</h3>
+              {#if !runsError && runs.length > 0}
+                <span
+                  class="gp-chip"
+                  data-kind="count"
+                  data-tone={runsTruncated ? "warn" : "neutral"}
+                >
+                  {formatSectionCount(runs.length, runsTruncated, runsFromPoll ? null : ctx.runs_total_count)}
+                </span>
+              {/if}
+            </div>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1682,7 +1775,20 @@
             />
           {/if}
           {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+            <div class="gp-notice mt-2 justify-between gap-2" data-tone="warn" role="status">
+              <span>{formatTruncationMessage("recent runs", runs.length, runsFromPoll ? null : ctx.runs_total_count)}</span>
+              {#if actionsExternalUrl}
+                <button
+                  type="button"
+                  class="gp-btn shrink-0 flex items-center gap-1"
+                  data-size="sm"
+                  onclick={() => openExternal(actionsExternalUrl)}
+                >
+                  <ExternalLink size={12} />
+                  <span>Open all on GitHub</span>
+                </button>
+              {/if}
+            </div>
           {/if}
         </section>
 
@@ -1691,7 +1797,14 @@
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
               {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+                <span
+                  class="gp-chip"
+                  data-kind="count"
+                  data-tone={ctx.releases_truncated ? "warn" : "neutral"}
+                  data-testid="releases-count-chip"
+                >
+                  {formatSectionCount(ctx.releases.length, Boolean(ctx.releases_truncated), ctx.releases_total_count)}
+                </span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1765,7 +1878,20 @@
               {/each}
             </div>
             {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
+              <div class="gp-notice mt-2 justify-between gap-2" data-tone="warn" role="status" data-testid="releases-truncated-banner">
+                <span>{formatTruncationMessage("releases", ctx.releases.length, ctx.releases_total_count)}</span>
+                {#if releasesExternalUrl}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0 flex items-center gap-1"
+                    data-size="sm"
+                    onclick={() => openExternal(releasesExternalUrl)}
+                  >
+                    <ExternalLink size={12} />
+                    <span>Open all on GitHub</span>
+                  </button>
+                {/if}
+              </div>
             {/if}
           {/if}
           <ReleasePublish

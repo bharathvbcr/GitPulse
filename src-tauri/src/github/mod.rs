@@ -144,6 +144,9 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    /// Exact total count of open pull requests when reported by the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_total_count: Option<u64>,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -151,6 +154,9 @@ pub struct GitHubContext {
     pub prs_error: Option<String>,
     pub issues: Vec<IssueInfo>,
     pub issues_truncated: bool,
+    /// Exact total count of open issues when reported by the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issues_total_count: Option<u64>,
     pub issues_error: Option<String>,
     pub workflow_runs: Vec<WorkflowRunInfo>,
     /// Set when the `gh` workflow-run listing could not run or be parsed,
@@ -160,10 +166,16 @@ pub struct GitHubContext {
     /// True when more workflow runs exist than the display cap kept.
     #[serde(default)]
     pub runs_truncated: bool,
+    /// Exact total count of workflow runs / pipelines when reported by the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_total_count: Option<u64>,
     #[serde(default)]
     pub releases: Vec<ReleaseInfo>,
     #[serde(default)]
     pub releases_truncated: bool,
+    /// Exact total count of releases when reported by the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_total_count: Option<u64>,
     #[serde(default)]
     pub releases_error: Option<String>,
     pub error: Option<String>,
@@ -909,9 +921,12 @@ struct GhIssue {
     author: Option<GhAuthor>,
 }
 
+/// Display cap for the open-issue list. One extra row is fetched so a capped
+/// result is flagged instead of silently looking complete.
+const ISSUE_DISPLAY_LIMIT: usize = 100;
+
 fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
-    const DISPLAY_LIMIT: usize = 50;
-    let fetch_limit = (DISPLAY_LIMIT + 1).to_string();
+    let fetch_limit = (ISSUE_DISPLAY_LIMIT + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
@@ -927,7 +942,7 @@ fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), Command
         Duration::from_secs(45),
         None,
     )?;
-    parse_issue_list(&stdout, DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_issue_list(&stdout, ISSUE_DISPLAY_LIMIT).map_err(CommandError::from)
 }
 
 fn parse_issue_list(stdout: &[u8], display_limit: usize) -> Result<(Vec<IssueInfo>, bool), String> {
@@ -1127,7 +1142,7 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
 
 /// Display cap for the open-PR list. One extra row is fetched so a capped
 /// result is flagged instead of silently looking complete.
-const PR_DISPLAY_LIMIT: usize = 50;
+const PR_DISPLAY_LIMIT: usize = 100;
 
 fn list_pull_requests(
     remote: &GitHubRepoRef,
@@ -1183,7 +1198,7 @@ struct GhWorkflowRun {
 
 /// Display cap for the recent workflow-run list; one extra row is fetched so
 /// capping is reported, matching every other section's convention.
-const RUN_DISPLAY_LIMIT: usize = 20;
+const RUN_DISPLAY_LIMIT: usize = 50;
 
 fn list_workflow_runs(
     remote: &GitHubRepoRef,
@@ -1290,7 +1305,7 @@ struct GhRelease {
     url: Option<String>,
 }
 
-const RELEASE_DISPLAY_LIMIT: usize = 50;
+const RELEASE_DISPLAY_LIMIT: usize = 100;
 
 /// Leading argv for `gh release list`, before the repo-pinning flags.
 ///
@@ -3166,6 +3181,66 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
+/// Lightweight GraphQL summary query returning exact totals for open PRs,
+/// open issues, and releases in one round-trip alongside section list fetches.
+const GITHUB_SUMMARY_COUNTS_QUERY: &str = "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { pullRequests(states: OPEN) { totalCount } issues(states: OPEN) { totalCount } releases { totalCount } } }";
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct GitHubSummaryCounts {
+    prs_total: Option<u64>,
+    issues_total: Option<u64>,
+    releases_total: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhTotalCountNode {
+    #[serde(rename = "totalCount")]
+    total_count: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhSummaryCountsRepo {
+    #[serde(rename = "pullRequests")]
+    pull_requests: Option<GhTotalCountNode>,
+    issues: Option<GhTotalCountNode>,
+    releases: Option<GhTotalCountNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhSummaryCountsData {
+    repository: Option<GhSummaryCountsRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhSummaryCountsResponse {
+    data: Option<GhSummaryCountsData>,
+}
+
+fn parse_summary_counts(stdout: &[u8]) -> Result<GitHubSummaryCounts, String> {
+    let parsed: GhSummaryCountsResponse = serde_json::from_slice(stdout)
+        .map_err(|error| format!("GitHub returned invalid summary count data: {error}"))?;
+    let Some(repo) = parsed.data.and_then(|d| d.repository) else {
+        return Err("GitHub summary count response missing repository node".into());
+    };
+    Ok(GitHubSummaryCounts {
+        prs_total: repo.pull_requests.map(|n| n.total_count),
+        issues_total: repo.issues.map(|n| n.total_count),
+        releases_total: repo.releases.map(|n| n.total_count),
+    })
+}
+
+fn fetch_summary_counts(remote: &GitHubRepoRef) -> GitHubSummaryCounts {
+    let Ok(output) =
+        capture_gh_graphql(remote, GITHUB_SUMMARY_COUNTS_QUERY, Duration::from_secs(45))
+    else {
+        return GitHubSummaryCounts::default();
+    };
+    if output.status_code != 0 {
+        return GitHubSummaryCounts::default();
+    }
+    parse_summary_counts(&output.stdout).unwrap_or_default()
+}
+
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
@@ -3181,15 +3256,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total_count: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total_count: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total_count: None,
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
@@ -3205,15 +3284,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total_count: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total_count: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total_count: None,
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
@@ -3231,15 +3314,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total_count: None,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
+            issues_total_count: None,
             runs_error: None,
             issues_error: None,
             workflow_runs: Vec::new(),
             runs_truncated: false,
+            runs_total_count: None,
             releases: Vec::new(),
             releases_truncated: false,
+            releases_total_count: None,
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
@@ -3251,6 +3338,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
+        summary_counts,
     ) = std::thread::scope(|s| {
         let issues_handle = s.spawn(|| match list_issues(&remote) {
             Ok((issues, truncated)) => (issues, truncated, None),
@@ -3262,6 +3350,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         });
         let pr_handle = s.spawn(|| list_pull_requests(&remote));
         let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+        let counts_handle = s.spawn(|| fetch_summary_counts(&remote));
 
         (
             issues_handle
@@ -3276,6 +3365,9 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             runs_handle
                 .join()
                 .unwrap_or_else(|_| Err("thread panic".into())),
+            counts_handle
+                .join()
+                .unwrap_or_else(|_| GitHubSummaryCounts::default()),
         )
     });
 
@@ -3285,19 +3377,22 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
+        summary_counts,
     )
 }
 
 type ListingOutcome<T> = Result<(Vec<T>, bool), CommandError>;
 
-/// Folds the four section listings into one context. Pure, so the degradation
-/// rules are testable without spawning `gh`.
+/// Folds the four section listings and optional GraphQL summary counts into
+/// one context. Pure, so the degradation rules are testable without spawning
+/// `gh`.
 fn assemble_github_context(
     remote: GitHubRepoRef,
     (issues, issues_truncated, issues_error): (Vec<IssueInfo>, bool, Option<CommandError>),
     (releases, releases_truncated, releases_error): (Vec<ReleaseInfo>, bool, Option<CommandError>),
     pr_outcome: ListingOutcome<PullRequestInfo>,
     run_outcome: ListingOutcome<WorkflowRunInfo>,
+    summary_counts: GitHubSummaryCounts,
 ) -> GitHubContext {
     let html_url = remote.html_url();
     // Degrade each section independently: a fetch/parse failure keeps the
@@ -3362,6 +3457,22 @@ fn assemble_github_context(
         (true, None)
     };
 
+    let prs_total_count = if pr_error.is_none() {
+        summary_counts.prs_total
+    } else {
+        None
+    };
+    let issues_total_count = if issues_error.is_none() {
+        summary_counts.issues_total
+    } else {
+        None
+    };
+    let releases_total_count = if releases_error.is_none() {
+        summary_counts.releases_total
+    } else {
+        None
+    };
+
     GitHubContext {
         available,
         cli_present: true,
@@ -3369,17 +3480,24 @@ fn assemble_github_context(
         owner: remote.owner,
         repo: remote.name,
         html_url,
+        prs_truncated: prs_truncated
+            || prs_total_count.is_some_and(|t| t > pull_requests.len() as u64),
         pull_requests,
-        prs_truncated,
+        prs_total_count,
         prs_error: pr_error.map(CommandError::into_message),
+        issues_truncated: issues_truncated
+            || issues_total_count.is_some_and(|t| t > issues.len() as u64),
         issues,
-        issues_truncated,
+        issues_total_count,
         issues_error: issues_error.map(CommandError::into_message),
         workflow_runs,
         runs_error: runs_error.map(CommandError::into_message),
         runs_truncated,
+        runs_total_count: None,
+        releases_truncated: releases_truncated
+            || releases_total_count.is_some_and(|t| t > releases.len() as u64),
         releases,
-        releases_truncated,
+        releases_total_count,
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
@@ -3505,6 +3623,7 @@ mod tests {
             (Vec::new(), false, None),
             pr_outcome,
             Ok((Vec::new(), false)),
+            GitHubSummaryCounts::default(),
         )
     }
 
@@ -3548,6 +3667,62 @@ mod tests {
         value.as_object_mut().expect("object").remove("prs_error");
         let back: GitHubContext = serde_json::from_value(value).expect("older payload parses");
         assert_eq!(back.prs_error, None);
+    }
+
+    #[test]
+    fn raised_github_display_caps_match_api_page_maxima() {
+        assert_eq!(ISSUE_DISPLAY_LIMIT, 100);
+        assert_eq!(PR_DISPLAY_LIMIT, 100);
+        assert_eq!(RELEASE_DISPLAY_LIMIT, 100);
+        assert_eq!(RUN_DISPLAY_LIMIT, 50);
+        assert_eq!(actions::WORKFLOW_DISPLAY_LIMIT, 100);
+    }
+
+    #[test]
+    fn parses_github_graphql_summary_counts_and_rejects_missing_repo() {
+        let ok_json = br#"{
+            "data": {
+                "repository": {
+                    "pullRequests": { "totalCount": 140 },
+                    "issues": { "totalCount": 240 },
+                    "releases": { "totalCount": 18 }
+                }
+            }
+        }"#;
+        let counts = parse_summary_counts(ok_json).expect("parses summary counts");
+        assert_eq!(counts.prs_total, Some(140));
+        assert_eq!(counts.issues_total, Some(240));
+        assert_eq!(counts.releases_total, Some(18));
+
+        let missing_repo = br#"{"data": {"repository": null}}"#;
+        assert!(parse_summary_counts(missing_repo).is_err());
+    }
+
+    #[test]
+    fn assemble_github_context_propagates_summary_totals_and_omits_when_none() {
+        let ctx = assemble_github_context(
+            assembly_remote(),
+            (Vec::new(), false, None),
+            (Vec::new(), false, None),
+            Ok((Vec::new(), true)),
+            Ok((Vec::new(), false)),
+            GitHubSummaryCounts {
+                prs_total: Some(140),
+                issues_total: Some(85),
+                releases_total: Some(12),
+            },
+        );
+        assert!(ctx.prs_truncated);
+        assert_eq!(ctx.prs_total_count, Some(140));
+        assert!(ctx.issues_truncated);
+        assert_eq!(ctx.issues_total_count, Some(85));
+        assert!(ctx.releases_truncated);
+        assert_eq!(ctx.releases_total_count, Some(12));
+        assert_eq!(ctx.runs_total_count, None);
+
+        let serialized = serde_json::to_value(&ctx).expect("serializes");
+        assert_eq!(serialized["prs_total_count"], 140);
+        assert!(serialized.get("runs_total_count").is_none());
     }
 
     /// Regression: the PR and workflow-run sections fetch LIMIT+1 rows and
@@ -5551,7 +5726,13 @@ mod tests {
         let unix_sh = format!(
             "#!/bin/sh\n\
              echo \"$*\" >> {log}\n\
-             case \"$1\" in --version) echo 'gh version 2.102.0'; exit 0;; esac\n\
+             case \"$1\" in\n\
+               --version) echo 'gh version 2.102.0'; exit 0;;\n\
+               api)\n\
+                 for a in \"$@\"; do [ \"$a\" = --repo ] && {{ echo 'unknown flag: --repo' >&2; exit 1; }}; done\n\
+                 echo '{{\"data\":{{\"repository\":{{\"pullRequests\":{{\"totalCount\":0}},\"issues\":{{\"totalCount\":0}},\"releases\":{{\"totalCount\":0}}}}}}}}'\n\
+                 exit 0;;\n\
+             esac\n\
              for a in \"$@\"; do [ \"$a\" = --hostname ] && {{ echo 'unknown flag: --hostname' >&2; exit 1; }}; done\n\
              echo '[]'\n",
             log = crate::test_support::sh_quote(&unix_log)
@@ -5568,12 +5749,14 @@ mod tests {
                exit /b 0\r\n\
              )\r\n\
              set \"LINE=\"\r\n\
-             set \"BAD=0\"\r\n\
+             set \"BAD_HOST=0\"\r\n\
+             set \"BAD_REPO=0\"\r\n\
              :loop\r\n\
              set \"RAW=%1\"\r\n\
              if not defined RAW goto done\r\n\
              set \"ARG=%~1\"\r\n\
-             if \"!ARG!\"==\"--hostname\" set \"BAD=1\"\r\n\
+             if \"!ARG!\"==\"--hostname\" set \"BAD_HOST=1\"\r\n\
+             if \"!ARG!\"==\"--repo\" set \"BAD_REPO=1\"\r\n\
              if defined LINE (\r\n\
                set \"LINE=!LINE! !ARG!\"\r\n\
              ) else (\r\n\
@@ -5583,7 +5766,15 @@ mod tests {
              goto loop\r\n\
              :done\r\n\
              >> \"!LOGDIR!\\!FIRST!_!SECOND!.log\" echo(!LINE!\r\n\
-             if \"!BAD!\"==\"1\" (\r\n\
+             if \"!FIRST!\"==\"api\" (\r\n\
+               if \"!BAD_REPO!\"==\"1\" (\r\n\
+                 echo unknown flag: --repo 1>&2\r\n\
+                 exit /b 1\r\n\
+               )\r\n\
+               echo {{\"data\":{{\"repository\":{{\"pullRequests\":{{\"totalCount\":0}},\"issues\":{{\"totalCount\":0}},\"releases\":{{\"totalCount\":0}}}}}}}}\r\n\
+               exit /b 0\r\n\
+             )\r\n\
+             if \"!BAD_HOST!\"==\"1\" (\r\n\
                echo unknown flag: --hostname 1>&2\r\n\
                exit /b 1\r\n\
              )\r\n\
@@ -5650,13 +5841,22 @@ mod tests {
             "pr checkout",
         ] {
             assert!(
-                calls
-                    .lines()
-                    .any(|l| l.starts_with(sub) && l.contains("--repo acme.ghe.com/o/r")),
-                "`gh {sub}` was not pinned with --repo acme.ghe.com/o/r:\n{calls}"
+                calls.lines().any(|l| {
+                    l.starts_with(sub)
+                        && l.contains("--repo acme.ghe.com/o/r")
+                        && !l.contains("--hostname")
+                }),
+                "`gh {sub}` was not pinned with --repo acme.ghe.com/o/r (without --hostname):\n{calls}"
             );
         }
-        assert!(!calls.contains("--hostname"), "{calls}");
+        assert!(
+            calls.lines().any(|l| {
+                l.starts_with("api graphql")
+                    && l.contains("--hostname acme.ghe.com")
+                    && !l.contains("--repo")
+            }),
+            "`gh api graphql` was not pinned with --hostname acme.ghe.com (without --repo):\n{calls}"
+        );
     }
 
     #[test]

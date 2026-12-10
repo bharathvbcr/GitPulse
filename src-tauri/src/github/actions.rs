@@ -23,7 +23,7 @@ use std::time::Duration;
 const GH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bound on workflows shown. One extra row is fetched so a capped list
 /// is reported instead of silently looking complete.
-pub const WORKFLOW_DISPLAY_LIMIT: usize = 50;
+pub const WORKFLOW_DISPLAY_LIMIT: usize = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInfo {

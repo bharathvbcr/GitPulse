@@ -45,6 +45,13 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+/** Mirrors Rust `TrackerImportPage` in src-tauri/src/github/forge/trackers.rs. */
+export interface TrackerImportPage {
+  items: WorkbenchImportedTask[];
+  has_more: boolean;
+  total_count?: number;
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -84,8 +91,8 @@ export function postForgeNote(
 export function importLinearIssues(
   teamKey: string | null | undefined,
   limit = 20,
-): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_linear", {
+): Promise<TrackerImportPage> {
+  return invoke<TrackerImportPage>("cmd_tracker_import_linear", {
     teamKey: teamKey?.trim() ? teamKey.trim() : null,
     limit,
   });
@@ -96,8 +103,8 @@ export function importJiraIssues(params: {
   jql: string;
   email?: string | null;
   limit?: number;
-}): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_jira", {
+}): Promise<TrackerImportPage> {
+  return invoke<TrackerImportPage>("cmd_tracker_import_jira", {
     siteBaseUrl: params.siteBaseUrl.trim(),
     jql: params.jql.trim(),
     email: params.email?.trim() ? params.email.trim() : null,

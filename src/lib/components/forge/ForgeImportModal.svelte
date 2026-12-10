@@ -16,6 +16,12 @@
     type WorkbenchImportedTask,
   } from "../../forge/client";
   import type { GitHubContext } from "../../github/types";
+  import {
+    forgeSectionUrl,
+    formatSectionCount,
+    formatTruncationMessage,
+    trackerExternalUrl,
+  } from "../../github/remoteFilter";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
   import { LAYERS } from "../../ui/layers";
@@ -63,7 +69,30 @@
   let jiraEmail = $state("");
   let fetchLimit = $state(20);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
+  let trackerHasMore = $state(false);
+  let trackerTotalCount = $state<number | null>(null);
   let selectedIds = $state<Set<string>>(new Set());
+
+  const forgeHasTruncation = $derived(
+    Boolean(
+      forgeContext &&
+        (forgeContext.prs_truncated ||
+          forgeContext.issues_truncated ||
+          forgeContext.runs_truncated),
+    ),
+  );
+  const forgeExternalUrl = $derived(
+    forgeContext
+      ? forgeSectionUrl(forgeContext.html_url, "pulls", manualKind) ?? forgeContext.html_url
+      : null,
+  );
+  const trackerAllUrl = $derived(
+    trackerExternalUrl(trackerKind, {
+      teamKey: linearTeamKey,
+      jiraBaseUrl,
+      jql: jiraJql,
+    }),
+  );
 
   $effect(() => {
     if (isOpen) {
@@ -126,7 +155,17 @@
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const prsSummary = formatSectionCount(
+        forgeContext.pull_requests.length,
+        Boolean(forgeContext.prs_truncated),
+        forgeContext.prs_total_count,
+      );
+      const runsSummary = formatSectionCount(
+        forgeContext.workflow_runs.length,
+        Boolean(forgeContext.runs_truncated),
+        forgeContext.runs_total_count,
+      );
+      notice = `Loaded ${prsSummary} ${forgePrNoun(ref.kind)}(s) and ${runsSummary} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -158,7 +197,7 @@
     error = null;
     notice = null;
     try {
-      const items =
+      const page =
         trackerKind === "linear"
           ? await importLinearIssues(linearTeamKey || null, fetchLimit)
           : await importJiraIssues({
@@ -167,9 +206,16 @@
               email: jiraEmail || null,
               limit: fetchLimit,
             });
-      fetchedTasks = items;
-      selectedIds = new Set(items.map((item) => item.id));
-      notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
+      fetchedTasks = page.items;
+      trackerHasMore = page.has_more;
+      trackerTotalCount = page.total_count ?? null;
+      selectedIds = new Set(page.items.map((item) => item.id));
+      const fetchedLabel = formatSectionCount(
+        page.items.length,
+        page.has_more,
+        page.total_count,
+      );
+      notice = `Fetched ${fetchedLabel} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -313,9 +359,32 @@
 
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+              <div class="text-meta text-textMuted" data-testid="forge-context-summary">
+                {forgeContext.owner}/{forgeContext.repo} · {formatSectionCount(forgeContext.pull_requests.length, Boolean(forgeContext.prs_truncated), forgeContext.prs_total_count)} open · {formatSectionCount(forgeContext.issues.length, forgeContext.issues_truncated, forgeContext.issues_total_count)} issue(s) · {formatSectionCount(forgeContext.workflow_runs.length, Boolean(forgeContext.runs_truncated), forgeContext.runs_total_count)} pipeline(s)
               </div>
+
+              {#if forgeHasTruncation}
+                <div class="gp-notice text-meta justify-between gap-2" data-tone="warn" role="status" data-testid="forge-truncated-banner">
+                  <span>
+                    {forgeContext.prs_truncated
+                      ? formatTruncationMessage(`open ${forgePrNoun(manualKind).toLowerCase()}s`, forgeContext.pull_requests.length, forgeContext.prs_total_count)
+                      : forgeContext.issues_truncated
+                        ? formatTruncationMessage("open issues", forgeContext.issues.length, forgeContext.issues_total_count)
+                        : formatTruncationMessage("pipelines", forgeContext.workflow_runs.length, forgeContext.runs_total_count)}
+                  </span>
+                  {#if forgeExternalUrl}
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0 flex items-center gap-1"
+                      data-size="sm"
+                      onclick={() => void openExternal(forgeExternalUrl)}
+                    >
+                      <ExternalLink size={12} />
+                      <span>Open all on {forgeKindLabel(manualKind)}</span>
+                    </button>
+                  {/if}
+                </div>
+              {/if}
 
               {#if forgeContext.pull_requests.length > 0}
                 <ul class="flex flex-col gap-1.5">
@@ -397,7 +466,7 @@
               </div>
               <label class="text-micro text-textMuted flex items-center gap-1.5">
                 <span>Limit</span>
-                <input type="number" min="1" max="50" class="gp-field w-16" bind:value={fetchLimit} />
+                <input type="number" min="1" max="100" class="gp-field w-16" bind:value={fetchLimit} />
               </label>
             </div>
 
@@ -436,8 +505,28 @@
 
           {#if fetchedTasks.length > 0}
             <div class="flex flex-col gap-2" data-testid="tracker-results">
+              {#if trackerHasMore}
+                <div class="gp-notice text-meta justify-between gap-2" data-tone="warn" role="status" data-testid="tracker-truncated-banner">
+                  <span>
+                    {formatTruncationMessage("matching issues", fetchedTasks.length, trackerTotalCount)}
+                  </span>
+                  {#if trackerAllUrl}
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0 flex items-center gap-1"
+                      data-size="sm"
+                      onclick={() => void openExternal(trackerAllUrl)}
+                    >
+                      <ExternalLink size={12} />
+                      <span>Open all in {trackerKind === "linear" ? "Linear" : "Jira"}</span>
+                    </button>
+                  {/if}
+                </div>
+              {/if}
               <div class="flex items-center justify-between gap-2">
-                <span class="text-meta text-textMuted">{selectedIds.size} of {fetchedTasks.length} selected</span>
+                <span class="text-meta text-textMuted" data-testid="tracker-results-summary">
+                  {selectedIds.size} of {formatSectionCount(fetchedTasks.length, trackerHasMore, trackerTotalCount)} selected
+                </span>
                 <button
                   type="button"
                   class="gp-btn"

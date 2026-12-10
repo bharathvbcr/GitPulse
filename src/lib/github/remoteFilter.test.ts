@@ -5,6 +5,10 @@ import {
   filterIssues,
   filterPullRequests,
   filterReleases,
+  forgeSectionUrl,
+  formatPrFacetCount,
+  formatSectionCount,
+  formatTruncationMessage,
   issueSearchText,
   PR_FACETS,
   prFacetCounts,
@@ -13,6 +17,7 @@ import {
   prSearchText,
   relativeAge,
   runsOnBranch,
+  trackerExternalUrl,
 } from "./remoteFilter";
 
 const NOW = Date.parse("2026-09-04T12:00:00Z");
@@ -209,5 +214,78 @@ describe("relativeAge", () => {
 
   it("clamps a future timestamp rather than counting backwards", () => {
     expect(relativeAge("2027-01-01T00:00:00Z", NOW)).toBe("just now");
+  });
+});
+
+describe("honest count formatting and external links", () => {
+  it("formats exact totals when untruncated", () => {
+    expect(formatSectionCount(85, false, 85)).toBe("85");
+    expect(formatSectionCount(85, false, undefined)).toBe("85");
+    expect(formatSectionCount(0, false, 0)).toBe("0");
+  });
+
+  it("formats loaded of total when truncated with known total", () => {
+    expect(formatSectionCount(100, true, 140)).toBe("100 of 140");
+    expect(formatSectionCount(100, false, 240)).toBe("100 of 240");
+  });
+
+  it("formats loaded+ when truncated without a valid higher total", () => {
+    expect(formatSectionCount(100, true, undefined)).toBe("100+");
+    expect(formatSectionCount(100, true, null)).toBe("100+");
+    expect(formatSectionCount(100, true, 99)).toBe("100+");
+  });
+
+  it("formats PR facet counts honestly under truncation", () => {
+    expect(formatPrFacetCount("all", 85, 85, false, 85)).toBe("85");
+    expect(formatPrFacetCount("all", 100, 100, true, 140)).toBe("100 of 140");
+    expect(formatPrFacetCount("all", 100, 100, true, null)).toBe("100+");
+    expect(formatPrFacetCount("failing", 4, 100, true, 140)).toBe("4+");
+    expect(formatPrFacetCount("drafts", 0, 100, true, 140)).toBe("0");
+    expect(formatPrFacetCount("failing", 4, 85, false, 85)).toBe("4");
+  });
+
+  it("formats truncation banner messages", () => {
+    expect(formatTruncationMessage("open pull requests", 100, 140)).toBe(
+      "Showing 100 of 140 open pull requests.",
+    );
+    expect(formatTruncationMessage("open pull requests", 100, null)).toBe(
+      "Showing 100+ open pull requests; more exist beyond the single-page cap.",
+    );
+  });
+
+  it("builds direct forge section URLs for GitHub, GitLab, and Bitbucket", () => {
+    expect(forgeSectionUrl("https://github.com/acme/app/", "pulls", "git_hub")).toBe(
+      "https://github.com/acme/app/pulls",
+    );
+    expect(forgeSectionUrl("https://github.com/acme/app", "issues", "git_hub")).toBe(
+      "https://github.com/acme/app/issues",
+    );
+    expect(forgeSectionUrl("https://github.com/acme/app", "actions", "git_hub")).toBe(
+      "https://github.com/acme/app/actions",
+    );
+    expect(forgeSectionUrl("https://github.com/acme/app", "releases", "git_hub")).toBe(
+      "https://github.com/acme/app/releases",
+    );
+    expect(forgeSectionUrl("https://gitlab.com/acme/app", "pulls", "git_lab")).toBe(
+      "https://gitlab.com/acme/app/-/merge_requests",
+    );
+    expect(forgeSectionUrl("https://bitbucket.org/acme/app", "pulls", "bitbucket")).toBe(
+      "https://bitbucket.org/acme/app/pull-requests",
+    );
+    expect(forgeSectionUrl("", "pulls", "git_hub")).toBeNull();
+  });
+
+  it("builds direct external URLs for Linear and Jira", () => {
+    expect(trackerExternalUrl("linear", { teamKey: "ENG" })).toBe(
+      "https://linear.app/team/ENG/active",
+    );
+    expect(trackerExternalUrl("linear", {})).toBe("https://linear.app");
+    expect(
+      trackerExternalUrl("jira", {
+        jiraBaseUrl: "https://acme.atlassian.net/",
+        jql: "project = WAY",
+      }),
+    ).toBe("https://acme.atlassian.net/issues/?jql=project%20%3D%20WAY");
+    expect(trackerExternalUrl("jira", { jiraBaseUrl: "" })).toBeNull();
   });
 });

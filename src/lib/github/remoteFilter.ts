@@ -141,3 +141,129 @@ export function relativeAge(iso: string | null | undefined, nowMs: number): stri
   if (months < 12) return `${Math.floor(months)}mo ago`;
   return `${Math.floor(days / 365)}y ago`;
 }
+
+/**
+ * Formats a section's loaded item count honestly:
+ * - Exact total when untruncated (`85`)
+ * - `loaded of total` when truncated and an exact upstream total is known (`100 of 240`)
+ * - `loaded+` when truncated and no exact upstream total is available (`100+`)
+ */
+export function formatSectionCount(
+  loaded: number,
+  truncated: boolean,
+  total?: number | null,
+): string {
+  const validTotal =
+    typeof total === "number" && Number.isFinite(total) && total >= loaded ? total : null;
+  if (truncated || (validTotal !== null && validTotal > loaded)) {
+    return validTotal !== null && validTotal > loaded ? `${loaded} of ${validTotal}` : `${loaded}+`;
+  }
+  return `${validTotal ?? loaded}`;
+}
+
+/**
+ * Formats a PR facet tab count honestly when the underlying open-PR list may be
+ * capped at the single-page limit.
+ *
+ * The `all` tab reports `loaded of total` or `loaded+`; narrower facets append `+`
+ * when truncated and non-zero because matching PRs may also exist beyond the cap.
+ */
+export function formatPrFacetCount(
+  facet: PrFacet,
+  loadedFacetCount: number,
+  totalLoaded: number,
+  truncated: boolean,
+  total?: number | null,
+): string {
+  if (facet === "all") {
+    return formatSectionCount(totalLoaded, truncated, total);
+  }
+  const isTruncated =
+    truncated || (typeof total === "number" && Number.isFinite(total) && total > totalLoaded);
+  if (isTruncated && loadedFacetCount > 0) {
+    return `${loadedFacetCount}+`;
+  }
+  return `${loadedFacetCount}`;
+}
+
+/**
+ * Human-readable truncation banner copy for a capped list.
+ */
+export function formatTruncationMessage(
+  noun: string,
+  loaded: number,
+  total?: number | null,
+): string {
+  const validTotal =
+    typeof total === "number" && Number.isFinite(total) && total > loaded ? total : null;
+  if (validTotal !== null) {
+    return `Showing ${loaded} of ${validTotal} ${noun}.`;
+  }
+  return `Showing ${loaded}+ ${noun}; more exist beyond the single-page cap.`;
+}
+
+export type ForgeSection = "pulls" | "issues" | "actions" | "releases";
+
+/**
+ * Builds the direct upstream web URL to view the full list for a forge section.
+ * Returns `null` when `htmlUrl` is empty.
+ */
+export function forgeSectionUrl(
+  htmlUrl: string,
+  section: ForgeSection,
+  forgeKind: "git_hub" | "git_lab" | "bitbucket" = "git_hub",
+): string | null {
+  const base = htmlUrl.trim().replace(/\/+$/, "");
+  if (!base) return null;
+  if (forgeKind === "git_lab") {
+    switch (section) {
+      case "pulls":
+        return `${base}/-/merge_requests`;
+      case "issues":
+        return `${base}/-/issues`;
+      case "actions":
+        return `${base}/-/pipelines`;
+      case "releases":
+        return `${base}/-/releases`;
+    }
+  }
+  if (forgeKind === "bitbucket") {
+    switch (section) {
+      case "pulls":
+        return `${base}/pull-requests`;
+      case "issues":
+        return `${base}/issues`;
+      case "actions":
+        return `${base}/pipelines`;
+      case "releases":
+        return `${base}/downloads`;
+    }
+  }
+  switch (section) {
+    case "pulls":
+      return `${base}/pulls`;
+    case "issues":
+      return `${base}/issues`;
+    case "actions":
+      return `${base}/actions`;
+    case "releases":
+      return `${base}/releases`;
+  }
+}
+
+/**
+ * Builds an upstream web URL to view all matching tracker issues in Linear or Jira.
+ */
+export function trackerExternalUrl(
+  tracker: "linear" | "jira",
+  options: { teamKey?: string; jiraBaseUrl?: string; jql?: string },
+): string | null {
+  if (tracker === "linear") {
+    const team = options.teamKey?.trim();
+    return team ? `https://linear.app/team/${encodeURIComponent(team)}/active` : "https://linear.app";
+  }
+  const base = options.jiraBaseUrl?.trim().replace(/\/+$/, "");
+  if (!base) return null;
+  const jql = options.jql?.trim();
+  return jql ? `${base}/issues/?jql=${encodeURIComponent(jql)}` : `${base}/issues/`;
+}

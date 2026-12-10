@@ -21,8 +21,8 @@ use std::time::Duration;
 use url::Url;
 use zeroize::Zeroizing;
 
-/// Hard response cap for forge and tracker JSON API calls (512 KiB).
-pub(crate) const MAX_FORGE_RESPONSE_BYTES: usize = 512 * 1024;
+/// Hard response cap for forge and tracker JSON API calls (1 MiB).
+pub(crate) const MAX_FORGE_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Request timeout for forge/tracker API calls.
 pub(crate) const FORGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const FORGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -191,15 +191,26 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
+/// Single-page listing returned by a [`ForgeProvider`] with pagination metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgePage<T> {
+    pub items: Vec<T>,
+    pub truncated: bool,
+    pub total_count: Option<u64>,
+}
+
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError>;
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError>;
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError>;
+    ) -> Result<ForgePage<ForgePullRequest>, CommandError>;
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<ForgePage<ForgePipelineRun>, CommandError>;
+    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<ForgePage<ForgeIssue>, CommandError>;
     fn post_note(
         &self,
         repo: &ForgeRepoRef,
@@ -395,15 +406,19 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
                 html_url: repo.html_url(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total_count: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total_count: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_error: None,
                 runs_truncated: false,
+                runs_total_count: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total_count: None,
                 releases_error: None,
                 error: Some("Use GitHub provider for GitHub remotes".to_string()),
                 warnings: Vec::new(),
@@ -411,29 +426,71 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         }
     };
 
+    load_non_github_forge_context_with_provider(repo, provider.as_ref())
+}
+
+/// Executes pull-request, issue, and pipeline fetches concurrently against `provider`
+/// and folds their true truncation flags and total counts into [`GitHubContext`].
+pub(crate) fn load_non_github_forge_context_with_provider(
+    repo: &ForgeRepoRef,
+    provider: &dyn ForgeProvider,
+) -> GitHubContext {
+    let (prs_res, issues_res, runs_res) = std::thread::scope(|s| {
+        let prs_handle = s.spawn(|| provider.list_pull_requests(repo));
+        let issues_handle = s.spawn(|| provider.list_issues(repo));
+        let runs_handle = s.spawn(|| provider.list_pipelines(repo));
+
+        (
+            prs_handle
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::from("thread panic"))),
+            issues_handle
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::from("thread panic"))),
+            runs_handle
+                .join()
+                .unwrap_or_else(|_| Err(CommandError::from("thread panic"))),
+        )
+    });
+
     let mut warnings = Vec::new();
-    let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
-        Ok(prs) => (prs.into_iter().map(PullRequestInfo::from).collect(), None),
+    let (pull_requests, prs_truncated, prs_total_count, prs_error) = match prs_res {
+        Ok(page) => (
+            page.items.into_iter().map(PullRequestInfo::from).collect(),
+            page.truncated,
+            page.total_count,
+            None,
+        ),
         Err(err) => {
             let msg = err.into_message();
             warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+            (Vec::new(), false, None, Some(msg))
         }
     };
-    let (issues, issues_error) = match provider.list_issues(repo) {
-        Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
+    let (issues, issues_truncated, issues_total_count, issues_error) = match issues_res {
+        Ok(page) => (
+            page.items.into_iter().map(IssueInfo::from).collect(),
+            page.truncated,
+            page.total_count,
+            None,
+        ),
         Err(err) => {
             let msg = err.into_message();
             warnings.push(format!("{} issues: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+            (Vec::new(), false, None, Some(msg))
         }
     };
-    let (workflow_runs, runs_error) = match provider.list_pipelines(repo) {
-        Ok(runs) => (runs.into_iter().map(WorkflowRunInfo::from).collect(), None),
+    let (workflow_runs, runs_truncated, runs_total_count, runs_error) = match runs_res {
+        Ok(page) => (
+            page.items.into_iter().map(WorkflowRunInfo::from).collect(),
+            page.truncated,
+            page.total_count,
+            None,
+        ),
         Err(err) => {
             let msg = err.into_message();
             warnings.push(format!("{} pipelines: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+            (Vec::new(), false, None, Some(msg))
         }
     };
 
@@ -452,16 +509,20 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         repo: repo.name.clone(),
         html_url: repo.html_url(),
         pull_requests,
-        prs_truncated: false,
+        prs_truncated,
+        prs_total_count,
         prs_error,
         issues,
-        issues_truncated: false,
+        issues_truncated,
+        issues_total_count,
         issues_error,
         workflow_runs,
         runs_error,
-        runs_truncated: false,
+        runs_truncated,
+        runs_total_count,
         releases: Vec::new(),
         releases_truncated: false,
+        releases_total_count: None,
         releases_error: None,
         error: top_error,
         warnings,
@@ -602,6 +663,10 @@ pub(crate) fn lookup_forge_token(
 pub(crate) struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    /// Value of `X-Next-Page` response header when present and non-empty (GitLab REST v4).
+    pub next_page: Option<String>,
+    /// Parsed `X-Total` response header when present and valid `u64` (GitLab REST v4).
+    pub total: Option<u64>,
 }
 
 pub(crate) fn forge_http_request(
@@ -637,6 +702,19 @@ pub(crate) fn forge_http_request(
             .await
             .map_err(|_| CommandError::from("Forge network request failed or timed out"))?;
         let status = resp.status().as_u16();
+        let next_page = resp
+            .headers()
+            .get("x-next-page")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let total = resp
+            .headers()
+            .get("x-total")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .and_then(|s| s.parse::<u64>().ok());
         let mut buf = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -645,12 +723,17 @@ pub(crate) fn forge_http_request(
         {
             if buf.len().saturating_add(chunk.len()) > MAX_FORGE_RESPONSE_BYTES {
                 return Err(CommandError::from(
-                    "Forge HTTP response exceeded 512 KiB safety cap",
+                    "Forge HTTP response exceeded 1 MiB safety cap",
                 ));
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(ForgeHttpResponse { status, body: buf })
+        Ok(ForgeHttpResponse {
+            status,
+            body: buf,
+            next_page,
+            total,
+        })
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -764,5 +847,103 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn forge_response_cap_is_one_mib() {
+        assert_eq!(MAX_FORGE_RESPONSE_BYTES, 1024 * 1024);
+        assert_eq!(FORGE_REQUEST_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn non_github_forge_context_loads_concurrently_and_preserves_truncation_and_totals() {
+        use std::sync::Barrier;
+
+        struct ConcurrentMockProvider {
+            barrier: Barrier,
+        }
+
+        impl ForgeProvider for ConcurrentMockProvider {
+            fn kind(&self) -> ForgeKind {
+                ForgeKind::GitLab
+            }
+
+            fn list_pull_requests(
+                &self,
+                _repo: &ForgeRepoRef,
+            ) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+                self.barrier.wait();
+                Ok(ForgePage {
+                    items: vec![ForgePullRequest {
+                        number: 1,
+                        title: "MR 1".into(),
+                        state: "OPEN".into(),
+                        head_ref: "feat".into(),
+                        base_ref: "main".into(),
+                        url: "https://gitlab.com/acme/app/-/merge_requests/1".into(),
+                        is_draft: false,
+                        ci_status: "success".into(),
+                        created_at: "2026-01-01T00:00:00Z".into(),
+                        updated_at: "2026-01-01T00:00:00Z".into(),
+                        author: "ada".into(),
+                    }],
+                    truncated: true,
+                    total_count: Some(140),
+                })
+            }
+
+            fn list_pipelines(
+                &self,
+                _repo: &ForgeRepoRef,
+            ) -> Result<ForgePage<ForgePipelineRun>, CommandError> {
+                self.barrier.wait();
+                Ok(ForgePage {
+                    items: Vec::new(),
+                    truncated: true,
+                    total_count: Some(75),
+                })
+            }
+
+            fn list_issues(
+                &self,
+                _repo: &ForgeRepoRef,
+            ) -> Result<ForgePage<ForgeIssue>, CommandError> {
+                self.barrier.wait();
+                Ok(ForgePage {
+                    items: Vec::new(),
+                    truncated: false,
+                    total_count: Some(0),
+                })
+            }
+
+            fn post_note(
+                &self,
+                _repo: &ForgeRepoRef,
+                _pr_number: u64,
+                _body: &str,
+            ) -> Result<ForgeNoteReceipt, CommandError> {
+                unreachable!()
+            }
+        }
+
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".into(),
+            owner: "acme".into(),
+            name: "app".into(),
+            full_path: "acme/app".into(),
+        };
+        let provider = ConcurrentMockProvider {
+            barrier: Barrier::new(3),
+        };
+        let ctx = load_non_github_forge_context_with_provider(&repo, &provider);
+        assert!(ctx.available);
+        assert_eq!(ctx.pull_requests.len(), 1);
+        assert!(ctx.prs_truncated);
+        assert_eq!(ctx.prs_total_count, Some(140));
+        assert!(!ctx.issues_truncated);
+        assert_eq!(ctx.issues_total_count, Some(0));
+        assert!(ctx.runs_truncated);
+        assert_eq!(ctx.runs_total_count, Some(75));
     }
 }

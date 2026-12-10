@@ -115,7 +115,7 @@ impl JiraTransport for LiveJiraTransport {
                 );
             }
         }
-        let limit = filter.limit.unwrap_or(25).clamp(1, 50);
+        let limit = filter.limit.unwrap_or(25).clamp(1, 100);
         let tasks = crate::github::forge::trackers::fetch_jira_issues(
             base.trim_end_matches('/'),
             &jql,
