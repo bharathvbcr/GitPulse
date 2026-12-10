@@ -38,6 +38,18 @@ describe("spendApi", () => {
     expect(invoke).toHaveBeenCalledWith("cmd_spend_summary", { repoPath: "/repo" });
   });
 
+  it("asks the backend for one run's exact spend summary by session IDs", async () => {
+    invoke.mockResolvedValue({ session_ids: ["run-1", "pty-1"], cost_usd: 0.42 });
+    await expect(spendApi.runSummary("/work/tree", ["run-1", "pty-1"])).resolves.toEqual({
+      session_ids: ["run-1", "pty-1"],
+      cost_usd: 0.42,
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_run_spend_summary", {
+      repoPath: "/work/tree",
+      sessionIds: ["run-1", "pty-1"],
+    });
+  });
+
   it("saves breaker caps and returns what the backend stored", async () => {
     const config: SpendBreakerConfig = { enabled: true, daily_cap_usd: 20, session_cap_usd: null };
     invoke.mockResolvedValue({ ...config, daily_cap_usd: 25 });

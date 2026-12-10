@@ -243,7 +243,22 @@ describe("tokens", () => {
   it("does not sum a response whose counts are not all numbers", () => {
     const bad = row("session.usage", { usage: { input: 1, output: "many", cache_read: 0, cache_creation: 0 } });
     const negative = row("session.usage", { usage: { input: -1, output: 1, cache_read: 0, cache_creation: 0 } });
-    expect(projectRunTimeline([bad, negative], GONE, NOW, 100).tokens).toBeNull();
+    const badCache = row("session.usage", { usage: { input: 10, output: 5, cache_read: "bad" } });
+    expect(projectRunTimeline([bad, negative, badCache], GONE, NOW, 100).tokens).toBeNull();
+  });
+
+  it("preserves partial session.usage rows by defaulting omitted cache counts to zero", () => {
+    const partial = row("session.usage", { occurred_at: at(5), usage: { input: 120, output: 30 } });
+    const timeline = projectRunTimeline([partial], GONE, NOW, 100);
+    expect(timeline.tokens).toEqual({
+      input: 120,
+      output: 30,
+      cacheRead: 0,
+      cacheCreation: 0,
+      total: 150,
+      responses: 1,
+    });
+    expect(timeline.lastActivityMs).toBe(T(5));
   });
 
   it("formats counts for humans", () => {
