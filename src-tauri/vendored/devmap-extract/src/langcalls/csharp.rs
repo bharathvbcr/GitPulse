@@ -108,7 +108,7 @@ fn invocation_target<'tree>(
         // once from its own node.
         "conditional_access_expression" => {
             let binding = function
-                .named_child(function.named_child_count().checked_sub(1)?)
+                .named_child(u32::try_from(function.named_child_count().checked_sub(1)?).ok()?)
                 .filter(|last| last.kind() == "member_binding_expression")?;
             let name = name_identifier(binding.child_by_field_name("name")?)?;
             let receiver = function

@@ -4555,6 +4555,8 @@ fn build_tools() -> Vec<Value> {
                     "lanes_registered": { "type": "integer", "minimum": 0 },
                     "csr_graph_available": { "type": "boolean" },
                     "csr_generation": { "type": ["integer", "null"] },
+                    "csr_head_sha": { "type": ["string", "null"] },
+                    "csr_stale": { "type": "boolean" },
                     "claim_conflicts": {
                         "type": "array",
                         "items": {
@@ -4629,6 +4631,7 @@ fn build_tools() -> Vec<Value> {
                 "required": [
                     "ok", "repo_path", "worktrees_scanned", "worktrees_unscanned",
                     "lanes_registered", "csr_graph_available", "csr_generation",
+                    "csr_head_sha", "csr_stale",
                     "claim_conflicts", "semantic_conflicts", "odb_merge_conflicts", "truncated", "scan_errors"
                 ]
             }),
@@ -7203,6 +7206,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "lanes_registered": report.lanes_registered,
                 "csr_graph_available": report.csr_graph_available,
                 "csr_generation": report.csr_generation,
+                "csr_head_sha": report.csr_head_sha,
+                "csr_stale": report.csr_stale,
                 "claim_conflicts": report.claim_conflicts,
                 "semantic_conflicts": report.semantic_conflicts,
                 "odb_merge_conflicts": report.odb_merge_conflicts,

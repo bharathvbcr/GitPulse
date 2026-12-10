@@ -115,7 +115,7 @@ fn type_target<'tree>(
     if type_node.kind() != "type" {
         return None;
     }
-    let count = type_node.named_child_count();
+    let count = u32::try_from(type_node.named_child_count()).ok()?;
     let name = type_node
         .named_child(count.checked_sub(1)?)
         .filter(|last| last.kind() == "type_identifier")?;

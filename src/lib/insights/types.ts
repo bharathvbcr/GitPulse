@@ -182,6 +182,8 @@ export interface EntityCollisionVerdict {
   shared_symbols: string[];
   /** Closed [start, end] line-boundary intervals where the parties' edits touch or overlap. */
   contended_lines?: [number, number][];
+  /** True when the persisted DevMap index was stale or absent and fallback could not parse the file. */
+  stale?: boolean;
 }
 
 export interface CollisionItem {

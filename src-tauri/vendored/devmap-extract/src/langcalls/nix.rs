@@ -100,8 +100,9 @@ fn applied_target<'tree>(
         // qualified `member_access_expression`.
         "select_expression" => {
             let attrpath = function.child_by_field_name("attrpath")?;
-            let last = attrpath.named_child(attrpath.named_child_count().checked_sub(1)?)?;
-            let receiver = match attrpath.named_child_count() {
+            let count = u32::try_from(attrpath.named_child_count()).ok()?;
+            let last = attrpath.named_child(count.checked_sub(1)?)?;
+            let receiver = match count {
                 0 | 1 => function
                     .child_by_field_name("expression")
                     .and_then(|head| receiver_from(head, source)),

@@ -77,7 +77,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
         // the member access `vm.onEvent`, which is not a call and records
         // nothing here.
         "navigation_expression" if has_child_kind(node, "::") => {
-            let count = node.named_child_count();
+            let count = u32::try_from(node.named_child_count()).ok()?;
             if count < 2 {
                 return None;
             }
@@ -95,7 +95,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
         }
         // `::helper`: an unbound reference to a function or a constructor.
         "callable_reference" => {
-            let count = node.named_child_count();
+            let count = u32::try_from(node.named_child_count()).ok()?;
             let name = node
                 .named_child(count.checked_sub(1)?)
                 .filter(|name| name.kind() == "identifier")?;
@@ -176,7 +176,8 @@ fn callee_target<'tree>(
         if crate::treesitter::walk_deadline_passed() {
             return None;
         }
-        callee = callee.named_child(callee.named_child_count().checked_sub(1)?)?;
+        callee =
+            callee.named_child(u32::try_from(callee.named_child_count().checked_sub(1)?).ok()?)?;
     }
     match callee.kind() {
         "identifier" => Some((callee, None)),
@@ -185,7 +186,7 @@ fn callee_target<'tree>(
         // `?.` is an anonymous token in this grammar, so a safe call and a
         // plain one arrive with the same shape and neither needs its own arm.
         "navigation_expression" => {
-            let count = callee.named_child_count();
+            let count = u32::try_from(callee.named_child_count()).ok()?;
             if count < 2 {
                 return None;
             }

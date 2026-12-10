@@ -14,6 +14,7 @@ use tree_sitter::{Language, Node, Parser};
 /// the only obstacle. Declaring the entry point here keeps these grammars on
 /// exactly the same runtime as every other one, with no second tree-sitter in
 /// the dependency graph.
+#[cfg(devmap_has_vendored_grammars)]
 pub mod vendored {
     use tree_sitter::Language;
     use tree_sitter_language::LanguageFn;

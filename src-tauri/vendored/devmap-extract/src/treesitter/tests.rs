@@ -4211,6 +4211,9 @@ fn go_composite_literals_reference_the_named_type_they_construct() {
 #[test]
 fn linked_grammar_keys_cover_every_grammar_for_arm() {
     for lang in GRAMMAR_LANGUAGE_KEYS {
+        if !cfg!(devmap_has_vendored_grammars) && matches!(*lang, "vue" | "liquid") {
+            continue;
+        }
         assert!(
             grammar_for(lang).is_some()
                 || UNSAFE_GRAMMARS

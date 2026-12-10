@@ -711,7 +711,7 @@ mod tests {
         while let Some(node) = stack.pop() {
             extract_swift_call(node, source, "a.swift", &mut calls, &mut references);
             for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
+                if let Some(child) = node.child(index as u32) {
                     stack.push(child);
                 }
             }
@@ -802,7 +802,7 @@ mod tests {
         while let Some(node) = stack.pop() {
             extract_swift_call(node, source, "a.swift", &mut calls, &mut references);
             for index in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(index) {
+                if let Some(child) = node.child(index as u32) {
                     stack.push(child);
                 }
             }

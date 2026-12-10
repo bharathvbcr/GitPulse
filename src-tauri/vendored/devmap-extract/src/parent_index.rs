@@ -253,7 +253,7 @@ mod tests {
             drop(guard);
             assert!(prev_sibling(root).is_none());
             // Uncached: the same answer from tree-sitter.
-            let last = root.child(root.child_count().saturating_sub(1));
+            let last = root.child(root.child_count().saturating_sub(1) as u32);
             if let Some(last) = last {
                 assert_eq!(prev_sibling_of(last), last.prev_sibling());
             }
@@ -270,7 +270,7 @@ mod tests {
         let tree = tree(&source);
         let root = tree.root_node();
         let guard = ParentIndex::new(root, Instant::now() + Duration::from_secs(60));
-        let item = root.child(root.child_count() - 1).unwrap();
+        let item = root.child((root.child_count() - 1) as u32).unwrap();
         assert_eq!(item.kind(), "function_item");
         let mut steps = 0;
         let mut sibling = Some(item);
@@ -324,7 +324,7 @@ mod tests {
         let root = tree.root_node();
         let guard = ParentIndex::new(root, Instant::now() + Duration::from_secs(5));
         FRAMES.with(|frames| assert_eq!(frames.borrow().last().unwrap().links.len(), MAX_LINKS));
-        let last = root.child(root.child_count() - 1).unwrap();
+        let last = root.child((root.child_count() - 1) as u32).unwrap();
         assert!(
             parent(last).is_none(),
             "the capped tail is an explicit cache miss"

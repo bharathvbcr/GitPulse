@@ -105,6 +105,7 @@ export function validateWorkResponse(command: string, value: unknown): void {
               if (!Array.isArray(range) || range.length !== 2) throw new Error("contended_lines entry");
               count(range[0]); count(range[1]);
             });
+            if (entity.stale != null) flag(entity.stale);
           }
         });
         if (risk.claims_error != null) text(risk.claims_error);
