@@ -209,6 +209,8 @@
     "allow-cmd-github-open-pr-worktree",
     "allow-cmd-github-pr-action",
     "allow-cmd-github-pr-diff",
+    "allow-cmd-github-pr-inline-comment",
+    "allow-cmd-github-pr-review-comments",
     "allow-cmd-github-pr-view",
     "allow-cmd-github-rerun-run",
     "allow-cmd-github-runs",

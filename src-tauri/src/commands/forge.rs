@@ -198,6 +198,35 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Inline review comments on one pull request via GitHub REST API, grouped into
+/// threads by root comment ID. Read-only.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_comments(
+    repo_path: String,
+    number: u64,
+) -> Result<Vec<crate::github::PullRequestCommentThread>, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_review_comments(&repo_path, number)).await
+}
+
+/// Posts a new inline review comment or reply via GitHub REST API. The exact
+/// `gh api` argv is built once, judged by the command gate, and executed as-is.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_inline_comment(
+    repo_path: String,
+    action: crate::github::PrInlineCommentAction,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::pr_inline_comment_argv(&remote, &action)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::run_pr_inline_comment(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

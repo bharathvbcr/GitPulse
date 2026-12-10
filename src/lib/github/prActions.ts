@@ -1,4 +1,9 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type {
+  PrAction,
+  PrInlineCommentAction,
+  PullRequestCommentThread,
+  PullRequestDetail,
+} from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -113,6 +118,88 @@ export async function confirmAndRunPrAction(
     // (Work, the GitHub panel, the MANVI panel) must see it, not a read taken
     // before the action.
     invalidateGitHubContext(repoPath);
+  }
+}
+
+/**
+ * Fetches inline review comments for one pull request via GitHub REST API,
+ * grouped into threads by root comment ID.
+ */
+export async function fetchPullRequestReviewComments(
+  repoPath: string,
+  number: number,
+): Promise<PullRequestCommentThread[]> {
+  return invoke<PullRequestCommentThread[]>("cmd_github_pr_review_comments", {
+    repoPath,
+    number,
+  });
+}
+
+/**
+ * Confirmation prompt for posting an immediate inline review comment or reply
+ * on GitHub.
+ */
+export function describePrInlineCommentAction(
+  action: PrInlineCommentAction,
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): PrActionConfirmation {
+  const published = `This is published immediately on GitHub (${slug}) under your account.`;
+  const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+  switch (action.kind) {
+    case "create_comment":
+      return {
+        title: "Post Inline Comment",
+        message: [
+          `Post an inline comment on ${subject} at ${action.path}:${action.line} (${shortHash(action.commit_id)})?`,
+          `Comment:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post to GitHub",
+        destructive: false,
+      };
+    case "reply_comment":
+      return {
+        title: "Post Thread Reply",
+        message: [
+          `Reply to review thread #${action.comment_id} on ${subject}?`,
+          `Reply:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post reply",
+        destructive: false,
+      };
+  }
+}
+
+/**
+ * Confirms, posts, and journals an inline review comment or reply via the
+ * gated REST command. Resolves `null` if the reviewer cancels.
+ */
+export async function confirmAndRunPrInlineComment(
+  repoPath: string,
+  action: PrInlineCommentAction,
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): Promise<Guarded<string> | null> {
+  const confirmation = describePrInlineCommentAction(action, slug, context);
+  const confirmed = await askConfirm(confirmation);
+  if (!confirmed) return null;
+  const label =
+    action.kind === "create_comment"
+      ? `pr comment #${action.number} ${action.path}:${action.line}`
+      : `pr reply #${action.number} comment ${action.comment_id}`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_inline_comment", {
+      repoPath,
+      action,
+    });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
+    throw error;
   }
 }
 

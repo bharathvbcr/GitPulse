@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "../UnifiedPatchView.svelte";
+import PullRequestThreadsDrawer from "./PullRequestThreadsDrawer.svelte";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
+import type { PullRequestCommentThread } from "../../github/types";
 
 const SAMPLE_PATCH = [
   "diff --git a/src/auth.ts b/src/auth.ts",
@@ -83,5 +85,102 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-threads-toggle"');
+  });
+
+  it("renders remote GitHub comment count badges on matching diff lines", () => {
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        remoteCommentCounts: { "src/auth.ts:RIGHT:11": 2 },
+        highlightedLineKey: "src/auth.ts:RIGHT:11",
+        onSelectRemoteLine: () => {},
+        onPostRemoteComment: () => true,
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-remote-comment-badge"');
+    expect(body).toContain("2 comments");
+    expect(body).toContain('data-diff-line-key="src/auth.ts:RIGHT:11"');
+  });
+
+  it("renders grouped GitHub threads with replies and reply composer in PullRequestThreadsDrawer", () => {
+    const threads: PullRequestCommentThread[] = [
+      {
+        root_id: 200,
+        path: "src/auth.ts",
+        line: 11,
+        side: "RIGHT",
+        comments: [
+          {
+            id: 200,
+            in_reply_to_id: null,
+            path: "src/auth.ts",
+            line: 11,
+            side: "RIGHT",
+            author: "maya-patel",
+            body: "Should we return a typed error here?",
+            created_at: "2026-12-09T10:00:00Z",
+            updated_at: "2026-12-09T10:00:00Z",
+            html_url: "https://github.com/acme/repo/pull/42#discussion_r200",
+          },
+          {
+            id: 201,
+            in_reply_to_id: 200,
+            path: "src/auth.ts",
+            line: 11,
+            side: "RIGHT",
+            author: "alex-chen",
+            body: "Good catch — switching to AuthError.",
+            created_at: "2026-12-09T10:08:00Z",
+            updated_at: "2026-12-09T10:08:00Z",
+            html_url: "https://github.com/acme/repo/pull/42#discussion_r201",
+          },
+        ],
+      },
+      {
+        root_id: 300,
+        path: "src/lib/github/prActions.ts",
+        line: 104,
+        side: "RIGHT",
+        comments: [
+          {
+            id: 300,
+            in_reply_to_id: null,
+            path: "src/lib/github/prActions.ts",
+            line: 104,
+            side: "RIGHT",
+            author: "maya-patel",
+            body: "Confirm prompt looks clear.",
+            created_at: "2026-12-09T09:50:00Z",
+            updated_at: "2026-12-09T09:50:00Z",
+            html_url: "https://github.com/acme/repo/pull/42#discussion_r300",
+          },
+        ],
+      },
+    ];
+
+    const { body } = render(PullRequestThreadsDrawer, {
+      props: {
+        threads,
+        selectedThreadId: 200,
+        onSelectThread: () => {},
+        onJumpToLine: () => {},
+        onReply: () => true,
+      },
+    });
+
+    expect(body).toContain('data-testid="pr-threads-drawer"');
+    expect(body).toContain("2 threads");
+    expect(body).toContain("src/auth.ts:11");
+    expect(body).toContain("Jump to line");
+    expect(body).toContain("maya-patel");
+    expect(body).toContain("Should we return a typed error here?");
+    expect(body).toContain("alex-chen");
+    expect(body).toContain("Good catch — switching to AuthError.");
+    expect(body).toContain('data-testid="pr-thread-reply-input"');
+    expect(body).toContain("Post reply");
+    expect(body).toContain("src/lib/github/prActions.ts:104");
+    expect(body).toContain("1 comment");
   });
 });

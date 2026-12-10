@@ -238,6 +238,47 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
+/** Mirrors `PullRequestRestComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestRestComment {
+  id: number;
+  in_reply_to_id: number | null;
+  path: string;
+  line: number | null;
+  side: string;
+  author: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  html_url: string;
+}
+
+/** Mirrors `PullRequestCommentThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCommentThread {
+  root_id: number;
+  path: string;
+  line: number | null;
+  side: string;
+  comments: PullRequestRestComment[];
+}
+
+/** Mirrors the `PrInlineCommentAction` enum `cmd_github_pr_inline_comment` takes. */
+export type PrInlineCommentAction =
+  | {
+      kind: "create_comment";
+      number: number;
+      body: string;
+      commit_id: string;
+      path: string;
+      line: number;
+      side: "LEFT" | "RIGHT";
+    }
+  | {
+      kind: "reply_comment";
+      number: number;
+      comment_id: number;
+      body: string;
+    };
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }

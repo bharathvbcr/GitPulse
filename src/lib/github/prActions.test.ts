@@ -1,15 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
+  confirmAndRunPrInlineComment,
   describePrAction,
+  describePrInlineCommentAction,
   describePrWorktree,
+  fetchPullRequestReviewComments,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
 import type { PullRequestDetail } from "./types";
 
 const invoke = vi.hoisted(() => vi.fn());
+const askConfirm = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock("../stores/modalStore", () => ({ askConfirm: (...args: unknown[]) => askConfirm(...args) }));
 
 const pr: PullRequestDetail = {
   number: 7,
@@ -159,5 +164,100 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+});
+
+describe("inline pull request review comments", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    askConfirm.mockReset();
+  });
+
+  it("fetches grouped review comment threads via cmd_github_pr_review_comments", async () => {
+    const threads = [
+      {
+        root_id: 200,
+        path: "src/auth.ts",
+        line: 11,
+        side: "RIGHT",
+        comments: [],
+      },
+    ];
+    invoke.mockResolvedValue(threads);
+    const result = await fetchPullRequestReviewComments("/repo", 7);
+    expect(result).toEqual(threads);
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_review_comments", {
+      repoPath: "/repo",
+      number: 7,
+    });
+  });
+
+  it("describes inline comments and replies with target location and immediate publication notice", () => {
+    const create = describePrInlineCommentAction(
+      {
+        kind: "create_comment",
+        number: 7,
+        body: "Check error handling",
+        commit_id: pr.head_oid,
+        path: "src/auth.ts",
+        line: 11,
+        side: "RIGHT",
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(create.title).toBe("Post Inline Comment");
+    expect(create.confirmLabel).toBe("Post to GitHub");
+    expect(create.destructive).toBe(false);
+    expect(create.message).toContain("src/auth.ts:11");
+    expect(create.message).toContain("ccccccc");
+    expect(create.message).toContain("published immediately on GitHub (acme/gitpulse)");
+
+    const reply = describePrInlineCommentAction(
+      {
+        kind: "reply_comment",
+        number: 7,
+        comment_id: 200,
+        body: "Fixed!",
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(reply.title).toBe("Post Thread Reply");
+    expect(reply.confirmLabel).toBe("Post reply");
+    expect(reply.message).toContain("thread #200");
+    expect(reply.message).toContain("Fixed!");
+  });
+
+  it("cancels without invoking backend when askConfirm returns false", async () => {
+    askConfirm.mockResolvedValue(false);
+    const res = await confirmAndRunPrInlineComment(
+      "/repo",
+      { kind: "reply_comment", number: 7, comment_id: 200, body: "Looks good" },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(res).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("invokes cmd_github_pr_inline_comment after confirmation", async () => {
+    askConfirm.mockResolvedValue(true);
+    invoke.mockResolvedValue({ policy: null, output: '{"id": 201}' });
+    const action = {
+      kind: "create_comment" as const,
+      number: 7,
+      body: "Use typed error",
+      commit_id: pr.head_oid,
+      path: "src/auth.ts",
+      line: 11,
+      side: "RIGHT" as const,
+    };
+    const res = await confirmAndRunPrInlineComment("/repo", action, "acme/gitpulse", { pr });
+    expect(res?.output).toBe('{"id": 201}');
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_inline_comment", {
+      repoPath: "/repo",
+      action,
+    });
   });
 });

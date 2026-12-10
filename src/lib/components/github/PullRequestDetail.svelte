@@ -15,16 +15,29 @@
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
+  import { MessageSquare } from "@lucide/svelte";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
+    confirmAndRunPrInlineComment,
     describePrWorktree,
+    fetchPullRequestReviewComments,
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestCommentThread,
+    PullRequestDetail,
+    PullRequestDiff,
+  } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import UnifiedPatchView, {
+    type FocusLineRequest,
+    type RemoteLineAnchor,
+  } from "../UnifiedPatchView.svelte";
+  import PullRequestThreadsDrawer from "./PullRequestThreadsDrawer.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -179,6 +192,36 @@
   let loadedDiffKey = "";
   let sendingComments = $state(false);
 
+  let reviewThreads = $state<PullRequestCommentThread[]>([]);
+  let threadsLoading = $state(false);
+  let threadsError = $state<string | null>(null);
+  let threadsGuard: AsyncGuard | null = null;
+  let loadedThreadsKey = "";
+  let threadsDrawerOpen = $state(false);
+  let selectedThreadId = $state<number | null>(null);
+  let postingInlineComment = $state(false);
+  let focusLine = $state<FocusLineRequest | null>(null);
+  let focusNonce = 0;
+
+  const remoteCommentCounts = $derived.by(() => {
+    const counts: Record<string, number> = {};
+    for (const thread of reviewThreads) {
+      if (thread.line == null) continue;
+      const side = thread.side === "LEFT" ? "LEFT" : "RIGHT";
+      const key = `${thread.path}:${side}:${thread.line}`;
+      counts[key] = (counts[key] ?? 0) + thread.comments.length;
+    }
+    return counts;
+  });
+
+  const highlightedLineKey = $derived.by(() => {
+    if (!threadsDrawerOpen || selectedThreadId == null) return null;
+    const thread = reviewThreads.find((t) => t.root_id === selectedThreadId);
+    if (!thread || thread.line == null) return null;
+    const side = thread.side === "LEFT" ? "LEFT" : "RIGHT";
+    return `${thread.path}:${side}:${thread.line}`;
+  });
+
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
 
@@ -235,21 +278,150 @@
     }
   }
 
+  async function loadReviewComments(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedThreadsKey === key) return;
+    threadsGuard?.cancel();
+    const guard = createAsyncGuard();
+    threadsGuard = guard;
+    threadsLoading = true;
+    threadsError = null;
+    try {
+      const next = await fetchPullRequestReviewComments(repoPath, number);
+      if (guard.isLive()) {
+        reviewThreads = next;
+        loadedThreadsKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        if (selectedThreadId != null && !next.some((t) => t.root_id === selectedThreadId)) {
+          selectedThreadId = next[0]?.root_id ?? null;
+        }
+      }
+    } catch (error) {
+      if (guard.isLive()) threadsError = failure("load", `#${number} review threads`, error);
+    } finally {
+      if (guard.isLive()) threadsLoading = false;
+    }
+  }
+
+  function selectRemoteLine(anchor: RemoteLineAnchor) {
+    const match = reviewThreads.find(
+      (t) =>
+        t.path === anchor.filePath &&
+        t.line === anchor.lineNumber &&
+        (t.side === "LEFT" ? "LEFT" : "RIGHT") === anchor.side,
+    );
+    if (match) {
+      selectedThreadId = match.root_id;
+    }
+    threadsDrawerOpen = true;
+  }
+
+  function jumpToThreadLine(thread: PullRequestCommentThread) {
+    selectedThreadId = thread.root_id;
+    if (thread.line == null) return;
+    focusNonce += 1;
+    focusLine = {
+      filePath: thread.path,
+      lineNumber: thread.line,
+      side: thread.side === "LEFT" ? "LEFT" : "RIGHT",
+      nonce: focusNonce,
+    };
+  }
+
+  async function postInlineComment(input: RemoteLineAnchor & { body: string }): Promise<boolean> {
+    if (!detail || postingInlineComment || busy || locked) return false;
+    postingInlineComment = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrInlineComment(
+        repoPath,
+        {
+          kind: "create_comment",
+          number,
+          body: input.body,
+          commit_id: detail.head_oid,
+          path: input.filePath,
+          line: input.lineNumber,
+          side: input.side,
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return false;
+      toastStore.success(withVerdict(`Posted inline comment on ${input.filePath}:${input.lineNumber}.`, result.policy));
+      threadsDrawerOpen = true;
+      await loadReviewComments(true);
+      const posted = reviewThreads.find(
+        (t) =>
+          t.path === input.filePath &&
+          t.line === input.lineNumber &&
+          (t.side === "LEFT" ? "LEFT" : "RIGHT") === input.side,
+      );
+      if (posted) selectedThreadId = posted.root_id;
+      return true;
+    } catch (error) {
+      actionError = failure("post", `inline comment on ${input.filePath}:${input.lineNumber}`, error);
+      return false;
+    } finally {
+      postingInlineComment = false;
+    }
+  }
+
+  async function replyToThread(rootId: number, body: string): Promise<boolean> {
+    if (postingInlineComment || busy || locked) return false;
+    postingInlineComment = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrInlineComment(
+        repoPath,
+        {
+          kind: "reply_comment",
+          number,
+          comment_id: rootId,
+          body,
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return false;
+      toastStore.success(withVerdict(`Posted reply to thread #${rootId}.`, result.policy));
+      await loadReviewComments(true);
+      selectedThreadId = rootId;
+      return true;
+    } catch (error) {
+      actionError = failure("post", `reply to thread #${rootId}`, error);
+      return false;
+    } finally {
+      postingInlineComment = false;
+    }
+  }
+
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadReviewComments();
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    threadsGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    reviewThreads = [];
+    threadsLoading = false;
+    threadsError = null;
+    loadedThreadsKey = "";
+    threadsDrawerOpen = false;
+    selectedThreadId = null;
+    focusLine = null;
     return () => {
       diffGuard?.cancel();
+      threadsGuard?.cancel();
     };
   });
 
@@ -257,6 +429,7 @@
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
+      void loadReviewComments(true);
     }
   });
 </script>
@@ -279,43 +452,64 @@
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
-    <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
-      <button
-        type="button"
-        role="tab"
-        class="gp-seg-btn px-2! text-micro"
-        aria-selected={activeTab === "overview"}
-        data-active={activeTab === "overview" ? "true" : "false"}
-        onclick={() => selectTab("overview")}
-      >
-        {#if macos && activeTab === "overview"}
-          <span
-            class="gp-liquid-selection gp-gpu"
-            aria-hidden="true"
-            in:receiveSelection={{ key: "pr-detail-view" }}
-            out:sendSelection={{ key: "pr-detail-view" }}
-          ></span>
-        {/if}
-        <span>Overview</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="gp-seg-btn px-2! text-micro"
-        aria-selected={activeTab === "files"}
-        data-active={activeTab === "files" ? "true" : "false"}
-        onclick={() => selectTab("files")}
-      >
-        {#if macos && activeTab === "files"}
-          <span
-            class="gp-liquid-selection gp-gpu"
-            aria-hidden="true"
-            in:receiveSelection={{ key: "pr-detail-view" }}
-            out:sendSelection={{ key: "pr-detail-view" }}
-          ></span>
-        {/if}
-        <span>Files ({detail.changed_files})</span>
-      </button>
+    <div class="flex flex-wrap items-center justify-between gap-2 my-2">
+      <div class="gp-segmented inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
+        <button
+          type="button"
+          role="tab"
+          class="gp-seg-btn px-2! text-micro"
+          aria-selected={activeTab === "overview"}
+          data-active={activeTab === "overview" ? "true" : "false"}
+          onclick={() => selectTab("overview")}
+        >
+          {#if macos && activeTab === "overview"}
+            <span
+              class="gp-liquid-selection gp-gpu"
+              aria-hidden="true"
+              in:receiveSelection={{ key: "pr-detail-view" }}
+              out:sendSelection={{ key: "pr-detail-view" }}
+            ></span>
+          {/if}
+          <span>Overview</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="gp-seg-btn px-2! text-micro"
+          aria-selected={activeTab === "files"}
+          data-active={activeTab === "files" ? "true" : "false"}
+          onclick={() => selectTab("files")}
+        >
+          {#if macos && activeTab === "files"}
+            <span
+              class="gp-liquid-selection gp-gpu"
+              aria-hidden="true"
+              in:receiveSelection={{ key: "pr-detail-view" }}
+              out:sendSelection={{ key: "pr-detail-view" }}
+            ></span>
+          {/if}
+          <span>Files ({detail.changed_files})</span>
+        </button>
+      </div>
+      {#if activeTab === "files"}
+        <button
+          type="button"
+          class="gp-btn inline-flex items-center gap-1.5"
+          data-size="sm"
+          data-variant={threadsDrawerOpen ? "primary" : undefined}
+          data-testid="pr-threads-toggle"
+          aria-expanded={threadsDrawerOpen}
+          onclick={() => {
+            threadsDrawerOpen = !threadsDrawerOpen;
+            if (threadsDrawerOpen && selectedThreadId == null && reviewThreads.length > 0) {
+              selectedThreadId = reviewThreads[0].root_id;
+            }
+          }}
+        >
+          <MessageSquare size={12} />
+          <span>Threads ({reviewThreads.length})</span>
+        </button>
+      {/if}
     </div>
     {#if activeTab === "files"}
       {#if diffLoading && !diff}
@@ -363,15 +557,38 @@
             </button>
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+        <div class="flex flex-col lg:flex-row items-start gap-3">
+          <div class="min-w-0 flex-1 w-full">
+            <UnifiedPatchView
+              patch={diff.patch}
+              truncated={diff.truncated}
+              totalBytes={diff.total_bytes}
+              emptyMessage="No textual file changes in this pull request."
+              comments={prComments}
+              onAddComment={addPrComment}
+              onRemoveComment={removePrComment}
+              {remoteCommentCounts}
+              {highlightedLineKey}
+              {focusLine}
+              onSelectRemoteLine={selectRemoteLine}
+              onPostRemoteComment={detail.head_oid ? postInlineComment : undefined}
+              postingRemoteComment={postingInlineComment}
+            />
+          </div>
+          {#if threadsDrawerOpen}
+            <PullRequestThreadsDrawer
+              threads={reviewThreads}
+              loading={threadsLoading}
+              error={threadsError}
+              {selectedThreadId}
+              posting={postingInlineComment}
+              onSelectThread={(rootId) => (selectedThreadId = rootId)}
+              onJumpToLine={jumpToThreadLine}
+              onReply={replyToThread}
+              onRetry={() => void loadReviewComments(true)}
+            />
+          {/if}
+        </div>
       {/if}
     {:else}
       {#if detail.body.trim()}

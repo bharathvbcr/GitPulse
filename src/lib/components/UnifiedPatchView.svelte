@@ -1,7 +1,20 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { tick, untrack } from "svelte";
+  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquare, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+
+  export type RemoteDiffSide = "LEFT" | "RIGHT";
+
+  export interface RemoteLineAnchor {
+    filePath: string;
+    lineNumber: number;
+    side: RemoteDiffSide;
+  }
+
+  export interface FocusLineRequest extends RemoteLineAnchor {
+    nonce: number;
+  }
 
   interface Props {
     patch: string;
@@ -13,6 +26,18 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    /** Optional map of `${path}:${LEFT|RIGHT}:${line}` -> remote GitHub comment count. */
+    remoteCommentCounts?: Readonly<Record<string, number>>;
+    /** Optional `${path}:${LEFT|RIGHT}:${line}` key to highlight in the diff. */
+    highlightedLineKey?: string | null;
+    /** Optional request to expand and scroll to a specific diff line. */
+    focusLine?: FocusLineRequest | null;
+    /** Called when the reviewer clicks a remote comment count badge on a diff line. */
+    onSelectRemoteLine?: (anchor: RemoteLineAnchor) => void;
+    /** Optional immediate GitHub inline comment poster; enables the dual-action composer. */
+    onPostRemoteComment?: (input: RemoteLineAnchor & { body: string }) => Promise<boolean> | boolean;
+    /** True while an inline GitHub comment post is in flight. */
+    postingRemoteComment?: boolean;
   }
 
   let {
@@ -25,12 +50,20 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    remoteCommentCounts,
+    highlightedLineKey = null,
+    focusLine = null,
+    onSelectRemoteLine,
+    onPostRemoteComment,
+    postingRemoteComment = false,
   }: Props = $props();
 
+  let rootEl = $state<HTMLDivElement | null>(null);
   let draftAnchor = $state<{
     filePath: string;
     lineNumber: number;
     side: ReviewCommentSide;
+    ghSide: RemoteDiffSide;
     snippet: string;
     rowKey: string;
   } | null>(null);
@@ -48,6 +81,20 @@
     });
     draftAnchor = null;
     draftNote = "";
+  }
+
+  async function submitRemoteComment() {
+    if (!draftAnchor || !onPostRemoteComment || !draftNote.trim() || postingRemoteComment) return;
+    const ok = await onPostRemoteComment({
+      filePath: draftAnchor.filePath,
+      lineNumber: draftAnchor.lineNumber,
+      side: draftAnchor.ghSide,
+      body: draftNote.trim(),
+    });
+    if (ok) {
+      draftAnchor = null;
+      draftNote = "";
+    }
   }
 
   function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
@@ -140,9 +187,56 @@
         return "neutral";
     }
   }
+
+  $effect(() => {
+    const req = focusLine;
+    if (!req) return;
+    const targetKey = `${req.filePath}:${req.side}:${req.lineNumber}`;
+    untrack(() => {
+      const idx = files.findIndex((f) => f.path === req.filePath || f.oldPath === req.filePath);
+      if (idx >= 0) {
+        const file = files[idx];
+        const fileKey = `${idx}:${file.path}`;
+        if (!expandedMap[fileKey]) {
+          expandedMap = { ...expandedMap, [fileKey]: true };
+        }
+        // Ensure line limit covers the target line if it lies beyond the initial chunk.
+        let offset = 0;
+        let foundOffset = -1;
+        for (const hunk of file.hunks) {
+          for (const line of hunk.lines) {
+            const ghSide: RemoteDiffSide = line.kind === "del" ? "LEFT" : "RIGHT";
+            const ln = ghSide === "LEFT" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0);
+            if (ghSide === req.side && ln === req.lineNumber) {
+              foundOffset = offset + 1;
+              break;
+            }
+            offset += 1;
+          }
+          if (foundOffset >= 0) break;
+        }
+        if (foundOffset > (lineLimits[fileKey] ?? MAX_LINES_PER_FILE)) {
+          lineLimits = {
+            ...lineLimits,
+            [fileKey]: Math.min(MAX_RENDERED_LINES_PER_FILE, Math.ceil(foundOffset / LINE_CHUNK_SIZE) * LINE_CHUNK_SIZE),
+          };
+        }
+      }
+    });
+    void tick().then(() => {
+      if (!rootEl) return;
+      const rows = rootEl.querySelectorAll<HTMLElement>("[data-diff-line-key]");
+      for (const row of rows) {
+        if (row.dataset.diffLineKey === targetKey) {
+          row.scrollIntoView({ block: "center", behavior: "smooth" });
+          break;
+        }
+      }
+    });
+  });
 </script>
 
-<div class="space-y-2 text-meta">
+<div bind:this={rootEl} class="space-y-2 text-meta">
   {#if redacted || truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
       {#if redacted}
@@ -264,19 +358,26 @@
                     </div>
                     {#each hunk.lines.slice(0, Math.max(0, limit - priorLines)) as line, lineIdx (lineIdx)}
                       {@const side = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx"}
+                      {@const ghSide = line.kind === "del" ? "LEFT" : "RIGHT"}
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
+                      {@const remoteLineKey = lineNum > 0 && line.kind !== "meta" ? `${file.path}:${ghSide}:${lineNum}` : ""}
+                      {@const remoteCount = remoteLineKey && remoteCommentCounts ? (remoteCommentCounts[remoteLineKey] ?? 0) : 0}
+                      {@const isHighlighted = Boolean(remoteLineKey && highlightedLineKey === remoteLineKey)}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
                       <div
-                        class="group flex items-stretch whitespace-pre {line.kind === 'add'
-                          ? 'bg-ok/10 text-text'
-                          : line.kind === 'del'
-                            ? 'bg-danger/10 text-text'
-                            : line.kind === 'meta'
-                              ? 'text-textMuted italic'
-                              : 'text-textMuted'}"
+                        data-diff-line-key={remoteLineKey || undefined}
+                        class="group flex items-stretch whitespace-pre {isHighlighted
+                          ? 'bg-accent/15 text-text'
+                          : line.kind === 'add'
+                            ? 'bg-ok/10 text-text'
+                            : line.kind === 'del'
+                              ? 'bg-danger/10 text-text'
+                              : line.kind === 'meta'
+                                ? 'text-textMuted italic'
+                                : 'text-textMuted'}"
                       >
-                        {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
+                        {#if (onAddComment || onPostRemoteComment) && lineNum > 0 && line.kind !== "meta"}
                           <button
                             type="button"
                             class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
@@ -288,6 +389,7 @@
                                 filePath: file.path,
                                 lineNumber: lineNum,
                                 side,
+                                ghSide,
                                 snippet: `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`,
                                 rowKey,
                               };
@@ -301,6 +403,18 @@
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
+                        {#if remoteCount > 0}
+                          <button
+                            type="button"
+                            class="mr-2 my-auto h-5 px-2 rounded-full bg-accent/20 text-accent font-sans text-micro font-medium inline-flex items-center gap-1 shrink-0 hover:bg-accent/30 transition-colors"
+                            data-testid="unified-remote-comment-badge"
+                            aria-label={`View ${remoteCount} GitHub ${remoteCount === 1 ? "comment" : "comments"} at ${file.path}:${lineNum}`}
+                            onclick={() => onSelectRemoteLine?.({ filePath: file.path, lineNumber: lineNum, side: ghSide })}
+                          >
+                            <MessageSquare size={11} />
+                            <span>{remoteCount} {remoteCount === 1 ? "comment" : "comments"}</span>
+                          </button>
+                        {/if}
                       </div>
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
@@ -328,13 +442,18 @@
                           </div>
                           <textarea
                             class="gp-field-multi w-full min-h-12 text-xs"
-                            placeholder="Write review note for the agent…"
+                            placeholder={onPostRemoteComment ? "Write review comment…" : "Write review note for the agent…"}
                             aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
                             bind:value={draftNote}
+                            disabled={postingRemoteComment}
                             onkeydown={(e) => {
                               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                                 e.preventDefault();
-                                submitDraftComment();
+                                if (onPostRemoteComment) {
+                                  void submitRemoteComment();
+                                } else {
+                                  submitDraftComment();
+                                }
                               } else if (e.key === "Escape") {
                                 e.preventDefault();
                                 draftAnchor = null;
@@ -342,8 +461,34 @@
                             }}
                           ></textarea>
                           <div class="flex items-center justify-end gap-1.5">
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
+                            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" disabled={postingRemoteComment} onclick={() => (draftAnchor = null)}>Cancel</button>
+                            {#if onPostRemoteComment}
+                              {#if onAddComment}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  data-testid="unified-save-agent-comment"
+                                  disabled={!draftNote.trim() || postingRemoteComment}
+                                  onclick={submitDraftComment}
+                                >
+                                  Save for agent
+                                </button>
+                              {/if}
+                              <button
+                                type="button"
+                                class="gp-btn"
+                                data-size="sm"
+                                data-variant="primary"
+                                data-testid="unified-post-github-comment"
+                                disabled={!draftNote.trim() || postingRemoteComment}
+                                onclick={() => void submitRemoteComment()}
+                              >
+                                Post to GitHub
+                              </button>
+                            {:else}
+                              <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
+                            {/if}
                           </div>
                         </div>
                       {/if}
