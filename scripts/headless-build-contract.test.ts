@@ -228,6 +228,15 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(runs, "no ci.yml step combines --no-default-features with --test trust_cli_process").toBe(true);
   });
 
+  it("mcp:install passes --no-default-features so local headless installs skip GUI crates", () => {
+    const script = pkg.scripts["mcp:install"];
+    expect(script, "mcp:install must exist").toBeDefined();
+    expect(script).toContain("--no-default-features");
+    expect(script).toContain("--bin waylode-mcp");
+    expect(script).toContain("--bin waylode-hook");
+    expect(script).toContain("--locked");
+  });
+
   it("the Linux-only Headless Tests step runs a script that requires a headless test to have executed", () => {
     const script = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
     expect(script).toContain("--no-default-features");

@@ -1,10 +1,10 @@
 # Cloud, SSH and Remote Control sessions
 
 What a Claude Code session can use of Waylode when it is not running on your
-Mac. Short version: DevMap yes (if installed). Waylode Insights only on a host
-where you built the headless `waylode-mcp` from source and a person trusted the
-repository there ([Headless host](#headless-host-build-from-source-unpublished));
-no Linux build is published, so nothing installs it for you.
+Mac. Short version: DevMap yes (if installed). Waylode Insights on Linux hosts
+where `scripts/cloud/setup.sh` installed the verified headless CLI tarball (or
+where you built `waylode-mcp` from source as a fallback) and a person trusted
+the repository there ([Headless host](#headless-host-prebuilt-tarball-or-source-build)).
 
 Platform facts below are cited to the Claude Code documentation as read on
 2026-11-23 (`cloud-environments`, `settings`, `hooks`, `claude-code-on-the-web`
@@ -15,8 +15,8 @@ under `https://code.claude.com/docs/en/`). Anything not cited is under
 
 | Surface | Runs on | DevMap | `waylode-mcp` / Insights |
 | --- | --- | --- | --- |
-| Cloud session (claude.ai/code) | Anthropic VM, Ubuntu 24.04 x86_64 ([cloud-environments, What's available in cloud sessions](https://code.claude.com/docs/en/cloud-environments.md#whats-available-in-cloud-sessions)) | Yes, if the environment setup script installed it | No: the setup script does not install it |
-| SSH session | Your Linux host, its own `~/.claude` | Yes, after running `scripts/cloud/setup.sh` there | Only if you built the headless `waylode-mcp` from source on that host and a person trusted the repository there |
+| Cloud session (claude.ai/code) | Anthropic VM, Ubuntu 24.04 x86_64 ([cloud-environments, What's available in cloud sessions](https://code.claude.com/docs/en/cloud-environments.md#whats-available-in-cloud-sessions)) | Yes, if the environment setup script installed it | Only if `scripts/cloud/setup.sh` fetched the verified Linux CLI tarball and the repository is inert or trusted |
+| SSH session | Your Linux host, its own `~/.claude` | Yes, after running `scripts/cloud/setup.sh` there | Yes, after `scripts/cloud/setup.sh` (or manual source build) and `waylode-mcp trust` by a person |
 | Remote Control | Your Mac; the phone/web is only a window ([claude-code-on-the-web](https://code.claude.com/docs/en/claude-code-on-the-web.md)) | Yes (it is your local session) | Yes (it is your local session) |
 
 A cloud session reads the repository's committed `.claude/settings.json` (in a
@@ -34,12 +34,16 @@ those and the agent will find it on PATH
 
 - `scripts/cloud/setup.sh`: installs `devmap` at the commit pinned by
   `DEVMAP_REV` in `.github/workflows/ci.yml` (the single source of truth; the
-  script reads it, it does not copy it). Idempotent. It exits 0 even when the
-  install fails, because a non-zero setup script stops the session from
+  script reads it, it does not copy it) and, on Linux (`x86_64` / `aarch64`),
+  downloads `waylode-cli_<version>_linux_<arch>.tar.gz` from GitHub Releases,
+  verifies its SHA-256 digest against `Waylode_<version>_SHA256SUMS.txt`, and
+  installs `waylode-mcp` and `waylode-hook`. Idempotent. It exits 0 even when
+  either install fails, because a non-zero setup script stops the session from
   starting properly
   ([Script requirements](https://code.claude.com/docs/en/cloud-environments.md#script-requirements)).
-  The last line is `devmap: AVAILABLE <version> ...` or
-  `devmap: UNAVAILABLE: <reason>`, and it says where the pin came from. `--strict`
+  The last two lines are `waylode-cli: AVAILABLE ...` / `waylode-cli: UNAVAILABLE: ...`
+  followed by `devmap: AVAILABLE <version> ...` or
+  `devmap: UNAVAILABLE: <reason>`, and it says where the pins came from. `--strict`
   exits 1 instead.
   - As root (a cloud VM) devmap is a real 0755 copy in `/usr/local/bin` and the
     stamp is in `/usr/local/share/gitpulse-devmap`, so the session user can run
@@ -128,26 +132,60 @@ The hook comes from the repository's committed `.claude/settings.json`, so the
 checkout on the host needs it, and Claude Code asks you to trust that folder
 first.
 
-## Headless host (build from source, unpublished)
+## Headless host (prebuilt tarball or source build)
 
-A host with no desktop (a Linux cloud VM or an SSH machine) can run the
-headless `waylode-mcp` and `waylode-hook`. This is a manual procedure: no Linux
-build is published (v0.2.0-beta.2 publishes `.deb` and `.AppImage` desktop installers, not a headless
-bundle), `scripts/cloud/setup.sh` does not
-install them, and nothing here is downloadable until the version-locked bundle
-(T-27) and its toolchain probe (T-45) exist. Run these as the user the agent
-sessions run as:
+A host with no desktop (a Linux cloud VM, CI runner, or SSH machine) can run
+the headless `waylode-mcp` and `waylode-hook` binaries with zero GTK or WebKit
+dependencies.
+
+### Option A: Verified Linux CLI tarball (recommended)
+
+Tagged releases publish standalone headless Linux CLI tarballs for `x86_64` and
+`aarch64` alongside the canonical SHA-256 manifest:
+
+- `waylode-cli_<version>_linux_x86_64.tar.gz`
+- `waylode-cli_<version>_linux_aarch64.tar.gz`
+- `Waylode_<version>_SHA256SUMS.txt`
+
+`scripts/cloud/setup.sh` fetches the matching tarball for the host architecture,
+verifies its SHA-256 digest against `Waylode_<version>_SHA256SUMS.txt`, and
+installs `waylode-mcp` and `waylode-hook` into `/usr/local/bin` (as root) or
+`~/.local/bin` (as a regular user). To download and verify manually:
+
+```bash
+VERSION=0.2.0-beta.2
+ARCH="$(uname -m)" # x86_64 or aarch64
+BASE="https://github.com/bharathvbcr/GitPulse/releases/download/v${VERSION}"
+TARBALL="waylode-cli_${VERSION}_linux_${ARCH}.tar.gz"
+SUMS="Waylode_${VERSION}_SHA256SUMS.txt"
+
+curl -fsSLO "${BASE}/${SUMS}"
+curl -fsSLO "${BASE}/${TARBALL}"
+grep "  ${TARBALL}\$" "${SUMS}" | sha256sum -c -
+tar -xzf "${TARBALL}" -C ~/.local/bin waylode-mcp waylode-hook
+```
+
+### Option B: Manual build from source (fallback)
+
+When no matching release asset exists (for example, an unreleased commit or an
+unsupported architecture), build from a checkout of this repository as the user
+the agent sessions run as:
 
 1. Build from a checkout of this repository, on the host or on one of the same
    architecture:
-   `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`.
+   `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`
+   (or run `bun run mcp:install`, which passes `--no-default-features` to
+   `cargo install` for `waylode-mcp` and `waylode-hook`).
    `--no-default-features` leaves out the desktop (the `gui` feature), so no
    Tauri, GTK or WebKit is built. `bun run check:headless` compiles all four of them and runs in CI on
    Linux. The last end-to-end run was on
    2026-11-28, on an x86_64 Ubuntu 24.04 VM and in an arm64 container, before
    `waylode-ptyd` joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
 2. Put `waylode-mcp` and `waylode-hook` on that user's `PATH`, for example
-   `install -m 0755 src-tauri/target/release/waylode-mcp ~/.local/bin/`.
+   `install -m 0755 src-tauri/target/release/waylode-mcp src-tauri/target/release/waylode-hook ~/.local/bin/`.
+
+### Plugin and repository trust (both options)
+
 3. Add the plugin with Claude Code's own commands, again as that user:
    `claude plugin marketplace add <checkout>` and
    `claude plugin install waylode@waylode`.
@@ -171,12 +209,13 @@ the person runs it. `waylode-mcp --help` lists every form.
 
 ## Where `waylode-mcp` is not provided
 
-On a cloud session `waylode-mcp` is not provided at all, and on an SSH host it
-is provided only as above:
+Even when the headless Linux CLI tarball is installed, `waylode-mcp` is gated by
+repository trust:
 
-- no Linux build is published, so `scripts/cloud/setup.sh` does not install it
-  and says so in its output, and
-- where it is built, it refuses repositories that are not approved, inside a
+- if no matching release asset is reachable (or SHA-256 verification fails),
+  `scripts/cloud/setup.sh` fails open, reports `waylode-cli: UNAVAILABLE: ...`,
+  and leaves the manual source-build path above available, and
+- where it is installed, it refuses repositories that are not approved, inside a
   trusted folder, or inert. That grant is the person's: the desktop app on
   macOS, `waylode-mcp trust` on a headless host.
 

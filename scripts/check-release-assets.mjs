@@ -71,6 +71,8 @@ export const PLATFORM_INSTALLERS = Object.freeze({
   ],
   "windows-latest": (version) => [`Waylode_${version}_x64-setup.exe`, `Waylode_${version}_x64_en-US.msi`],
   "windows-11-arm": (version) => [`Waylode_${version}_arm64-setup.exe`, `Waylode_${version}_arm64_en-US.msi`],
+  "cli-linux-x86_64": (version) => [`waylode-cli_${version}_linux_x86_64.tar.gz`],
+  "cli-linux-aarch64": (version) => [`waylode-cli_${version}_linux_aarch64.tar.gz`],
 });
 
 /**
@@ -114,7 +116,7 @@ export function inspectBundles({ platform, version, paths }) {
   if (!Array.isArray(paths) || paths.length === 0 || !paths.every((entry) => typeof entry === "string" && entry !== "")) {
     throw new Error("artifact paths must be a non-empty array of strings");
   }
-  const installer = /\.(?:rpm|deb|AppImage|msi|exe)$/;
+  const installer = platform.startsWith("cli-linux-") ? /\.tar\.gz$/ : /\.(?:rpm|deb|AppImage|msi|exe)$/;
   const actual = paths.map((entry) => path.basename(entry.replace(/\\/g, "/"))).filter((name) => installer.test(name)).sort();
   const expected = names(version).sort();
   const violations = [
@@ -341,6 +343,8 @@ const ELF_MACHINE = { x64: 0x3e, arm64: 0xb7 };
 const PE_MACHINE = { x64: 0x8664, arm64: 0xaa64 };
 /** The app's main binary; every other `[[bin]]` is an extra the installer lays beside it. */
 const MAIN_BINARY = "waylode";
+/** Executables packaged inside each headless Linux CLI tarball. */
+export const CLI_TAR_BINARIES = Object.freeze(["waylode-mcp", "waylode-hook"]);
 
 /** The check could not read a bundle at all, which is not the same as reading it and finding it wrong. */
 class UnreadableBundle extends Error {}
@@ -671,6 +675,25 @@ function judgeTarPlist(entries, expectedVersion, expectedIdentifier) {
   if (entry.type !== "file") return ["not-regular: Contents/Info.plist"];
   if (entry.data.length === 0) return ["empty: Contents/Info.plist"];
   return judgeInfoPlist(entry.data.toString("utf8"), { expectedVersion, expectedIdentifier });
+}
+
+/**
+ * Validate a required non-empty regular file inside a tar archive.
+ *
+ * @param {TarEntry[]} entries
+ * @param {string} wanted
+ * @returns {string[]}
+ */
+function judgeTarRegularFile(entries, wanted) {
+  const found = entries.filter((entry) => normalizeTarPath(entry.path) === wanted);
+  if (found.length === 0) return [`missing: ${wanted}`];
+  if (found.length > 1) return [`duplicate: ${wanted}`];
+  const [entry] = found;
+  if (entry.type === "symlink") return [`symlink: ${wanted}`];
+  if (entry.type === "hardlink") return [`hardlink: ${wanted}`];
+  if (entry.type !== "file") return [`not-regular: ${wanted}`];
+  if (entry.data.length === 0) return [`empty: ${wanted}`];
+  return [];
 }
 
 /** @param {string} entryPath @returns {string} */
@@ -1121,7 +1144,7 @@ function inspectWindowsInstaller(archive, format, arch, binaries, workDir, extra
  */
 
 /**
- * @typedef {{ asset: string, format: "app-tar" | "deb" | "msi" | "nsis", arch: "universal" | "x64" | "arm64" }} BundleSpec
+ * @typedef {{ asset: string, format: "app-tar" | "cli-tar" | "deb" | "msi" | "nsis", arch: "universal" | "x64" | "arm64" }} BundleSpec
  */
 
 /**
@@ -1135,9 +1158,10 @@ export function bundleSpecs(version) {
   /** @type {BundleSpec[]} */
   const specs = [];
   for (const [platform, names] of Object.entries(PLATFORM_INSTALLERS)) {
-    const arch = platform.endsWith("-arm") ? "arm64" : platform.startsWith("macos-") ? "universal" : "x64";
+    const arch = platform.endsWith("-arm") || platform.endsWith("-aarch64") ? "arm64" : platform.startsWith("macos-") ? "universal" : "x64";
     for (const asset of names(version)) {
       if (asset.endsWith(".app.tar.gz")) specs.push({ asset, format: "app-tar", arch });
+      else if (asset.endsWith(".tar.gz")) specs.push({ asset, format: "cli-tar", arch });
       else if (asset.endsWith(".deb")) specs.push({ asset, format: "deb", arch });
       else if (asset.endsWith(".msi")) specs.push({ asset, format: "msi", arch });
       else if (asset.endsWith("-setup.exe")) specs.push({ asset, format: "nsis", arch });
@@ -1194,7 +1218,7 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
         if (size === 0 || size > MAX_BUNDLE_BYTES) throw new UnreadableBundle(`bundle size ${size} is outside 1..${MAX_BUNDLE_BYTES}`);
         /** @type {string[]} */
         let found;
-        if (spec.format === "app-tar" || spec.format === "deb") {
+        if (spec.format === "app-tar" || spec.format === "cli-tar" || spec.format === "deb") {
           const archive = readFileSync(file);
           if (spec.format === "deb") {
             const { data: packedData, control: packedControl } = readDebMembers(archive);
@@ -1210,6 +1234,17 @@ export function inspectBundleContents({ version, binaries, files, workDir, extra
             ];
             for (const [index, binary] of binaries.entries()) {
               found.push(...judgeTarBinary(entries, wanted[index], binary, judgeElf(/** @type {"x64" | "arm64"} */ (spec.arch))));
+            }
+          } else if (spec.format === "cli-tar") {
+            const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
+            found = [
+              ...unsafeTarPaths(entries),
+              ...judgeTarParents(entries, [...CLI_TAR_BINARIES, "LICENSE"]),
+              ...judgeTarRegularFile(entries, "LICENSE"),
+              ...judgeTarSourceMaps(entries),
+            ];
+            for (const binary of CLI_TAR_BINARIES) {
+              found.push(...judgeTarBinary(entries, binary, binary, judgeElf(/** @type {"x64" | "arm64"} */ (spec.arch))));
             }
           } else {
             const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
