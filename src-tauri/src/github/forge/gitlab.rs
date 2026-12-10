@@ -4,7 +4,8 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
+    configured_self_hosted_gitlab_hosts, forge_http_request, is_trusted_gitlab_host,
+    lookup_forge_token, normalize_forge_host, validate_https_api_base, ForgeIssue, ForgeKind,
     ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
@@ -49,7 +50,15 @@ impl GitLabProvider {
     }
 
     fn auth_token(host: &str) -> Option<zeroize::Zeroizing<String>> {
-        lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
+        let normalized = normalize_forge_host(host);
+        let extra_hosts = configured_self_hosted_gitlab_hosts();
+        let allow_env_fallback = is_trusted_gitlab_host(&normalized, &extra_hosts);
+        lookup_forge_token(
+            GITLAB_KEYCHAIN_SERVICE,
+            &normalized,
+            GITLAB_TOKEN_ENVS,
+            allow_env_fallback,
+        )
     }
 
     fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
@@ -381,5 +390,87 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn ambient_gitlab_tokens_are_scoped_to_trusted_hosts() {
+        let _lock = super::super::test_env::lock();
+        let _hosts = super::super::test_env::ScopedEnvVar::set("WAYLODE_GITLAB_HOSTS", "");
+        let _token =
+            super::super::test_env::ScopedEnvVar::set("GITLAB_TOKEN", "glpat-canary-inert-0000");
+        let _gl_token = super::super::test_env::ScopedEnvVar::set("GL_TOKEN", "");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo_path = dir.path().to_str().expect("utf-8 tempdir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .args([
+                "remote",
+                "add",
+                "origin",
+                "git@gitlab.untrusted.invalid:team/repo.git",
+            ])
+            .current_dir(dir.path())
+            .status()
+            .expect("git remote add");
+        assert!(status.success());
+        crate::test_support::trust_repo(dir.path());
+
+        let discovered =
+            super::super::discover_forge_remote(repo_path).expect("discover_forge_remote failed");
+        assert!(
+            discovered.is_none(),
+            "unconfigured gitlab.* host must not auto-classify"
+        );
+
+        let untrusted_repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.untrusted.invalid".to_string(),
+            owner: "team".to_string(),
+            name: "repo".to_string(),
+            full_path: "team/repo".to_string(),
+        };
+        assert!(GitLabProvider::auth_token(&untrusted_repo.host).is_none());
+
+        let gl_err = GitLabProvider::new()
+            .post_note(&untrusted_repo, 1, "inert-canary-note")
+            .expect_err("must reject untrusted host")
+            .into_message();
+        assert!(
+            gl_err.contains("requires a token"),
+            "unexpected error: {gl_err}"
+        );
+
+        // Canonical gitlab.com and subdomains remain trusted.
+        assert_eq!(
+            GitLabProvider::auth_token("gitlab.com")
+                .as_deref()
+                .map(String::as_str),
+            Some("glpat-canary-inert-0000")
+        );
+        assert_eq!(
+            GitLabProvider::auth_token("Sub.GitLab.Com.")
+                .as_deref()
+                .map(String::as_str),
+            Some("glpat-canary-inert-0000")
+        );
+
+        // Explicitly configured WAYLODE_GITLAB_HOSTS entries are trusted (case- and dot-normalized).
+        let _configured = super::super::test_env::ScopedEnvVar::set(
+            "WAYLODE_GITLAB_HOSTS",
+            "GitLab.Corp.Example.",
+        );
+        assert_eq!(
+            GitLabProvider::auth_token("gitlab.corp.example")
+                .as_deref()
+                .map(String::as_str),
+            Some("glpat-canary-inert-0000")
+        );
+        assert!(GitLabProvider::auth_token("gitlab.untrusted.invalid").is_none());
     }
 }
