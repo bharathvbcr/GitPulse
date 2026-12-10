@@ -1070,6 +1070,8 @@
           bind:scrollTop={listScroll}
           rowHeight={ROW}
           overscan={15}
+          focusable
+          ariaLabel={filePath ? `Blame annotations for ${filePath}` : "Blame annotations"}
           class="flex-1 min-w-0 h-full px-1.5"
         >
           {#snippet row(line, index)}

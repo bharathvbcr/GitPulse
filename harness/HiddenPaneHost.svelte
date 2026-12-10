@@ -43,7 +43,7 @@
     style:display={paneHidden ? "none" : null}
   >
     <div class="gp-view flex-1 flex flex-col min-h-0">
-      <VirtualList {items} rowHeight={24} class="flex-1 min-h-0">
+      <VirtualList {items} rowHeight={24} focusable ariaLabel="Sample virtualized list" class="flex-1 min-h-0">
         {#snippet row(item, index)}
           <div data-row={index} class="px-3 text-xs leading-6 truncate" style="height:24px">Row {item ?? index}</div>
         {/snippet}

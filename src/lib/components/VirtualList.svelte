@@ -139,6 +139,13 @@
     onScrollerKeydown?: (event: KeyboardEvent) => void;
     /** Optional focus handler on the inner scroller. */
     onScrollerFocus?: (event: FocusEvent) => void;
+    /**
+     * Make the scroll container keyboard-focusable (`tabindex="0"`,
+     * `role="region"`). Off by default so interactive lists (`FileTreePanel`,
+     * `DiffFileRail`, `Sidebar`) do not gain extra Tab stops; read-only panes
+     * with non-interactive rows opt in so keyboard users can scroll them.
+     */
+    focusable?: boolean;
   }
 
   let {
@@ -180,6 +187,7 @@
     scrollerTabindex,
     onScrollerKeydown,
     onScrollerFocus,
+    focusable = false,
   }: Props = $props();
 
   // `scrollerRole` and `role` both name the scroller's ARIA role.
@@ -489,8 +497,8 @@
 
 {#if scrollCue}
   <div class="relative min-h-0 min-w-0 {className}">
-    <!-- Justified: when scrollerRole is a composite role (e.g. tree), the scroller
-       is focusable and handles keyboard navigation while ScrollCue stays outside it. -->
+    <!-- Justified: composite scroller roles (e.g. tree) and opt-in `focusable` read-only regions
+       (WCAG 2.2 SC 2.1.1) make the scroller focusable; ScrollCue stays outside it. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
     <div
       bind:this={scroller}
@@ -502,11 +510,11 @@
       onpointerdown={onPointerDownProp}
       ontouchstart={onTouchStartProp}
       style={scrollerStyle}
-      role={scrollerRole}
+      role={scrollerRole ?? (focusable ? "region" : undefined)}
       aria-live={ariaLive}
       aria-label={scrollerAriaLabel ?? ariaLabel}
       aria-activedescendant={scrollerAriaActivedescendant}
-      tabindex={scrollerTabindex}
+      tabindex={scrollerTabindex ?? (focusable ? 0 : undefined)}
       class="overflow-auto gp-scroll h-full {scrollerClass}"
     >
       {@render body()}
@@ -514,8 +522,8 @@
     <ScrollCue target={scrollerEl} axis="y" />
   </div>
 {:else}
-  <!-- Justified: when scrollerRole is a composite role (e.g. tree), the scroller
-       is focusable and handles keyboard navigation while ScrollCue stays outside it. -->
+  <!-- Justified: composite scroller roles (e.g. tree) and opt-in `focusable` read-only regions
+       (WCAG 2.2 SC 2.1.1) make the scroller focusable; ScrollCue stays outside it. -->
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions a11y_no_noninteractive_tabindex a11y_no_static_element_interactions -->
   <div
     bind:this={scroller}
@@ -527,11 +535,11 @@
     onpointerdown={onPointerDownProp}
     ontouchstart={onTouchStartProp}
     style={scrollerStyle}
-    role={scrollerRole}
+    role={scrollerRole ?? (focusable ? "region" : undefined)}
     aria-live={ariaLive}
     aria-label={scrollerAriaLabel ?? ariaLabel}
     aria-activedescendant={scrollerAriaActivedescendant}
-    tabindex={scrollerTabindex}
+    tabindex={scrollerTabindex ?? (focusable ? 0 : undefined)}
     class="overflow-auto gp-scroll relative {className} {scrollerClass}"
   >
     {@render body()}

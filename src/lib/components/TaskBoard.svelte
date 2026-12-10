@@ -54,6 +54,7 @@
   import { describeMatch, searchCards, type RankContext, type RankedCard, type SearchOrder } from "../workbench/taskRank";
   import { CANDIDATE_PAGE, MAX_CANDIDATES, bucketByStatus, canLoadMore, candidatesComplete, describeSearch, nextCandidates, planSearch, readAllCandidates, reloadCandidates, type CandidateRead, type CandidateSet, type SearchPlan } from "../workbench/taskSearchPlan";
   import PageHeader from "./PageHeader.svelte";
+  import StatusNoticeList from "./StatusNoticeList.svelte";
   import TaskSearchField from "./TaskSearchField.svelte";
   import { applyOrganizedPriority, cardChrome, cardMatchesFacet, collectFacetOptions, emptyFacet, facetActive, allLoadedCards, priorityLabel, priorityOrderNote, reorderPlan, partitionLanes, listRows, sortByPriority, type TaskFacet, type TaskLane } from "../workbench/taskOrganize";
   import { plural } from "../format";
@@ -3589,11 +3590,16 @@
             <button type="button" class="gp-seg-btn" data-active={sort === "board"} aria-pressed={sort === "board"} title="Matches in the board's own order, where cards can be moved." onclick={() => { sort = "board"; }}>Board order</button>
           </div>
         {/if}
-        {#if parsedQuery.problems.length}
-          <ul class="query-problems" role="status" aria-live="polite" data-testid="task-query-problems">
-            {#each parsedQuery.problems as problem}<li><TriangleAlert size={11} aria-hidden="true" /> {problem}</li>{/each}
-          </ul>
-        {/if}
+        <StatusNoticeList
+          items={parsedQuery.problems}
+          class="query-problems-region"
+          listClass="query-problems"
+          testId="task-query-problems"
+        >
+          {#snippet item(problem)}
+            <TriangleAlert size={11} aria-hidden="true" /> {problem}
+          {/snippet}
+        </StatusNoticeList>
         {#if showSearchHelp}
           <dl id="task-search-help" class="query-help" data-testid="task-search-help">
             <div><dt>words</dt><dd>Every word must match: titles, labels, type, owner and repository (word forms, related words, close spellings), and descriptions through the store</dd></div>
@@ -4125,7 +4131,8 @@
   .query-term{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
   .query-term.negated span{text-decoration:line-through}
   .query-coverage{font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
-  .query-problems{flex-basis:100%;margin:0;padding:0;list-style:none;font-size:var(--text-meta);color:rgb(var(--c-warn))}
+  .query-bar :global(.query-problems-region){flex-basis:100%}
+  .query-bar :global(.query-problems){margin:0;padding:0;list-style:none;font-size:var(--text-meta);color:rgb(var(--c-warn))}
   .query-help{flex-basis:100%;display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:2px 14px;margin:0;font-size:var(--text-meta)}
   .query-help div{display:flex;gap:8px}
   .query-help dt{min-width:130px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
