@@ -9,13 +9,58 @@ use crate::runner::types::{
     RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
 };
 use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
+use serde::{Deserialize, Serialize};
 
-struct TauriSpawner<R: tauri::Runtime> {
+pub const RUNNER_SPAWNED_EVENT: &str = "terminal-runner-spawned";
+
+/// Event payload emitted on [`RUNNER_SPAWNED_EVENT`]. Matches
+/// `TerminalRunnerSpawnedPayload` in `src/lib/terminal/agentEvents.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalRunnerSpawnedPayload {
+    pub id: String,
+    pub repo_path: String,
+    pub launcher: String,
+    pub runner_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub interactive: bool,
+}
+
+pub(crate) struct TauriSpawner<R: tauri::Runtime> {
     app: AppHandle<R>,
     state: TerminalSessions,
     rows: u16,
     cols: u16,
     output: std::sync::Mutex<Option<crate::terminal::OutputSink>>,
+    /// When true, detaches the initial sink right after spawn so the adopting
+    /// frontend tab can call `cmd_terminal_attach` without hitting "already
+    /// shown in a tab" or accumulating unclaimed chunks in `ptyBus`.
+    detach_for_attach: bool,
+    /// When true, hints the frontend to reveal the terminal dock and focus the
+    /// newly opened tab (interactive starts/reconnects from the Runners UI).
+    interactive: bool,
+}
+
+impl<R: tauri::Runtime> TauriSpawner<R> {
+    pub(crate) fn new(
+        app: AppHandle<R>,
+        state: TerminalSessions,
+        rows: u16,
+        cols: u16,
+        output: crate::terminal::OutputSink,
+        detach_for_attach: bool,
+        interactive: bool,
+    ) -> Self {
+        Self {
+            app,
+            state,
+            rows,
+            cols,
+            output: std::sync::Mutex::new(Some(output)),
+            detach_for_attach,
+            interactive,
+        }
+    }
 }
 
 impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
@@ -29,7 +74,7 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .ok_or_else(|| CommandError::plain("A runner tab opens once per call."))?;
-        crate::terminal::spawn_session_recorded(
+        let spawned = crate::terminal::spawn_session_recorded(
             &self.app,
             &self.state,
             &tab.repo_path,
@@ -48,7 +93,24 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
                 placement: Some(tab.placement.clone()),
                 ..Default::default()
             },
-        )
+        )?;
+        if self.detach_for_attach {
+            let _ = crate::terminal::detach_session(&self.state, &spawned.id);
+        }
+        let payload = TerminalRunnerSpawnedPayload {
+            id: spawned.id.clone(),
+            repo_path: tab.repo_path.clone(),
+            launcher: tab.launcher.clone(),
+            runner_label: tab.runner_label.clone(),
+            run_id: tab.run_id.clone(),
+            interactive: self.interactive,
+        };
+        if let Err(error) =
+            crate::desktop::deliver_to_main(&self.app, RUNNER_SPAWNED_EVENT, payload, false)
+        {
+            log::warn!(target: "runner", "could not announce spawned runner terminal: {error}");
+        }
+        Ok(spawned)
     }
 }
 
@@ -202,13 +264,15 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
     cols: u16,
     on_output: OutputChannel,
 ) -> Result<RunnerStarted, IpcError> {
-    let spawner = TauriSpawner {
+    let spawner = TauriSpawner::new(
         app,
-        state: state.inner().clone(),
+        state.inner().clone(),
         rows,
         cols,
-        output: std::sync::Mutex::new(Some(crate::terminal::OutputSink::channel(on_output))),
-    };
+        crate::terminal::OutputSink::channel(on_output),
+        true,
+        true,
+    );
     off_thread(move || {
         RunnerService::global()
             .start(
@@ -239,13 +303,15 @@ pub async fn cmd_runner_reconnect<R: tauri::Runtime>(
     cols: u16,
     on_output: OutputChannel,
 ) -> Result<TerminalSpawned, IpcError> {
-    let spawner = TauriSpawner {
+    let spawner = TauriSpawner::new(
         app,
-        state: state.inner().clone(),
+        state.inner().clone(),
         rows,
         cols,
-        output: std::sync::Mutex::new(Some(crate::terminal::OutputSink::channel(on_output))),
-    };
+        crate::terminal::OutputSink::channel(on_output),
+        true,
+        true,
+    );
     off_thread(move || {
         RunnerService::global()
             .reconnect(&session_id, &spawner)
@@ -484,6 +550,41 @@ mod runner_command_tests {
             refused.message.contains("[platform_unsupported]"),
             "{}",
             refused.message
+        );
+    }
+
+    #[test]
+    fn terminal_runner_spawned_payload_serializes_expected_contract() {
+        let interactive = TerminalRunnerSpawnedPayload {
+            id: "term-1".into(),
+            repo_path: "/repo".into(),
+            launcher: "claude".into(),
+            runner_label: "gpu-box".into(),
+            run_id: None,
+            interactive: true,
+        };
+        let v = serde_json::to_value(&interactive).unwrap();
+        assert_eq!(RUNNER_SPAWNED_EVENT, "terminal-runner-spawned");
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "id": "term-1",
+                "repo_path": "/repo",
+                "launcher": "claude",
+                "runner_label": "gpu-box",
+                "interactive": true
+            })
+        );
+        assert!(v.get("run_id").is_none());
+
+        let linked = TerminalRunnerSpawnedPayload {
+            run_id: Some("run-42".into()),
+            interactive: false,
+            ..interactive
+        };
+        assert_eq!(
+            serde_json::to_value(&linked).unwrap()["run_id"],
+            serde_json::json!("run-42")
         );
     }
 }

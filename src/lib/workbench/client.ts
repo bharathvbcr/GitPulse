@@ -99,6 +99,8 @@ export interface TaskRun extends RecordVersion {
   git_dir?: string; git_common_dir?: string;
   /** The model fields this attempt was launched with; null when it used the launcher's own default. */
   model_choice?: RecordedModelChoice | null;
+  /** Optional remote runner ID when this attempt targets a remote SSH runner. */
+  runner_id?: string | null;
 }
 /**
  * A run's model fields as the store records them, e.g. `{ model: "opus", effort: "high" }`:
@@ -114,6 +116,8 @@ export interface RunPreparation {
   worktree?: boolean;
   /** This launch's model fields, each overriding the saved default's; the result is recorded on the attempt. */
   model_choice?: LaunchModelChoice;
+  /** Optional remote runner ID to target a remote SSH runner instead of the local machine. */
+  runner_id?: string;
 }
 /** What a write sends: everything but the store's own stamps. */
 export type TaskDraft = Omit<Task, keyof RecordVersion | "completed_at" | "parent_item_id" | "children">;
@@ -627,7 +631,8 @@ export function taskRun(value: unknown): TaskRun {
     ...(raw.started_at == null ? {} : { started_at: integer(raw.started_at) }),
     ...(raw.finished_at === undefined ? {} : { finished_at: raw.finished_at === null ? null : integer(raw.finished_at) }),
     ...(raw.git_dir === undefined ? {} : { git_dir: text(raw.git_dir) }),
-    ...(raw.git_common_dir === undefined ? {} : { git_common_dir: text(raw.git_common_dir) }) };
+    ...(raw.git_common_dir === undefined ? {} : { git_common_dir: text(raw.git_common_dir) }),
+    ...(raw.runner_id === undefined ? {} : { runner_id: nullableText(raw.runner_id) }) };
 }
 /** A run's recorded model fields. Absent on attempts stored before schema 11. */
 function modelChoice(value: unknown): RecordedModelChoice | null {

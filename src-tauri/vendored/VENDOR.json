@@ -167,7 +167,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-store",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "3477a14a4e96b2526bfd157531d342beadb1e9e0"
       },
       "omitted": [
         "tests/",
@@ -215,7 +215,7 @@
         "src/workbench/queue.rs": "1ff08247b9c3a3780cb5f70d05a498bdd90ecb6d48ebb2041b6884f6f028fca7",
         "src/workbench/queue_outbox.sql": "ba4e41e1288b39e67573c9c3c37633d30dae438da8a225c813b8995254898a4f",
         "src/workbench/refine.rs": "727f556c56fa2f518b15ca69f623c72cc938677ac83c5a112ce1a1581fa95252",
-        "src/workbench/runs.rs": "b14a98befcef88a2604af6496578b9fe90ef015301cc2472ee7305ffd7f7074a",
+        "src/workbench/runs.rs": "ce5c282062948d81a20223d8530625fb83cb12a7c27c540b7a80e3053658694a",
         "src/workbench/runs.sql": "03b207aafb7c99df78b3ab465314b322e36e8056f339c3db26af001bd92cbe59",
         "src/workbench/schema.sql": "d1e7452b7a5eb0e5bf2fdf71aa0b6a0590cd0f130665dfd2f00e9bfd511b2c19",
         "src/workbench/scope.rs": "526f28122b77aa9dc1590976dafefd7918a707e4a559732009bcdd78b0a859b1",

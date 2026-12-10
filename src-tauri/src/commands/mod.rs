@@ -65,7 +65,7 @@ mod policy;
 mod refs;
 mod remote;
 mod repo;
-mod runners;
+pub(crate) mod runners;
 mod staging;
 mod terminals;
 mod worktrees;

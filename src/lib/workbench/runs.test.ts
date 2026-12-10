@@ -222,3 +222,22 @@ describe("the model a run was launched with", () => {
     expect(sent.model_choice).toEqual({model:"opus"});
   });
 });
+
+describe("the runner a run targets", () => {
+  it("parses optional runner_id, preserves null or absence, and refuses non-string values", () => {
+    expect(taskRun({...run, runner_id: "r-abc123456789"}).runner_id).toBe("r-abc123456789");
+    expect(taskRun({...run, runner_id: null}).runner_id).toBeNull();
+    expect("runner_id" in taskRun(run)).toBe(false);
+    for (const bad of [42, true, { id: "r-1" }, ["r-1"]]) {
+      expect(() => taskRun({...run, runner_id: bad}), JSON.stringify(bad)).toThrow();
+    }
+  });
+
+  it("sends runner_id with prepareTaskRun when targeting a remote runner", async () => {
+    native.mockResolvedValueOnce(JSON.stringify({ok:true, item:{...run, runner_id: "r-abc123456789"}}));
+    const prepared = await prepareTaskRun({...preparation, runner_id: "r-abc123456789"});
+    expect(prepared.runner_id).toBe("r-abc123456789");
+    const sent = JSON.parse(String((native.mock.calls[0]?.[1] as {input: string}).input));
+    expect(sent.runner_id).toBe("r-abc123456789");
+  });
+});

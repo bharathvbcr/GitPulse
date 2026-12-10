@@ -70,7 +70,7 @@
   } from "../terminal/dockMetrics";
   import { nextHostedTerminals } from "../terminal/repoHosts";
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
-  import { pendingChildSpawns } from "../terminal/agentEvents";
+  import { pendingChildSpawns, pendingRunnerSpawns } from "../terminal/agentEvents";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
@@ -137,6 +137,11 @@
       awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
     );
     for (const spawn of $pendingChildSpawns) {
+      for (const tab of openTabs) {
+        if (sameRepo(tab.path, spawn.repo_path, pathOpts)) next.add(tab.id);
+      }
+    }
+    for (const spawn of $pendingRunnerSpawns) {
       for (const tab of openTabs) {
         if (sameRepo(tab.path, spawn.repo_path, pathOpts)) next.add(tab.id);
       }
@@ -609,6 +614,7 @@
               visible: open && tab.id === $repoStore.activeTabId,
               dockDragging: dragging,
               onClose,
+              onRevealDock: () => repoStore.setTerminalOpen(true),
               expanded,
               onToggleExpanded: () => (expanded = !expanded),
               dockMode: overlay ? "overlay" : "docked",

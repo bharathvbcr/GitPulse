@@ -15,8 +15,10 @@
    * reads the gate through `onGate` — so a modal can put the button in a
    * footer and a panel can put it inline without this file knowing.
    */
-  import { onDestroy, untrack } from "svelte";
+  import { onDestroy, onMount, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
+  import { isTauri } from "../platform";
+  import { listRunners, type RunnerView } from "../runners/client";
   import { FolderOpen } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
@@ -142,7 +144,17 @@
   });
   /** This launch's model, over the saved default. Not remembered: the next launch starts from the default again. */
   let modelOverride = $state<ModelOverride>({ ...NO_MODEL_OVERRIDE });
+  let runners = $state<RunnerView[]>([]);
   let disposed = false;
+
+  onMount(() => {
+    if (!isTauri()) return;
+    void listRunners()
+      .then((items) => {
+        if (!disposed && Array.isArray(items)) runners = items;
+      })
+      .catch(() => {});
+  });
 
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
   const selected = $derived(repositoryIds.includes(repositoryId) ? repositoryId : primaryRepositoryId);
@@ -192,12 +204,17 @@
   });
   const holder = $derived(checkoutHolder(holding, holdingError, { path: checkout, git_dir: targetGitDir }, pathOpts));
   const occupant = $derived(holder.kind === "held" ? holder.run : null);
+  const selectedRunnerId = $derived(
+    settings.kind === "external_terminal" && settings.runnerId?.trim() ? settings.runnerId.trim() : undefined,
+  );
   /**
    * A checkout that already has an agent can only take this one in a
    * worktree, and so can one whose holders could not be read: unknown is
-   * treated as held, never as free.
+   * treated as held, never as free. Remote runners snapshot and run remotely,
+   * so local worktree provisioning is skipped when a runner is selected.
    */
   const useWorktree = $derived(provisionWorktree || holder.kind !== "free");
+  const requestWorktree = $derived(!selectedRunnerId && useWorktree);
 
   async function loadHolding(repository: string) {
     const ticket = ++holdingTicket;
@@ -242,6 +259,7 @@
     provisionWorktree = pending.worktree === true;
     acknowledged = pending.acknowledge_bypass;
     settings = reconcileHandoff({ provider: pending.provider, kind: pending.kind ?? "external_terminal", permission: pending.permission_mode, keepWarm: settings.keepWarm });
+    if (pending.runner_id) settings = { ...settings, runnerId: pending.runner_id };
     note = "This run's earlier preparation was never answered. Try it again, or discard it to start over.";
   });
   $effect(() => {
@@ -343,7 +361,7 @@
         if (!model.ok) throw new Error(model.reason);
         // The host makes the worktree, inside the same step that prepares the
         // attempt, and removes it again if the attempt is refused.
-        if (useWorktree) note = "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
+        if (requestWorktree) note = "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
         const prepared: RunPreparation = {
           kind: settings.kind,
           id: newID(),
@@ -353,7 +371,8 @@
           repository_id: repo.id,
           repository_revision: repo.revision,
           repo_path: path,
-          ...(useWorktree ? { worktree: true } : {}),
+          ...(requestWorktree ? { worktree: true } : {}),
+          ...(selectedRunnerId ? { runner_id: selectedRunnerId } : {}),
           provider: settings.provider,
           permission_mode: settings.permission,
           acknowledge_bypass: acknowledged,
@@ -512,6 +531,22 @@
       {#each PERMISSION_MODES as mode (mode)}<option value={mode}>{PERMISSION_LABELS[mode].label}</option>{/each}
     </select>
   </label>
+  {#if settings.kind === "external_terminal" && runners.length > 0}
+    <label>Runner
+      <select
+        class="gp-select"
+        aria-label="Execution runner"
+        value={settings.runnerId ?? ""}
+        disabled={locked}
+        onchange={(e) => choose({ runnerId: e.currentTarget.value || undefined })}
+      >
+        <option value="">Local machine</option>
+        {#each runners as runner (runner.id)}
+          <option value={runner.id}>{runner.label} ({runner.alias})</option>
+        {/each}
+      </select>
+    </label>
+  {/if}
   <p class="meta" data-testid="permission-detail">{PERMISSION_LABELS[settings.permission]?.detail ?? ""}</p>
   {#if overrideFields.length}
     <fieldset class="model" data-testid="handoff-model-override">

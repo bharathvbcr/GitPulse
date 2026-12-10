@@ -87,7 +87,7 @@ export type AttemptStart =
   | { kind: "waiting"; reason: "checkout" | "trust"; checkout: string }
   | { kind: "failed"; checkout: string; reason: string };
 
-type RunRef = Pick<TaskRun, "id" | "cwd" | "provider" | "task_title">;
+type RunRef = Pick<TaskRun, "id" | "cwd" | "provider" | "task_title" | "runner_id">;
 
 /** The last segment of a checkout path, for a sentence. */
 export function checkoutLabel(path: string): string {
