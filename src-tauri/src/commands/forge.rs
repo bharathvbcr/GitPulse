@@ -198,6 +198,18 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Unified diff for one commit in a pull request (`gh api`). Read-only and
+/// ungated, matching [`cmd_github_pr_view`] and [`cmd_github_pr_diff`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_commit_diff(
+    repo_path: String,
+    number: u64,
+    sha: String,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_commit_diff(&repo_path, number, &sha))
+        .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

@@ -113,4 +113,9 @@ describe("gh --json field lists match both gh and the structs that parse them", 
       expect(fields.length, `${subcommand} vocabulary`).toBeGreaterThan(3);
     }
   });
+
+  it("pr_view_leading_args requests commits for commit-by-commit PR review", () => {
+    const fields = requestedFields(read("github/mod.rs"), "pr_view_leading_args");
+    expect(fields).toContain("commits");
+  });
 });

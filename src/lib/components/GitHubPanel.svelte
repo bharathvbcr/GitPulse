@@ -46,10 +46,12 @@
     Search,
     X,
     ChevronDown,
+    FileDiff,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import PullRequestReviewDrawer from "./github/PullRequestReviewDrawer.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -206,6 +208,8 @@
   let actionNotice = $state<string | null>(null);
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
+  /** The pull request currently open in the full-height review drawer, if any. */
+  let reviewingPr = $state<{ number: number; title: string } | null>(null);
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
@@ -1306,6 +1310,16 @@
                     <div class="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
+                        onclick={() => (reviewingPr = { number: pr.number, title: pr.title })}
+                        class="gp-icon-btn hover:text-accent"
+                        title="Open PR review drawer"
+                        aria-label={`Open review drawer for pull request #${pr.number}`}
+                        data-testid="pr-open-review-drawer"
+                      >
+                        <FileDiff size={14} />
+                      </button>
+                      <button
+                        type="button"
                         onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={expandedPr === pr.number}
@@ -1355,6 +1369,7 @@
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
                       onWorktreeOpened={(message) => openedInWorktree(message)}
                       onBusyChange={(busy) => (detailBusy = busy)}
+                      onOpenReviewDrawer={() => (reviewingPr = { number: pr.number, title: pr.title })}
                     />
                   {/if}
                   </div>
@@ -1366,6 +1381,16 @@
             {/if}
           {/if}
         </section>
+
+        {#if reviewingPr && $repoStore.currentPath}
+          <PullRequestReviewDrawer
+            repoPath={$repoStore.currentPath}
+            number={reviewingPr.number}
+            slug="{ctx.owner}/{ctx.repo}"
+            initialTitle={reviewingPr.title}
+            onClose={() => (reviewingPr = null)}
+          />
+        {/if}
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
