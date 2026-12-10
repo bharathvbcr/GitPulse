@@ -752,21 +752,21 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
                 .map_err(|error| ReadError::Internal(error.into_message()))?;
             let lanes = crate::engine::agent_bus::list_lanes(repo)
                 .map_err(|error| ReadError::Internal(error.into_message()))?;
-            Ok(json!({
+            Ok(super::redact_mcp_egress(json!({
                 "repo_path": repo,
                 "total": threads.len(),
                 "threads": threads,
                 "lanes": lanes,
-            }))
+            })))
         }
         "handoffs" => {
             let handoffs = crate::engine::agent_bus::list_work_handoffs(repo, None, None)
                 .map_err(|error| ReadError::Internal(error.into_message()))?;
-            Ok(json!({
+            Ok(super::redact_mcp_egress(json!({
                 "repo_path": repo,
                 "total": handoffs.len(),
                 "handoffs": handoffs,
-            }))
+            })))
         }
         "radar" => {
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(repo)

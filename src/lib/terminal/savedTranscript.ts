@@ -81,7 +81,7 @@ export type SavedTranscript =
 export interface TranscriptReadOptions {
   /** Most bytes of the tail to ask for. Default: the host's ceiling. */
   readonly maxBytes?: number;
-  /** Have the host mask secrets before the bytes leave it. */
+  /** Have the host mask secrets before the bytes leave it. Default: `true`. */
   readonly redact?: boolean;
   /**
    * The run the caller is asking about. Pass it whenever the caller has one:
@@ -113,7 +113,7 @@ export async function readSavedTranscript(
       deps.read({
         sessionId,
         maxBytes: options.maxBytes ?? TRANSCRIPT_TAIL_BYTES,
-        redact: options.redact ?? false,
+        redact: options.redact ?? true,
         runId: options.runId ?? null,
       }),
       deps.deadlineMs,

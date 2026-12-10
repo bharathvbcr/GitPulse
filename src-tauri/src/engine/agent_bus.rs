@@ -1276,7 +1276,7 @@ fn write_ephemeral_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_0600_inner(path, bytes, false)
 }
 
-/// Fsynced `0600` atomic write-and-rename for durable coordination state (`handoffs.json`, `receipts.json`).
+/// Fsynced `0600` atomic write-and-rename for durable coordination state (`messages.json`, `handoffs.json`, `receipts.json`).
 fn write_durable_atomic_0600(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     write_atomic_0600_inner(path, bytes, true)
 }
@@ -3134,7 +3134,7 @@ fn append_bus_message_in_lock(
     };
     state.messages.push(msg.clone());
     let bytes = compact_messages_for_write(&mut state, &messages_path, Some(seq))?;
-    devmap_query::write_atomic(&messages_path, &bytes).map_err(|e| {
+    write_durable_atomic_0600(&messages_path, &bytes).map_err(|e| {
         CommandError::from(format!("cannot write {}: {e}", messages_path.display()))
     })?;
 
@@ -3841,7 +3841,7 @@ pub fn ack_messages(
         // A file over the byte cap is unreadable even when it re-serializes under it (padding,
         // fields serde drops), so it is rewritten whatever else changed.
         if updated > 0 || state.messages.len() != rows_before || file_len > MESSAGES_FILE_CAP {
-            devmap_query::write_atomic(&messages_path, &bytes).map_err(|e| {
+            write_durable_atomic_0600(&messages_path, &bytes).map_err(|e| {
                 CommandError::from(format!("cannot write {}: {e}", messages_path.display()))
             })?;
         }
@@ -12518,5 +12518,31 @@ mod tests {
             !written.contains("closed_by") && !written.contains("verified"),
             "absent fields stay absent: {written}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn messages_json_is_written_with_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap();
+        post_thread_message(
+            repo,
+            MessageOrigin::Agent,
+            "claude:lead",
+            Some("agy:worker"),
+            Some("thread-0600"),
+            "note",
+            "hello private bus",
+            None,
+        )
+        .expect("post message");
+        let messages_path = lanes_messages_path(repo, false).expect("messages path");
+        let mode = std::fs::metadata(&messages_path)
+            .expect("stat messages.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 }

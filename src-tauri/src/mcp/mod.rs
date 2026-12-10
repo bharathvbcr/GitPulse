@@ -48,6 +48,8 @@ mod budget;
 pub mod complete;
 pub mod devmap_parity;
 #[cfg(test)]
+mod egress_redaction_tests;
+#[cfg(test)]
 mod git_argv_injection_tests;
 #[cfg(test)]
 mod handoff_tests;
@@ -102,6 +104,35 @@ pub use a2a::{
     MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
 use validate::{tool_args, Spec, ToolArgs};
+
+/// Centralized MCP egress redaction pass.
+///
+/// Recursively scrubs every JSON string value using the unified ledger redactor
+/// (`crate::ledger::redact::text`) and `gpst_` session-token scrubber while
+/// leaving object keys and non-string values intact.
+pub(crate) fn redact_mcp_egress(value: Value) -> Value {
+    match value {
+        Value::String(text) => {
+            Value::String(crate::terminal::orchestrate::scrub_screen_text(&text))
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(redact_mcp_egress).collect()),
+        Value::Object(map) => Value::Object(
+            map.into_iter()
+                .map(|(k, v)| (k, redact_mcp_egress(v)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// Returns true when a proposal file path is a `.env` file whose blob contents
+/// must be omitted from MCP `waylode_land_proposals` responses even when
+/// `include_blobs` is `true`.
+fn is_omitted_proposal_blob(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    name == ".env" || name.starts_with(".env.")
+}
 
 /// Runs `read`, which resolves the calling session from the process environment, so that no
 /// other test is binding that environment while it does.
@@ -8236,14 +8267,14 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
         "list" => {
             let report = lp::list_proposals_report(&repo, a.branch.as_deref())
                 .map_err(CommandError::into_message)?;
-            Ok(json!({
+            Ok(redact_mcp_egress(json!({
                 "ok": true,
                 "action": "list",
                 "repo_path": a.repo_path,
                 "proposals": report.proposals,
                 "total": report.proposals.len(),
                 "malformed_refs": report.skipped,
-            }))
+            })))
         }
         "read" => {
             let pkg = if let Some(ref ref_name) = a.ref_name {
@@ -8272,11 +8303,16 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                             "size_bytes": f.bytes.len(),
                         });
                         if include_blobs {
-                            const BLOB_PREVIEW_CAP: usize = 32 * 1024;
-                            let truncated = f.bytes.len() > BLOB_PREVIEW_CAP;
-                            let slice = &f.bytes[..f.bytes.len().min(BLOB_PREVIEW_CAP)];
-                            entry["content"] = json!(String::from_utf8_lossy(slice));
-                            entry["truncated"] = json!(truncated);
+                            if is_omitted_proposal_blob(&f.path) {
+                                entry["omitted"] = json!(true);
+                                entry["omitted_reason"] = json!("sensitive_file");
+                            } else {
+                                const BLOB_PREVIEW_CAP: usize = 32 * 1024;
+                                let truncated = f.bytes.len() > BLOB_PREVIEW_CAP;
+                                let slice = &f.bytes[..f.bytes.len().min(BLOB_PREVIEW_CAP)];
+                                entry["content"] = json!(String::from_utf8_lossy(slice));
+                                entry["truncated"] = json!(truncated);
+                            }
                         }
                         entry
                     })
@@ -8286,12 +8322,12 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     "files": files,
                 })
             });
-            Ok(json!({
+            Ok(redact_mcp_egress(json!({
                 "ok": true,
                 "action": "read",
                 "repo_path": a.repo_path,
                 "proposal": proposal_json,
-            }))
+            })))
         }
         "decide" => {
             let candidate = a

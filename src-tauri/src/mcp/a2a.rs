@@ -2862,7 +2862,7 @@ pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, Stri
         ack,
         limit,
     )?;
-    Ok(json!({
+    Ok(super::redact_mcp_egress(json!({
         "ok": true,
         "repo_path": a.repo_path,
         "for_peer": a.for_peer,
@@ -2876,7 +2876,7 @@ pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, Stri
         "pinned_below_dropped_before_seq": res.pinned_below_dropped_before_seq,
         "has_more": res.has_more,
         "messages": res.messages,
-    }))
+    })))
 }
 
 pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String> {
@@ -2901,7 +2901,7 @@ pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String
         false,
         limit,
     )?;
-    Ok(json!({
+    Ok(super::redact_mcp_egress(json!({
         "ok": true,
         "repo_path": a.repo_path,
         "for_peer": a.for_peer,
@@ -2915,7 +2915,7 @@ pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String
         "pinned_below_dropped_before_seq": res.pinned_below_dropped_before_seq,
         "has_more": res.has_more,
         "messages": res.messages,
-    }))
+    })))
 }
 
 /// Most messages one `waylode_agent_status` call reports.
