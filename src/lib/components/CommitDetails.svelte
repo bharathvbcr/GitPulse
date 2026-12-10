@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { invoke } from "../ipc/invoke";
+  import { invoke, ipcErrorKind } from "../ipc/invoke";
   import { onDestroy, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore, normalizeDiffPayload } from "../stores/graphStore";
@@ -40,7 +40,7 @@
   import { formatPathParts } from "../files/formatPath";
   import { formatDate, shortHash, signatureLabel } from "../format";
   import { summarizeCommitFiles } from "../diff/commitFilesNotice";
-  import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
+  import { describeError, describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { filterStore } from "../stores/filterStore";
@@ -254,6 +254,7 @@
   let explanationFor = $state<string | null>(null);
   let isExplaining = $state(false);
   let explainFailure = $state<FailureCopy | null>(null);
+  let explainSecretBlocked = $state<string | null>(null);
 
   let aiReady = $derived($aiReadiness.ready);
   let aiTarget = $derived(describeAiTarget($aiReadiness));
@@ -302,6 +303,7 @@
     explainGuard = guard;
     isExplaining = true;
     explainFailure = null;
+    explainSecretBlocked = null;
     explanation = null;
     try {
       const result = await harnessStore.explainCommit(path, id);
@@ -312,7 +314,11 @@
     } catch (err: unknown) {
       if (!guard.isLive()) return;
       if (currentCommitId !== id || $repoStore.currentPath !== path) return;
-      explainFailure = describeFailure({ verb: "explain", object: "this commit" }, err);
+      if (ipcErrorKind(err) === "secret_scan_blocked") {
+        explainSecretBlocked = describeError(err, "ai");
+      } else {
+        explainFailure = describeFailure({ verb: "explain", object: "this commit" }, err);
+      }
     } finally {
       if (guard.isLive()) isExplaining = false;
     }
@@ -332,6 +338,7 @@
       // The error belongs to the commit it failed on; left set it reads as
       // "this commit failed" under every commit clicked afterwards.
       explainFailure = null;
+      explainSecretBlocked = null;
     });
   });
 
@@ -585,7 +592,16 @@
             {/if}
           </button>
 
-          {#if explainFailure}
+          {#if explainSecretBlocked}
+            <div
+              class="gp-notice mt-1.5 whitespace-pre-wrap font-mono text-micro leading-relaxed"
+              data-tone="danger"
+              data-testid="explain-secret-scan-blocked"
+              role="alert"
+            >
+              {explainSecretBlocked}
+            </div>
+          {:else if explainFailure}
             <div class="mt-1.5 text-meta text-danger">{failureLine(explainFailure)}</div>
           {/if}
 

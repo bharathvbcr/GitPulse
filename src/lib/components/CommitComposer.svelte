@@ -20,7 +20,7 @@
   import IdentityPrompt from "./IdentityPrompt.svelte";
   import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
   import MarkdownBody from "./MarkdownBody.svelte";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { describeError, describeFailure } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { previewStore, previewSummary } from "../codeintel/previewStore";
@@ -69,6 +69,7 @@
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
   let aiError = $state<string | null>(null);
+  let aiSecretBlocked = $state(false);
   let messageEl = $state<HTMLTextAreaElement | null>(null);
   /** Per instance: a sidebar can keep more than one composer mounted, and ids must not collide. */
   const instanceId = $props.id();
@@ -171,6 +172,7 @@
       isGenerating = false;
       generation = null;
       aiError = null;
+      aiSecretBlocked = false;
       commitError = null;
       isCommitting = false;
       lastVerdict = null;
@@ -191,6 +193,7 @@
     const epoch = tabScope.epoch;
     isGenerating = true;
     aiError = null;
+    aiSecretBlocked = false;
     generation = null;
     try {
       const result = await harnessStore.generateCommitMessage(path);
@@ -202,8 +205,14 @@
       commitDraft.set(result.text);
     } catch (err: unknown) {
       if (!tabScope.isCurrent(epoch)) return;
-      const failure = describeFailure({ verb: "write", object: "a commit message" }, err);
-      aiError = failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
+      if (ipcErrorKind(err) === "secret_scan_blocked") {
+        aiSecretBlocked = true;
+        aiError = describeError(err, "ai");
+      } else {
+        aiSecretBlocked = false;
+        const failure = describeFailure({ verb: "write", object: "a commit message" }, err);
+        aiError = failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
+      }
     } finally {
       if (tabScope.isCurrent(epoch)) isGenerating = false;
     }
@@ -473,8 +482,15 @@
   {/if}
 
   {#if aiError}
-    <div role="alert" class="text-micro text-danger flex items-start gap-1">
-      <AlertTriangle size={11} class="mt-px shrink-0" />
+    <div role="alert"
+      data-testid={aiSecretBlocked ? "ai-secret-scan-blocked" : undefined}
+      class="text-micro text-danger flex items-start gap-1 {aiSecretBlocked ? 'whitespace-pre-wrap font-mono leading-relaxed' : ''}"
+    >
+      {#if aiSecretBlocked}
+        <ShieldAlert size={11} class="mt-px shrink-0" />
+      {:else}
+        <AlertTriangle size={11} class="mt-px shrink-0" />
+      {/if}
       <span>{aiError}</span>
     </div>
   {/if}

@@ -180,6 +180,14 @@ export interface OpenRepoTab {
   fetchedAt?: number | null;
 }
 
+/** One line in `DiffPayload.text` flagged by `dc_redact::find_secret`. */
+export interface SecretFinding {
+  /** 0-based line index into `DiffPayload.text` (split on `\n`). */
+  line_index: number;
+  /** The `dc_redact` rule name that matched (never the secret value). */
+  rule: string;
+}
+
 /**
  * Wire shape of every diff-returning command.
  *
@@ -195,6 +203,13 @@ export interface DiffPayload {
    * read in one go" for every cut, which is one of two possible causes.
    */
   truncation_reason: string | null;
+  /**
+   * Lines in `text` that matched `dc_redact::find_secret`, capped at
+   * `MAX_REPORTED_HITS` (200). `text` stays unmodified so hunk staging works.
+   */
+  secret_findings?: SecretFinding[];
+  /** Total matched secret lines in `text` (may exceed `secret_findings.length`). */
+  secret_findings_total?: number;
 }
 
 export interface RepoSession {
@@ -239,6 +254,10 @@ export interface RepoSession {
   selectedDiffTruncated: boolean;
   /** Why it is a prefix, when it is; null when whole. See `DiffPayload`. */
   selectedDiffTruncationReason: string | null;
+  /** Lines in `selectedDiff` flagged by `dc_redact::find_secret` (capped at 200). */
+  selectedDiffSecretFindings: readonly SecretFinding[];
+  /** Total matched secret lines in `selectedDiff`. */
+  selectedDiffSecretFindingsTotal: number;
   /**
    * True while a newly selected diff is still being fetched.
    *
@@ -391,6 +410,10 @@ export interface RepoState {
   selectedDiffTruncated: boolean;
   /** Why it is a prefix, when it is; null when whole. See `DiffPayload`. */
   selectedDiffTruncationReason: string | null;
+  /** Lines in `selectedDiff` flagged by `dc_redact::find_secret` (capped at 200). */
+  selectedDiffSecretFindings: readonly SecretFinding[];
+  /** Total matched secret lines in `selectedDiff`. */
+  selectedDiffSecretFindingsTotal: number;
   /**
    * True while a newly selected diff is still being fetched.
    *

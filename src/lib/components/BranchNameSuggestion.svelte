@@ -13,7 +13,8 @@
   import { GitBranch } from "@lucide/svelte";
   import { harnessStore, aiReadiness } from "../stores/harnessStore";
   import { repoStore, type MutationTarget } from "../stores/repoStore";
-  import { describeFailure } from "../ui/copy/describeFailure";
+  import { ipcErrorKind } from "../ipc/invoke";
+  import { describeError, describeFailure } from "../ui/copy/describeFailure";
 
   let { onUse }: { onUse?: (name: string) => void } = $props();
 
@@ -23,6 +24,7 @@
   let branchWarnings = $state<string[]>([]);
   let isSuggesting = $state(false);
   let branchError = $state<string | null>(null);
+  let branchSecretBlocked = $state(false);
 
   let ready = $derived($aiReadiness.ready);
 
@@ -37,6 +39,7 @@
     if (!path) return;
     isSuggesting = true;
     branchError = null;
+    branchSecretBlocked = false;
     branchSuggestion = "";
     branchTarget = repoStore.captureTarget();
     branchWarnings = [];
@@ -45,7 +48,13 @@
       branchSuggestion = result.text;
       branchWarnings = result.warnings;
     } catch (err: unknown) {
-      branchError = failure("suggest", "a branch name", err);
+      if (ipcErrorKind(err) === "secret_scan_blocked") {
+        branchSecretBlocked = true;
+        branchError = describeError(err, "ai");
+      } else {
+        branchSecretBlocked = false;
+        branchError = failure("suggest", "a branch name", err);
+      }
     } finally {
       isSuggesting = false;
     }
@@ -104,7 +113,12 @@
       {/if}
     </div>
     {#if branchError}
-      <div class="gp-notice" data-tone="danger" role="alert">{branchError}</div>
+      <div
+        class="gp-notice {branchSecretBlocked ? 'whitespace-pre-wrap font-mono leading-relaxed' : ''}"
+        data-tone="danger"
+        data-testid={branchSecretBlocked ? "branch-secret-scan-blocked" : undefined}
+        role="alert"
+      >{branchError}</div>
     {/if}
     {#each branchWarnings as warning}
       <div class="gp-notice" data-tone="warn" role="status">{warning}</div>

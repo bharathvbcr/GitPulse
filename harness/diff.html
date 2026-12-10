@@ -650,6 +650,34 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  const before=calls.length;
  preview.querySelector('input[aria-label="Ignore whitespace-only changes"]').click();await until(()=>calls.length>before,"whitespace refetch");
  check("ticking it reads the diff again ignoring whitespace",()=>calls.at(-1).ignoreWhitespace===true);
+ preview.querySelector('input[aria-label="Ignore whitespace-only changes"]').click();await until(()=>calls.at(-1).ignoreWhitespace===false,"whitespace off");
+ // --- secret findings banner & inline gutter badges -------------------------
+ const secretPatch=[
+  "diff --git a/src/app.ts b/src/app.ts","--- a/src/app.ts","+++ b/src/app.ts",
+  "@@ -1,4 +1,5 @@",
+  " export function connect() {",
+  "-  const token = process.env.API_TOKEN;",
+  "+  const token = \"<redacted-example-token>\";",
+  "+  return fetch(\"https://api.example.com\", { headers: { Authorization: token } });",
+  " }",
+  ""
+ ].join("\n");
+ await open({
+  text:secretPatch,
+  truncated:false,
+  secret_findings:[{line_index:6,rule:"openai_key"}],
+  secret_findings_total:1,
+ });
+ check("a diff with secret_findings renders the top leak-warning banner and inline gutter badge",()=>{
+  const banner=preview.querySelector('[data-testid="diff-secret-warning-banner"]');
+  const badges=preview.querySelectorAll('[data-testid="diff-secret-badge"]');
+  return Boolean(banner)&&banner.textContent.includes("openai_key")&&badges.length===1&&badges[0].textContent.includes("openai_key");
+ });
+ check("secret findings never lock out hunk or line staging controls",()=>{
+  const stageHunk=[...preview.querySelectorAll("button")].find(b=>b.textContent.trim()==="Stage hunk");
+  const selectLine=preview.querySelector('button[aria-label="Select line for patch staging"]');
+  return Boolean(stageHunk)&&!stageHunk.disabled&&Boolean(selectLine)&&!selectLine.disabled;
+ });
  check("No unexpected commands",()=>unexpected.length===0);
  check("No runtime errors",()=>crashes.length===0);
 }catch(error){stopped(error);}
