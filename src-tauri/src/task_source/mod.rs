@@ -178,6 +178,29 @@ pub struct ExternalSourcesConfigFile {
     pub trello: Option<trello::TrelloSourceConfig>,
 }
 
+pub(crate) trait ExternalSourceConfig {
+    fn enabled(&self) -> bool;
+    fn configured(&self) -> bool;
+    fn consent_at(&self) -> Option<i64>;
+    fn account_id(&self) -> &str;
+    fn validate_config(&self) -> Result<(), TaskSourceError>;
+
+    fn is_ready(&self) -> bool {
+        self.enabled()
+            && self.configured()
+            && self.consent_at().is_some()
+            && self.validate_config().is_ok()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExternalSourceMeta {
+    pub kind: TaskSourceKind,
+    pub provider_label: &'static str,
+    pub item_noun: &'static str,
+    pub missing_config_message: &'static str,
+}
+
 pub(crate) fn load_external_sources_config(
     config_dir: Option<&Path>,
 ) -> Result<Option<ExternalSourcesConfigFile>, TaskSourceError> {
@@ -211,6 +234,134 @@ pub(crate) fn load_external_sources_config(
         TaskSourceError::InvalidConfig(format!("{} is invalid JSON: {err}", path.display()))
     })?;
     Ok(Some(parsed))
+}
+
+pub(crate) fn resolve_external_config<C, E>(
+    in_memory: Option<&C>,
+    config_dir: Option<&Path>,
+    extract: E,
+    meta: ExternalSourceMeta,
+) -> Result<C, TaskSourceError>
+where
+    C: Clone,
+    E: FnOnce(ExternalSourcesConfigFile) -> Option<C>,
+{
+    if let Some(cfg) = in_memory {
+        return Ok(cfg.clone());
+    }
+    let file = load_external_sources_config(config_dir)?;
+    file.and_then(extract)
+        .ok_or_else(|| TaskSourceError::NeedsSetup(meta.missing_config_message.into()))
+}
+
+pub(crate) fn external_source_availability<C, E>(
+    in_memory: Option<&C>,
+    config_dir: Option<&Path>,
+    extract: E,
+    meta: ExternalSourceMeta,
+) -> SourceAvailability
+where
+    C: ExternalSourceConfig + Clone,
+    E: FnOnce(ExternalSourcesConfigFile) -> Option<C>,
+{
+    match resolve_external_config(in_memory, config_dir, extract, meta) {
+        Ok(cfg) if !cfg.enabled() => SourceAvailability::Disabled {
+            reason: format!("{} source is disabled in Settings.", meta.provider_label),
+        },
+        Ok(cfg) if !cfg.configured() || cfg.consent_at().is_none() => {
+            SourceAvailability::NeedsSetup {
+                reason: format!(
+                    "{} setup and user consent required before fetching {}.",
+                    meta.provider_label, meta.item_noun
+                ),
+            }
+        }
+        Ok(cfg) => match cfg.validate_config() {
+            Ok(()) => SourceAvailability::Ready,
+            Err(err) => SourceAvailability::NeedsSetup {
+                reason: err.to_string(),
+            },
+        },
+        Err(TaskSourceError::NeedsSetup(reason)) => SourceAvailability::NeedsSetup { reason },
+        Err(err) => SourceAvailability::NeedsSetup {
+            reason: err.to_string(),
+        },
+    }
+}
+
+pub(crate) fn external_source_fetch_tasks<C, R, E, F, N>(
+    in_memory: Option<&C>,
+    config_dir: Option<&Path>,
+    extract: E,
+    meta: ExternalSourceMeta,
+    filter: &TaskFilter,
+    fetch: Option<F>,
+    normalize: N,
+) -> Result<SourceSyncReport, TaskSourceError>
+where
+    C: ExternalSourceConfig + Clone,
+    E: FnOnce(ExternalSourcesConfigFile) -> Option<C>,
+    F: FnOnce(&C, &TaskFilter) -> Result<Vec<R>, TaskSourceError>,
+    N: Fn(&C, &R) -> Result<NormalizedExternalTask, TaskSourceError>,
+{
+    let cfg = resolve_external_config(in_memory, config_dir, extract, meta)?;
+    if !cfg.enabled() {
+        return Err(TaskSourceError::Disabled(format!(
+            "{} adapter is disabled.",
+            meta.provider_label
+        )));
+    }
+    if !cfg.configured() || cfg.consent_at().is_none() {
+        return Err(TaskSourceError::NeedsSetup(format!(
+            "{} adapter requires configuration and explicit consent.",
+            meta.provider_label
+        )));
+    }
+    cfg.validate_config()?;
+
+    let fetch = fetch.ok_or_else(|| {
+        TaskSourceError::NeedsSetup(format!(
+            "{} credentials/transport not configured yet (BYOK token required).",
+            meta.provider_label
+        ))
+    })?;
+    let raw_items = fetch(&cfg, filter)?;
+    let mut max_updated = filter
+        .since_cursor
+        .as_ref()
+        .map(|c| c.cursor.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut tasks = Vec::with_capacity(raw_items.len());
+    for raw in &raw_items {
+        let task = normalize(&cfg, raw)?;
+        if !task.updated_at.is_empty()
+            && max_updated
+                .as_deref()
+                .is_none_or(|prev| task.updated_at.as_str() > prev)
+        {
+            max_updated = Some(task.updated_at.clone());
+        }
+        tasks.push(task);
+    }
+
+    let account_id = cfg.account_id().to_string();
+    let next_cursor = max_updated.map(|cursor| SourceCursor {
+        source_kind: meta.kind.as_str().to_string(),
+        account_id: account_id.clone(),
+        cursor,
+        updated_at: unix_now_secs(),
+    });
+
+    Ok(SourceSyncReport {
+        source_kind: meta.kind,
+        account_id,
+        fetched: tasks.len(),
+        imported: 0,
+        skipped_existing: 0,
+        next_cursor,
+        tasks,
+    })
 }
 
 pub fn has_configured_external_source(config_dir: Option<&Path>) -> bool {
@@ -475,5 +626,437 @@ mod tests {
         )
         .unwrap();
         assert!(has_configured_external_source(Some(dir.path())));
+    }
+
+    mod lifecycle_tests {
+        use super::*;
+        use crate::github::forge::trackers::{TrackerIssue, TrackerKind};
+        use crate::task_source::jira::{
+            JiraAdapter, JiraSourceConfig, JiraTransport, RawJiraIssue,
+        };
+        use crate::task_source::linear::{LinearAdapter, LinearSourceConfig, LinearTransport};
+        use crate::task_source::trello::{
+            RawTrelloCard, TrelloAdapter, TrelloSourceConfig, TrelloTransport,
+        };
+
+        struct StubJiraTransport(Vec<RawJiraIssue>);
+        impl JiraTransport for StubJiraTransport {
+            fn search_issues(
+                &self,
+                _config: &JiraSourceConfig,
+                _filter: &TaskFilter,
+            ) -> Result<Vec<RawJiraIssue>, TaskSourceError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        struct StubLinearTransport(Vec<TrackerIssue>);
+        impl LinearTransport for StubLinearTransport {
+            fn list_issues(
+                &self,
+                _config: &LinearSourceConfig,
+                _filter: &TaskFilter,
+            ) -> Result<Vec<TrackerIssue>, TaskSourceError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        struct StubTrelloTransport(Vec<RawTrelloCard>);
+        impl TrelloTransport for StubTrelloTransport {
+            fn list_board_cards(
+                &self,
+                _config: &TrelloSourceConfig,
+                _filter: &TaskFilter,
+            ) -> Result<Vec<RawTrelloCard>, TaskSourceError> {
+                Ok(self.0.clone())
+            }
+        }
+
+        fn jira_cfg() -> JiraSourceConfig {
+            JiraSourceConfig {
+                base_url: "https://acme.atlassian.net".into(),
+                project_key: "GP".into(),
+                email: Some("dev@example.com".into()),
+                account_id: "jira-acct".into(),
+                enabled: true,
+                configured: true,
+                consent_at: Some(1_700_000_000),
+            }
+        }
+
+        fn linear_cfg() -> LinearSourceConfig {
+            LinearSourceConfig {
+                team_key: Some("ENG".into()),
+                account_id: "linear-acct".into(),
+                enabled: true,
+                configured: true,
+                consent_at: Some(1_700_000_000),
+            }
+        }
+
+        fn trello_cfg() -> TrelloSourceConfig {
+            TrelloSourceConfig {
+                api_base_url: None,
+                board_id: "board_123".into(),
+                list_filter: None,
+                account_id: "trello-acct".into(),
+                enabled: true,
+                configured: true,
+                consent_at: Some(1_700_000_000),
+            }
+        }
+
+        #[test]
+        fn missing_config_reports_exact_provider_messages() {
+            let jira = JiraAdapter::new(None, None);
+            assert_eq!(
+                jira.availability(None),
+                SourceAvailability::NeedsSetup {
+                    reason: "Jira is not configured yet. Add base_url, project_key, and consent in Settings.".into(),
+                }
+            );
+            assert_eq!(
+                jira.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::NeedsSetup(
+                    "Jira is not configured yet. Add base_url, project_key, and consent in Settings.".into()
+                ))
+            );
+
+            let linear = LinearAdapter::new(None, None);
+            assert_eq!(
+                linear.availability(None),
+                SourceAvailability::NeedsSetup {
+                    reason: "Linear is not configured yet. Add account_id and consent in Settings."
+                        .into(),
+                }
+            );
+            assert_eq!(
+                linear.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::NeedsSetup(
+                    "Linear is not configured yet. Add account_id and consent in Settings.".into()
+                ))
+            );
+
+            let trello = TrelloAdapter::new(None, None);
+            assert_eq!(
+                trello.availability(None),
+                SourceAvailability::NeedsSetup {
+                    reason: "Trello is not configured yet. Add board_id and consent in Settings."
+                        .into(),
+                }
+            );
+            assert_eq!(
+                trello.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::NeedsSetup(
+                    "Trello is not configured yet. Add board_id and consent in Settings.".into()
+                ))
+            );
+        }
+
+        #[test]
+        fn disabled_state_reports_exact_provider_messages() {
+            let mut j = jira_cfg();
+            j.enabled = false;
+            assert!(!j.is_ready_to_connect());
+            let jira = JiraAdapter::new(Some(j), None);
+            assert_eq!(
+                jira.availability(None),
+                SourceAvailability::Disabled {
+                    reason: "Jira source is disabled in Settings.".into(),
+                }
+            );
+            assert_eq!(
+                jira.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::Disabled(
+                    "Jira adapter is disabled.".into()
+                ))
+            );
+
+            let mut l = linear_cfg();
+            l.enabled = false;
+            assert!(!l.is_ready_to_connect());
+            let linear = LinearAdapter::new(Some(l), None);
+            assert_eq!(
+                linear.availability(None),
+                SourceAvailability::Disabled {
+                    reason: "Linear source is disabled in Settings.".into(),
+                }
+            );
+            assert_eq!(
+                linear.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::Disabled(
+                    "Linear adapter is disabled.".into()
+                ))
+            );
+
+            let mut t = trello_cfg();
+            t.enabled = false;
+            assert!(!t.is_ready_to_connect());
+            let trello = TrelloAdapter::new(Some(t), None);
+            assert_eq!(
+                trello.availability(None),
+                SourceAvailability::Disabled {
+                    reason: "Trello source is disabled in Settings.".into(),
+                }
+            );
+            assert_eq!(
+                trello.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::Disabled(
+                    "Trello adapter is disabled.".into()
+                ))
+            );
+        }
+
+        #[test]
+        fn missing_consent_or_unconfigured_preserves_provider_wording() {
+            for (configured, consent_at) in [(false, Some(1_700_000_000)), (true, None)] {
+                let mut j = jira_cfg();
+                j.configured = configured;
+                j.consent_at = consent_at;
+                assert!(!j.is_ready_to_connect());
+                let jira = JiraAdapter::new(Some(j), None);
+                assert_eq!(
+                    jira.availability(None),
+                    SourceAvailability::NeedsSetup {
+                        reason: "Jira setup and user consent required before fetching issues."
+                            .into(),
+                    }
+                );
+                assert_eq!(
+                    jira.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                    Err(TaskSourceError::NeedsSetup(
+                        "Jira adapter requires configuration and explicit consent.".into()
+                    ))
+                );
+
+                let mut l = linear_cfg();
+                l.configured = configured;
+                l.consent_at = consent_at;
+                assert!(!l.is_ready_to_connect());
+                let linear = LinearAdapter::new(Some(l), None);
+                assert_eq!(
+                    linear.availability(None),
+                    SourceAvailability::NeedsSetup {
+                        reason: "Linear setup and user consent required before fetching issues."
+                            .into(),
+                    }
+                );
+                assert_eq!(
+                    linear.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                    Err(TaskSourceError::NeedsSetup(
+                        "Linear adapter requires configuration and explicit consent.".into()
+                    ))
+                );
+
+                let mut t = trello_cfg();
+                t.configured = configured;
+                t.consent_at = consent_at;
+                assert!(!t.is_ready_to_connect());
+                let trello = TrelloAdapter::new(Some(t), None);
+                assert_eq!(
+                    trello.availability(None),
+                    SourceAvailability::NeedsSetup {
+                        reason: "Trello setup and user consent required before fetching cards."
+                            .into(),
+                    }
+                );
+                assert_eq!(
+                    trello.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                    Err(TaskSourceError::NeedsSetup(
+                        "Trello adapter requires configuration and explicit consent.".into()
+                    ))
+                );
+            }
+        }
+
+        #[test]
+        fn invalid_config_fails_before_transport_check() {
+            let mut j = jira_cfg();
+            j.project_key = "bad key!".into();
+            assert!(!j.is_ready_to_connect());
+            let jira = JiraAdapter::new(Some(j), None);
+            assert!(matches!(
+                jira.availability(None),
+                SourceAvailability::NeedsSetup { ref reason }
+                    if reason.contains("Jira project_key")
+            ));
+            assert!(matches!(
+                jira.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::InvalidConfig(_))
+            ));
+
+            let mut l = linear_cfg();
+            l.account_id = "   ".into();
+            assert!(!l.is_ready_to_connect());
+            let linear = LinearAdapter::new(Some(l), None);
+            assert!(matches!(
+                linear.availability(None),
+                SourceAvailability::NeedsSetup { ref reason }
+                    if reason.contains("Linear account_id")
+            ));
+            assert!(matches!(
+                linear.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::InvalidConfig(_))
+            ));
+
+            let mut t = trello_cfg();
+            t.board_id = "".into();
+            assert!(!t.is_ready_to_connect());
+            let trello = TrelloAdapter::new(Some(t), None);
+            assert!(matches!(
+                trello.availability(None),
+                SourceAvailability::NeedsSetup { ref reason }
+                    if reason.contains("Trello board_id")
+            ));
+            assert!(matches!(
+                trello.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::InvalidConfig(_))
+            ));
+        }
+
+        #[test]
+        fn missing_transport_reports_exact_byok_message() {
+            let jira = JiraAdapter::new(Some(jira_cfg()), None);
+            assert_eq!(
+                jira.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::NeedsSetup(
+                    "Jira credentials/transport not configured yet (BYOK token required).".into()
+                ))
+            );
+
+            let linear = LinearAdapter::new(Some(linear_cfg()), None);
+            assert_eq!(
+                linear.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::NeedsSetup(
+                    "Linear credentials/transport not configured yet (BYOK token required).".into()
+                ))
+            );
+
+            let trello = TrelloAdapter::new(Some(trello_cfg()), None);
+            assert_eq!(
+                trello.fetch_tasks("/tmp/repo", &TaskFilter::default(), None),
+                Err(TaskSourceError::NeedsSetup(
+                    "Trello credentials/transport not configured yet (BYOK token required).".into()
+                ))
+            );
+        }
+
+        #[test]
+        fn since_cursor_advances_monotonically_across_all_adapters() {
+            let prior_cursor = SourceCursor {
+                source_kind: "jira".into(),
+                account_id: "jira-acct".into(),
+                cursor: "2026-11-10T00:00:00Z".into(),
+                updated_at: 1_700_000_000,
+            };
+            let filter_with_cursor = TaskFilter {
+                since_cursor: Some(prior_cursor.clone()),
+                ..Default::default()
+            };
+
+            // Jira: newer item advances cursor; older item does not regress it.
+            let jira_transport = StubJiraTransport(vec![
+                RawJiraIssue {
+                    key: "GP-1".into(),
+                    summary: "Older".into(),
+                    description_excerpt: String::new(),
+                    status: "Open".into(),
+                    labels: vec![],
+                    assignee: None,
+                    browse_url: None,
+                    updated_at: "2026-11-05T00:00:00Z".into(),
+                },
+                RawJiraIssue {
+                    key: "GP-2".into(),
+                    summary: "Newer".into(),
+                    description_excerpt: String::new(),
+                    status: "Open".into(),
+                    labels: vec![],
+                    assignee: None,
+                    browse_url: None,
+                    updated_at: "2026-11-15T12:00:00Z".into(),
+                },
+            ]);
+            let jira = JiraAdapter::new(Some(jira_cfg()), Some(&jira_transport));
+            let jira_report = jira
+                .fetch_tasks("/tmp/repo", &filter_with_cursor, None)
+                .unwrap();
+            let jira_cursor = jira_report.next_cursor.unwrap();
+            assert_eq!(jira_cursor.source_kind, "jira");
+            assert_eq!(jira_cursor.account_id, "jira-acct");
+            assert_eq!(jira_cursor.cursor, "2026-11-15T12:00:00Z");
+
+            // Linear: older item preserves since_cursor without regression.
+            let linear_transport = StubLinearTransport(vec![TrackerIssue {
+                tracker: TrackerKind::Linear,
+                external_id: "lin-1".into(),
+                key: "ENG-1".into(),
+                title: "Older linear issue".into(),
+                description: String::new(),
+                status_raw: "Todo".into(),
+                priority_raw: String::new(),
+                labels: vec![],
+                assignee: None,
+                url: "https://linear.app/acme/issue/ENG-1".into(),
+                updated_at: "2026-11-01T00:00:00Z".into(),
+            }]);
+            let linear = LinearAdapter::new(Some(linear_cfg()), Some(&linear_transport));
+            let linear_report = linear
+                .fetch_tasks("/tmp/repo", &filter_with_cursor, None)
+                .unwrap();
+            let linear_cursor = linear_report.next_cursor.unwrap();
+            assert_eq!(linear_cursor.source_kind, "linear");
+            assert_eq!(linear_cursor.account_id, "linear-acct");
+            assert_eq!(linear_cursor.cursor, "2026-11-10T00:00:00Z");
+
+            // Trello: empty result preserves trimmed since_cursor, and whitespace-only cursor yields None.
+            let trello_transport = StubTrelloTransport(vec![]);
+            let trello = TrelloAdapter::new(Some(trello_cfg()), Some(&trello_transport));
+            let trello_report = trello
+                .fetch_tasks("/tmp/repo", &filter_with_cursor, None)
+                .unwrap();
+            let trello_cursor = trello_report.next_cursor.unwrap();
+            assert_eq!(trello_cursor.source_kind, "trello");
+            assert_eq!(trello_cursor.account_id, "trello-acct");
+            assert_eq!(trello_cursor.cursor, "2026-11-10T00:00:00Z");
+
+            let blank_cursor_filter = TaskFilter {
+                since_cursor: Some(SourceCursor {
+                    source_kind: "trello".into(),
+                    account_id: "trello-acct".into(),
+                    cursor: "   ".into(),
+                    updated_at: 0,
+                }),
+                ..Default::default()
+            };
+            let blank_report = trello
+                .fetch_tasks("/tmp/repo", &blank_cursor_filter, None)
+                .unwrap();
+            assert!(blank_report.next_cursor.is_none());
+        }
+
+        #[test]
+        fn in_memory_config_takes_precedence_over_disk_config() {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join(EXTERNAL_SOURCES_CONFIG_FILE),
+                "{invalid json",
+            )
+            .unwrap();
+
+            // Disk-backed adapter surfaces InvalidConfig from corrupt file.
+            let disk_jira = JiraAdapter::new(None, None);
+            assert!(matches!(
+                disk_jira.fetch_tasks("/tmp/repo", &TaskFilter::default(), Some(dir.path())),
+                Err(TaskSourceError::InvalidConfig(_))
+            ));
+
+            // In-memory adapter skips disk read and stays Ready.
+            let mem_jira = JiraAdapter::new(Some(jira_cfg()), None);
+            assert_eq!(
+                mem_jira.availability(Some(dir.path())),
+                SourceAvailability::Ready
+            );
+        }
     }
 }
