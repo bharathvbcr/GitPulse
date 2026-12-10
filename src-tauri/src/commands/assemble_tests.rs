@@ -356,7 +356,7 @@ fn ledger_commands_refuse_a_missing_repo_without_creating_it() {
         None,
     ));
     let catch_up_result =
-        tauri::async_runtime::block_on(cmd_catch_up(missing.to_string_lossy().into_owned()));
+        tauri::async_runtime::block_on(cmd_catch_up(missing.to_string_lossy().into_owned(), None));
     let snapshot_result = tauri::async_runtime::block_on(cmd_record_pulse_snapshot(
         missing.to_string_lossy().into_owned(),
         crate::ledger::PulseSnapshotInput {

@@ -9,6 +9,7 @@
     type McpInspectorSnapshot,
     type TranscriptFtsHit,
   } from "../../insights/searchInspector";
+  import { harnessStore } from "../../stores/harnessStore";
   import { currentRepoPath } from "../../stores/repoStore";
   import { formatError } from "../../ui/formatError";
 
@@ -20,6 +21,7 @@
   // FTS5 search state
   let query = $state("");
   let ftsLoading = $state(false);
+  let ftsRefreshing = $state(false);
   let ftsError = $state<string | null>(null);
   let hits = $state<TranscriptFtsHit[]>([]);
   let hasSearched = $state(false);
@@ -52,6 +54,24 @@
       ftsError = formatError(err);
     } finally {
       ftsLoading = false;
+    }
+  }
+
+  async function refreshFtsIndex() {
+    const repo = $currentRepoPath;
+    if (!repo || ftsRefreshing) return;
+    ftsRefreshing = true;
+    ftsError = null;
+    try {
+      await harnessStore.catchUp(repo, { force: true });
+      if (query.trim()) {
+        hits = await searchTranscriptFts(repo, query.trim(), 30);
+        hasSearched = true;
+      }
+    } catch (err) {
+      ftsError = formatError(err);
+    } finally {
+      ftsRefreshing = false;
     }
   }
 
@@ -117,6 +137,18 @@
       >
         <Search size={11} />
         <span>{ftsLoading ? "Searching…" : "Search"}</span>
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={ftsRefreshing || ftsLoading || !$currentRepoPath}
+        onclick={() => void refreshFtsIndex()}
+        title="Run transcript catch-up and refresh provenance search index"
+        data-testid="fts-refresh-btn"
+      >
+        <RefreshCw size={11} class={ftsRefreshing ? "animate-spin" : ""} />
+        <span>{ftsRefreshing ? "Refreshing…" : "Refresh"}</span>
       </button>
     </form>
 

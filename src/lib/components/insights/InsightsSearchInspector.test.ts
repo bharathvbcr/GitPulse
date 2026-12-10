@@ -14,6 +14,8 @@ describe("InsightsSearchInspector", () => {
     expect(body).toContain('data-testid="insights-search-inspector"');
     expect(body).toContain('data-testid="fts-search-input"');
     expect(body).toContain('data-testid="fts-search-btn"');
+    expect(body).toContain('data-testid="fts-refresh-btn"');
+    expect(source).toContain("harnessStore.catchUp(repo, { force: true })");
   });
 
   it("renders Live MCP Call Inspector controls when opened on mcp tab", () => {
