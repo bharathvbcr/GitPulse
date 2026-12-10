@@ -59,6 +59,12 @@ struct State {
     /// accepted, never counted against the new window, and one that never
     /// comes costs nothing. Bounded by the window, like `uncertain`.
     stale: usize,
+    /// Bytes delivered to the current view as an attach snapshot, decoupled
+    /// from the 512 KiB `OUTPUT_WINDOW`. Never blocks `reserve`, and accepted
+    /// when the view acknowledges painted snapshot bytes after attach returns.
+    snapshot_pending: usize,
+    /// Snapshot bytes owed by an abandoned view that may still acknowledge late.
+    snapshot_stale: usize,
 }
 
 impl State {
@@ -184,6 +190,8 @@ impl OutputFlow {
         state.pending = 0;
         state.uncertain = 0;
         state.stale = 0;
+        state.snapshot_pending = 0;
+        state.snapshot_stale = 0;
         self.changed.notify_all();
     }
     /// [`detach`](Self::detach) for a view that is taken over while it is
@@ -195,11 +203,13 @@ impl OutputFlow {
     pub(super) fn abandon(&self) {
         let mut state = self.lock();
         state.stale = (state.stale + state.pending + state.uncertain).min(OUTPUT_WINDOW);
+        state.snapshot_stale = state.snapshot_stale.saturating_add(state.snapshot_pending);
         state.detached = true;
         state.shedding = false;
         state.recover();
         state.pending = 0;
         state.uncertain = 0;
+        state.snapshot_pending = 0;
         self.changed.notify_all();
     }
     /// A view takes the session over. Returns whether it had been detached;
@@ -213,9 +223,28 @@ impl OutputFlow {
             state.recover();
             state.pending = 0;
             state.uncertain = 0;
+            // Preserve `snapshot_pending` recorded during Phase 1 of attach
+            // handover; `detach()` and `abandon()` reset or transfer it.
             self.changed.notify_all();
         }
         was
+    }
+    /// Records attach-snapshot bytes delivered to the attaching view so its
+    /// `cmd_terminal_ack` calls are accepted (both during Phase 1 handover and
+    /// after attach returns) without touching the live 512 KiB `OUTPUT_WINDOW`.
+    pub(super) fn record_snapshot(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut state = self.lock();
+        if !state.stopped {
+            state.snapshot_pending = state.snapshot_pending.saturating_add(bytes);
+        }
+    }
+    /// Clears pending attach-snapshot credit if Phase 1 aborts before attaching.
+    pub(super) fn clear_snapshot(&self) {
+        let mut state = self.lock();
+        state.snapshot_pending = 0;
     }
     pub(super) fn is_detached(&self) -> bool {
         self.lock().detached
@@ -250,17 +279,34 @@ impl OutputFlow {
     }
     pub(super) fn acknowledge(&self, bytes: usize) -> Result<(), String> {
         let mut state = self.lock();
-        if bytes == 0 || bytes > state.pending + state.uncertain + state.stale {
+        let owed = state
+            .pending
+            .saturating_add(state.uncertain)
+            .saturating_add(state.stale)
+            .saturating_add(state.snapshot_pending)
+            .saturating_add(state.snapshot_stale);
+        if bytes == 0 || bytes > owed {
             return Err("Invalid terminal output acknowledgement".into());
         }
-        let from_uncertain = bytes.min(state.uncertain);
+        let mut remaining = bytes;
+        // Snapshot bytes were delivered before live output, so the view
+        // acknowledges them first without touching `pending` or `OUTPUT_WINDOW`.
+        let from_snapshot = remaining.min(state.snapshot_pending);
+        state.snapshot_pending -= from_snapshot;
+        remaining -= from_snapshot;
+        let from_uncertain = remaining.min(state.uncertain);
         state.uncertain -= from_uncertain;
-        // The live window first: an abandoned view that never repays must not
+        remaining -= from_uncertain;
+        // The live window next: an abandoned view that never repays must not
         // keep the new window's credit outstanding. Only what the window
         // cannot account for is the old view's.
-        let from_pending = (bytes - from_uncertain).min(state.pending);
+        let from_pending = remaining.min(state.pending);
         state.pending -= from_pending;
-        state.stale -= bytes - from_uncertain - from_pending;
+        remaining -= from_pending;
+        let from_stale = remaining.min(state.stale);
+        state.stale -= from_stale;
+        remaining -= from_stale;
+        state.snapshot_stale -= remaining;
         // A view that has repaid a whole window while being delivered to
         // normally is keeping up: it is no longer held to `RELAPSE_STALL`.
         if state.lagged && !state.shedding {

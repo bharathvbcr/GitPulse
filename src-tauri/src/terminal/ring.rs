@@ -99,11 +99,6 @@ impl SizeMark {
         self.changed_at
             .store(self.written.load(Ordering::Acquire), Ordering::Release);
     }
-
-    /// No byte printed so far was drawn at a size other than the current one.
-    pub(super) fn all_drawn_at_current_size(&self) -> bool {
-        self.changed_at.load(Ordering::Acquire) == 0
-    }
 }
 
 pub(super) struct Ring {
@@ -195,13 +190,25 @@ impl Ring {
     }
 
     /// Every byte ever appended, kept or not.
-    #[cfg(test)]
     pub(super) fn written(&self) -> u64 {
         self.written
+    }
+
+    /// Bytes currently retained in the ring.
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// The newest `n` bytes retained in the ring (clamped to `self.len()`), oldest first.
+    pub(super) fn tail_bytes(&self, n: usize) -> Vec<u8> {
+        let keep = n.min(self.bytes.len());
+        let skip = self.bytes.len() - keep;
+        self.bytes.iter().skip(skip).copied().collect()
     }
 }
 
 /// What a view is told when output printed while it was away is gone.
+#[cfg(test)]
 pub(super) fn lost_notice(lost: u64) -> String {
     format!(
         "Output while detached was not kept: {} of it came before the last {} KiB shown here.",
@@ -210,6 +217,7 @@ pub(super) fn lost_notice(lost: u64) -> String {
     )
 }
 
+#[cfg(test)]
 fn human_bytes(bytes: u64) -> String {
     match bytes {
         b if b >= 1024 * 1024 => format!("{:.1} MiB", b as f64 / (1024.0 * 1024.0)),

@@ -16,6 +16,8 @@ use crate::wrapper::{Guard, Shadow};
 pub const MIN_COLUMNS: usize = 2;
 /// Fewest rows the engine is ever given.
 pub const MIN_ROWS: usize = 1;
+/// Default bounded scrollback depth (in rows) per session, aligned with Zellij.
+pub const DEFAULT_SCROLLBACK_ROWS: usize = 10_000;
 
 /// Which of the wrapper's corrections are active. All on by default; the
 /// differential test turns them off to compare against the raw engine.
@@ -247,6 +249,19 @@ impl VtCore {
     /// Bytes held inside an open synchronized update are not in the grid yet and so not here.
     pub fn logical_lines(&self) -> Vec<String> {
         crate::extract::logical_lines(&self.term)
+    }
+
+    /// Exports the terminal's current state (primary scrollback, primary viewport,
+    /// active alternate screen, SGR attributes, soft-wrap flags, cursor position,
+    /// window title, and active DEC private modes) as a clean, query-free ANSI
+    /// restoration stream.
+    ///
+    /// Returns an empty vector when no bytes have been fed yet.
+    pub fn snapshot(&self) -> Vec<u8> {
+        if self.fed == 0 {
+            return Vec::new();
+        }
+        crate::snapshot::serialize(&self.term, self.shadow.primary(), self.title().as_deref())
     }
 
     /// The last window title, or `None` before one is set or after a reset.

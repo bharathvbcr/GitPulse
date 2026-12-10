@@ -5,9 +5,9 @@
 //! correction behind a [`Switches`] flag.
 
 use alacritty_terminal::event::EventListener;
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Grid};
 use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
 use alacritty_terminal::vte::ansi::{
@@ -18,25 +18,40 @@ use alacritty_terminal::vte::ansi::{
 
 use crate::core::Switches;
 
-/// The one piece of engine state the wrapper needs and the engine keeps
-/// private: where the scrolling region ends. It decides whether a wrap at the
-/// cursor row scrolls, moves down, or has nowhere to go. Mirrors the engine's
-/// handling of DECSTBM, reset and resize.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Engine state the wrapper needs that `alacritty_terminal::Term` keeps
+/// private: where the scrolling region ends (for wrap continuation flags), and
+/// a snapshot of the primary grid captured when entering alternate screen so
+/// [`crate::snapshot::serialize`] can restore both primary scrollback and the
+/// active alternate screen without mutating `Term`.
+#[derive(Clone)]
 pub(crate) struct Shadow {
     region_end: usize,
+    primary: Option<Grid<Cell>>,
 }
 
 impl Shadow {
     pub(crate) fn new(screen_lines: usize) -> Self {
         Self {
             region_end: screen_lines,
+            primary: None,
         }
     }
 
     /// Region back to the whole screen (reset, or a resize that changed the size).
     pub(crate) fn reset(&mut self, screen_lines: usize) {
         self.region_end = screen_lines;
+    }
+
+    pub(crate) fn primary(&self) -> Option<&Grid<Cell>> {
+        self.primary.as_ref()
+    }
+
+    fn save_primary(&mut self, grid: &Grid<Cell>) {
+        self.primary = Some(grid.clone());
+    }
+
+    fn clear_primary(&mut self) {
+        self.primary = None;
     }
 
     fn set_region(&mut self, top: usize, bottom: Option<usize>, screen_lines: usize) {
@@ -233,18 +248,29 @@ impl<L: EventListener> Handler for Guard<'_, L> {
     }
 
     /// DECCOLM clears the region inside the engine, with no DECSTBM in the stream.
+    /// Entering alternate screen snapshots the primary grid so attach snapshots
+    /// can restore primary scrollback underneath the active TUI.
     fn set_private_mode(&mut self, mode: PrivateMode) {
+        if mode == PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor)
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+        {
+            self.shadow.save_primary(self.term.grid());
+        }
         Handler::set_private_mode(&mut *self.term, mode);
         self.follow_column_mode(mode);
     }
 
     fn unset_private_mode(&mut self, mode: PrivateMode) {
         Handler::unset_private_mode(&mut *self.term, mode);
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.shadow.clear_primary();
+        }
         self.follow_column_mode(mode);
     }
 
     fn reset_state(&mut self) {
         self.shadow.reset(self.term.screen_lines());
+        self.shadow.clear_primary();
         Handler::reset_state(&mut *self.term)
     }
 

@@ -290,26 +290,125 @@ impl Link {
     }
 }
 
+/// Per-session in-flight byte budget for chunked attach snapshots over the host
+/// socket, decoupled from the 512 KiB live `OUTPUT_WINDOW`.
+const SNAPSHOT_WINDOW: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct SnapshotFlowState {
+    in_flight: HashMap<String, usize>,
+    generation: u64,
+}
+
+/// Flow control for `HostFrame::AttachSnapshot` chunks. Bounds how many
+/// snapshot bytes may be in flight to the app per session without touching the
+/// live `OutputFlow` window, and wakes any blocked sender immediately if the
+/// app disconnects.
+#[derive(Default)]
+struct SnapshotFlow {
+    state: Mutex<SnapshotFlowState>,
+    changed: Condvar,
+}
+
+impl SnapshotFlow {
+    fn reserve(&self, session: &str, bytes: usize) -> Result<u64, String> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let start_gen = state.generation;
+        if bytes == 0 {
+            return Ok(start_gen);
+        }
+        let deadline = Instant::now() + WRITE_DEADLINE;
+        loop {
+            if state.generation != start_gen {
+                return Err("the app disconnected during attach snapshot transfer".into());
+            }
+            let used = state.in_flight.get(session).copied().unwrap_or(0);
+            if used == 0 || used.saturating_add(bytes) <= SNAPSHOT_WINDOW {
+                *state.in_flight.entry(session.to_owned()).or_insert(0) += bytes;
+                return Ok(start_gen);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("the app stopped acknowledging attach snapshot chunks".into());
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn ack(&self, session: &str, bytes: usize) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(used) = state.in_flight.get_mut(session) {
+            *used = used.saturating_sub(bytes);
+            if *used == 0 {
+                state.in_flight.remove(session);
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    fn release(&self, session: &str, generation: u64, bytes: usize) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.generation == generation {
+            if let Some(used) = state.in_flight.get_mut(session) {
+                *used = used.saturating_sub(bytes);
+                if *used == 0 {
+                    state.in_flight.remove(session);
+                }
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    fn abort_all(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        state.in_flight.clear();
+        self.changed.notify_all();
+    }
+}
+
 /// Every session's output goes to whichever app is connected. With none, the
 /// engine has detached every session and holds instead of sending, and its
 /// reader answers the program's queries. The app answers them otherwise: its
 /// views, as they did before the host existed, or the app itself for a
 /// request no view there was shown (`HostClient`'s `output`).
-fn link_sink(link: Arc<Link>) -> OutputSink {
-    OutputSink::from_fn(move |session, data| match data {
-        Some(bytes) => link.send(
-            &HostFrame::Output {
-                session: session.to_owned(),
-            },
-            bytes,
-        ),
-        None => link.send(
-            &HostFrame::End {
-                session: session.to_owned(),
-            },
-            &[],
-        ),
-    })
+fn link_sink(link: Arc<Link>, snapshot_flow: Arc<SnapshotFlow>) -> OutputSink {
+    let snap_link = link.clone();
+    OutputSink::from_fns(
+        move |session, data| match data {
+            Some(bytes) => link.send(
+                &HostFrame::Output {
+                    session: session.to_owned(),
+                },
+                bytes,
+            ),
+            None => link.send(
+                &HostFrame::End {
+                    session: session.to_owned(),
+                },
+                &[],
+            ),
+        },
+        move |session, bytes, seq, done| {
+            let gen = snapshot_flow.reserve(session, bytes.len())?;
+            let sent = snap_link.send(
+                &HostFrame::AttachSnapshot {
+                    session: session.to_owned(),
+                    seq,
+                    done,
+                },
+                bytes,
+            );
+            if sent.is_err() {
+                snapshot_flow.release(session, gen, bytes.len());
+            }
+            sent
+        },
+    )
     .relayed_to_views()
 }
 
@@ -375,6 +474,7 @@ impl SessionEvents for HostEvents {
 struct Host {
     engine: Engine,
     link: Arc<Link>,
+    snapshot_flow: Arc<SnapshotFlow>,
     receipts: Arc<Receipts>,
     /// Each session's saved output, or why the store could not be opened: a
     /// host that cannot keep transcripts still holds terminals, and says so
@@ -400,7 +500,7 @@ impl Host {
     }
 
     fn sink(&self) -> OutputSink {
-        link_sink(self.link.clone())
+        link_sink(self.link.clone(), self.snapshot_flow.clone())
     }
 
     fn control(&self, request: Request) -> Result<serde_json::Value, String> {
@@ -552,6 +652,7 @@ impl Host {
             | Request::Write { .. }
             | Request::Resize { .. }
             | Request::Ack { .. }
+            | Request::SnapshotAck { .. }
             | Request::Background { .. }
             | Request::Limit { .. }
             | Request::Stall { .. } => Err("not a control request".into()),
@@ -576,6 +677,10 @@ impl Host {
                     engine::acknowledge_output(&self.engine, &session, bytes)
                         .map(|()| serde_json::Value::Null),
                 );
+            }
+            Request::SnapshotAck { session, bytes } => {
+                self.snapshot_flow.ack(&session, bytes);
+                conn.reply(id, json(()));
             }
             Request::Background { sessions } => {
                 engine::set_background_sessions(&self.engine, &sessions);
@@ -657,6 +762,7 @@ impl Host {
             state.disconnecting = true;
             self.link.changed.notify_all();
         }
+        self.snapshot_flow.abort_all();
         struct Finish<'a>(&'a Host);
         impl Drop for Finish<'_> {
             fn drop(&mut self) {
@@ -923,6 +1029,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     let host = Arc::new(Host {
         engine,
         link: Arc::default(),
+        snapshot_flow: Arc::default(),
         receipts,
         transcripts,
         holds: Mutex::default(),

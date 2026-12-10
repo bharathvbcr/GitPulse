@@ -2187,10 +2187,66 @@ impl Inner {
         }
     }
 
+    fn attach_snapshot(&self, conn: &Connection, session: &str, bytes: &[u8]) {
+        self.orchestration.observe_output_from_host(session, bytes);
+        let target = lock(&self.proxies)
+            .get(session)
+            .map(|p| (p.output.clone(), p.failing.clone()));
+        let delivered = match &target {
+            Some((slot, failing)) => {
+                let sink = slot.current();
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    sink.bytes(session, bytes)
+                })) {
+                    Ok(Ok(())) => {
+                        failing.store(false, Ordering::Release);
+                        true
+                    }
+                    Ok(Err(error)) => {
+                        if !failing.swap(true, Ordering::AcqRel) {
+                            log::warn!(target: "terminal", "terminal snapshot chunk could not be sent to its view, skipping: {error}");
+                        }
+                        false
+                    }
+                    Err(panic) => {
+                        crate::supervisor::note_stopped(
+                            "terminal snapshot delivery panic",
+                            panic.as_ref(),
+                        );
+                        failing.store(true, Ordering::Release);
+                        false
+                    }
+                }
+            }
+            None => false,
+        };
+        let _ = conn.send(
+            Request::SnapshotAck {
+                session: session.to_owned(),
+                bytes: bytes.len(),
+            },
+            &[],
+            None,
+        );
+        if !delivered {
+            let _ = conn.send(
+                Request::Ack {
+                    session: session.to_owned(),
+                    bytes: bytes.len(),
+                },
+                &[],
+                None,
+            );
+        }
+    }
+
     /// One frame a session sent, on the delivery thread, in the order sent.
     fn deliver(self: &Arc<Self>, conn: &Connection, frame: HostFrame, payload: &[u8]) {
         match frame {
             HostFrame::Output { session } => self.output(conn, &session, payload),
+            HostFrame::AttachSnapshot { session, .. } => {
+                self.attach_snapshot(conn, &session, payload);
+            }
             HostFrame::End { session } => self.end(&session),
             HostFrame::Loss { loss } => {
                 if let Some(events) = self.events() {

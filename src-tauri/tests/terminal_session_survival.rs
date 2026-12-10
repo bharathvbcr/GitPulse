@@ -398,9 +398,9 @@ fn transcript_ends_with(state: &TerminalSessions, id: &str, suffix: &[u8]) -> bo
     }
 }
 
-/// S2-11 (under RING_BYTES): a non-repainting process that prints while no view
-/// holds the session replays the exact bytes on reattach and emits no loss
-/// notice.
+/// Under `waylode-vt` server-side snapshots: a non-repainting process that prints
+/// while no view holds the session restores the exact logical content on reattach
+/// and emits no loss notice.
 #[test]
 fn detached_non_repainting_output_under_ring_replays_exact_bytes_without_loss() {
     let _serial = serial();
@@ -460,21 +460,26 @@ fn detached_non_repainting_output_under_ring_replays_exact_bytes_without_loss() 
     .unwrap();
 
     let mut expected =
-        Vec::with_capacity(b"DETACHED-START:".len() + PAYLOAD_FILL + b":DETACHED-END".len());
-    expected.extend_from_slice(b"DETACHED-START:");
-    expected.resize(expected.len() + PAYLOAD_FILL, b'm');
-    expected.extend_from_slice(b":DETACHED-END");
+        String::with_capacity("DETACHED-START:".len() + PAYLOAD_FILL + ":DETACHED-END".len());
+    expected.push_str("DETACHED-START:");
+    for _ in 0..PAYLOAD_FILL {
+        expected.push('m');
+    }
+    expected.push_str(":DETACHED-END");
 
     assert!(
         wait_until(Duration::from_secs(5), || {
             view.recorded.lock().unwrap().len() >= expected.len()
         }),
-        "reattach never replayed all {} detached bytes (got {})",
+        "reattach never delivered all {} detached bytes (got {})",
         expected.len(),
         view.recorded.lock().unwrap().len()
     );
     let replayed = view.recorded.lock().unwrap().clone();
-    assert_eq!(replayed, expected);
+    let mut parsed = waylode_vt::VtCore::new(24, 80, waylode_vt::DEFAULT_SCROLLBACK_ROWS);
+    parsed.feed(&replayed);
+    let logical: String = parsed.logical_lines().concat();
+    assert_eq!(logical, expected);
 
     let losses = view.losses.lock().unwrap();
     assert!(
@@ -491,13 +496,14 @@ fn detached_non_repainting_output_under_ring_replays_exact_bytes_without_loss() 
     kill_session(&view.state, &spawned.id, KillOrigin::Unspecified).unwrap();
 }
 
-/// S2-11 (past RING_BYTES): when detached output overflows the ring, reattach
-/// replays the newest `RING_BYTES` tail ending cleanly and emits the
-/// `"Output while detached was not kept"` `terminal-loss` event.
+/// Past the old 512 KiB raw-ring cap: `waylode-vt` snapshots restore all
+/// detached output up to the 10,000-row scrollback limit without truncating at
+/// `RING_BYTES` or emitting a `"Output while detached was not kept"` loss notice.
 #[test]
 fn detached_non_repainting_output_past_ring_replays_tail_and_emits_loss() {
     let _serial = serial();
     let blocks = (RING_BYTES / 65_536) + 2;
+    let expected_x = blocks * 65_536;
     let view = View::new(Duration::from_secs(2));
     let _cleanup = TerminalCleanup(view.state.clone());
     let dir = repo();
@@ -556,27 +562,144 @@ fn detached_non_repainting_output_past_ring_replays_tail_and_emits_loss() {
     )
     .unwrap();
 
+    let marker = "DETACHED-TAIL-END";
     assert!(
         wait_until(Duration::from_secs(5), || {
-            view.recorded.lock().unwrap().len() >= RING_BYTES
-                && view.losses.lock().unwrap().iter().any(|event| {
-                    event["id"] == spawned.id.as_str()
-                        && event["message"]
-                            .as_str()
-                            .is_some_and(|msg| msg.starts_with("Output while detached was not kept"))
-                })
+            view.recorded.lock().unwrap().len() >= expected_x + marker.len()
         }),
-        "reattach did not deliver RING_BYTES replay + detached loss notice (got {} bytes, losses={:?})",
+        "reattach did not deliver full VT snapshot past RING_BYTES (got {} bytes)",
         view.recorded.lock().unwrap().len(),
-        view.losses.lock().unwrap()
     );
 
     let replayed = view.recorded.lock().unwrap().clone();
-    assert_eq!(replayed.len(), RING_BYTES);
-    let marker = b"DETACHED-TAIL-END";
-    let (prefix, tail) = replayed.split_at(RING_BYTES - marker.len());
-    assert_eq!(tail, marker);
-    assert!(prefix.iter().all(|b| *b == b'x'));
+    assert!(replayed.len() > RING_BYTES);
+    let mut parsed = waylode_vt::VtCore::new(24, 80, waylode_vt::DEFAULT_SCROLLBACK_ROWS);
+    parsed.feed(&replayed);
+    let logical: String = parsed.logical_lines().concat();
+    assert!(
+        logical.ends_with(marker),
+        "restored VT snapshot must end with {marker}"
+    );
+    let prefix = &logical[..logical.len() - marker.len()];
+    assert_eq!(prefix.len(), expected_x);
+    assert!(prefix.bytes().all(|b| b == b'x'));
+
+    let losses = view.losses.lock().unwrap();
+    assert!(
+        !losses.iter().any(|event| {
+            event["id"] == spawned.id.as_str()
+                && event["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.starts_with("Output while detached was not kept"))
+        }),
+        "VT snapshot reattach must not emit a raw-ring truncation notice: {losses:?}"
+    );
+    drop(losses);
+
+    kill_session(&view.state, &spawned.id, KillOrigin::Unspecified).unwrap();
+}
+
+/// End-to-end acceptance test through `waylode-ptyd`:
+/// Reattaching to an interactive alternate-screen TUI with mouse tracking and
+/// bracketed paste restores the alternate screen, active modes, and cursor
+/// position while sending zero `SIGWINCH` signals when dimensions are unchanged.
+#[test]
+fn detached_alt_screen_tui_restores_modes_with_zero_sigwinch() {
+    let _serial = serial();
+    let view = View::new(Duration::from_secs(2));
+    let _cleanup = TerminalCleanup(view.state.clone());
+    let dir = repo();
+    let ready = dir.path().join("ready");
+    let go = dir.path().join("go");
+    let drawn = dir.path().join("drawn");
+    let winch_log = dir.path().join("winches");
+    let script = format!(
+        "trap 'echo WINCH >> \"{winch}\"' WINCH; : > '{ready}'; \
+         while [ ! -e '{go}' ]; do sleep 0.02; done; \
+         printf 'PRIMARY-SCROLL-LINE\\r\\n'; \
+         printf '\\033[?1049h\\033[?2004h\\033[?1000h\\033[?1006h\\033[2J\\033[3;5H\\033[32mTUI-BODY\\033[0m\\033[4;10H'; \
+         : > '{drawn}'; sleep 300",
+        winch = winch_log.display(),
+        ready = ready.display(),
+        go = go.display(),
+        drawn = drawn.display(),
+    );
+    let spawned = spawn_session(
+        view.app.handle(),
+        &view.state,
+        dir.path().to_str().unwrap(),
+        24,
+        80,
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), script]),
+        None,
+        OutputSink::events(view.app.handle()),
+    )
+    .unwrap();
+    assert!(wait_until(Duration::from_secs(5), || ready.exists()));
+    assert!(detach_session(&view.state, &spawned.id).unwrap());
+
+    view.recorded.lock().unwrap().clear();
+    view.record.store(true, Ordering::SeqCst);
+
+    std::fs::write(&go, b"").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || drawn.exists()
+            && transcript_ends_with(&view.state, &spawned.id, b"\x1b[4;10H")),
+        "detached TUI never finished drawing"
+    );
+
+    // Reattach at the exact same 24x80 dimensions: must send zero SIGWINCH.
+    attach_session(
+        &view.state,
+        &spawned.id,
+        24,
+        80,
+        OutputSink::events(view.app.handle()),
+    )
+    .unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            let buf = view.recorded.lock().unwrap();
+            buf.windows(b"TUI-BODY".len()).any(|w| w == b"TUI-BODY")
+        }),
+        "reattach never delivered alternate-screen TUI snapshot"
+    );
+
+    // Give any stray SIGWINCH time to land before checking.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        !winch_log.exists(),
+        "reattach at unchanged dimensions must send zero SIGWINCH signals"
+    );
+
+    let replayed = view.recorded.lock().unwrap().clone();
+    let mut parsed = waylode_vt::VtCore::new(24, 80, waylode_vt::DEFAULT_SCROLLBACK_ROWS);
+    parsed.feed(&replayed);
+    let mode = *parsed.term().mode();
+    assert!(
+        mode.contains(waylode_vt::alacritty_terminal::term::TermMode::ALT_SCREEN),
+        "alternate screen mode must be restored"
+    );
+    assert!(
+        mode.contains(waylode_vt::alacritty_terminal::term::TermMode::BRACKETED_PASTE),
+        "bracketed paste mode must be restored"
+    );
+    assert!(
+        mode.contains(waylode_vt::alacritty_terminal::term::TermMode::MOUSE_REPORT_CLICK),
+        "mouse click tracking mode must be restored"
+    );
+    assert!(
+        mode.contains(waylode_vt::alacritty_terminal::term::TermMode::SGR_MOUSE),
+        "SGR mouse mode must be restored"
+    );
+    let cursor = parsed.term().grid().cursor.point;
+    assert_eq!(cursor.line.0, 3, "cursor row (0-indexed) must be restored");
+    assert_eq!(
+        cursor.column.0, 9,
+        "cursor col (0-indexed) must be restored"
+    );
 
     kill_session(&view.state, &spawned.id, KillOrigin::Unspecified).unwrap();
 }

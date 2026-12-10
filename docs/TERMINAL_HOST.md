@@ -125,21 +125,22 @@ Today `OutputFlow::reserve` blocks the reader until the webview repays the
   ends, the host detaches every session — exactly what a page reload already
   does (`detach_all`) — and a detached session's reader holds instead of
   waiting. No app-side state is needed for the host to keep draining.
-* **The ring replaces "dropped while detached".** Every byte the reader reads is
-  appended to a per-session ring *before* it is routed, whatever the route.
-  `attach` replays the ring's tail through the normal delivery path before live
-  output resumes, then nudges the size as before so a full-screen program also
-  repaints.
-  * The ring is **512 KiB** — one output window — not the card's suggested
-    1–4 MiB. The view acknowledges a replay only after `attach` has returned
-    (the frontend binds a channel to its session id once the call resolves), so
-    a replay that needed more credit than one fresh window would wait out the
-    30 s stall and then be shed. A ring larger than what can be replayed is
-    memory nothing reads.
-  * When more was printed while detached than the ring kept, the view is told
-    through `terminal-loss` ("output while detached was not kept") before the
-    tail is replayed. This is the S2-11 marker, and it is shown only when bytes
-    were actually lost.
+* **Server-side `waylode-vt` snapshots replace raw-ring replay (protocol v7).**
+  Every byte the reader reads is appended to the per-session 512 KiB ring
+  (preserving the raw-byte tap for durable on-disk transcripts) and fed into a
+  per-session `waylode_vt::VtCore` bounded at 10,000 scrollback rows.
+  * On `attach`, the host snapshots `VtCore` at an exact byte offset (`applied`),
+    streams the clean, query-free ANSI restoration stream over the socket in
+    chunked `AttachSnapshot` frames (<= 64 KiB each) with flow-controlled
+    `SnapshotAck` acknowledgements decoupled from the 512 KiB live
+    `OUTPUT_WINDOW`, and then atomically hands over any post-cut tail bytes
+    from the ring before live output resumes — zero byte overlap or gap.
+  * Because the snapshot restores primary scrollback (up to 10,000 rows),
+    primary viewport, active alternate screen, SGR attributes, soft wrapping,
+    cursor position, window title, and DEC private modes authoritatively,
+    `attach` no longer sends synthetic `cols - 1` -> `cols` `SIGWINCH` resize
+    nudges; it resizes the PTY once only when the attaching view's dimensions
+    actually differ.
 
 ## Lifecycle
 

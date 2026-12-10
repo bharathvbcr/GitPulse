@@ -41,6 +41,11 @@ type SendFn = dyn Fn(&str, Frame<'_>) -> Result<(), String> + Send + Sync;
 
 enum Frame<'a> {
     Bytes(&'a [u8]),
+    Snapshot {
+        data: &'a [u8],
+        seq: u32,
+        done: bool,
+    },
     End,
 }
 
@@ -63,7 +68,9 @@ impl OutputSink {
         Self {
             send: Arc::new(move |_, frame| {
                 let body = match frame {
-                    Frame::Bytes(data) => InvokeResponseBody::Raw(data.to_vec()),
+                    Frame::Bytes(data) | Frame::Snapshot { data, .. } => {
+                        InvokeResponseBody::Raw(data.to_vec())
+                    }
                     Frame::End => InvokeResponseBody::Json(END_OF_OUTPUT.into()),
                 };
                 channel.send(body).map_err(|error| error.to_string())
@@ -82,7 +89,7 @@ impl OutputSink {
         let app = app.clone();
         Self {
             send: Arc::new(move |id, frame| match frame {
-                Frame::Bytes(data) => app
+                Frame::Bytes(data) | Frame::Snapshot { data, .. } => app
                     .emit(
                         "terminal-output",
                         TerminalOutputPayload {
@@ -109,8 +116,26 @@ impl OutputSink {
     ) -> Self {
         Self {
             send: Arc::new(move |id, frame| match frame {
-                Frame::Bytes(data) => send(id, Some(data)),
+                Frame::Bytes(data) | Frame::Snapshot { data, .. } => send(id, Some(data)),
                 Frame::End => send(id, None),
+            }),
+            answers_queries: false,
+        }
+    }
+
+    /// A sink with a dedicated callback for chunked attach-snapshot frames,
+    /// used by `waylode-ptyd` to route snapshots over protocol v7 with
+    /// flow-controlled acknowledgements decoupled from `OUTPUT_WINDOW`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn from_fns(
+        send_output: impl Fn(&str, Option<&[u8]>) -> Result<(), String> + Send + Sync + 'static,
+        send_snapshot: impl Fn(&str, &[u8], u32, bool) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            send: Arc::new(move |id, frame| match frame {
+                Frame::Bytes(data) => send_output(id, Some(data)),
+                Frame::Snapshot { data, seq, done } => send_snapshot(id, data, seq, done),
+                Frame::End => send_output(id, None),
             }),
             answers_queries: false,
         }
@@ -133,6 +158,17 @@ impl OutputSink {
     /// or its event loop refused, which the reader answers by shedding.
     pub(super) fn bytes(&self, session_id: &str, data: &[u8]) -> Result<(), String> {
         (self.send)(session_id, Frame::Bytes(data))
+    }
+
+    /// Delivers one chunk of a serialized attach snapshot (`<= MAX_PAYLOAD_BYTES`).
+    pub(super) fn snapshot_chunk(
+        &self,
+        session_id: &str,
+        data: &[u8],
+        seq: u32,
+        done: bool,
+    ) -> Result<(), String> {
+        (self.send)(session_id, Frame::Snapshot { data, seq, done })
     }
 
     /// Says the session will send nothing more.

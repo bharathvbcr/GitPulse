@@ -82,13 +82,12 @@ fn an_attach_at_another_size_still_makes_the_program_redraw() {
     assert!(redrew, "no SIGWINCH reached the program");
 }
 
-/// The defect: nothing recorded that the PTY had changed size during the
-/// session. Bytes drawn at 80 columns, a resize to 100 and a reattach at 100
-/// replayed the 80-column frames at 100 columns, and the nudge was skipped as
-/// "the replay is the whole output at an unchanged size", so no SIGWINCH
-/// repaired the screen.
+/// With `waylode-vt` server-side snapshots, a session resized from 80 to 100
+/// columns prior to detach already has its screen rebuilt at 100 columns.
+/// Reattaching at 100 columns delivers the authoritative snapshot and sends
+/// zero `SIGWINCH` signals (and no `cols - 1` resize nudge).
 #[test]
-fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
+fn an_attach_after_the_pty_was_resized_does_not_make_the_program_redraw() {
     let state = TerminalSessions::default();
     let (_dir, spawned, first) = spawn_at_24x80(&state, "");
     assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("ready")));
@@ -97,14 +96,16 @@ fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
     assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("winch")));
     assert!(detach_session(&state, &spawned.id).unwrap());
     let (second, shown) = recording();
-    // The same size the PTY has now: only its history says it was once other.
+    // Same post-resize dimensions: snapshot is authoritative, zero SIGWINCH.
     attach_session(&state, &spawned.id, 30, 100, second).unwrap();
     let replayed = seen(&shown).matches("winch").count();
-    let redrew = wait_until(Duration::from_secs(10), || {
-        seen(&shown).matches("winch").count() > replayed
-    });
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown).matches("winch").count();
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
-    assert!(redrew, "no SIGWINCH reached the program after the attach");
+    assert_eq!(
+        after, replayed,
+        "reattaching at post-resize dimensions must not send SIGWINCH"
+    );
 }
 
 /// The defect: any resize ever made, even before the program printed its first
@@ -142,15 +143,13 @@ fn an_attach_after_a_resize_made_before_any_output_does_not_make_the_program_red
     assert_eq!(after, replayed, "the attach made the program redraw");
 }
 
-/// The ring is one window long: once it has dropped output the replay is not
-/// the screen, and the program must redraw it even at an unchanged size.
+/// With `waylode-vt` server-side snapshots, wrapping the 512 KiB raw byte ring
+/// still yields an authoritative VT screen snapshot on attach, so reattaching
+/// at unchanged dimensions sends zero `SIGWINCH` signals.
 #[test]
-fn an_attach_after_the_ring_wrapped_still_makes_the_program_redraw() {
+fn an_attach_after_the_ring_wrapped_does_not_make_the_program_redraw() {
     let state = TerminalSessions::default();
     let (_dir, spawned, _first) = spawn_at_24x80(&state, "head -c 600000 /dev/zero | tr '\\0' a;");
-    // The first view acknowledges nothing, so the reader waits on its window
-    // once it has sent one: past the ring's size is as far as it gets, and is
-    // enough for the ring to have dropped its oldest bytes.
     let past_the_ring = RING_BYTES as u64;
     assert!(
         wait_until(Duration::from_secs(20), || ring_written(
@@ -163,39 +162,38 @@ fn an_attach_after_the_ring_wrapped_still_makes_the_program_redraw() {
     assert!(detach_session(&state, &spawned.id).unwrap());
     let (second, shown) = recording();
     attach_session(&state, &spawned.id, 24, 80, second).unwrap();
-    // The replay filled the new view's window, as a full ring does; a view
-    // acknowledges what it has painted, and without that nothing more is sent.
     let replayed: usize = shown.lock().unwrap().iter().map(Vec::len).sum();
-    assert!(
-        replayed >= RING_BYTES,
-        "a full ring was replayed: {replayed}"
-    );
+    assert!(replayed > 0, "snapshot was delivered");
     acknowledge_output(&state, &spawned.id, replayed).unwrap();
-    let redrew = wait_until(Duration::from_secs(10), || seen(&shown).contains("winch"));
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown);
     let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
-    assert!(redrew, "no SIGWINCH reached the program");
+    assert!(
+        !after.contains("winch"),
+        "wrapped ring attach must not send SIGWINCH: {after:?}"
+    );
 }
 
-/// The decision, without a PTY: only an attach with a whole replay at the
-/// size already set may skip, and a resume after shedding never does.
+/// The decision, without a PTY: an attach at the size already set never
+/// resizes, an attach at a different size resizes once, and a resume after
+/// shedding always nudges.
 #[test]
-fn only_a_whole_replay_at_an_unchanged_size_makes_a_nudge_redundant() {
+fn attach_skips_resize_at_unchanged_size_and_resume_always_nudges() {
     let target = bounded_pty_size(24, 80);
     let same = Some((24, 80));
-    let whole = Nudge::Attach {
-        replay_is_whole: true,
-    };
-    let partial = Nudge::Attach {
-        replay_is_whole: false,
-    };
-    assert!(whole.is_redundant(same, target));
-    assert!(!partial.is_redundant(same, target));
+    assert!(Nudge::Attach.is_redundant(same, target));
     assert!(
-        !whole.is_redundant(Some((24, 81)), target),
+        !Nudge::Attach.is_redundant(Some((24, 81)), target),
         "columns differ"
     );
-    assert!(!whole.is_redundant(Some((25, 80)), target), "rows differ");
-    assert!(!whole.is_redundant(None, target), "size unknown");
+    assert!(
+        !Nudge::Attach.is_redundant(Some((25, 80)), target),
+        "rows differ"
+    );
+    assert!(!Nudge::Attach.is_redundant(None, target), "size unknown");
     assert!(!Nudge::Resume.is_redundant(same, target));
-    assert_eq!((whole.cause(), Nudge::Resume.cause()), ("attach", "resume"));
+    assert_eq!(
+        (Nudge::Attach.cause(), Nudge::Resume.cause()),
+        ("attach", "resume")
+    );
 }
