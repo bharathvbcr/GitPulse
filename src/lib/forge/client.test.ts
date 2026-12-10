@@ -10,11 +10,14 @@ import {
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  forgePrShortNoun,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
   postForgeNote,
+  readForgePrBody,
+  runForgePrAction,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -30,6 +33,9 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     expect(forgeKindLabel("git_hub")).toBe("GitHub");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
+    expect(forgePrShortNoun("git_lab")).toBe("MR");
+    expect(forgePrShortNoun("git_hub")).toBe("PR");
+    expect(forgePrShortNoun("bitbucket")).toBe("PR");
   });
 
   it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {
@@ -55,6 +61,26 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       repo,
       prNumber: 42,
       body: "LGTM",
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      policy: null,
+      output: { number: 42, url: "https://gitlab.com/acme/core/app/-/merge_requests/42", output: "ok" },
+    });
+    await runForgePrAction("/repo", repo, { kind: "edit", number: 42, base: "main", body: null });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_action", {
+      repoPath: "/repo",
+      repo,
+      action: { kind: "edit", number: 42, base: "main", body: null },
+      headBranch: null,
+    });
+
+    invokeMock.mockResolvedValueOnce("Existing MR body");
+    expect(await readForgePrBody("/repo", repo, 42)).toBe("Existing MR body");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_body", {
+      repoPath: "/repo",
+      repo,
+      number: 42,
     });
 
     invokeMock.mockResolvedValueOnce([]);

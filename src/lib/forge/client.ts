@@ -1,5 +1,6 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, PrAction } from "../github/types";
+import type { Guarded } from "../stores/harnessStore";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -17,6 +18,12 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+export interface ForgePrActionResult {
+  number: number | null;
+  url: string | null;
+  output: string;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -61,12 +68,42 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+export function forgePrShortNoun(kind: ForgeKind): "PR" | "MR" {
+  return kind === "git_lab" ? "MR" : "PR";
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
 
 export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+}
+
+export function runForgePrAction(
+  repoPath: string,
+  repo: ForgeRepoRef | null,
+  action: PrAction,
+  headBranch: string | null = null,
+): Promise<Guarded<ForgePrActionResult>> {
+  return invoke<Guarded<ForgePrActionResult>>("cmd_forge_pr_action", {
+    repoPath,
+    repo,
+    action,
+    headBranch,
+  });
+}
+
+export function readForgePrBody(
+  repoPath: string,
+  repo: ForgeRepoRef | null,
+  number: number,
+): Promise<string> {
+  return invoke<string>("cmd_forge_pr_body", {
+    repoPath,
+    repo,
+    number,
+  });
 }
 
 export function postForgeNote(

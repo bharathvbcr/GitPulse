@@ -31,6 +31,7 @@
   import {
     Layers,
     GitBranch,
+    GitMerge,
     RefreshCw,
     ArrowUp,
     ArrowDown,
@@ -43,13 +44,24 @@
   } from "@lucide/svelte";
   import {
     buildStackNavigationTable,
+    planPostMergeSync,
     planStackPrChain,
     upsertStackNavigationBody,
     type StackPrPlan,
   } from "../stack/submitStack";
+  import type { DeadbranchScanResult, StaleBranchInfo } from "../branches/types";
+  import {
+    discoverForgeRemote,
+    forgeKindLabel,
+    forgePrNoun,
+    forgePrShortNoun,
+    loadForgeContext,
+    readForgePrBody,
+    runForgePrAction,
+    type ForgeRepoRef,
+  } from "../forge/client";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
-  import type { GitHubContext, PrAction } from "../github/types";
-  import { copyText } from "../desktop/clipboard";
+  import type { GitHubContext, PrAction, PullRequestInfo } from "../github/types";
   import { toastStore } from "../stores/toastStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { reportPanelError } from "../diagnostics/report";
@@ -115,10 +127,11 @@
     }),
   );
 
-  // 1-Click Submit / Sync Stack chained PRs state.
+  // 1-Click Submit / Sync Stack chained PRs/MRs state.
   let submitModalOpen = $state(false);
   let submitLoading = $state(false);
   let submitSyncing = $state(false);
+  let submitPhase = $state<"pass1" | "pass2" | null>(null);
   let submitError = $state<string | null>(null);
   let submitProgress = $state<string | null>(null);
   let submitNotice = $state<string | null>(null);
@@ -126,10 +139,57 @@
   let stackPrTitles = $state<Record<string, string>>({});
   let stackPrDraft = $state(false);
   let pushBeforeCreate = $state(true);
+  let detectedForge = $state<ForgeRepoRef | null>(null);
+
+  // Post-merge stack sync state.
+  let syncingMerged = $state(false);
+  let syncMergedNotice = $state<string | null>(null);
+
+  const forgeLabel = $derived(detectedForge ? forgeKindLabel(detectedForge.kind) : "GitHub");
+  const prNoun = $derived(detectedForge ? forgePrNoun(detectedForge.kind) : "Pull Request");
+  const prShort = $derived(detectedForge ? forgePrShortNoun(detectedForge.kind) : "PR");
 
   const hasSubmittableStack = $derived(
     stackNodes.some((node) => node.parent_branch_name !== null),
   );
+
+  async function fetchStackForgeContext(repoPath: string): Promise<{
+    forge: ForgeRepoRef | null;
+    pullRequests: PullRequestInfo[];
+    notice: string | null;
+    lookupOk: boolean;
+  }> {
+    let forge: ForgeRepoRef | null = null;
+    try {
+      forge = await discoverForgeRemote(repoPath);
+    } catch {
+      forge = null;
+    }
+    detectedForge = forge;
+    const label = forge ? forgeKindLabel(forge.kind) : "GitHub";
+    const shortNoun = forge ? forgePrShortNoun(forge.kind) : "PR";
+
+    try {
+      const ctx =
+        forge && (forge.kind === "git_lab" || forge.kind === "bitbucket")
+          ? await loadForgeContext(forge)
+          : await readGitHubContext<GitHubContext>(repoPath);
+      const notice = ctx.prs_error ? `${label} ${shortNoun} lookup partial: ${ctx.prs_error}` : null;
+      return {
+        forge,
+        pullRequests: ctx.pull_requests ?? [],
+        notice,
+        lookupOk: !ctx.prs_error,
+      };
+    } catch {
+      return {
+        forge,
+        pullRequests: [],
+        notice: `Could not fetch open ${label} ${shortNoun}s; preview assumes no ${shortNoun}s exist yet.`,
+        lookupOk: false,
+      };
+    }
+  }
 
   async function openSubmitStackPreview() {
     const repoPath = $repoStore.currentPath;
@@ -139,19 +199,13 @@
     submitError = null;
     submitNotice = null;
     try {
-      let existingPrs: GitHubContext["pull_requests"] = [];
-      try {
-        const ctx = await readGitHubContext<GitHubContext>(repoPath);
-        existingPrs = ctx.pull_requests ?? [];
-        if (ctx.prs_error) submitNotice = `GitHub PR lookup partial: ${ctx.prs_error}`;
-      } catch {
-        submitNotice = "Could not fetch open GitHub PRs; preview assumes no PRs exist yet.";
-      }
+      const { pullRequests, notice } = await fetchStackForgeContext(repoPath);
+      if (notice) submitNotice = notice;
       const plan = planStackPrChain(
         stackNodes,
         stackDefaultBranch ?? "main",
         $repoStore.branches,
-        existingPrs,
+        pullRequests,
         $repoStore.currentBranch || null,
       );
       stackPrPlan = plan;
@@ -171,32 +225,50 @@
     if (!repoPath || !plan || submitSyncing) return;
     // Pushes go to the repository this started on, even if the tab changes mid-run.
     const target = repoStore.captureTarget() ?? undefined;
+    const activeForge = detectedForge;
+    const shortNoun = prShort;
     submitSyncing = true;
+    submitPhase = "pass1";
     submitError = null;
     submitNotice = null;
     let createdCount = 0;
     let pushedCount = 0;
-    const manualBaseUpdates: string[] = [];
+    let forcePushedCount = 0;
+    let retargetedCount = 0;
+    let updatedBodiesCount = 0;
+
+    const prLinksByBranch = new Map<string, { number: number; url?: string }>();
+    for (const item of plan.items) {
+      if (item.existingPr?.number) {
+        prLinksByBranch.set(item.branch, {
+          number: item.existingPr.number,
+          url: item.existingPr.url || undefined,
+        });
+      }
+    }
+
+    const pass1Completed: string[] = [];
+    const pass2Completed: string[] = [];
 
     try {
+      // Pass 1: push branches (using force-with-lease for diverged branches),
+      // create missing PRs/MRs capturing their numbers/URLs, and retarget stale bases.
       for (const item of plan.items) {
         if (pushBeforeCreate && item.needsPush) {
-          submitProgress = `Pushing ${item.branch}…`;
+          const force = item.pushMode === "force_with_lease";
+          submitProgress = `Pass 1/2 — Pushing ${item.branch}${force ? " (force-with-lease)" : ""}…`;
           // Through the store, which files the policy verdict and the action
           // with the harness and offers a push past a secret-scan refusal.
-          const pushed = await repoStore.push(undefined, item.branch, false, target);
-          if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
+          const pushed = await repoStore.push(undefined, item.branch, force, target);
+          if (!pushed.ok) {
+            throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
+          }
           pushedCount += 1;
+          if (force) forcePushedCount += 1;
         }
         if (item.action === "create") {
-          submitProgress = `Creating PR for ${item.branch} → ${item.baseBranch}…`;
-          if ($repoStore.currentBranch !== item.branch) {
-            const outcome = await repoStore.checkoutBranch(item.branch);
-            if (!outcome.ok) {
-              throw new Error(`Failed to check out ${item.branch} before opening PR.`);
-            }
-          }
-          const navTable = buildStackNavigationTable(plan, item.branch);
+          submitProgress = `Pass 1/2 — Creating ${shortNoun} for ${item.branch} → ${item.baseBranch}…`;
+          const navTable = buildStackNavigationTable(plan, item.branch, prLinksByBranch, shortNoun);
           const action: PrAction = {
             kind: "create",
             title: (stackPrTitles[item.branch] ?? item.suggestedTitle).trim() || item.branch,
@@ -204,41 +276,257 @@
             base: item.baseBranch,
             draft: stackPrDraft,
           };
-          const res: Guarded<string> = await invoke("cmd_github_pr_action", { repoPath, action });
+          const res = await runForgePrAction(repoPath, activeForge, action, item.branch);
           harnessStore.recordVerdict(res.policy, repoPath);
           harnessStore.recordAction({
             repoPath,
             kind: "pr-create",
-            label: `pr create ${item.branch} -> ${item.baseBranch}`,
+            label: `${shortNoun.toLowerCase()} create ${item.branch} -> ${item.baseBranch}`,
             ok: true,
             verdict: res.policy,
           });
+          if (res.output.number) {
+            prLinksByBranch.set(item.branch, {
+              number: res.output.number,
+              url: res.output.url ?? undefined,
+            });
+          }
           createdCount += 1;
         } else if (item.action === "update_base" && item.existingPr) {
-          manualBaseUpdates.push(
-            `gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`,
-          );
+          submitProgress = `Pass 1/2 — Retargeting ${shortNoun} #${item.existingPr.number} → ${item.baseBranch}…`;
+          const action: PrAction = {
+            kind: "edit",
+            number: item.existingPr.number,
+            base: item.baseBranch,
+            body: null,
+          };
+          const res = await runForgePrAction(repoPath, activeForge, action, null);
+          harnessStore.recordVerdict(res.policy, repoPath);
+          harnessStore.recordAction({
+            repoPath,
+            kind: "pr-edit",
+            label: `${shortNoun.toLowerCase()} retarget #${item.existingPr.number} -> ${item.baseBranch}`,
+            ok: true,
+            verdict: res.policy,
+          });
+          retargetedCount += 1;
         }
+        pass1Completed.push(item.branch);
       }
+
+      // Pass 2: fetch each PR/MR description and upsert the live stack navigation
+      // table so every link is populated with zero `_pending_` cells and author
+      // text outside the markers stays intact.
+      submitPhase = "pass2";
+      for (const item of plan.items) {
+        const linked = prLinksByBranch.get(item.branch);
+        if (!linked?.number) continue;
+        submitProgress = `Pass 2/2 — Updating stack table on ${shortNoun} #${linked.number} (${item.branch})…`;
+        const currentBody = await readForgePrBody(repoPath, activeForge, linked.number);
+        const navTable = buildStackNavigationTable(plan, item.branch, prLinksByBranch, shortNoun);
+        const nextBody = upsertStackNavigationBody(currentBody, navTable);
+        if (nextBody.trim() !== currentBody.trim()) {
+          const action: PrAction = {
+            kind: "edit",
+            number: linked.number,
+            base: null,
+            body: nextBody,
+          };
+          const res = await runForgePrAction(repoPath, activeForge, action, null);
+          harnessStore.recordVerdict(res.policy, repoPath);
+          harnessStore.recordAction({
+            repoPath,
+            kind: "pr-edit",
+            label: `${shortNoun.toLowerCase()} stack-table #${linked.number}`,
+            ok: true,
+            verdict: res.policy,
+          });
+          updatedBodiesCount += 1;
+        }
+        pass2Completed.push(item.branch);
+      }
+
       invalidateGitHubContext(repoPath);
       await repoStore.refresh();
       await loadStack(repoPath);
       const summary = [
-        pushedCount > 0 ? `Pushed ${pushedCount} branch(es)` : null,
-        createdCount > 0 ? `Created ${createdCount} chained PR(s)` : null,
-        manualBaseUpdates.length > 0
-          ? `Retarget existing PR bases with: ${manualBaseUpdates.join(" && ")}`
+        pushedCount > 0
+          ? `Pushed ${pushedCount} branch(es)${forcePushedCount > 0 ? ` (${forcePushedCount} force-with-lease)` : ""}`
           : null,
+        createdCount > 0 ? `Created ${createdCount} chained ${shortNoun}(s)` : null,
+        retargetedCount > 0 ? `Retargeted ${retargetedCount} ${shortNoun} base(s)` : null,
+        updatedBodiesCount > 0 ? `Updated ${updatedBodiesCount} stack table(s)` : null,
       ]
         .filter(Boolean)
         .join(" · ");
       submitNotice = summary || "Stack is already in sync.";
       toastStore.info(submitNotice);
     } catch (err) {
-      submitError = reportPanelError("stack", err);
+      const reported = reportPanelError("stack", err);
+      const completed = submitPhase === "pass2" ? pass2Completed : pass1Completed;
+      const completedSet = new Set(completed);
+      const remaining = plan.items
+        .map((i) => i.branch)
+        .filter((branch) => !completedSet.has(branch));
+      const phaseLabel = submitPhase === "pass2" ? "Pass 2 (stack tables)" : "Pass 1 (push/PR mutations)";
+      submitError = [
+        `${phaseLabel} stopped: ${reported}`,
+        completed.length > 0 ? `Completed: ${completed.join(", ")}.` : "No branch completed in this pass.",
+        remaining.length > 0 ? `Remaining: ${remaining.join(", ")}. Re-run to finish safely.` : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
     } finally {
       submitSyncing = false;
+      submitPhase = null;
       submitProgress = null;
+    }
+  }
+
+  async function syncMergedStack() {
+    const repoPath = $repoStore.currentPath;
+    if (!repoPath || syncingMerged || restackingKey !== null) return;
+    const target = repoStore.captureTarget() ?? undefined;
+    const defaultBranch = stackDefaultBranch ?? "main";
+    syncingMerged = true;
+    restackError = null;
+    syncMergedNotice = null;
+    const doneSteps: string[] = [];
+
+    try {
+      restackProgress = `Fetching ${defaultBranch}…`;
+      const fetched = await repoStore.fetch(undefined, target);
+      if (!fetched.ok) {
+        throw fetched.cause ?? new Error(fetched.error ?? `Failed to fetch ${defaultBranch}.`);
+      }
+      if ($repoStore.currentBranch === defaultBranch) {
+        restackProgress = `Updating ${defaultBranch}…`;
+        const pulled = await repoStore.pull(undefined, defaultBranch, true, target);
+        if (!pulled.ok) {
+          throw pulled.cause ?? new Error(pulled.error ?? `Failed to update ${defaultBranch}.`);
+        }
+      }
+      await loadStack(repoPath);
+
+      restackProgress = "Scanning merged stack branches…";
+      let staleBranches: StaleBranchInfo[] = [];
+      try {
+        const scan = await invoke<DeadbranchScanResult>("cmd_deadbranch_scan", {
+          repoPath,
+          config: { merged_only: true, check_squash: true },
+        });
+        staleBranches = scan.branches ?? [];
+      } catch {
+        staleBranches = [];
+      }
+
+      const { forge, pullRequests, lookupOk } = await fetchStackForgeContext(repoPath);
+      const shortNoun = forge ? forgePrShortNoun(forge.kind) : "PR";
+      const defaultInfo = $repoStore.branches.find(
+        (b) => !b.is_remote && b.name === defaultBranch,
+      );
+      const rebaseOntoRef =
+        defaultInfo?.upstream && defaultInfo.behind_count > 0
+          ? defaultInfo.upstream
+          : defaultBranch;
+
+      const mergePlan = planPostMergeSync(
+        stackNodes,
+        defaultBranch,
+        $repoStore.branches,
+        staleBranches,
+        pullRequests,
+        { rebaseOntoRef, openPrsKnown: lookupOk },
+      );
+
+      if (mergePlan.mergedBranches.length === 0) {
+        syncMergedNotice = `Fetched ${defaultBranch}. No merged stack branches detected.`;
+        toastStore.info(syncMergedNotice);
+        return;
+      }
+
+      for (const [index, step] of mergePlan.restackSteps.entries()) {
+        restackProgress = `Rebasing ${index + 1} of ${mergePlan.restackSteps.length}: ${step.branch} onto ${step.onto}`;
+        await runStep(repoPath, step);
+        doneSteps.push(step.branch);
+      }
+
+      let retargeted = 0;
+      for (const item of mergePlan.retargetPrs) {
+        restackProgress = `Retargeting ${shortNoun} #${item.prNumber} (${item.branch}) → ${item.toBase}…`;
+        const res = await runForgePrAction(
+          repoPath,
+          forge,
+          { kind: "edit", number: item.prNumber, base: item.toBase, body: null },
+          null,
+        );
+        harnessStore.recordVerdict(res.policy, repoPath);
+        harnessStore.recordAction({
+          repoPath,
+          kind: "pr-edit",
+          label: `${shortNoun.toLowerCase()} retarget #${item.prNumber} -> ${item.toBase}`,
+          ok: true,
+          verdict: res.policy,
+        });
+        retargeted += 1;
+      }
+
+      let deletedCount = 0;
+      const confirmedDelete = await askConfirm({
+        title: "Delete merged local branches",
+        message: [
+          `Detected merged stack branch${mergePlan.mergedBranches.length === 1 ? "" : "es"}: ${mergePlan.mergedBranches.join(", ")}.`,
+          doneSteps.length > 0 ? `Rebased surviving branches: ${doneSteps.join(", ")}.` : null,
+          retargeted > 0 ? `Retargeted ${retargeted} ${shortNoun}(s) onto ${defaultBranch}.` : null,
+          "Delete the merged local branch(es) now?",
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        confirmLabel: `Delete ${mergePlan.mergedBranches.length} branch${mergePlan.mergedBranches.length === 1 ? "" : "es"}`,
+        destructive: true,
+      });
+
+      if (confirmedDelete) {
+        for (const branch of mergePlan.mergedBranches) {
+          if ($repoStore.currentBranch === branch) {
+            const switched = await repoStore.checkoutBranch(defaultBranch);
+            if (!switched.ok) {
+              throw new Error(`Could not switch off ${branch} to ${defaultBranch} before deleting.`);
+            }
+          }
+          restackProgress = `Deleting merged branch ${branch}…`;
+          const deleted = await repoStore.deleteBranch(branch, false, target);
+          if (!deleted.ok) {
+            throw deleted.cause ?? new Error(deleted.error ?? `Failed to delete ${branch}.`);
+          }
+          deletedCount += 1;
+        }
+      }
+
+      invalidateGitHubContext(repoPath);
+      await repoStore.refresh();
+      await loadStack(repoPath);
+      const summary = [
+        `Synced ${mergePlan.mergedBranches.length} merged branch(es)`,
+        doneSteps.length > 0 ? `Rebased ${doneSteps.length} child branch(es)` : null,
+        retargeted > 0 ? `Retargeted ${retargeted} ${shortNoun}(s) to ${defaultBranch}` : null,
+        deletedCount > 0 ? `Deleted ${deletedCount} local branch(es)` : "Kept local merged branches",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      syncMergedNotice = summary;
+      toastStore.info(summary);
+    } catch (error) {
+      const reported = reportPanelError("stack", error);
+      restackError = [
+        reported,
+        doneSteps.length > 0 ? `Rebased before stopping: ${doneSteps.join(", ")}.` : "",
+      ]
+        .filter(Boolean)
+        .join(" ");
+    } finally {
+      syncingMerged = false;
+      restackProgress = null;
     }
   }
 
@@ -454,13 +742,25 @@
     <div class="flex items-center gap-1.5 shrink-0">
       <button
         type="button"
+        onclick={() => void syncMergedStack()}
+        disabled={isLoading || restackingKey !== null || syncingMerged || !hasSubmittableStack}
+        data-testid="stack-sync-merged-btn"
+        class="gp-btn"
+        data-size="sm"
+        title="Fetch default branch, rebase surviving child branches, retarget PRs/MRs, and clean up merged local branches"
+      >
+        <GitMerge size={12} />
+        <span>{syncingMerged ? "Syncing…" : "Sync Merged"}</span>
+      </button>
+      <button
+        type="button"
         onclick={() => void openSubmitStackPreview()}
-        disabled={isLoading || restackingKey !== null || !hasSubmittableStack}
+        disabled={isLoading || restackingKey !== null || syncingMerged || !hasSubmittableStack}
         data-testid="stack-submit-sync-btn"
         class="gp-btn"
         data-variant="primary"
         data-size="sm"
-        title="Compute branch chain, preview PR creation/updates, and submit chained PRs"
+        title="Compute branch chain, preview PR/MR creation/updates, and execute two-pass stack sync"
       >
         <Send size={12} />
         <span>Submit / Sync Stack</span>
@@ -476,6 +776,13 @@
     <div class="gp-notice items-center text-meta" data-tone="info" role="status">
       <RefreshCw size={13} class="animate-spin shrink-0 text-accent" />
       <span>Updating stack — {restackProgress}</span>
+    </div>
+  {/if}
+
+  {#if syncMergedNotice}
+    <div class="gp-notice items-center text-meta" data-tone="info" role="status">
+      <Check size={13} class="shrink-0 text-accent" />
+      <span>{syncMergedNotice}</span>
     </div>
   {/if}
 
@@ -671,6 +978,9 @@
         <h3 class="gp-label flex items-center gap-1.5">
           <Send size={12} class="text-accent" />
           <span>Submit / Sync Stack Preview</span>
+          <span class="gp-chip font-mono" data-tone="neutral" data-testid="stack-forge-badge">
+            {forgeLabel} · {prNoun}
+          </span>
         </h3>
         <button
           type="button"
@@ -697,14 +1007,26 @@
                 <span class="font-mono text-xs text-textPrimary">
                   {item.branch} <span class="text-textMuted">→ {item.baseBranch}</span>
                 </span>
-                <div class="flex items-center gap-1.5">
-                  {#if item.needsPush}
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  {#if item.pushMode === "force_with_lease"}
+                    <span
+                      class="gp-chip font-mono"
+                      data-tone="warn"
+                      title="Branch diverged from upstream; pushes with --force-with-lease --force-if-includes"
+                    >
+                      force-with-lease
+                    </span>
+                  {:else if item.pushMode === "push"}
                     <span class="gp-chip font-mono" data-tone="warn">push</span>
                   {/if}
                   {#if item.action === "create"}
-                    <span class="gp-chip font-mono" data-tone="accent">create PR</span>
+                    <span class="gp-chip font-mono" data-tone="accent">create {prShort}</span>
                   {:else if item.action === "update_base"}
-                    <span class="gp-chip font-mono" data-tone="warn">
+                    <span
+                      class="gp-chip font-mono"
+                      data-tone="warn"
+                      data-testid="stack-retarget-badge"
+                    >
                       retarget #{item.existingPr?.number} ({item.existingPr?.base_ref} → {item.baseBranch})
                     </span>
                   {:else}
@@ -718,21 +1040,9 @@
                 <input
                   type="text"
                   class="gp-field w-full text-xs"
-                  aria-label="PR title for {item.branch}"
+                  aria-label="{prNoun} title for {item.branch}"
                   bind:value={stackPrTitles[item.branch]}
                 />
-              {:else if item.action === "update_base" && item.existingPr}
-                <div class="flex items-center gap-2 text-micro text-textMuted font-mono">
-                  <span class="truncate">gh pr edit {item.existingPr.number} --base {item.baseBranch}</span>
-                  <button
-                    type="button"
-                    class="gp-btn shrink-0"
-                    data-size="sm"
-                    onclick={() => void copyText(`gh pr edit ${item.existingPr?.number} --base ${item.baseBranch}`)}
-                  >
-                    Copy cmd
-                  </button>
-                </div>
               {/if}
             </div>
           {/each}
@@ -742,14 +1052,32 @@
           <Checkbox
             checked={pushBeforeCreate}
             onchange={(next) => (pushBeforeCreate = next)}
-            label="Push unpushed branches first"
+            label="Push unpushed / diverged branches first"
           />
           <Checkbox
             checked={stackPrDraft}
             onchange={(next) => (stackPrDraft = next)}
-            label="Create new PRs as draft"
+            label="Create new {prShort}s as draft"
           />
         </div>
+
+        {#if submitSyncing || submitPhase}
+          <div class="flex items-center gap-2 text-micro font-mono" data-testid="stack-sync-passes">
+            <span
+              class="gp-chip"
+              data-tone={submitPhase === "pass1" ? "accent" : "ok"}
+            >
+              Pass 1: Push, Create & Retarget
+            </span>
+            <span aria-hidden="true" class="text-textMuted">→</span>
+            <span
+              class="gp-chip"
+              data-tone={submitPhase === "pass2" ? "accent" : "neutral"}
+            >
+              Pass 2: Refresh Stack Tables
+            </span>
+          </div>
+        {/if}
 
         {#if submitProgress}
           <div class="gp-notice" data-tone="info" role="status">{submitProgress}</div>
