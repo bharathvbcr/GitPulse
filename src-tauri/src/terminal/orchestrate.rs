@@ -3043,6 +3043,10 @@ struct OrchestratedCommandAudit {
     call_type: &'static str,
     command: String,
     outcome: crate::ledger::Outcome,
+    /// Optional `"ok"` / `"error"` marker matching `runTimeline.itemOf` when the
+    /// command's execution result was directly observed (e.g., confirmed exit code
+    /// or write/wait failure). `None` leaves the row unobserved on timelines.
+    result: Option<&'static str>,
     verdict_json: Option<String>,
     exit_code: Option<i32>,
     duration_ms: Option<i64>,
@@ -3053,6 +3057,7 @@ struct OrchestratedCommandAudit {
 /// redaction runs before persistence and write failures surface through
 /// `LedgerStatus` without delaying or refusing PTY operations.
 fn record_orchestrated_command(audit: OrchestratedCommandAudit) {
+    let drop_repo = audit.repository.clone();
     let work = move || {
         let address = crate::ledger::bindings::repository_address(&audit.repository).ok();
         let ledger_repo = address
@@ -3076,6 +3081,9 @@ fn record_orchestrated_command(audit: OrchestratedCommandAudit) {
             "call_type".to_string(),
             Value::String(audit.call_type.to_string()),
         );
+        if let Some(result) = audit.result {
+            detail.insert("result".to_string(), Value::String(result.to_string()));
+        }
         if let Some(code) = audit.exit_code {
             detail.insert("exit_code".to_string(), Value::from(code));
         }
@@ -3103,6 +3111,10 @@ fn record_orchestrated_command(audit: OrchestratedCommandAudit) {
         "terminal orchestrate ledger record",
         work,
     ) {
+        let ledger_repo = crate::ledger::bindings::repository_address(&drop_repo)
+            .map(|address| address.anchor)
+            .unwrap_or(drop_repo);
+        crate::ledger::record_dropped_append(&ledger_repo);
         log::warn!(target: "terminal", "session.command was not recorded: {error}");
     }
 }
@@ -4242,11 +4254,12 @@ fn spawn_child_internal(
                     Err(blocked) => {
                         record_orchestrated_command(OrchestratedCommandAudit {
                             repository: spawn_repo_str.clone(),
-                            session_id: None,
+                            session_id: Some(caller.parent_key().to_owned()),
                             parent_session_id: caller.parent_key().to_owned(),
                             call_type: "spawn",
                             command: cmd,
                             outcome: crate::ledger::Outcome::Blocked,
+                            result: Some("error"),
                             verdict_json: Some(blocked.verdict_json),
                             exit_code: None,
                             duration_ms: None,
@@ -4397,6 +4410,7 @@ fn spawn_child_internal(
             } else {
                 crate::ledger::Outcome::Failed
             },
+            result: write_res.is_err().then_some("error"),
             verdict_json: initial_cmd_verdict_json,
             exit_code: None,
             duration_ms: None,
@@ -5353,6 +5367,7 @@ pub(crate) fn execute_with_shell_reads(
                             call_type: "exec",
                             command: command.clone(),
                             outcome: crate::ledger::Outcome::Blocked,
+                            result: Some("error"),
                             verdict_json: Some(blocked.verdict_json),
                             exit_code: None,
                             duration_ms: None,
@@ -5408,6 +5423,7 @@ pub(crate) fn execute_with_shell_reads(
                     call_type: "exec",
                     command: command.clone(),
                     outcome: crate::ledger::Outcome::Failed,
+                    result: Some("error"),
                     verdict_json: Some(gate_verdict_json),
                     exit_code: None,
                     duration_ms: i64::try_from(exec_started.elapsed().as_millis()).ok(),
@@ -5436,6 +5452,7 @@ pub(crate) fn execute_with_shell_reads(
                         call_type: "exec",
                         command: command.clone(),
                         outcome: crate::ledger::Outcome::Failed,
+                        result: Some("error"),
                         verdict_json: Some(gate_verdict_json),
                         exit_code: None,
                         duration_ms: i64::try_from(exec_started.elapsed().as_millis()).ok(),
@@ -5489,11 +5506,14 @@ pub(crate) fn execute_with_shell_reads(
                 )
             };
 
-            let exec_outcome = if wait.timed_out || cmd_exit_code.is_some_and(|code| code != 0) {
-                crate::ledger::Outcome::Failed
-            } else {
-                crate::ledger::Outcome::Ok
-            };
+            let (exec_outcome, exec_result) =
+                if wait.timed_out || cmd_exit_code.is_some_and(|code| code != 0) {
+                    (crate::ledger::Outcome::Failed, Some("error"))
+                } else if cmd_exit_code == Some(0) {
+                    (crate::ledger::Outcome::Ok, Some("ok"))
+                } else {
+                    (crate::ledger::Outcome::Ok, None)
+                };
             record_orchestrated_command(OrchestratedCommandAudit {
                 repository: exec_repo,
                 session_id: Some(target_id.clone()),
@@ -5501,6 +5521,7 @@ pub(crate) fn execute_with_shell_reads(
                 call_type: "exec",
                 command,
                 outcome: exec_outcome,
+                result: exec_result,
                 verdict_json: Some(gate_verdict_json),
                 exit_code: cmd_exit_code,
                 duration_ms: i64::try_from(exec_started.elapsed().as_millis()).ok(),
@@ -6056,6 +6077,7 @@ pub(crate) fn execute_with_shell_reads(
                                 call_type: "send",
                                 command: audit_command,
                                 outcome: crate::ledger::Outcome::Blocked,
+                                result: Some("error"),
                                 verdict_json: Some(blocked.verdict_json),
                                 exit_code: None,
                                 duration_ms: None,
@@ -6162,6 +6184,7 @@ pub(crate) fn execute_with_shell_reads(
                 } else {
                     crate::ledger::Outcome::Failed
                 },
+                result: write_res.is_err().then_some("error"),
                 verdict_json: Some(gate_verdict_json),
                 exit_code: None,
                 duration_ms: None,
@@ -10806,8 +10829,8 @@ pub(crate) mod tests {
         let child_id = spawned["child_session_id"].as_str().unwrap().to_string();
 
         {
-            let inner = state.orchestration.lock();
-            let rec = inner.sessions.get(&child_id).expect("child record");
+            let mut inner = state.orchestration.lock();
+            let rec = inner.sessions.get_mut(&child_id).expect("child record");
             assert!(
                 rec.last_human_input_ms.is_none(),
                 "Spawn initial command must not set last_human_input_ms"
@@ -10816,6 +10839,8 @@ pub(crate) mod tests {
                 rec.last_agent_input_ms.is_some(),
                 "Spawn initial command must record last_agent_input_ms"
             );
+            // Reset last_agent_input_ms so the post-Exec assertion proves Exec itself recorded it.
+            rec.last_agent_input_ms = None;
             // Install a standing permission prompt on the child telemetry.
             let mut tel = rec
                 .telemetry
