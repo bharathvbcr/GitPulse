@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, is_valid_forge_host, lookup_forge_token, validate_https_api_base,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -43,6 +44,12 @@ impl GitLabProvider {
 
     /// Builds an SSRF-validated GitLab REST v4 URL for a project endpoint.
     pub fn project_endpoint(repo: &ForgeRepoRef, suffix: &str) -> Result<Url, CommandError> {
+        if !is_valid_forge_host(&repo.host) {
+            return Err(CommandError::from(format!(
+                "Invalid GitLab host '{}'",
+                repo.host
+            )));
+        }
         let encoded = Self::encode_project_path(&repo.full_path);
         let raw = format!("https://{}/api/v4/projects/{encoded}/{suffix}", repo.host);
         validate_https_api_base(&raw)
@@ -325,9 +332,27 @@ mod tests {
 
         let ssrf_repo = ForgeRepoRef {
             host: "127.0.0.1".to_string(),
-            ..repo
+            ..repo.clone()
         };
         assert!(GitLabProvider::project_endpoint(&ssrf_repo, "merge_requests").is_err());
+
+        for bad_host in [
+            "localhost.:443",
+            "gitlab.com:443",
+            "gitlab.com/evil",
+            "gitlab.com.",
+            "localhost.",
+            "user@gitlab.com",
+        ] {
+            let injected = ForgeRepoRef {
+                host: bad_host.to_string(),
+                ..repo.clone()
+            };
+            assert!(
+                GitLabProvider::project_endpoint(&injected, "merge_requests").is_err(),
+                "expected project_endpoint to reject host '{bad_host}'"
+            );
+        }
     }
 
     #[test]
