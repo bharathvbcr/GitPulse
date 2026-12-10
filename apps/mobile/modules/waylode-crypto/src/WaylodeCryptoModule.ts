@@ -12,6 +12,7 @@ import {
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type PendingDenialEntry,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
@@ -104,6 +105,60 @@ export const WaylodeCrypto = {
     );
     assertNoRawKeyMaterial(preview, "openPreview");
     return preview;
+  },
+
+  /**
+   * Persists a paired host's 32-byte Ed25519 public key into the iOS App Group Keychain
+   * (`gitpulse.host.<id>.ed25519_pub`) or Android `gitpulse_pinned_hosts` SharedPreferences
+   * (`ed25519_pub_<id>`) so push extensions can verify and decrypt previews locally.
+   */
+  async pinHostEd25519PubKey(hostId: string, ed25519PubB64: string): Promise<void> {
+    const trimmedHost = hostId.trim();
+    const trimmedPub = ed25519PubB64.trim();
+    if (!trimmedHost) {
+      throw new Error("pinHostEd25519PubKey requires a non-empty hostId.");
+    }
+    if (!/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(trimmedPub)) {
+      throw new Error(
+        "pinHostEd25519PubKey requires canonical base64 of a 32-byte Ed25519 public key.",
+      );
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.pinHostEd25519PubKey !== "function") {
+      throw new Error("Fail-closed: Native pinHostEd25519PubKey unavailable in this build.");
+    }
+    await binding.pinHostEd25519PubKey(trimmedHost, trimmedPub);
+  },
+
+  /**
+   * Reads queued Android lock-screen Deny actions from `gitpulse_pending_denials`.
+   * Strictly filters to `deny` and `deny_and_interrupt` (Opus M1).
+   */
+  async getPendingDenials(): Promise<PendingDenialEntry[]> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.getPendingDenials !== "function") {
+      return [];
+    }
+    const entries = await binding.getPendingDenials();
+    assertNoRawKeyMaterial(entries, "getPendingDenials");
+    return entries.filter(
+      (entry) =>
+        (entry.decision === "deny" || entry.decision === "deny_and_interrupt") &&
+        typeof entry.ticket_id === "string" &&
+        entry.ticket_id.length > 0,
+    );
+  },
+
+  /**
+   * Removes a processed entry from `gitpulse_pending_denials` after signing & dispatch.
+   */
+  async clearPendingDenial(ticketId: string): Promise<void> {
+    if (!ticketId.trim()) return;
+    const binding = resolveNativeBinding();
+    if (typeof binding.clearPendingDenial !== "function") {
+      return;
+    }
+    await binding.clearPendingDenial(ticketId);
   },
 
   async tunnelInitiatorNew(

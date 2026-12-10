@@ -5,6 +5,7 @@
 //! steering verification delegate directly to the single audited
 //! `waylode-protocol` crate (Opus R1/R2/R6, #20, #23, #31).
 
+use crate::alerts::approval_broker::ApprovalTicketSummary;
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
 use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
@@ -15,21 +16,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::Message;
 pub use waylode_protocol::canonical::steering_text_sha256_hex;
 pub use waylode_protocol::crypto::{
-    sign_relay_request, verify_approval_decision, verify_steering_confirm,
+    seal_preview, sign_relay_request, verify_approval_decision, verify_steering_confirm,
     EpochHandshakeReplayGuard, NoiseHandshake, RelayAuthHeaders, RevocationPolicy, TunnelSession,
     DEVICE_HEADER, NOISE_PARAMS, REPLAY_WINDOW_SIZE, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
 pub use waylode_protocol::wire::{
     ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
     CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame, SessionSnapshot,
-    SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, GPTF_VERSION,
-    MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
+    SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, WakePushKind,
+    GPTF_VERSION, MAX_CONTROL_FRAME_BYTES, MAX_PREVIEW_CT_BYTES, MAX_PTY_FRAME_BYTES,
 };
 use waylode_protocol::ProtocolError;
 
@@ -319,6 +320,56 @@ pub fn build_host_tunnel_url(
     Ok((full, request_uri))
 }
 
+/// Compact E2EE lock-screen preview payload sealed into `WakePushFrame.preview_ct_b64` (Opus R8).
+///
+/// Security invariant: NEVER includes full command bodies or `canonical_input` arguments.
+/// Only carries the repository label, tool name, and metadata needed for tap deep-linking
+/// and lock-screen Deny signing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalWakePreview {
+    pub ticket_id: String,
+    pub host_id: String,
+    pub input_sha256: String,
+    pub expires_at: i64,
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let trimmed = input.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn repo_label_from_cwd(cwd: &str) -> String {
+    Path::new(cwd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| truncate_chars(s, 64))
+        .unwrap_or_else(|| "workspace".to_string())
+}
+
+/// Builds a short JSON preview for an opened approval ticket without full command bodies (Opus R8).
+pub fn build_approval_wake_preview(ticket: &ApprovalTicketSummary) -> ApprovalWakePreview {
+    let repo_label = repo_label_from_cwd(&ticket.cwd);
+    let tool_name = truncate_chars(&ticket.tool_name, 64);
+    ApprovalWakePreview {
+        ticket_id: ticket.ticket_id.clone(),
+        host_id: ticket.host_id.clone(),
+        input_sha256: ticket.input_sha256.clone(),
+        expires_at: ticket.expires_at,
+        title: format!("Approval: {tool_name}"),
+        subtitle: repo_label.clone(),
+        body: format!("{tool_name} in {repo_label} — tap to inspect full command"),
+    }
+}
+
 /// Manages per-mobile-device `waylode_protocol::crypto::TunnelSession`s on the
 /// host, tied to a single `host_epoch`, `EpochHandshakeReplayGuard`, and
 /// mandatory [`RevocationCache`].
@@ -326,6 +377,7 @@ pub struct HostNoiseManager {
     host_device_id: String,
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
+    peer_x25519_pubs: HashMap<String, [u8; 32]>,
     msg1_guard: EpochHandshakeReplayGuard,
 }
 
@@ -335,8 +387,57 @@ impl HostNoiseManager {
             host_device_id: host_device_id.into(),
             host_epoch,
             sessions: HashMap::new(),
+            peer_x25519_pubs: HashMap::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
         }
+    }
+
+    /// Registers a paired mobile peer's static X25519 public key for sealed wake push previews.
+    pub fn register_peer_x25519(&mut self, device_id: impl Into<String>, x25519_pub: [u8; 32]) {
+        self.peer_x25519_pubs.insert(device_id.into(), x25519_pub);
+    }
+
+    /// Builds sealed `RelayWireMessage::WakePush` frames for every paired mobile peer (Opus R8).
+    pub fn build_approval_wake_frames(
+        &self,
+        host_ed25519_seed: &[u8; 32],
+        ticket: &ApprovalTicketSummary,
+        stream_seq: u64,
+    ) -> Vec<RelayWireMessage> {
+        let preview = build_approval_wake_preview(ticket);
+        let Ok(plaintext) = serde_json::to_vec(&preview) else {
+            return Vec::new();
+        };
+
+        let mut peer_ids: Vec<&String> = self.peer_x25519_pubs.keys().collect();
+        peer_ids.sort();
+
+        let mut frames = Vec::with_capacity(peer_ids.len());
+        for peer_id in peer_ids {
+            let Some(peer_x25519_pub) = self.peer_x25519_pubs.get(peer_id) else {
+                continue;
+            };
+            let preview_ct_b64 = match seal_preview(
+                &self.host_device_id,
+                host_ed25519_seed,
+                peer_x25519_pub,
+                &plaintext,
+            ) {
+                Ok(sealed) if sealed.len() <= MAX_PREVIEW_CT_BYTES => {
+                    Some(base64::engine::general_purpose::STANDARD.encode(sealed))
+                }
+                _ => None,
+            };
+            frames.push(RelayWireMessage::WakePush(WakePushFrame {
+                v: GPTF_VERSION,
+                kind: WakePushKind::Approval,
+                host_device: self.host_device_id.clone(),
+                stream_seq,
+                expires_at: ticket.expires_at,
+                preview_ct_b64,
+            }));
+        }
+        frames
     }
 
     pub fn host_device_id(&self) -> &str {
@@ -387,6 +488,14 @@ impl HostNoiseManager {
         let _ = hs.read_message_guarded(msg1, &mut self.msg1_guard)?;
         let msg2 = hs.write_message(&[])?;
         let session = hs.into_transport()?;
+        if let Ok(raw_pub) =
+            base64::engine::general_purpose::STANDARD.decode(cert.x25519_pub_b64.trim())
+        {
+            if let Ok(pub_arr) = <[u8; 32]>::try_from(raw_pub.as_slice()) {
+                self.peer_x25519_pubs
+                    .insert(cert.device_id.clone(), pub_arr);
+            }
+        }
         self.sessions.insert(cert.device_id.clone(), session);
         Ok(msg2)
     }
@@ -396,11 +505,15 @@ impl HostNoiseManager {
         let revoked: Vec<String> = self
             .sessions
             .keys()
+            .chain(self.peer_x25519_pubs.keys())
             .filter(|id| revocations.is_revoked(id))
             .cloned()
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
             .collect();
         for id in &revoked {
             self.sessions.remove(id);
+            self.peer_x25519_pubs.remove(id);
         }
         revoked
     }
@@ -460,6 +573,7 @@ impl HostNoiseManager {
         }
         if revocations.is_revoked(&frame.from_device) {
             self.sessions.remove(&frame.from_device);
+            self.peer_x25519_pubs.remove(&frame.from_device);
             return Err(ProtocolError::Revoked(frame.from_device.clone()));
         }
         // A stream_id that carries no parseable epoch is refused, not skipped:
@@ -659,7 +773,36 @@ pub async fn run_host_tunnel_once(
     noise_mgr: &Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
+    outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    shutdown: watch::Receiver<bool>,
+) -> TunnelSessionEnd {
+    run_host_tunnel_once_with_tickets(
+        params,
+        trust,
+        revocations,
+        noise_mgr,
+        snapshot_provider,
+        inbound_tx,
+        outbound_rx,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Runs one outbound WSS connection to `gitpulse-relay` and emits sealed
+/// `RelayWireMessage::WakePush` frames whenever `ApprovalBroker` opens a ticket
+/// on `ticket_opened_rx`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_host_tunnel_once_with_tickets(
+    params: &HostTunnelParams,
+    trust: &dyn TrustAnchorProvider,
+    revocations: &Arc<Mutex<RevocationCache>>,
+    noise_mgr: &Arc<Mutex<HostNoiseManager>>,
+    snapshot_provider: &dyn InboxSnapshotProvider,
+    inbound_tx: Option<&mpsc::Sender<(String, ControlPlaneEvent)>>,
     mut outbound_rx: Option<&mut mpsc::Receiver<RelayWireMessage>>,
+    mut ticket_opened_rx: Option<&mut broadcast::Receiver<ApprovalTicketSummary>>,
     mut shutdown: watch::Receiver<bool>,
 ) -> TunnelSessionEnd {
     match trust.keychain_status() {
@@ -824,6 +967,35 @@ pub async fn run_host_tunnel_once(
                         if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
                             return TunnelSessionEnd::TransportError(format!("ws send: {e}"));
                         }
+                    }
+                }
+            }
+            maybe_ticket = async {
+                match ticket_opened_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_ticket {
+                    Ok(ticket) => {
+                        snapshot_seq = snapshot_seq.saturating_add(1);
+                        let wake_frames = {
+                            let mgr = noise_mgr
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            mgr.build_approval_wake_frames(&seed, &ticket, snapshot_seq)
+                        };
+                        for wake_msg in wake_frames {
+                            if let Ok(json) = serde_json::to_string(&wake_msg) {
+                                if let Err(e) = ws_sink.send(Message::Text(json.into())).await {
+                                    return TunnelSessionEnd::TransportError(format!("ws send wake_push: {e}"));
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        ticket_opened_rx = None;
                     }
                 }
             }
@@ -1071,5 +1243,77 @@ mod tests {
             host_mgr.open_from_mobile(&valid_frame, &rev_cache).unwrap(),
             event
         );
+    }
+
+    #[test]
+    fn approval_wake_frame_seals_short_preview_without_full_command_body() {
+        use waylode_protocol::crypto::open_preview;
+
+        let host_ed_seed = [0x55u8; 32];
+        let host_ed_pub = ed25519_public_from_secret(&host_ed_seed);
+        let mob_x_secret = [0x66u8; 32];
+        let mob_x_pub = x25519_public_from_secret(&mob_x_secret);
+
+        let mut host_mgr = HostNoiseManager::new("host-mac-1", 7);
+        host_mgr.register_peer_x25519("mob-iphone-1", mob_x_pub);
+
+        let secret_command_arg = "curl -H 'Authorization: Bearer SUPER_SECRET_TOKEN_12345' https://internal.example/deploy";
+        let ticket = ApprovalTicketSummary {
+            ticket_id: "host-mac-1:tkt-42".into(),
+            host_id: "host-mac-1".into(),
+            session_id: "sess-1".into(),
+            dedup_key: "dedup-1".into(),
+            tool_name: "Bash".into(),
+            tool_summary: Some(secret_command_arg.into()),
+            cwd: "/Users/dev/src/GitPulse".into(),
+            input_sha256: "a".repeat(64),
+            canonical_input: format!("{{\"command\":\"{secret_command_arg}\"}}"),
+            waiter_count: 1,
+            issued_at: 1_800_000_000,
+            expires_at: 1_800_000_300,
+        };
+
+        let frames = host_mgr.build_approval_wake_frames(&host_ed_seed, &ticket, 11);
+        assert_eq!(frames.len(), 1);
+        let RelayWireMessage::WakePush(wake) = &frames[0] else {
+            panic!("expected RelayWireMessage::WakePush");
+        };
+        assert_eq!(wake.v, GPTF_VERSION);
+        assert_eq!(wake.kind, WakePushKind::Approval);
+        assert_eq!(wake.host_device, "host-mac-1");
+        assert_eq!(wake.stream_seq, 11);
+        assert_eq!(wake.expires_at, ticket.expires_at);
+
+        let ct_b64 = wake
+            .preview_ct_b64
+            .as_deref()
+            .expect("wake frame must carry sealed preview_ct_b64");
+        let ct_bytes = base64::engine::general_purpose::STANDARD
+            .decode(ct_b64)
+            .expect("valid base64 preview_ct");
+        assert!(
+            ct_bytes.len() <= MAX_PREVIEW_CT_BYTES,
+            "sealed preview {} exceeds {} bytes",
+            ct_bytes.len(),
+            MAX_PREVIEW_CT_BYTES
+        );
+
+        let opened = open_preview(&ct_bytes, &mob_x_secret, &host_ed_pub, "host-mac-1")
+            .expect("mobile device must open sealed preview with pinned host Ed25519 pubkey");
+        let opened_str = String::from_utf8(opened).expect("utf8 preview json");
+        assert!(
+            !opened_str.contains("SUPER_SECRET_TOKEN_12345"),
+            "Opus R8 violation: preview plaintext must never include full command arguments"
+        );
+
+        let preview: ApprovalWakePreview =
+            serde_json::from_str(&opened_str).expect("valid ApprovalWakePreview JSON");
+        assert_eq!(preview.ticket_id, "host-mac-1:tkt-42");
+        assert_eq!(preview.host_id, "host-mac-1");
+        assert_eq!(preview.input_sha256, "a".repeat(64));
+        assert_eq!(preview.subtitle, "GitPulse");
+        assert!(preview.title.contains("Bash"));
+        assert!(preview.body.contains("Bash"));
+        assert!(preview.body.contains("GitPulse"));
     }
 }

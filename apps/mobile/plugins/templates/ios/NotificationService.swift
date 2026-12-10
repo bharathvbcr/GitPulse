@@ -65,6 +65,15 @@ final class NotificationService: UNNotificationServiceExtension {
                 mutableContent.userInfo["ticket_id"] = ticketId
                 mutableContent.userInfo["deep_link"] = "gitpulse://approvals/\(ticketId)"
             }
+            if let hostId = preview.hostId {
+                mutableContent.userInfo["host_id"] = hostId
+            }
+            if let inputSha256 = preview.inputSha256 {
+                mutableContent.userInfo["input_sha256"] = inputSha256
+            }
+            if let expiresAt = preview.expiresAt {
+                mutableContent.userInfo["expires_at"] = expiresAt
+            }
         } catch {
             applyGenericFallback(to: mutableContent)
         }
@@ -89,12 +98,18 @@ final class NotificationService: UNNotificationServiceExtension {
 
     private struct DecryptedPreview: Decodable {
         let ticketId: String?
+        let hostId: String?
+        let inputSha256: String?
+        let expiresAt: Int64?
         let title: String
         let subtitle: String
         let body: String
 
         enum CodingKeys: String, CodingKey {
             case ticketId = "ticket_id"
+            case hostId = "host_id"
+            case inputSha256 = "input_sha256"
+            case expiresAt = "expires_at"
             case title
             case subtitle
             case body

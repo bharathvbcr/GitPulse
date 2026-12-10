@@ -85,6 +85,54 @@ class WaylodeCryptoModule : Module() {
             )
         }
 
+        AsyncFunction("pinHostEd25519PubKey") { hostId: String, ed25519PubB64: String ->
+            val trimmedHost = hostId.trim()
+            require(trimmedHost.isNotEmpty()) { "pinHostEd25519PubKey requires a non-empty hostId." }
+            val decoded = Base64.decode(ed25519PubB64.trim(), Base64.DEFAULT)
+            require(decoded.size == 32) { "pinHostEd25519PubKey requires a 32-byte Ed25519 public key." }
+            val canonicalB64 = Base64.encodeToString(decoded, Base64.NO_WRAP)
+            val prefs = reactContext.getSharedPreferences("gitpulse_pinned_hosts", Context.MODE_PRIVATE)
+            prefs.edit().putString("ed25519_pub_$trimmedHost", canonicalB64).apply()
+        }
+
+        AsyncFunction("getPendingDenials") {
+            val prefs = reactContext.getSharedPreferences("gitpulse_pending_denials", Context.MODE_PRIVATE)
+            val result = mutableListOf<Map<String, Any>>()
+            for ((ticketId, raw) in prefs.all) {
+                val str = raw as? String ?: continue
+                val parts = str.split("|")
+                if (parts.size < 4) continue
+                val decision = parts[0]
+                // Opus M1: strictly allow ONLY deny and deny_and_interrupt.
+                if (decision != "deny" && decision != "deny_and_interrupt") continue
+                val hostId = parts[1]
+                val inputSha256 = parts[2]
+                val (expiresAt, createdAtMs) = if (parts.size >= 5) {
+                    (parts[3].toLongOrNull() ?: (System.currentTimeMillis() / 1000L + 300L)) to
+                        (parts[4].toLongOrNull() ?: System.currentTimeMillis())
+                } else {
+                    (System.currentTimeMillis() / 1000L + 300L) to
+                        (parts[3].toLongOrNull() ?: System.currentTimeMillis())
+                }
+                result.add(
+                    mapOf(
+                        "ticket_id" to ticketId,
+                        "host_id" to hostId,
+                        "input_sha256" to inputSha256,
+                        "decision" to decision,
+                        "expires_at" to expiresAt,
+                        "created_at_ms" to createdAtMs,
+                    ),
+                )
+            }
+            result
+        }
+
+        AsyncFunction("clearPendingDenial") { ticketId: String ->
+            val prefs = reactContext.getSharedPreferences("gitpulse_pending_denials", Context.MODE_PRIVATE)
+            prefs.edit().remove(ticketId).apply()
+        }
+
         AsyncFunction("tunnelInitiatorNew") { params: Map<String, Any?> ->
             val remoteCertJson = params["remote_cert_json"] as? String ?: ""
             val revocationsJson = params["revocations_json"] as? String ?: ""

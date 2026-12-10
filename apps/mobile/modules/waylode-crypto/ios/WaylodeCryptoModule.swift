@@ -91,6 +91,50 @@ public final class WaylodeCryptoModule: Module {
             return parsed
         }
 
+        AsyncFunction("pinHostEd25519PubKey") { (hostId: String, ed25519PubB64: String) throws in
+            let trimmedHost = hostId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard
+                !trimmedHost.isEmpty,
+                let pubBytes = Data(base64Encoded: ed25519PubB64.trimmingCharacters(in: .whitespacesAndNewlines)),
+                pubBytes.count == 32
+            else {
+                throw NSError(domain: "WaylodeCrypto", code: 1009, userInfo: [
+                    NSLocalizedDescriptionKey: "pinHostEd25519PubKey requires a non-empty hostId and 32-byte Ed25519 public key.",
+                ])
+            }
+            let account = "gitpulse.host.\(trimmedHost).ed25519_pub"
+            let deleteQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.appGroup,
+                kSecAttrAccount as String: account,
+                kSecAttrAccessGroup as String: Self.appGroup,
+            ]
+            SecItemDelete(deleteQuery as CFDictionary)
+
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: Self.appGroup,
+                kSecAttrAccount as String: account,
+                kSecAttrAccessGroup as String: Self.appGroup,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                kSecValueData as String: pubBytes,
+            ]
+            let status = SecItemAdd(addQuery as CFDictionary, nil)
+            guard status == errSecSuccess else {
+                throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to persist pinned host Ed25519 public key in App Group Keychain.",
+                ])
+            }
+        }
+
+        AsyncFunction("getPendingDenials") { () -> [[String: Any]] in
+            return []
+        }
+
+        AsyncFunction("clearPendingDenial") { (_: String) in
+            // iOS foregrounds directly into the notification response listener.
+        }
+
         AsyncFunction("tunnelInitiatorNew") { (params: [String: Any]) throws -> [String: String] in
             guard
                 let remoteCertJson = params["remote_cert_json"] as? String,

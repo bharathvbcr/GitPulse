@@ -95,6 +95,15 @@ export interface DenyOnlySignRequest {
   readonly expires_at: number;
 }
 
+export interface PendingDenialEntry {
+  readonly ticket_id: string;
+  readonly host_id: string;
+  readonly input_sha256: string;
+  readonly decision: DenyOnlyDecisionKind;
+  readonly expires_at: number;
+  readonly created_at_ms: number;
+}
+
 /**
  * Hardware P-256 signed steering confirmation (Opus #23 P1 steering authenticity).
  * Domain: `gitpulse-steering/v1\n` + canonical sorted JSON.
@@ -177,6 +186,9 @@ export interface NativeWaylodeCryptoBinding {
     senderEd25519PubB64: string,
     expectedSenderDeviceId: string,
   ): Promise<DecryptedPushPreview>;
+  pinHostEd25519PubKey?(hostId: string, ed25519PubB64: string): Promise<void>;
+  getPendingDenials?(): Promise<PendingDenialEntry[]>;
+  clearPendingDenial?(ticketId: string): Promise<void>;
   tunnelInitiatorNew(params: TunnelInitiatorParams): Promise<{
     session_id: string;
     handshake_init_b64: string;
