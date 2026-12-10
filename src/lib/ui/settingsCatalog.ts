@@ -779,13 +779,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "profiles-presets",
     section: "profiles",
     label: "Workspace presets",
-    keywords: "preset presets full agentic pure git minimal workspace profile apply",
+    keywords: "preset presets full agentic pure git minimal code review compact focus workspace profile layout ergonomics apply",
   },
   {
     id: "profiles-portable",
     section: "profiles",
-    label: "Portable profile export & import",
-    keywords: "export import profile json tools.json backup restore portable share copy settings",
+    label: "Saved profiles & portable export",
+    keywords: "saved profiles shelf save delete export import profile json tools.json backup restore portable share copy settings",
   },
   {
     id: "update-now",

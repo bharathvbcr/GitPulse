@@ -6,6 +6,7 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { focusModeStore } from "../stores/focusModeStore";
   import { isPromptOpen } from "../stores/modalStore";
   import { sameRepo, isCaseInsensitiveFs, displayName } from "../repos/paths";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
@@ -78,13 +79,17 @@
   let effectiveSearchText = $derived(parsed.text);
   let currentMode = $derived(PALETTE_MODES.find(entry => entry.mode === mode) ?? PALETTE_MODES[0]);
   let repoPath = $derived($currentRepoPath);
-  let commands = $derived([
-    ...buildCommands($repoStore, changeMode, { onClone, onRebase }),
-    ...buildModPaletteItems(
-      activeModPaletteCommands($modStore),
-      $featureStore.disabled,
-    ),
-  ]);
+  let commands = $derived.by(() => {
+    void $interfaceStore;
+    void $focusModeStore;
+    return [
+      ...buildCommands($repoStore, changeMode, { onClone, onRebase }),
+      ...buildModPaletteItems(
+        activeModPaletteCommands($modStore),
+        $featureStore.disabled,
+      ),
+    ];
+  });
   let isRemoteSearch = $derived(mode === "files" || mode === "symbols" || mode === "workspace");
   let symbolSearchNote = $derived(mode === "symbols" ? searchResult.note : null);
   let workspaceSearchNote = $derived(mode === "workspace" ? searchResult.note : null);

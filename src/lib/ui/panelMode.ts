@@ -1,51 +1,24 @@
-import { writable, type Readable } from "svelte/store";
+import { derived, writable, type Readable } from "svelte/store";
+import { interfaceStore } from "../stores/interfaceStore";
+import {
+  DEFAULT_PANEL_MODES,
+  PANEL_MODE_STORAGE_KEY,
+  isPanelMode,
+  parsePanelModes,
+  sanitizePanelModes,
+  type PanelMode,
+  type PanelModes,
+} from "./panelModeConfig";
 
-/**
- * How the sidebar and the terminal dock take their room (DESIGN_LANGUAGE §8.5).
- *
- * `docked` is the layout the app has always had: the panel owns a column or a
- * row, the workspace reflows around it, and a toggle animates the size once.
- * `overlay` keeps the workspace at its collapsed layout and floats the open
- * panel above it, sliding on the compositor (transform and opacity only).
- * Which one is the default is the owner's decision (§14, decision 1); it is
- * `docked` until that is made, so no one's layout changes under them.
- */
-export type PanelMode = "docked" | "overlay";
-
-export interface PanelModes {
-  sidebar: PanelMode;
-  dock: PanelMode;
-}
-
-export const PANEL_MODE_STORAGE_KEY = "gitpulse_panel_modes";
-
-export const DEFAULT_PANEL_MODES: Readonly<PanelModes> = Object.freeze({
-  sidebar: "docked",
-  dock: "docked",
-});
-
-export function isPanelMode(value: unknown): value is PanelMode {
-  return value === "docked" || value === "overlay";
-}
-
-/** Field-wise defensive parse: one bad field falls back alone. */
-export function parsePanelModes(raw: string | null): PanelModes {
-  if (!raw) return { ...DEFAULT_PANEL_MODES };
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw) as unknown;
-  } catch {
-    return { ...DEFAULT_PANEL_MODES };
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { ...DEFAULT_PANEL_MODES };
-  }
-  const record = parsed as Record<string, unknown>;
-  return {
-    sidebar: isPanelMode(record.sidebar) ? record.sidebar : DEFAULT_PANEL_MODES.sidebar,
-    dock: isPanelMode(record.dock) ? record.dock : DEFAULT_PANEL_MODES.dock,
-  };
-}
+export {
+  DEFAULT_PANEL_MODES,
+  PANEL_MODE_STORAGE_KEY,
+  isPanelMode,
+  parsePanelModes,
+  sanitizePanelModes,
+  type PanelMode,
+  type PanelModes,
+};
 
 function readStorage(): Storage | null {
   try {
@@ -61,6 +34,12 @@ export interface PanelModeStore extends Readable<PanelModes> {
   toggle(panel: keyof PanelModes): void;
 }
 
+/**
+ * Standalone storage-backed panel mode store kept for unit tests and isolated
+ * harnesses. Production consumers use `panelModes` below, which delegates to
+ * `interfaceStore` so workspace presets and saved profiles own panel modes
+ * alongside the rest of layout geometry.
+ */
 export function createPanelModeStore(storage: Pick<Storage, "getItem" | "setItem"> | null = readStorage()): PanelModeStore {
   const { subscribe, update } = writable<PanelModes>(parsePanelModes(storage?.getItem(PANEL_MODE_STORAGE_KEY) ?? null));
 
@@ -81,4 +60,8 @@ export function createPanelModeStore(storage: Pick<Storage, "getItem" | "setItem
   };
 }
 
-export const panelModes = createPanelModeStore();
+export const panelModes: PanelModeStore = {
+  subscribe: derived(interfaceStore, (prefs) => prefs.panelModes).subscribe,
+  set: (panel, mode) => interfaceStore.setPanelMode(panel, mode),
+  toggle: (panel) => interfaceStore.togglePanelMode(panel),
+};

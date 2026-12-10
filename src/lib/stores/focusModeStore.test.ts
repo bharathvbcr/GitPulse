@@ -27,8 +27,14 @@ vi.mock("./repoStore", () => {
   };
 });
 
-import { focusModeStore } from "./focusModeStore";
+import {
+  FOCUS_MODE_STORAGE_KEY,
+  createFocusModeStore,
+  focusModeStore,
+  parsePersistedFocusMode,
+} from "./focusModeStore";
 import { interfaceStore } from "./interfaceStore";
+import { featureStore } from "../features/featureStore";
 
 describe("focusModeStore drives the app layout", () => {
   beforeEach(() => {
@@ -70,5 +76,68 @@ describe("focusModeStore drives the app layout", () => {
     expect(get(interfaceStore).hiddenViews).toContain("code");
     expect(repo.setActiveTab).not.toHaveBeenCalled();
     expect(repo.setTerminalOpen).not.toHaveBeenCalled();
+  });
+
+  it("persists active Agent Focus and restore snapshot across reloads and restores pre-focus state on exit", () => {
+    const data: Record<string, string> = {};
+    const storage = {
+      getItem: (key: string) => data[key] ?? null,
+      setItem: (key: string, value: string) => { data[key] = value; },
+      removeItem: (key: string) => { delete data[key]; },
+    };
+
+    repo.setSession({ currentPath: "/work/app", activeTab: "history", terminalOpen: false });
+    interfaceStore.showAllViews();
+    interfaceStore.setViewHidden("insights", true);
+
+    const beforeReload = createFocusModeStore(storage);
+    const entered = beforeReload.enter("work");
+    expect(entered.active).toBe(true);
+    expect(data[FOCUS_MODE_STORAGE_KEY]).toBeTruthy();
+
+    // Simulate app reload: fresh store instance reconciles active state & snapshot from storage.
+    repo.setSession({ currentPath: "/work/app", activeTab: "work", terminalOpen: true });
+    const afterReload = createFocusModeStore(storage);
+    expect(afterReload.getState().active).toBe(true);
+    expect(afterReload.getState().snapshot).toEqual({
+      previousHiddenViews: ["insights"],
+      previousActiveTab: "history",
+      previousDockExpanded: false,
+    });
+
+    const exited = afterReload.exit();
+    expect(exited.active).toBe(false);
+    expect(data[FOCUS_MODE_STORAGE_KEY]).toBeUndefined();
+    expect(get(interfaceStore).hiddenViews).toEqual(["insights"]);
+    expect(repo.setActiveTab).toHaveBeenLastCalledWith("history");
+    expect(repo.setTerminalOpen).toHaveBeenLastCalledWith(false);
+  });
+
+  it("respects featureStore.disabled and focuses work when view:mavi is disabled", () => {
+    repo.setSession({ currentPath: "/work/app", activeTab: "code", terminalOpen: false });
+    const subSpy = vi.spyOn(featureStore, "subscribe").mockImplementation((run) => {
+      run({
+        disabled: ["view:mavi"],
+        unknown: [],
+        unreadable: false,
+        error: null,
+        loaded: true,
+      });
+      return () => {};
+    });
+    try {
+      const store = createFocusModeStore(null);
+      const entered = store.enter("mavi");
+      expect(entered.activeTab).toBe("work");
+      expect(repo.setActiveTab).toHaveBeenLastCalledWith("work");
+    } finally {
+      subSpy.mockRestore();
+    }
+  });
+
+  it("defensively parses corrupt persisted focus payloads", () => {
+    expect(parsePersistedFocusMode(null)).toEqual({ active: false, snapshot: null });
+    expect(parsePersistedFocusMode("{bad")).toEqual({ active: false, snapshot: null });
+    expect(parsePersistedFocusMode('{"active":true}')).toEqual({ active: false, snapshot: null });
   });
 });

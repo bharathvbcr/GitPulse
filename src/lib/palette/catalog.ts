@@ -3,7 +3,11 @@ import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode,
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
+import { focusModeStore } from "../stores/focusModeStore";
 import { askText } from "../stores/modalStore";
+import { WORKSPACE_PRESETS, formatLayoutSummary } from "../settings/profiles";
+import { applySavedProfile, applyWorkspacePreset } from "../settings/applyWorkspacePreset";
+import { runRegisteredAction } from "./actionRegistry";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
 import { featureReasonForItem } from "../features/clamp";
@@ -198,6 +202,100 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   };
   // Read once per build, like `state`: the palette is rebuilt when it opens.
   const harness = get(harnessStore);
+  const prefs = get(interfaceStore);
+  const focusActive = get(focusModeStore).active;
+  const presetCommands: PaletteItem[] = WORKSPACE_PRESETS.map((preset) => {
+    const ergonomics = formatLayoutSummary(preset.prefsPatch);
+    return {
+      id: `preset:${preset.id}`,
+      label: `Apply workspace preset: ${preset.name}`,
+      description: ergonomics ? `${preset.summary} · ${ergonomics}` : preset.summary,
+      keywords: `workspace preset profile layout ergonomics ${preset.id} ${preset.name} ${ergonomics}`,
+      category: "Workspace presets",
+      icon: LayoutGrid,
+      badge: prefs.activeProfileId === preset.id ? "Active" : undefined,
+      action: async () => {
+        const res = await applyWorkspacePreset(preset);
+        if (!res.ok) throw Error(res.error ?? `Preset "${preset.name}" couldn't be applied.`);
+      },
+    };
+  });
+  const savedProfileCommands: PaletteItem[] = prefs.savedProfiles.map((profile) => {
+    const ergonomics = formatLayoutSummary(profile.payload);
+    return {
+      id: `profile:${profile.id}`,
+      label: `Switch to saved profile: ${profile.name}`,
+      description: ergonomics || "Apply saved workspace profile",
+      keywords: `saved profile workspace preset layout ${profile.name} ${ergonomics}`,
+      category: "Saved profiles",
+      icon: Layers,
+      badge: prefs.activeProfileId === profile.id ? "Active" : undefined,
+      action: async () => {
+        const res = await applySavedProfile(profile);
+        if (!res.ok) throw Error(res.error ?? `Profile "${profile.name}" couldn't be applied.`);
+      },
+    };
+  });
+  const layoutCommands: PaletteItem[] = [
+    {
+      id: "focus.toggle",
+      label: "Toggle Agent Focus",
+      description: focusActive
+        ? "Exit Agent Focus and restore your previous tabs and dock state"
+        : "Focus Work and Mavi with the terminal dock expanded",
+      keywords: "agent focus mode enter exit zen hide secondary tabs dock",
+      category: "Layout",
+      icon: Compass,
+      shortcut: "⌘⇧Z",
+      badge: focusActive ? "Active" : undefined,
+      action: () => { runRegisteredAction("focus.toggle"); },
+    },
+    {
+      id: "layout.sidebarSide",
+      label: `Move sidebar to ${prefs.sidebarSide === "left" ? "right" : "left"}`,
+      description: `Current sidebar side: ${prefs.sidebarSide}`,
+      keywords: "layout geometry sidebar side left right position",
+      category: "Layout",
+      icon: LayoutGrid,
+      action: () => { runRegisteredAction("layout.sidebarSide"); },
+    },
+    {
+      id: "layout.dockPosition",
+      label: `Move terminal dock to ${prefs.terminalDockPosition === "bottom" ? "right" : "bottom"}`,
+      description: `Current terminal dock position: ${prefs.terminalDockPosition}`,
+      keywords: "layout geometry terminal dock position bottom right edge",
+      category: "Layout",
+      icon: Terminal,
+      action: () => { runRegisteredAction("layout.dockPosition"); },
+    },
+    {
+      id: "layout.density",
+      label: `Cycle interface density (${prefs.density})`,
+      description: "Cycle between compact, comfortable, and spacious density",
+      keywords: "layout geometry density compact comfortable spacious spacing",
+      category: "Layout",
+      icon: Layers,
+      action: () => { runRegisteredAction("layout.density"); },
+    },
+    {
+      id: "layout.panelMode.sidebar",
+      label: `Switch sidebar to ${prefs.panelModes.sidebar === "docked" ? "overlay" : "docked"} mode`,
+      description: `Current sidebar panel mode: ${prefs.panelModes.sidebar}`,
+      keywords: "layout geometry sidebar panel mode docked overlay floating",
+      category: "Layout",
+      icon: LayoutGrid,
+      action: () => { runRegisteredAction("layout.panelMode.sidebar"); },
+    },
+    {
+      id: "layout.panelMode.dock",
+      label: `Switch terminal dock to ${prefs.panelModes.dock === "docked" ? "overlay" : "docked"} mode`,
+      description: `Current terminal dock panel mode: ${prefs.panelModes.dock}`,
+      keywords: "layout geometry terminal dock panel mode docked overlay floating",
+      category: "Layout",
+      icon: Terminal,
+      action: () => { runRegisteredAction("layout.panelMode.dock"); },
+    },
+  ];
   const views: PaletteItem[] = Object.values(VIEW_REGISTRY).flatMap(view => [
     { id: view.id, label: view.paletteCommand ?? `Open ${view.label}`, description: view.summary, category: "Views", icon: icons[view.id], disabledReason: unavailable, action: () => {
       interfaceStore.setGlobalSurface("repository");
@@ -415,6 +513,9 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "zoom_in", label: "Zoom in", keywords: "zoom in", category: "Appearance", icon: Plus, shortcut: "⌘+", action: () => interfaceStore.zoomIn() },
     { id: "zoom_out", label: "Zoom out", keywords: "zoom out", category: "Appearance", icon: Search, shortcut: "⌘−", action: () => interfaceStore.zoomOut() },
     { id: "zoom_reset", label: "Actual size", keywords: "zoom reset", category: "Appearance", icon: RefreshCw, shortcut: "⌘0", action: () => interfaceStore.resetZoom() },
+    ...presetCommands,
+    ...savedProfileCommands,
+    ...layoutCommands,
     { id: "shortcuts", label: "Keyboard shortcuts cheat sheet", category: "Help", icon: Keyboard, shortcut: "⌘/", closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
     { id: "terminal_flicker", label: "Mark terminal flicker", description: "Stamp this moment and copy the last minute of terminal resizes, renderer swaps and context losses", keywords: "terminal flicker resize repaint renderer webgl glitch", category: "Help", icon: Bug, closeBefore: true, action: () => import("../terminal/resizeLogDiagnostics").then(({ markTerminalFlicker }) => markTerminalFlicker()).then(({ copied }) => { toastStore.add(copied ? { kind: "success", message: "Terminal flicker marked; the last minute of resizes is on the clipboard." } : { kind: "warning", message: "Terminal flicker marked, but the clipboard refused the report. In the desktop app the resize lines are in the app log." }); }).catch((error: unknown) => { toastStore.add({ kind: "error", message: `Terminal flicker was not marked: ${error instanceof Error ? error.message : String(error)}` }); }) },
     { id: "diagnostics", label: "Open diagnostics", category: "Help", icon: Bug, closeBefore: true, action: () => dispatch("gitpulse:diagnostics") },

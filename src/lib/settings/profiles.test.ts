@@ -5,7 +5,9 @@ import { FEATURE_CATALOG, isKnownFeature, isPinned } from "../features/catalog";
 import {
   PROFILE_SCHEMA_ID,
   WORKSPACE_PRESETS,
+  describeLayoutErgonomics,
   exportProfileDocument,
+  formatLayoutSummary,
   validateProfileImport,
 } from "./profiles";
 
@@ -13,13 +15,15 @@ import {
 const RUST_SHAPE = /^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$/;
 
 describe("profiles export/import and presets", () => {
-  it("exports an allow-listed profile and round-trips valid fields while skipping invalid or extra keys", () => {
+  it("exports an allow-listed profile and round-trips valid fields including panelModes while skipping invalid or extra keys", () => {
     interfaceStore.reset();
     interfaceStore.setSidebarSide("right");
+    interfaceStore.setPanelModes({ sidebar: "overlay", dock: "docked" });
 
     const doc = exportProfileDocument(get(interfaceStore), "Workstation", ["view:mavi"]);
     expect(doc.schema).toBe(PROFILE_SCHEMA_ID);
     expect(doc.settings.sidebarSide).toBe("right");
+    expect(doc.settings.panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
     expect(doc.settings.disabledFeatures).toEqual(["view:mavi"]);
 
     const dirtyDoc = {
@@ -34,11 +38,41 @@ describe("profiles export/import and presets", () => {
     const validated = validateProfileImport(dirtyDoc);
     expect(validated.ok).toBe(true);
     expect(validated.patch.sidebarSide).toBe("right");
+    expect(validated.patch.panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
     expect(validated.patch.zenMode).toBe(true);
     expect(validated.patch.uiFontScale).toBeUndefined();
     expect(validated.disabledFeatures).toEqual(["view:mavi"]);
     expect(validated.skippedFields).toEqual(expect.arrayContaining(["uiFontScale", "evilSecretKey"]));
     expect((validated.patch as Record<string, unknown>).evilSecretKey).toBeUndefined();
+  });
+
+  it("handles missing or partially invalid panelModes safely for backward-compatible waylode-profile/1 imports", () => {
+    const legacy = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      name: "Legacy",
+      settings: { sidebarSide: "right", density: "compact" },
+    });
+    expect(legacy.ok).toBe(true);
+    expect(legacy.patch.panelModes).toBeUndefined();
+    expect(legacy.skippedFields).toEqual([]);
+
+    const partial = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      name: "Partial",
+      settings: { panelModes: { sidebar: "overlay", dock: "floating" } },
+    });
+    expect(partial.ok).toBe(true);
+    expect(partial.patch.panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
+    expect(partial.skippedFields).toContain("panelModes.dock");
+
+    const badType = validateProfileImport({
+      schema: PROFILE_SCHEMA_ID,
+      name: "Bad",
+      settings: { panelModes: "overlay" },
+    });
+    expect(badType.ok).toBe(true);
+    expect(badType.patch.panelModes).toBeUndefined();
+    expect(badType.skippedFields).toContain("panelModes");
   });
 
   it("filters imported disabled ids through the catalog so one bad id cannot fail the whole save", () => {
@@ -77,8 +111,26 @@ describe("profiles export/import and presets", () => {
     expect(absent.disabledFeatures).toBeNull();
   });
 
-  it("defines distinct built-in onboarding presets", () => {
-    expect(WORKSPACE_PRESETS.map((p) => p.id)).toEqual(["full-agentic", "pure-git", "minimal"]);
+  it("defines distinct built-in workspace presets with complete layout geometry", () => {
+    expect(WORKSPACE_PRESETS.map((p) => p.id)).toEqual([
+      "full-agentic",
+      "pure-git",
+      "minimal",
+      "code-review",
+      "compact-focus",
+    ]);
+    for (const preset of WORKSPACE_PRESETS) {
+      expect(preset.prefsPatch.sidebarSide, preset.id).toMatch(/^(left|right)$/);
+      expect(preset.prefsPatch.terminalDockPosition, preset.id).toMatch(/^(bottom|right)$/);
+      expect(preset.prefsPatch.density, preset.id).toMatch(/^(compact|comfortable|spacious)$/);
+      expect(preset.prefsPatch.diffLayout, preset.id).toMatch(/^(unified|split)$/);
+      expect(preset.prefsPatch.panelModes, preset.id).toEqual({
+        sidebar: expect.stringMatching(/^(docked|overlay)$/),
+        dock: expect.stringMatching(/^(docked|overlay)$/),
+      });
+      expect(describeLayoutErgonomics(preset.prefsPatch).length).toBeGreaterThanOrEqual(4);
+      expect(formatLayoutSummary(preset.prefsPatch)).toContain("Sidebar");
+    }
   });
 
   it("only turns off ids the one grammar knows, and never a hide or a pinned id", () => {

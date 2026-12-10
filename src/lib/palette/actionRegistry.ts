@@ -1,10 +1,15 @@
 import { Layers, Sparkles } from "@lucide/svelte";
+import { get } from "svelte/store";
 import type { PaletteItem } from "./model";
 import { repoStore } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
+import { focusModeStore } from "../stores/focusModeStore";
 import { themeStore } from "../stores/themeStore";
+import type { Density } from "../ui/appearance/density";
 import { isViewTab, type ViewTab } from "../repos/persist";
 import { featureReason, sectionOff, viewDisabled } from "../features/clamp";
+
+const DENSITY_CYCLE: readonly Density[] = ["compact", "comfortable", "spacious"];
 
 export type RegisteredActionId =
   | "view.work"
@@ -18,6 +23,12 @@ export type RegisteredActionId =
   | "surface.tasks"
   | "dock.toggle"
   | "zen.toggle"
+  | "focus.toggle"
+  | "layout.sidebarSide"
+  | "layout.dockPosition"
+  | "layout.density"
+  | "layout.panelMode.sidebar"
+  | "layout.panelMode.dock"
   | "theme.toggle"
   | "settings.open"
   | "shortcuts.open"
@@ -52,6 +63,42 @@ export const ACTION_REGISTRY: Readonly<Record<RegisteredActionId, RegisteredActi
   "surface.tasks": { id: "surface.tasks", label: "Open Tasks", feature: "surface:tasks", run: () => interfaceStore.setGlobalSurface("tasks") },
   "dock.toggle": { id: "dock.toggle", label: "Toggle Terminal Dock", feature: "hide:terminal", run: () => repoStore.toggleTerminal() },
   "zen.toggle": { id: "zen.toggle", label: "Toggle Zen Mode", run: () => interfaceStore.toggleZenMode() },
+  "focus.toggle": { id: "focus.toggle", label: "Toggle Agent Focus", run: () => { focusModeStore.toggle(); } },
+  "layout.sidebarSide": {
+    id: "layout.sidebarSide",
+    label: "Toggle Sidebar Side",
+    run: () => {
+      const side = get(interfaceStore).sidebarSide;
+      interfaceStore.setSidebarSide(side === "left" ? "right" : "left");
+    },
+  },
+  "layout.dockPosition": {
+    id: "layout.dockPosition",
+    label: "Toggle Terminal Dock Position",
+    run: () => {
+      const pos = get(interfaceStore).terminalDockPosition;
+      interfaceStore.setTerminalDockPosition(pos === "bottom" ? "right" : "bottom");
+    },
+  },
+  "layout.density": {
+    id: "layout.density",
+    label: "Cycle Interface Density",
+    run: () => {
+      const current = get(interfaceStore).density;
+      const next = DENSITY_CYCLE[(DENSITY_CYCLE.indexOf(current) + 1) % DENSITY_CYCLE.length];
+      interfaceStore.setDensity(next);
+    },
+  },
+  "layout.panelMode.sidebar": {
+    id: "layout.panelMode.sidebar",
+    label: "Toggle Sidebar Panel Mode",
+    run: () => interfaceStore.togglePanelMode("sidebar"),
+  },
+  "layout.panelMode.dock": {
+    id: "layout.panelMode.dock",
+    label: "Toggle Terminal Dock Panel Mode",
+    run: () => interfaceStore.togglePanelMode("dock"),
+  },
   "theme.toggle": { id: "theme.toggle", label: "Toggle Dark / Light Appearance", run: () => themeStore.toggle() },
   "settings.open": { id: "settings.open", label: "Open Settings", run: () => dispatchWindowEvent("gitpulse:settings") },
   "shortcuts.open": { id: "shortcuts.open", label: "Open Keyboard Shortcuts", run: () => dispatchWindowEvent("gitpulse:shortcuts") },
