@@ -25,12 +25,20 @@ export interface CoverageArtifact {
   skipped: boolean;
   skip_reason?: string | null;
   totals: CoverageTotals;
+  /** Filesystem modification time of this artifact in Unix epoch milliseconds, when readable. Absent on older reports. */
+  modified_at_ms?: number | null;
   /** Files dropped because the source changed after the report was written. Absent on older reports. */
   stale_files?: number;
   /** Reported files that match no repository file, left out of every total. Absent on older reports. */
   unresolved_files?: number;
   /** Hit lines past the end of their source file, dropped. Absent on older reports. */
   lines_past_eof?: number;
+}
+
+export interface StaleCoverageFile {
+  path: string;
+  language: string;
+  color_hex: string;
 }
 
 export interface FileCoverageSummary {
@@ -98,4 +106,6 @@ export interface CoverageReport {
   go_modules?: string[];
   /** Whether a bound cut the module search short; a partial list means partial coverage. */
   go_modules_partial?: boolean;
+  /** Files dropped because source changed after the coverage artifact was written. Absent on older reports. */
+  stale_files?: StaleCoverageFile[];
 }

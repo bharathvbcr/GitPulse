@@ -224,6 +224,11 @@ pub struct CoverageArtifact {
     pub skipped: bool,
     pub skip_reason: Option<String>,
     pub totals: CoverageTotals,
+    /// Filesystem modification time of this artifact in Unix epoch
+    /// milliseconds, when readable. `None` when metadata was unavailable or
+    /// predates the Unix epoch.
+    #[serde(default)]
+    pub modified_at_ms: Option<u64>,
     /// Files whose hits were dropped because the source changed after this
     /// report was written (the data describes code that no longer exists).
     #[serde(default)]
@@ -238,7 +243,7 @@ pub struct CoverageArtifact {
 }
 
 impl CoverageArtifact {
-    fn skipped(cand: &Candidate, reason: String) -> Self {
+    fn skipped(cand: &Candidate, reason: String, modified_at_ms: Option<u64>) -> Self {
         Self {
             path: cand.rel.clone(),
             format: cand.format.as_str().to_string(),
@@ -246,11 +251,23 @@ impl CoverageArtifact {
             skipped: true,
             skip_reason: Some(reason),
             totals: CoverageTotals::default(),
+            modified_at_ms,
             stale_files: 0,
             unresolved_files: 0,
             lines_past_eof: 0,
         }
     }
+}
+
+/// A repository file whose coverage hits were dropped because the source file
+/// on disk changed after the coverage artifact was written. Kept separate from
+/// `CoverageReport::files` so stale paths never inflate `overall` or language
+/// totals while remaining selectable in the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleCoverageFile {
+    pub path: String,
+    pub language: String,
+    pub color_hex: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -328,6 +345,11 @@ pub struct CoverageReport {
     /// means partial coverage, so it is never left implicit.
     #[serde(default)]
     pub go_modules_partial: bool,
+    /// Files whose hits were dropped because source changed after the coverage
+    /// artifact was written, bounded by the scan file cap. Never counted in
+    /// `overall` or `languages`.
+    #[serde(default)]
+    pub stale_files: Vec<StaleCoverageFile>,
 }
 
 /// Aggregated coverage for one detected language across every artifact that
@@ -552,6 +574,7 @@ impl CoverageScanner {
                     limit_notices: Vec::new(),
                     go_modules: Vec::new(),
                     go_modules_partial: false,
+                    stale_files: Vec::new(),
                 },
                 Arc::new(HashMap::new()),
             ));
@@ -663,6 +686,8 @@ impl CoverageScanner {
 
         let mut artifacts = Vec::new();
         let mut merged: FileHitMaps = HashMap::new();
+        let mut stale_path_set: BTreeSet<String> = BTreeSet::new();
+        let mut stale_paths_dropped = 0usize;
         let mut budget = EntryBudget::new(limits.max_total_entries);
         // Set by parse_go_cover when a file's expansion allowance dropped
         // ranges or range tails; OR-ed into `truncated` below so totals over
@@ -694,16 +719,18 @@ impl CoverageScanner {
                 });
                 break;
             }
+            let artifact_mtime_ms = artifact_modified_at_ms(&repo.join(&cand.rel));
             match read_artifact(&repo, &cand.rel, limits.max_artifact_bytes) {
                 ArtifactRead::Missing => continue,
                 ArtifactRead::Skipped { reason } => {
-                    artifacts.push(CoverageArtifact::skipped(&cand, reason));
+                    artifacts.push(CoverageArtifact::skipped(&cand, reason, artifact_mtime_ms));
                 }
                 ArtifactRead::Text(text) => {
                     if cand.format == CoverageFormat::CoveragePyDb {
                         artifacts.push(CoverageArtifact::skipped(
                             &cand,
                             "binary .coverage database; export coverage.xml or lcov.info".into(),
+                            artifact_mtime_ms,
                         ));
                         continue;
                     }
@@ -740,8 +767,22 @@ impl CoverageScanner {
                             // nothing: drop files edited after the report was
                             // written, and lines past the end of what is on
                             // disk, before they can be merged by max.
-                            let (map, stale_files, lines_past_eof) =
-                                drop_stale_and_out_of_range(&repo, &cand.rel, map, &mut checks);
+                            let DropStaleOutcome {
+                                kept: map,
+                                stale_files,
+                                stale_paths,
+                                lines_past_eof,
+                            } = drop_stale_and_out_of_range(
+                                &repo,
+                                &cand.rel,
+                                map,
+                                &mut checks,
+                                limits.max_files,
+                            );
+                            stale_paths_dropped += stale_files.saturating_sub(stale_paths.len());
+                            for path in stale_paths {
+                                stale_path_set.insert(path);
+                            }
                             // A parse that yields no records is not "0%
                             // covered" data — it's an artifact we understood
                             // but found nothing usable in (empty file,
@@ -758,7 +799,8 @@ impl CoverageScanner {
                                 } else {
                                     "parsed but contained no coverage records".into()
                                 };
-                                let mut row = CoverageArtifact::skipped(&cand, reason);
+                                let mut row =
+                                    CoverageArtifact::skipped(&cand, reason, artifact_mtime_ms);
                                 row.stale_files = stale_files;
                                 row.unresolved_files = unresolved_files;
                                 row.lines_past_eof = lines_past_eof;
@@ -778,6 +820,7 @@ impl CoverageScanner {
                                 skipped: false,
                                 skip_reason: None,
                                 totals,
+                                modified_at_ms: artifact_mtime_ms,
                                 stale_files,
                                 unresolved_files,
                                 lines_past_eof,
@@ -788,7 +831,11 @@ impl CoverageScanner {
                             }
                         }
                         Err(reason) => {
-                            artifacts.push(CoverageArtifact::skipped(&cand, reason));
+                            artifacts.push(CoverageArtifact::skipped(
+                                &cand,
+                                reason,
+                                artifact_mtime_ms,
+                            ));
                         }
                     }
                 }
@@ -918,6 +965,32 @@ impl CoverageScanner {
                 (Vec::new(), false)
             };
 
+        // A file that was stale in an older artifact but freshly covered by a
+        // newer one is measured, not stale. Bound the remaining stale list by
+        // the scan file cap so large refactors never bloat IPC payloads.
+        stale_path_set.retain(|path| !merged.contains_key(path));
+        let total_stale_paths = stale_path_set.len() + stale_paths_dropped;
+        if total_stale_paths > limits.max_files {
+            truncated = true;
+            limit_notices.push(CoverageScanLimit {
+                resource: "stale files".into(),
+                kept: limits.max_files,
+                total: total_stale_paths,
+            });
+        }
+        let stale_files: Vec<StaleCoverageFile> = stale_path_set
+            .into_iter()
+            .take(limits.max_files)
+            .map(|path| {
+                let lang = LanguageDetector::detect_from_path(&path);
+                StaleCoverageFile {
+                    path,
+                    language: lang.name.to_string(),
+                    color_hex: lang.color_hex.to_string(),
+                }
+            })
+            .collect();
+
         let report = CoverageReport {
             families: family_list,
             languages,
@@ -928,6 +1001,7 @@ impl CoverageScanner {
             limit_notices,
             go_modules,
             go_modules_partial,
+            stale_files,
         };
 
         // A scan the deadline cut is a sample of what the artifacts hold;
@@ -4362,23 +4436,42 @@ impl SourceChecks {
     }
 }
 
+/// Reads an artifact's filesystem modification timestamp as Unix epoch
+/// milliseconds. Returns `None` when metadata cannot be read or predates the
+/// Unix epoch.
+fn artifact_modified_at_ms(path: &Path) -> Option<u64> {
+    let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let dur = mtime.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(dur.as_millis()).ok()
+}
+
 /// Drops, per file, what a report cannot truthfully say about the code now on
 /// disk: files modified after the report was written (stale), and hit lines
-/// past the file's last line. Returns the kept map, the stale file count and
-/// the dropped-line count. A file that cannot be inspected is kept — it
-/// resolved to a real path already. The stale check is metadata only and
-/// always runs; the end-of-file check is byte reads and runs within `checks`.
+/// past the file's last line. Returns the kept map, the total stale file count,
+/// up to `max_stale_paths` sorted stale file paths, and the dropped-line count.
+/// A file that cannot be inspected is kept — it resolved to a real path
+/// already. The stale check is metadata only and always runs; the end-of-file
+/// check is byte reads and runs within `checks`.
+struct DropStaleOutcome {
+    kept: HashMap<String, BTreeMap<usize, u64>>,
+    stale_files: usize,
+    stale_paths: Vec<String>,
+    lines_past_eof: usize,
+}
+
 fn drop_stale_and_out_of_range(
     repo: &Path,
     artifact_rel: &str,
     map: HashMap<String, BTreeMap<usize, u64>>,
     checks: &mut SourceChecks,
-) -> (HashMap<String, BTreeMap<usize, u64>>, usize, usize) {
+    max_stale_paths: usize,
+) -> DropStaleOutcome {
     let report_mtime = std::fs::metadata(repo.join(artifact_rel))
         .and_then(|m| m.modified())
         .ok();
     let mut kept = HashMap::with_capacity(map.len());
     let (mut stale, mut past_eof) = (0usize, 0usize);
+    let mut stale_paths: Vec<String> = Vec::new();
     for (path, mut lines) in map {
         let Ok(source) = sandbox_join_canonical(repo, &path) else {
             kept.insert(path, lines);
@@ -4391,6 +4484,7 @@ fn drop_stale_and_out_of_range(
         if let (Some(report), Ok(edited)) = (report_mtime, meta.modified()) {
             if edited > report + STALE_TOLERANCE {
                 stale += 1;
+                stale_paths.push(path);
                 continue;
             }
         }
@@ -4407,7 +4501,14 @@ fn drop_stale_and_out_of_range(
             kept.insert(path, lines);
         }
     }
-    (kept, stale, past_eof)
+    stale_paths.sort();
+    stale_paths.truncate(max_stale_paths);
+    DropStaleOutcome {
+        kept,
+        stale_files: stale,
+        stale_paths,
+        lines_past_eof: past_eof,
+    }
 }
 
 #[cfg(test)]
@@ -8280,13 +8381,20 @@ mod mapping_tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        let (kept, stale, past_eof) = drop_stale_and_out_of_range(
+        let DropStaleOutcome {
+            kept,
+            stale_files: stale,
+            stale_paths,
+            lines_past_eof: past_eof,
+        } = drop_stale_and_out_of_range(
             repo.path(),
             "lcov.info",
             map,
             &mut budget(None, DEFAULT_MAX_SOURCE_READS),
+            DEFAULT_MAX_FILES,
         );
         assert_eq!(stale, 2, "both sources are newer than the old report");
+        assert_eq!(stale_paths, vec!["src/a.rs", "src/b.rs"]);
         assert!(kept.is_empty());
         assert_eq!(past_eof, 0);
 
@@ -8303,13 +8411,20 @@ mod mapping_tests {
             .unwrap()
             .set_modified(fresh)
             .unwrap();
-        let (kept, stale, past_eof) = drop_stale_and_out_of_range(
+        let DropStaleOutcome {
+            kept,
+            stale_files: stale,
+            stale_paths,
+            lines_past_eof: past_eof,
+        } = drop_stale_and_out_of_range(
             repo.path(),
             "lcov.info",
             map,
             &mut budget(None, DEFAULT_MAX_SOURCE_READS),
+            DEFAULT_MAX_FILES,
         );
         assert_eq!((stale, past_eof), (0, 2));
+        assert!(stale_paths.is_empty());
         assert_eq!(
             kept["src/a.rs"].keys().copied().collect::<Vec<_>>(),
             vec![1, 3]
@@ -8345,10 +8460,128 @@ mod mapping_tests {
             .unwrap();
         assert!(row.skipped, "{row:?}");
         assert_eq!(row.stale_files, 1);
+        assert!(
+            row.modified_at_ms.is_some(),
+            "skipped stale artifact should report mtime"
+        );
+        assert_eq!(
+            report
+                .stale_files
+                .iter()
+                .map(|f| f.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/lib.rs"]
+        );
+        assert_eq!(report.stale_files[0].language, "Rust");
         assert_eq!(
             report.overall.lines_found, 0,
             "stale hits reached the totals"
         );
+    }
+
+    #[test]
+    fn scan_serializes_artifact_mtime_and_bounded_stale_files_without_inflating_totals() {
+        let repo = git_repo();
+        write(repo.path(), "src/fresh.rs", &lines(4));
+        write(repo.path(), "src/edited_a.rs", &lines(4));
+        write(repo.path(), "src/edited_b.rs", &lines(4));
+        write(
+            repo.path(),
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        );
+        write(
+            repo.path(),
+            "lcov.info",
+            "SF:src/fresh.rs\nDA:1,1\nDA:2,0\nend_of_record\n\
+             SF:src/edited_a.rs\nDA:1,1\nDA:2,1\nend_of_record\n\
+             SF:src/edited_b.rs\nDA:1,1\nend_of_record\n",
+        );
+        let report_time = std::time::SystemTime::now() - Duration::from_secs(600);
+        let older_source = report_time - Duration::from_secs(60);
+        let newer_source = report_time + Duration::from_secs(120);
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("src/fresh.rs"))
+            .unwrap()
+            .set_modified(older_source)
+            .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(repo.path().join("lcov.info"))
+            .unwrap()
+            .set_modified(report_time)
+            .unwrap();
+        for rel in ["src/edited_a.rs", "src/edited_b.rs"] {
+            std::fs::File::options()
+                .write(true)
+                .open(repo.path().join(rel))
+                .unwrap()
+                .set_modified(newer_source)
+                .unwrap();
+        }
+
+        let limits = ScanLimits {
+            max_files: 1,
+            ..ScanLimits::default()
+        };
+        let (report, _) =
+            CoverageScanner::scan_with_limits(repo.path().to_str().unwrap(), limits).unwrap();
+        let row = report
+            .artifacts
+            .iter()
+            .find(|a| a.path == "lcov.info")
+            .unwrap();
+        assert!(!row.skipped);
+        assert_eq!(row.stale_files, 2);
+        let expected_ms = report_time
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let actual_ms = row
+            .modified_at_ms
+            .expect("artifact mtime should be serialized");
+        assert!(
+            actual_ms.abs_diff(expected_ms) < 2_000,
+            "expected mtime near {expected_ms}, got {actual_ms}"
+        );
+        // Only the fresh file contributes to overall and language totals.
+        assert_eq!(report.overall.lines_found, 2);
+        assert_eq!(report.overall.lines_hit, 1);
+        assert_eq!(report.languages.len(), 1);
+        assert_eq!(report.languages[0].files, 1);
+        assert_eq!(report.languages[0].lines_found, 2);
+        // Stale file list is bounded by max_files (1), while recording the cap notice.
+        assert_eq!(report.stale_files.len(), 1);
+        assert_eq!(report.stale_files[0].path, "src/edited_a.rs");
+        assert!(report.truncated);
+        assert!(report
+            .limit_notices
+            .iter()
+            .any(|n| n.resource == "stale files" && n.kept == 1 && n.total == 2));
+    }
+
+    #[test]
+    fn older_cached_coverage_report_without_mtime_or_stale_files_deserializes() {
+        let legacy_json = r#"{
+            "families": [],
+            "languages": [],
+            "artifacts": [{
+                "path": "coverage/lcov.info",
+                "format": "lcov",
+                "family": "javascript",
+                "skipped": false,
+                "skip_reason": null,
+                "totals": { "lines_found": 2, "lines_hit": 1, "percentage": 50.0 }
+            }],
+            "files": [],
+            "overall": { "lines_found": 2, "lines_hit": 1, "percentage": 50.0 },
+            "truncated": false
+        }"#;
+        let parsed: CoverageReport =
+            serde_json::from_str(legacy_json).expect("legacy report loads");
+        assert_eq!(parsed.artifacts[0].modified_at_ms, None);
+        assert!(parsed.stale_files.is_empty());
     }
 
     #[test]
@@ -8558,9 +8791,20 @@ mod mapping_tests {
         map.insert("src/a.rs".into(), BTreeMap::from([(1, 1), (500, 1)]));
         map.insert("src/b.rs".into(), BTreeMap::from([(1, 1)]));
         let mut checks = budget(None, 0);
-        let (kept, stale, past_eof) =
-            drop_stale_and_out_of_range(repo.path(), "lcov.info", map, &mut checks);
+        let DropStaleOutcome {
+            kept,
+            stale_files: stale,
+            stale_paths,
+            lines_past_eof: past_eof,
+        } = drop_stale_and_out_of_range(
+            repo.path(),
+            "lcov.info",
+            map,
+            &mut checks,
+            DEFAULT_MAX_FILES,
+        );
         assert_eq!(stale, 2);
+        assert_eq!(stale_paths, vec!["src/a.rs", "src/b.rs"]);
         assert!(kept.is_empty());
         assert_eq!(past_eof, 0);
 
@@ -8576,9 +8820,20 @@ mod mapping_tests {
         map.insert("src/a.rs".into(), BTreeMap::from([(1, 1), (500, 1)]));
         map.insert("src/b.rs".into(), BTreeMap::from([(1, 1)]));
         let mut checks = budget(None, 0);
-        let (kept, stale, past_eof) =
-            drop_stale_and_out_of_range(repo.path(), "lcov.info", map, &mut checks);
+        let DropStaleOutcome {
+            kept,
+            stale_files: stale,
+            stale_paths,
+            lines_past_eof: past_eof,
+        } = drop_stale_and_out_of_range(
+            repo.path(),
+            "lcov.info",
+            map,
+            &mut checks,
+            DEFAULT_MAX_FILES,
+        );
         assert_eq!((stale, past_eof), (0, 0));
+        assert!(stale_paths.is_empty());
         assert_eq!(kept.len(), 2);
         assert_eq!(
             (checks.capped, checks.cut),
@@ -8834,13 +9089,20 @@ mod mapping_tests {
             "src/link.rs".into(),
             BTreeMap::from([(1, 1), (2, 1), (500, 1)]),
         );
-        let (kept, stale, past_eof) = drop_stale_and_out_of_range(
+        let DropStaleOutcome {
+            kept,
+            stale_files: stale,
+            stale_paths,
+            lines_past_eof: past_eof,
+        } = drop_stale_and_out_of_range(
             repo.path(),
             "lcov.info",
             map,
             &mut budget(None, DEFAULT_MAX_SOURCE_READS),
+            DEFAULT_MAX_FILES,
         );
         assert_eq!(stale, 0);
+        assert!(stale_paths.is_empty());
         assert_eq!(past_eof, 1, "line 500 of a 3-line file");
         assert_eq!(
             kept["src/link.rs"].keys().copied().collect::<Vec<_>>(),

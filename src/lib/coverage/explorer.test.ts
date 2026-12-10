@@ -116,4 +116,61 @@ describe("coverage exploration", () => {
     const unmeasured = { ...base, truncated: true, overall: { lines_found: 0, lines_hit: 0, percentage: 0 } };
     expect(coverageScanStatus(unmeasured, false, false, false)).toBe("Unmeasured · partial scan");
   });
+
+  it("reports positive stale_files and lines_past_eof totals across artifacts and switches status to Partial coverage", () => {
+    const base: CoverageReport = {
+      files: [],
+      families: [],
+      languages: [],
+      artifacts: [],
+      truncated: false,
+      overall: { lines_found: 10, lines_hit: 8, percentage: 80 },
+    };
+    const withCounts = (stale?: number, pastEof?: number): CoverageArtifact => ({
+      ...artifact(false),
+      stale_files: stale,
+      lines_past_eof: pastEof,
+    });
+
+    expect(coverageScanReasons({ ...base, artifacts: [withCounts(0, 0), withCounts(undefined, undefined)] }, false)).toEqual([]);
+    expect(coverageScanStatus({ ...base, artifacts: [withCounts(0, 0)] }, false, false, false)).toBe("Measured");
+
+    const oneStale = { ...base, artifacts: [withCounts(1, 0)] };
+    expect(coverageScanReasons(oneStale, false)).toEqual(["1 stale file changed after the report was written"]);
+    expect(coverageScanStatus(oneStale, false, false, false)).toBe("Partial coverage");
+
+    const onePastEof = { ...base, artifacts: [withCounts(0, 1)] };
+    expect(coverageScanReasons(onePastEof, false)).toEqual(["1 reported line was past the end of the file"]);
+    expect(coverageScanStatus(onePastEof, false, false, false)).toBe("Partial coverage");
+
+    const multi = { ...base, artifacts: [withCounts(2, 1), withCounts(1, 3)] };
+    expect(coverageScanReasons(multi, false)).toEqual([
+      "3 stale files changed after the report was written",
+      "4 reported lines were past the end of the file",
+    ]);
+    expect(coverageScanStatus(multi, false, false, false)).toBe("Partial coverage");
+
+    // Malformed values must not cancel or hide real positive counts.
+    const malformed: CoverageArtifact[] = [
+      { ...artifact(false), stale_files: -4, lines_past_eof: Number.NaN },
+      { ...artifact(false), stale_files: 2, lines_past_eof: 5 },
+    ];
+    expect(coverageScanReasons({ ...base, artifacts: malformed }, false)).toEqual([
+      "2 stale files changed after the report was written",
+      "5 reported lines were past the end of the file",
+    ]);
+  });
+
+  it("keeps stale files searchable and language-filterable but excludes them from missed and below80 filters", () => {
+    const mixed = [
+      ...files,
+      { ...file("src/edited.ts", 0, 0, "TypeScript"), stale: true as const },
+    ];
+    expect(filterCoverageFiles(mixed, "edited", "TypeScript", "all", "missed").map(f => f.path)).toEqual(["src/edited.ts"]);
+    expect(filterCoverageFiles(mixed, "", "", "missed", "missed").map(f => f.path)).not.toContain("src/edited.ts");
+    expect(filterCoverageFiles(mixed, "", "", "below80", "coverage").map(f => f.path)).not.toContain("src/edited.ts");
+    // Stale files sort after measured files when sorting by missed or coverage.
+    const sorted = filterCoverageFiles(mixed, "", "", "all", "missed").map(f => f.path);
+    expect(sorted.indexOf("src/edited.ts")).toBeGreaterThan(sorted.indexOf("src/Good.ts"));
+  });
 });

@@ -74,6 +74,7 @@ export const CHECKED_STRUCTS = Object.freeze([
   "CoverageTotals",
   "CoverageFamilyStatus",
   "CoverageArtifact",
+  "StaleCoverageFile",
   "FileCoverageSummary",
   "CoveredLine",
   "FileCoverage",

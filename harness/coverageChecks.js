@@ -689,6 +689,109 @@ export async function runCoverageChecks(ctx) {
     await settle();
     setRunDelay(0);
     ok("and it is available again once the run settles", () => !issueButton().disabled);
+
+    // ---- Artifact mtime, stale file rows, and inline polyglot diagnostics --
+    resetKnobs();
+    const fourMinAgo = Date.now() - 4 * 60 * 1000;
+    const oneMinAgo = Date.now() - 60 * 1000;
+    let phase = "fresh";
+    knobs.customReport = () => {
+      const tsFamily = family("javascript", "TypeScript", { found: true, color_hex: "#3178c6" });
+      const rustFamily = family("rust", "Rust", { found: false, color_hex: "#dea584", suggested_commands: ["cargo llvm-cov --lcov"] });
+      const skippedRust = {
+        path: "target/llvm-cov/lcov.info",
+        format: "lcov",
+        family: "rust",
+        skipped: true,
+        skip_reason: "every covered file changed after this report was written (1); regenerate coverage",
+        totals: { lines_found: 0, lines_hit: 0, percentage: 0 },
+        modified_at_ms: fourMinAgo - 600_000,
+        stale_files: 1,
+        unresolved_files: 0,
+        lines_past_eof: 0,
+      };
+      if (phase === "fresh") {
+        return {
+          families: [tsFamily, rustFamily],
+          languages: [{ language: "TypeScript", color_hex: "#3178c6", files: 2, lines_found: 10, lines_hit: 8, percentage: 80 }],
+          files: [
+            { path: "src/app.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 6, lines_hit: 5, percentage: 83.3 },
+            { path: "src/util.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 4, lines_hit: 3, percentage: 75 },
+          ],
+          stale_files: [],
+          artifacts: [
+            { path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 10, lines_hit: 8, percentage: 80 }, modified_at_ms: fourMinAgo },
+            { path: "coverage/extra.lcov", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 2, lines_hit: 2, percentage: 100 }, modified_at_ms: oneMinAgo },
+            skippedRust,
+          ],
+          overall: { lines_found: 10, lines_hit: 8, percentage: 80 },
+          truncated: false,
+        };
+      }
+      return {
+        families: [tsFamily, rustFamily],
+        languages: [{ language: "TypeScript", color_hex: "#3178c6", files: 1, lines_found: 4, lines_hit: 3, percentage: 75 }],
+        files: [
+          { path: "src/util.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 4, lines_hit: 3, percentage: 75 },
+        ],
+        stale_files: [
+          { path: "src/app.ts", language: "TypeScript", color_hex: "#3178c6" },
+        ],
+        artifacts: [
+          {
+            path: "coverage/lcov.info",
+            format: "lcov",
+            family: "javascript",
+            skipped: false,
+            totals: { lines_found: 4, lines_hit: 3, percentage: 75 },
+            modified_at_ms: fourMinAgo,
+            stale_files: 1,
+            unresolved_files: 2,
+            lines_past_eof: 3,
+          },
+          skippedRust,
+        ],
+        overall: { lines_found: 4, lines_hit: 3, percentage: 75 },
+        truncated: false,
+      };
+    };
+    setMode("custom");
+    await switchTo("Other");
+    await switchTo("GitPulse");
+    await until(() => header().includes("Report updated 4m ago") && idle());
+    ok("header replaces Artifact age unknown with oldest active artifact relative age",
+      () => header().includes("Report updated 4m ago") && !header().includes("Artifact age unknown"), header);
+    ok("polyglot stripFamilies renders skipped artifact path and skip_reason inline",
+      () => flat(strip()).includes("target/llvm-cov/lcov.info") && flat(strip()).includes("every covered file changed after this report was written"), () => flat(strip()));
+
+    // Select src/app.ts while measured, then rescan after it becomes stale.
+    button("src/app.ts, 83.3%, 1 missed lines").click();
+    await until(() => region().textContent.includes("export const line1 = 1;"));
+    phase = "stale";
+    button("Rescan coverage artifacts").click();
+    await until(() => !!document.querySelector("[data-coverage-stale-banner]") && idle());
+    ok("header switches to Partial coverage and lists stale file and past-EOF counts in scan reasons",
+      () => {
+        const statusTitle = document.querySelector('[data-coverage-header] [role="status"]')?.title ?? "";
+        return header().includes("Partial coverage")
+          && statusTitle.includes("2 stale files changed after the report was written")
+          && statusTitle.includes("3 reported lines were past the end of the file");
+      },
+      () => [header(), document.querySelector('[data-coverage-header] [role="status"]')?.title]);
+    ok("rescanning after editing the selected file keeps it selected and shows stale banner with current source",
+      () => !!document.querySelector('button[aria-label="src/app.ts, stale coverage"][aria-current="true"]')
+        && flat(document.querySelector("[data-coverage-stale-banner]")).includes("changed after the coverage report was written")
+        && region().textContent.includes("export const line1 = 1;")
+        && !region().textContent.includes("Not in any coverage report"),
+      () => [flat(document.querySelector("[data-coverage-stale-banner]")), document.querySelector('button[aria-current="true"]')?.getAttribute("aria-label")]);
+    ok("stale files do not render outdated line-hit gutters",
+      () => !document.querySelector('[data-coverage-line].bg-ok\\/15, [data-coverage-line].bg-danger\\/20')
+        && button("Next missed block").disabled);
+    ok("sidebar artifact list shows stale, unresolved, and past-EOF dropped counts",
+      () => {
+        const text = flat(document.querySelector("[data-coverage-artifacts]"));
+        return text.includes("1 stale file") && text.includes("2 unresolved files") && text.includes("3 lines past end of file");
+      }, () => flat(document.querySelector("[data-coverage-artifacts]")));
   } finally {
     // Leaves the page for the checks that follow in coverage.html.
   }

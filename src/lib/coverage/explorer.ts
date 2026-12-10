@@ -1,16 +1,17 @@
-import type { CoverageReport, FileCoverageSummary } from "./types";
+import type { CoverageArtifact, CoverageReport, FileCoverageSummary } from "./types";
 
 export type CoverageFilter = "all" | "missed" | "below80";
 export type CoverageSort = "path" | "missed" | "coverage";
 export interface MissedBlock { start: number; end: number }
+export type CoverageFileRow = FileCoverageSummary & { stale?: boolean };
 
-export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
+export function filterCoverageFiles<T extends CoverageFileRow>(files: readonly T[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): T[] {
   const needle = query.trim().toLowerCase();
   return files.filter(file => file.path.toLowerCase().includes(needle) && (!language || file.language === language)
-    && (filter === "all" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
+    && (filter === "all" || (!file.stale && file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
     .sort((a, b) => {
       if (sort !== "path") {
-        const unmeasured = Number(a.lines_found <= 0) - Number(b.lines_found <= 0);
+        const unmeasured = Number(Boolean(a.stale) || a.lines_found <= 0) - Number(Boolean(b.stale) || b.lines_found <= 0);
         if (unmeasured) return unmeasured;
         const delta = sort === "missed" ? (b.lines_found - b.lines_hit) - (a.lines_found - a.lines_hit) : a.percentage - b.percentage;
         if (delta) return delta;
@@ -61,11 +62,17 @@ export function coverageScanReasons(report: CoverageReport | null, excluded: boo
   if (skipped > 0) reasons.push(`${skipped} coverage ${skipped === 1 ? "artifact was" : "artifacts were"} skipped`);
   // Only a real positive count adds: a missing, null, NaN or negative value
   // from a malformed report must neither cancel nor hide another artifact's.
-  const unresolved = report.artifacts.reduce((sum, a) => {
-    const n = a.unresolved_files;
-    return typeof n === "number" && Number.isFinite(n) && n > 0 ? sum + n : sum;
-  }, 0);
+  const sumPositive = (pick: (a: CoverageArtifact) => unknown): number =>
+    report.artifacts.reduce((sum, a) => {
+      const n = pick(a);
+      return typeof n === "number" && Number.isFinite(n) && n > 0 ? sum + n : sum;
+    }, 0);
+  const stale = sumPositive(a => a.stale_files);
+  if (stale > 0) reasons.push(`${stale} stale ${stale === 1 ? "file" : "files"} changed after the report was written`);
+  const unresolved = sumPositive(a => a.unresolved_files);
   if (unresolved > 0) reasons.push(`${unresolved} reported ${unresolved === 1 ? "file" : "files"} matched no file in this repository`);
+  const pastEof = sumPositive(a => a.lines_past_eof);
+  if (pastEof > 0) reasons.push(`${pastEof} reported ${pastEof === 1 ? "line was" : "lines were"} past the end of the file`);
   const missing = report.families.filter(f => !f.found);
   if (missing.length > 0) reasons.push(`no report found for ${missing.map(f => f.family).join(", ")}`);
   if (excluded) reasons.push("a command only passed with files excluded from measurement");
