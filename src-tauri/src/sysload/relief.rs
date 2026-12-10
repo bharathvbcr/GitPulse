@@ -2471,6 +2471,13 @@ pub(crate) struct Relief {
     act_wait: Duration,
     /// The watchdog thread's failure to start is in the snapshot's failures.
     watchdog_reported: bool,
+    /// Cooperative Mavi relief hook (ring trimming + protocol-level turn
+    /// interrupts) attempted once per Severe episode before escalating to
+    /// OS-level `SIGSTOP` / `SIGTERM`.
+    cooperative_relief:
+        Option<Box<dyn FnMut() -> crate::agent_supervisor::CooperativeReliefOutcome + Send>>,
+    /// The Severe episode in which cooperative relief was last attempted.
+    cooperative_attempted_episode: Option<u64>,
     /// A test's hook, called just before the tick takes the action lock.
     #[cfg(test)]
     before_act: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
@@ -2527,6 +2534,8 @@ impl Relief {
             pending_request: None,
             act_wait: ACT_WAIT,
             watchdog_reported: false,
+            cooperative_relief: None,
+            cooperative_attempted_episode: None,
             #[cfg(test)]
             before_act: None,
         }
@@ -2544,7 +2553,12 @@ impl Relief {
             Box::new(repository_trusted),
         )
         .publishing()
-        .with_terminate(Box::new(crate::tool_config::host_load_supervisor_terminate));
+        .with_terminate(Box::new(crate::tool_config::host_load_supervisor_terminate))
+        .with_cooperative_relief(Box::new(|| {
+            crate::agent_supervisor::run_cooperative_relief(
+                crate::agent_supervisor::COOPERATIVE_RELIEF_RING_BYTES,
+            )
+        }));
         // The steward's slowing and this relief's are one ledger, and the
         // watchdog thread and the teardown reach the frozen ones through one
         // watch.
@@ -2581,6 +2595,17 @@ impl Relief {
     /// Where the opt-in to rung C at the cap is read from (default: never).
     pub(crate) fn with_terminate(mut self, opt_in: Box<dyn Fn() -> bool + Send>) -> Self {
         self.terminate_opt_in = opt_in;
+        self
+    }
+
+    /// Installs the cooperative pressure-relief hook (Mavi ring trimming and
+    /// graceful protocol-level turn interrupts) run before OS-level Rung B
+    /// freeze or Rung C termination.
+    pub(crate) fn with_cooperative_relief(
+        mut self,
+        hook: Box<dyn FnMut() -> crate::agent_supervisor::CooperativeReliefOutcome + Send>,
+    ) -> Self {
+        self.cooperative_relief = Some(hook);
         self
     }
 
@@ -2991,6 +3016,7 @@ impl Relief {
         if self.trigger.episode() != self.episode_seen {
             // The Severe episode is over: what it froze may be frozen again.
             self.episode_seen = self.trigger.episode();
+            self.cooperative_attempted_episode = None;
             self.forget_spent();
             self.ended.clear();
         }
@@ -3066,8 +3092,14 @@ impl Relief {
         }
         match verdict.freeze {
             Step::Begin => {
-                let scan = table();
-                self.begin_freeze(now, &scan, act);
+                if act && self.try_cooperative_relief(now) {
+                    // Cooperative relief trimmed replay rings or interrupted
+                    // active turns; give it a cycle before escalating to
+                    // OS-level SIGSTOP if pressure persists.
+                } else {
+                    let scan = table();
+                    self.begin_freeze(now, &scan, act);
+                }
             }
             Step::Resume(ResumeReason::Cap) if act && (self.terminate_opt_in)() => {
                 self.end_at_cap(now);
@@ -3100,7 +3132,39 @@ impl Relief {
         }
         self.foreign.clear();
         self.status.would_slow = 0;
+        self.cooperative_attempted_episode = None;
         self.trigger.reset();
+    }
+
+    /// Attempts cooperative Mavi relief (replay-ring trimming and graceful
+    /// turn interrupts) once per Severe episode before Rung B `SIGSTOP`.
+    /// Returns `true` when cooperative relief took action and Rung B should
+    /// defer to the next Severe trigger if pressure persists.
+    fn try_cooperative_relief(&mut self, now: Instant) -> bool {
+        let ep = self.trigger.episode();
+        if self.cooperative_attempted_episode == Some(ep) {
+            return false;
+        }
+        let Some(hook) = self.cooperative_relief.as_mut() else {
+            return false;
+        };
+        self.cooperative_attempted_episode = Some(ep);
+        let outcome = hook();
+        if outcome.took_action() {
+            self.note(
+                ActionKind::Slow,
+                format!(
+                    "cooperative Mavi relief trimmed {} session(s) ({} bytes) and interrupted {} active turn(s) before OS freeze",
+                    outcome.trimmed_sessions,
+                    outcome.reclaimed_bytes,
+                    outcome.interrupted_sessions,
+                ),
+            );
+            self.trigger.began(now, false);
+            true
+        } else {
+            false
+        }
     }
 
     // -- bookkeeping ------------------------------------------------------

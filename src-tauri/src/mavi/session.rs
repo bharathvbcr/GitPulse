@@ -1,14 +1,18 @@
 //! One Mavi thread's agent process and everything the host keeps about it.
 //!
-//! Four threads per session, none of which can block a Tauri command:
-//! - **writer** owns the child's stdin and drains a channel, so a child that
-//!   stops reading never stalls the command that sent it a line;
-//! - **stdout reader** splits lines (bounded) and hands them on, then waits
-//!   for the process to exit;
+//! All per-session I/O, process waiting, and event batching run as lightweight
+//! async tasks on the shared Tokio runtime (`crate::rt`), spawning zero
+//! dedicated OS threads per session:
+//! - **writer** owns the child's async stdin and drains an unbounded channel,
+//!   so a child that stops reading never stalls the command that sent a line;
+//! - **stdout reader** splits lines (bounded by [`MAX_READ_LINE`]) and hands
+//!   them to the processor;
 //! - **stderr reader** keeps a bounded tail;
+//! - **waiter** reaps the child asynchronously via `procguard` and drives
+//!   bounded SSH reconnect backoff when configured;
 //! - **processor** prepares each line (`wire::prepare`), updates the session's
-//!   summary, appends to the replay ring, and emits batches coalesced over
-//!   [`COALESCE`].
+//!   summary, appends to the profile-scaled replay ring, and emits batches
+//!   coalesced over [`COALESCE`].
 //!
 //! The ring is memory only. It is never written to disk or logged: tool
 //! results are the agent's view of the person's files.
@@ -18,12 +22,14 @@ use super::worktree::{self, Fingerprint};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(test)]
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt};
 
 pub(crate) const EVENT: &str = "mavi-event";
 pub(crate) const STATUS_EVENT: &str = "mavi-status";
@@ -33,10 +39,15 @@ pub(crate) const STATUS_EVENT: &str = "mavi-status";
 /// re-render per token.
 const COALESCE: Duration = Duration::from_millis(40);
 const MAX_BATCH: usize = 256;
-/// The replay ring's bounds. Deltas are never kept (see `wire::Prepared`), so
-/// this holds hundreds of turns of finished blocks.
-const RING_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Default replay ring bounds (matches the `Roomy` profile tier). Deltas are
+/// never kept (see `wire::Prepared`), so this holds hundreds of turns of
+/// finished blocks. Live sessions scale `ring_max_bytes` from
+/// `sysload::profile::ResourceBudgets`.
+#[cfg(test)]
+pub(crate) const RING_MAX_BYTES: usize = 24 * 1024 * 1024;
 const RING_MAX_ENTRIES: usize = 20_000;
+/// Upper bound on ended-session replay ring bytes after compaction on `Msg::Exit`.
+const ENDED_RING_CAP_BYTES: usize = 2 * 1024 * 1024;
 /// A line past this is discarded while it is read, never buffered whole.
 const MAX_READ_LINE: usize = 32 * 1024 * 1024;
 const MAX_STDERR_LINES: usize = 200;
@@ -45,8 +56,6 @@ const MAX_TOUCHED: usize = 500;
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(3);
 /// How often the waiter checks whether the agent has exited.
 const WAIT_POLL: Duration = Duration::from_millis(50);
-/// Supervisor name for every thread a Mavi session runs.
-const SUBSYSTEM: &str = "mavi";
 /// The longest a new turn waits for the previous turn's closing fingerprint.
 const FINISH_WAIT: Duration = Duration::from_secs(25);
 /// How long the exit waits for the output pipes to drain after the process
@@ -155,6 +164,7 @@ struct Core {
     mode: String,
     ring: VecDeque<MaviEntry>,
     ring_bytes: usize,
+    ring_max_bytes: usize,
     next_seq: u64,
     pending: wire::Pending,
     phase: MaviPhase,
@@ -226,8 +236,8 @@ pub(crate) struct Session {
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
-    events: Mutex<Option<mpsc::Sender<Msg>>>,
-    stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
+    events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Msg>>>,
+    stdin: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
     core: Mutex<Core>,
     /// What this thread last told the notification hub it stands asking for
@@ -254,9 +264,38 @@ pub(crate) enum Msg {
     },
     /// Answered on its sender once the processor has taken everything sent
     /// before it.
-    Drained(mpsc::Sender<()>),
+    Drained(tokio::sync::oneshot::Sender<()>),
     /// How the process ended, and whether it exited with code 0.
     Exit((String, bool)),
+}
+
+/// Weak-referenced cooperative pressure-relief hook registered with
+/// `agent_supervisor` so `sysload::relief` can trim replay rings and interrupt
+/// active turns without keeping ended sessions alive.
+struct SessionReliefHook(Weak<Session>);
+
+impl crate::agent_supervisor::CooperativeHooks for SessionReliefHook {
+    fn trim_ring(&self, target_max_bytes: usize) -> usize {
+        let Some(session) = self.0.upgrade() else {
+            return 0;
+        };
+        session.trim_ring(target_max_bytes)
+    }
+
+    fn interrupt_active_turn(&self) -> bool {
+        let Some(session) = self.0.upgrade() else {
+            return false;
+        };
+        session.interrupt().is_ok()
+    }
+}
+
+fn agent_backend_kind(backend: MaviBackend) -> crate::agent_supervisor::AgentBackendKind {
+    match backend {
+        MaviBackend::Claude => crate::agent_supervisor::AgentBackendKind::Claude,
+        MaviBackend::Codex => crate::agent_supervisor::AgentBackendKind::Codex,
+        MaviBackend::Acp => crate::agent_supervisor::AgentBackendKind::Acp,
+    }
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -284,8 +323,36 @@ impl Session {
 
     /// Starts `command` with an optional bounded auto-reconnect policy for
     /// transient SSH transport disconnects.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_with_reconnect(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        command: Command,
+        emit: Emit,
+        history: super::history::History,
+        reconnect: Option<ReconnectPolicy>,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_with_options(
+            id,
+            target,
+            mode,
+            model,
+            command,
+            emit,
+            history,
+            reconnect,
+            RING_MAX_BYTES,
+            None,
+        )
+    }
+
+    /// Starts `command` on the shared Tokio runtime with profile-scaled ring
+    /// capacity and optional `agent_supervisor::PreparedLaunch` metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_options(
         id: String,
         target: MaviTarget,
         mode: String,
@@ -294,31 +361,37 @@ impl Session {
         emit: Emit,
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
+        ring_max_bytes: usize,
+        prepared: Option<&crate::agent_supervisor::PreparedLaunch>,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // `procguard::spawn` puts the agent in its own process group (so a
-        // stop also stops the shells and background tasks it started), admits
-        // its directory, and registers it for the exit sweep.
-        let (mut child, registration) = crate::procguard::spawn(
-            &mut command,
-            "mavi agent",
-            crate::procguard::Ownership::Owned,
-        )
-        .map_err(|e| format!("Could not start the agent: {e}"))?;
+        let (mut child, registration) = match prepared {
+            Some(grant) => {
+                crate::agent_supervisor::spawn_command(&mut command, grant, "mavi agent")
+                    .map_err(|e| e.into_message())?
+            }
+            None => crate::procguard::spawn(
+                &mut command,
+                "mavi agent",
+                crate::procguard::Ownership::Owned,
+            )
+            .map_err(|e| format!("Could not start the agent: {e}"))?,
+        };
+        let child_pid = i32::try_from(child.id()).unwrap_or(0);
         let stdin = child.stdin.take().ok_or("The agent has no input pipe.")?;
         let stdout = child.stdout.take().ok_or("The agent has no output pipe.")?;
         let stderr = child.stderr.take();
         let now = now_ms();
-        let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
+        let (stdin_tx, stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let reg_arc = Arc::new(registration);
         let session = Arc::new(Session {
-            id,
+            id: id.clone(),
             backend: MaviBackend::Claude,
-            target,
+            target: target.clone(),
             model,
             started_at_ms: now,
             child: Arc::new(Mutex::new(None)),
@@ -333,6 +406,7 @@ impl Session {
                 mode,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
+                ring_max_bytes: ring_max_bytes.max(64 * 1024),
                 next_seq: 1,
                 pending: wire::Pending::default(),
                 phase: MaviPhase::Ready,
@@ -360,6 +434,18 @@ impl Session {
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
+        if let MaviTarget::Local { root } = &target {
+            let hook: Arc<dyn crate::agent_supervisor::CooperativeHooks> =
+                Arc::new(SessionReliefHook(Arc::downgrade(&session)));
+            crate::agent_supervisor::register_active_session(
+                id,
+                child_pid,
+                crate::agent_supervisor::AgentBackendKind::Claude,
+                root.clone(),
+                prepared.and_then(|p| p.run_id.clone()),
+                Some(hook),
+            );
+        }
         // Earlier turns of a resumed conversation go first in the ring, so a
         // page replays them like any other lines, and the next turn continues
         // their numbering.
@@ -371,23 +457,23 @@ impl Session {
             }
         }
 
-        let (tx, rx) = mpsc::channel::<Msg>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
-        let (readers, done_rx) = Self::attach_pipes(stdin, stdin_rx, stdout, stderr, &tx)?;
+        let (readers, done_rx) = Self::attach_pipes_async(stdin, stdin_rx, stdout, stderr, &tx)?;
         *session.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
 
         let wait_session = Arc::clone(&session);
         let wait_tx = tx.clone();
-        crate::supervisor::spawn_one_of_many("mavi-wait", SUBSYSTEM, move || {
-            wait_session.wait_loop(wait_tx, readers, done_rx, reg_arc, reconnect);
-        })
-        .map_err(|e| e.to_string())?;
+        crate::rt::spawn(async move {
+            wait_session
+                .wait_loop_async(wait_tx, readers, done_rx, reg_arc, reconnect)
+                .await;
+        });
         drop(tx);
         let processor = Arc::clone(&session);
-        crate::supervisor::spawn_one_of_many("mavi-events", SUBSYSTEM, move || {
-            processor.process(rx)
-        })
-        .map_err(|e| e.to_string())?;
+        crate::rt::spawn(async move {
+            processor.process_async(rx).await;
+        });
         Ok(session)
     }
 
@@ -401,11 +487,12 @@ impl Session {
         config: crate::remote::codex_app_server::CodexLaunchConfig,
         emit: Emit,
         resumed: Option<String>,
+        ring_max_bytes: usize,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
-            id,
+            id.clone(),
             MaviBackend::Codex,
             target,
             mode,
@@ -413,12 +500,14 @@ impl Session {
             emit,
             resumed.clone(),
             ctrl_tx,
+            ring_max_bytes,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        super::codex::spawn_codex_driver(id, config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
         target: MaviTarget,
@@ -427,11 +516,12 @@ impl Session {
         config: crate::acp::AcpLaunchConfig,
         cwd: String,
         emit: Emit,
+        ring_max_bytes: usize,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
-            id,
+            id.clone(),
             MaviBackend::Acp,
             target,
             mode,
@@ -439,8 +529,9 @@ impl Session {
             emit,
             None,
             ctrl_tx,
+            ring_max_bytes,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(id, config, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -454,12 +545,13 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
-    ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
+        ring_max_bytes: usize,
+    ) -> Result<(Arc<Session>, tokio::sync::mpsc::UnboundedSender<Msg>), String> {
         let now = now_ms();
         let session = Arc::new(Session {
-            id,
+            id: id.clone(),
             backend,
-            target,
+            target: target.clone(),
             model,
             started_at_ms: now,
             child: Arc::new(Mutex::new(None)),
@@ -474,6 +566,7 @@ impl Session {
                 mode,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
+                ring_max_bytes: ring_max_bytes.max(64 * 1024),
                 next_seq: 1,
                 pending: wire::Pending::default(),
                 phase: MaviPhase::Ready,
@@ -501,55 +594,79 @@ impl Session {
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
-        let (tx, rx) = mpsc::channel::<Msg>();
+        if let MaviTarget::Local { root } = &target {
+            let hook: Arc<dyn crate::agent_supervisor::CooperativeHooks> =
+                Arc::new(SessionReliefHook(Arc::downgrade(&session)));
+            crate::agent_supervisor::register_active_session(
+                id,
+                0,
+                agent_backend_kind(backend),
+                root.clone(),
+                None,
+                Some(hook),
+            );
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
         let processor = Arc::clone(&session);
-        crate::supervisor::spawn_one_of_many("mavi-events", SUBSYSTEM, move || {
-            processor.process(rx)
-        })
-        .map_err(|e| e.to_string())?;
+        crate::rt::spawn(async move {
+            processor.process_async(rx).await;
+        });
         Ok((session, tx))
     }
 
-    fn attach_pipes(
-        mut stdin: std::process::ChildStdin,
-        stdin_rx: mpsc::Receiver<String>,
+    fn attach_pipes_async(
+        stdin: std::process::ChildStdin,
+        mut stdin_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
         stdout: std::process::ChildStdout,
         stderr: Option<std::process::ChildStderr>,
-        tx: &mpsc::Sender<Msg>,
-    ) -> Result<(usize, mpsc::Receiver<()>), String> {
-        crate::supervisor::spawn_one_of_many("mavi-stdin", SUBSYSTEM, move || {
-            for line in stdin_rx {
-                if stdin.write_all(line.as_bytes()).is_err()
-                    || stdin.write_all(b"\n").is_err()
-                    || stdin.flush().is_err()
+        tx: &tokio::sync::mpsc::UnboundedSender<Msg>,
+    ) -> Result<(usize, tokio::sync::mpsc::UnboundedReceiver<()>), String> {
+        let rt_handle = crate::rt::handle();
+        let _guard = rt_handle.enter();
+        let mut async_stdin = tokio::process::ChildStdin::from_std(stdin)
+            .map_err(|e| format!("Failed to attach async stdin: {e}"))?;
+        let async_stdout = tokio::process::ChildStdout::from_std(stdout)
+            .map_err(|e| format!("Failed to attach async stdout: {e}"))?;
+        let async_stderr = match stderr {
+            Some(err) => Some(
+                tokio::process::ChildStderr::from_std(err)
+                    .map_err(|e| format!("Failed to attach async stderr: {e}"))?,
+            ),
+            None => None,
+        };
+
+        rt_handle.spawn(async move {
+            while let Some(line) = stdin_rx.recv().await {
+                if async_stdin.write_all(line.as_bytes()).await.is_err()
+                    || async_stdin.write_all(b"\n").await.is_err()
+                    || async_stdin.flush().await.is_err()
                 {
                     break;
                 }
             }
-        })
-        .map_err(|e| e.to_string())?;
+        });
 
-        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         let out_tx = tx.clone();
         let out_done = done_tx.clone();
-        crate::supervisor::spawn_one_of_many("mavi-stdout", SUBSYSTEM, move || {
-            read_lines(stdout, |line| {
+        rt_handle.spawn(async move {
+            read_lines_async(async_stdout, |line| {
                 let _ = out_tx.send(Msg::Line(line));
-            });
+            })
+            .await;
             let _ = out_done.send(());
-        })
-        .map_err(|e| e.to_string())?;
-        let readers = if let Some(stderr) = stderr {
+        });
+        let readers = if let Some(stderr) = async_stderr {
             let err_tx = tx.clone();
             let err_done = done_tx.clone();
-            crate::supervisor::spawn_one_of_many("mavi-stderr", SUBSYSTEM, move || {
-                read_lines(stderr, |line| {
+            rt_handle.spawn(async move {
+                read_lines_async(stderr, |line| {
                     let _ = err_tx.send(Msg::Stderr(line));
-                });
+                })
+                .await;
                 let _ = err_done.send(());
-            })
-            .map_err(|e| e.to_string())?;
+            });
             2
         } else {
             1
@@ -558,21 +675,21 @@ impl Session {
         Ok((readers, done_rx))
     }
 
-    fn wait_loop(
+    async fn wait_loop_async(
         &self,
-        wait_tx: mpsc::Sender<Msg>,
+        wait_tx: tokio::sync::mpsc::UnboundedSender<Msg>,
         mut readers: usize,
-        mut done_rx: mpsc::Receiver<()>,
+        mut done_rx: tokio::sync::mpsc::UnboundedReceiver<()>,
         mut current_reg: Arc<crate::procguard::Registration>,
         reconnect: Option<ReconnectPolicy>,
     ) {
         let mut attempts = 0usize;
         loop {
-            let reaped = reap(&self.child, &current_reg);
-            let deadline = std::time::Instant::now() + READER_DRAIN;
+            let reaped = reap_async(&self.child, &current_reg).await;
+            let deadline = tokio::time::Instant::now() + READER_DRAIN;
             for _ in 0..readers {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if done_rx.recv_timeout(left).is_err() {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if tokio::time::timeout(left, done_rx.recv()).await.is_err() {
                     break;
                 }
             }
@@ -581,33 +698,29 @@ impl Session {
                 Err(e) => (None, (format!("could not be waited on: {e}"), false)),
             };
 
-            let should_retry = reconnect.as_ref().is_some_and(|policy| {
-                !self.stopped.load(std::sync::atomic::Ordering::Acquire)
+            let should_retry = if let Some(policy) = reconnect.as_ref() {
+                if !self.stopped.load(std::sync::atomic::Ordering::Acquire)
                     && attempts < policy.delays.len()
-                    && {
-                        // The readers hand each line to the processor, and the
-                        // processor is what files stderr in `stderr_tail`.
-                        // They have finished, but their last lines may still be
-                        // queued behind a batch it is emitting, and a refusal
-                        // ssh printed as it exited would then read as a dropped
-                        // connection. Wait until it has taken everything sent
-                        // so far. Bounded like the reader wait above, and like
-                        // it this promises nothing once the bound has passed.
-                        let (taken_tx, taken_rx) = mpsc::channel();
-                        if wait_tx.send(Msg::Drained(taken_tx)).is_ok() {
-                            let _ = taken_rx.recv_timeout(READER_DRAIN);
-                        }
-                        let tail: Vec<String> = self
-                            .core
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .stderr_tail
-                            .iter()
-                            .cloned()
-                            .collect();
-                        super::ssh::is_transient_ssh_disconnect(exit_code, &tail)
+                {
+                    let (taken_tx, taken_rx) = tokio::sync::oneshot::channel();
+                    if wait_tx.send(Msg::Drained(taken_tx)).is_ok() {
+                        let _ = tokio::time::timeout(READER_DRAIN, taken_rx).await;
                     }
-            });
+                    let tail: Vec<String> = self
+                        .core
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .stderr_tail
+                        .iter()
+                        .cloned()
+                        .collect();
+                    super::ssh::is_transient_ssh_disconnect(exit_code, &tail)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
 
             if !should_retry {
                 self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -633,15 +746,15 @@ impl Session {
                     attempt: attempts,
                     max: policy.delays.len(),
                 });
-                let sleep_until = std::time::Instant::now() + delay;
-                while std::time::Instant::now() < sleep_until {
+                let sleep_until = tokio::time::Instant::now() + delay;
+                while tokio::time::Instant::now() < sleep_until {
                     if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
                         self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
                         let _ = wait_tx.send(Msg::Exit(("stopped".into(), false)));
                         return;
                     }
-                    let left = sleep_until.saturating_duration_since(std::time::Instant::now());
-                    std::thread::sleep(left.min(Duration::from_millis(25)));
+                    let left = sleep_until.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(left.min(Duration::from_millis(25))).await;
                 }
                 if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -681,9 +794,14 @@ impl Session {
                     continue;
                 };
                 let new_stderr = new_child.stderr.take();
-                let (new_stdin_tx, new_stdin_rx) = mpsc::channel::<String>();
-                match Self::attach_pipes(new_stdin, new_stdin_rx, new_stdout, new_stderr, &wait_tx)
-                {
+                let (new_stdin_tx, new_stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                match Self::attach_pipes_async(
+                    new_stdin,
+                    new_stdin_rx,
+                    new_stdout,
+                    new_stderr,
+                    &wait_tx,
+                ) {
                     Ok((new_readers, new_done_rx)) => {
                         let new_reg_arc = Arc::new(new_reg);
                         *self.registration.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -758,7 +876,7 @@ impl Session {
         if keep {
             core.ring_bytes += entry.line.len();
             core.ring.push_back(entry.clone());
-            while core.ring_bytes > RING_MAX_BYTES || core.ring.len() > RING_MAX_ENTRIES {
+            while core.ring_bytes > core.ring_max_bytes || core.ring.len() > RING_MAX_ENTRIES {
                 match core.ring.pop_front() {
                     Some(old) => core.ring_bytes -= old.line.len(),
                     None => break,
@@ -766,6 +884,36 @@ impl Session {
             }
         }
         entry
+    }
+
+    /// Trims the in-memory replay ring down to at most `target_max_bytes`,
+    /// returning the number of bytes reclaimed. Memory-only; never touches
+    /// Git state or disk.
+    pub(crate) fn trim_ring(&self, target_max_bytes: usize) -> usize {
+        let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        Self::trim_ring_locked(&mut core, target_max_bytes)
+    }
+
+    fn trim_ring_locked(core: &mut Core, target_max_bytes: usize) -> usize {
+        let before = core.ring_bytes;
+        while core.ring_bytes > target_max_bytes {
+            match core.ring.pop_front() {
+                Some(old) => core.ring_bytes = core.ring_bytes.saturating_sub(old.line.len()),
+                None => break,
+            }
+        }
+        if core.ring_bytes < before {
+            core.ring.shrink_to_fit();
+        }
+        before.saturating_sub(core.ring_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ring_bytes(&self) -> usize {
+        self.core
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ring_bytes
     }
 
     fn emit_entries(&self, entries: Vec<MaviEntry>) {
@@ -812,7 +960,7 @@ impl Session {
         let line = match sender {
             Some(tx) => match tx.send(Msg::Note(line)) {
                 Ok(()) => return,
-                Err(mpsc::SendError(Msg::Note(line))) => line,
+                Err(tokio::sync::mpsc::error::SendError(Msg::Note(line))) => line,
                 Err(_) => return,
             },
             None => line,
@@ -1125,8 +1273,8 @@ impl Session {
         }
         self.ask_to_stop();
         let me = Arc::clone(self);
-        let _ = crate::supervisor::spawn_one_of_many("mavi-stop", SUBSYSTEM, move || {
-            std::thread::sleep(STOP_GRACE);
+        crate::rt::spawn(async move {
+            tokio::time::sleep(STOP_GRACE).await;
             me.kill_now();
         });
     }
@@ -1179,17 +1327,18 @@ impl Session {
         }
     }
 
-    fn process(self: Arc<Self>, rx: mpsc::Receiver<Msg>) {
+    async fn process_async(self: Arc<Self>, mut rx: tokio::sync::mpsc::UnboundedReceiver<Msg>) {
         let mut batch: Vec<MaviEntry> = Vec::new();
         let mut status_dirty = false;
         let mut window_opened: Option<std::time::Instant> = None;
         loop {
             let wait = window_opened.map_or(COALESCE, |at| COALESCE.saturating_sub(at.elapsed()));
-            let msg = match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
-                Ok(msg) => Some(msg),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
+            let msg =
+                match tokio::time::timeout(wait.max(Duration::from_millis(1)), rx.recv()).await {
+                    Ok(Some(msg)) => Some(msg),
+                    Ok(None) => break,
+                    Err(_) => None,
+                };
             let window_closed = msg.is_none();
             match msg {
                 Some(Msg::Line(line)) => {
@@ -1331,16 +1480,23 @@ impl Session {
                             .rev()
                             .cloned()
                             .collect();
-                        Self::push(
+                        let exit_entry = Self::push(
                             &mut core,
                             wire::synthetic(
                                 "mavi_exit",
                                 json!({"exit": exit, "ok": ok, "stderr": tail}),
                             ),
                             true,
-                        )
+                        );
+                        // Compact the ended session's replay ring so kept
+                        // ended threads do not retain full live budgets.
+                        let ended_cap = (core.ring_max_bytes / 4).min(ENDED_RING_CAP_BYTES);
+                        core.ring_max_bytes = ended_cap;
+                        Self::trim_ring_locked(&mut core, ended_cap);
+                        exit_entry
                     };
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                    crate::agent_supervisor::unregister_active_session(&self.id, true);
                     batch.push(entry);
                     status_dirty = true;
                     self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -1668,7 +1824,7 @@ impl Session {
         };
         let target = self.target.clone();
         let me = Arc::clone(self);
-        let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+        crate::rt::spawn_blocking(move || {
             match take_fingerprint(&target).and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
@@ -1732,6 +1888,7 @@ fn take_fingerprint(target: &MaviTarget) -> Result<Option<Fingerprint>, String> 
 /// Calls `each` with every line of `reader`, without the newline. A line
 /// longer than [`MAX_READ_LINE`] is replaced by a marker and skipped to its
 /// end, so one runaway line cannot exhaust memory.
+#[cfg(test)]
 pub(crate) fn read_lines(reader: impl Read, mut each: impl FnMut(String)) {
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let mut buf: Vec<u8> = Vec::new();
@@ -1792,10 +1949,59 @@ fn describe_exit(status: std::process::ExitStatus) -> String {
     "ended".into()
 }
 
-/// Waits for the agent to exit, polling so a stop or a kill can reach it in
-/// the meantime. The reap goes through its registration, which forgets the pid
-/// at the moment it stops being ours.
-fn reap(
+/// Async counterpart of [`read_lines`] running on the shared Tokio runtime
+/// with the exact same [`MAX_READ_LINE`] truncation semantics.
+async fn read_lines_async(reader: impl AsyncRead + Unpin, mut each: impl FnMut(String)) {
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, reader);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut overflow = 0usize;
+    loop {
+        let available = match reader.fill_buf().await {
+            Ok([]) => break,
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let (chunk, found) = match available.iter().position(|b| *b == b'\n') {
+            Some(at) => (&available[..at], true),
+            None => (available, false),
+        };
+        if overflow > 0 || buf.len() + chunk.len() > MAX_READ_LINE {
+            overflow += chunk.len() + buf.len();
+            buf.clear();
+        } else {
+            buf.extend_from_slice(chunk);
+        }
+        let used = chunk.len() + usize::from(found);
+        reader.consume(used);
+        if found {
+            if overflow > 0 {
+                each(wire::synthetic(
+                    "mavi_truncated",
+                    json!({"bytes": overflow}),
+                ));
+                overflow = 0;
+            } else {
+                let line = String::from_utf8_lossy(&buf)
+                    .trim_end_matches('\r')
+                    .to_owned();
+                if !line.trim().is_empty() {
+                    each(line);
+                }
+            }
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        each(String::from_utf8_lossy(&buf).into_owned());
+    }
+}
+
+/// Waits for the agent to exit asynchronously on the shared Tokio runtime,
+/// polling so a stop or a kill can reach it in the meantime. The reap goes
+/// through its registration, which forgets the pid at the moment it stops
+/// being ours.
+async fn reap_async(
     held: &Mutex<Option<Child>>,
     registration: &crate::procguard::Registration,
 ) -> std::io::Result<std::process::ExitStatus> {
@@ -1817,7 +2023,7 @@ fn reap(
                 }
             }
         }
-        std::thread::sleep(WAIT_POLL);
+        tokio::time::sleep(WAIT_POLL).await;
     }
 }
 
@@ -3259,6 +3465,13 @@ done
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(5),
+            launch_grant: Some(crate::agent_supervisor::PreparedLaunch {
+                session_id: "mavi-codex-test".into(),
+                backend: crate::agent_supervisor::AgentBackendKind::Codex,
+                repo_root: root.clone(),
+                agent_kind: Some("codex".into()),
+                run_id: None,
+            }),
         };
         let (emit, seen) = collector();
         let session = Session::spawn_codex(
@@ -3271,6 +3484,7 @@ done
             cfg,
             emit,
             None,
+            RING_MAX_BYTES,
         )
         .unwrap();
 
@@ -3326,5 +3540,93 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn async_claude_session_uses_no_dedicated_os_threads_and_compacts_ring_on_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("bulk-agent.sh");
+        // Emits ~200 KiB of assistant lines, then waits for stdin EOF.
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+payload=$(printf '%02000d' 0 | tr '0' 'x')
+i=0
+while [ "$i" -lt 100 ]; do
+  printf '{"type":"assistant","message":{"content":[{"type":"text","text":"%s"}]}}\n' "$payload"
+  i=$((i + 1))
+done
+while IFS= read -r line; do :; done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _seen) = collector();
+        let command = Command::new(&script);
+        let scaled_budget = 128 * 1024;
+        let session = Session::spawn_with_options(
+            "mavi-async-ring-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+            None,
+            scaled_budget,
+            None,
+        )
+        .unwrap();
+
+        // Wait until the scaled ring has accumulated lines up to its budget.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.ring_bytes() > 64 * 1024
+        ));
+        assert!(
+            session.ring_bytes() <= scaled_budget,
+            "ring bytes {} exceeded scaled budget {}",
+            session.ring_bytes(),
+            scaled_budget
+        );
+
+        // Zero dedicated `mavi-*` OS threads should exist on the process.
+        #[cfg(target_os = "linux")]
+        {
+            let mavi_threads: Vec<String> = std::fs::read_dir("/proc/self/task")
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e.ok())
+                .filter_map(|e| std::fs::read_to_string(e.path().join("comm")).ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|name| name.starts_with("mavi-"))
+                .collect();
+            assert!(
+                mavi_threads.is_empty(),
+                "expected zero dedicated mavi OS threads, found: {mavi_threads:?}"
+            );
+        }
+
+        // Cooperative trim_ring sheds excess bytes on demand.
+        let freed = session.trim_ring(16 * 1024);
+        assert!(freed > 0, "expected trim_ring to free bytes");
+        assert!(session.ring_bytes() <= 16 * 1024);
+
+        // Ending the session compacts its ring and unregisters it from supervisor.
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+        assert!(
+            session.ring_bytes() <= ENDED_RING_CAP_BYTES,
+            "ended ring bytes {} exceeded compacted cap {}",
+            session.ring_bytes(),
+            ENDED_RING_CAP_BYTES
+        );
     }
 }

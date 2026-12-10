@@ -4877,8 +4877,10 @@ pub(crate) fn spawn_at_with_isolation(
     // refuse under severe memory pressure; the user's own interactive shell
     // (no program and not orchestrated) is never gated.
     if program.as_deref().is_some_and(|p| !p.trim().is_empty()) || orchestrated.is_some() {
-        crate::sysload::admit(crate::sysload::Site::PtySpawn, &repo.to_string_lossy())
-            .map_err(|refused| refused.message())?;
+        crate::agent_supervisor::admit_launch(
+            crate::sysload::Site::PtySpawn,
+            &repo.to_string_lossy(),
+        )?;
     }
     let session_id = next_session_id();
     // The session's identity is minted here, once. Its launcher comes from the
@@ -5460,31 +5462,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // own and is not gated.
     if launcher_kind(&resolved).is_some() {
         let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
-        // The lease-bin links are shell wrappers (`hooks::lease_wrapper`,
-        // Unix only), so elsewhere nothing is injected.
-        #[cfg(unix)]
-        let enabled = {
-            let steward_settings = crate::tool_config::manvi_steward_settings();
-            let (steward_forced, _) = crate::harness::steward::env_override_of(
-                std::env::var(crate::harness::steward::STEWARD_ENV)
-                    .ok()
-                    .as_deref(),
-            );
-            // The steward can only slow builds when Manvi is configured, so a
-            // user without Manvi keeps exactly the PATH their lease setting
-            // gives.
-            crate::hooks::lease_wrapper::should_inject_lease_bin(
-                crate::tool_config::host_load_leases().mode,
-                crate::harness::steward::any_slow_policy_enabled(&steward_settings, steward_forced)
-                    && crate::harness::steward::manvi_ready_cached(),
-            )
-        };
-        #[cfg(not(unix))]
-        let enabled = false;
-        let config = crate::tool_config::default_config_dir();
-        for (name, value) in
-            crate::sysload::lease::launch_env(config.as_deref(), existing.as_deref(), enabled)
-        {
+        for (name, value) in crate::agent_supervisor::lease_launch_env(existing.as_deref()) {
             match value {
                 Some(value) => cmd.env(name, value),
                 None => cmd.env_remove(name),

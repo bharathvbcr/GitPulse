@@ -4170,6 +4170,55 @@ fn putting_back_leaves_alone_what_was_born_before_the_slowing_and_what_is_under_
     );
 }
 
+#[test]
+fn cooperative_relief_runs_before_sigstop_and_escalates_if_pressure_persists() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let table = standard();
+    let mut rig = Rig::new(SupervisorMode::Act);
+    live_all(&rig, &table);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = Arc::clone(&calls);
+    rig.relief.cooperative_relief = Some(Box::new(move || {
+        calls_hook.fetch_add(1, Ordering::Relaxed);
+        crate::agent_supervisor::CooperativeReliefOutcome {
+            trimmed_sessions: 1,
+            reclaimed_bytes: 512 * 1024,
+            interrupted_sessions: 1,
+        }
+    }));
+
+    // First Severe trigger invokes cooperative relief instead of immediately sending SIGSTOP.
+    rig.ticks(SEVERE_SAMPLES as usize, rising(100), &table);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(
+        rig.fake.stops().is_empty(),
+        "cooperative relief should defer OS-level SIGSTOP on the first Severe trigger"
+    );
+    assert!(
+        rig.relief
+            .status
+            .last_action
+            .as_ref()
+            .is_some_and(|a| a.detail.contains("cooperative Mavi relief")),
+        "last_action should record cooperative relief: {:?}",
+        rig.relief.status.last_action
+    );
+
+    // If Severe pressure persists past the retry window in the same episode, relief escalates to SIGSTOP.
+    rig.ticks(RETRY_SAMPLES as usize, rising(5_000), &table);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        1,
+        "cooperative relief runs once per Severe episode"
+    );
+    assert_eq!(
+        rig.fake.stops(),
+        [102, 103],
+        "persistent pressure escalates to Rung B SIGSTOP"
+    );
+}
+
 #[path = "relief_tests/review.rs"]
 mod review;
 #[path = "relief_tests/rung_c.rs"]

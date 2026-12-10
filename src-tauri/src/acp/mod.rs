@@ -13,7 +13,7 @@
 
 pub mod protocol;
 
-use crate::procguard::{self, Registration};
+use crate::procguard::Registration;
 use protocol::{
     encode_error_response, encode_notification, encode_request, encode_response,
     parse_incoming_frame, AcpClientCapabilities, AcpClientInfo, AcpMcpServer,
@@ -58,6 +58,9 @@ pub struct AcpLaunchConfig {
     pub permission_timeout: Duration,
     pub client_info: AcpClientInfo,
     pub client_capabilities: AcpClientCapabilities,
+    /// Pre-admitted launch grant from `agent_supervisor` (when spawned via Mavi).
+    /// When `None`, [`AcpClient::spawn`] asks `agent_supervisor` directly.
+    pub launch_grant: Option<crate::agent_supervisor::PreparedLaunch>,
 }
 
 impl AcpLaunchConfig {
@@ -72,6 +75,7 @@ impl AcpLaunchConfig {
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
             client_info: AcpClientInfo::default(),
             client_capabilities: AcpClientCapabilities::default(),
+            launch_grant: None,
         }
     }
 }
@@ -442,6 +446,19 @@ impl AcpClient {
         config: AcpLaunchConfig,
         permission_callback: Option<PermissionCallback>,
     ) -> Result<Self, AcpError> {
+        let prepared = match config.launch_grant.clone() {
+            Some(grant) => grant,
+            None => {
+                let mut req = crate::agent_supervisor::LocalLaunchRequest::new(
+                    crate::sysload::Site::AgentSpawn,
+                    &config.cwd,
+                    crate::agent_supervisor::AgentBackendKind::Acp,
+                );
+                req.check_trust = config.cwd.ancestors().any(|p| p.join(".git").exists());
+                crate::agent_supervisor::prepare_local_launch(req)
+                    .map_err(|e| AcpError::SpawnFailed(e.into_message()))?
+            }
+        };
         let arg_refs: Vec<&str> = config.args.iter().map(String::as_str).collect();
         let extra_env: Vec<(&str, &str)> = config
             .env
@@ -464,8 +481,9 @@ impl AcpClient {
             .stderr(Stdio::piped());
 
         let (mut child, registration) =
-            procguard::spawn(&mut cmd, "acp agent", crate::procguard::Ownership::Owned)
-                .map_err(|e| AcpError::SpawnFailed(format!("{}: {e}", config.program)))?;
+            crate::agent_supervisor::spawn_command(&mut cmd, &prepared, "acp agent").map_err(
+                |e| AcpError::SpawnFailed(format!("{}: {}", config.program, e.into_message())),
+            )?;
 
         let Some(stdin) = child.stdin.take() else {
             let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
@@ -525,6 +543,15 @@ impl AcpClient {
             child: Mutex::new(Some((child, registration))),
             events_rx: tokio::sync::Mutex::new(events_rx),
         })
+    }
+
+    /// Returns the OS process ID of the running ACP child, if still live.
+    pub fn pid(&self) -> Option<u32> {
+        self.child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(child, _)| child.id())
     }
 
     /// Installs or replaces the permission callback after construction.
