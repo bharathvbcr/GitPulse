@@ -1435,8 +1435,28 @@ mod status_cell {
         deadline: Option<&ScanDeadline>,
         not_before: Instant,
     ) -> Result<PorcelainRead, CommandError> {
+        read_with_inert_pass(dir, deadline, not_before, None)
+    }
+
+    pub(super) fn read_with_pass(
+        dir: &Path,
+        deadline: Option<&ScanDeadline>,
+        pass: &super::ScanPass,
+    ) -> Result<PorcelainRead, CommandError> {
+        read_with_inert_pass(dir, deadline, pass.not_before, Some(&pass.inert_cache))
+    }
+
+    fn read_with_inert_pass(
+        dir: &Path,
+        deadline: Option<&ScanDeadline>,
+        not_before: Instant,
+        inert_cache: Option<&crate::repository_trust::InertPassCache>,
+    ) -> Result<PorcelainRead, CommandError> {
         // The porcelain status read: one Git process, nothing else.
-        crate::repository_trust::require_git_safe(dir)?;
+        match inert_cache {
+            Some(cache) => crate::repository_trust::require_git_safe_in_pass(dir, cache)?,
+            None => crate::repository_trust::require_git_safe(dir)?,
+        }
         let key = key_for(dir);
         let cell = cell_for(&key);
         let reuse = read_cancel::reuse_unchanged();
@@ -2743,11 +2763,13 @@ pub fn list_worktrees_scanned(
     repo_path: &str,
     depth: ScanDepth,
 ) -> Result<Vec<WorktreeInfo>, CommandError> {
+    let inert_cache = Arc::new(crate::repository_trust::InertPassCache::new());
     if depth == ScanDepth::Listing {
-        return scan_listing(repo_path, depth, Instant::now());
+        return scan_listing(repo_path, depth, Instant::now(), inert_cache);
     }
     // Validated before joining, so a refusal is this caller's own answer.
-    let repo = validate_repo_git_safe(repo_path)?;
+    let repo = crate::engine::git_cli::validate_repo_path(repo_path)?;
+    crate::repository_trust::require_git_safe_in_pass(&repo, &inert_cache)?;
     let key = FlightKey {
         repo,
         class: crate::engine::process::current_admission(),
@@ -2846,7 +2868,7 @@ pub fn list_worktrees_scanned(
     // or not at all, and `cmd_list_worktrees` names no request id. Whoever
     // makes this listing cancellable must make a cancelled leader hand its
     // joiners a follow-up scan instead of its error.
-    let outcome = scan_listing(repo_path, depth, latest_arrival);
+    let outcome = scan_listing(repo_path, depth, latest_arrival, inert_cache);
     #[cfg(test)]
     before_publish_hook();
     land.outcome = Some(outcome.clone());
@@ -2975,9 +2997,11 @@ fn scan_listing(
     repo_path: &str,
     depth: ScanDepth,
     not_before: Instant,
+    inert_cache: Arc<crate::repository_trust::InertPassCache>,
 ) -> Result<Vec<WorktreeInfo>, CommandError> {
-    let repo = validate_repo_git_safe(repo_path)?;
-    let pass = ScanPass::asked_at(not_before);
+    let repo = crate::engine::git_cli::validate_repo_path(repo_path)?;
+    crate::repository_trust::require_git_safe_in_pass(&repo, &inert_cache)?;
+    let pass = ScanPass::asked_at_with_inert(not_before, inert_cache);
     let parsed: Vec<ParsedWorktree> = read_worktree_entries(&repo)?
         .into_iter()
         .filter(|entry| !is_internal_verify_scratch(entry))
@@ -3326,7 +3350,7 @@ fn head_is_born(head: &str) -> bool {
 /// readings a shortstat stamp is judged on. Taken on the thread that starts the
 /// pass, because the clock a test installs is that thread's own and the worker
 /// threads of a wave would not see it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ScanPass {
     /// The status of a worktree is taken from any read that began at or after
     /// this: the moment the pass's caller asked, so a read is never older than
@@ -3339,10 +3363,23 @@ struct ScanPass {
     #[cfg(unix)]
     racy: Duration,
     real: Instant,
+    /// Scan-scoped deduplication for `inert::assess` across linked worktrees
+    /// sharing one common Git directory.
+    inert_cache: Arc<crate::repository_trust::InertPassCache>,
 }
 
 impl ScanPass {
     fn asked_at(not_before: Instant) -> Self {
+        Self::asked_at_with_inert(
+            not_before,
+            Arc::new(crate::repository_trust::InertPassCache::new()),
+        )
+    }
+
+    fn asked_at_with_inert(
+        not_before: Instant,
+        inert_cache: Arc<crate::repository_trust::InertPassCache>,
+    ) -> Self {
         Self {
             not_before,
             mono: crate::engine::ref_cache::mono_now(),
@@ -3351,6 +3388,7 @@ impl ScanPass {
             #[cfg(unix)]
             racy: crate::engine::ref_cache::racy_window(),
             real: Instant::now(),
+            inert_cache,
         }
     }
 
@@ -3728,7 +3766,7 @@ fn scan_worktree(
     // failure counter is what says whether one was a refusal rather than a
     // real absence (no upstream, no main branch).
     let failures = crate::engine::process::process_failures();
-    let status = match read_status_since(dir, deadline, pass.not_before) {
+    let status = match status_cell::read_with_pass(dir, deadline, pass) {
         Ok(read) => read.bytes,
         Err(reason) if reason == DEADLINE_PASSED => return WorktreeScan::cut_off(),
         Err(reason) => {
@@ -19961,6 +19999,74 @@ mod scan_once_adversarial_tests {
         assert_eq!(
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_worktree_scan_deduplicates_inert_assess_per_common_dir() {
+        let holder = tempfile::tempdir().unwrap();
+        let main_repo = holder.path().join("main");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        // Create an inert repository (never explicitly trusted in the trust store).
+        let run_git = |cwd: &Path, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&main_repo, &["init", "-q", "-b", "main"]);
+        run_git(&main_repo, &["config", "user.name", "Test"]);
+        run_git(&main_repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(main_repo.join("README.md"), "inert\n").unwrap();
+        run_git(&main_repo, &["add", "README.md"]);
+        run_git(&main_repo, &["commit", "-q", "-m", "init"]);
+
+        // Add 4 linked worktrees sharing the same common Git directory (5 total checkouts).
+        let mut worktrees = vec![main_repo.clone()];
+        for idx in 0..4 {
+            let wt = holder.path().join(format!("wt-{idx}"));
+            let branch = format!("branch-{idx}");
+            run_git(
+                &main_repo,
+                &["worktree", "add", "-q", "-b", &branch, wt.to_str().unwrap()],
+            );
+            worktrees.push(wt);
+        }
+
+        // Verify the repository is inert (not explicitly granted).
+        assert_eq!(
+            crate::repository_trust::inspect(main_repo.to_str().unwrap())
+                .unwrap()
+                .scope,
+            crate::repository_trust::TrustScope::Inert
+        );
+
+        // Warm status cells for all 5 worktrees so a scan pass with an earlier
+        // `not_before` hits the status cell without spawning `git status`.
+        let before_warm = Instant::now();
+        for wt in &worktrees {
+            let _ = read_status_since(wt, None, before_warm).unwrap();
+        }
+
+        // One ScanPass across all 5 worktrees must run `inert::assess` once
+        // for the shared common directory rather than 5 times.
+        let pass = ScanPass::asked_at(before_warm);
+        let assess_before = crate::repository_trust::inert_assess_count();
+        for wt in &worktrees {
+            let _ = status_cell::read_with_pass(wt, None, &pass).unwrap();
+        }
+        assert_eq!(
+            crate::repository_trust::inert_assess_count() - assess_before,
+            1,
+            "a single ScanPass across {} worktrees must run inert::assess once",
+            worktrees.len()
         );
     }
 }

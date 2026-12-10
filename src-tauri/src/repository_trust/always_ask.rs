@@ -37,7 +37,7 @@ const SCHEMA: u32 = 1;
 const MAX_RECORDS: usize = 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Record {
+pub(super) struct Record {
     kind: String,
     schema: u32,
     /// The repository's common Git directory.
@@ -65,8 +65,18 @@ pub(crate) fn record_path_for_test(root: &Path, repository: &Path) -> PathBuf {
 ///
 /// A record that cannot be read answers yes. Not knowing whether someone said
 /// "ask me" is not a reason to stop asking.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn recorded(root: &Path, current: &Identity) -> Result<bool, CommandError> {
-    match stored::<Record>(&record_path(root, &current.common_dir.path)) {
+    recorded_cached(root, super::dir_stamp_if_aged(root), current)
+}
+
+pub(super) fn recorded_cached(
+    root: &Path,
+    root_stamp: Option<super::StoreDirStamp>,
+    current: &Identity,
+) -> Result<bool, CommandError> {
+    match super::stored_always_ask_cached(root_stamp, &record_path(root, &current.common_dir.path))
+    {
         Ok(None) => Ok(false),
         Ok(Some(record)) => Ok(record.kind != KIND
             || record.schema != SCHEMA
@@ -119,7 +129,7 @@ pub(super) fn write_locked(
 /// Ends the "always ask" for `repository`, once a person has approved it. Holds
 /// the store lock already.
 pub(super) fn clear_locked(root: &Path, repository: &Path) -> Result<(), CommandError> {
-    match fs::remove_file(record_path(root, repository)) {
+    let result = match fs::remove_file(record_path(root, repository)) {
         Ok(()) => {
             log::info!(
                 target: "trust",
@@ -130,7 +140,9 @@ pub(super) fn clear_locked(root: &Path, repository: &Path) -> Result<(), Command
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("Cannot clear the always-ask record: {error}").into()),
-    }
+    };
+    super::invalidate_store_cache();
+    result
 }
 
 /// One "always ask" in the store, as the listing shows it.

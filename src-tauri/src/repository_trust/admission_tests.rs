@@ -1946,3 +1946,113 @@ fn a_real_bare_repository_is_still_inert() {
     git_ok(dir.path(), &["init", "-q", "--bare"]);
     assert_eq!(scope_of(dir.path()), TrustScope::Inert);
 }
+
+#[test]
+fn inert_config_and_hooks_caches_hit_when_aged_and_fail_closed_on_mutations() {
+    let dir = repo();
+    let common = dir.path().join(".git");
+    let hooks = common.join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(hooks.join("pre-commit.sample"), "#!/bin/sh\n").unwrap();
+
+    // Advance wall clock past the 3s young-file window so config and hooks
+    // stamps are eligible for caching.
+    let _clock = crate::engine::ref_cache::ManualClock::install();
+    let cfg_before = inert::config_eval_count();
+    let hooks_before = inert::hooks_scan_count();
+    require_git_safe(dir.path()).unwrap();
+    require_git_safe(dir.path()).unwrap();
+    assert_eq!(
+        inert::config_eval_count() - cfg_before,
+        1,
+        "aged unchanged config must be parsed once"
+    );
+    assert_eq!(
+        inert::hooks_scan_count() - hooks_before,
+        1,
+        "aged unchanged hooks directory must be scanned once"
+    );
+
+    // 1. Modifying <common>/config to name a program must immediately refuse.
+    let original_config = fs::read_to_string(common.join("config")).unwrap();
+    fs::write(
+        common.join("config"),
+        format!("{original_config}\n[core]\n\tfsmonitor = /bin/true\n"),
+    )
+    .unwrap();
+    refused_with_required(require_git_safe(dir.path()));
+
+    // Restore inert config and re-warm.
+    fs::write(common.join("config"), &original_config).unwrap();
+    require_git_safe(dir.path()).unwrap();
+
+    // 2. Adding a non-sample file to <common>/hooks must immediately refuse.
+    let active_hook = hooks.join("pre-commit");
+    fs::write(&active_hook, "#!/bin/sh\nexit 0\n").unwrap();
+    refused_with_required(require_git_safe(dir.path()));
+    fs::remove_file(&active_hook).unwrap();
+    require_git_safe(dir.path()).unwrap();
+
+    // 3. Creating config.worktree must immediately refuse.
+    let wt_config = common.join("config.worktree");
+    fs::write(&wt_config, "[core]\n\tfsmonitor = /bin/true\n").unwrap();
+    refused_with_required(require_git_safe(dir.path()));
+}
+
+#[test]
+fn persisted_grant_and_folder_caches_hit_when_aged_and_invalidate_on_revoke() {
+    // 1. Persisted grant cache hit + external-process revoke.
+    let dir = repo();
+    name_a_program(dir.path());
+    let preview = inspect(&text(dir.path())).unwrap();
+    grant(&text(dir.path()), &preview.identity, true).unwrap();
+
+    let _clock = crate::engine::ref_cache::ManualClock::install();
+    let reads_before = store_json_read_count();
+    require_git_safe(dir.path()).unwrap();
+    require_git_safe(dir.path()).unwrap();
+    assert_eq!(
+        store_json_read_count() - reads_before,
+        1,
+        "aged unchanged persisted grant must hit the stamped cache without re-reading JSON"
+    );
+
+    // Simulate another process revoking the persisted grant (removing the
+    // repository grant file directly on disk without calling in-process revoke).
+    let root = persistent_root().unwrap();
+    let id = identity(&text(dir.path())).unwrap();
+    for path in repository_records(&root, &id.common_dir.path) {
+        let _ = fs::remove_file(path);
+    }
+    refused_with_required(require_git_safe(dir.path()));
+
+    // 2. Re-grant and verify in-process revoke immediately denies execution
+    //    even while the clock is still aged.
+    let preview2 = inspect(&text(dir.path())).unwrap();
+    grant(&text(dir.path()), &preview2.identity, true).unwrap();
+    require_git_safe(dir.path()).unwrap();
+    revoke(&text(dir.path())).unwrap();
+    refused_with_required(require_git_safe(dir.path()));
+
+    // 3. Folder-trusted repository hits the stamped cache without re-reading JSON,
+    //    and folder revocation immediately invalidates it.
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    let nested = code.join("r");
+    fs::create_dir_all(&nested).unwrap();
+    init(&nested);
+    name_a_program(&nested);
+    trust_folder(&code);
+
+    let folder_reads_before = store_json_read_count();
+    require_git_safe(&nested).unwrap();
+    require_git_safe(&nested).unwrap();
+    assert_eq!(
+        store_json_read_count() - folder_reads_before,
+        1,
+        "aged unchanged trusted folder record must be parsed once"
+    );
+
+    folder::revoke(&text(&code)).unwrap();
+    refused_with_required(require_git_safe(&nested));
+}

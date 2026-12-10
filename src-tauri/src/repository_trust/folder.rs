@@ -68,7 +68,7 @@ const SCHEMA: u32 = 1;
 pub(crate) const MAX_FOLDERS: usize = 32;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct Record {
+pub(super) struct Record {
     kind: String,
     schema: u32,
     folder: DirectoryIdentity,
@@ -505,6 +505,7 @@ pub(crate) fn grant_confirmed_in(
         }
         publish_locked(root, &path, &record)
     })?;
+    super::invalidate_store_cache();
     log::info!(
         target: "trust",
         "trusted folder granted: source={} folder={}",
@@ -555,8 +556,18 @@ pub(super) enum Cover {
 /// a `debug_assert!` on a read the caller had made earlier, which a rename
 /// between the two tripped in debug and a release build walked past to admit on
 /// the stale answer.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn covering(
     root: &Path,
+    current: &Identity,
+    member: &dyn Fn(&Identity) -> bool,
+) -> Result<Cover, CommandError> {
+    covering_cached(root, super::dir_stamp_if_aged(root), current, member)
+}
+
+pub(super) fn covering_cached(
+    root: &Path,
+    root_stamp: Option<super::StoreDirStamp>,
     current: &Identity,
     member: &dyn Fn(&Identity) -> bool,
 ) -> Result<Cover, CommandError> {
@@ -568,7 +579,7 @@ pub(super) fn covering(
         if ancestor.parent().is_none() {
             break;
         }
-        let record = match stored::<Record>(&record_path(root, ancestor)) {
+        let record = match super::stored_folder_cached(root_stamp, &record_path(root, ancestor)) {
             Ok(Some(record)) => record,
             Ok(None) => continue,
             // A record that cannot be read covers nothing; reading it again
@@ -712,7 +723,7 @@ pub(crate) fn revoke_in(root: &Path, path: &str) -> Result<(), CommandError> {
     // on the recorded path as well as on the one that resolves now.
     let resolved = Path::new(path).canonicalize().ok();
     let raw = PathBuf::from(path);
-    with_store_lock(root, || {
+    let result = with_store_lock(root, || {
         let mut removed = false;
         for record_file in records(root) {
             let Ok(Some(record)) = stored::<Record>(&record_file) else {
@@ -730,5 +741,7 @@ pub(crate) fn revoke_in(root: &Path, path: &str) -> Result<(), CommandError> {
         } else {
             Err(format!("{path} is not a trusted folder").into())
         }
-    })
+    });
+    super::invalidate_store_cache();
+    result
 }
