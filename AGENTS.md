@@ -100,6 +100,22 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Benchmarks and regression gate
+
+`.github/workflows/benches.yml` runs all 21 shared-harness benchmarks in smoke mode on `ubuntu-latest` and `macos-latest` (`schedule` and `workflow_dispatch` only, never `pull_request`). After uploading `bench-<os>`, it fetches the latest non-expired `bench-<os>` artifact from a successful `benches.yml` run on `main`, builds `/tmp/prior-baseline.json` with `node scripts/bench-compare.mjs --results <prior-dir> --write-baseline /tmp/prior-baseline.json`, and compares the current run against it. Scheduled runs fail closed with exit code `2` when no valid prior artifact exists, and exit code `1` on work-counter changes or gated timing regressions.
+
+To seed the first CI baseline artifact or recover after artifact retention expires, trigger `.github/workflows/benches.yml` via `workflow_dispatch` with `bootstrap_baseline=true` on `main` (skips comparison only for that dispatch while uploading a fresh `bench-<os>` artifact).
+
+For local developer comparisons against the committed `src-tauri/benches/baselines/local-macos-aarch64.json` baseline:
+
+```bash
+GITPULSE_BENCH_JSON_DIR="$PWD/bench-results" \
+  cargo bench --manifest-path src-tauri/Cargo.toml --bench <bench> -- --smoke
+node scripts/bench-compare.mjs \
+  --results bench-results \
+  --baseline src-tauri/benches/baselines/local-macos-aarch64.json
+```
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
