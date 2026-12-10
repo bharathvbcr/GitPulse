@@ -154,6 +154,13 @@
           selected = null;
           resetFileState();
           restoreState = { phase: "idle" };
+        } else if (
+          selected &&
+          fileListData?.against &&
+          !next.entries.some((entry) => entry.id === fileListData?.against)
+        ) {
+          againstPrevious = false;
+          void loadFilesForSelected(false);
         }
       }
     } catch (err) {
@@ -188,9 +195,8 @@
   }
 
   async function loadPatchForFile(file: TurnCheckpointFileEntry) {
-    if (!repoPath || !selected) return;
-    const prevId = previousIdFor(selected.id);
-    const against = againstPrevious ? prevId : null;
+    if (!repoPath || !selected || !fileListData) return;
+    const against = fileListData.against;
     const key = file.path;
 
     filePatchGuards.get(key)?.cancel();

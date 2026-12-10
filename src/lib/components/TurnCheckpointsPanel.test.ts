@@ -15,7 +15,13 @@ describe("TurnCheckpointsPanel handoff, per-file diff, and restore contracts", (
     expect(turnsSnippet).toContain("onCompare: compareCommits");
     expect(turnsSnippet).toContain("onRestored: refreshAfterTurnRestore");
     expect(diffViewerSource).toContain("repoStore.selectCompareDiff(base, target)");
-    expect(diffViewerSource).toContain('repoStore.refresh($repoStore.currentPath ?? undefined, "all")');
+    const refreshIdx = diffViewerSource.indexOf("async function refreshAfterTurnRestore()");
+    expect(refreshIdx).toBeGreaterThan(-1);
+    const refreshFn = diffViewerSource.slice(refreshIdx, refreshIdx + 550);
+    expect(refreshFn).toContain('await repoStore.refresh(targetPath, "all")');
+    expect(refreshFn).toContain(
+      "repoStore.selectFileDiff($repoStore.selectedFilePath, $repoStore.selectedIsStaged)",
+    );
   });
 
   it("uses per-file turn APIs instead of dumping the combined 256 KB patch", () => {

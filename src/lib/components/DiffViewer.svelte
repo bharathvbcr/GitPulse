@@ -1960,8 +1960,17 @@
   }
 
   /** Refreshes repository status and diffs after restoring a turn checkpoint. */
-  function refreshAfterTurnRestore(): void {
-    void repoStore.refresh($repoStore.currentPath ?? undefined, "all");
+  async function refreshAfterTurnRestore(): Promise<void> {
+    const targetPath = $repoStore.currentPath ?? undefined;
+    await repoStore.refresh(targetPath, "all");
+    if (
+      $repoStore.currentPath === targetPath &&
+      $repoStore.selectionKind === "file" &&
+      $repoStore.selectedFilePath &&
+      !$repoStore.selectedCommitId
+    ) {
+      void repoStore.selectFileDiff($repoStore.selectedFilePath, $repoStore.selectedIsStaged);
+    }
   }
 
   /** Leaves a comparison for its newer commit on its own. */
