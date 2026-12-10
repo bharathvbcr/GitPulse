@@ -8,6 +8,7 @@ import { formatErrorRaw } from "../ui/formatError";
 import { describeError, mirrorUserFacingError } from "../ui/copy/describeFailure";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore } from "./harnessStore";
+import { askChoice } from "./modalStore";
 import { toastStore } from "./toastStore";
 import {
   type BranchInfo,
@@ -692,6 +693,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   /** The secret scan refused the push: the one failure "Push anyway" answers. */
   const secretScanRefused = (err: unknown) => ipcErrorKind(err) === "secret_scan_blocked";
 
+  /** A plain push was rejected by the remote as non-fast-forward. */
+  const pushNonFastForward = (err: unknown) =>
+    ipcErrorKind(err) === "push_rejected_non_fast_forward";
+
   /**
    * A push the secret scan refused, offered once more past the scan. The
    * toast carries the refusal (shape, commit, path and line, never a value);
@@ -1350,9 +1355,38 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
             }),
-          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
+          {
+            target: at,
+            expected: allowSecrets
+              ? undefined
+              : (err) => secretScanRefused(err) || (!force && pushNonFastForward(err)),
+          },
         );
-      return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+      const outcome = offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+      if (!force && !outcome.ok && pushNonFastForward(outcome.cause)) {
+        const resolved = refused ? resolveTarget(refused) : session;
+        const branchName = branch ?? resolved?.currentBranch;
+        const remoteName = remote ?? "origin";
+        const refLabel = branchName ? `${remoteName}/${branchName}` : remote ?? "upstream";
+        // Launch non-blockingly so `await repoStore.push()` resolves immediately
+        // instead of hanging callers while the user decides how to recover.
+        void askChoice({
+          title: "Push rejected (non-fast-forward)",
+          message:
+            `Remote ${refLabel} has diverged from your local branch. Pull and rebase your commits onto upstream, or safely overwrite remote history with --force-with-lease.\n\nUses --force-with-lease --force-if-includes to protect unseen remote commits.`,
+          confirmLabel: "Pull & Rebase",
+          alternateLabel: "Force Push with Lease",
+          cancelLabel: "Cancel",
+        }).then((choice) => {
+          if (choice === "confirm") {
+            void store.pull(remote, branch, true, refused);
+          } else if (choice === "alternate") {
+            void store.push(remote, branch, true, refused);
+          }
+        });
+        return { ...outcome, surfaced: true };
+      }
+      return outcome;
     },
     reportIssue: async (
       title: string,

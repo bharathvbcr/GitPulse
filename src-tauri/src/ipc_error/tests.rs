@@ -148,7 +148,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::AiEndpointUnconfirmed
             | IpcErrorKind::ReadCancelled
             | IpcErrorKind::SecretScanBlocked
-            | IpcErrorKind::EditorNotFound => {}
+            | IpcErrorKind::EditorNotFound
+            | IpcErrorKind::PushRejectedNonFastForward => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();
@@ -166,6 +167,7 @@ fn a_plain_string_is_unclassified_whatever_it_says() {
         wire_message("repository_trust_required"),
         wire_message("stale_stash"),
         wire_message("identity_missing"),
+        wire_message("push_rejected_non_fast_forward"),
         String::new(),
     ] {
         let error = IpcError::from(text.clone());
@@ -588,4 +590,89 @@ fn a_ledger_code_is_carried_in_the_detail() {
     assert_eq!(error.kind, IpcErrorKind::LedgerFailed);
     assert_eq!(error.message, "[open_failed] no database");
     assert_eq!(error.detail, Some(json!({ "code": "open_failed" })));
+}
+
+#[test]
+fn non_fast_forward_push_rejection_classifier_handles_edge_cases() {
+    use crate::engine::git_writer::is_non_fast_forward_push_rejection;
+
+    assert!(is_non_fast_forward_push_rejection(
+        "! [rejected]        main -> main (non-fast-forward)\nerror: failed to push some refs"
+    ));
+    assert!(is_non_fast_forward_push_rejection(
+        "! [rejected]        feat/a -> feat/a (fetch first)\nerror: failed to push some refs"
+    ));
+    assert!(!is_non_fast_forward_push_rejection(
+        "! [rejected]        feat/a -> feat/a (stale info)\nerror: failed to push some refs"
+    ));
+    assert!(!is_non_fast_forward_push_rejection(
+        "! [remote rejected] main -> main (pre-receive hook declined)"
+    ));
+    assert!(!is_non_fast_forward_push_rejection(
+        "fatal: Authentication failed for 'https://example.com/repo.git'"
+    ));
+}
+
+#[test]
+fn push_planned_classifies_non_fast_forward_only_when_not_forced() {
+    use crate::engine::git_writer::GitWriter;
+    use std::process::Command;
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let bare = tempfile::tempdir().expect("bare tempdir");
+    run_git(bare.path(), &["init", "--bare", "-b", "main"]);
+
+    let repo_a = crate::test_support::git_repo();
+    run_git(
+        repo_a.path(),
+        &["remote", "add", "origin", bare.path().to_str().unwrap()],
+    );
+    run_git(repo_a.path(), &["push", "-u", "origin", "main"]);
+
+    // Clone a second repo and push a competing commit to origin/main so repo_a diverges.
+    let repo_b = tempfile::tempdir().expect("clone tempdir");
+    run_git(
+        repo_b.path(),
+        &["clone", bare.path().to_str().unwrap(), "."],
+    );
+    run_git(repo_b.path(), &["config", "user.name", "Test"]);
+    run_git(repo_b.path(), &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_b.path().join("remote.txt"), "remote\n").unwrap();
+    run_git(repo_b.path(), &["add", "remote.txt"]);
+    run_git(repo_b.path(), &["commit", "-m", "remote commit"]);
+    run_git(repo_b.path(), &["push", "origin", "main"]);
+
+    // Make a local diverging commit in repo_a without fetching.
+    std::fs::write(repo_a.path().join("local.txt"), "local\n").unwrap();
+    run_git(repo_a.path(), &["add", "local.txt"]);
+    run_git(repo_a.path(), &["commit", "-m", "local commit"]);
+
+    let repo_a_path = repo_a.path().to_str().unwrap();
+
+    // Plain push -> PushRejectedNonFastForward.
+    let plain_args =
+        GitWriter::plan_push(repo_a_path, Some("origin"), Some("main"), false).unwrap();
+    let plain_err = run_command(|| GitWriter::push_planned(repo_a_path, &plain_args))
+        .expect_err("plain push to diverged remote must fail");
+    assert_eq!(plain_err.kind, IpcErrorKind::PushRejectedNonFastForward);
+
+    // Force-with-lease push with stale lease -> stays Unclassified (not PushRejectedNonFastForward).
+    let forced_args =
+        GitWriter::plan_push(repo_a_path, Some("origin"), Some("main"), true).unwrap();
+    let forced_err = run_command(|| GitWriter::push_planned(repo_a_path, &forced_args))
+        .expect_err("force-with-lease push with unseen remote commit must fail");
+    assert_eq!(forced_err.kind, IpcErrorKind::Unclassified);
 }

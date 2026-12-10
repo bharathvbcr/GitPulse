@@ -3361,7 +3361,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        git_text_network(&repo, &refs)
+        git_text_network(&repo, &refs).map_err(|err| {
+            // Only plain pushes classify as non-fast-forward so the frontend
+            // can offer inline recovery. Forced pushes (including `(stale info)`
+            // lease failures) stay unclassified and surface directly.
+            if !forced[0] && is_non_fast_forward_push_rejection(err.message()) {
+                CommandError::typed(
+                    crate::ipc_error::IpcErrorKind::PushRejectedNonFastForward,
+                    err.into_message(),
+                )
+            } else {
+                err
+            }
+        })
     }
 
     /// Pushes exactly one tag ref. Using a fully-qualified refspec avoids an
@@ -4943,6 +4955,17 @@ fn unpublished_push_remote(repo: &Path) -> Result<String, CommandError> {
 /// never saw; `--force-if-includes` additionally requires that the local
 /// branch contain that ref's tip, so the lease cannot be satisfied by a fetch.
 const FORCE_PUSH_FLAGS: [&str; 2] = ["--force-with-lease", "--force-if-includes"];
+
+/// True when git's push stderr reports a non-fast-forward rejection
+/// (`[rejected]` alongside `non-fast-forward` or `fetch first`).
+///
+/// Lease failures (`(stale info)`), remote hook rejections (`(remote rejected)`),
+/// auth failures, and network errors return false so only genuine divergence
+/// triggers inline non-fast-forward recovery.
+pub(crate) fn is_non_fast_forward_push_rejection(stderr: &str) -> bool {
+    stderr.contains("[rejected]")
+        && (stderr.contains("non-fast-forward") || stderr.contains("fetch first"))
+}
 
 /// Fails closed: a force push without `--force-if-includes` is the unsafe
 /// shape, so a git that lacks it, or could not be probed, refuses the push.

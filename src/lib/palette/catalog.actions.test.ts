@@ -6,6 +6,7 @@ import { repoStore, type RepoState } from "../stores/repoStore";
 import { openConflicts } from "../ui/workConflicts";
 import { copyText } from "../desktop/clipboard";
 import { toastStore } from "../stores/toastStore";
+import { completePrompt, cancelPrompt, promptState } from "../stores/modalStore";
 import { buildCommands } from "./catalog";
 
 vi.mock("../codeintel/openSuspects", () => ({ openSuspectsFor: vi.fn() }));
@@ -65,6 +66,30 @@ describe("palette commands that hand off to the stores and views", () => {
     const pull = vi.spyOn(repoStore, "pull").mockResolvedValue(undefined as never);
     await find(ready(), "pull-rebase").action();
     expect(pull).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
+  });
+
+  it("force-pushes with lease only after destructive confirmation and keeps the captured target", async () => {
+    const push = vi.spyOn(repoStore, "push").mockResolvedValue({ ok: true } as never);
+    const command = find(ready({ currentBranch: "feat/rebase-stack" }), "push-force-lease");
+    expect(command.label).toBe("Force push current branch (with lease)…");
+    expect(command.closeBefore).toBe(true);
+
+    // Cancel path does not push.
+    const cancelRun = command.action();
+    const cancelPromptState = get(promptState);
+    expect(cancelPromptState?.options.mode).toBe("confirm");
+    expect(
+      cancelPromptState?.options.mode === "confirm" ? cancelPromptState.options.destructive : false,
+    ).toBe(true);
+    cancelPrompt();
+    await cancelRun;
+    expect(push).not.toHaveBeenCalled();
+
+    // Confirm path pushes with force=true and captured target.
+    const confirmRun = command.action();
+    completePrompt(true);
+    await confirmRun;
+    expect(push).toHaveBeenCalledWith(undefined, undefined, true, { tabId: "tab-1", path: "/repo" });
   });
 
   it("drives each repository-group command through the store", async () => {

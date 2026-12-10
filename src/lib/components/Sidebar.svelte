@@ -110,7 +110,9 @@
   import { slideDocked } from "../sidebar/dockedSlide";
   import { panelModes } from "../ui/panelMode";
   import { floatingPanelDismiss } from "../ui/panelDismiss";
-  import { popover, type PopoverOptions } from "../ui/popover";
+  import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../ui/popover";
+  import { portal } from "../dom/portal";
+  import { askConfirm } from "../stores/modalStore";
   import { springEasing } from "../ui/transitions";
 
   /* --- Mode, collapse and the slide ------------------------------------------ */
@@ -204,6 +206,67 @@
   };
 
   const slideEase = springEasing("spatial");
+
+  /* --- Push split-button menu ------------------------------------------------ */
+
+  let pushMenuOpen = $state(false);
+  let pushMenuAnchorEl = $state<HTMLElement | null>(null);
+  let expandedPushTriggerEl = $state<HTMLButtonElement | null>(null);
+  let collapsedPushTriggerEl = $state<HTMLButtonElement | null>(null);
+
+  $effect(() => {
+    void $currentRepoPath;
+    pushMenuOpen = false;
+  });
+
+  function openPushMenu(anchor: HTMLElement | null) {
+    if ($repoStore.isLoading || !anchor) return;
+    pushMenuAnchorEl = anchor;
+    pushMenuOpen = true;
+  }
+
+  function closePushMenu(restoreFocus = false) {
+    const anchor = pushMenuAnchorEl;
+    pushMenuOpen = false;
+    if (restoreFocus && anchor) restoreFocusTo(anchor);
+  }
+
+  function toggleExpandedPushMenu() {
+    if (pushMenuOpen) closePushMenu();
+    else openPushMenu(expandedPushTriggerEl);
+  }
+
+  const pushMenuPopover = $derived<PopoverOptions>({
+    anchor: {
+      kind: "element",
+      element: pushMenuAnchorEl,
+      gap: 4,
+      place: "below",
+      align: "end",
+    },
+    dismiss: {
+      inside: "[data-push-menu], [data-push-menu-trigger]",
+      pointer: "pointerdown",
+      contextmenu: true,
+      scroll: true,
+      resize: true,
+      escape: "capture",
+    },
+    onDismiss: (reason) => closePushMenu(reason === "escape"),
+  });
+
+  async function runForcePush() {
+    const target = repoStore.captureTarget();
+    const branchLabel = $repoStore.currentBranch || "current branch";
+    const ok = await askConfirm({
+      title: "Force push with lease",
+      message: `Force-push ${branchLabel} using --force-with-lease --force-if-includes?\n\nThis overwrites remote history only if no unseen commits were pushed to the remote.`,
+      confirmLabel: "Force Push with Lease",
+      destructive: true,
+    });
+    if (!ok) return;
+    await repoStore.push(undefined, undefined, true, target);
+  }
 
   /** The floating panel rises out of the rail's edge: transform and opacity only. */
   function panelIn(_node: Element) {
@@ -687,17 +750,34 @@
             <ArrowDownToLine size={13} class="shrink-0" />
             <span class="@max-[279px]/actions:hidden">Pull</span>
           </button>
-          <button
-            type="button"
-            class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
-            onclick={() => void repoStore.push()}
-            disabled={$repoStore.isLoading}
-            title="Push to upstream"
-            aria-label="Push to upstream"
-          >
-            <ArrowUpFromLine size={13} class="shrink-0" />
-            <span class="@max-[279px]/actions:hidden">Push</span>
-          </button>
+          <div class="flex min-w-0 flex-[1.2] items-stretch">
+            <button
+              type="button"
+              class="gp-btn min-w-0 flex-1 justify-center gap-1 pl-1.5! pr-1! rounded-r-none border-r-0 hover:text-accent disabled:cursor-not-allowed" data-size="sm"
+              onclick={() => void repoStore.push()}
+              disabled={$repoStore.isLoading}
+              title="Push to upstream"
+              aria-label="Push to upstream"
+            >
+              <ArrowUpFromLine size={13} class="shrink-0" />
+              <span class="@max-[279px]/actions:hidden">Push</span>
+            </button>
+            <button
+              bind:this={expandedPushTriggerEl}
+              type="button"
+              data-push-menu-trigger
+              data-testid="sidebar-push-menu-trigger"
+              class="gp-btn shrink-0 px-1! rounded-l-none hover:text-accent disabled:cursor-not-allowed" data-size="sm"
+              onclick={toggleExpandedPushMenu}
+              disabled={$repoStore.isLoading}
+              title="Push options"
+              aria-label="Push options"
+              aria-haspopup="menu"
+              aria-expanded={pushMenuOpen}
+            >
+              <ChevronDown size={11} class="shrink-0" />
+            </button>
+          </div>
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
@@ -1048,11 +1128,17 @@
           <ArrowDownToLine size={14} />
         </button>
         <button
+          bind:this={collapsedPushTriggerEl}
           type="button"
+          data-push-menu-trigger
           class="gp-icon-btn hover:text-accent"
-          onclick={() => void repoStore.push()}
+          onclick={(e) => (e.shiftKey ? void runForcePush() : void repoStore.push())}
+          oncontextmenu={(e) => {
+            e.preventDefault();
+            openPushMenu(collapsedPushTriggerEl);
+          }}
           disabled={$repoStore.isLoading}
-          title="Push to upstream"
+          title="Push to upstream (Shift-click or right-click for Force Push with Lease)"
           aria-label="Push to upstream"
         >
           <ArrowUpFromLine size={14} />
@@ -1145,4 +1231,45 @@
       {@render rail()}
     {/if}
   </aside>
+{/if}
+
+{#if pushMenuOpen}
+  <!-- `use:portal` precedes `use:popover` so measurement happens outside the clipping sidebar. -->
+  <div
+    use:portal={"body"}
+    use:popover={pushMenuPopover}
+    out:popoverExit
+    data-push-menu
+    data-testid="sidebar-push-menu"
+    role="menu"
+    aria-label="Push options"
+    class="fixed gp-menu gp-pop p-1 min-w-44 font-sans text-xs"
+    style="z-index: {LAYERS.MENU}"
+  >
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => {
+        closePushMenu();
+        void repoStore.push();
+      }}
+    >
+      <ArrowUpFromLine size={12} class="shrink-0" />
+      <span>Push</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item text-warn"
+      data-testid="sidebar-force-push-item"
+      onclick={() => {
+        closePushMenu();
+        void runForcePush();
+      }}
+    >
+      <ArrowUpFromLine size={12} class="shrink-0" />
+      <span>Force Push with Lease…</span>
+    </button>
+  </div>
 {/if}
