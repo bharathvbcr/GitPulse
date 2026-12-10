@@ -7,6 +7,8 @@ import { describe, expect, it } from "vitest";
 import { GATES } from "./ci-local.mjs";
 import {
   INSTALL_HINT,
+  actionFiles,
+  actionPolicyFindings,
   checkoutsPersistingCredentials,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
@@ -143,6 +145,37 @@ describe("check:workflows", () => {
   it("holds every workflow in this repository to every rule", () => {
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowPolicyFindings(dir)).toEqual([]);
+  });
+
+  it("holds every local composite action in .github/actions to every policy rule and rejects unpinned actions or piped downloads", () => {
+    const actionsDir = fileURLToPath(new URL("../.github/actions", import.meta.url));
+    expect(actionFiles(actionsDir)).toEqual(["install-manvi/action.yml", "setup-bun-cached/action.yml"]);
+    expect(actionPolicyFindings(actionsDir)).toEqual([]);
+    expect(actionFiles("/nonexistent/actions")).toEqual([]);
+
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-actions-policy-"));
+    try {
+      const badAction = path.join(root, "bad-action");
+      mkdirSync(badAction, { recursive: true });
+      writeFileSync(
+        path.join(badAction, "action.yml"),
+        [
+          "name: Bad Action",
+          "runs:",
+          "  using: composite",
+          "  steps:",
+          "    - uses: oven-sh/setup-bun@v2",
+          "    - shell: bash",
+          "      run: curl -fsSL https://example.com/install.sh | bash",
+        ].join("\n"),
+      );
+      const findings = actionPolicyFindings(root);
+      expect(findings).toHaveLength(2);
+      expect(findings.some((f) => f.includes("bad-action/action.yml") && f.includes("oven-sh/setup-bun@v2"))).toBe(true);
+      expect(findings.some((f) => f.includes("bad-action/action.yml") && f.includes("runs a download without checking it"))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("finds a download piped or process-substituted into a shell, and ignores comments", () => {
@@ -319,6 +352,23 @@ describe("check:workflows", () => {
       "test-parallel.yml": { jobs: ["rust-parallel"], testStep: /cargo test --manifest-path/ },
       "release.yml": { jobs: ["tests"], testStep: /- name: Rust Unit & Integration Tests/ },
     };
+    const manviAction = readFileSync(
+      fileURLToPath(new URL("../.github/actions/install-manvi/action.yml", import.meta.url)),
+      "utf8",
+    );
+    const cacheRestore = manviAction.indexOf("uses: actions/cache/restore@");
+    const checkout = manviAction.indexOf('git -C "$src" checkout --quiet "$MANVI_REV"');
+    const setupGo = manviAction.indexOf("uses: actions/setup-go@");
+    const fetchModules = manviAction.indexOf('bash "$src/scripts/fetch-modules.sh"');
+    expect(cacheRestore, "install-manvi restores cache first").toBeGreaterThan(-1);
+    expect(checkout, "install-manvi checks out MANVI_REV after cache restore").toBeGreaterThan(cacheRestore);
+    expect(setupGo, "install-manvi installs Go after checkout").toBeGreaterThan(checkout);
+    expect(fetchModules, "install-manvi fetches pinned modules").toBeGreaterThan(setupGo);
+    // On a Windows runner the directory goes on PATH in its native spelling:
+    // the Rust test step's own PATH walk drops a `/c/...` entry as not absolute.
+    expect(manviAction, "install-manvi converts Windows PATH via cygpath").toContain('cygpath -w "$root/bin" >> "$GITHUB_PATH"');
+    expect(manviAction, "install-manvi adds POSIX bin dir to GITHUB_PATH").toContain('echo "$root/bin" >> "$GITHUB_PATH"');
+
     for (const [file, { jobs, testStep }] of Object.entries(suites)) {
       const text = read(file);
       expect(text, file).toMatch(/^ {2}MANVI_REV: [0-9a-f]{40}$/m);
@@ -326,24 +376,13 @@ describe("check:workflows", () => {
       for (const name of jobs) {
         const job = all.get(name);
         expect(job, `${file} ${name}`).toBeDefined();
-        const checkout = job!.indexOf('git -C "$src" checkout --quiet "$MANVI_REV"');
         const install = job!.indexOf("- name: Install manvi");
         const test = job!.search(testStep);
-        expect(checkout, `${file} ${name} checks Manvi out at MANVI_REV`).toBeGreaterThan(-1);
-        expect(install, `${file} ${name} installs manvi`).toBeGreaterThan(checkout);
+        expect(install, `${file} ${name} installs manvi`).toBeGreaterThan(-1);
         expect(test, `${file} ${name} runs its tests after manvi`).toBeGreaterThan(install);
-        // The pins Manvi's own commit names, never whatever sibling happens to exist.
-        expect(job!.slice(install, test)).toContain('bash "$src/scripts/fetch-modules.sh"');
         const steps = job!.slice(install, test);
-        // On a Windows runner the directory goes on PATH in its native spelling:
-        // the Rust test step's own PATH walk drops a `/c/...` entry as not absolute.
-        if (name.includes("windows") || job!.includes("windows-latest")) {
-          expect(steps, `${file} ${name} puts manvi on PATH in Windows spelling`).toContain('cygpath -w "$root/bin"');
-          expect(steps).toContain('>> "$GITHUB_PATH"');
-        } else {
-          // Elsewhere the built binary's directory reaches GITHUB_PATH on one line.
-          expect(steps).toMatch(/"\$root\/bin"[^\n]*>> "\$GITHUB_PATH"/);
-        }
+        expect(steps, `${file} ${name} uses ./.github/actions/install-manvi`).toContain("uses: ./.github/actions/install-manvi");
+        expect(steps, `${file} ${name} passes MANVI_REV to install-manvi`).toContain("rev: ${{ env.MANVI_REV }}");
       }
     }
   });
@@ -385,7 +424,9 @@ describe("check:workflows", () => {
     expect(test, "the tests run after sqlite3").toBeGreaterThan(step);
     // A step that fails skips every later one, so a feed outage here must not
     // take the manvi build down with it.
-    expect(step, "sqlite3 comes after the manvi build").toBeGreaterThan(job.indexOf("- name: Keep the manvi build"));
+    const manviStep = job.indexOf("- name: Install manvi");
+    expect(manviStep, "rust-test-windows installs manvi").toBeGreaterThan(-1);
+    expect(step, "sqlite3 comes after the manvi build").toBeGreaterThan(manviStep);
     const sqlite = job.slice(step, test);
     expect(sqlite).toContain("choco install sqlite");
     expect(sqlite, "retries").toMatch(/for \(\$i = 1; \$i -le \$attempts; \$i\+\+\)/);
@@ -558,12 +599,22 @@ describe("check:workflows", () => {
     expect(pkgBun, "package.json missing packageManager bun@x.y.z").toBeDefined();
     expect(cfBun, "Containerfile.linux-test missing ARG BUN_VERSION").toBeDefined();
     expect(cfBun).toBe(pkgBun);
-    for (const wfName of workflowFiles(fileURLToPath(new URL("../.github/workflows", import.meta.url)))) {
-      const text = readWf(wfName);
+    const bunSources: [string, string][] = [
+      ...workflowFiles(fileURLToPath(new URL("../.github/workflows", import.meta.url))).map(
+        (wfName): [string, string] => [wfName, readWf(wfName)],
+      ),
+      ...actionFiles(fileURLToPath(new URL("../.github/actions", import.meta.url))).map(
+        (actPath): [string, string] => [
+          actPath,
+          readFileSync(fileURLToPath(new URL(`../.github/actions/${actPath}`, import.meta.url)), "utf8"),
+        ],
+      ),
+    ];
+    for (const [sourceName, text] of bunSources) {
       const bunSteps = text.split(/\n(?=[ \t]*- )/).filter((step) => step.includes("oven-sh/setup-bun@"));
       for (const step of bunSteps) {
-        expect(step, `${wfName} setup-bun must pin via package.json`).toContain("bun-version-file: package.json");
-        expect(step, `${wfName} setup-bun must not hardcode bun-version`).not.toMatch(/^\s+bun-version:/m);
+        expect(step, `${sourceName} setup-bun must pin via package.json`).toContain("bun-version-file: package.json");
+        expect(step, `${sourceName} setup-bun must not hardcode bun-version`).not.toMatch(/^\s+bun-version:/m);
       }
     }
 

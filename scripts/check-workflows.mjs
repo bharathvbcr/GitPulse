@@ -35,6 +35,7 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WORKFLOW_DIR = path.join(REPO_ROOT, ".github", "workflows");
+const ACTIONS_DIR = path.join(REPO_ROOT, ".github", "actions");
 const RELEASE_STATE_PATH = path.join(REPO_ROOT, "scripts", "release-state.mjs");
 
 // actionlint reads a handful of YAML files; a minute is generous. A kill at
@@ -57,6 +58,30 @@ export function workflowFiles(dir) {
   return readdirSync(dir)
     .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
     .sort();
+}
+
+/**
+ * Local composite action definitions (`action.yml` / `action.yaml`) nested
+ * under `dir`, returned as POSIX-style paths relative to `dir`.
+ *
+ * @param {string} dir
+ * @returns {string[]}
+ */
+export function actionFiles(dir) {
+  if (!existsSync(dir)) return [];
+  /** @type {string[]} */
+  const found = [];
+  /** @param {string} current @param {string} rel */
+  const walk = (current, rel) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const nextRel = rel ? `${rel}/${entry.name}` : entry.name;
+      const nextPath = path.join(current, entry.name);
+      if (entry.isDirectory()) walk(nextPath, nextRel);
+      else if (entry.name === "action.yml" || entry.name === "action.yaml") found.push(nextRel);
+    }
+  };
+  walk(dir, "");
+  return found.sort();
 }
 
 /**
@@ -372,6 +397,26 @@ export function pipedDownloads(yaml) {
 }
 
 /**
+ * Policy findings for a single workflow or local composite action YAML file.
+ *
+ * @param {string} label
+ * @param {string} text
+ * @returns {string[]}
+ */
+function policyFindingsForFile(label, text) {
+  return [
+    ...pipedDownloads(text).map((line) => `${label}: runs a download without checking it (${line})`),
+    ...unpinnedActions(text).map((ref) => `${label}: ${ref} is not pinned to a 40-character commit SHA`),
+    ...checkoutsPersistingCredentials(text).map(
+      (index) => `${label}: checkout #${index + 1} does not set persist-credentials: false`,
+    ),
+    ...installActionsWithoutTool(text).map(
+      (index) => `${label}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
+    ),
+  ];
+}
+
+/**
  * Every rule over every workflow in `dir`, one line per finding.
  *
  * @param {string} dir
@@ -380,16 +425,21 @@ export function pipedDownloads(yaml) {
 export function workflowPolicyFindings(dir) {
   return workflowFiles(dir).flatMap((name) => {
     const text = readFileSync(path.join(dir, name), "utf8");
-    return [
-      ...pipedDownloads(text).map((line) => `${name}: runs a download without checking it (${line})`),
-      ...unpinnedActions(text).map((ref) => `${name}: ${ref} is not pinned to a 40-character commit SHA`),
-      ...checkoutsPersistingCredentials(text).map(
-        (index) => `${name}: checkout #${index + 1} does not set persist-credentials: false`,
-      ),
-      ...installActionsWithoutTool(text).map(
-        (index) => `${name}: taiki-e/install-action #${index + 1} names no tool, so it installs nothing`,
-      ),
-    ];
+    return policyFindingsForFile(name, text);
+  });
+}
+
+/**
+ * Every rule over every local action (`action.yml` / `action.yaml`) under `dir`,
+ * one line per finding.
+ *
+ * @param {string} dir
+ * @returns {string[]}
+ */
+export function actionPolicyFindings(dir) {
+  return actionFiles(dir).flatMap((relPath) => {
+    const text = readFileSync(path.join(dir, relPath), "utf8");
+    return policyFindingsForFile(relPath, text);
   });
 }
 
@@ -1167,6 +1217,7 @@ export function main() {
   // binary, so a missing actionlint must not hide them.
   const findings = [
     ...workflowPolicyFindings(WORKFLOW_DIR),
+    ...actionPolicyFindings(ACTIONS_DIR),
     ...releaseGateFindings(WORKFLOW_DIR, RELEASE_STATE_PATH),
   ];
   for (const finding of findings) console.error(`FAIL: ${finding}`);

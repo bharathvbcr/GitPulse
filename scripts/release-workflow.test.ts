@@ -311,7 +311,7 @@ it("supports hosted runners without an external devmap CLI and reports that abse
 
 it("pins third-party actions to the commit their tag resolved to", () => {
   const uses = [...workflow.matchAll(/^\s*uses:\s+(\S+)/gm)].map((match) => match[1]);
-  const floating = uses.filter((use) => !/@[0-9a-f]{40}$/.test(use));
+  const floating = uses.filter((use) => !use.startsWith("./") && !/@[0-9a-f]{40}$/.test(use));
   expect(floating).toEqual([]);
   for (const pin of [
     // The stable branch's head. That branch's action.yml defaults `toolchain`
@@ -620,7 +620,7 @@ it("gives the tests job at least 150 minutes, more than 25% over the longest run
   expect(limit).toBeLessThanOrEqual(360);
 });
 
-it("never lets a manual dispatch write the Rust cache from a tagged commit it built", () => {
+it("never lets a manual dispatch write the Rust, Bun, or Manvi caches from a tagged commit it built", () => {
   // A workflow_dispatch run belongs to the default branch's cache scope, so a cache saved
   // while building an arbitrary tag would be restored by CI on main (CodeQL
   // actions/cache-poisoning/poisonable-step). Only a tag push, scoped to its own ref, saves.
@@ -629,6 +629,17 @@ it("never lets a manual dispatch write the Rust cache from a tagged commit it bu
   for (const step of steps) {
     const block = step.split("\n      - name:")[0];
     expect(block).toContain("save-if: ${{ github.event_name == 'push' }}");
+  }
+  const compositeSteps = workflow.split(/\n(?= {6}- )/).filter((step) =>
+    step.includes("uses: ./.github/actions/setup-bun-cached") || step.includes("uses: ./.github/actions/install-manvi"),
+  );
+  expect(compositeSteps).toHaveLength(7);
+  for (const step of compositeSteps) {
+    expect(step).toContain("save-cache: ${{ github.event_name == 'push' }}");
+  }
+  const cacheSaveSteps = workflow.split(/\n(?= {6}- )/).filter((step) => step.includes("uses: actions/cache/save@"));
+  for (const step of cacheSaveSteps) {
+    expect(step).toContain("if: ${{ github.event_name == 'push' }}");
   }
 });
 

@@ -1,0 +1,76 @@
+name: Install manvi (cached)
+description: Restore the pinned manvi binary from cache, or clone Manvi, set up Go, build it, and cache it
+
+inputs:
+  rev:
+    description: 40-character Manvi commit SHA to build and cache
+    required: true
+  save-cache:
+    description: Whether to save the built manvi binary to cache on a cache miss
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    - name: Cache manvi
+      id: manvi-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/gitpulse-ci/manvi
+        key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rev }}
+
+    - name: Check out Manvi at MANVI_REV
+      if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
+      shell: bash
+      env:
+        MANVI_REV: ${{ inputs.rev }}
+      run: |
+        set -euo pipefail
+        src="$RUNNER_TEMP/manvi-src/Manvi"
+        rm -rf "$src"
+        git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
+        git -C "$src" checkout --quiet "$MANVI_REV"
+
+    - name: Setup Go for Manvi
+      if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+      with:
+        go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
+        cache: false
+
+    - name: Build manvi
+      if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        root="$HOME/.cache/gitpulse-ci/manvi"
+        exe=manvi
+        if [ "$RUNNER_OS" = Windows ]; then exe=manvi.exe; fi
+        mkdir -p "$root/bin"
+        src="$RUNNER_TEMP/manvi-src/Manvi"
+        bash "$src/scripts/fetch-modules.sh"
+        CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
+
+    - name: Expose manvi on PATH
+      shell: bash
+      run: |
+        set -euo pipefail
+        root="$HOME/.cache/gitpulse-ci/manvi"
+        exe=manvi
+        if [ "$RUNNER_OS" = Windows ]; then exe=manvi.exe; fi
+        test -x "$root/bin/$exe"
+        # A native spelling on Windows so Rust's PATH walk finds it.
+        if [ "$RUNNER_OS" = Windows ] && command -v cygpath >/dev/null 2>&1; then
+          cygpath -w "$root/bin" >> "$GITHUB_PATH"
+        else
+          echo "$root/bin" >> "$GITHUB_PATH"
+        fi
+        "$root/bin/$exe" --version
+
+    - name: Keep the manvi build
+      if: ${{ steps.manvi-cache.outputs.cache-hit != 'true' && inputs.save-cache == 'true' }}
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/gitpulse-ci/manvi
+        key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ inputs.rev }}

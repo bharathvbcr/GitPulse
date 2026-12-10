@@ -80,12 +80,35 @@ jobs:
           out="$(cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact storage::hygiene::tests::installed_go_cleans_only_the_reviewed_temporary_cache 2>&1 | tee /dev/stderr)"
           grep -q "test result: ok. 1 passed" <<<"$out"
 
+      - name: Cache Kani CBMC model checker
+        id: kani-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/gitpulse-ci/kani
+            ~/.kani
+          key: kani-${{ runner.os }}-${{ runner.arch }}-0.68.0
+
       - name: Install Kani CBMC model checker
         shell: bash
         run: |
           set -euo pipefail
-          cargo install --locked kani-verifier --version 0.68.0
-          cargo kani setup
+          root="$HOME/.cache/gitpulse-ci/kani"
+          if [ ! -x "$root/bin/cargo-kani" ] || [ ! -d "$HOME/.kani" ]; then
+            cargo install --locked kani-verifier --version 0.68.0 --root "$root"
+            PATH="$root/bin:$PATH" cargo kani setup
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/cargo-kani" --version
+
+      - name: Keep Kani CBMC model checker build
+        if: ${{ steps.kani-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/gitpulse-ci/kani
+            ~/.kani
+          key: kani-${{ runner.os }}-${{ runner.arch }}-0.68.0
 
       - name: Kani bounded model checking (waylode-worktree)
         shell: bash
