@@ -1,5 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { readThreadRecords, statusTone, targetLabel, THREADS_STORAGE_KEY, titleFrom, writeThreadRecords, type ThreadRecord } from "./threads";
+import {
+  disambiguateTargetLabels,
+  readThreadRecords,
+  statusTone,
+  targetGroupKey,
+  targetLabel,
+  threadStatus,
+  THREADS_STORAGE_KEY,
+  titleFrom,
+  writeThreadRecords,
+  type ThreadRecord,
+} from "./threads";
 
 class MemoryStorage {
   map = new Map<string, string>();
@@ -104,5 +115,51 @@ describe("labels", () => {
       "muted",
       "muted",
     ]);
+  });
+
+  it("keys local targets by normalized root and disambiguates colliding basenames with parent segments", () => {
+    const t1 = { kind: "local" as const, root: "/work/alpha/app/" };
+    const t2 = { kind: "local" as const, root: "/work/alpha/app" };
+    const t3 = { kind: "local" as const, root: "/work/beta/app" };
+    const t4 = { kind: "local" as const, root: "/work/payments" };
+    const t5 = { kind: "ssh" as const, host: "gpu", dir: "~/app" };
+
+    expect(targetGroupKey(t1)).toBe(targetGroupKey(t2));
+    expect(targetGroupKey(t1)).not.toBe(targetGroupKey(t3));
+
+    const labels = disambiguateTargetLabels([t1, t2, t3, t4, t5]);
+    expect(labels.get(targetGroupKey(t1))).toBe("alpha/app");
+    expect(labels.get(targetGroupKey(t3))).toBe("beta/app");
+    expect(labels.get(targetGroupKey(t4))).toBe("payments");
+    expect(labels.get(targetGroupKey(t5))).toBe("gpu:~/app");
+
+    // Multi-level collision expands until distinct
+    const deepA = { kind: "local" as const, root: "/org/teamA/shared/app" };
+    const deepB = { kind: "local" as const, root: "/org/teamB/shared/app" };
+    const deepLabels = disambiguateTargetLabels([deepA, deepB]);
+    expect(deepLabels.get(targetGroupKey(deepA))).toBe("teamA/shared/app");
+    expect(deepLabels.get(targetGroupKey(deepB))).toBe("teamB/shared/app");
+  });
+
+  it("promotes threadStatus to needs_you whenever waitingChildren > 0", () => {
+    expect(threadStatus({ seenAt: 100 }, null, null, false, 1)).toBe("needs_you");
+    expect(
+      threadStatus(
+        { seenAt: 100 },
+        { phase: "working", last_activity_ms: 100, background_tasks: 0, exit_ok: true },
+        null,
+        true,
+        2,
+      ),
+    ).toBe("needs_you");
+    expect(
+      threadStatus(
+        { seenAt: 100 },
+        { phase: "idle", last_activity_ms: 50, background_tasks: 0, exit_ok: true },
+        null,
+        false,
+        0,
+      ),
+    ).toBe("idle");
   });
 });

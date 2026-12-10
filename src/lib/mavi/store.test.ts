@@ -71,9 +71,14 @@ vi.mock("./client", () => ({
   },
 }));
 
-const closed = vi.hoisted(() => ({ keys: [] as string[] }));
+const closed = vi.hoisted(() => ({ keys: [] as string[], waiting: new Map<string, number>() }));
 vi.mock("./childTabs.svelte", () => ({
-  childTabs: { forget: () => {} },
+  childTabs: {
+    forget: (key: string) => {
+      closed.waiting.delete(key);
+    },
+    waiting: (key: string) => closed.waiting.get(key) ?? 0,
+  },
   closeThreadChildren: vi.fn(async (key: string) => {
     closed.keys.push(key);
     return { closed: 0, skippedProtected: 0 };
@@ -138,6 +143,7 @@ beforeEach(() => {
   host.started = [];
   host.sent = [];
   host.sendError = null;
+  closed.waiting.clear();
   host.modes.clear();
   host.setModes = [];
   host.setModeError = null;
@@ -874,5 +880,94 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+});
+
+describe("maviStore queue supervision and child-tab triage", () => {
+  const local = { kind: "local" as const, repoPath: "/repo" };
+
+  it("supports updateQueued, moveQueued, and steerQueued while preserving attachments", async () => {
+    const store = await freshStore();
+    const { maviClient } = await import("./client");
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "start" });
+    host.status!(summary("s1", { phase: "working" }));
+
+    const attA = {
+      id: "att-a",
+      path: "/repo/a.ts",
+      relativePath: "a.ts",
+      name: "a.ts",
+      kind: "file" as const,
+      mimeType: "text/plain",
+      sizeBytes: 12,
+    };
+    const attB = {
+      id: "att-b",
+      path: "/repo/b.ts",
+      relativePath: "b.ts",
+      name: "b.ts",
+      kind: "file" as const,
+      mimeType: "text/plain",
+      sizeBytes: 24,
+    };
+
+    await store.send(key, "first prompt", [attA]);
+    await store.send(key, "second prompt", [attB]);
+    expect(store.queues[key]).toEqual(["first prompt", "second prompt"]);
+
+    // Edit preserves attachments
+    store.updateQueued(key, 1, "second prompt edited");
+    expect(store.queues[key]).toEqual(["first prompt", "second prompt edited"]);
+    expect(store.queuedAttachments[key]![1]!.map((a) => a.name)).toEqual(["b.ts"]);
+
+    // Reorder keeps attachments in lockstep
+    store.moveQueued(key, 1, 0);
+    expect(store.queues[key]).toEqual(["second prompt edited", "first prompt"]);
+    expect(store.queuedAttachments[key]!.map((list) => list.map((a) => a.name))).toEqual([["b.ts"], ["a.ts"]]);
+
+    // Steer now interrupts the running turn and sends only the steered item on idle
+    await store.steerQueued(key, 1);
+    expect(maviClient.interrupt).toHaveBeenCalledWith("s1");
+    expect(store.queues[key]).toEqual(["second prompt edited"]);
+
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 100 }));
+    await vi.waitFor(() => expect(host.sent.at(-1)).toMatchObject({ id: "s1", text: "first prompt" }));
+    expect(host.sent.at(-1)?.attachments?.map((a) => a.name)).toEqual(["a.ts"]);
+    // Remaining queued item stays queued for the subsequent turn
+    expect(store.queues[key]).toEqual(["second prompt edited"]);
+
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 120 }));
+    await vi.waitFor(() => expect(host.sent.at(-1)).toMatchObject({ id: "s1", text: "second prompt edited" }));
+    expect(host.sent.at(-1)?.attachments?.map((a) => a.name)).toEqual(["b.ts"]);
+    expect(store.queues[key]).toEqual([]);
+  });
+
+  it("marks threads with waiting child tabs as needs_you across status(), attention(), and nextNeedsYouThread", async () => {
+    const store = await freshStore();
+    const { nextNeedsYouThread } = await import("./triageJump");
+
+    const k1 = await store.create({ target: local, mode: "ask", firstMessage: "thread 1" });
+    const k2 = await store.create({ target: { kind: "local", repoPath: "/other" }, mode: "ask", firstMessage: "thread 2" });
+    host.status!(summary("s1", { phase: "idle", last_activity_ms: 50 }));
+    host.status!(summary("s2", { phase: "idle", last_activity_ms: 60 }));
+
+    // Neither thread needs attention yet
+    expect(store.status(store.record(k1)!)).toBe("idle");
+    expect(store.attention().needsYou).toBe(0);
+
+    // Child tab in k1 waits for input
+    closed.waiting.set(k1, 1);
+
+    expect(store.status(store.record(k1)!)).toBe("needs_you");
+    expect(store.attention().needsYou).toBe(1);
+    expect(store.attention().firstNeedsYou).toBe(k1);
+
+    const jumped = nextNeedsYouThread(store.records, (r) => store.status(r), k2, 1);
+    expect(jumped?.key).toBe(k1);
+
+    // Clearing the child tab returns status to normal
+    closed.waiting.delete(k1);
+    expect(store.status(store.record(k1)!)).not.toBe("needs_you");
+    expect(store.attention().needsYou).toBe(0);
   });
 });

@@ -229,6 +229,8 @@ class MaviStore {
   #buffer = new Map<string, MaviEntry[]>();
   #loading = new Set<string>();
   #flushing = new Set<string>();
+  /** A queued item the operator asked to send next by interrupting the current turn. */
+  #pendingSteer = new Map<string, { text: string; attachments: MaviAttachmentDraft[] }>();
   #loads = new Map<string, Promise<void>>();
   #init: Promise<void> | null = null;
 
@@ -289,7 +291,13 @@ class MaviStore {
   }
 
   status(record: ThreadRecord): ThreadStatus {
-    return threadStatus(record, this.summaryOf(record), this.timelines[record.key] ?? null, this.isShown(record.key));
+    return threadStatus(
+      record,
+      this.summaryOf(record),
+      this.timelines[record.key] ?? null,
+      this.isShown(record.key),
+      childTabs.waiting(record.key),
+    );
   }
 
   /** The focused pane's thread: what the rail marks as open and the changes column follows. */
@@ -396,9 +404,10 @@ class MaviStore {
     const out: Record<string, string> = {};
     for (const record of this.records) {
       // Queued messages first: they were written before the draft.
+      const steered = this.#pendingSteer.get(record.key)?.text.trim();
       const queued = (this.queues[record.key] ?? []).filter((q) => q.trim().length > 0);
       const draft = this.drafts[record.key]?.trim();
-      const parts = [...queued, ...(draft ? [draft] : [])];
+      const parts = [...(steered ? [steered] : []), ...queued, ...(draft ? [draft] : [])];
       if (parts.length) out[record.key] = parts.join("\n\n");
     }
     try {
@@ -457,20 +466,22 @@ class MaviStore {
    * after a resume.
    */
   #returnQueue(key: string): void {
-    const queue = this.queues[key];
-    const queuedAtts = this.queuedAttachments[key];
-    const hasQueue = Boolean(queue?.length);
-    const hasAtts = Boolean(queuedAtts?.some((list) => list.length > 0));
+    const steered = this.#pendingSteer.get(key);
+    this.#pendingSteer.delete(key);
+    const queue = [...(steered ? [steered.text] : []), ...(this.queues[key] ?? [])];
+    const queuedAtts = [...(steered ? [steered.attachments] : []), ...(this.queuedAttachments[key] ?? [])];
+    const hasQueue = queue.length > 0;
+    const hasAtts = queuedAtts.some((list) => list.length > 0);
     if (!hasQueue && !hasAtts) return;
     if (hasQueue) {
-      const nonEmpty = queue!.filter((q) => q.trim().length > 0);
+      const nonEmpty = queue.filter((q) => q.trim().length > 0);
       const draft = this.drafts[key]?.trim();
       const parts = [...nonEmpty, ...(draft ? [draft] : [])];
       if (parts.length > 0) this.drafts[key] = parts.join("\n\n");
       else delete this.drafts[key];
     }
     if (hasAtts) {
-      const merged = mergeAttachments(this.draftAttachments[key] ?? [], queuedAtts!.flat());
+      const merged = mergeAttachments(this.draftAttachments[key] ?? [], queuedAtts.flat());
       if (merged.items.length > 0) this.draftAttachments[key] = merged.items;
     }
     delete this.queues[key];
@@ -834,11 +845,144 @@ class MaviStore {
     this.#saveUnsent();
   }
 
+  /** Edits the text of a queued prompt in place while preserving its queued attachments. */
+  updateQueued(key: string, index: number, text: string): void {
+    const queue = this.queues[key];
+    if (!queue || index < 0 || index >= queue.length) return;
+    const atts = this.queuedAttachments[key]?.[index] ?? [];
+    if (!text.trim() && atts.length === 0) {
+      this.unqueue(key, index);
+      return;
+    }
+    this.queues[key] = queue.map((item, i) => (i === index ? text : item));
+    this.#saveUnsent();
+  }
+
+  /** Reorders a queued prompt and its lockstep attachments from `fromIndex` to `toIndex`. */
+  moveQueued(key: string, fromIndex: number, toIndex: number): void {
+    const queue = this.queues[key];
+    if (
+      !queue ||
+      fromIndex === toIndex ||
+      fromIndex < 0 ||
+      fromIndex >= queue.length ||
+      toIndex < 0 ||
+      toIndex >= queue.length
+    ) {
+      return;
+    }
+    const nextQueue = [...queue];
+    const [movedText] = nextQueue.splice(fromIndex, 1);
+    nextQueue.splice(toIndex, 0, movedText!);
+    this.queues[key] = nextQueue;
+
+    const existingAtts = this.queuedAttachments[key];
+    if (existingAtts) {
+      const aligned = queue.map((_, i) => existingAtts[i] ?? []);
+      const [movedAtts] = aligned.splice(fromIndex, 1);
+      aligned.splice(toIndex, 0, movedAtts!);
+      this.queuedAttachments[key] = aligned;
+    }
+    this.#saveUnsent();
+  }
+
+  /**
+   * Interrupts the running turn (if busy) and sends the queued item at `index`
+   * next, preserving its attachments and keeping all other queued items intact.
+   */
+  async steerQueued(key: string, index: number): Promise<void> {
+    const record = this.record(key);
+    const queue = this.queues[key];
+    if (!record?.sessionId || !queue || index < 0 || index >= queue.length) return;
+
+    const text = queue[index]!;
+    const attachments = [...(this.queuedAttachments[key]?.[index] ?? [])];
+    this.unqueue(key, index);
+
+    const summary = this.summaries[record.sessionId];
+    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+      const prevSteer = this.#pendingSteer.get(key);
+      if (prevSteer) {
+        // Keep any previously steered item at the front of the queue so nothing is dropped.
+        this.queues[key] = [prevSteer.text, ...(this.queues[key] ?? [])];
+        this.queuedAttachments[key] = [prevSteer.attachments, ...(this.queuedAttachments[key] ?? [])];
+      }
+      this.#pendingSteer.set(key, { text, attachments });
+      this.#saveUnsent();
+      try {
+        await maviClient.interrupt(record.sessionId);
+      } catch (error) {
+        this.#pendingSteer.delete(key);
+        const restoredQueue = [...(this.queues[key] ?? [])];
+        const insertAt = Math.min(index, restoredQueue.length);
+        restoredQueue.splice(insertAt, 0, text);
+        this.queues[key] = restoredQueue;
+        const restoredAtts = [...(this.queuedAttachments[key] ?? [])];
+        while (restoredAtts.length < restoredQueue.length - 1) restoredAtts.push([]);
+        restoredAtts.splice(insertAt, 0, attachments);
+        this.queuedAttachments[key] = restoredAtts;
+        this.#saveUnsent();
+        this.errors[key] = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
+      return;
+    }
+
+    // Already idle/ready: send this single queued item immediately.
+    const shared = this.sharedContext[key] ?? [];
+    try {
+      const outgoing = composeWithSharedContext(text, shared);
+      const inputs = toAttachmentInputs(attachments);
+      if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
+      else await maviClient.send(record.sessionId, outgoing);
+      this.#dropDelivered(key, shared);
+      delete this.errors[key];
+      this.#saveUnsent();
+    } catch (error) {
+      const restoredQueue = [...(this.queues[key] ?? [])];
+      const insertAt = Math.min(index, restoredQueue.length);
+      restoredQueue.splice(insertAt, 0, text);
+      this.queues[key] = restoredQueue;
+      const restoredAtts = [...(this.queuedAttachments[key] ?? [])];
+      while (restoredAtts.length < restoredQueue.length - 1) restoredAtts.push([]);
+      restoredAtts.splice(insertAt, 0, attachments);
+      this.queuedAttachments[key] = restoredAtts;
+      this.#saveUnsent();
+      this.errors[key] = error instanceof Error ? error.message : String(error);
+      throw error;
+    }
+  }
+
   async #flushQueue(key: string): Promise<void> {
     if (this.#flushing.has(key)) return;
-    const queue = this.queues[key];
     const record = this.record(key);
-    if (!queue?.length || !record?.sessionId) return;
+    if (!record?.sessionId) return;
+
+    const steered = this.#pendingSteer.get(key);
+    if (steered) {
+      this.#pendingSteer.delete(key);
+      this.#flushing.add(key);
+      try {
+        const shared = this.sharedContext[key] ?? [];
+        const outgoing = composeWithSharedContext(steered.text, shared);
+        const inputs = toAttachmentInputs(steered.attachments);
+        if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
+        else await maviClient.send(record.sessionId, outgoing);
+        this.#dropDelivered(key, shared);
+        delete this.errors[key];
+        this.#saveUnsent();
+      } catch (error) {
+        this.#pendingSteer.set(key, steered);
+        this.#saveUnsent();
+        this.errors[key] = error instanceof Error ? error.message : String(error);
+      } finally {
+        this.#flushing.delete(key);
+      }
+      return;
+    }
+
+    const queue = this.queues[key];
+    if (!queue?.length) return;
     const queuedAtts = this.queuedAttachments[key] ?? [];
     this.#flushing.add(key);
     try {
@@ -982,6 +1126,7 @@ class MaviStore {
     delete this.timelines[key];
     delete this.queues[key];
     delete this.queuedAttachments[key];
+    this.#pendingSteer.delete(key);
     delete this.drafts[key];
     delete this.draftAttachments[key];
     delete this.sharedContext[key];

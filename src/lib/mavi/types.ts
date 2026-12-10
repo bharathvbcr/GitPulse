@@ -228,6 +228,30 @@ export interface TurnSummary {
   readonly needsAction: string;
 }
 
+export interface TokenUsage {
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheCreationTokens: number;
+  readonly totalTokens: number;
+}
+
+export interface AutocompactState {
+  readonly enabled: boolean;
+  readonly effectiveWindow: number | null;
+  readonly threshold: number | null;
+  readonly enforced: boolean;
+  readonly source: string | null;
+}
+
+export interface RateLimitState {
+  /** e.g. "allowed", "allowed_warning", "rejected". */
+  readonly status: string;
+  readonly resetsAt: number | null;
+  readonly rateLimitType: string | null;
+  readonly message: string | null;
+}
+
 export interface TurnEndItem {
   readonly kind: "turn_end";
   readonly id: string;
@@ -239,6 +263,8 @@ export interface TurnEndItem {
   readonly durationMs: number | null;
   /** This turn's cost: the cumulative total minus the previous total. */
   readonly costUsd: number | null;
+  /** Per-turn token usage when reported by `result.usage` or Codex usage delta. */
+  readonly usage?: TokenUsage | null;
   summary: TurnSummary | null;
   /** An earlier turn read from the transcript: no duration or cost is known. */
   readonly history: boolean;
@@ -272,6 +298,16 @@ export interface ThreadState {
   activity: string | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
+  /** Current main-agent context fill in tokens from the latest message or Codex update. */
+  contextTokens?: number | null;
+  /** Model context window size in tokens (from `result.modelUsage` or `mavi_codex_usage`). */
+  contextWindow?: number | null;
+  /** Auto-compaction window and threshold metadata from `autocompact_state`. */
+  autocompact?: AutocompactState | null;
+  /** Cumulative token usage across turns in this thread. */
+  usage?: TokenUsage | null;
+  /** Latest rate-limit status (including `allowed_warning`). */
+  rateLimit?: RateLimitState | null;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */
   backgroundTasks: BackgroundTask[];
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */

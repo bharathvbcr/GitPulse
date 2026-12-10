@@ -32,6 +32,7 @@
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
   import { toRows } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
+  import { formatTokenBreakdown, formatTokenCount } from "../../mavi/telemetry";
   import { allTurnTotals } from "../../mavi/changes";
   import {
     JUMP_TIMEOUT_MS,
@@ -438,6 +439,9 @@
             {/if}
             <span class="font-medium text-textPrimary">{endLabel(end)}</span>
             {#if showTurnMeta && end.durationMs !== null}<span>· {formatDuration(end.durationMs)}</span>{/if}
+            {#if showTurnMeta && end.usage && end.usage.totalTokens > 0}
+              <span data-testid="mavi-turn-tokens" title={formatTokenBreakdown(end.usage)}>· {formatTokenCount(end.usage.totalTokens)} tok</span>
+            {/if}
             {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· ${end.costUsd.toFixed(2)}</span>{/if}
             {#if turnTotal && turnTotal.files > 0}
               <button class="gp-chip" data-tone="accent" onclick={() => onShowTurn(end.turn)} title="Review what this turn changed">

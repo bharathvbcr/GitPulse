@@ -18,13 +18,16 @@
 import { MAVI_MODES } from "./client";
 import type {
   AssistantItem,
+  AutocompactState,
   BackgroundTask,
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  RateLimitState,
   ThinkingItem,
   ThreadState,
   TimelineItem,
+  TokenUsage,
   ToolItem,
   TurnEndItem,
   TurnSummary,
@@ -45,6 +48,11 @@ export function emptyThread(): ThreadState {
     agentVersion: null,
     activity: null,
     costUsd: 0,
+    contextTokens: null,
+    contextWindow: null,
+    autocompact: null,
+    usage: null,
+    rateLimit: null,
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
@@ -81,6 +89,8 @@ interface Scratch {
   summary: TurnSummary | null;
   /** The cumulative cost at the end of the previous turn. */
   costBefore: number;
+  /** Cumulative token usage at the end of the previous turn (used for Codex turn deltas). */
+  usageBefore: TokenUsage | null;
   /** Next item id number: ids never repeat, even once old items are dropped. */
   nextId: number;
   /**
@@ -112,7 +122,14 @@ function streamOf(s: Scratch, parent: string | null): Stream {
 function scratchOf(state: ThreadState): Scratch {
   let s = scratch.get(state);
   if (!s) {
-    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0 };
+    s = {
+      streams: new Map(),
+      summary: null,
+      costBefore: state.costUsd,
+      usageBefore: state.usage ?? null,
+      nextId: state.items.length,
+      turnBase: 0,
+    };
     scratch.set(state, s);
   }
   return s;
@@ -142,12 +159,195 @@ export function continueInNewSession(state: ThreadState): void {
   const s = scratchOf(state);
   s.turnBase = state.turn;
   s.costBefore = 0;
+  s.usageBefore = null;
   s.streams.clear();
   s.summary = null;
   state.lastSeq = 0;
   state.ended = null;
+  state.contextTokens = null;
+  state.rateLimit = null;
   // The old process's background tasks went with it.
   state.backgroundTasks = [];
+}
+
+function nonNeg(value: unknown): number | null {
+  const n = num(value);
+  return n !== null && n >= 0 ? Math.trunc(n) : null;
+}
+
+/** Parses Anthropic-style `usage` objects (`message.usage`, `message_delta.usage`, `result.usage`). */
+function parseAnthropicUsage(raw: unknown): TokenUsage | null {
+  const u = obj(raw);
+  if (!u) return null;
+  const inputTokens = nonNeg(u.input_tokens) ?? nonNeg(u.inputTokens);
+  const outputTokens = nonNeg(u.output_tokens) ?? nonNeg(u.outputTokens);
+  const cacheReadTokens = nonNeg(u.cache_read_input_tokens) ?? nonNeg(u.cacheReadInputTokens);
+  const cacheCreationTokens = nonNeg(u.cache_creation_input_tokens) ?? nonNeg(u.cacheCreationInputTokens);
+  if (inputTokens === null && outputTokens === null && cacheReadTokens === null && cacheCreationTokens === null) {
+    return null;
+  }
+  const inp = inputTokens ?? 0;
+  const out = outputTokens ?? 0;
+  const cacheRead = cacheReadTokens ?? 0;
+  const cacheCreate = cacheCreationTokens ?? 0;
+  return {
+    inputTokens: inp,
+    outputTokens: out,
+    cacheReadTokens: cacheRead,
+    cacheCreationTokens: cacheCreate,
+    totalTokens: inp + cacheRead + cacheCreate + out,
+  };
+}
+
+/** Updates main-agent context fill from a single API message's usage. */
+function applyMessageContextUsage(state: ThreadState, raw: unknown, parent: string | null): void {
+  if (parent) return;
+  const usage = parseAnthropicUsage(raw);
+  if (!usage) return;
+  const ctx = usage.inputTokens + usage.cacheReadTokens + usage.cacheCreationTokens;
+  if (ctx > 0) state.contextTokens = ctx;
+}
+
+function addTokenUsage(a: TokenUsage | null | undefined, b: TokenUsage): TokenUsage {
+  if (!a) return b;
+  const inputTokens = a.inputTokens + b.inputTokens;
+  const outputTokens = a.outputTokens + b.outputTokens;
+  const cacheReadTokens = a.cacheReadTokens + b.cacheReadTokens;
+  const cacheCreationTokens = a.cacheCreationTokens + b.cacheCreationTokens;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+  };
+}
+
+function diffTokenUsage(current: TokenUsage, before: TokenUsage | null): TokenUsage | null {
+  if (!before) return current.totalTokens > 0 ? current : null;
+  const inputTokens = Math.max(0, current.inputTokens - before.inputTokens);
+  const outputTokens = Math.max(0, current.outputTokens - before.outputTokens);
+  const cacheReadTokens = Math.max(0, current.cacheReadTokens - before.cacheReadTokens);
+  const cacheCreationTokens = Math.max(0, current.cacheCreationTokens - before.cacheCreationTokens);
+  const totalTokens = Math.max(0, current.totalTokens - before.totalTokens);
+  if (totalTokens === 0 && inputTokens === 0 && outputTokens === 0 && cacheReadTokens === 0 && cacheCreationTokens === 0) {
+    return null;
+  }
+  return { inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, totalTokens };
+}
+
+/** Extracts model context window from Claude Code's `result.modelUsage` map. */
+function extractModelContextWindow(raw: unknown, preferredModel: string | null): number | null {
+  const map = obj(raw);
+  if (!map) return null;
+  if (preferredModel) {
+    const entry = obj(map[preferredModel]);
+    const win = nonNeg(entry?.contextWindow) ?? nonNeg(entry?.context_window);
+    if (win && win > 0) return win;
+  }
+  for (const val of Object.values(map)) {
+    const entry = obj(val);
+    const win = nonNeg(entry?.contextWindow) ?? nonNeg(entry?.context_window);
+    if (win && win > 0) return win;
+  }
+  return null;
+}
+
+/** Parses one Codex token usage breakdown (camelCase or snake_case, partial/null safe). */
+function parseCodexBreakdown(raw: unknown): { usage: TokenUsage; contextFill: number | null } | null {
+  const u = obj(raw);
+  if (!u) return null;
+  const input = nonNeg(u.inputTokens) ?? nonNeg(u.input_tokens);
+  const output = nonNeg(u.outputTokens) ?? nonNeg(u.output_tokens);
+  const cachedOpenAI = nonNeg(u.cachedInputTokens) ?? nonNeg(u.cached_input_tokens);
+  const cacheReadAnthropic = nonNeg(u.cacheReadInputTokens) ?? nonNeg(u.cache_read_input_tokens);
+  const cacheCreate = nonNeg(u.cacheCreationInputTokens) ?? nonNeg(u.cache_creation_input_tokens);
+  const explicitTotal = nonNeg(u.totalTokens) ?? nonNeg(u.total_tokens);
+  if (
+    input === null &&
+    output === null &&
+    cachedOpenAI === null &&
+    cacheReadAnthropic === null &&
+    cacheCreate === null &&
+    explicitTotal === null
+  ) {
+    return null;
+  }
+  const inp = input ?? 0;
+  const out = output ?? 0;
+  const cacheRead = cachedOpenAI ?? cacheReadAnthropic ?? 0;
+  const cacheCreation = cacheCreate ?? 0;
+  // OpenAI Responses API `input_tokens` already includes `cached_input_tokens`,
+  // whereas Anthropic `cache_read_input_tokens` is additive to `input_tokens`.
+  const contextFill =
+    cachedOpenAI !== null
+      ? Math.max(inp, cachedOpenAI) + cacheCreation
+      : input !== null || cacheReadAnthropic !== null || cacheCreate !== null
+        ? inp + cacheRead + cacheCreation
+        : explicitTotal;
+  const computedTotal =
+    cachedOpenAI !== null ? Math.max(inp, cachedOpenAI) + cacheCreation + out : inp + cacheRead + cacheCreation + out;
+  const totalTokens = explicitTotal !== null && explicitTotal > 0 ? explicitTotal : computedTotal;
+  return {
+    usage: {
+      inputTokens: inp,
+      outputTokens: out,
+      cacheReadTokens: cacheRead,
+      cacheCreationTokens: cacheCreation,
+      totalTokens,
+    },
+    contextFill: contextFill !== null && contextFill > 0 ? contextFill : null,
+  };
+}
+
+function onAutocompactState(state: ThreadState, line: Json): void {
+  const val = obj(line.value);
+  if (!val) return;
+  const effectiveWindow = nonNeg(val.effective_window) ?? nonNeg(val.effectiveWindow);
+  const threshold = nonNeg(val.threshold);
+  const next: AutocompactState = {
+    enabled: val.enabled === true,
+    effectiveWindow: effectiveWindow && effectiveWindow > 0 ? effectiveWindow : null,
+    threshold: threshold && threshold > 0 ? threshold : null,
+    enforced: val.enforced === true,
+    source: str(val.source),
+  };
+  state.autocompact = next;
+  if (!state.contextWindow && next.effectiveWindow) {
+    state.contextWindow = next.effectiveWindow;
+  }
+}
+
+function onCodexUsage(state: ThreadState, line: Json): void {
+  const cost = num(line.cost_usd);
+  if (cost !== null && cost >= 0) {
+    state.costUsd = cost;
+  }
+  const tu = obj(line.token_usage);
+  if (!tu) return;
+
+  const win =
+    nonNeg(tu.modelContextWindow) ??
+    nonNeg(tu.model_context_window) ??
+    nonNeg(tu.contextWindow) ??
+    nonNeg(tu.context_window);
+  if (win && win > 0) {
+    state.contextWindow = win;
+  }
+
+  const lastParsed = parseCodexBreakdown(tu.last ?? tu.last_token_usage);
+  const totalParsed = parseCodexBreakdown(tu.total ?? tu.total_token_usage);
+  const flatParsed = !lastParsed && !totalParsed ? parseCodexBreakdown(tu) : null;
+
+  const contextSource = lastParsed ?? flatParsed ?? totalParsed;
+  if (contextSource?.contextFill !== null && contextSource?.contextFill !== undefined) {
+    state.contextTokens = contextSource.contextFill;
+  }
+
+  const totalSource = totalParsed ?? flatParsed ?? lastParsed;
+  if (totalSource) {
+    state.usage = totalSource.usage;
+  }
 }
 
 function find<T extends TimelineItem["kind"]>(
@@ -255,8 +455,10 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   const stream = streamOf(s, parent);
   switch (event.type) {
     case "message_start": {
-      stream.messageId = str(obj(event.message)?.id) ?? `m${uid(state)}`;
+      const msg = obj(event.message);
+      stream.messageId = str(msg?.id) ?? `m${uid(state)}`;
       stream.blocks.clear();
+      applyMessageContextUsage(state, msg?.usage, parent);
       break;
     }
     case "content_block_start": {
@@ -304,6 +506,10 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       if (item) item.streaming = false;
       break;
     }
+    case "message_delta": {
+      applyMessageContextUsage(state, event.usage, parent);
+      break;
+    }
     default:
       break;
   }
@@ -314,6 +520,7 @@ function onAssistant(state: ThreadState, line: Json): void {
   if (!message) return;
   const messageId = str(message.id) ?? `m${uid(state)}`;
   const parent = str(line.parent_tool_use_id);
+  applyMessageContextUsage(state, message.usage, parent);
   for (const raw of arr(message.content)) {
     const block = obj(raw);
     if (!block) continue;
@@ -424,6 +631,18 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     state.costUsd = total;
     s.costBefore = total;
   }
+  const modelWindow = extractModelContextWindow(line.modelUsage, state.model);
+  if (modelWindow !== null) {
+    state.contextWindow = modelWindow;
+  }
+  let turnUsage = parseAnthropicUsage(line.usage);
+  if (turnUsage) {
+    state.usage = addTokenUsage(state.usage, turnUsage);
+    s.usageBefore = state.usage;
+  } else if (state.usage) {
+    turnUsage = diffTokenUsage(state.usage, s.usageBefore);
+    s.usageBefore = state.usage;
+  }
   const interrupted = subtype === "error_during_execution";
   for (const item of state.items) {
     if (item.turn !== state.turn) continue;
@@ -443,6 +662,7 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     interrupted,
     durationMs: num(line.duration_ms),
     costUsd: cost,
+    usage: turnUsage,
     summary: s.summary,
     history: line.mavi_history === true,
   };
@@ -655,6 +875,9 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_codex_usage":
+      onCodexUsage(state, line);
+      break;
     default:
       break;
   }
@@ -700,10 +923,22 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
       return onResult(state, json, s);
     case "system":
       return onSystem(state, json, s);
+    case "autocompact_state":
+      return onAutocompactState(state, json);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
-      if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status);
+      if (status) {
+        const rateLimit: RateLimitState = {
+          status,
+          resetsAt: num(info?.resetsAt) ?? num(info?.resets_at),
+          rateLimitType: str(info?.rateLimitType) ?? str(info?.rate_limit_type),
+          message: str(info?.message) ?? str(info?.overageDisabledReason),
+        };
+        state.rateLimit = rateLimit;
+        if (status !== "allowed" && status !== "allowed_warning") {
+          push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+        }
       }
       return;
     }

@@ -463,3 +463,125 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("telemetry: context window, autocompact, rate limits, and Codex usage", () => {
+  it("populates contextWindow, autocompact threshold, live contextTokens, and per-turn token totals from allow-edit.jsonl", () => {
+    const state = applyAll(emptyThread(), fixture("allow-edit.jsonl"));
+    expect(state.autocompact).toEqual({
+      enabled: true,
+      effectiveWindow: 980_000,
+      threshold: 901_600,
+      enforced: true,
+      source: "model-default",
+    });
+    expect(state.contextWindow).toBe(1_000_000);
+    // Latest main-agent message in turn 2: 2 + 331 + 53978 = 54311
+    expect(state.contextTokens).toBe(54_311);
+
+    const ends = state.items.filter((i) => i.kind === "turn_end");
+    expect(ends).toHaveLength(2);
+    expect(ends[0]!.kind === "turn_end" && ends[0]!.usage).toEqual({
+      inputTokens: 6,
+      outputTokens: 317,
+      cacheReadTokens: 133_980,
+      cacheCreationTokens: 24_430,
+      totalTokens: 158_733,
+    });
+    expect(ends[1]!.kind === "turn_end" && ends[1]!.usage).toEqual({
+      inputTokens: 6,
+      outputTokens: 222,
+      cacheReadTokens: 107_906,
+      cacheCreationTokens: 381,
+      totalTokens: 108_515,
+    });
+    expect(state.usage?.totalTokens).toBe(158_733 + 108_515);
+  });
+
+  it("ignores subagent message usage when updating main contextTokens", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: { id: "m1", content: [], usage: { input_tokens: 100, cache_read_input_tokens: 400, output_tokens: 10 } },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "toolu_subagent",
+        message: { id: "m2", content: [], usage: { input_tokens: 99999, output_tokens: 50 } },
+      }),
+    );
+    expect(state.contextTokens).toBe(500);
+  });
+
+  it("records allowed_warning rate_limit_event without noisy timeline notice and clears on allowed", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "rate_limit_event",
+        rate_limit_info: { status: "allowed_warning", rateLimitType: "five_hour", resetsAt: 1700000000 },
+      }),
+    );
+    expect(state.rateLimit).toEqual({
+      status: "allowed_warning",
+      resetsAt: 1700000000,
+      rateLimitType: "five_hour",
+      message: null,
+    });
+    expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(0);
+
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "allowed" } }));
+    expect(state.rateLimit?.status).toBe("allowed");
+
+    applyLine(state, JSON.stringify({ type: "rate_limit_event", rate_limit_info: { status: "rejected", message: "Limit hit" } }));
+    expect(state.rateLimit?.status).toBe("rejected");
+    expect(state.items.some((i) => i.kind === "notice" && i.text === "The agent hit a usage limit.")).toBe(true);
+  });
+
+  it("handles mavi_codex_usage with nested, flat, partial, and null payloads without errors", () => {
+    const state = emptyThread();
+    // Null payload is a safe no-op
+    applyLine(state, JSON.stringify({ type: "mavi_codex_usage", cost_usd: null, token_usage: null }));
+    expect(state.usage).toBeNull();
+    expect(state.contextTokens).toBeNull();
+
+    // Partial payload updates only present fields
+    applyLine(state, JSON.stringify({ type: "mavi_codex_usage", cost_usd: 0.04, token_usage: { input_tokens: 1200 } }));
+    expect(state.costUsd).toBeCloseTo(0.04, 4);
+    expect(state.contextTokens).toBe(1200);
+    expect(state.usage?.totalTokens).toBe(1200);
+
+    // Nested Codex payload with last/total and modelContextWindow
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_codex_usage",
+        cost_usd: 0.12,
+        token_usage: {
+          modelContextWindow: 200_000,
+          last: { inputTokens: 18_000, cachedInputTokens: 12_000, outputTokens: 400, totalTokens: 18_400 },
+          total: { inputTokens: 40_000, cachedInputTokens: 25_000, outputTokens: 1_500, totalTokens: 41_500 },
+        },
+      }),
+    );
+    expect(state.contextWindow).toBe(200_000);
+    expect(state.contextTokens).toBe(18_000);
+    expect(state.usage).toEqual({
+      inputTokens: 40_000,
+      outputTokens: 1_500,
+      cacheReadTokens: 25_000,
+      cacheCreationTokens: 0,
+      totalTokens: 41_500,
+    });
+
+    // Codex result without result.usage derives per-turn token usage from cumulative delta
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", is_error: false, backend: "codex", total_cost_usd: 0.12 }));
+    const end = state.items.find((i) => i.kind === "turn_end");
+    expect(end?.kind === "turn_end" && end.usage?.totalTokens).toBe(41_500);
+  });
+});

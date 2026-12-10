@@ -129,6 +129,72 @@ export function targetLabel(target: MaviTarget): string {
   return parts[parts.length - 1] ?? target.root;
 }
 
+/** Normalizes a local worktree root for stable grouping across slash and trailing-separator differences. */
+export function normalizeLocalRoot(root: string): string {
+  const unified = root.replace(/\\/g, "/");
+  if (/^\/+$/.test(unified)) return "/";
+  return unified.replace(/\/+$/, "");
+}
+
+/** Stable group key for a Mavi target so distinct local paths never collapse on basename. */
+export function targetGroupKey(target: MaviTarget): string {
+  if (target.kind === "ssh") return `ssh:${target.host}:${target.dir.replace(/\/+$/, "") || "/"}`;
+  return `local:${normalizeLocalRoot(target.root)}`;
+}
+
+/**
+ * Computes shortest unique display labels keyed by {@link targetGroupKey}.
+ * When two distinct local roots share a basename (e.g. `/a/app` and `/b/app`),
+ * parent path segments are prepended until every colliding local target is distinct.
+ */
+export function disambiguateTargetLabels(targets: readonly MaviTarget[]): Map<string, string> {
+  const labels = new Map<string, string>();
+  const localParts = new Map<string, { parts: string[]; fallback: string; depth: number }>();
+
+  for (const target of targets) {
+    const key = targetGroupKey(target);
+    if (labels.has(key) || localParts.has(key)) continue;
+    if (target.kind === "ssh") {
+      labels.set(key, targetLabel(target));
+    } else {
+      const normalized = normalizeLocalRoot(target.root);
+      const parts = normalized.split("/").filter(Boolean);
+      localParts.set(key, { parts, fallback: normalized || target.root, depth: 1 });
+    }
+  }
+
+  const labelFor = (entry: { parts: string[]; fallback: string; depth: number }): string =>
+    entry.parts.length > 0 ? entry.parts.slice(-entry.depth).join("/") : entry.fallback;
+
+  // Iteratively expand colliding local groups with additional parent segments.
+  for (;;) {
+    const buckets = new Map<string, string[]>();
+    for (const [key, entry] of localParts) {
+      const candidate = labelFor(entry);
+      const list = buckets.get(candidate) ?? [];
+      list.push(key);
+      buckets.set(candidate, list);
+    }
+    let expanded = false;
+    for (const keys of buckets.values()) {
+      if (keys.length < 2) continue;
+      for (const key of keys) {
+        const entry = localParts.get(key)!;
+        if (entry.depth < entry.parts.length) {
+          entry.depth += 1;
+          expanded = true;
+        }
+      }
+    }
+    if (!expanded) break;
+  }
+
+  for (const [key, entry] of localParts) {
+    labels.set(key, labelFor(entry));
+  }
+  return labels;
+}
+
 /**
  * What the rail shows for a thread, most urgent first. One status per thread;
  * the order is the order a person should attend to them.
@@ -171,7 +237,9 @@ export function threadStatus(
     Partial<Pick<MaviSummary, "last_turn">> | null,
   state: Pick<ThreadState, "items"> | null,
   open: boolean,
+  waitingChildren = 0,
 ): ThreadStatus {
+  if (waitingChildren > 0) return "needs_you";
   if (!summary) return "not_running";
   const phase: MaviPhase = summary.phase;
   if (phase === "approval") return "needs_you";
