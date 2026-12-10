@@ -129,7 +129,9 @@ pub const SECTION_MENUS: &[SectionMenu] = &[
         entries: &[
             ("section:insights:pulse", "Pulse"),
             ("section:insights:coverage", "Coverage"),
-            ("section:insights:health", "Health"),
+            ("section:insights:security", "Security"),
+            ("section:insights:dependencies", "Dependencies"),
+            ("section:insights:code-quality", "Code Quality"),
             ("section:insights:storage", "Storage"),
         ],
     },

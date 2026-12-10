@@ -28,7 +28,7 @@
     hostLoadStatus,
   } from "../stores/hostLoadStore";
   import { hostPlatform } from "../stores/platformStore";
-  import { repoStore } from "../stores/repoStore";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { LAYERS } from "../ui/layers";
   import { fileManagerName } from "../ui/platformCopy";
   import { popover, popoverExit, restoreFocusTo } from "../ui/popover";
@@ -69,7 +69,7 @@
   }
 
   function openHealthView(): void {
-    repoStore.setActiveTab("insights", "health");
+    interfaceStore.openSystemSurface("host-load");
     closePanel(false);
   }
 
@@ -311,7 +311,7 @@
           data-size="sm"
           data-testid="host-load-open-health"
         >
-          Open Health
+          Open System
         </button>
       </div>
 

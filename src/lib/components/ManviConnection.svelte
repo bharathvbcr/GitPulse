@@ -51,7 +51,7 @@
    * default section, which is not the capability the button names.
    */
   const CAPABILITY_TARGETS = {
-    health: { tab: "insights", section: "health" },
+    health: { tab: "insights", section: "security" },
     coverage: { tab: "insights", section: "coverage" },
     github: { tab: "work", section: "remote" },
   } as const;

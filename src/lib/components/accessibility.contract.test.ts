@@ -30,7 +30,7 @@ describe("segmented-control semantics", () => {
   });
 
   it("announces health filters as a pressed-button group", () => {
-    const text = source("HealthPanel.svelte");
+    const text = source("health/SecurityPanel.svelte");
     expect(text).toContain('class="gp-segmented" role="group" aria-label="Vulnerability scope"');
     expect(text).toContain('aria-pressed={filter === "all"}');
     expect(text).toContain('aria-pressed={filter === "direct"}');

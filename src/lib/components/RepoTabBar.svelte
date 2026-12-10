@@ -28,6 +28,7 @@
     Bot,
     LayoutGrid,
     ListChecks,
+    Activity,
     SquareTerminal,
     BellRing,
     PinOff,
@@ -316,6 +317,7 @@
   const tasksOpen = $derived($interfaceStore.globalSurface === "tasks");
   const agentsOpen = $derived($interfaceStore.globalSurface === "agents");
   const fleetOpen = $derived($interfaceStore.globalSurface === "fleet");
+  const systemOpen = $derived($interfaceStore.globalSurface === "system");
   // The Agents plane's own definition, over the directories it last read, so
   // the chip and the plane's "live terminals" are one number.
   const liveAgents = $derived(liveAgentCount($terminalSessions, $agentDirectories));
@@ -348,8 +350,8 @@
 
   /** The tab that is the one roving stop: the selected one, never two. */
   const rovingTabId = $derived(viewingRepo ? $repoStore.activeTabId : null);
-  const surfaceStop = $derived<"fleet" | "agents" | "tasks" | null>(
-    fleetOpen ? "fleet" : agentsOpen ? "agents" : tasksOpen ? "tasks" : null,
+  const surfaceStop = $derived<"fleet" | "agents" | "tasks" | "system" | null>(
+    fleetOpen ? "fleet" : agentsOpen ? "agents" : tasksOpen ? "tasks" : systemOpen ? "system" : null,
   );
   /** With nothing selected (no repository, none active), Fleet is the way in. */
   const fallbackStop = $derived(surfaceStop === null && rovingTabId === null ? "fleet" : null);
@@ -1807,6 +1809,17 @@
         countTitle: `${$taskChrome.openTabs} open ${$taskChrome.openTabs === 1 ? "task" : "tasks"}`,
         countNoun: "open",
         tour: "tasks",
+      })}
+      {/if}
+      {#if !surfaceDisabled("system", $featureStore.disabled) && (systemOpen || !$interfaceStore.hiddenSurfaces.includes("system"))}
+      {@render surfaceTab({
+        id: "system",
+        open: systemOpen,
+        label: "System",
+        title: "System — machine-wide host load, terminal crash recovery, and agent & MCP diagnostics",
+        icon: Activity,
+        onselect: () => interfaceStore.openSystemSurface(),
+        onclose: () => interfaceStore.setSystemOpen(false),
       })}
       {/if}
     {#if !hideTabStrip}

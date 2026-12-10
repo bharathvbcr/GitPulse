@@ -13,32 +13,39 @@ describe("InsightsView", () => {
     expect(sectionsFor("insights").map((s) => s.id)).toEqual([
       "pulse",
       "coverage",
-      "health",
+      "security",
+      "dependencies",
+      "code-quality",
       "storage",
     ]);
   });
 
-  it("restores a remembered Secrets section onto Health, where secrets live now", () => {
-    // Secrets folded into Health. Falling back to the view's default would
-    // open Pulse, which reads as the scan having been deleted.
-    expect(sanitizeViewSections({ insights: "secrets" })).toEqual({ insights: "health" });
+  it("restores remembered Health and Secrets sections onto Security", () => {
+    // Health split into Security, Dependencies, and Code Quality; Secrets and
+    // Health both redirect to Security rather than falling back to Pulse.
+    expect(sanitizeViewSections({ insights: "secrets" })).toEqual({ insights: "security" });
+    expect(sanitizeViewSections({ insights: "health" })).toEqual({ insights: "security" });
     expect(sanitizeViewSections({ insights: "storage" })).toEqual({ insights: "storage" });
     // The alias is per view: no other view gains a "secrets" redirect.
     expect(sanitizeViewSections({ history: "secrets" })).toEqual({ history: "graph" });
   });
 
-  it("keeps every pane lazy", () => {
+  it("keeps every pane lazy and removes the pinned MCP toolbar", () => {
     // Opening Insights for the activity heatmap must not pay for the coverage
-    // parser, the dependency and secrets scanners or the disk walker.
+    // parser, the security/dependency/code-quality scanners or the disk walker.
     for (const loader of [
       "loadPulse",
       "loadCoverage",
-      "loadHealth",
+      "loadSecurity",
+      "loadDependencies",
+      "loadCodeQuality",
       "loadStorage",
     ]) {
       expect(source).toContain(`${loader}: ViewLoader`);
       expect(source).toContain(`load={${loader}}`);
     }
+    expect(source).not.toContain("InsightsSearchInspector");
+    expect(source).not.toContain("Provenance & MCP");
     // Shared section chrome is not a pane: it carries no view content and is
     // imported by every host by design. Matching on the spelling "Panel"
     // alone would forbid the tabpanel wrapper the tablist points at.
@@ -58,10 +65,15 @@ describe("InsightsView", () => {
   });
 
   it("gives each merged view a section that a restored session lands on", () => {
-    for (const id of ["pulse", "coverage", "health", "storage"]) {
+    for (const [id, section] of [
+      ["pulse", "pulse"],
+      ["coverage", "coverage"],
+      ["health", "security"],
+      ["storage", "storage"],
+    ] as const) {
       expect(RETIRED_VIEWS[id], `${id} was not recorded as retired`).toEqual({
         tab: "insights",
-        section: id,
+        section,
       });
     }
   });

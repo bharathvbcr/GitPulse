@@ -10,9 +10,7 @@
   import { onMount } from "svelte";
   import { RotateCw, X } from "@lucide/svelte";
   import { toastStore } from "../stores/toastStore";
-  import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { repoStoreFocus } from "../terminal/sessionFocus";
   import {
     hasUndismissedInterrupted,
     interruptedNoticeText,
@@ -87,14 +85,9 @@
 
   async function review() {
     try {
-      interfaceStore.setGlobalSurface("repository");
-      if (!$repoStore.currentPath) {
-        const first = summary.agents.find((offer) => offer.repo_path);
-        if (first) await repoStoreFocus.openRepo(first.repo_path);
-      }
-      repoStore.setActiveTab("insights", "health");
+      interfaceStore.openSystemSurface("terminal-recovery");
     } catch (error) {
-      toastStore.error(`Couldn't open Health. ${formatError(error)}`);
+      toastStore.error(`Couldn't open System. ${formatError(error)}`);
     }
   }
 </script>

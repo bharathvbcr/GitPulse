@@ -13,7 +13,7 @@
       "items": {
         "type": "string",
         "maxLength": 64,
-        "pattern": "^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$"
+        "pattern": "^(view:[a-z]+|section:[a-z]+:-*[a-z][a-z-]*|(bg|surface|hide):-*[a-z][a-z-]*)$"
       }
     }
   },

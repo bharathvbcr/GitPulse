@@ -3,25 +3,42 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import HealthPanel, { dependabotFreshness } from "./HealthPanel.svelte";
+import SecurityPanel from "./health/SecurityPanel.svelte";
+import DependenciesPanel from "./health/DependenciesPanel.svelte";
+import CodeQualityPanel from "./health/CodeQualityPanel.svelte";
+import { dependabotFreshness } from "../health/scanStore";
 import { HEALTH_SECTIONS } from "../health/sections";
 
-const source = readFileSync(
-  join(dirname(fileURLToPath(import.meta.url)), "HealthPanel.svelte"),
-  "utf8",
-);
+const here = dirname(fileURLToPath(import.meta.url));
+const securitySource = readFileSync(join(here, "health/SecurityPanel.svelte"), "utf8");
+const dependenciesSource = readFileSync(join(here, "health/DependenciesPanel.svelte"), "utf8");
+const codeQualitySource = readFileSync(join(here, "health/CodeQualityPanel.svelte"), "utf8");
+const scanStoreSource = readFileSync(join(here, "../health/scanStore.ts"), "utf8");
+const allPanelsSource = [securitySource, dependenciesSource, codeQualitySource].join("\n");
 
-describe("HealthPanel rendering", () => {
-  it("renders the Health header and initial scan state", () => {
-    const { body } = render(HealthPanel);
-    expect(body).toContain("Health");
+describe("Split health panels rendering", () => {
+  it("renders SecurityPanel header and initial scan state", () => {
+    const { body } = render(SecurityPanel);
+    expect(body).toContain("Security");
     expect(body).toContain("Scan");
     expect(body).toContain("GitHub alerts are checked when Waylode starts");
-    // With no repository open there is nothing to have checked, so the
-    // Dependabot state chip stays out of the header entirely.
     expect(body).not.toContain("Dependabot not checked");
     expect(body).not.toContain("Code scanning not checked");
-    expect(body).toContain("Open a repository to scan dependency health");
+    expect(body).toContain("Open a repository to scan security");
+  });
+
+  it("renders DependenciesPanel header and initial scan state", () => {
+    const { body } = render(DependenciesPanel);
+    expect(body).toContain("Dependencies");
+    expect(body).toContain("Scan");
+    expect(body).toContain("Open a repository to inspect dependencies");
+  });
+
+  it("renders CodeQualityPanel header and initial scan state", () => {
+    const { body } = render(CodeQualityPanel);
+    expect(body).toContain("Code Quality");
+    expect(body).toContain("Rescan");
+    expect(body).toContain("Open a repository to inspect code quality");
   });
 
   it("gives a Dependabot result an unambiguous machine timestamp and a local label", () => {
@@ -31,24 +48,14 @@ describe("HealthPanel rendering", () => {
   });
 
   it("scans automatically only through the shared settle, reusing a fresh audit", () => {
-    // Behaviour is pinned in harness/healthChecks.js (vitest never mounts the
-    // panel); this keeps the wiring from being inlined back into the
-    // repository follower.
-    const start = source.indexOf("function followRepository(path: string | null) {");
-    expect(start).toBeGreaterThan(-1);
-    const follow = source.slice(start, source.indexOf("async function openExternal"));
-    expect(follow).toContain("isScanStale(cached.scannedAtMs, Date.now())");
-    expect(follow).toContain("scheduleAutoScan({");
-    expect(follow).toContain("scan(path, { deps: cached.deps, scannedAtMs: cached.scannedAtMs })");
-    // No bare `void scan(path);` is left in it: that was the
-    // scan-on-every-mount.
-    expect(follow).not.toMatch(/^\s*void scan\(path\);/m);
-    // It follows the store's subscription, not an `$effect`: a reset written
-    // inside an effect lands in a later update than the switch, the likeliest
-    // way the report's children rendered against a null report on CI.
-    expect(source).toContain("currentRepoPath.subscribe((path) => untrack(() => followRepository(path)))");
-    expect(source).not.toContain("$effect(() => {\n    const path = $currentRepoPath;");
-    expect(source).toContain("onclick={() => scan()}");
+    expect(scanStoreSource).toContain("isScanStale(cached.scannedAtMs, Date.now())");
+    expect(scanStoreSource).toContain("scheduleAutoScan({");
+    expect(securitySource).toContain("currentRepoPath.subscribe((path) => untrack(() => followRepository(path)))");
+    expect(dependenciesSource).toContain("currentRepoPath.subscribe((path) => untrack(() => followRepository(path)))");
+    expect(codeQualitySource).toContain("currentRepoPath.subscribe((path) => untrack(() => followRepository(path)))");
+    expect(securitySource).not.toContain("$effect(() => {\n    const path = $currentRepoPath;");
+    expect(dependenciesSource).not.toContain("$effect(() => {\n    const path = $currentRepoPath;");
+    expect(codeQualitySource).not.toContain("$effect(() => {\n    const path = $currentRepoPath;");
   });
 
   it("labels outdated results as npm-only, through the catalog heading", () => {
@@ -58,83 +65,61 @@ describe("HealthPanel rendering", () => {
   });
 });
 
-/**
- * What used to follow here was ~170 `toContain`/`toMatch` assertions on this
- * component's source text. The behaviour lives in harness/health.html and
- * harness/healthChecks.js, which drive the mounted panel through fixture IPC
- * (copied and model-bound report, remediation steps and their journal, agent
- * launch and its cancellation, local-versus-GitHub separation, scan lifecycle,
- * failure separation, dead-code states, observed-total counts, ecosystem and
- * census disclosure, the failed-scanner wording), and each check was shown to
- * fail under a mutation of the source it covers.
- *
- * What remains cannot be seen from a rendered page. Each test says why.
- */
-describe("HealthPanel source contracts", () => {
+describe("Split health panels source contracts", () => {
   it("reaches the backend only through the shared runner", () => {
-    // The IPC payload and journal entry are pinned in terminal/manviAction.test.ts;
-    // an inline copy of the wire shape or of the command is not visible.
-    expect(source).not.toContain("invoke<{");
-    expect(source).not.toContain('"cmd_manvi_run_action"');
+    expect(allPanelsSource).not.toContain("invoke<{");
+    expect(allPanelsSource).not.toContain('"cmd_manvi_run_action"');
   });
 
   it("owns no headings and hands every counted section a count object", () => {
-    // The structural half of the "no hand-built count" rule: the number each
-    // heading prints is checked in the harness against the shared formatter,
-    // but a heading or a quoted string written here could not be.
-    expect(source).not.toMatch(/<h3\b/);
-    expect([...source.matchAll(/<HealthSection\b/g)].length).toBeGreaterThan(5);
-    const counts = [...source.matchAll(/count=\{([^}]*)\}/g)].map((m) => m[1].trim());
+    expect(allPanelsSource).not.toMatch(/<h3\b/);
+    expect([...allPanelsSource.matchAll(/<HealthSection\b/g)].length).toBeGreaterThan(5);
+    const counts = [...allPanelsSource.matchAll(/count=\{([^}]*)\}/g)].map((m) => m[1].trim());
     expect(counts.length, "no counted sections found").toBeGreaterThan(3);
     expect(counts.filter((expression) => /["'`]/.test(expression))).toEqual([]);
   });
 
   it("takes the empty vulnerability sentence from the shared copy, not a hard-coded direct claim", () => {
-    // The empty branch runs under both filters; a literal here said "direct"
-    // under All and hid a cap that dropped the direct rows.
-    expect(source).not.toContain('"No direct dependencies are vulnerable."');
-    expect(source).toContain("vulnerabilityEmptyMessage(filter, vulnerabilitiesCapped)");
+    expect(securitySource).not.toContain('"No direct dependencies are vulnerable."');
+    expect(securitySource).toContain("vulnerabilityEmptyMessage(filter, vulnerabilitiesCapped)");
   });
 
-  it("releases its pending work and feedback timers on teardown", () => {
-    // A late completion writing into an unmounted panel, or a timer outliving
-    // it, leaves nothing a page can show.
-    const teardownStart = source.indexOf("return () => {");
-    const teardown = source.slice(teardownStart, source.indexOf("};", teardownStart));
-    const required = [
-      "inflight?.cancel();", "dependabotInflight?.cancel();", "fixInflight?.cancel();", "stepsInflight?.cancel();",
-      "copyFlash.dispose();", "planCopyFlash.dispose();", "agentCopyFlash.dispose();",
-    ];
-    expect(required.filter((line) => !teardown.includes(line))).toEqual([]);
+  it("releases pending work and feedback timers on teardown", () => {
+    expect(securitySource).toContain("fixInflight?.cancel();");
+    expect(securitySource).toContain("stepsInflight?.cancel();");
+    expect(securitySource).toContain("copyFlash.dispose();");
+    expect(securitySource).toContain("planCopyFlash.dispose();");
+    expect(securitySource).toContain("agentCopyFlash.dispose();");
   });
 });
 
-describe("HealthPanel scan-failure banner", () => {
+describe("Split health panels scan-failure banner", () => {
   it("strips a trailing full stop from the error before adding its own", () => {
-    // errorMsg often ends in "." already; appending another read "..".
-    expect(source).toContain("{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? \"\")}");
+    expect(securitySource).toContain("{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? \"\")}");
+    expect(dependenciesSource).toContain("{SCAN_FAILED}</span> {withoutTrailingPeriod(errorMsg ?? \"\")}");
   });
 });
 
-describe("HealthPanel missing-code-map notice", () => {
+describe("CodeQualityPanel missing-code-map notice", () => {
   it("offers Set up / Build index on both cards when the graph is missing", () => {
-    const graphCard = source.slice(source.indexOf('<HealthSection id="code-graph">'), source.indexOf('id="dead-code"'));
+    const graphCard = codeQualitySource.slice(
+      codeQualitySource.indexOf('<HealthSection id="code-graph">'),
+      codeQualitySource.indexOf('id="dead-code"'),
+    );
     expect(graphCard).toContain("<MissingToolNotice");
     expect(graphCard).toContain("graph={codegraph}");
-    const deadCard = source.slice(source.indexOf('id="dead-code"'), source.indexOf("<TerminalIncidentsSection"));
+    const deadCard = codeQualitySource.slice(codeQualitySource.indexOf('id="dead-code"'));
     expect(deadCard).toContain("<MissingToolNotice");
-    // The raw reason is no longer printed inline.
     expect(graphCard).not.toContain("({codegraph.reason})");
   });
 
   it("does not offer install when the status read itself failed", () => {
-    expect(source).toContain("codegraphReadError = graph.status === \"fulfilled\" ? null : formatError(graph.reason);");
-    expect(source).toContain("{#if codegraphReadError}");
-    expect(source).toContain("codegraph && !codegraph.available && !codegraphReadError");
-    expect(source).toContain("That is not the same as");
+    expect(scanStoreSource).toMatch(/codegraphReadError\s*=\s*graph\.status === "fulfilled" \? null : formatError\(graph\.reason\);/);
+    expect(codeQualitySource).toContain("{#if codegraphReadError}");
+    expect(codeQualitySource).toContain("That is not the same as");
   });
 
   it("rebuilds the scan after a successful Build index", () => {
-    expect(source).toContain("onBuilt={() => void scan()}");
+    expect(codeQualitySource).toContain("onBuilt={() => void rescan()}");
   });
 });

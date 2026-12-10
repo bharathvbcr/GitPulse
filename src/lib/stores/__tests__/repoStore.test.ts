@@ -1244,7 +1244,7 @@ describe("repoStore tabs", () => {
     // restored session must land on that section rather than on the view's
     // default pane.
     expect(state.activeTab).toBe("insights");
-    expect(state.viewSections.insights).toBe("health");
+    expect(state.viewSections.insights).toBe("security");
     expect(state.openTabs.find((tab) => tab.path === "/r/two")?.pinned).toBe(true);
     expect(state.lastClosed).toEqual(["/r/old"]);
     expect(graph.shown[graph.shown.length - 1]).toBe("/r/two");

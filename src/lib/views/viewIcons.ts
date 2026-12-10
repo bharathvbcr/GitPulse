@@ -1,5 +1,6 @@
 import {
   Activity,
+  Braces,
   Briefcase,
   ChartNoAxesCombined,
   Cloud,
@@ -9,12 +10,13 @@ import {
   GitCommitHorizontal,
   GitGraph,
   HardDrive,
-  HeartPulse,
   LayoutDashboard,
   MessagesSquare,
   ListChecks,
   Network,
+  Package,
   Search,
+  ShieldAlert,
   TestTube,
 } from "@lucide/svelte";
 import type { ViewTab } from "../repos/persist";
@@ -57,7 +59,9 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
   insights: {
     pulse: Activity,
     coverage: TestTube,
-    health: HeartPulse,
+    security: ShieldAlert,
+    dependencies: Package,
+    "code-quality": Braces,
     storage: HardDrive,
   },
 };

@@ -17,7 +17,8 @@ const css = read("src/app.css");
 /** The pages design-lint rule 19 always reads: the survey pages plus Health. */
 const PAGES = [
   "StoragePanel", "FirebasePanel", "GitHubPanel", "CodeStackViewer", "WorkView", "HygienePanel",
-  "RepoPanel", "OutgoingCommitReview", "CoverageViewer", "GlobalCleaner", "AgentsView", "HealthPanel",
+  "RepoPanel", "OutgoingCommitReview", "CoverageViewer", "GlobalCleaner", "AgentsView",
+  "SystemSurface", "health/SecurityPanel", "health/DependenciesPanel", "health/CodeQualityPanel",
 ].map((n) => `src/lib/components/${n}.svelte`);
 
 /** A width that is not a cap: the parent's own measure, or none. */
@@ -113,7 +114,7 @@ describe("migrated pages carry no fixed content cap", () => {
   });
 
   it("the full-pane pages sit in PageBody or gp-page", () => {
-    for (const name of ["StoragePanel", "GitHubPanel", "HealthPanel", "CodeStackViewer"]) {
+    for (const name of ["StoragePanel", "GitHubPanel", "health/SecurityPanel", "health/DependenciesPanel", "health/CodeQualityPanel", "SystemSurface", "CodeStackViewer"]) {
       expect(read(`src/lib/components/${name}.svelte`), name).toMatch(/<PageBody\b/);
     }
     expect(read("src/lib/components/AgentsView.svelte")).toMatch(/class="gp-page"/);
@@ -129,7 +130,8 @@ describe("migrated pages carry no fixed content cap", () => {
 
   it("no page-layout class is keyed to a viewport breakpoint", () => {
     const files = [
-      "StoragePanel", "GitHubPanel", "HealthPanel", "WorkView", "GlobalCleaner", "PolicyActivity",
+      "StoragePanel", "GitHubPanel", "health/SecurityPanel", "health/DependenciesPanel",
+      "health/CodeQualityPanel", "SystemSurface", "WorkView", "GlobalCleaner", "PolicyActivity",
       "ManviConnection", "BranchTagCleanup", "FleetPulse", "pulse/PulseView", "pulse/PulseDora",
       "pulse/PulseHygiene", "pulse/PulseCodeAge", "pulse/PulseRhythm", "pulse/PulseKnowledgeMap",
       "pulse/PulseExtensionChurn", "health/HostLoadSection",

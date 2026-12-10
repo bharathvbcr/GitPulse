@@ -171,7 +171,7 @@ export const RETIRED_VIEWS: Readonly<Record<string, RetiredView>> = {
   // header entries that are empty until someone runs them became one view
   // with four sections and a single scan-card contract.
   pulse: { tab: "insights", section: "pulse" },
-  health: { tab: "insights", section: "health" },
+  health: { tab: "insights", section: "security" },
   storage: { tab: "insights", section: "storage" },
   coverage: { tab: "insights", section: "coverage" },
   // Work already joins worktrees, pull requests, runs, verdicts and grants

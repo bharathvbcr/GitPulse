@@ -138,7 +138,9 @@
   // loader's identity, so an inline `load={() => import(...)}` would be a
   // fresh function each render and remount the view every update.
   const loadCoverageViewer = () => import("./lib/components/CoverageViewer.svelte");
-  const loadHealthPanel = () => import("./lib/components/HealthPanel.svelte");
+  const loadSecurityPanel = () => import("./lib/components/health/SecurityPanel.svelte");
+  const loadDependenciesPanel = () => import("./lib/components/health/DependenciesPanel.svelte");
+  const loadCodeQualityPanel = () => import("./lib/components/health/CodeQualityPanel.svelte");
   const loadStoragePanel = () => import("./lib/components/StoragePanel.svelte");
   const loadTerminalPanel = () => import("./lib/components/TerminalPanel.svelte");
   const loadCodeStackViewer = () => import("./lib/components/CodeStackViewer.svelte");
@@ -150,6 +152,7 @@
   const loadPulseView = () => import("./lib/components/pulse/PulseView.svelte");
   const loadFleetView = () => import("./lib/components/FleetView.svelte");
   const loadAgentsView = () => import("./lib/components/AgentsView.svelte");
+  const loadSystemSurface = () => import("./lib/components/SystemSurface.svelte");
   const loadTaskBoard = () => import("./lib/components/TaskBoard.svelte");
   const loadCodeView = () => import("./lib/components/CodeView.svelte");
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
@@ -356,9 +359,11 @@
     }
   });
   let agentsMounted = $state(false);
+  let systemMounted = $state(false);
   let fleetShed = $state(false);
   let tasksShed = $state(false);
   let agentsShed = $state(false);
+  let systemShed = $state(false);
   // Each surface's mounted/shed flags are its effect's own output, so they are
   // read and written under untrack: the effect re-runs on the surface and the
   // idle stage only, never on a flag it just wrote.
@@ -413,6 +418,24 @@
       if (shedNow && agentsMounted) {
         agentsMounted = false;
         agentsShed = true;
+      }
+    });
+  });
+  $effect(() => {
+    const open = $interfaceStore.globalSurface === "system";
+    const shedNow = shouldShedInactiveSurfaces;
+    return untrack(() => {
+      if (open) {
+        systemMounted = true;
+        if (!systemShed) return;
+        const frame = requestAnimationFrame(() => {
+          systemShed = false;
+        });
+        return () => cancelAnimationFrame(frame);
+      }
+      if (shedNow && systemMounted) {
+        systemMounted = false;
+        systemShed = true;
       }
     });
   });
@@ -1494,7 +1517,7 @@
     // boot the same way as the release check: a slow `gh api` must not delay
     // workspace restore. Preference off means no request at all.
     //
-    // The scan belongs to Insights → Health, so it also needs that section on
+    // The scan belongs to Insights → Security, so it also needs that section on
     // (Settings → Features). It waits for Rust's answer so a stale last-known
     // copy cannot start a request the user turned off.
     void featureStore.load();
@@ -1503,7 +1526,7 @@
       return (
         get(interfaceStore).autoScanGithubAlerts &&
         (features.loaded || features.error !== null) &&
-        !sectionDisabled("insights", "health", features.disabled)
+        !sectionDisabled("insights", "security", features.disabled)
       );
     };
     let githubScanPath = "";
@@ -1518,8 +1541,8 @@
           toastStore.warning(
             message,
             {
-              label: "Open Health",
-              onClick: () => repoStore.setActiveTab("insights", "health"),
+              label: "Open Security",
+              onClick: () => repoStore.setActiveTab("insights", "security"),
             },
             12_000,
           );
@@ -1981,7 +2004,9 @@
                   props={{
                     loadPulse: loadPulseView,
                     loadCoverage: loadCoverageViewer,
-                    loadHealth: loadHealthPanel,
+                    loadSecurity: loadSecurityPanel,
+                    loadDependencies: loadDependenciesPanel,
+                    loadCodeQuality: loadCodeQualityPanel,
                     loadStorage: loadStoragePanel,
                   }}
                 />
@@ -2115,6 +2140,18 @@
           <Skeleton variant="pane-shell" />
         {:else}
           <LazyView load={loadAgentsView} name="Agents" />
+        {/if}
+      </div>
+    </svelte:boundary>
+  {/if}
+
+  {#if systemMounted && !surfaceDisabled("system", $featureStore.disabled)}
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("system", error)}>
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "system"} data-waylode-moddable="true" data-waylode-region="surface-system">
+        {#if systemShed}
+          <Skeleton variant="pane-shell" />
+        {:else}
+          <LazyView load={loadSystemSurface} name="System" />
         {/if}
       </div>
     </svelte:boundary>
