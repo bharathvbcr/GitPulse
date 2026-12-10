@@ -1,7 +1,16 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import { tick } from "svelte";
+  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Send, Trash2 } from "@lucide/svelte";
+  import { splitUnifiedPatch, type UnifiedPatchFile, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { PrReviewThread } from "../github/types";
+
+  export interface PatchJumpTarget {
+    path: string;
+    line: number;
+    side?: "LEFT" | "RIGHT";
+    nonce: number;
+  }
 
   interface Props {
     patch: string;
@@ -13,6 +22,12 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    jumpTarget?: PatchJumpTarget | null;
+    reviewThreads?: readonly PrReviewThread[];
+    busyThreadIds?: ReadonlySet<string>;
+    onReplyThread?: (threadId: string, body: string) => void | Promise<void>;
+    onToggleResolveThread?: (threadId: string, resolved: boolean) => void | Promise<void>;
+    onSendThreadToAgent?: (thread: PrReviewThread) => void | Promise<void>;
   }
 
   let {
@@ -25,7 +40,19 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    jumpTarget = null,
+    reviewThreads = [],
+    busyThreadIds = new Set<string>(),
+    onReplyThread,
+    onToggleResolveThread,
+    onSendThreadToAgent,
   }: Props = $props();
+
+  let rootEl = $state<HTMLDivElement | null>(null);
+  let highlightedRowKey = $state<string | null>(null);
+  let lastHandledJumpNonce = -1;
+  let threadReplyDrafts = $state<Record<string, string>>({});
+  let openThreadReplies = $state<Record<string, boolean>>({});
 
   let draftAnchor = $state<{
     filePath: string;
@@ -58,6 +85,53 @@
 
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  function fileUnresolvedThreadCount(filePath: string): number {
+    return reviewThreads.filter((t) => t.path === filePath && !t.is_resolved).length;
+  }
+
+  function threadMatchesLine(
+    thread: PrReviewThread,
+    filePath: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+  ): boolean {
+    if (thread.path !== filePath) return false;
+    const anchor = thread.line ?? thread.original_line;
+    if (!anchor || anchor !== lineNumber) return false;
+    const expectsLeft = thread.diff_side === "LEFT";
+    return expectsLeft ? side === "old" : side !== "old";
+  }
+
+  function threadsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): PrReviewThread[] {
+    if (reviewThreads.length === 0) return [];
+    return reviewThreads.filter((t) => threadMatchesLine(t, filePath, lineNumber, side));
+  }
+
+  function unanchoredThreadsForFile(file: UnifiedPatchFile): PrReviewThread[] {
+    const fileThreads = reviewThreads.filter((t) => t.path === file.path);
+    if (fileThreads.length === 0) return [];
+    return fileThreads.filter((thread) => {
+      for (const hunk of file.hunks) {
+        for (const line of hunk.lines) {
+          const side: ReviewCommentSide = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx";
+          const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0);
+          if (lineNum > 0 && threadMatchesLine(thread, file.path, lineNum, side)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+  }
+
+  async function submitThreadReply(threadId: string) {
+    const body = (threadReplyDrafts[threadId] ?? "").trim();
+    if (!body || !onReplyThread) return;
+    await onReplyThread(threadId, body);
+    threadReplyDrafts = { ...threadReplyDrafts, [threadId]: "" };
+    openThreadReplies = { ...openThreadReplies, [threadId]: false };
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -107,6 +181,61 @@
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
+    lastHandledJumpNonce = -1;
+  });
+
+  $effect(() => {
+    const target = jumpTarget;
+    if (!target || files.length === 0 || target.nonce === lastHandledJumpNonce) return;
+    const matchIndex = files.findIndex(
+      (f) => f.path === target.path || f.oldPath === target.path,
+    );
+    if (matchIndex < 0) return;
+
+    lastHandledJumpNonce = target.nonce;
+    const file = files[matchIndex];
+    const key = `${matchIndex}:${file.path}`;
+    if (fileFilter.trim()) fileFilter = "";
+    expandedMap = { ...expandedMap, [key]: true };
+
+    let targetRowKey: string | null = null;
+    let absoluteLineIndex = 0;
+    const wantsLeft = target.side === "LEFT";
+    outer: for (let hunkIdx = 0; hunkIdx < file.hunks.length; hunkIdx += 1) {
+      const hunk = file.hunks[hunkIdx];
+      for (let lineIdx = 0; lineIdx < hunk.lines.length; lineIdx += 1) {
+        const line = hunk.lines[lineIdx];
+        const lineNum = wantsLeft
+          ? (line.oldLine ?? 0)
+          : (line.newLine ?? line.oldLine ?? 0);
+        if (lineNum === target.line) {
+          targetRowKey = `${key}:${hunkIdx}:${lineIdx}`;
+          break outer;
+        }
+        absoluteLineIndex += 1;
+      }
+    }
+
+    if (targetRowKey) {
+      if (absoluteLineIndex >= (lineLimits[key] ?? MAX_LINES_PER_FILE)) {
+        const needed = Math.min(
+          MAX_RENDERED_LINES_PER_FILE,
+          Math.ceil((absoluteLineIndex + 20) / LINE_CHUNK_SIZE) * LINE_CHUNK_SIZE,
+        );
+        lineLimits = { ...lineLimits, [key]: needed };
+      }
+      highlightedRowKey = targetRowKey;
+    }
+
+    const rowToScroll = targetRowKey;
+    void tick().then(() => {
+      if (!rootEl) return;
+      const selector = rowToScroll
+        ? `[data-diff-line-key="${CSS.escape(rowToScroll)}"]`
+        : `[data-diff-file-key="${CSS.escape(key)}"]`;
+      const el = rootEl.querySelector(selector);
+      el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
   });
 
   function isExpanded(key: string): boolean {
@@ -142,7 +271,7 @@
   }
 </script>
 
-<div class="space-y-2 text-meta">
+<div bind:this={rootEl} class="space-y-2 text-meta">
   {#if redacted || truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
       {#if redacted}
@@ -201,7 +330,8 @@
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
         {@const open = isExpanded(key)}
-        <div class="rounded border border-border bg-background overflow-hidden">
+        {@const fileUnresolved = fileUnresolvedThreadCount(file.path)}
+        <div class="rounded border border-border bg-background overflow-hidden" data-diff-file-key={key}>
           <button
             type="button"
             class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
@@ -223,6 +353,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if fileUnresolved > 0}
+                <span class="gp-chip" data-tone="warn" data-testid="unified-file-thread-count">
+                  {fileUnresolved} unresolved
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -239,6 +374,119 @@
           </button>
 
           {#if open}
+            {@const unanchoredThreads = unanchoredThreadsForFile(file)}
+            {#if unanchoredThreads.length > 0}
+              <div class="px-3 pt-2 space-y-1.5 font-sans">
+                {#each unanchoredThreads as thread (thread.id)}
+                  {@const threadBusy = busyThreadIds.has(thread.id)}
+                  <div
+                    class="rounded border {thread.is_resolved ? 'border-border/65 bg-surface/50' : 'border-warn/35 bg-surface/80'} px-2.5 py-2 space-y-1.5 text-micro"
+                    data-testid="unified-review-thread"
+                    data-thread-id={thread.id}
+                    data-resolved={thread.is_resolved ? "true" : "false"}
+                  >
+                    <div class="flex flex-wrap items-center justify-between gap-1.5">
+                      <span class="font-mono text-textMuted">
+                        Line {thread.line ?? thread.original_line ?? "?"}
+                        {#if thread.is_outdated} · outdated{/if}
+                      </span>
+                      <span class="gp-chip" data-tone={thread.is_resolved ? "ok" : "warn"}>
+                        {thread.is_resolved ? "Resolved" : "Unresolved"}
+                      </span>
+                    </div>
+                    {#each thread.comments as tc (tc.id)}
+                      <div class="space-y-0.5">
+                        <div class="font-mono text-textMuted">{tc.author || "unknown"}</div>
+                        <p class="whitespace-pre-wrap break-words text-textPrimary">{tc.body}</p>
+                      </div>
+                    {/each}
+                    <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                      {#if onToggleResolveThread}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={threadBusy}
+                          data-testid="unified-thread-resolve-btn"
+                          onclick={() => void onToggleResolveThread?.(thread.id, !thread.is_resolved)}
+                        >
+                          {thread.is_resolved ? "Unresolve…" : "Resolve…"}
+                        </button>
+                      {/if}
+                      {#if onReplyThread}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          disabled={threadBusy}
+                          onclick={() =>
+                            (openThreadReplies = {
+                              ...openThreadReplies,
+                              [thread.id]: !openThreadReplies[thread.id],
+                            })}
+                        >
+                          Reply
+                        </button>
+                      {/if}
+                      {#if onSendThreadToAgent}
+                        <button
+                          type="button"
+                          class="gp-btn ml-auto"
+                          data-size="sm"
+                          data-testid="pr-send-thread-to-agent"
+                          onclick={() => void onSendThreadToAgent?.(thread)}
+                        >
+                          <Send size={11} />
+                          <span>Send thread to agent</span>
+                        </button>
+                      {/if}
+                    </div>
+                    {#if onReplyThread && openThreadReplies[thread.id]}
+                      <div class="space-y-1.5 pt-1">
+                        <textarea
+                          class="gp-field-multi w-full min-h-12 text-xs"
+                          placeholder="Write a reply…"
+                          aria-label={`Reply to thread on ${thread.path}`}
+                          value={threadReplyDrafts[thread.id] ?? ""}
+                          disabled={threadBusy}
+                          oninput={(e) =>
+                            (threadReplyDrafts = {
+                              ...threadReplyDrafts,
+                              [thread.id]: e.currentTarget.value,
+                            })}
+                        ></textarea>
+                        <div class="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-variant="ghost"
+                            onclick={() =>
+                              (openThreadReplies = {
+                                ...openThreadReplies,
+                                [thread.id]: false,
+                              })}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-variant="primary"
+                            disabled={threadBusy || !(threadReplyDrafts[thread.id] ?? "").trim()}
+                            onclick={() => void submitThreadReply(thread.id)}
+                          >
+                            Post reply…
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
             {#if file.binary}
               <div class="px-3 py-2 text-micro font-mono text-textMuted">
                 Binary file differs.
@@ -267,14 +515,20 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineThreads = lineNum > 0 ? threadsForLine(file.path, lineNum, side) : []}
+                      {@const isHighlighted = highlightedRowKey === rowKey}
                       <div
-                        class="group flex items-stretch whitespace-pre {line.kind === 'add'
-                          ? 'bg-ok/10 text-text'
-                          : line.kind === 'del'
-                            ? 'bg-danger/10 text-text'
-                            : line.kind === 'meta'
-                              ? 'text-textMuted italic'
-                              : 'text-textMuted'}"
+                        data-diff-line-key={rowKey}
+                        data-highlighted={isHighlighted ? "true" : undefined}
+                        class="group flex items-stretch whitespace-pre {isHighlighted
+                          ? 'bg-accent/20 text-text ring-1 ring-accent'
+                          : line.kind === 'add'
+                            ? 'bg-ok/10 text-text'
+                            : line.kind === 'del'
+                              ? 'bg-danger/10 text-text'
+                              : line.kind === 'meta'
+                                ? 'text-textMuted italic'
+                                : 'text-textMuted'}"
                       >
                         {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
                           <button
@@ -302,6 +556,112 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineThreads as thread (thread.id)}
+                        {@const threadBusy = busyThreadIds.has(thread.id)}
+                        <div
+                          class="mx-4 my-1.5 rounded border {thread.is_resolved ? 'border-border/65 bg-surface/60' : 'border-warn/35 bg-surface'} px-2.5 py-2 font-sans text-micro text-textPrimary space-y-1.5"
+                          data-testid="unified-review-thread"
+                          data-thread-id={thread.id}
+                          data-resolved={thread.is_resolved ? "true" : "false"}
+                        >
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <span class="font-mono text-textMuted">
+                              {thread.path}:{thread.line ?? thread.original_line}
+                            </span>
+                            <span class="gp-chip" data-tone={thread.is_resolved ? "ok" : "warn"}>
+                              {thread.is_resolved ? "Resolved" : "Unresolved"}
+                            </span>
+                          </div>
+                          {#each thread.comments as tc (tc.id)}
+                            <div class="rounded border border-border/65 bg-background/60 px-2 py-1 space-y-0.5">
+                              <div class="font-mono text-textMuted">{tc.author || "unknown"}</div>
+                              <p class="whitespace-pre-wrap break-words text-textPrimary">{tc.body}</p>
+                            </div>
+                          {/each}
+                          <div class="flex flex-wrap items-center gap-1.5">
+                            {#if onToggleResolveThread}
+                              <button
+                                type="button"
+                                class="gp-btn"
+                                data-size="sm"
+                                disabled={threadBusy}
+                                data-testid="unified-thread-resolve-btn"
+                                onclick={() => void onToggleResolveThread?.(thread.id, !thread.is_resolved)}
+                              >
+                                {thread.is_resolved ? "Unresolve…" : "Resolve…"}
+                              </button>
+                            {/if}
+                            {#if onReplyThread}
+                              <button
+                                type="button"
+                                class="gp-btn"
+                                data-size="sm"
+                                disabled={threadBusy}
+                                onclick={() =>
+                                  (openThreadReplies = {
+                                    ...openThreadReplies,
+                                    [thread.id]: !openThreadReplies[thread.id],
+                                  })}
+                              >
+                                Reply
+                              </button>
+                            {/if}
+                            {#if onSendThreadToAgent}
+                              <button
+                                type="button"
+                                class="gp-btn ml-auto"
+                                data-size="sm"
+                                data-testid="pr-send-thread-to-agent"
+                                onclick={() => void onSendThreadToAgent?.(thread)}
+                              >
+                                <Send size={11} />
+                                <span>Send thread to agent</span>
+                              </button>
+                            {/if}
+                          </div>
+                          {#if onReplyThread && openThreadReplies[thread.id]}
+                            <div class="space-y-1.5 pt-1">
+                              <textarea
+                                class="gp-field-multi w-full min-h-12 text-xs"
+                                placeholder="Write a reply…"
+                                aria-label={`Reply to thread on ${thread.path}`}
+                                value={threadReplyDrafts[thread.id] ?? ""}
+                                disabled={threadBusy}
+                                oninput={(e) =>
+                                  (threadReplyDrafts = {
+                                    ...threadReplyDrafts,
+                                    [thread.id]: e.currentTarget.value,
+                                  })}
+                              ></textarea>
+                              <div class="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  data-variant="ghost"
+                                  onclick={() =>
+                                    (openThreadReplies = {
+                                      ...openThreadReplies,
+                                      [thread.id]: false,
+                                    })}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  data-variant="primary"
+                                  disabled={threadBusy || !(threadReplyDrafts[thread.id] ?? "").trim()}
+                                  onclick={() => void submitThreadReply(thread.id)}
+                                >
+                                  Post reply…
+                                </button>
+                              </div>
+                            </div>
+                          {/if}
+                        </div>
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
