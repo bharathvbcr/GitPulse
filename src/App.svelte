@@ -366,7 +366,7 @@
   });
 
   /** Section requested by openSettingsSection when a chunk load failed, restored on toast retry. */
-  let retrySettingsSection: SettingsSectionId | null = null;
+  let retrySettingsSection: SettingsSectionId | string | null = null;
 
   /** Reopens Settings after a failed chunk load succeeds on toast retry. */
   function retrySettingsModal() {
