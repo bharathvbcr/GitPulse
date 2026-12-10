@@ -674,17 +674,18 @@ export interface FilteredPaths {
 export function filterPathsByFileQuery(
   paths: readonly string[],
   query: FileQuery,
-  options: { maxMillis?: number } = {},
+  options: { maxMillis?: number; now?: () => number } = {},
 ): FilteredPaths {
   if (query.error) return { paths: [], truncated: false };
   // The input itself, not a copy: see `mergeListedAndStatusPaths`.
   if (query.kind === "all" && !query.ext) return { paths, truncated: false };
-  const deadline = Date.now() + Math.max(1, options.maxMillis ?? DEFAULT_FILTER_MAX_MILLIS);
+  const now = options.now ?? Date.now;
+  const deadline = now() + Math.max(1, options.maxMillis ?? DEFAULT_FILTER_MAX_MILLIS);
   const kept: string[] = [];
   for (let i = 0; i < paths.length; i += 1) {
     // Checked every 256 paths, matching `lineSearch`: `Date.now()` on a
     // 100,000-path loop is itself measurable, and the overshoot is not.
-    if ((i & 0xff) === 0 && i > 0 && Date.now() > deadline) {
+    if ((i & 0xff) === 0 && i > 0 && now() > deadline) {
       return { paths: kept, truncated: true };
     }
     if (matchesFileQuery(paths[i], query)) kept.push(paths[i]);

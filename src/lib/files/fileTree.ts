@@ -71,6 +71,14 @@ export function fileTreeBuildCount(): number {
 }
 
 /**
+ * Records tree builds executed off the main thread (e.g. in the file-tree Web
+ * Worker) so harness probes reading `fileTreeBuildCount()` stay accurate.
+ */
+export function recordFileTreeBuild(count = 1): void {
+  if (count > 0) buildCount += count;
+}
+
+/**
  * Builds the tree in O(total segments). Nested maps keyed by segment; null
  * marks "this is a file". Duplicate-heavy storms reuse existing nodes, so
  * 100k duplicates cost one 100-path build.
