@@ -184,8 +184,17 @@ pub(crate) mod test_seam {
 
     #[cfg(unix)]
     pub(crate) fn arm(root: &Path) -> Armed {
+        arm_with_internal_roots(root, Vec::new())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn arm_with_internal_roots(root: &Path, internal_roots: Vec<PathBuf>) -> Armed {
         let root = root.canonicalize().expect("an armed root exists");
-        let filter = EventFilter::new(Some(&root), Vec::new(), notify::RecursiveMode::Recursive);
+        let filter = EventFilter::new(
+            Some(&root),
+            internal_roots,
+            notify::RecursiveMode::Recursive,
+        );
         armed_map()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)

@@ -959,6 +959,9 @@ pub(crate) fn is_git_internal_noise(path: &Path, internal_roots: &[std::path::Pa
     if is_teardown_aside_path(path, internal_roots) {
         return true;
     }
+    if is_gitpulse_metadata_path(path, internal_roots) {
+        return true;
+    }
     if is_other_checkout_state(path, internal_roots) {
         return true;
     }
@@ -1069,6 +1072,20 @@ fn is_teardown_aside_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
                 .components()
                 .next()
                 .is_some_and(|c| c.as_os_str() == crate::engine::worktree::TEARDOWN_DIR)
+        })
+    })
+}
+
+/// `gitpulse/` directly below a git directory (the common one): Waylode's
+/// own metadata (live sessions, file claims, campaign DAGs). Writing it moves
+/// no git state and must not trigger spurious `ChangeKind::GitState` refreshes.
+fn is_gitpulse_metadata_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
+    internal_roots.iter().any(|root| {
+        path.strip_prefix(root).is_ok_and(|relative| {
+            relative
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() == "gitpulse")
         })
     })
 }
@@ -5011,6 +5028,55 @@ mod tests {
             );
         }
         stop.stop();
+    }
+
+    /// Waylode writes its own metadata under `<common>/gitpulse/**` (live
+    /// sessions, file claims, campaign DAGs). None of those writes change git
+    /// state and must be filtered as git-internal noise so they do not trigger
+    /// spurious `ChangeKind::GitState` UI refreshes.
+    #[test]
+    fn common_gitpulse_metadata_writes_are_git_internal_noise() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let common = root.join(".git");
+        let linked_git = common.join("worktrees/agent-1");
+        let roots = vec![linked_git, common.clone()];
+        let rules = IgnoreRules::builtin();
+
+        for rel in [
+            "gitpulse",
+            "gitpulse/file-claims.jsonl",
+            "gitpulse/live-sessions/session-1.json",
+            "gitpulse/campaigns/dag.json",
+        ] {
+            let path = common.join(rel);
+            assert!(
+                is_git_internal_noise(&path, &roots),
+                "{rel} must be git-internal noise"
+            );
+            let event = notify::Event::new(notify::EventKind::Modify(
+                notify::event::ModifyKind::Data(notify::event::DataChange::Content),
+            ))
+            .add_path(path);
+            assert!(
+                !event_has_signal(&event, &roots, &root, Some(&root), &rules),
+                "{rel} must not signal a UI refresh"
+            );
+        }
+
+        // Branch refs or worktree files that happen to contain `gitpulse` are
+        // never suppressed.
+        for path in [
+            common.join("refs/heads/gitpulse"),
+            common.join("refs/gitpulse/ops/1"),
+            root.join("gitpulse/state.json"),
+        ] {
+            assert!(
+                !is_git_internal_noise(&path, &roots),
+                "{} must not be treated as gitpulse metadata noise",
+                path.display()
+            );
+        }
     }
 
     /// A worktree teardown moves the lane into `<git dir>/gitpulse-teardown/`
