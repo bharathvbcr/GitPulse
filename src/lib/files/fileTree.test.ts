@@ -71,9 +71,27 @@ describe("buildFileTree", () => {
   });
 
   it("backslashes normalize to forward slashes for nesting", () => {
-    const tree = buildFileTree(["src\\lib\\x.rs"]);
+    const tree = buildFileTree(["src\\lib\\x.rs", "src\\lib/mixed\\y.rs", "src\\..\\escape.rs", "C:\\drive\\file.rs"]);
+    expect(tree.dirs).toHaveLength(1);
     expect(tree.dirs[0].path).toBe("src");
     expect(tree.dirs[0].dirs[0].files).toEqual(["src/lib/x.rs"]);
+    expect(tree.dirs[0].dirs[0].dirs[0].files).toEqual(["src/lib/mixed/y.rs"]);
+  });
+
+  it("collates bare filenames numerically under shared directory prefixes", () => {
+    const tree = buildFileTree([
+      "src/deep/nested/file-10.ts",
+      "src/deep/nested/file-2.ts",
+      "src/deep/nested/file-1.ts",
+      "src/deep/nested/File-3.ts",
+    ]);
+    const nested = tree.dirs[0].dirs[0].dirs[0];
+    expect(nested.files).toEqual([
+      "src/deep/nested/file-1.ts",
+      "src/deep/nested/file-2.ts",
+      "src/deep/nested/File-3.ts",
+      "src/deep/nested/file-10.ts",
+    ]);
   });
 
   it("lets a dir slot win over a later file claim at the same name", () => {
@@ -113,6 +131,54 @@ describe("flattenFileTree", () => {
     const rows = rowsOf(["m/alpha/x.txt", "beta.txt", "m/zeta.txt"]);
     // Root level: beta.txt < m. Inside m: alpha(dir) < zeta.txt(file).
     expect(rows.map((r) => r.name)).toEqual(["beta.txt", "m", "alpha", "x.txt", "zeta.txt"]);
+  });
+
+  it("handles empty-side fast paths (empty, files-only, dirs-only)", () => {
+    expect(flattenFileTree({ dirs: [], files: [] }, () => false)).toEqual([]);
+
+    const filesOnly = rowsOf(["b.ts", "a.ts"]);
+    expect(filesOnly.map((r) => [r.kind, r.path, r.name, r.depth])).toEqual([
+      ["file", "a.ts", "a.ts", 0],
+      ["file", "b.ts", "b.ts", 0],
+    ]);
+
+    const dirsOnly = flattenFileTree(
+      {
+        dirs: [
+          { name: "alpha", path: "alpha", dirs: [], files: [] },
+          { name: "beta", path: "beta", dirs: [], files: [] },
+        ],
+        files: [],
+      },
+      () => false,
+    );
+    expect(dirsOnly.map((r) => [r.kind, r.path, r.name, r.depth])).toEqual([
+      ["dir", "alpha", "alpha", 0],
+      ["dir", "beta", "beta", 0],
+    ]);
+  });
+
+  it("emits directories before same-named files when collator ties and does not mutate the tree", () => {
+    const tree = {
+      dirs: [
+        { name: "Alpha", path: "Alpha", dirs: [], files: ["Alpha/child.txt"] },
+        { name: "report", path: "report", dirs: [], files: ["report/summary.md"] },
+      ],
+      files: ["alpha", "report", "zeta.txt"],
+    };
+    const snapshot = JSON.stringify(tree);
+
+    const rows = flattenFileTree(tree, () => false);
+    expect(rows.map((r) => [r.kind, r.path, r.depth])).toEqual([
+      ["dir", "Alpha", 0],
+      ["file", "Alpha/child.txt", 1],
+      ["file", "alpha", 0],
+      ["dir", "report", 0],
+      ["file", "report/summary.md", 1],
+      ["file", "report", 0],
+      ["file", "zeta.txt", 0],
+    ]);
+    expect(JSON.stringify(tree)).toBe(snapshot);
   });
 });
 
