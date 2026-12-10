@@ -3450,7 +3450,7 @@ mod ref_guard {
     /// Splits a shell string into top-level command segments (`;`, `\n`, `|`,
     /// `||`, `&&`, `&`), respecting `'...'`, `"..."`, and `\` escapes, and also
     /// collects any `$(...)` / `` `...` `` sub-expressions for recursive checks.
-    fn split_segments_and_substitutions(command: &str) -> (Vec<String>, Vec<String>) {
+    pub(super) fn split_segments_and_substitutions(command: &str) -> (Vec<String>, Vec<String>) {
         let mut segments = Vec::new();
         let mut substitutions = Vec::new();
         let mut current = String::new();
@@ -3600,7 +3600,7 @@ mod ref_guard {
         (segments, substitutions)
     }
 
-    fn tokenize_segment(segment: &str) -> Vec<String> {
+    pub(super) fn tokenize_segment(segment: &str) -> Vec<String> {
         let mut tokens = Vec::new();
         let mut current = String::new();
         let mut in_token = false;
@@ -3728,7 +3728,7 @@ mod ref_guard {
         idx
     }
 
-    fn extract_git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
+    pub(super) fn extract_git_subcommand(tokens: &[String]) -> Option<(&str, &[String])> {
         let mut idx = unwrap_prefixes(tokens);
         let exe = tokens.get(idx)?.as_str();
         if !is_git_exe(exe) {
@@ -3769,7 +3769,7 @@ mod ref_guard {
             .map(|sub| (sub.as_str(), &tokens[idx + 1..]))
     }
 
-    fn extract_shell_c_script(tokens: &[String]) -> Option<&str> {
+    pub(super) fn extract_shell_c_script(tokens: &[String]) -> Option<&str> {
         let idx = unwrap_prefixes(tokens);
         let exe = tokens.get(idx)?.as_str();
         if !is_shell_exe(exe) {
@@ -4326,6 +4326,227 @@ mod ref_guard {
 }
 // ref_guard:end
 
+// push_guard:begin
+/// Pure-string remote Git push guard for `PreToolUse` Bash hooks and
+/// orchestrated child terminals.
+///
+/// Reuses `ref_guard`'s shell segmenter, substitution scanner, and Git
+/// subcommand extractor to detect `git push` and `git send-pack` across
+/// chained commands, pipelines, `$(...)` substitutions, backticks, and
+/// `sh -c` / `bash -c` wrappers without invoking any subprocesses.
+///
+/// Runs after `ref_guard` and before `under_bypass` so neither an absent
+/// Manvi harness nor `bypassPermissions` mode can waive it:
+/// - Force pushes (`-f`, `--force`, `--force-with-lease`, `+refspec`) always
+///   return `PermissionDecision::Deny`.
+/// - Non-force, non-deletion `--dry-run` / `-n` checks pass.
+/// - Other remote pushes return `PermissionDecision::Deny` in
+///   `bypassPermissions` mode and `PermissionDecision::Ask` in interactive
+///   sessions (which `gate_child_command` also refuses).
+mod push_guard {
+    use super::{ref_guard, PermissionDecision};
+
+    const MAX_DEPTH: usize = 8;
+    const MAX_LABEL_BYTES: usize = 120;
+
+    fn format_command_label(segment: &str) -> String {
+        let collapsed: String = segment.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.len() <= MAX_LABEL_BYTES {
+            collapsed
+        } else {
+            let cut = collapsed.floor_char_boundary(MAX_LABEL_BYTES.saturating_sub(3));
+            format!("{}...", &collapsed[..cut])
+        }
+    }
+
+    fn check_push_or_send_pack(
+        sub: &str,
+        rest: &[String],
+        segment: &str,
+        bypass_permissions: bool,
+    ) -> Option<(PermissionDecision, String)> {
+        let mut is_force = false;
+        let mut is_dry_run = false;
+        let mut is_delete = false;
+        let mut is_help = false;
+        let mut has_repo_flag = false;
+        let mut positionals: Vec<&str> = Vec::new();
+        let mut i = 0;
+
+        while i < rest.len() {
+            let arg = rest[i].as_str();
+            if arg == "--" {
+                positionals.extend(rest[i + 1..].iter().map(String::as_str));
+                break;
+            }
+            if matches!(arg, "-h" | "--help") {
+                is_help = true;
+            } else if arg == "--force"
+                || arg == "--force-with-lease"
+                || arg.starts_with("--force-with-lease=")
+            {
+                is_force = true;
+            } else if arg == "--dry-run" {
+                is_dry_run = true;
+            } else if arg == "--delete" {
+                is_delete = true;
+            } else if arg == "--repo" {
+                has_repo_flag = true;
+                i += 2;
+                continue;
+            } else if arg.starts_with("--repo=") {
+                has_repo_flag = true;
+            } else if matches!(arg, "--receive-pack" | "--exec" | "-o" | "--push-option")
+                || (sub == "send-pack" && arg == "--remote")
+            {
+                i += 2;
+                continue;
+            } else if arg.starts_with("-o") && arg.len() > 2 {
+                // Inline `-o<option>` push option; do not scan option value as short flags.
+            } else if arg.starts_with('-') && !arg.starts_with("--") {
+                for ch in arg.chars().skip(1) {
+                    match ch {
+                        'f' => is_force = true,
+                        'n' => is_dry_run = true,
+                        'd' => is_delete = true,
+                        'h' => is_help = true,
+                        _ => {}
+                    }
+                }
+            } else if arg.starts_with("--") {
+                // Other long flags (`--tags`, `--all`, `--atomic`, `--set-upstream`, etc.).
+            } else {
+                positionals.push(arg);
+            }
+            i += 1;
+        }
+
+        if is_help {
+            return None;
+        }
+
+        // First positional is `<repository>` (or `<host>:<directory>` for `send-pack`);
+        // remaining positionals are `<refspec>...`. When `--repo` is specified, check all
+        // positionals for `+` / `:` refspec prefixes as well.
+        let refspecs: &[&str] = if has_repo_flag {
+            &positionals
+        } else if positionals.len() > 1 {
+            &positionals[1..]
+        } else {
+            &[]
+        };
+
+        for raw_spec in refspecs {
+            if raw_spec.starts_with('+') {
+                is_force = true;
+            }
+            let spec = raw_spec.strip_prefix('+').unwrap_or(raw_spec);
+            if spec.starts_with(':') {
+                is_delete = true;
+            }
+        }
+
+        let label = format_command_label(segment);
+        if is_force {
+            return Some((
+                PermissionDecision::Deny,
+                format!(
+                    "Waylode blocked force push (`{label}`): autonomous force pushes \
+                     (`-f`, `--force`, `--force-with-lease`, `+refspec`) are prohibited. \
+                     Keep commits local and push via the Waylode UI if needed."
+                ),
+            ));
+        }
+
+        if is_dry_run && !is_delete {
+            return None;
+        }
+
+        if bypass_permissions {
+            return Some((
+                PermissionDecision::Deny,
+                format!(
+                    "Waylode blocked remote push (`{label}`) in bypassPermissions mode: \
+                     autonomous remote pushes are prohibited. Keep commits local and push \
+                     via the Waylode UI."
+                ),
+            ));
+        }
+
+        Some((
+            PermissionDecision::Ask,
+            format!(
+                "Waylode requires explicit approval before running remote push (`{label}`). \
+                 Approve this call to proceed, or keep commits local and push via the Waylode UI."
+            ),
+        ))
+    }
+
+    fn check_segment(
+        tokens: &[String],
+        segment: &str,
+        bypass_permissions: bool,
+        depth: usize,
+    ) -> Option<(PermissionDecision, String)> {
+        if let Some((sub, rest)) = ref_guard::extract_git_subcommand(tokens) {
+            if matches!(sub, "push" | "send-pack") {
+                return check_push_or_send_pack(sub, rest, segment, bypass_permissions);
+            }
+            return None;
+        }
+        if let Some(script) = ref_guard::extract_shell_c_script(tokens) {
+            return check_bash_command_at_depth(script, bypass_permissions, depth + 1);
+        }
+        None
+    }
+
+    fn check_bash_command_at_depth(
+        command: &str,
+        bypass_permissions: bool,
+        depth: usize,
+    ) -> Option<(PermissionDecision, String)> {
+        if command.trim().is_empty() || depth > MAX_DEPTH {
+            return None;
+        }
+        let mut pending_ask: Option<(PermissionDecision, String)> = None;
+        let (segments, substitutions) = ref_guard::split_segments_and_substitutions(command);
+        for segment in segments {
+            let tokens = ref_guard::tokenize_segment(&segment);
+            if let Some((decision, reason)) =
+                check_segment(&tokens, &segment, bypass_permissions, depth)
+            {
+                if decision == PermissionDecision::Deny {
+                    return Some((decision, reason));
+                }
+                if pending_ask.is_none() {
+                    pending_ask = Some((decision, reason));
+                }
+            }
+        }
+        for sub in substitutions {
+            if let Some((decision, reason)) =
+                check_bash_command_at_depth(&sub, bypass_permissions, depth + 1)
+            {
+                if decision == PermissionDecision::Deny {
+                    return Some((decision, reason));
+                }
+                if pending_ask.is_none() {
+                    pending_ask = Some((decision, reason));
+                }
+            }
+        }
+        pending_ask
+    }
+
+    pub(super) fn check_bash_command(
+        command: &str,
+        bypass_permissions: bool,
+    ) -> Option<(PermissionDecision, String)> {
+        check_bash_command_at_depth(command, bypass_permissions, 0)
+    }
+}
+// push_guard:end
+
 /// [`run_command_gate`] with the budgeted runner injected. The tests run the
 /// job on their own thread, because the sidecar's test serial guard is
 /// reentrant only on the thread that holds it — the budget's worker thread
@@ -4337,6 +4558,14 @@ fn command_gate_with(
     if let Some(reason) = ref_guard::check_bash_command(&input.command, 0) {
         return HookOutput {
             hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+            system_message: None,
+        };
+    }
+    if let Some((kind, reason)) =
+        push_guard::check_bash_command(&input.command, input.permission_mode == BYPASS_PERMISSIONS)
+    {
+        return HookOutput {
+            hook_specific_output: Some(decision(PRE_TOOL_USE, kind, reason)),
             system_message: None,
         };
     }
@@ -15424,6 +15653,19 @@ done
             } else {
                 prod.to_string()
             };
+            if let (Some(start), Some(end)) = (
+                prod.find("// push_guard:begin"),
+                prod.find("// push_guard:end"),
+            ) {
+                let guard_block = &prod[start..end];
+                // Prove `push_guard` is pure string inspection and never spawns git or touches refs.
+                for forbidden in ["Command::", "git_cli", "GitWriter", "git_writer", "spawn"] {
+                    assert!(
+                        !guard_block.contains(forbidden),
+                        "push_guard must stay pure string inspection and never reference {forbidden}"
+                    );
+                }
+            }
             let sanitized =
                 stripped.replace("\"symbolic-ref\", \"--quiet\", \"--short\", \"HEAD\"", "");
             for needle in [
@@ -16258,6 +16500,212 @@ done
             assert!(
                 ref_guard::check_bash_command(cmd, 0).is_none(),
                 "expected ref_guard to allow `{cmd}`"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_gate_with_asks_or_denies_remote_git_push_and_allows_dry_run_and_local_git() {
+        let repo = crate::test_support::git_repo();
+        let cwd = repo.path().to_string_lossy().into_owned();
+
+        // Simulate an absent Manvi harness (`None` from the runner) to prove the
+        // local push guard fires even when Manvi is not installed.
+        let gate_no_manvi = |input: &HookInput| command_gate_with(input, |_| None);
+
+        let ask_commands = [
+            "git push",
+            "git push origin feat/ok",
+            "git push origin main",
+            "git push -u origin feat/ok",
+            "git push -o force origin feat/ok",
+            "git push -oforce origin feat/ok",
+            "git -C /tmp/repo push origin feat/ok",
+            "git send-pack origin main",
+            "git commit -m ok && git push origin feat/ok",
+            "echo ok | git push origin feat/ok",
+            "echo $(git push origin feat/ok)",
+            "echo `git push origin feat/ok`",
+            "sh -c 'git push origin feat/ok'",
+            "bash -lc 'git commit -m ok && git push origin main'",
+            "git push --dry-run --delete origin feat/old",
+            "git push --dry-run origin :feat/old",
+        ];
+
+        for cmd in &ask_commands {
+            let call = bash_call(&cwd, cmd);
+            let out = gate_no_manvi(&call);
+            let specific = out
+                .hook_specific_output
+                .as_ref()
+                .unwrap_or_else(|| panic!("expected hook_specific_output for `{cmd}`"));
+            assert_eq!(
+                specific.permission_decision,
+                Some(PermissionDecision::Ask),
+                "expected Ask in interactive mode for `{cmd}`, got {:?}",
+                out.render()
+            );
+            let reason = specific
+                .permission_decision_reason
+                .as_deref()
+                .unwrap_or_default();
+            assert!(
+                reason.contains("Waylode UI") && reason.contains("Approve"),
+                "expected clear approval/UI guidance for `{cmd}`, got `{reason}`"
+            );
+
+            // Under bypassPermissions, any remote push must be hard-denied rather than waived.
+            let bypass_out = gate_no_manvi(&in_mode(call, BYPASS_PERMISSIONS));
+            assert_eq!(
+                bypass_out
+                    .hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                Some(PermissionDecision::Deny),
+                "expected Deny under bypassPermissions for `{cmd}`, got {:?}",
+                bypass_out.render()
+            );
+        }
+
+        let force_deny_commands = [
+            "git push -f origin feat/ok",
+            "git push --force origin feat/ok",
+            "git push --force-with-lease origin feat/ok",
+            "git push --force-with-lease=feat/ok origin feat/ok",
+            "git push -fu origin feat/ok",
+            "git push origin +HEAD:main",
+            "git push --repo=origin +main",
+            "git push --dry-run --force origin main",
+            "git push -nf origin main",
+            "git send-pack --force origin main",
+            "git push origin feat/ok && git push --force origin main",
+            "sh -c 'git push --force origin main'",
+            "echo $(git push -f origin main)",
+        ];
+
+        for cmd in &force_deny_commands {
+            let call = bash_call(&cwd, cmd);
+            let out = gate_no_manvi(&call);
+            assert_eq!(
+                out.hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                Some(PermissionDecision::Deny),
+                "expected Deny for force push `{cmd}`, got {:?}",
+                out.render()
+            );
+            let bypass_out = gate_no_manvi(&in_mode(call, BYPASS_PERMISSIONS));
+            assert_eq!(
+                bypass_out
+                    .hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision),
+                Some(PermissionDecision::Deny),
+                "expected Deny under bypassPermissions for force push `{cmd}`, got {:?}",
+                bypass_out.render()
+            );
+        }
+
+        // ref_guard must still run first and deny reserved refs with the ref_guard reason.
+        let reserved = gate_no_manvi(&bash_call(&cwd, "git push origin HEAD:refs/gitpulse/ops/1"));
+        let reserved_specific = reserved
+            .hook_specific_output
+            .as_ref()
+            .expect("reserved ref push must decide");
+        assert_eq!(
+            reserved_specific.permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        assert!(
+            reserved_specific
+                .permission_decision_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("refs/gitpulse"),
+            "ref_guard must precede push_guard for reserved refs"
+        );
+
+        let allowed_commands = [
+            "git push --dry-run origin feat/ok",
+            "git push -n origin feat/ok",
+            "git push -nv origin feat/ok",
+            "git push --help",
+            "git status",
+            "git add .",
+            "git commit -m \"local commit\"",
+            "git branch feat/ok",
+            "git tag v1.0.0",
+            "git checkout main",
+            "git switch -c feat/ok",
+            "git fetch origin main",
+            "git merge feat/ok",
+            "git rebase main",
+            "git worktree list",
+            "echo \"git push origin main\"",
+        ];
+
+        for cmd in &allowed_commands {
+            assert!(
+                push_guard::check_bash_command(cmd, false).is_none(),
+                "expected push_guard to allow `{cmd}` in interactive mode"
+            );
+            assert!(
+                push_guard::check_bash_command(cmd, true).is_none(),
+                "expected push_guard to allow `{cmd}` in bypass mode"
+            );
+            let out = command_gate_with(&bash_call(&cwd, cmd), |_| {
+                Some(ScopedVerdict {
+                    verdict: allowed_verdict(),
+                    bound: false,
+                    unscoped: None,
+                })
+            });
+            assert!(
+                out.hook_specific_output
+                    .as_ref()
+                    .and_then(|s| s.permission_decision)
+                    .is_none(),
+                "expected command_gate_with to allow `{cmd}`, got {:?}",
+                out.render()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gate_child_command_refuses_remote_git_push_and_allows_dry_run_and_local_git() {
+        let repo = crate::test_support::git_repo();
+        let cwd = repo.path().to_string_lossy().into_owned();
+
+        let refused = [
+            "git push",
+            "git push origin feat/ok",
+            "git push --force origin main",
+            "git send-pack origin main",
+            "git status && git push origin feat/ok",
+            "sh -c 'git push origin feat/ok'",
+        ];
+        for cmd in &refused {
+            let err = gate_child_command(&cwd, cmd)
+                .expect_err(&format!("expected gate_child_command to refuse `{cmd}`"));
+            assert!(
+                err.contains("push") || err.contains("send-pack"),
+                "expected refusal reason to name the push command for `{cmd}`, got `{err}`"
+            );
+        }
+
+        let permitted = [
+            "git push --dry-run origin feat/ok",
+            "git push -n origin feat/ok",
+            "git commit -m \"local\"",
+            "git fetch origin main",
+            "git branch feat/ok",
+        ];
+        for cmd in &permitted {
+            assert!(
+                gate_child_command(&cwd, cmd).is_ok(),
+                "expected gate_child_command to allow `{cmd}`"
             );
         }
     }
