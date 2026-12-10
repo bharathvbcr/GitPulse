@@ -5,6 +5,7 @@
     discoverForgeRemote,
     forgeKindLabel,
     forgePrNoun,
+    forgePullsUrl,
     importJiraIssues,
     importLinearIssues,
     importTasksToWorkbench,
@@ -15,6 +16,11 @@
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
+  import {
+    formatCompactSectionCount,
+    formatSectionCount,
+    type SectionCount,
+  } from "../../health/counts";
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
@@ -50,6 +56,7 @@
   let manualKind = $state<ForgeKind>("git_lab");
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
+  let forgeLimit = $state(50);
   let forgeContext = $state<GitHubContext | null>(null);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
@@ -63,7 +70,12 @@
   let jiraEmail = $state("");
   let fetchLimit = $state(20);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
+  let fetchedTruncated = $state(false);
   let selectedIds = $state<Set<string>>(new Set());
+
+  function sectionCount(shown: number, truncated: boolean | undefined): SectionCount {
+    return { shown, total: shown, atLeast: Boolean(truncated) };
+  }
 
   $effect(() => {
     if (isOpen) {
@@ -103,7 +115,7 @@
         manualHost = found.host;
         manualFullPath = found.full_path;
         if (found.kind !== "git_hub") {
-          forgeContext = await loadForgeContext(found);
+          forgeContext = await loadForgeContext(found, forgeLimit);
           selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
         }
       }
@@ -124,9 +136,15 @@
     error = null;
     notice = null;
     try {
-      forgeContext = await loadForgeContext(ref);
+      forgeContext = await loadForgeContext(ref, forgeLimit);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const prLabel = formatCompactSectionCount(
+        sectionCount(forgeContext.pull_requests.length, forgeContext.prs_truncated),
+      );
+      const runLabel = formatCompactSectionCount(
+        sectionCount(forgeContext.workflow_runs.length, forgeContext.runs_truncated),
+      );
+      notice = `Loaded ${prLabel} ${forgePrNoun(ref.kind)}(s) and ${runLabel} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -158,7 +176,7 @@
     error = null;
     notice = null;
     try {
-      const items =
+      const result =
         trackerKind === "linear"
           ? await importLinearIssues(linearTeamKey || null, fetchLimit)
           : await importJiraIssues({
@@ -167,9 +185,11 @@
               email: jiraEmail || null,
               limit: fetchLimit,
             });
-      fetchedTasks = items;
-      selectedIds = new Set(items.map((item) => item.id));
-      notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
+      fetchedTasks = result.items;
+      fetchedTruncated = result.truncated;
+      selectedIds = new Set(result.items.map((item) => item.id));
+      const countLabel = formatCompactSectionCount(sectionCount(result.items.length, result.truncated));
+      notice = `Fetched ${countLabel} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -296,7 +316,19 @@
               <input type="text" class="gp-field" placeholder="Host (gitlab.com)" bind:value={manualHost} aria-label="Forge host" />
               <input type="text" class="gp-field" placeholder="owner/repo" bind:value={manualFullPath} aria-label="Forge repository path" />
             </div>
-            <div class="flex justify-end">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <label class="text-micro text-textMuted flex items-center gap-1.5">
+                <span>Limit</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="100"
+                  class="gp-field w-16"
+                  bind:value={forgeLimit}
+                  aria-label="Forge fetch limit"
+                  data-testid="forge-limit-input"
+                />
+              </label>
               <button
                 type="button"
                 class="gp-btn"
@@ -312,10 +344,58 @@
           </div>
 
           {#if forgeContext}
+            {@const prCount = sectionCount(forgeContext.pull_requests.length, forgeContext.prs_truncated)}
+            {@const issueCount = sectionCount(forgeContext.issues.length, forgeContext.issues_truncated)}
+            {@const runCount = sectionCount(forgeContext.workflow_runs.length, forgeContext.runs_truncated)}
+            {@const anyForgeTruncated = Boolean(
+              forgeContext.prs_truncated || forgeContext.issues_truncated || forgeContext.runs_truncated,
+            )}
+            {@const forgeExternalUrl = forgePullsUrl(forgeContext.html_url, manualKind) || forgeContext.html_url}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+              <div class="flex items-center justify-between gap-2 flex-wrap text-meta text-textMuted">
+                <span>
+                  {forgeContext.owner}/{forgeContext.repo} ·
+                  <span title={formatSectionCount(prCount)}>{formatCompactSectionCount(prCount)}</span> open ·
+                  <span title={formatSectionCount(issueCount)}>{formatCompactSectionCount(issueCount)}</span> issue(s) ·
+                  <span title={formatSectionCount(runCount)}>{formatCompactSectionCount(runCount)}</span> pipeline(s)
+                </span>
+                {#if forgeExternalUrl}
+                  <button
+                    type="button"
+                    class="gp-btn inline-flex items-center gap-1"
+                    data-size="sm"
+                    onclick={() => void openExternal(forgeExternalUrl)}
+                    data-testid="forge-view-all-btn"
+                  >
+                    <span>View all on {forgeKindLabel(manualKind)}</span>
+                    <ExternalLink size={11} />
+                  </button>
+                {/if}
               </div>
+
+              {#if anyForgeTruncated}
+                <div class="gp-notice flex flex-wrap items-center justify-between gap-2 text-meta" data-tone="warn" data-testid="forge-truncation-notice">
+                  <span>
+                    Showing {formatSectionCount(prCount)} {forgePrNoun(manualKind).toLowerCase()}(s); additional items exist on {forgeKindLabel(manualKind)}.
+                  </span>
+                  <div class="flex items-center gap-1.5">
+                    {#if forgeLimit < 100}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={busy}
+                        onclick={() => {
+                          forgeLimit = 100;
+                          void handleLoadForge();
+                        }}
+                      >
+                        Load up to 100
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+              {/if}
 
               {#if forgeContext.pull_requests.length > 0}
                 <ul class="flex flex-col gap-1.5">
@@ -397,7 +477,14 @@
               </div>
               <label class="text-micro text-textMuted flex items-center gap-1.5">
                 <span>Limit</span>
-                <input type="number" min="1" max="50" class="gp-field w-16" bind:value={fetchLimit} />
+                <input
+                  type="number"
+                  min="1"
+                  max="100"
+                  class="gp-field w-16"
+                  bind:value={fetchLimit}
+                  data-testid="tracker-limit-input"
+                />
               </label>
             </div>
 
@@ -435,9 +522,12 @@
           </div>
 
           {#if fetchedTasks.length > 0}
+            {@const trackerCount = sectionCount(fetchedTasks.length, fetchedTruncated)}
             <div class="flex flex-col gap-2" data-testid="tracker-results">
               <div class="flex items-center justify-between gap-2">
-                <span class="text-meta text-textMuted">{selectedIds.size} of {fetchedTasks.length} selected</span>
+                <span class="text-meta text-textMuted" title={formatSectionCount(trackerCount)}>
+                  {selectedIds.size} of {formatCompactSectionCount(trackerCount)} selected
+                </span>
                 <button
                   type="button"
                   class="gp-btn"
@@ -451,6 +541,27 @@
                   <span>Import selected onto Task Board</span>
                 </button>
               </div>
+              {#if fetchedTruncated}
+                <div class="gp-notice flex flex-wrap items-center justify-between gap-2 text-meta" data-tone="warn" data-testid="tracker-truncation-notice">
+                  <span>
+                    Showing {formatSectionCount(trackerCount)} issues; more exist in {trackerKind === "linear" ? "Linear" : "Jira"}.
+                  </span>
+                  {#if fetchLimit < 100}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={busy}
+                      onclick={() => {
+                        fetchLimit = 100;
+                        void handleFetchTrackerIssues();
+                      }}
+                    >
+                      Load up to 100
+                    </button>
+                  {/if}
+                </div>
+              {/if}
               <ul class="flex flex-col gap-1.5 max-h-72 overflow-y-auto">
                 {#each fetchedTasks as item (item.id)}
                   <li class="gp-card p-2.5 flex items-start gap-2 bg-background/40">

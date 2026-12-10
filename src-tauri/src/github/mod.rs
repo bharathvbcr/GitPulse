@@ -277,7 +277,7 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return GitHubRunsReport::unavailable(cli_present, Some(&remote), reason);
     }
-    match list_workflow_runs(&remote) {
+    match list_workflow_runs(&remote, RUN_DISPLAY_LIMIT) {
         Ok((runs, truncated)) => GitHubRunsReport {
             available: true,
             checked: true,
@@ -909,9 +909,21 @@ struct GhIssue {
     author: Option<GhAuthor>,
 }
 
-fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
-    const DISPLAY_LIMIT: usize = 50;
-    let fetch_limit = (DISPLAY_LIMIT + 1).to_string();
+/// Upper bound on items fetched for GitHub list queries (`gh pr list`,
+/// `gh issue list`, `gh run list`, `gh release list`).
+pub const MAX_GITHUB_LIST_LIMIT: usize = 250;
+
+/// Clamps an optional caller-supplied list limit to `1..=250`, falling back to `default`.
+pub fn clamp_github_limit(limit: Option<usize>, default: usize) -> usize {
+    limit.unwrap_or(default).clamp(1, MAX_GITHUB_LIST_LIMIT)
+}
+
+fn list_issues(
+    remote: &GitHubRepoRef,
+    display_limit: usize,
+) -> Result<(Vec<IssueInfo>, bool), CommandError> {
+    let display_limit = display_limit.clamp(1, MAX_GITHUB_LIST_LIMIT);
+    let fetch_limit = (display_limit + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
@@ -927,7 +939,7 @@ fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), Command
         Duration::from_secs(45),
         None,
     )?;
-    parse_issue_list(&stdout, DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_issue_list(&stdout, display_limit).map_err(CommandError::from)
 }
 
 fn parse_issue_list(stdout: &[u8], display_limit: usize) -> Result<(Vec<IssueInfo>, bool), String> {
@@ -1125,14 +1137,17 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Display cap for the open-PR list. One extra row is fetched so a capped
-/// result is flagged instead of silently looking complete.
+/// Default display cap for the open-PR, issue, and release lists. One extra
+/// row is fetched so a capped result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = 50;
+const ISSUE_DISPLAY_LIMIT: usize = 50;
 
 fn list_pull_requests(
     remote: &GitHubRepoRef,
+    display_limit: usize,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
-    let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
+    let display_limit = display_limit.clamp(1, MAX_GITHUB_LIST_LIMIT);
+    let fetch_limit = (display_limit + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
@@ -1151,7 +1166,7 @@ fn list_pull_requests(
         Duration::from_secs(45),
         None,
     )?;
-    parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_pr_list(&stdout, display_limit).map_err(CommandError::from)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1187,8 +1202,10 @@ const RUN_DISPLAY_LIMIT: usize = 20;
 
 fn list_workflow_runs(
     remote: &GitHubRepoRef,
+    display_limit: usize,
 ) -> Result<(Vec<WorkflowRunInfo>, bool), CommandError> {
-    let fetch_limit = (RUN_DISPLAY_LIMIT + 1).to_string();
+    let display_limit = display_limit.clamp(1, MAX_GITHUB_LIST_LIMIT);
+    let fetch_limit = (display_limit + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
@@ -1202,7 +1219,7 @@ fn list_workflow_runs(
         Duration::from_secs(45),
         None,
     )?;
-    parse_workflow_runs(&stdout, RUN_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_workflow_runs(&stdout, display_limit).map_err(CommandError::from)
 }
 
 fn parse_pr_list(
@@ -1312,13 +1329,16 @@ fn release_list_leading_args(fetch_limit: &str) -> Vec<String> {
     .collect()
 }
 
-fn list_releases(remote: &GitHubRepoRef) -> Result<(Vec<ReleaseInfo>, bool), CommandError> {
-    let fetch_limit = (RELEASE_DISPLAY_LIMIT + 1).to_string();
+fn list_releases(
+    remote: &GitHubRepoRef,
+    display_limit: usize,
+) -> Result<(Vec<ReleaseInfo>, bool), CommandError> {
+    let display_limit = display_limit.clamp(1, MAX_GITHUB_LIST_LIMIT);
+    let fetch_limit = (display_limit + 1).to_string();
     let leading = release_list_leading_args(&fetch_limit);
     let refs: Vec<&str> = leading.iter().map(String::as_str).collect();
     let stdout = run_gh(remote, &refs, Duration::from_secs(45), None)?;
-    parse_release_list(&stdout, &remote.html_url(), RELEASE_DISPLAY_LIMIT)
-        .map_err(CommandError::from)
+    parse_release_list(&stdout, &remote.html_url(), display_limit).map_err(CommandError::from)
 }
 
 /// Percent-encodes every byte outside a URL-safe tag vocabulary so a
@@ -3167,6 +3187,10 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
+    load_github_context_with_limit(repo_path, None)
+}
+
+pub fn load_github_context_with_limit(repo_path: &str, limit: Option<usize>) -> GitHubContext {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {
@@ -3246,22 +3270,27 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         };
     }
 
+    let pr_limit = clamp_github_limit(limit, PR_DISPLAY_LIMIT);
+    let issue_limit = clamp_github_limit(limit, ISSUE_DISPLAY_LIMIT);
+    let release_limit = clamp_github_limit(limit, RELEASE_DISPLAY_LIMIT);
+    let run_limit = clamp_github_limit(limit, RUN_DISPLAY_LIMIT);
+
     let (
         (issues, issues_truncated, issues_error),
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
     ) = std::thread::scope(|s| {
-        let issues_handle = s.spawn(|| match list_issues(&remote) {
+        let issues_handle = s.spawn(|| match list_issues(&remote, issue_limit) {
             Ok((issues, truncated)) => (issues, truncated, None),
             Err(error) => (Vec::new(), false, Some(error)),
         });
-        let releases_handle = s.spawn(|| match list_releases(&remote) {
+        let releases_handle = s.spawn(|| match list_releases(&remote, release_limit) {
             Ok((releases, truncated)) => (releases, truncated, None),
             Err(error) => (Vec::new(), false, Some(error)),
         });
-        let pr_handle = s.spawn(|| list_pull_requests(&remote));
-        let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+        let pr_handle = s.spawn(|| list_pull_requests(&remote, pr_limit));
+        let runs_handle = s.spawn(|| list_workflow_runs(&remote, run_limit));
 
         (
             issues_handle
@@ -6430,5 +6459,18 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn github_limit_clamps_to_safe_bounds() {
+        assert_eq!(clamp_github_limit(None, PR_DISPLAY_LIMIT), 50);
+        assert_eq!(clamp_github_limit(None, RUN_DISPLAY_LIMIT), 20);
+        assert_eq!(clamp_github_limit(Some(0), PR_DISPLAY_LIMIT), 1);
+        assert_eq!(clamp_github_limit(Some(100), PR_DISPLAY_LIMIT), 100);
+        assert_eq!(clamp_github_limit(Some(250), PR_DISPLAY_LIMIT), 250);
+        assert_eq!(
+            clamp_github_limit(Some(1000), PR_DISPLAY_LIMIT),
+            MAX_GITHUB_LIST_LIMIT
+        );
     }
 }

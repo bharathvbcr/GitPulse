@@ -70,6 +70,27 @@ describe("shared GitHub context read", () => {
     expect(reads).toBe(4);
   });
 
+  it("keys cache entries by (repoPath, limit) and invalidates all limits for a repo", async () => {
+    let reads = 0;
+    const read = async () => (reads += 1, clean);
+    await sharedGitHubContext("/a", read);
+    await sharedGitHubContext("/a", read, { limit: 100 });
+    await sharedGitHubContext("/a", read, { limit: 250 });
+    await sharedGitHubContext("/b", read, { limit: 100 });
+    expect(reads).toBe(4);
+    // Repeated reads within freshness window hit their respective limit-keyed entries.
+    await sharedGitHubContext("/a", read);
+    await sharedGitHubContext("/a", read, { limit: 100 });
+    expect(reads).toBe(4);
+    // Invalidating /a clears default and all limit-scoped entries for /a, but leaves /b intact.
+    invalidateGitHubContext("/a");
+    await sharedGitHubContext("/b", read, { limit: 100 });
+    expect(reads).toBe(4);
+    await sharedGitHubContext("/a", read);
+    await sharedGitHubContext("/a", read, { limit: 100 });
+    expect(reads).toBe(6);
+  });
+
   it("a failed read rejects every joiner and is not kept", async () => {
     let reads = 0;
     const read = async () => {

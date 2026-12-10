@@ -10,6 +10,7 @@ import {
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  forgePullsUrl,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
@@ -24,12 +25,21 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     invokeMock.mockReset();
   });
 
-  it("formats forge labels and nouns accurately", () => {
+  it("formats forge labels, nouns, and pull request URLs accurately", () => {
     expect(forgeKindLabel("git_lab")).toBe("GitLab");
     expect(forgeKindLabel("bitbucket")).toBe("Bitbucket");
     expect(forgeKindLabel("git_hub")).toBe("GitHub");
     expect(forgePrNoun("git_lab")).toBe("Merge Request");
     expect(forgePrNoun("bitbucket")).toBe("Pull Request");
+    expect(forgePullsUrl("https://gitlab.com/acme/core/app", "git_lab")).toBe(
+      "https://gitlab.com/acme/core/app/-/merge_requests",
+    );
+    expect(forgePullsUrl("https://bitbucket.org/acme/app/", "bitbucket")).toBe(
+      "https://bitbucket.org/acme/app/pull-requests",
+    );
+    expect(forgePullsUrl("https://github.com/acme/app", "git_hub")).toBe(
+      "https://github.com/acme/app/pulls",
+    );
   });
 
   it("invokes discover, load_context, post_note, linear, and jira with exact Rust arg names", async () => {
@@ -49,6 +59,10 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
 
+    invokeMock.mockResolvedValueOnce({ pull_requests: [] });
+    await loadForgeContext(repo, 100);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo, limit: 100 });
+
     invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
     await postForgeNote(repo, 42, "LGTM");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_post_note", {
@@ -57,20 +71,22 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       body: "LGTM",
     });
 
-    invokeMock.mockResolvedValueOnce([]);
-    await importLinearIssues(" ENG ", 15);
+    invokeMock.mockResolvedValueOnce({ items: [], truncated: false });
+    expect(await importLinearIssues(" ENG ", 15)).toEqual({ items: [], truncated: false });
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_linear", {
       teamKey: "ENG",
       limit: 15,
     });
 
-    invokeMock.mockResolvedValueOnce([]);
-    await importJiraIssues({
-      siteBaseUrl: "https://acme.atlassian.net",
-      jql: "project = WAY",
-      email: "ada@example.com",
-      limit: 10,
-    });
+    invokeMock.mockResolvedValueOnce({ items: [], truncated: true });
+    expect(
+      await importJiraIssues({
+        siteBaseUrl: "https://acme.atlassian.net",
+        jql: "project = WAY",
+        email: "ada@example.com",
+        limit: 10,
+      }),
+    ).toEqual({ items: [], truncated: true });
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_jira", {
       siteBaseUrl: "https://acme.atlassian.net",
       jql: "project = WAY",

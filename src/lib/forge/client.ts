@@ -45,6 +45,11 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+export interface TrackerImportResult {
+  items: WorkbenchImportedTask[];
+  truncated: boolean;
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -61,12 +66,27 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+export function forgePullsUrl(htmlUrl: string, kind: ForgeKind): string {
+  const base = htmlUrl.replace(/\/+$/, "");
+  if (!base) return "";
+  switch (kind) {
+    case "git_lab":
+      return `${base}/-/merge_requests`;
+    case "bitbucket":
+      return `${base}/pull-requests`;
+    case "git_hub":
+    default:
+      return `${base}/pulls`;
+  }
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
 
-export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
-  return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+export function loadForgeContext(repo: ForgeRepoRef, limit?: number): Promise<GitHubContext> {
+  const args = limit === undefined ? { repo } : { repo, limit };
+  return invoke<GitHubContext>("cmd_forge_load_context", args);
 }
 
 export function postForgeNote(
@@ -84,8 +104,8 @@ export function postForgeNote(
 export function importLinearIssues(
   teamKey: string | null | undefined,
   limit = 20,
-): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_linear", {
+): Promise<TrackerImportResult> {
+  return invoke<TrackerImportResult>("cmd_tracker_import_linear", {
     teamKey: teamKey?.trim() ? teamKey.trim() : null,
     limit,
   });
@@ -96,8 +116,8 @@ export function importJiraIssues(params: {
   jql: string;
   email?: string | null;
   limit?: number;
-}): Promise<WorkbenchImportedTask[]> {
-  return invoke<WorkbenchImportedTask[]>("cmd_tracker_import_jira", {
+}): Promise<TrackerImportResult> {
+  return invoke<TrackerImportResult>("cmd_tracker_import_jira", {
     siteBaseUrl: params.siteBaseUrl.trim(),
     jql: params.jql.trim(),
     email: params.email?.trim() ? params.email.trim() : null,

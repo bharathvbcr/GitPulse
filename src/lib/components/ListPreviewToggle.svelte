@@ -19,6 +19,8 @@
     /** Plural noun for the label: "Show all 40 findings". */
     noun,
     expanded = $bindable(false),
+    /** True when the backend capped the listing so the button reads "Show N loaded <noun>". */
+    truncated = false,
     /** Rows shown collapsed; the app-wide default unless a list has a reason. */
     previewRows = LIST_PREVIEW_ROWS,
     /** Spacing from the owner's layout (`mt-2` under a rail list); never colour or size. */
@@ -27,6 +29,7 @@
     total: number;
     noun: string;
     expanded?: boolean;
+    truncated?: boolean;
     previewRows?: number;
     class?: string;
   } = $props();
@@ -41,6 +44,6 @@
     data-list-preview-toggle
     onclick={() => (expanded = !expanded)}
   >
-    {expandLabel(total, expanded, noun)}
+    {expandLabel(total, expanded, noun, truncated)}
   </button>
 {/if}

@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePage, ForgePipelineRun, ForgeProvider, ForgePullRequest,
+    ForgeRepoRef,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -52,7 +53,11 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_json(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
@@ -72,8 +77,18 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
     }
+}
+
+/// GitLab REST v4 caps `per_page` at 100. Fetching `limit + 1` (up to 100) plus
+/// checking `X-Next-Page` reliably detects truncation at every limit.
+const GITLAB_MAX_PER_PAGE: usize = 100;
+
+fn gitlab_per_page(limit: usize) -> (usize, usize) {
+    let display_limit = limit.clamp(1, GITLAB_MAX_PER_PAGE);
+    let fetch_per_page = (display_limit + 1).min(GITLAB_MAX_PER_PAGE);
+    (display_limit, fetch_per_page)
 }
 
 impl ForgeProvider for GitLabProvider {
@@ -84,19 +99,34 @@ impl ForgeProvider for GitLabProvider {
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+        limit: usize,
+    ) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+        let (display_limit, per_page) = gitlab_per_page(limit);
+        let resp = self.get_json(
+            repo,
+            &format!("merge_requests?state=opened&per_page={per_page}"),
+        )?;
+        parse_gitlab_mrs_page(&resp.body, display_limit, resp.next_page.is_some())
     }
 
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
-        let body = self.get_json(repo, "pipelines?per_page=20")?;
-        parse_gitlab_pipelines(&body)
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+        limit: usize,
+    ) -> Result<ForgePage<ForgePipelineRun>, CommandError> {
+        let (display_limit, per_page) = gitlab_per_page(limit);
+        let resp = self.get_json(repo, &format!("pipelines?per_page={per_page}"))?;
+        parse_gitlab_pipelines_page(&resp.body, display_limit, resp.next_page.is_some())
     }
 
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
-        let body = self.get_json(repo, "issues?state=opened&per_page=30")?;
-        parse_gitlab_issues(&body)
+    fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+        limit: usize,
+    ) -> Result<ForgePage<ForgeIssue>, CommandError> {
+        let (display_limit, per_page) = gitlab_per_page(limit);
+        let resp = self.get_json(repo, &format!("issues?state=opened&per_page={per_page}"))?;
+        parse_gitlab_issues_page(&resp.body, display_limit, resp.next_page.is_some())
     }
 
     fn post_note(
@@ -267,6 +297,39 @@ pub fn parse_gitlab_issues(bytes: &[u8]) -> Result<Vec<ForgeIssue>, CommandError
         .collect())
 }
 
+pub fn parse_gitlab_mrs_page(
+    bytes: &[u8],
+    limit: usize,
+    has_next_page: bool,
+) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+    let mut items = parse_gitlab_mrs(bytes)?;
+    let truncated = has_next_page || items.len() > limit;
+    items.truncate(limit);
+    Ok(ForgePage { items, truncated })
+}
+
+pub fn parse_gitlab_pipelines_page(
+    bytes: &[u8],
+    limit: usize,
+    has_next_page: bool,
+) -> Result<ForgePage<ForgePipelineRun>, CommandError> {
+    let mut items = parse_gitlab_pipelines(bytes)?;
+    let truncated = has_next_page || items.len() > limit;
+    items.truncate(limit);
+    Ok(ForgePage { items, truncated })
+}
+
+pub fn parse_gitlab_issues_page(
+    bytes: &[u8],
+    limit: usize,
+    has_next_page: bool,
+) -> Result<ForgePage<ForgeIssue>, CommandError> {
+    let mut items = parse_gitlab_issues(bytes)?;
+    let truncated = has_next_page || items.len() > limit;
+    items.truncate(limit);
+    Ok(ForgePage { items, truncated })
+}
+
 pub fn parse_gitlab_note(bytes: &[u8]) -> Result<ForgeNoteReceipt, CommandError> {
     let raw: GitLabNoteRaw = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid GitLab note JSON: {e}")))?;
@@ -381,5 +444,24 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn detects_gitlab_truncation_from_overflow_or_next_page_header() {
+        let two_mrs = br#"[
+            {"iid": 1, "title": "First", "state": "opened"},
+            {"iid": 2, "title": "Second", "state": "opened"}
+        ]"#;
+        let page = parse_gitlab_mrs_page(two_mrs, 1, false).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.truncated);
+
+        let exact_with_next = parse_gitlab_mrs_page(two_mrs, 2, true).unwrap();
+        assert_eq!(exact_with_next.items.len(), 2);
+        assert!(exact_with_next.truncated);
+
+        let exact_without_next = parse_gitlab_mrs_page(two_mrs, 2, false).unwrap();
+        assert_eq!(exact_without_next.items.len(), 2);
+        assert!(!exact_without_next.truncated);
     }
 }

@@ -87,6 +87,19 @@ export function formatSectionCount(count: SectionCount): string {
 }
 
 /**
+ * Compact floor-disclosed count for badges, facet tabs, and summary chips.
+ *
+ * - `{shown: 50, total: 50}` -> `"50"`
+ * - `{shown: 50, total: 50, atLeast: true}` -> `"50+"`
+ * - `{shown: 0, total: 0, atLeast: true}` -> `"?"`
+ */
+export function formatCompactSectionCount(count: SectionCount): string {
+  const { observed, atLeast } = resolve(count);
+  if (atLeast && observed === 0) return "?";
+  return atLeast ? `${observed}+` : `${observed}`;
+}
+
+/**
  * The sentence for a vulnerability list that is empty although the audit
  * counted findings (`audit.total` is not 0).
  *

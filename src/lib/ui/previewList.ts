@@ -61,13 +61,20 @@ export function overflowsPreview(total: number, previewCount: number): boolean {
  * Label for the control that expands or collapses a previewed list.
  *
  * The expand label carries the count that was *fetched*, which is not
- * necessarily everything the repository has: when the backend capped the
- * listing, the section's own truncation notice says so separately. This
- * control never speaks for the rows the backend withheld.
+ * necessarily everything the repository has: when `truncated` is true the
+ * button reads `Show N loaded <noun>` instead of `Show all N <noun>`, so it
+ * never claims the loaded slice is the complete repository total.
  */
-export function expandLabel(total: number, expanded: boolean, noun: string): string {
+export function expandLabel(
+  total: number,
+  expanded: boolean,
+  noun: string,
+  truncated = false,
+): string {
   if (expanded) return "Show fewer";
   const count = Number.isFinite(total) ? Math.max(0, Math.trunc(total)) : 0;
   const word = typeof noun === "string" && noun.trim() !== "" ? noun : "items";
-  return `Show all ${count.toLocaleString()} ${word}`;
+  return truncated
+    ? `Show ${count.toLocaleString()} loaded ${word}`
+    : `Show all ${count.toLocaleString()} ${word}`;
 }

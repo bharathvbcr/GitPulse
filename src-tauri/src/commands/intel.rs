@@ -567,8 +567,12 @@ pub async fn cmd_forge_discover(
 #[tauri::command(async)]
 pub async fn cmd_forge_load_context(
     repo: crate::github::forge::ForgeRepoRef,
+    limit: Option<usize>,
 ) -> Result<crate::github::GitHubContext, IpcError> {
-    off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
+    off_thread(move || {
+        Ok(crate::github::forge::load_non_github_forge_context_with_limit(&repo, limit))
+    })
+    .await
 }
 
 /// Post a note/comment on a GitLab MR or Bitbucket PR.
@@ -598,7 +602,7 @@ pub async fn cmd_forge_post_note(
 pub async fn cmd_tracker_import_linear(
     team_key: Option<String>,
     limit: usize,
-) -> Result<Vec<crate::github::forge::trackers::WorkbenchImportedTask>, IpcError> {
+) -> Result<crate::github::forge::trackers::TrackerImportResult, IpcError> {
     off_thread(move || {
         crate::github::forge::trackers::fetch_linear_issues(team_key.as_deref(), limit)
     })
@@ -612,7 +616,7 @@ pub async fn cmd_tracker_import_jira(
     jql: String,
     email: Option<String>,
     limit: usize,
-) -> Result<Vec<crate::github::forge::trackers::WorkbenchImportedTask>, IpcError> {
+) -> Result<crate::github::forge::trackers::TrackerImportResult, IpcError> {
     off_thread(move || {
         crate::github::forge::trackers::fetch_jira_issues(
             &site_base_url,

@@ -16,6 +16,8 @@ describe("ForgeImportModal", () => {
     expect(body).toContain('aria-labelledby="forge-import-modal-title"');
     expect(body).toContain('data-testid="forge-discover-btn"');
     expect(body).toContain('data-testid="forge-load-btn"');
+    expect(body).toContain('data-testid="forge-limit-input"');
+    expect(body).toContain('max="100"');
     expect(body).toContain("GitLab");
     expect(body).toContain("Bitbucket");
   });
@@ -26,6 +28,8 @@ describe("ForgeImportModal", () => {
     });
     expect(body).toContain('data-testid="tracker-fetch-btn"');
     expect(body).toContain('data-testid="linear-team-input"');
+    expect(body).toContain('data-testid="tracker-limit-input"');
+    expect(body).toContain('max="100"');
     expect(body).toContain("Linear");
     expect(body).toContain("Jira");
   });

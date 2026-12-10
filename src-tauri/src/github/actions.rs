@@ -21,9 +21,18 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 const GH_CALL_TIMEOUT: Duration = Duration::from_secs(60);
-/// Upper bound on workflows shown. One extra row is fetched so a capped list
+/// Default upper bound on workflows shown. One extra row is fetched so a capped list
 /// is reported instead of silently looking complete.
 pub const WORKFLOW_DISPLAY_LIMIT: usize = 50;
+/// Maximum configurable workflow fetch limit.
+pub const MAX_WORKFLOW_DISPLAY_LIMIT: usize = 250;
+
+/// Clamps an optional caller-supplied workflow limit to `1..=250`, defaulting to 50.
+pub fn clamp_workflow_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(WORKFLOW_DISPLAY_LIMIT)
+        .clamp(1, MAX_WORKFLOW_DISPLAY_LIMIT)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowInfo {
@@ -119,7 +128,15 @@ fn workflow_file_label(path: &str) -> String {
 }
 
 pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
-    let fetch_limit = (WORKFLOW_DISPLAY_LIMIT + 1).to_string();
+    list_workflows_with_limit(remote, None)
+}
+
+pub fn list_workflows_with_limit(
+    remote: &GitHubRepoRef,
+    limit: Option<usize>,
+) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
+    let display_limit = clamp_workflow_limit(limit);
+    let fetch_limit = (display_limit + 1).to_string();
     let mut args = workflow_list_leading_args(&fetch_limit);
     args.extend(super::gh_repo_flags(remote));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -132,7 +149,7 @@ pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool
             err.trim().to_string().into()
         });
     }
-    parse_workflow_list(&stdout.stdout, WORKFLOW_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_workflow_list(&stdout.stdout, display_limit).map_err(CommandError::from)
 }
 
 /// Upper bound for a workflow selector passed to `gh workflow run`. Real
@@ -277,6 +294,10 @@ pub(crate) fn run_gh_in(repo_path: &str, args: &[String]) -> Result<String, Comm
 /// [`super::load_github_context`] does: every preventing condition comes back
 /// as an unavailable report with an explicit reason, never as "no workflows".
 pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
+    load_workflows_report_with_limit(repo_path, None)
+}
+
+pub fn load_workflows_report_with_limit(repo_path: &str, limit: Option<usize>) -> WorkflowsReport {
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {
@@ -292,7 +313,7 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return WorkflowsReport::unavailable(cli_present, Some(reason));
     }
-    match list_workflows(&remote) {
+    match list_workflows_with_limit(&remote, limit) {
         Ok((workflows, truncated)) => WorkflowsReport {
             available: true,
             cli_present: true,
@@ -314,6 +335,15 @@ mod tests {
             owner: "acme".to_string(),
             name: "gitpulse".to_string(),
         }
+    }
+
+    #[test]
+    fn workflow_limit_clamps_to_safe_bounds() {
+        assert_eq!(clamp_workflow_limit(None), WORKFLOW_DISPLAY_LIMIT);
+        assert_eq!(clamp_workflow_limit(Some(0)), 1);
+        assert_eq!(clamp_workflow_limit(Some(100)), 100);
+        assert_eq!(clamp_workflow_limit(Some(250)), 250);
+        assert_eq!(clamp_workflow_limit(Some(999)), MAX_WORKFLOW_DISPLAY_LIMIT);
     }
 
     #[test]

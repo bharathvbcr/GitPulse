@@ -111,4 +111,11 @@ describe("expandLabel", () => {
     expect(expandLabel(20, false, "")).toBe("Show all 20 items");
     expect(expandLabel(20, false, "   ")).toBe("Show all 20 items");
   });
+
+  it("says loaded instead of all when the underlying list is truncated", () => {
+    expect(expandLabel(50, false, "workflows", true)).toBe("Show 50 loaded workflows");
+    expect(expandLabel(15, false, "runs", true)).toBe("Show 15 loaded runs");
+    expect(expandLabel(1234, false, "workflows", true)).toBe("Show 1,234 loaded workflows");
+    expect(expandLabel(50, true, "workflows", true)).toBe("Show fewer");
+  });
 });

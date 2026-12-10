@@ -338,6 +338,12 @@
           check("backend warnings are shown, not swallowed", () => text().includes("gh is older than 2.40"));
           check("the workflow truncation notice counts what was fetched, not the preview", () => text().includes("Showing 12 workflows; more exist."));
           check("the run truncation notice counts what was fetched, not the preview", () => text().includes("Showing the 15 most recent runs; older runs exist."));
+          check("truncated pull requests disclose a floor badge on the All facet tab and offer higher-limit + GitHub actions", () => {
+            const allTab = $$('[role="tablist"][aria-label="Pull request filter"] [role="tab"]', stage).find((el) => words(el).startsWith("All"));
+            return !!allTab && words(allTab).includes("5+") &&
+              !!button("Load up to 100", section("Open pull requests")) &&
+              !!button("View all on GitHub", section("Open pull requests"));
+          });
 
           // ---- the rail: deploy section first, previews second -------------
           const heading = (name) => $$("h3", stage).find((el) => words(el) === name);
@@ -348,7 +354,7 @@
             !!(firebase.compareDocumentPosition(heading("Workflow runs")) & Node.DOCUMENT_POSITION_FOLLOWING) &&
             !!(firebase.compareDocumentPosition(heading("Releases")) & Node.DOCUMENT_POSITION_FOLLOWING));
           const wfRows = () => $$("button[aria-label^='Dispatch ']", section("Workflows"));
-          const wfExpander = () => button("Show all 12 workflows") ?? button("Show fewer", section("Workflows"));
+          const wfExpander = () => button("Show 12 loaded workflows") ?? button("Show fewer", section("Workflows"));
           check("workflows preview five, with an expander that is collapsed", () =>
             wfRows().length === 5 && wfExpander()?.getAttribute("aria-expanded") === "false");
           const previewRowHeight = $("button[aria-label^='Dispatch ']", section("Workflows")).parentElement.getBoundingClientRect().height;
@@ -365,7 +371,7 @@
           const runsSection = () => section("Workflow runs");
           // The last such control in the section: the duration timeline above the
           // cards has an expander of its own.
-          const runExpander = () => $$("button", runsSection()).filter((el) => ["Show all 15 runs", "Show fewer"].includes(words(el))).at(-1);
+          const runExpander = () => $$("button", runsSection()).filter((el) => ["Show 15 loaded runs", "Show fewer"].includes(words(el))).at(-1);
           check("runs preview five cards, with a collapsed expander", () =>
             runTitles().length === 5 && runExpander()?.getAttribute("aria-expanded") === "false");
           check("the duration timeline measures every run the filter admits, not the five cards", () =>

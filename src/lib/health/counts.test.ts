@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  formatCompactSectionCount,
   formatSectionCount,
   isBounded,
   vulnerabilityEmptyMessage,
@@ -111,6 +112,17 @@ describe("isBounded", () => {
   it("is false only for a complete, fully displayed result", () => {
     expect(isBounded({ shown: 3, total: 3 })).toBe(false);
     expect(isBounded({ shown: 0, total: 0 })).toBe(false);
+  });
+});
+
+describe("formatCompactSectionCount", () => {
+  it("prints a bare number when unbounded, appends + for non-zero floors, and ? for an unknown zero floor", () => {
+    expect(formatCompactSectionCount({ shown: 5, total: 5 })).toBe("5");
+    expect(formatCompactSectionCount({ shown: 0, total: 0 })).toBe("0");
+    expect(formatCompactSectionCount({ shown: 50, total: 50, atLeast: true })).toBe("50+");
+    expect(formatCompactSectionCount({ shown: 5, total: 12 })).toBe("12");
+    expect(formatCompactSectionCount({ shown: 5, total: 12, atLeast: true })).toBe("12+");
+    expect(formatCompactSectionCount({ shown: 0, total: 0, atLeast: true })).toBe("?");
   });
 });
 

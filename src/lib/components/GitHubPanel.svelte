@@ -77,6 +77,11 @@
     useCompactRows,
     workflowStateLabel,
   } from "../github/runActions";
+  import {
+    formatCompactSectionCount,
+    formatSectionCount,
+    type SectionCount,
+  } from "../health/counts";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { formatReleaseDate } from "../ops/model";
   import { pullRequestCreateUrl } from "../github/compareUrl";
@@ -170,6 +175,12 @@
     ),
   );
   let loading = $state(false);
+  /** Configured fetch limit for `cmd_github_context` (undefined uses backend default 50 / 20 runs). */
+  let contextLimit = $state<number | undefined>(undefined);
+  /** Configured fetch limit for `cmd_github_workflows` (undefined uses backend default 50). */
+  let workflowsLimit = $state<number | undefined>(undefined);
+  const CONTEXT_LIMIT_CEILING = 250;
+  const CONTEXT_LIMIT_STEP = 100;
   /** A background refresh is out; kept apart from `loading` so it never spins or disables anything. */
   let quietRefreshing = false;
   /** Why the last background refresh left the screen as it was; cleared by the next that lands. */
@@ -461,7 +472,10 @@
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const next =
+        contextLimit === undefined
+          ? await readGitHubContext<GitHubContext>(repo, { force })
+          : await readGitHubContext<GitHubContext>(repo, { force, limit: contextLimit });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -511,7 +525,10 @@
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force: false });
+      const next =
+        contextLimit === undefined
+          ? await readGitHubContext<GitHubContext>(repo, { force: false })
+          : await readGitHubContext<GitHubContext>(repo, { force: false, limit: contextLimit });
       // The glance's pull-request read is per repository, so it is recorded
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
@@ -552,7 +569,11 @@
     workflowsInflight = guard;
     workflowsLoading = true;
     try {
-      const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
+      const args =
+        workflowsLimit === undefined
+          ? { repoPath: repo }
+          : { repoPath: repo, limit: workflowsLimit };
+      const next = await invoke<WorkflowsReport>("cmd_github_workflows", args);
       if (!guard.isLive()) return;
       workflows = next;
       workflowsCache.set(repo, next);
@@ -576,6 +597,28 @@
     actionNotice = null;
     actionError = null;
     await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
+  }
+
+  async function raiseContextLimit(nextLimit: number) {
+    const repo = $repoStore.currentPath;
+    if (!repo || loading) return;
+    contextLimit = nextLimit;
+    actionNotice = null;
+    actionError = null;
+    await loadFor(repo, true);
+  }
+
+  async function raiseWorkflowsLimit(nextLimit: number) {
+    const repo = $repoStore.currentPath;
+    if (!repo || workflowsLoading) return;
+    workflowsLimit = nextLimit;
+    actionNotice = null;
+    actionError = null;
+    await loadWorkflowsFor(repo);
+  }
+
+  function sectionCount(shown: number, truncated: boolean | undefined): SectionCount {
+    return { shown, total: shown, atLeast: Boolean(truncated) };
   }
 
   /**
@@ -669,6 +712,8 @@
       latestReleaseOnly = true;
       workflowsExpanded = false;
       runsExpanded = false;
+      contextLimit = undefined;
+      workflowsLimit = undefined;
       ciReportOpen = true;
       checkingOut.clear();
       ciReport = null;
@@ -1174,8 +1219,9 @@
             <h3 class="gp-label">Open pull requests</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
-                <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                {@const prsCount = sectionCount(ctx.pull_requests.length, ctx.prs_truncated)}
+                <span class="text-meta text-textMuted font-mono" title={formatSectionCount(prsCount)}>
+                  {visiblePrs.length} of {formatCompactSectionCount(prsCount)}
                 </span>
               {/if}
               <button
@@ -1226,6 +1272,10 @@
             <div class="mb-2 flex flex-wrap items-center gap-2">
               <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request filter">
                 {#each PR_FACETS as candidate (candidate)}
+                  {@const facetCount = sectionCount(
+                    prCounts[candidate],
+                    candidate === "all" && Boolean(ctx.prs_truncated),
+                  )}
                   <button
                     type="button"
                     role="tab"
@@ -1243,7 +1293,9 @@
                         out:sendSelection={{ key: "pr-facet" }}
                       ></span>
                     {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    <span title={candidate === "all" ? formatSectionCount(facetCount) : undefined}
+                      >{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{formatCompactSectionCount(facetCount)}</span></span
+                    >
                   </button>
                 {/each}
               </div>
@@ -1362,7 +1414,44 @@
               </div>
             {/if}
             {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+              <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta" data-testid="prs-truncation-bar">
+                <span>Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#if (contextLimit ?? 50) < CONTEXT_LIMIT_STEP}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={loading}
+                      onclick={() => void raiseContextLimit(CONTEXT_LIMIT_STEP)}
+                    >
+                      Load up to {CONTEXT_LIMIT_STEP}
+                    </button>
+                  {/if}
+                  {#if (contextLimit ?? 50) < CONTEXT_LIMIT_CEILING}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={loading}
+                      onclick={() => void raiseContextLimit(CONTEXT_LIMIT_CEILING)}
+                    >
+                      Load up to {CONTEXT_LIMIT_CEILING}
+                    </button>
+                  {/if}
+                  {#if ctx.html_url}
+                    <button
+                      type="button"
+                      class="gp-btn inline-flex items-center gap-1"
+                      data-size="sm"
+                      onclick={() => ctx && void openExternal(`${ctx.html_url}/pulls`)}
+                    >
+                      <span>View all on GitHub</span>
+                      <ExternalLink size={12} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
             {/if}
           {/if}
         </section>
@@ -1437,7 +1526,44 @@
             </div>
           {/if}
           {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+            <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta" data-testid="issues-truncation-bar">
+              <span>Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</span>
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#if (contextLimit ?? 50) < CONTEXT_LIMIT_STEP}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loading}
+                    onclick={() => void raiseContextLimit(CONTEXT_LIMIT_STEP)}
+                  >
+                    Load up to {CONTEXT_LIMIT_STEP}
+                  </button>
+                {/if}
+                {#if (contextLimit ?? 50) < CONTEXT_LIMIT_CEILING}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loading}
+                    onclick={() => void raiseContextLimit(CONTEXT_LIMIT_CEILING)}
+                  >
+                    Load up to {CONTEXT_LIMIT_CEILING}
+                  </button>
+                {/if}
+                {#if c.html_url}
+                  <button
+                    type="button"
+                    class="gp-btn inline-flex items-center gap-1"
+                    data-size="sm"
+                    onclick={() => void openExternal(`${c.html_url}/issues`)}
+                  >
+                    <span>View all on GitHub</span>
+                    <ExternalLink size={12} />
+                  </button>
+                {/if}
+              </div>
+            </div>
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1511,10 +1637,48 @@
               class="mt-2"
               total={workflows.workflows.length}
               noun="workflows"
+              truncated={workflows.truncated}
               bind:expanded={workflowsExpanded}
             />
             {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
+              <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta" data-testid="workflows-truncation-bar">
+                <span>Showing {workflows.workflows.length} workflows; more exist.</span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#if (workflowsLimit ?? 50) < CONTEXT_LIMIT_STEP}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={workflowsLoading}
+                      onclick={() => void raiseWorkflowsLimit(CONTEXT_LIMIT_STEP)}
+                    >
+                      Load up to {CONTEXT_LIMIT_STEP}
+                    </button>
+                  {/if}
+                  {#if (workflowsLimit ?? 50) < CONTEXT_LIMIT_CEILING}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={workflowsLoading}
+                      onclick={() => void raiseWorkflowsLimit(CONTEXT_LIMIT_CEILING)}
+                    >
+                      Load up to {CONTEXT_LIMIT_CEILING}
+                    </button>
+                  {/if}
+                  {#if ctx.html_url}
+                    <button
+                      type="button"
+                      class="gp-btn inline-flex items-center gap-1"
+                      data-size="sm"
+                      onclick={() => ctx && void openExternal(`${ctx.html_url}/actions`)}
+                    >
+                      <span>View all on GitHub</span>
+                      <ExternalLink size={12} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
             {/if}
           {/if}
         </section>
@@ -1678,11 +1842,49 @@
               class="mt-2"
               total={visibleRuns.length}
               noun="runs"
+              truncated={runsTruncated}
               bind:expanded={runsExpanded}
             />
           {/if}
           {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+            <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta" data-testid="runs-truncation-bar">
+              <span>Showing the {runs.length} most recent runs; older runs exist.</span>
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#if (contextLimit ?? 20) < CONTEXT_LIMIT_STEP}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loading}
+                    onclick={() => void raiseContextLimit(CONTEXT_LIMIT_STEP)}
+                  >
+                    Load up to {CONTEXT_LIMIT_STEP}
+                  </button>
+                {/if}
+                {#if (contextLimit ?? 20) < CONTEXT_LIMIT_CEILING}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loading}
+                    onclick={() => void raiseContextLimit(CONTEXT_LIMIT_CEILING)}
+                  >
+                    Load up to {CONTEXT_LIMIT_CEILING}
+                  </button>
+                {/if}
+                {#if ctx.html_url}
+                  <button
+                    type="button"
+                    class="gp-btn inline-flex items-center gap-1"
+                    data-size="sm"
+                    onclick={() => ctx && void openExternal(`${ctx.html_url}/actions`)}
+                  >
+                    <span>View all on GitHub</span>
+                    <ExternalLink size={12} />
+                  </button>
+                {/if}
+              </div>
+            </div>
           {/if}
         </section>
 
@@ -1691,7 +1893,13 @@
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
               {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+                {@const releasesCount = sectionCount(ctx.releases.length, ctx.releases_truncated)}
+                <span
+                  class="gp-chip"
+                  data-kind="count"
+                  data-tone="neutral"
+                  title={formatSectionCount(releasesCount)}
+                >{formatCompactSectionCount(releasesCount)}</span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1765,7 +1973,44 @@
               {/each}
             </div>
             {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
+              <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta" data-testid="releases-truncation-bar">
+                <span>Showing {ctx.releases.length} releases; more releases exist.</span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  {#if (contextLimit ?? 50) < CONTEXT_LIMIT_STEP}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={loading}
+                      onclick={() => void raiseContextLimit(CONTEXT_LIMIT_STEP)}
+                    >
+                      Load up to {CONTEXT_LIMIT_STEP}
+                    </button>
+                  {/if}
+                  {#if (contextLimit ?? 50) < CONTEXT_LIMIT_CEILING}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={loading}
+                      onclick={() => void raiseContextLimit(CONTEXT_LIMIT_CEILING)}
+                    >
+                      Load up to {CONTEXT_LIMIT_CEILING}
+                    </button>
+                  {/if}
+                  {#if ctx.html_url}
+                    <button
+                      type="button"
+                      class="gp-btn inline-flex items-center gap-1"
+                      data-size="sm"
+                      onclick={() => ctx && void openExternal(`${ctx.html_url}/releases`)}
+                    >
+                      <span>View all on GitHub</span>
+                      <ExternalLink size={12} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
             {/if}
           {/if}
           <ReleasePublish

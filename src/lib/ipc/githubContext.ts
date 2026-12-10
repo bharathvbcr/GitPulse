@@ -40,38 +40,50 @@ export function githubContextDegraded(payload: unknown): boolean {
   return false;
 }
 
+function cacheKey(repoPath: string, limit?: number): string {
+  return limit === undefined ? repoPath : `${repoPath}\0${limit}`;
+}
+
 export function sharedGitHubContext<T>(
   repoPath: string,
   read: () => Promise<T>,
-  options: { force?: boolean; now?: () => number } = {},
+  options: { force?: boolean; limit?: number; now?: () => number } = {},
 ): Promise<T> {
   const now = options.now ?? Date.now;
-  const held = entries.get(repoPath);
+  const key = cacheKey(repoPath, options.limit);
+  const held = entries.get(key);
   if (held && !options.force && (held.keptAt === null || now() - held.keptAt < GITHUB_CONTEXT_FRESH_MS)) {
     return held.promise as Promise<T>;
   }
   const entry: Entry = { keptAt: null, promise: Promise.resolve() };
   entry.promise = read().then(
     (payload) => {
-      if (entries.get(repoPath) === entry) {
-        if (githubContextDegraded(payload)) entries.delete(repoPath);
+      if (entries.get(key) === entry) {
+        if (githubContextDegraded(payload)) entries.delete(key);
         else entry.keptAt = now();
       }
       return payload;
     },
     (error: unknown) => {
-      if (entries.get(repoPath) === entry) entries.delete(repoPath);
+      if (entries.get(key) === entry) entries.delete(key);
       throw error;
     },
   );
-  entries.set(repoPath, entry);
+  entries.set(key, entry);
   return entry.promise as Promise<T>;
 }
 
-/** Forget one repository's answer, or all of them (a refresh the person asked for). */
+/** Forget one repository's answer (across all fetch limits), or all of them. */
 export function invalidateGitHubContext(repoPath?: string): void {
-  if (repoPath === undefined) entries.clear();
-  else entries.delete(repoPath);
+  if (repoPath === undefined) {
+    entries.clear();
+    return;
+  }
+  entries.delete(repoPath);
+  const prefix = `${repoPath}\0`;
+  for (const key of entries.keys()) {
+    if (key.startsWith(prefix)) entries.delete(key);
+  }
 }
 
 /**
@@ -89,6 +101,10 @@ export function invalidateOnReturn(target: Pick<EventTarget, "addEventListener" 
 if (typeof window !== "undefined") invalidateOnReturn(window);
 
 /** The GitHub context for a repository, through the shared read. Read-only. */
-export function readGitHubContext<T>(repoPath: string, options: { force?: boolean } = {}): Promise<T> {
-  return sharedGitHubContext(repoPath, () => invoke<T>("cmd_github_context", { repoPath }), options);
+export function readGitHubContext<T>(
+  repoPath: string,
+  options: { force?: boolean; limit?: number } = {},
+): Promise<T> {
+  const args = options.limit === undefined ? { repoPath } : { repoPath, limit: options.limit };
+  return sharedGitHubContext(repoPath, () => invoke<T>("cmd_github_context", args), options);
 }

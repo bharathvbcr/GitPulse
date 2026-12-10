@@ -23,6 +23,17 @@ use zeroize::Zeroizing;
 
 /// Hard response cap for forge and tracker JSON API calls (512 KiB).
 pub(crate) const MAX_FORGE_RESPONSE_BYTES: usize = 512 * 1024;
+/// Default fetch limit for non-GitHub forge PR/MR and issue listings.
+pub const DEFAULT_FORGE_LIMIT: usize = 50;
+/// Default fetch limit for non-GitHub forge pipeline listings.
+pub const DEFAULT_FORGE_RUN_LIMIT: usize = 20;
+/// Maximum configurable fetch limit for forge listings.
+pub const MAX_FORGE_LIMIT: usize = 250;
+
+/// Clamps an optional caller-supplied forge fetch limit to `1..=250`, defaulting to `default`.
+pub fn clamp_forge_limit(limit: Option<usize>, default: usize) -> usize {
+    limit.unwrap_or(default).clamp(1, MAX_FORGE_LIMIT)
+}
 /// Request timeout for forge/tracker API calls.
 pub(crate) const FORGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const FORGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -191,15 +202,31 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
+/// One bounded page of forge items alongside whether the forge reported more items.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgePage<T> {
+    pub items: Vec<T>,
+    pub truncated: bool,
+}
+
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
-    ) -> Result<Vec<ForgePullRequest>, CommandError>;
-    fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError>;
-    fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError>;
+        limit: usize,
+    ) -> Result<ForgePage<ForgePullRequest>, CommandError>;
+    fn list_pipelines(
+        &self,
+        repo: &ForgeRepoRef,
+        limit: usize,
+    ) -> Result<ForgePage<ForgePipelineRun>, CommandError>;
+    fn list_issues(
+        &self,
+        repo: &ForgeRepoRef,
+        limit: usize,
+    ) -> Result<ForgePage<ForgeIssue>, CommandError>;
     fn post_note(
         &self,
         repo: &ForgeRepoRef,
@@ -382,6 +409,14 @@ pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, Co
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
 pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
+    load_non_github_forge_context_with_limit(repo, None)
+}
+
+/// Loads unified context for a non-GitHub forge with an optional caller-supplied limit (clamped `1..=250`).
+pub fn load_non_github_forge_context_with_limit(
+    repo: &ForgeRepoRef,
+    limit: Option<usize>,
+) -> GitHubContext {
     let provider: Box<dyn ForgeProvider> = match repo.kind {
         ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
         ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
@@ -411,29 +446,54 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         }
     };
 
+    let item_limit = clamp_forge_limit(limit, DEFAULT_FORGE_LIMIT);
+    let run_limit = clamp_forge_limit(limit, DEFAULT_FORGE_RUN_LIMIT);
+    load_forge_context_with_provider(provider.as_ref(), repo, item_limit, run_limit)
+}
+
+fn load_forge_context_with_provider(
+    provider: &dyn ForgeProvider,
+    repo: &ForgeRepoRef,
+    item_limit: usize,
+    run_limit: usize,
+) -> GitHubContext {
     let mut warnings = Vec::new();
-    let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
-        Ok(prs) => (prs.into_iter().map(PullRequestInfo::from).collect(), None),
-        Err(err) => {
-            let msg = err.into_message();
-            warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
-        }
-    };
-    let (issues, issues_error) = match provider.list_issues(repo) {
-        Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
+    let (pull_requests, prs_truncated, prs_error) =
+        match provider.list_pull_requests(repo, item_limit) {
+            Ok(page) => (
+                page.items.into_iter().map(PullRequestInfo::from).collect(),
+                page.truncated,
+                None,
+            ),
+            Err(err) => {
+                let msg = err.into_message();
+                warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
+                (Vec::new(), false, Some(msg))
+            }
+        };
+    let (issues, issues_truncated, issues_error) = match provider.list_issues(repo, item_limit) {
+        Ok(page) => (
+            page.items.into_iter().map(IssueInfo::from).collect(),
+            page.truncated,
+            None,
+        ),
         Err(err) => {
             let msg = err.into_message();
             warnings.push(format!("{} issues: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+            (Vec::new(), false, Some(msg))
         }
     };
-    let (workflow_runs, runs_error) = match provider.list_pipelines(repo) {
-        Ok(runs) => (runs.into_iter().map(WorkflowRunInfo::from).collect(), None),
+    let (workflow_runs, runs_truncated, runs_error) = match provider.list_pipelines(repo, run_limit)
+    {
+        Ok(page) => (
+            page.items.into_iter().map(WorkflowRunInfo::from).collect(),
+            page.truncated,
+            None,
+        ),
         Err(err) => {
             let msg = err.into_message();
             warnings.push(format!("{} pipelines: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
+            (Vec::new(), false, Some(msg))
         }
     };
 
@@ -452,14 +512,14 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         repo: repo.name.clone(),
         html_url: repo.html_url(),
         pull_requests,
-        prs_truncated: false,
+        prs_truncated,
         prs_error,
         issues,
-        issues_truncated: false,
+        issues_truncated,
         issues_error,
         workflow_runs,
         runs_error,
-        runs_truncated: false,
+        runs_truncated,
         releases: Vec::new(),
         releases_truncated: false,
         releases_error: None,
@@ -602,6 +662,8 @@ pub(crate) fn lookup_forge_token(
 pub(crate) struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    /// Value of `X-Next-Page` response header when non-empty (used by GitLab pagination).
+    pub next_page: Option<String>,
 }
 
 pub(crate) fn forge_http_request(
@@ -637,6 +699,13 @@ pub(crate) fn forge_http_request(
             .await
             .map_err(|_| CommandError::from("Forge network request failed or timed out"))?;
         let status = resp.status().as_u16();
+        let next_page = resp
+            .headers()
+            .get("x-next-page")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let mut buf = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -645,12 +714,16 @@ pub(crate) fn forge_http_request(
         {
             if buf.len().saturating_add(chunk.len()) > MAX_FORGE_RESPONSE_BYTES {
                 return Err(CommandError::from(
-                    "Forge HTTP response exceeded 512 KiB safety cap",
+                    "Forge HTTP response exceeded 512 KiB safety cap. Try a lower fetch limit or open the forge in your browser.",
                 ));
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(ForgeHttpResponse { status, body: buf })
+        Ok(ForgeHttpResponse {
+            status,
+            body: buf,
+            next_page,
+        })
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -764,5 +837,75 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn forge_limit_clamps_to_safe_bounds() {
+        assert_eq!(clamp_forge_limit(None, DEFAULT_FORGE_LIMIT), 50);
+        assert_eq!(clamp_forge_limit(None, DEFAULT_FORGE_RUN_LIMIT), 20);
+        assert_eq!(clamp_forge_limit(Some(0), DEFAULT_FORGE_LIMIT), 1);
+        assert_eq!(clamp_forge_limit(Some(100), DEFAULT_FORGE_LIMIT), 100);
+        assert_eq!(clamp_forge_limit(Some(500), DEFAULT_FORGE_LIMIT), 250);
+    }
+
+    #[test]
+    fn load_forge_context_propagates_truncation_flags() {
+        struct StubProvider;
+        impl ForgeProvider for StubProvider {
+            fn kind(&self) -> ForgeKind {
+                ForgeKind::GitLab
+            }
+            fn list_pull_requests(
+                &self,
+                _repo: &ForgeRepoRef,
+                _limit: usize,
+            ) -> Result<ForgePage<ForgePullRequest>, CommandError> {
+                Ok(ForgePage {
+                    items: Vec::new(),
+                    truncated: true,
+                })
+            }
+            fn list_pipelines(
+                &self,
+                _repo: &ForgeRepoRef,
+                _limit: usize,
+            ) -> Result<ForgePage<ForgePipelineRun>, CommandError> {
+                Ok(ForgePage {
+                    items: Vec::new(),
+                    truncated: true,
+                })
+            }
+            fn list_issues(
+                &self,
+                _repo: &ForgeRepoRef,
+                _limit: usize,
+            ) -> Result<ForgePage<ForgeIssue>, CommandError> {
+                Ok(ForgePage {
+                    items: Vec::new(),
+                    truncated: false,
+                })
+            }
+            fn post_note(
+                &self,
+                _repo: &ForgeRepoRef,
+                _pr_number: u64,
+                _body: &str,
+            ) -> Result<ForgeNoteReceipt, CommandError> {
+                Err(CommandError::from("unused"))
+            }
+        }
+
+        let repo = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".to_string(),
+            owner: "acme".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/app".to_string(),
+        };
+        let ctx = load_forge_context_with_provider(&StubProvider, &repo, 50, 20);
+        assert!(ctx.available);
+        assert!(ctx.prs_truncated);
+        assert!(!ctx.issues_truncated);
+        assert!(ctx.runs_truncated);
     }
 }
