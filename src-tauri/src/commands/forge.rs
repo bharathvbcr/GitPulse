@@ -10,14 +10,20 @@ pub async fn cmd_remote_context(
 ) -> crate::github::forge::RemoteContext {
     // Loading remote context may shell out to `gh` (GitHub) or perform bounded
     // HTTPS calls (GitLab, Bitbucket, Gitea, Forgejo), so run off the async worker.
-    off_thread(move || {
+    let persist_repo = repo_path.clone();
+    let ctx = off_thread(move || {
         let registry = crate::github::forge::ForgeRegistry::new();
         Ok::<_, String>(registry.load_remote_context(&repo_path, remote_name.as_deref()))
             .map_err(CommandError::from)
     })
     .await
     .map_err(|e| e.message)
-    .unwrap_or_else(|e| crate::github::forge::RemoteContext::unavailable(Some(e), Vec::new()))
+    .unwrap_or_else(|e| crate::github::forge::RemoteContext::unavailable(Some(e), Vec::new()));
+    // Cache a redacted copy for the offline `waylode-mcp` forge snapshot read.
+    if let Err(err) = crate::github::snapshot::persist_remote_context(&persist_repo, &ctx) {
+        log::debug!(target: "github", "forge snapshot persist skipped: {err}");
+    }
+    ctx
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -28,7 +34,8 @@ pub async fn cmd_remote_context(
 /// false` is what stops a failed poll from rendering as "no runs".
 #[tauri::command(async)]
 pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsReport {
-    off_thread(move || {
+    let persist_repo = repo_path.clone();
+    let report = off_thread(move || {
         Ok::<_, String>(load_workflow_runs_report(&repo_path)).map_err(CommandError::from)
     })
     .await
@@ -46,7 +53,11 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         next_cursor: None,
         error: Some(e),
         went_red: Vec::new(),
-    })
+    });
+    if let Err(err) = crate::github::snapshot::persist_github_runs(&persist_repo, &report) {
+        log::debug!(target: "github", "forge runs snapshot persist skipped: {err}");
+    }
+    report
 }
 
 /// Fetch one page of open GitHub pull requests via GraphQL cursor pagination.

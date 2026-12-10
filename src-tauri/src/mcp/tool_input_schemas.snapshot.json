@@ -2078,6 +2078,27 @@
     ],
     "type": "object"
   },
+  "waylode_forge_snapshot": {
+    "additionalProperties": false,
+    "properties": {
+      "max_age_s": {
+        "description": "Maximum cache age in seconds before stale is true (default 900, range 1..=604800)",
+        "maximum": 604800,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_get_task": {
     "additionalProperties": false,
     "properties": {

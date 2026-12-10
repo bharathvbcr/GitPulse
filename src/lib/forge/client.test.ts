@@ -168,6 +168,10 @@ describe("forge/client — multi-forge account store & tracker IPCs", () => {
     expect(payload.priority).toBe(0);
     expect(payload.primary_repository_id).toBe("repo-1");
     expect(payload.description).toContain("https://linear.app/acme/issue/ENG-1");
+    expect(payload.source_tracker).toBe("linear");
+    expect(payload.external_key).toBe("ENG-1");
+    expect(payload.external_id).toBe("uuid-1");
+    expect(payload.external_url).toBe("https://linear.app/acme/issue/ENG-1");
 
     const updatePayload = buildWorkbenchTaskFromImport(imported, "repo-1", "req-2", 4);
     expect(updatePayload.expected_revision).toBe(4);

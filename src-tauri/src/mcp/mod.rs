@@ -648,6 +648,17 @@ tool_args! {
 }
 
 tool_args! {
+    struct ForgeSnapshotArgs {
+        repo_path: String = repo_spec(),
+        max_age_s: Option<u64> = Spec::int(
+            "Maximum cache age in seconds before stale is true (default 900, range 1..=604800)",
+            1,
+            604_800,
+        ),
+    }
+}
+
+tool_args! {
     struct SessionsArgs {
         repo_path: String = repo_spec(),
         limit: Option<u32> = Spec::int(
@@ -2946,6 +2957,30 @@ fn build_tools() -> Vec<Value> {
             }),
         ),
         tool(
+            "waylode_forge_snapshot",
+            "Cached forge snapshot",
+            "Read the locally cached, secret-redacted forge snapshot (pull requests, issues, CI runs, releases) written by the Waylode desktop app to <git-common-dir>/gitpulse/forge-snapshot.json. Never makes outbound network calls, never spawns gh, and never accesses OS Keychain or API tokens. Always reports explicit freshness metadata (available, as_of, age_s, stale, stale_after_s) and section-level error/truncation flags so absent or stale cache data is never mistaken for zero open pull requests.",
+            ForgeSnapshotArgs::properties(),
+            &ForgeSnapshotArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "available": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "as_of": { "type": ["string", "null"] },
+                    "age_s": { "type": ["integer", "null"], "minimum": 0 },
+                    "stale": { "type": "boolean" },
+                    "stale_after_s": { "type": "integer", "minimum": 1 },
+                    "provider": { "type": "string", "enum": ["git_hub", "git_lab", "bitbucket"] },
+                    "snapshot": { "type": "object" },
+                    "warnings": { "type": "array", "items": { "type": "string" } },
+                    "error": { "type": "string" }
+                },
+                "required": ["ok", "available", "repo_path", "as_of", "age_s", "stale", "stale_after_s", "warnings"]
+            }),
+        ),
+        tool(
             "waylode_sessions",
             "Live agent sessions",
             "List live agent sessions (Claude Code and Codex) running inside this repository's worktrees, without spawning git. Reads the OS process table, Claude Code session registries, CARD 11 file claims / worktree locks, ledger run bindings, and the running GitPulse desktop app's hook-report hub snapshot (`agent-session-state.json`). Marks `is_caller: true` on the nearest agent ancestor of this MCP server (`pid` + `start_us`), carries `run_id`, `tree`, and `task_id` when known, and reports `state` (`working` | `blocked` | `done` | `idle` | `unknown`), `state_source` (`hub` | `registry` | `none` | `unknown`), and `state_age_s`. Codex sessions with no hub entry report `state: \"unknown\"` (never `\"idle\"`); sessions with no registry or hub entry report `state_source: \"none\"`. When the desktop app is not running, `app_state.ok` is `false` with a reason and the tool still answers from the process table and registry. Results are sorted caller-first and bounded by `limit` (`cap`, `total`, `returned`, `truncated`).",
@@ -5200,7 +5235,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (87 canonical tools by default: 75 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_forge_snapshot, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5726,6 +5761,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             Ok(with_production_retry(|retry| {
                 read_insights(|| resources::insights_document_partial(&a.repo_path), retry)
             }))
+        }
+        "waylode_forge_snapshot" => {
+            let a: ForgeSnapshotArgs = parse(name, arguments)?;
+            resources::forge_snapshot_document(&a.repo_path, a.max_age_s)
         }
         "waylode_sessions" => {
             let a: SessionsArgs = parse(name, arguments)?;
@@ -15612,6 +15651,7 @@ mod tests {
         use devmap_parity as dm;
         rows![
             ("waylode_insights", RepoArgs),
+            ("waylode_forge_snapshot", ForgeSnapshotArgs),
             ("waylode_sessions", SessionsArgs),
             ("waylode_status", RepoArgs),
             ("waylode_active_changes", ActiveChangesArgs),
@@ -15766,6 +15806,7 @@ mod tests {
             use devmap_parity as dm;
             rows![
                 ("waylode_insights", RepoArgs),
+                ("waylode_forge_snapshot", ForgeSnapshotArgs),
                 ("waylode_sessions", SessionsArgs),
                 ("waylode_status", RepoArgs),
                 ("waylode_active_changes", ActiveChangesArgs),

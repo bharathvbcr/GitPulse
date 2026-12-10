@@ -131,6 +131,11 @@ const FACETS: &[Facet] = &[
         title: "Change blast radius",
         description: "Bounded static blast-radius report for repository changes including impacted symbols, files, affected tests, and unattributed ranges.",
     },
+    Facet {
+        name: "forge",
+        title: "Cached forge snapshot",
+        description: "Locally cached, secret-redacted pull requests, issues, CI runs, and releases persisted by the Waylode desktop app, with explicit as_of/stale freshness metadata and section-level error flags. Never makes network calls or spawns gh.",
+    },
 ];
 
 /// Server documents that need no repository. These are the whole of
@@ -708,6 +713,13 @@ fn features_facet() -> Value {
     json!({ "disabled": view.disabled, "unreadable": view.unreadable })
 }
 
+/// Cached forge snapshot document, shared by `waylode_forge_snapshot` and the
+/// `forge` resource facet (`waylode://forge{+repo_path}`). Pure local disk read.
+pub fn forge_snapshot_document(repo: &str, max_age_s: Option<u64>) -> Result<Value, String> {
+    let response = crate::github::snapshot::read_forge_snapshot(repo, max_age_s)?;
+    serde_json::to_value(response).map_err(|e| format!("serialize forge snapshot response: {e}"))
+}
+
 pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
     match facet {
         "insights" => Ok(insights_document(repo)),
@@ -776,6 +788,7 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
         "blast" => Ok(json!(crate::codeintel::blast::blast_report(
             repo, None, None, None
         ))),
+        "forge" => forge_snapshot_document(repo, None).map_err(ReadError::Internal),
         other => Err(ReadError::NotFound(format!(
             "no facet named {other:?}; known: [{}]",
             facet_names().join(", ")
@@ -1315,5 +1328,116 @@ mod tests {
             "{fallback}"
         );
         assert_eq!(fallback["worktrees"]["ok"], true, "{fallback}");
+    }
+
+    #[test]
+    fn forge_resource_and_tool_serve_cached_snapshot_locally_with_freshness() {
+        let (_dir, repo) = trusted_repo();
+        let uri = format!("waylode://forge{repo}");
+
+        // Cold repository with no cached snapshot: available: false, stale: true.
+        let cold_contents = read(&uri).expect("read cold forge resource");
+        assert_eq!(cold_contents[0]["mimeType"], "application/json");
+        let cold: Value = serde_json::from_str(cold_contents[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(cold["ok"], true);
+        assert_eq!(cold["available"], false);
+        assert_eq!(cold["stale"], true);
+        assert!(cold["as_of"].is_null());
+
+        // Desktop app persists a sanitized GitHub snapshot locally.
+        let ctx = crate::github::GitHubContext {
+            available: true,
+            cli_present: true,
+            host: "github.com".into(),
+            owner: "acme".into(),
+            repo: "waylode".into(),
+            html_url: "https://github.com/acme/waylode".into(),
+            pull_requests: vec![crate::github::PullRequestInfo {
+                number: 17,
+                title: "Expose local forge snapshot".into(),
+                state: "OPEN".into(),
+                head_ref: "feat/forge".into(),
+                base_ref: "main".into(),
+                url: "https://github.com/acme/waylode/pull/17".into(),
+                is_draft: false,
+                ci_status: "SUCCESS".into(),
+                created_at: "2026-12-09T10:00:00Z".into(),
+                updated_at: "2026-12-09T10:05:00Z".into(),
+                review_decision: "APPROVED".into(),
+                first_review_at: "2026-12-09T10:02:00Z".into(),
+                is_cross_repository: false,
+                head_owner: "acme".into(),
+            }],
+            prs_truncated: false,
+            prs_total_count: None,
+            prs_has_more: false,
+            prs_next_cursor: None,
+            prs_error: None,
+            issues: Vec::new(),
+            issues_truncated: false,
+            issues_total_count: None,
+            issues_has_more: false,
+            issues_next_cursor: None,
+            issues_error: Some("issues not polled".into()),
+            workflow_runs: Vec::new(),
+            runs_error: None,
+            runs_truncated: false,
+            runs_total_count: None,
+            runs_has_more: false,
+            runs_next_cursor: None,
+            releases: Vec::new(),
+            releases_truncated: false,
+            releases_total_count: None,
+            releases_has_more: false,
+            releases_next_cursor: None,
+            releases_error: None,
+            error: None,
+            warnings: vec!["issues not polled".into()],
+        };
+        crate::github::snapshot::persist_forge_context(
+            &repo,
+            crate::github::forge::ForgeKind::GitHub,
+            &ctx,
+        )
+        .expect("persist snapshot");
+
+        // Resource read and MCP tool both serve the cached snapshot offline.
+        let warm_contents = read(&uri).expect("read warm forge resource");
+        let warm: Value = serde_json::from_str(warm_contents[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(warm["ok"], true);
+        assert_eq!(warm["available"], true);
+        assert_eq!(warm["stale"], false);
+        assert_eq!(warm["provider"], "git_hub");
+        assert!(warm["as_of"].is_string());
+        assert_eq!(warm["snapshot"]["pull_requests"][0]["number"], 17);
+        assert_eq!(warm["snapshot"]["issues_error"], "issues not polled");
+
+        let req: super::super::JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "waylode_forge_snapshot",
+                "arguments": { "repo_path": repo, "max_age_s": 900 }
+            }
+        }))
+        .expect("valid request");
+        let mut era = super::super::Era::Legacy;
+        let rpc_resp = super::super::process_request(req, &mut era).expect("rpc response");
+        let parsed_rpc = serde_json::to_value(&rpc_resp).expect("serialize rpc");
+        assert_eq!(parsed_rpc["result"]["isError"], false, "{parsed_rpc}");
+        let tool_resp: Value = serde_json::from_str(
+            parsed_rpc["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool content text"),
+        )
+        .expect("valid tool json");
+        assert_eq!(tool_resp["ok"], true, "{tool_resp}");
+        assert_eq!(tool_resp["available"], true, "{tool_resp}");
+        assert_eq!(tool_resp["stale"], false, "{tool_resp}");
+        assert_eq!(
+            tool_resp["snapshot"]["pull_requests"][0]["number"], 17,
+            "{tool_resp}"
+        );
     }
 }
