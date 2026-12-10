@@ -19,7 +19,14 @@ This notice explains both what Waylode **never transmits** off your machine and 
 - **Default:** **Off**.
 - **When explicitly enabled in Settings → Updates:** Waylode runs `git ls-remote` at most once per day against the public GitHub release tags for `bharathvbcr/GitPulse` to check whether a newer tag exists.
 - **Data sent:** None beyond a standard unauthenticated Git tag listing request. No user tokens, repository paths, or hardware telemetry are ever sent.
-- **Verified in CI:** `scripts/update-privacy-contract.test.ts` verifies the opt-in release check contract against `docs/SECURITY.md`.
+- **Verified in CI:** `scripts/update-privacy-contract.test.ts` verifies the opt-in release check contract against `docs/SECURITY.md`, and `scripts/privacy-manifest-parity.test.ts` verifies that this notice matches `specs/003-primary-and-labs-editions/contracts/privacy-data-flows.json`.
+
+<!-- privacy-manifest:primary-telemetry-summary:start -->
+| Path | Default | Subprocessor | Data Leaving Device | Retention | Safeguards |
+| --- | --- | --- | --- | --- | --- |
+| **Release Update Check** | **Off** by default (Settings → Updates) | GitHub (public repository tags only) | None (read-only tag fetch) | None (stateless tag check) | No user tokens, repository paths, or hardware telemetry are ever sent |
+| **Crash Report (after a crash)** | **On** (Settings → Offer to report crashes); sends nothing by itself | GitHub Issues (only on explicit user submit) | Only the edited report text shown in the dialog (panic message, trimmed backtrace, version/OS/build id, optional <=200 redacted log lines, crash signature/report id) | Local `crash/` folder until deleted; GitHub issue if posted by user | Secrets redacted and home folder replaced with `~` before display; Waylode holds no GitHub token; destination is fixed in the build |
+<!-- privacy-manifest:primary-telemetry-summary:end -->
 
 ---
 
