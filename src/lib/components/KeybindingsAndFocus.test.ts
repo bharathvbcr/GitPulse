@@ -42,7 +42,7 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     focusModeStore.exit();
   });
 
-  it("wires all cataloged actions, unbind guard, and surface keymap dispatch in App, DiffViewer, CodeViewer, WorktreesPanel, and MaviApproval", () => {
+  it("wires all cataloged actions, unbind guard, and surface keymap dispatch in App, DiffViewer, CodeViewer, WorktreesPanel, and MaviView", () => {
     // 1. App.svelte handles agent.next/prev, worktree review, mavi.approve/deny, diff/code actions & unbind
     expect(appSource).toContain('case "agent.next":');
     expect(appSource).toContain('case "agent.prev":');
@@ -71,10 +71,12 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(codeSource).toContain('keymapStore.resolveSequence("g", e, "view:code")');
     expect(codeSource).toContain("KEYMAP_ACTION_EVENT");
 
-    // 4. WorktreesPanel and MaviApproval consume dispatched surface keymap actions
+    // 4. WorktreesPanel and MaviView consume dispatched surface keymap actions
     const worktreesSource = readFileSync(join(here, "WorktreesPanel.svelte"), "utf8");
+    const maviViewSource = readFileSync(join(here, "mavi", "MaviView.svelte"), "utf8");
     const maviApprovalSource = readFileSync(join(here, "mavi", "MaviApproval.svelte"), "utf8");
     expect(worktreesSource).toContain("KEYMAP_ACTION_EVENT");
-    expect(maviApprovalSource).toContain("KEYMAP_ACTION_EVENT");
+    expect(maviViewSource).toContain("KEYMAP_ACTION_EVENT");
+    expect(maviApprovalSource).not.toContain("KEYMAP_ACTION_EVENT");
   });
 });

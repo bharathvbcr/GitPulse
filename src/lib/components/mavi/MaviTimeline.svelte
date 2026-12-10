@@ -94,6 +94,8 @@
 
   let scroller: HTMLDivElement | undefined = $state();
   let lane: HTMLDivElement | undefined = $state();
+  /** Mounted approval cards by row key, for keymap actions delegated by the focused pane. */
+  const approvalRefs: Record<string, ReturnType<typeof MaviApproval> | undefined> = {};
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
 
@@ -286,6 +288,14 @@
     if (!end.ok) return end.subtype === "error_max_turns" ? "Hit the turn limit" : "Ended with an error";
     return end.summary?.category === "review_ready" ? "Ready for review" : end.summary?.category === "blocked" ? "Blocked" : "Done";
   }
+  /** Forwards a `mavi.approve` / `mavi.deny` action to the first non-busy approval card in this timeline. */
+  export function handleApprovalKeymapAction(action: "mavi.approve" | "mavi.deny"): boolean {
+    for (const row of rows) {
+      if (row.kind !== "approval") continue;
+      if (approvalRefs[row.key]?.handleKeymapAction(action)) return true;
+    }
+    return false;
+  }
 </script>
 
 <svelte:window onpointerup={onPointerRelease} onpointercancel={onPointerRelease} ontouchend={onPointerRelease} />
@@ -337,6 +347,7 @@
               />
             {:else}
               <MaviApproval
+                bind:this={approvalRefs[row.key]}
                 tool={row.tool}
                 {root}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
