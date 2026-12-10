@@ -8,7 +8,69 @@ use std::io::Write;
 use std::path::Path;
 
 pub const DC_GRAPH_MAGIC: &[u8; 8] = b"DCGRAPH1";
-pub const DC_GRAPH_VERSION: u32 = 1;
+/// Legacy CSR binary format version without embedded digest index tables.
+pub const DC_GRAPH_VERSION_V1: u32 = 1;
+/// Current CSR binary format version with pre-sorted `(hash, node_id)` digest index tables.
+pub const DC_GRAPH_VERSION: u32 = 2;
+
+/// Header flag indicating that the sorted `name_hash` and `file_path_hash` digest index tables
+/// are present and valid in the CSR binary.
+pub const CSR_FLAG_HASH_INDICES: u32 = 1 << 0;
+
+/// Fixed-size 16-byte sorted digest index entry mapping a 64-bit hash to a CSR node ID.
+///
+/// Explicit `_reserved` padding ensures there are no uninitialized padding bytes so raw byte
+/// copies are deterministic and safe for zero-copy mmap slicing.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CsrHashEntry {
+    pub hash: u64,
+    pub node_id: u32,
+    pub _reserved: u32,
+}
+
+/// Zero-copy iterator over CSR node IDs matching a target hash in a pre-sorted digest index.
+#[derive(Debug, Clone)]
+pub struct CsrHashMatches<'a> {
+    entries: std::slice::Iter<'a, CsrHashEntry>,
+}
+
+impl<'a> CsrHashMatches<'a> {
+    #[inline]
+    fn empty() -> Self {
+        Self { entries: [].iter() }
+    }
+}
+
+impl Iterator for CsrHashMatches<'_> {
+    type Item = u32;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.entries.next().map(|entry| entry.node_id)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.entries.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for CsrHashMatches<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.entries.next_back().map(|entry| entry.node_id)
+    }
+}
+
+impl ExactSizeIterator for CsrHashMatches<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+impl std::iter::FusedIterator for CsrHashMatches<'_> {}
 
 /// Fixed-size 32-byte node metadata record.
 #[repr(C)]
@@ -42,7 +104,27 @@ impl CsrNodeRecord {
     }
 }
 
-/// 80-byte header preceding CSR buffers.
+/// Legacy 80-byte v1 header prefix preceding CSR buffers.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CsrHeaderV1 {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub flags: u32,
+    pub generation: u64,
+    pub node_count: u64,
+    pub edge_count: u64,
+    pub nodes_offset: u64,
+    pub row_offsets_offset: u64,
+    pub col_indices_offset: u64,
+    pub attributes_offset: u64,
+}
+
+/// 112-byte header preceding CSR buffers (fits inside the 128-byte padded header region).
+///
+/// The first 80 bytes are wire-compatible with [`CsrHeaderV1`]. Format version 2 adds
+/// offset and count pairs for two optional pre-sorted [`CsrHashEntry`] tables ordered by
+/// `(hash, node_id)` for `name_hash` and `file_path_hash`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CsrHeader {
@@ -56,6 +138,31 @@ pub struct CsrHeader {
     pub row_offsets_offset: u64,
     pub col_indices_offset: u64,
     pub attributes_offset: u64,
+    pub name_hash_index_offset: u64,
+    pub name_hash_index_count: u64,
+    pub file_path_hash_index_offset: u64,
+    pub file_path_hash_index_count: u64,
+}
+
+impl From<CsrHeaderV1> for CsrHeader {
+    fn from(v1: CsrHeaderV1) -> Self {
+        Self {
+            magic: v1.magic,
+            version: v1.version,
+            flags: v1.flags,
+            generation: v1.generation,
+            node_count: v1.node_count,
+            edge_count: v1.edge_count,
+            nodes_offset: v1.nodes_offset,
+            row_offsets_offset: v1.row_offsets_offset,
+            col_indices_offset: v1.col_indices_offset,
+            attributes_offset: v1.attributes_offset,
+            name_hash_index_offset: 0,
+            name_hash_index_count: 0,
+            file_path_hash_index_offset: 0,
+            file_path_hash_index_count: 0,
+        }
+    }
 }
 
 /// The mapped file changed after it was mapped: it was truncated, extended or
@@ -220,6 +327,8 @@ pub struct CsrGraphReader {
     row_offsets: *const u64,
     col_indices: *const u32,
     attributes: *const u16,
+    name_hash_index: Option<(*const CsrHashEntry, usize)>,
+    file_path_hash_index: Option<(*const CsrHashEntry, usize)>,
 }
 
 // Safety: The memory buffer is immutable once loaded into CsrGraphReader.
@@ -255,21 +364,36 @@ impl CsrGraphReader {
     /// edge array.
     fn from_backend(storage: StorageBackend) -> Result<Self> {
         let slice = storage.as_slice();
-        let header_len = std::mem::size_of::<CsrHeader>();
-        if slice.len() < header_len {
+        let v1_header_len = std::mem::size_of::<CsrHeaderV1>();
+        if slice.len() < v1_header_len {
             bail!("Buffer too small for CSR header: {} bytes", slice.len());
         }
 
-        // SAFETY: at least `size_of::<CsrHeader>()` bytes are readable (checked
-        // above) and every bit pattern is a valid `CsrHeader` (integers and a
+        // SAFETY: at least `size_of::<CsrHeaderV1>()` bytes are readable (checked
+        // above) and every bit pattern is a valid `CsrHeaderV1` (integers and a
         // byte array); `read_unaligned` makes no alignment assumption.
-        let header = unsafe { std::ptr::read_unaligned(slice.as_ptr() as *const CsrHeader) };
-        if &header.magic != DC_GRAPH_MAGIC {
+        let v1_header = unsafe { std::ptr::read_unaligned(slice.as_ptr() as *const CsrHeaderV1) };
+        if &v1_header.magic != DC_GRAPH_MAGIC {
             bail!("Invalid CSR graph magic bytes");
         }
-        if header.version != DC_GRAPH_VERSION {
-            bail!("Unsupported CSR graph version: {}", header.version);
-        }
+
+        let (header, header_len) = match v1_header.version {
+            DC_GRAPH_VERSION_V1 => (CsrHeader::from(v1_header), v1_header_len),
+            DC_GRAPH_VERSION => {
+                let v2_header_len = std::mem::size_of::<CsrHeader>();
+                if slice.len() < v2_header_len {
+                    bail!(
+                        "Buffer too small for CSR v2 header: {} bytes (need {v2_header_len})",
+                        slice.len()
+                    );
+                }
+                // SAFETY: at least `size_of::<CsrHeader>()` bytes are readable (checked
+                // above) and every bit pattern is a valid `CsrHeader`.
+                let h = unsafe { std::ptr::read_unaligned(slice.as_ptr() as *const CsrHeader) };
+                (h, v2_header_len)
+            }
+            other => bail!("Unsupported CSR graph version: {other}"),
+        };
 
         let n = usize::try_from(header.node_count)
             .context("CSR node count does not fit in this address space")?;
@@ -357,6 +481,78 @@ impl CsrGraphReader {
             bail!("CSR row boundaries end at {previous}, not at the {m} edges");
         }
 
+        let (name_hash_index, file_path_hash_index) = if header.version >= DC_GRAPH_VERSION {
+            if (header.flags & CSR_FLAG_HASH_INDICES) != 0 {
+                let validate_hash_index =
+                    |name: &str, offset: u64, count: u64| -> Result<(*const CsrHashEntry, usize)> {
+                        let count = usize::try_from(count).with_context(|| {
+                            format!("CSR {name} count {count} does not fit in this address space")
+                        })?;
+                        let at = section(
+                            name,
+                            offset,
+                            count,
+                            std::mem::size_of::<CsrHashEntry>(),
+                            std::mem::align_of::<CsrHashEntry>(),
+                        )?;
+                        // SAFETY: section bounds and 8-byte alignment were verified above, and
+                        // every bit pattern is a valid `CsrHashEntry`.
+                        let ptr = unsafe { slice.as_ptr().add(at) as *const CsrHashEntry };
+                        let entries = unsafe { std::slice::from_raw_parts(ptr, count) };
+                        let mut prev: Option<(u64, u32)> = None;
+                        for (idx, entry) in entries.iter().enumerate() {
+                            if entry.hash == 0 {
+                                bail!("CSR {name} entry {idx} has a zero hash");
+                            }
+                            if (entry.node_id as usize) >= n {
+                                bail!(
+                                    "CSR {name} entry {idx} references out-of-range node_id {} (node_count={n})",
+                                    entry.node_id
+                                );
+                            }
+                            let key = (entry.hash, entry.node_id);
+                            if let Some(prev_key) = prev {
+                                if key < prev_key {
+                                    bail!(
+                                        "CSR {name} is not sorted at entry {idx}: ({}, {}) < ({}, {})",
+                                        key.0,
+                                        key.1,
+                                        prev_key.0,
+                                        prev_key.1
+                                    );
+                                }
+                            }
+                            prev = Some(key);
+                        }
+                        Ok((ptr, count))
+                    };
+                let name_idx = validate_hash_index(
+                    "name hash index",
+                    header.name_hash_index_offset,
+                    header.name_hash_index_count,
+                )?;
+                let file_idx = validate_hash_index(
+                    "file path hash index",
+                    header.file_path_hash_index_offset,
+                    header.file_path_hash_index_count,
+                )?;
+                (Some(name_idx), Some(file_idx))
+            } else {
+                if header.name_hash_index_offset != 0
+                    || header.name_hash_index_count != 0
+                    || header.file_path_hash_index_offset != 0
+                    || header.file_path_hash_index_count != 0
+                {
+                    bail!(
+                        "CSR v2 header has non-zero hash index fields without CSR_FLAG_HASH_INDICES"
+                    );
+                }
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         // SAFETY (the four pointers): each section was bounds-checked and
         // alignment-checked above, within the storage this reader owns.
         let nodes = unsafe { slice.as_ptr().add(nodes_at) as *const CsrNodeRecord };
@@ -371,6 +567,8 @@ impl CsrGraphReader {
             row_offsets,
             col_indices,
             attributes,
+            name_hash_index,
+            file_path_hash_index,
         })
     }
 
@@ -406,6 +604,48 @@ impl CsrGraphReader {
     #[inline(always)]
     pub fn generation(&self) -> u64 {
         self.header.generation
+    }
+
+    /// Binary format version of this CSR graph (`1` for legacy without digest tables,
+    /// `2` for format with optional pre-sorted digest index tables).
+    #[inline(always)]
+    pub fn version(&self) -> u32 {
+        self.header.version
+    }
+
+    /// Returns `true` when this CSR graph carries validated pre-sorted `name_hash` and
+    /// `file_path_hash` digest index tables for zero-copy `O(log V + k)` lookups.
+    #[inline(always)]
+    pub fn has_hash_indices(&self) -> bool {
+        self.name_hash_index.is_some() && self.file_path_hash_index.is_some()
+    }
+
+    /// Zero-copy `O(log V + k)` binary-search lookup returning all CSR `node_id` values
+    /// whose `name_hash` equals `name_hash`.
+    ///
+    /// Returns `None` for legacy v1 CSR files that do not embed digest tables. Returns
+    /// `Some(empty)` when `name_hash == 0` (matching legacy lookup semantics that skip
+    /// zero hashes) or when no nodes match.
+    #[inline]
+    pub fn nodes_by_name_hash(&self, name_hash: u64) -> Option<CsrHashMatches<'_>> {
+        let (ptr, count) = self.name_hash_index?;
+        // SAFETY: `ptr` and `count` were bounds-, alignment-, and sort-validated in `from_backend`.
+        let table = unsafe { std::slice::from_raw_parts(ptr, count) };
+        Some(lookup_hash_entries(table, name_hash))
+    }
+
+    /// Zero-copy `O(log V + k)` binary-search lookup returning all CSR `node_id` values
+    /// whose `file_path_hash` equals `file_path_hash`.
+    ///
+    /// Returns `None` for legacy v1 CSR files that do not embed digest tables. Returns
+    /// `Some(empty)` when `file_path_hash == 0` (matching legacy lookup semantics that
+    /// skip zero hashes) or when no nodes match.
+    #[inline]
+    pub fn nodes_by_file_path_hash(&self, file_path_hash: u64) -> Option<CsrHashMatches<'_>> {
+        let (ptr, count) = self.file_path_hash_index?;
+        // SAFETY: `ptr` and `count` were bounds-, alignment-, and sort-validated in `from_backend`.
+        let table = unsafe { std::slice::from_raw_parts(ptr, count) };
+        Some(lookup_hash_entries(table, file_path_hash))
     }
 
     /// Retrieve node metadata by ID.
@@ -522,7 +762,31 @@ impl CsrGraphWriter {
             edge_count += edge_list.len();
         }
 
-        let header_size = 128usize; // padded header
+        let mut name_hash_entries: Vec<CsrHashEntry> = self
+            .nodes
+            .iter()
+            .filter(|rec| rec.name_hash != 0)
+            .map(|rec| CsrHashEntry {
+                hash: rec.name_hash,
+                node_id: rec.node_id,
+                _reserved: 0,
+            })
+            .collect();
+        name_hash_entries.sort_unstable_by_key(|e| (e.hash, e.node_id));
+
+        let mut file_path_hash_entries: Vec<CsrHashEntry> = self
+            .nodes
+            .iter()
+            .filter(|rec| rec.file_path_hash != 0)
+            .map(|rec| CsrHashEntry {
+                hash: rec.file_path_hash,
+                node_id: rec.node_id,
+                _reserved: 0,
+            })
+            .collect();
+        file_path_hash_entries.sort_unstable_by_key(|e| (e.hash, e.node_id));
+
+        let header_size = 128usize; // padded header (>= size_of::<CsrHeader>() == 112)
         let nodes_offset = header_size;
         let nodes_size = n * std::mem::size_of::<CsrNodeRecord>();
 
@@ -535,13 +799,20 @@ impl CsrGraphWriter {
         let attributes_offset = align_8(col_indices_offset + col_indices_size);
         let attributes_size = edge_count * std::mem::size_of::<u16>();
 
-        let total_size = align_8(attributes_offset + attributes_size);
+        let name_hash_index_offset = align_8(attributes_offset + attributes_size);
+        let name_hash_index_size = name_hash_entries.len() * std::mem::size_of::<CsrHashEntry>();
+
+        let file_path_hash_index_offset = align_8(name_hash_index_offset + name_hash_index_size);
+        let file_path_hash_index_size =
+            file_path_hash_entries.len() * std::mem::size_of::<CsrHashEntry>();
+
+        let total_size = align_8(file_path_hash_index_offset + file_path_hash_index_size);
         let mut buffer = vec![0u8; total_size];
 
         let header = CsrHeader {
             magic: *DC_GRAPH_MAGIC,
             version: DC_GRAPH_VERSION,
-            flags: 0,
+            flags: CSR_FLAG_HASH_INDICES,
             generation: self.generation,
             node_count: n as u64,
             edge_count: edge_count as u64,
@@ -549,6 +820,10 @@ impl CsrGraphWriter {
             row_offsets_offset: row_offsets_offset as u64,
             col_indices_offset: col_indices_offset as u64,
             attributes_offset: attributes_offset as u64,
+            name_hash_index_offset: name_hash_index_offset as u64,
+            name_hash_index_count: name_hash_entries.len() as u64,
+            file_path_hash_index_offset: file_path_hash_index_offset as u64,
+            file_path_hash_index_count: file_path_hash_entries.len() as u64,
         };
 
         // The buffer is a `Vec<u8>`, aligned to 1: write through byte pointers so
@@ -601,6 +876,21 @@ impl CsrGraphWriter {
                     attributes.as_ptr() as *const u8,
                     buffer.as_mut_ptr().add(attributes_offset),
                     attributes_size,
+                );
+            }
+
+            if !name_hash_entries.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    name_hash_entries.as_ptr() as *const u8,
+                    buffer.as_mut_ptr().add(name_hash_index_offset),
+                    name_hash_index_size,
+                );
+            }
+            if !file_path_hash_entries.is_empty() {
+                std::ptr::copy_nonoverlapping(
+                    file_path_hash_entries.as_ptr() as *const u8,
+                    buffer.as_mut_ptr().add(file_path_hash_index_offset),
+                    file_path_hash_index_size,
                 );
             }
         }
@@ -717,6 +1007,24 @@ impl std::fmt::Display for CsrWrittenUnsynced {
 impl std::error::Error for CsrWrittenUnsynced {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.source)
+    }
+}
+
+fn lookup_hash_entries(table: &[CsrHashEntry], hash: u64) -> CsrHashMatches<'_> {
+    if hash == 0 || table.is_empty() {
+        return CsrHashMatches::empty();
+    }
+    let start = table.partition_point(|e| e.hash < hash);
+    if start >= table.len() || table[start].hash != hash {
+        return CsrHashMatches::empty();
+    }
+    let end = if start + 1 >= table.len() || table[start + 1].hash != hash {
+        start + 1
+    } else {
+        start + 1 + table[start + 1..].partition_point(|e| e.hash == hash)
+    };
+    CsrHashMatches {
+        entries: table[start..end].iter(),
     }
 }
 

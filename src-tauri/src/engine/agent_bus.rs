@@ -19,7 +19,8 @@
 //!    merge conflicts across worktree `HEAD`s in an isolated scratch object store.
 
 use crate::codeintel::worktree_overlay::{
-    compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeScan,
+    compute_worktree_dirty_nodes_readonly_with_csr, open_worktree_or_anchor_csr, DirtyNodeScan,
+    SharedAnchorCsr,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::MergeCandidate;
@@ -7229,6 +7230,7 @@ pub fn scan_parallel_agent_radar(
     let csr_opt = open_worktree_or_anchor_csr(&anchor_path);
     let csr_graph_available = csr_opt.is_some();
     let csr_generation = csr_opt.as_ref().map(|(_, g)| *g);
+    let shared_anchor_csr = csr_opt.as_ref().map(|(csr, _)| SharedAnchorCsr::new(csr));
 
     let OverlayScan {
         scanned: worktrees_scanned,
@@ -7237,7 +7239,11 @@ pub fn scan_parallel_agent_radar(
         errors: overlay_errors,
         overlays,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
-        compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
+        compute_worktree_dirty_nodes_readonly_with_csr(
+            &wt.path,
+            Some(&anchor_path),
+            shared_anchor_csr.as_ref(),
+        )
     });
     scan_errors.extend(overlay_errors);
     truncated |= overlays_truncated;
@@ -7715,6 +7721,105 @@ mod tests {
                 .iter()
                 .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
             "expected in-memory 1-hop caller/callee collision without delta.sqlite on disk, got: {radar:?}"
+        );
+    }
+
+    #[test]
+    fn radar_uses_zero_copy_v2_csr_and_falls_back_readonly_on_legacy_v1_csr() {
+        use crate::codeintel::worktree_overlay::{
+            csr_digest_lookup_build_count, reset_csr_digest_lookup_build_count,
+        };
+
+        let anchor_dir = seed_clean_indexed_anchor_with_csr();
+        let anchor = anchor_dir.path();
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_a = wt_parent.path().join("wt-caller");
+        let wt_b = wt_parent.path().join("wt-callee");
+        git(
+            anchor,
+            &["worktree", "add", "-b", "v2/caller", wt_a.to_str().unwrap()],
+        );
+        git(
+            anchor,
+            &["worktree", "add", "-b", "v2/callee", wt_b.to_str().unwrap()],
+        );
+        crate::test_support::trust_repo(&wt_a);
+        crate::test_support::trust_repo(&wt_b);
+
+        fs::write(
+            wt_a.join("src/caller.rs"),
+            "pub fn probe_caller() { probe_callee(101); }\n",
+        )
+        .unwrap();
+        fs::write(
+            wt_b.join("src/callee.rs"),
+            "pub fn probe_callee(x: i32) { let _ = x; }\n",
+        )
+        .unwrap();
+
+        // 1. Updated v2 CSR sidecar: zero CsrDigestLookup::from_reader calls.
+        reset_csr_digest_lookup_build_count();
+        let radar_v2 = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            0,
+            "v2 CSR radar scan must perform zero CsrDigestLookup::from_reader calls"
+        );
+        assert!(
+            radar_v2
+                .semantic_conflicts
+                .iter()
+                .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
+            "expected 1-hop caller/callee collision on v2 CSR, got: {radar_v2:?}"
+        );
+
+        // 2. Replace anchor's `.csr` sidecar with a legacy v1 binary (no hash indices):
+        //    radar must still succeed, keep `.csr` untouched on disk, and build the
+        //    shared fallback lookup at most once across all worktrees.
+        let canon_anchor = crate::engine::process::canonicalize_plain(anchor).unwrap();
+        let db_path = devmap_query::paths::store_path(&canon_anchor);
+        let csr_path = devmap_store::Store::csr_sidecar_path(&db_path);
+        let v2_bytes = fs::read(&csr_path).expect("read v2 csr");
+        let mut hdr = unsafe {
+            std::ptr::read_unaligned(v2_bytes.as_ptr() as *const devmap_store::CsrHeader)
+        };
+        let v1_end = hdr.name_hash_index_offset as usize;
+        let mut v1_bytes = v2_bytes[..v1_end].to_vec();
+        hdr.version = devmap_store::DC_GRAPH_VERSION_V1;
+        hdr.flags = 0;
+        hdr.name_hash_index_offset = 0;
+        hdr.name_hash_index_count = 0;
+        hdr.file_path_hash_index_offset = 0;
+        hdr.file_path_hash_index_count = 0;
+        unsafe {
+            std::ptr::write_unaligned(v1_bytes.as_mut_ptr() as *mut devmap_store::CsrHeader, hdr);
+        }
+        fs::write(&csr_path, &v1_bytes).expect("write legacy v1 csr");
+
+        let legacy_reader =
+            devmap_store::CsrGraphReader::open_mmap(&csr_path).expect("open legacy v1 csr");
+        assert!(!legacy_reader.has_hash_indices());
+        drop(legacy_reader);
+
+        reset_csr_digest_lookup_build_count();
+        let radar_v1 = scan_parallel_agent_radar(anchor.to_str().unwrap()).unwrap();
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            1,
+            "legacy v1 CSR radar scan should share one lazy CsrDigestLookup across worktrees"
+        );
+        assert!(
+            radar_v1
+                .semantic_conflicts
+                .iter()
+                .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
+            "expected 1-hop caller/callee collision on legacy v1 CSR, got: {radar_v1:?}"
+        );
+        assert_eq!(
+            fs::read(&csr_path).expect("reread v1 csr"),
+            v1_bytes,
+            "read-only radar scan must never rewrite or upgrade a legacy v1 .csr sidecar"
         );
     }
 

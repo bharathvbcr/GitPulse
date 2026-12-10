@@ -963,6 +963,21 @@ pub(super) fn collect_worktree_deltas(
     Ok((sorted, truncated))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static CSR_DIGEST_LOOKUP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_csr_digest_lookup_build_count() {
+    CSR_DIGEST_LOOKUP_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn csr_digest_lookup_build_count() -> usize {
+    CSR_DIGEST_LOOKUP_BUILDS.with(|c| c.get())
+}
+
 struct CsrDigestLookup {
     by_name_hash: HashMap<u64, Vec<u32>>,
     by_file_hash: HashMap<u64, Vec<u32>>,
@@ -970,6 +985,9 @@ struct CsrDigestLookup {
 
 impl CsrDigestLookup {
     fn from_reader(reader: &devmap_store::CsrGraphReader) -> Self {
+        #[cfg(test)]
+        CSR_DIGEST_LOOKUP_BUILDS.with(|c| c.set(c.get() + 1));
+
         let mut by_name_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         let mut by_file_hash: HashMap<u64, Vec<u32>> = HashMap::new();
         for idx in 0..reader.node_count() {
@@ -1008,6 +1026,96 @@ impl CsrDigestLookup {
             }
         }
         ids
+    }
+}
+
+/// Zero-copy digest lookup over a v2+ [`devmap_store::CsrGraphReader`] with a lazy
+/// request-scoped [`CsrDigestLookup`] fallback for legacy v1 CSR sidecars.
+enum CsrDigestIndex<'a> {
+    ZeroCopy(&'a devmap_store::CsrGraphReader),
+    Legacy {
+        reader: &'a devmap_store::CsrGraphReader,
+        lookup: std::cell::OnceCell<CsrDigestLookup>,
+    },
+}
+
+impl<'a> CsrDigestIndex<'a> {
+    fn from_reader(reader: &'a devmap_store::CsrGraphReader) -> Self {
+        if reader.has_hash_indices() {
+            Self::ZeroCopy(reader)
+        } else {
+            Self::Legacy {
+                reader,
+                lookup: std::cell::OnceCell::new(),
+            }
+        }
+    }
+
+    fn reader(&self) -> &'a devmap_store::CsrGraphReader {
+        match self {
+            Self::ZeroCopy(reader) => reader,
+            Self::Legacy { reader, .. } => reader,
+        }
+    }
+
+    fn insert_matching_nodes(
+        &self,
+        file_path: &str,
+        symbol_qualified_names: &[String],
+        out: &mut devmap_query::RoaringBitmap,
+    ) {
+        match self {
+            Self::ZeroCopy(reader) => {
+                let f_hash = IncrementalDigestEngine::hash_bytes(file_path.as_bytes());
+                if let Some(matches) = reader.nodes_by_file_path_hash(f_hash) {
+                    for nid in matches {
+                        out.insert(nid);
+                    }
+                }
+                for sym in symbol_qualified_names {
+                    let s_hash = IncrementalDigestEngine::hash_bytes(sym.as_bytes());
+                    if let Some(matches) = reader.nodes_by_name_hash(s_hash) {
+                        for nid in matches {
+                            out.insert(nid);
+                        }
+                    }
+                }
+            }
+            Self::Legacy { reader, lookup } => {
+                let table = lookup.get_or_init(|| CsrDigestLookup::from_reader(reader));
+                for nid in table.matching_nodes(file_path, symbol_qualified_names) {
+                    out.insert(nid);
+                }
+            }
+        }
+    }
+}
+
+/// Request-scoped handle to an already-mapped anchor [`devmap_store::CsrGraphReader`]
+/// shared across per-worktree overlay scans so the sidecar is not re-mapped per worktree.
+pub(crate) struct SharedAnchorCsr<'a> {
+    index: CsrDigestIndex<'a>,
+}
+
+impl<'a> SharedAnchorCsr<'a> {
+    pub(crate) fn new(reader: &'a devmap_store::CsrGraphReader) -> Self {
+        Self {
+            index: CsrDigestIndex::from_reader(reader),
+        }
+    }
+
+    fn reader(&self) -> &'a devmap_store::CsrGraphReader {
+        self.index.reader()
+    }
+}
+
+fn same_repo_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
     }
 }
 
@@ -1199,10 +1307,19 @@ fn enrich_stacked_overlay_with_csr(
     base_store: &Store,
     csr_reader: Option<&devmap_store::CsrGraphReader>,
 ) {
-    overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
-    let csr_lookup = csr_reader
+    let index = csr_reader
         .filter(|r| r.generation() == overlay.generation)
-        .map(CsrDigestLookup::from_reader);
+        .map(CsrDigestIndex::from_reader);
+    enrich_stacked_overlay_with_csr_index(overlay, base_store, index.as_ref());
+}
+
+fn enrich_stacked_overlay_with_csr_index(
+    overlay: &mut WorktreeOverlay,
+    base_store: &Store,
+    csr_index: Option<&CsrDigestIndex<'_>>,
+) {
+    overlay.dirty_nodes = devmap_query::RoaringBitmap::new();
+    let csr_index = csr_index.filter(|idx| idx.reader().generation() == overlay.generation);
 
     let modified_paths: Vec<String> = overlay
         .modified_files
@@ -1236,10 +1353,8 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
-            for nid in lookup.matching_nodes(rel_path, &qnames) {
-                overlay.dirty_nodes.insert(nid);
-            }
+        if let Some(index) = csr_index {
+            index.insert_matching_nodes(rel_path, &qnames, &mut overlay.dirty_nodes);
         }
     }
 
@@ -1281,10 +1396,8 @@ fn enrich_stacked_overlay_with_csr(
                 qnames.push(row.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
-            for nid in lookup.matching_nodes(rel_path, &qnames) {
-                overlay.dirty_nodes.insert(nid);
-            }
+        if let Some(index) = csr_index {
+            index.insert_matching_nodes(rel_path, &qnames, &mut overlay.dirty_nodes);
         }
     }
 }
@@ -1826,14 +1939,14 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
         .as_ref()
         .and_then(|s| s.latest_generation_head_sha().ok().flatten());
     let (deltas, truncated) = collect_worktree_deltas(&repo, base_head_sha.as_deref())?;
-    let csr_lookup = if deltas.is_empty() {
+    let csr_reader = if deltas.is_empty() {
         None
     } else {
         local_store
             .as_ref()
             .and_then(|s| s.open_latest_csr_sidecar().ok().flatten())
-            .map(|reader| CsrDigestLookup::from_reader(&reader))
     };
+    let csr_index = csr_reader.as_ref().map(CsrDigestIndex::from_reader);
 
     let mut modified_files = 0usize;
     let mut tombstoned_files = 0usize;
@@ -1854,10 +1967,8 @@ pub fn sync_worktree_overlay(repo_path: &str) -> Result<WorktreeOverlayReport, C
                 qnames.push(r.qualified_name.clone());
             }
         }
-        if let Some(ref lookup) = csr_lookup {
-            for nid in lookup.matching_nodes(&rel_path, &qnames) {
-                dirty_nodes.insert(nid);
-            }
+        if let Some(ref index) = csr_index {
+            index.insert_matching_nodes(&rel_path, &qnames, &mut dirty_nodes);
         }
         match kind {
             DeltaKind::Deleted => {
@@ -1939,9 +2050,21 @@ pub(crate) struct DirtyNodeScan {
 /// Computes live [`RoaringBitmap`] CSR `dirty_nodes` for `repo_path` purely in memory
 /// without modifying `.git/info/exclude`, creating `.devmap`/`.devcouncil` directories,
 /// or touching `delta.sqlite` (`Owner Stop #1`, `readOnlyHint: true`).
+#[cfg(test)]
 pub(crate) fn compute_worktree_dirty_nodes_readonly(
     repo_path: &str,
     fallback_anchor: Option<&Path>,
+) -> Result<DirtyNodeScan, CommandError> {
+    compute_worktree_dirty_nodes_readonly_with_csr(repo_path, fallback_anchor, None)
+}
+
+/// Like [`compute_worktree_dirty_nodes_readonly`], but reuses an already-mapped
+/// `shared_anchor_csr` when this worktree resolves against `fallback_anchor`'s store
+/// and generation, avoiding per-worktree CSR re-mapping and legacy lookup rebuilds.
+pub(crate) fn compute_worktree_dirty_nodes_readonly_with_csr(
+    repo_path: &str,
+    fallback_anchor: Option<&Path>,
+    shared_anchor_csr: Option<&SharedAnchorCsr<'_>>,
 ) -> Result<DirtyNodeScan, CommandError> {
     let repo = crate::engine::validate_repo_git_safe(repo_path)?;
     refuse_legacy_base_store_ref(&repo)?;
@@ -1977,16 +2100,41 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     let Some(store) = active_store else {
         return Ok(DirtyNodeScan::default());
     };
-    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Ok(DirtyNodeScan::default());
+
+    let uses_anchor_store = fallback_store.is_some()
+        || (local_store.is_some()
+            && fallback_anchor.is_some_and(|anchor| same_repo_dir(&repo, anchor)));
+    let reusable_anchor = if uses_anchor_store {
+        shared_anchor_csr.filter(|shared| {
+            store.latest_generation_id().ok().flatten().map(u64::from)
+                == Some(shared.reader().generation())
+        })
+    } else {
+        None
     };
+
+    let owned_csr = if reusable_anchor.is_some() {
+        None
+    } else {
+        match store.open_latest_csr_sidecar().ok().flatten() {
+            Some(reader) => Some(reader),
+            None => return Ok(DirtyNodeScan::default()),
+        }
+    };
+    let owned_index = owned_csr.as_ref().map(CsrDigestIndex::from_reader);
+    let csr_index: &CsrDigestIndex<'_> = match (reusable_anchor, owned_index.as_ref()) {
+        (Some(shared), _) => &shared.index,
+        (None, Some(idx)) => idx,
+        (None, None) => return Ok(DirtyNodeScan::default()),
+    };
+    let csr_generation = csr_index.reader().generation();
 
     let mut dirty = devmap_query::RoaringBitmap::new();
     if let Some((ref base_store, _, ref stacked)) = stacked_open {
         if stacked.delta_present() {
             let mut ov = stacked.overlay().clone();
-            enrich_stacked_overlay_with_csr(&mut ov, base_store, Some(&csr_reader));
-            if ov.generation == csr_reader.generation() {
+            enrich_stacked_overlay_with_csr_index(&mut ov, base_store, Some(csr_index));
+            if ov.generation == csr_generation {
                 for nid in ov.dirty_nodes.to_vec() {
                     dirty.insert(nid);
                 }
@@ -1994,7 +2142,6 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
         }
     }
 
-    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
     let base_head_sha = store
         .latest_generation_head_sha()
         .ok()
@@ -2022,9 +2169,7 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
                 names
             })
             .unwrap_or_default();
-        for nid in csr_lookup.matching_nodes(&rel_path, &indexed_symbols) {
-            dirty.insert(nid);
-        }
+        csr_index.insert_matching_nodes(&rel_path, &indexed_symbols, &mut dirty);
     }
     Ok(DirtyNodeScan {
         dirty_nodes: dirty,
@@ -3715,6 +3860,71 @@ mod tests {
         assert!(
             csr_err.message().contains("CSR") || csr_err.message().contains("sha256"),
             "unexpected CSR verification error: {csr_err:?}"
+        );
+    }
+
+    #[test]
+    fn csr_graph_reader_digest_lookups_match_legacy_lookup_for_every_node() {
+        let mut writer = devmap_store::CsrGraphWriter::new(11);
+        let files = ["src/a.rs", "src/b.rs", "src/c.rs", ""];
+        let syms = [
+            "alpha",
+            "beta",
+            "src/a.rs::alpha",
+            "shared_sym",
+            "gamma",
+            "",
+        ];
+
+        for i in 0..24u32 {
+            let f = files[(i as usize) % files.len()];
+            let s = syms[(i as usize) % syms.len()];
+            let file_path_hash = if f.is_empty() {
+                0
+            } else {
+                IncrementalDigestEngine::hash_bytes(f.as_bytes())
+            };
+            let name_hash = if s.is_empty() {
+                0
+            } else {
+                IncrementalDigestEngine::hash_bytes(s.as_bytes())
+            };
+            writer.add_node(devmap_store::CsrNodeRecord {
+                node_id: i,
+                name_hash,
+                file_path_hash,
+                ..Default::default()
+            });
+        }
+
+        let reader = devmap_store::CsrGraphReader::from_bytes(writer.build()).expect("valid v2");
+        assert!(reader.has_hash_indices());
+
+        let legacy = CsrDigestLookup::from_reader(&reader);
+        let zero_copy = CsrDigestIndex::from_reader(&reader);
+        reset_csr_digest_lookup_build_count();
+
+        for f in &files {
+            for s in &syms {
+                let sym_list = if s.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(*s).to_string()]
+                };
+                let expected: Vec<u32> = legacy.matching_nodes(f, &sym_list).into_iter().collect();
+                let mut actual_bm = devmap_query::RoaringBitmap::new();
+                zero_copy.insert_matching_nodes(f, &sym_list, &mut actual_bm);
+                assert_eq!(
+                    actual_bm.to_vec(),
+                    expected,
+                    "mismatch for file={f:?}, sym={s:?}"
+                );
+            }
+        }
+        assert_eq!(
+            csr_digest_lookup_build_count(),
+            0,
+            "zero-copy queries must never build CsrDigestLookup"
         );
     }
 }

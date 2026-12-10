@@ -27,7 +27,9 @@ use anyhow::{bail, Context, Result};
 use devmap_extract::paths::csr_path_for_store;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-use crate::csr::{CsrGraphReader, CsrHeader, DC_GRAPH_MAGIC, DC_GRAPH_VERSION};
+use crate::csr::{
+    graph::CsrHeaderV1, CsrGraphReader, DC_GRAPH_MAGIC, DC_GRAPH_VERSION, DC_GRAPH_VERSION_V1,
+};
 
 /// How the staged file was produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1133,7 +1135,7 @@ pub fn stage_donor_csr(
 /// place a sidecar have already checked its content (a hash of the whole file,
 /// or a full open of the copy) before they ask whose generation it is.
 pub fn csr_generation_of_open_file(file: &std::fs::File) -> Result<u64> {
-    let mut header = [0u8; std::mem::size_of::<CsrHeader>()];
+    let mut header = [0u8; std::mem::size_of::<CsrHeaderV1>()];
     let mut filled = 0usize;
     while filled < header.len() {
         let n = read_file_at(file, &mut header[filled..], filled as u64)
@@ -1143,14 +1145,14 @@ pub fn csr_generation_of_open_file(file: &std::fs::File) -> Result<u64> {
         }
         filled += n;
     }
-    // SAFETY: `header` holds exactly `size_of::<CsrHeader>()` initialised bytes
-    // and every bit pattern is a valid `CsrHeader` (integers and a byte array);
+    // SAFETY: `header` holds exactly `size_of::<CsrHeaderV1>()` initialised bytes
+    // and every bit pattern is a valid `CsrHeaderV1` (integers and a byte array);
     // `read_unaligned` makes no alignment assumption.
-    let header = unsafe { std::ptr::read_unaligned(header.as_ptr() as *const CsrHeader) };
+    let header = unsafe { std::ptr::read_unaligned(header.as_ptr() as *const CsrHeaderV1) };
     if &header.magic != DC_GRAPH_MAGIC {
         bail!("Invalid CSR graph magic bytes");
     }
-    if header.version != DC_GRAPH_VERSION {
+    if header.version != DC_GRAPH_VERSION && header.version != DC_GRAPH_VERSION_V1 {
         bail!("Unsupported CSR graph version: {}", header.version);
     }
     Ok(header.generation)
