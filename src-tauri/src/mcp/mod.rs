@@ -53,6 +53,7 @@ mod git_argv_injection_tests;
 mod handoff_tests;
 pub(crate) mod handoff_tools;
 pub mod inspector;
+pub(crate) mod kickoff_guard;
 #[cfg(test)]
 mod kickoff_placement_tests;
 #[cfg(test)]
@@ -6997,6 +6998,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 claimed_symbols: a.claimed_symbols.as_deref().unwrap_or(&[]),
                 handoff_id: &slug,
             })?;
+            // Fail-closed spend-breaker and terminal kickoff rate-cap guard:
+            // runs before worktree creation, task updates, or lane claims so a
+            // refused spawn leaves nothing behind.
+            if let Some(ref mode) = a.spawn {
+                kickoff_guard::check_kickoff_preflight(&a.repo_path, &a.from_agent, mode)?;
+            }
 
             // Provision or reuse an isolated worktree for `branch` when
             // `isolate_worktree` is enabled (default true) so delegated lanes
@@ -17800,6 +17807,100 @@ mod tests {
         );
         assert!(!err, "{again}");
         assert_eq!(thread_rows(&repo, &thread).len(), before, "{again}");
+    }
+
+    #[test]
+    fn waylode_kickoff_agent_refuses_terminal_and_managed_before_worktree_when_spend_breaker_tripped(
+    ) {
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".config").join("gitpulse");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"))
+            .set("GITPULSE_CONFIG_DIR", &cfg);
+
+        let dir = crate::test_support::git_repo();
+        std::fs::write(dir.path().join("README.md"), "seed\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "README.md"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(dir.path());
+        let repo = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        let effective_cfg = crate::insights::spend::effective_config_dir()
+            .expect("effective_config_dir must be set");
+        crate::insights::spend::save_breaker_config_in_dir(
+            &effective_cfg,
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(0.50),
+                session_cap_usd: Some(0.50),
+            },
+        )
+        .unwrap();
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("claude-coordinator".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input": 200_000,
+                        "output": 50_000,
+                        "cache_read": 0,
+                        "cache_creation": 0
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let before_wts = crate::engine::worktree::list_worktrees_lite(&repo).unwrap();
+        assert_eq!(before_wts.len(), 1);
+
+        for mode in ["terminal", "managed"] {
+            let (err, resp) = tool_json(
+                "waylode_kickoff_agent",
+                json!({
+                    "repo_path": repo,
+                    "from_agent": "claude-coordinator",
+                    "to_agent": "worker-1",
+                    "task_id": format!("spend-guard-{mode}"),
+                    "provider": "claude",
+                    "branch": format!("feat/spend-guard-{mode}"),
+                    "isolate_worktree": true,
+                    "spawn": mode,
+                    "instructions": "Should be refused before worktree creation."
+                }),
+            );
+            assert!(
+                err,
+                "expected {mode} kickoff to fail when spend breaker is tripped: {resp}"
+            );
+            let text = resp.to_string();
+            assert!(
+                text.contains("spend_breaker_tripped"),
+                "expected spend_breaker_tripped for {mode}, got: {text}"
+            );
+            let after_wts = crate::engine::worktree::list_worktrees_lite(&repo).unwrap();
+            assert_eq!(
+                after_wts.len(),
+                1,
+                "refused {mode} kickoff must not create a worktree: {after_wts:?}"
+            );
+        }
     }
 }
 

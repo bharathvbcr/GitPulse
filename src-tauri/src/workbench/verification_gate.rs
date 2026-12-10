@@ -508,6 +508,10 @@ struct StartInput {
     /// The commit to judge; the worktree's current head when absent, which is
     /// the head the gate compares a later claim against.
     head: Option<String>,
+    /// When true, bypasses Manvi's automatic per-task verification quota
+    /// (still honoring active concurrency and daily limits).
+    #[serde(default)]
+    manual_override: bool,
 }
 
 #[derive(Deserialize)]
@@ -560,13 +564,17 @@ pub(crate) fn start_params(input: &str) -> Result<Value, WorkbenchError> {
             )
         })?,
     };
-    Ok(json!({
+    let mut params = json!({
         "item_id": parsed.id,
         "request_id": parsed.request_id,
         "worktree": parsed.worktree,
         "base": parsed.base.trim(),
         "head": head,
-    }))
+    });
+    if parsed.manual_override {
+        params["manual_override"] = json!(true);
+    }
+    Ok(params)
 }
 
 /// Params for Manvi's `work.verify.get`.
