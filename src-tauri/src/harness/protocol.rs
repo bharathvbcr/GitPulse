@@ -24,6 +24,11 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+/// Host-side pre-flight AI spend budget RPC operations invoked by Manvi.
+pub const OP_BUDGET_RESERVE: &str = "budget.reserve";
+pub const OP_BUDGET_TRANSPORT_RESULT: &str = "budget.transport_result";
+pub const OP_BUDGET_SETTLE: &str = "budget.settle";
+pub const OP_BUDGET_RETAIN: &str = "budget.retain";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
@@ -33,13 +38,13 @@ pub struct Request {
     pub params: Option<Value>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Response {
     pub id: String,
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<WireError>,
 }
 
@@ -85,6 +90,10 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Whether this Manvi process routes LLM spend checks through GitPulse's
+    /// host-side `budget.*` RPC authority.
+    #[serde(default)]
+    pub budget_rpc: Option<bool>,
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
