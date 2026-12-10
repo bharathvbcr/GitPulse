@@ -4609,3 +4609,392 @@ fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
     assert!(issues[0].contains("lane-a"), "{issues:?}");
     assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
 }
+
+fn write_fake_base_snapshot(
+    bases_dir: &Path,
+    dir_name: &str,
+    gen_id: u32,
+    source_root: &Path,
+    created_at_unix_ms: u64,
+    payload_bytes: usize,
+) -> std::path::PathBuf {
+    let dir = bases_dir.join(dir_name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("base.sqlite"), vec![b'x'; payload_bytes]).unwrap();
+    let manifest = devmap_query::BaseManifest {
+        format_version: devmap_query::STACK_FORMAT_VERSION,
+        generation_id: gen_id,
+        schema_version: 30,
+        source_repo_root: source_root.to_string_lossy().into_owned(),
+        head_sha: "a".repeat(40),
+        epoch: "b".repeat(32),
+        created_at_unix_ms,
+        base_sqlite_sha256: "c".repeat(64),
+        csr_sha256: None,
+    };
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn devmap_bases_inventory_reports_usage_in_preview_and_preserves_git_protection() {
+    // `.git` remains protected in both devmap-query hygiene and generic discovery.
+    assert!(devmap_query::hygiene::protected_artifact(".git"));
+    assert!(devmap_query::hygiene::protected_artifact(
+        "repo/.git/objects"
+    ));
+
+    let (_temp, cleaner, root) = fixture();
+    let repo_dir = repo(&root, "stacked-repo");
+    let common_git = devmap_query::common_git_dir_for_checkout(&repo_dir).unwrap();
+    let bases_dir = devmap_query::bases_root_dir(&common_git);
+    fs::create_dir_all(&bases_dir).unwrap();
+
+    let now_ms = super::super::now().saturating_mul(1000);
+    let dead_donor = root.join("deleted-donor");
+    write_fake_base_snapshot(
+        &bases_dir,
+        "gen-1-aaaaaaaaaaaa-11111111",
+        1,
+        &repo_dir,
+        now_ms.saturating_sub(10_000),
+        4096,
+    );
+    write_fake_base_snapshot(
+        &bases_dir,
+        "gen-2-bbbbbbbbbbbb-11111111",
+        2,
+        &repo_dir,
+        now_ms.saturating_sub(5_000),
+        8192,
+    );
+    write_fake_base_snapshot(
+        &bases_dir,
+        "gen-3-cccccccccccc-22222222",
+        3,
+        &dead_donor,
+        now_ms.saturating_sub(2_000),
+        2048,
+    );
+
+    // Generic discovery must still skip `.git` internals (never return `.git` as a repo).
+    let discovered = discovery::discover(std::slice::from_ref(&root), &[], &AtomicBool::new(false));
+    assert!(
+        discovered
+            .repos
+            .iter()
+            .all(|p| !p.components().any(|c| c.as_os_str() == ".git")),
+        "discovery must never walk into .git: {:?}",
+        discovered.repos
+    );
+
+    let mut cfg = config(&cleaner, &root);
+    cfg.scopes.worktree_caches = true;
+    cfg.scopes.agent_scratch_builds = false;
+    cleaner.save(cfg).unwrap();
+
+    let inv = cleaner.inventory().unwrap();
+    let bases_item = inv
+        .long_lived
+        .iter()
+        .find(|item| item.path == bases_dir.to_string_lossy())
+        .unwrap_or_else(|| panic!("expected bases report in long_lived: {:?}", inv.long_lived));
+    assert!(
+        bases_item.label.contains("3 snapshot(s)"),
+        "expected snapshot count in label: {:?}",
+        bases_item
+    );
+    assert!(
+        bases_item.bytes.unwrap_or(0) >= 4096 + 8192 + 2048,
+        "expected total base bytes in preview: {:?}",
+        bases_item
+    );
+
+    let candidate = inv
+        .candidates
+        .iter()
+        .find(|c| c.provider == super::PROVIDER_DEVMAP_BASES)
+        .unwrap_or_else(|| panic!("expected devmap-bases candidate: {:?}", inv.candidates));
+    assert_eq!(candidate.scope, super::SCOPE_WORKTREE_CACHE);
+    assert_eq!(candidate.path, bases_dir.to_string_lossy());
+    assert!(
+        candidate.bytes >= 4096 + 2048,
+        "superseded + orphaned donor bytes should be prunable: {:?}",
+        candidate
+    );
+}
+
+#[test]
+fn devmap_bases_hygiene_prunes_superseded_orphaned_and_respects_max_run_bytes() {
+    let (_temp, cleaner, root) = fixture();
+    let repo_dir = repo(&root, "prune-repo");
+    let common_git = devmap_query::common_git_dir_for_checkout(&repo_dir).unwrap();
+    let bases_dir = devmap_query::bases_root_dir(&common_git);
+    fs::create_dir_all(&bases_dir).unwrap();
+
+    let now_ms = super::super::now().saturating_mul(1000);
+    let dead_donor = root.join("gone-worktree");
+    let superseded_dir = write_fake_base_snapshot(
+        &bases_dir,
+        "gen-1-aaaaaaaaaaaa-11111111",
+        1,
+        &repo_dir,
+        now_ms.saturating_sub(20_000),
+        16_384,
+    );
+    let active_dir = write_fake_base_snapshot(
+        &bases_dir,
+        "gen-2-bbbbbbbbbbbb-11111111",
+        2,
+        &repo_dir,
+        now_ms.saturating_sub(5_000),
+        16_384,
+    );
+    let orphaned_dir = write_fake_base_snapshot(
+        &bases_dir,
+        "gen-3-cccccccccccc-22222222",
+        3,
+        &dead_donor,
+        now_ms.saturating_sub(10_000),
+        16_384,
+    );
+
+    let mut cfg = config(&cleaner, &root);
+    cfg.scopes.worktree_caches = true;
+    cfg.scopes.agent_scratch_builds = false;
+    // Allow pruning one snapshot (16 KiB + manifest) per run to verify max_run_bytes enforcement.
+    cfg.max_run_bytes = 20_000;
+    let saved_cfg = cleaner.save(cfg).unwrap().config;
+    cleaner.inventory().unwrap();
+
+    let mut run = CleanerRun {
+        id: "run-bases-budget".into(),
+        trigger: "scheduled".into(),
+        started_at: super::super::now(),
+        finished_at: 0,
+        status: "running".into(),
+        repositories: 0,
+        partial: false,
+        issues: vec![],
+        items: vec![],
+        unlisted: 0,
+        unexamined: 0,
+    };
+    cleaner
+        .update(|s| {
+            s.history.insert(0, run.clone());
+            Ok(())
+        })
+        .unwrap();
+    cleaner
+        .perform_with_gate(&saved_cfg, &mut run, |_, _, _| Ok(()))
+        .unwrap();
+
+    let item = run
+        .items
+        .iter()
+        .find(|i| i.path == bases_dir.to_string_lossy())
+        .unwrap_or_else(|| panic!("expected devmap-bases run item: {:?}", run.items));
+    assert_eq!(item.status, "completed", "{item:?}");
+    let reclaimed = item
+        .bytes_before
+        .saturating_sub(item.bytes_after.unwrap_or(0));
+    assert!(reclaimed > 0 && reclaimed <= 20_000, "{item:?}");
+    assert!(
+        item.message.contains("stopped at run byte budget"),
+        "{item:?}"
+    );
+    // Active newest snapshot must remain untouched; one of the two prunable ones was removed.
+    assert!(active_dir.is_dir());
+    assert_ne!(superseded_dir.is_dir(), orphaned_dir.is_dir());
+
+    // Now raise max_run_bytes and run again to reclaim the remaining prunable snapshot.
+    let mut cfg2 = cleaner.state().unwrap().config;
+    cfg2.max_run_bytes = 10 * 1024 * 1024;
+    let saved_cfg2 = cleaner.save(cfg2).unwrap().config;
+    cleaner.inventory().unwrap();
+    let mut run2 = CleanerRun {
+        id: "run-bases-full".into(),
+        trigger: "scheduled".into(),
+        started_at: super::super::now(),
+        finished_at: 0,
+        status: "running".into(),
+        repositories: 0,
+        partial: false,
+        issues: vec![],
+        items: vec![],
+        unlisted: 0,
+        unexamined: 0,
+    };
+    cleaner
+        .update(|s| {
+            s.history.insert(0, run2.clone());
+            Ok(())
+        })
+        .unwrap();
+    cleaner
+        .perform_with_gate(&saved_cfg2, &mut run2, |_, _, _| Ok(()))
+        .unwrap();
+
+    assert!(!superseded_dir.is_dir());
+    assert!(!orphaned_dir.is_dir());
+    assert!(active_dir.is_dir());
+}
+
+#[test]
+fn devmap_bases_hygiene_yields_on_held_lock_and_host_load_deferral() {
+    let (_temp, _cleaner_base, root) = fixture();
+    let repo_dir = repo(&root, "contended-repo");
+    let common_git = devmap_query::common_git_dir_for_checkout(&repo_dir).unwrap();
+    let bases_dir = devmap_query::bases_root_dir(&common_git);
+    fs::create_dir_all(&bases_dir).unwrap();
+
+    let now_ms = super::super::now().saturating_mul(1000);
+    let dead_donor = root.join("missing-donor");
+    write_fake_base_snapshot(
+        &bases_dir,
+        "gen-1-aaaaaaaaaaaa-11111111",
+        1,
+        &dead_donor,
+        now_ms.saturating_sub(5_000),
+        4096,
+    );
+
+    // 1. Holding `_bases_lock` causes prune_bases_waiting to yield cleanly with an error
+    //    without deleting the snapshot.
+    let _held_lock = devmap_store::Store::lock_file_at(
+        &bases_dir.join(".lock"),
+        std::time::Duration::from_secs(1),
+    )
+    .unwrap();
+    let err = devmap_query::prune_bases_waiting(
+        &common_git,
+        &devmap_query::PruneBasesPolicy::default(),
+        std::time::Duration::from_millis(150),
+    )
+    .expect_err("held _bases_lock must fail closed without deleting");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected lock-contention error message"
+    );
+    drop(_held_lock);
+
+    // 2. Host-load deferral (`DeferredUnderLoad`) marks the devmap-bases candidate unexamined.
+    let mut cleaner_inner = Cleaner::new(root.join("state-shed"));
+    cleaner_inner.quiet_override = Some(|_| {
+        Err(crate::ipc_error::CommandError::typed(
+            crate::ipc_error::IpcErrorKind::DeferredUnderLoad,
+            "host busy",
+        ))
+    });
+    let cleaner = Arc::new(cleaner_inner);
+    let mut cfg = config(&cleaner, &root);
+    cfg.scopes.worktree_caches = true;
+    cfg.scopes.agent_scratch_builds = false;
+    let saved_cfg = cleaner.save(cfg).unwrap().config;
+    cleaner.inventory().unwrap();
+
+    let mut run = CleanerRun {
+        id: "run-shed".into(),
+        trigger: "scheduled".into(),
+        started_at: super::super::now(),
+        finished_at: 0,
+        status: "running".into(),
+        repositories: 0,
+        partial: false,
+        issues: vec![],
+        items: vec![],
+        unlisted: 0,
+        unexamined: 0,
+    };
+    cleaner
+        .update(|s| {
+            s.history.insert(0, run.clone());
+            Ok(())
+        })
+        .unwrap();
+    cleaner
+        .perform_with_gate(&saved_cfg, &mut run, |_, _, _| Ok(()))
+        .unwrap();
+
+    let item = run
+        .items
+        .iter()
+        .find(|i| i.path == bases_dir.to_string_lossy())
+        .unwrap_or_else(|| panic!("expected devmap-bases row: {:?}", run.items));
+    assert_eq!(item.status, "unexamined", "{item:?}");
+    assert!(run.unexamined >= 1);
+    assert!(
+        bases_dir.join("gen-1-aaaaaaaaaaaa-11111111").is_dir(),
+        "deferred run must not delete snapshots"
+    );
+}
+
+#[test]
+fn devmap_bases_pruning_reclaims_stale_stage_dirs_respecting_grace_window() {
+    let (_temp, _cleaner, root) = fixture();
+    let repo_dir = repo(&root, "stage-repo");
+    let common_git = devmap_query::common_git_dir_for_checkout(&repo_dir).unwrap();
+    let bases_dir = devmap_query::bases_root_dir(&common_git);
+    let stage_dir = bases_dir.join(".stage-gen-1-aaaaaaaaaaaa-11111111-999-1000");
+    fs::create_dir_all(&stage_dir).unwrap();
+    fs::write(stage_dir.join("base.sqlite"), vec![b'z'; 4096]).unwrap();
+
+    // Fresh stage dir inside the 1-hour grace window is preserved.
+    let inv = devmap_query::inventory_bases(&common_git).unwrap();
+    assert_eq!(inv.stage_dir_count, 1);
+    assert!(inv.stage_bytes >= 4096);
+
+    let fresh_report = devmap_query::prune_bases(
+        &common_git,
+        &devmap_query::PruneBasesPolicy {
+            stage_grace_secs: 3600,
+            ..devmap_query::PruneBasesPolicy::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fresh_report.removed_stage_dirs, 0);
+    assert!(stage_dir.is_dir());
+
+    // Once past the grace window (simulated via now_unix_ms), the stale stage dir is reclaimed.
+    let future_ms = super::super::now()
+        .saturating_add(7200)
+        .saturating_mul(1000);
+    let stale_report = devmap_query::prune_bases(
+        &common_git,
+        &devmap_query::PruneBasesPolicy {
+            stage_grace_secs: 3600,
+            now_unix_ms: Some(future_ms),
+            ..devmap_query::PruneBasesPolicy::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(stale_report.removed_stage_dirs, 1);
+    assert!(stale_report.reclaimed_stage_bytes >= 4096);
+    assert!(!stage_dir.is_dir());
+}
+
+#[test]
+fn cleaner_config_backward_compatibility_with_deny_unknown_fields() {
+    let legacy_v2_json = r#"{
+        "version": 2,
+        "revision": 4,
+        "roots": ["/tmp/example"],
+        "exclusions": [],
+        "enabled": false,
+        "run_when_closed": false,
+        "interval_hours": 168,
+        "next_run_at": 0,
+        "retention_days": 30,
+        "max_run_bytes": 10737418240,
+        "max_targets": 20
+    }"#;
+    let parsed: CleanerConfig =
+        serde_json::from_str(legacy_v2_json).expect("existing v2 CleanerConfig must parse cleanly");
+    assert!(parsed.scopes.worktree_caches);
+    assert!(parsed.validate().is_ok());
+}

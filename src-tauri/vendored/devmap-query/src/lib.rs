@@ -104,11 +104,15 @@ pub use map_preview::{
 pub use model::*;
 pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
 pub use stacked::{
-    base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
-    legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,
+    base_generation_dir, bases_root_dir, common_git_dir_for_checkout, gc_unused_bases,
+    gc_unused_bases_waiting, inventory_bases, legacy_base_store_anchor_root,
+    provision_stacked_worktree, prune_bases, prune_bases_waiting, publish_base_snapshot,
     refuse_legacy_base_store_ref, seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest,
-    FileRecord, GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport,
-    SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+    BaseSnapshotEntry, BasesInventoryReport, FileRecord, GcBasesReport, PruneBasesPolicy,
+    PruneBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport, StageDirEntry,
+    SyncTarget, BASES_LOCK_WAIT, DEFAULT_BASES_MAX_AGE_SECS, DEFAULT_BASES_MAX_BYTES,
+    DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, DEFAULT_STAGE_GRACE_SECS,
+    STACK_FORMAT_VERSION,
 };
 
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
