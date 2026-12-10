@@ -78,7 +78,7 @@ export function isolationSurfaceCoverage(
           label: "Local Mavi (Claude / Codex / ACP)",
           status: "Blocked (fail-closed)",
           detail:
-            "Host-native Mavi threads are refused under Container posture; start a containerized terminal lane instead.",
+            "Host-native Mavi threads are refused at the Container isolation level; start a containerized terminal instead.",
           tone: "blocked",
         }
       : posture === "contained"

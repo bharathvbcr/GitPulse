@@ -219,7 +219,7 @@
   {/if}
 
   <div
-    class="rounded border border-border/60 bg-surface/50 px-2.5 py-2 flex flex-col gap-1.5"
+    class="rounded border border-edge bg-surface/50 px-2.5 py-2 flex flex-col gap-1.5"
     data-testid="isolation-surface-coverage"
   >
     <span class="text-micro font-medium text-textMain">Enforcement coverage</span>
