@@ -259,6 +259,20 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export type WaitPhase = "requesting" | "compacting";
+
+export interface RateLimitState {
+  readonly status: string;
+  /** Unix ms when the rate limit resets, or null when unknown. */
+  readonly resetsAt: number | null;
+  /** Retry delay in milliseconds, or null when unknown. */
+  readonly retryAfterMs: number | null;
+  /** Provider limit category (e.g. "five_hour"), or null when unknown. */
+  readonly limitType: string | null;
+  /** Host receive time (Unix ms) when the rate limit was observed, or null when unknown. */
+  readonly since: number | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -270,6 +284,16 @@ export interface ThreadState {
   agentVersion: string | null;
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
+  /** Live wait phase reported by `system/status` ("requesting", "compacting", or null). */
+  waitPhase: WaitPhase | null;
+  /** Host receive time (Unix ms) when the current wait phase began, or null when unknown. */
+  waitPhaseSince: number | null;
+  /** Active rate-limit metadata from `rate_limit_event`, cleared on recovery or turn end. */
+  rateLimit: RateLimitState | null;
+  /** Host receive time (Unix ms) when the active turn started, or null when unknown. */
+  turnStartedAt: number | null;
+  /** Host receive time (Unix ms) of the last non-history line applied, or null when unknown. */
+  lastActivityAt: number | null;
   /** Cumulative cost the agent last reported. */
   costUsd: number;
   /** What Claude Code last listed as running in the background (`background_tasks_changed`). */

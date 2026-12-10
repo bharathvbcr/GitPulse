@@ -22,6 +22,7 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  RateLimitState,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -44,6 +45,11 @@ export function emptyThread(): ThreadState {
     cwd: null,
     agentVersion: null,
     activity: null,
+    waitPhase: null,
+    waitPhaseSince: null,
+    rateLimit: null,
+    turnStartedAt: null,
+    lastActivityAt: null,
     costUsd: 0,
     backgroundTasks: [],
     lineAt: null,
@@ -448,6 +454,10 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
   };
   s.summary = null;
   state.activity = null;
+  state.waitPhase = null;
+  state.waitPhaseSince = null;
+  state.rateLimit = null;
+  state.turnStartedAt = null;
   push(state, end);
 }
 
@@ -460,6 +470,21 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       state.cwd = str(line.cwd) ?? state.cwd;
       state.agentVersion = str(line.claude_code_version) ?? state.agentVersion;
       break;
+    case "status": {
+      const mode = str(line.permissionMode)?.trim();
+      if (mode) state.permissionMode = mode;
+      const rawStatus = str(line.status)?.trim().toLowerCase() ?? null;
+      if (rawStatus === "requesting" || rawStatus === "compacting") {
+        if (state.waitPhase !== rawStatus) {
+          state.waitPhase = rawStatus;
+          state.waitPhaseSince = state.lineAt;
+        }
+      } else if (line.status === null || rawStatus === "" || rawStatus === "idle") {
+        state.waitPhase = null;
+        state.waitPhaseSince = null;
+      }
+      break;
+    }
     case "task_summary":
       state.activity = str(line.detail);
       break;
@@ -539,6 +564,12 @@ function onMavi(state: ThreadState, line: Json): void {
         break;
       }
       const attachments = parseUserAttachments(line.attachments);
+      if (line.mavi_history !== true) {
+        state.turnStartedAt = state.lineAt;
+        state.waitPhase = null;
+        state.waitPhaseSince = null;
+        state.rateLimit = null;
+      }
       push(state, {
         kind: "user",
         id: `u${turn}:${uid(state)}`,
@@ -602,6 +633,10 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
       state.activity = null;
+      state.waitPhase = null;
+      state.waitPhaseSince = null;
+      state.rateLimit = null;
+      state.turnStartedAt = null;
       // A background task is a child of the agent's process group, which the
       // exit took down with it: none of them is still running.
       state.backgroundTasks = [];
@@ -660,6 +695,50 @@ function onMavi(state: ThreadState, line: Json): void {
   }
 }
 
+function parseTimestampMs(raw: unknown): number | null {
+  const n = num(raw);
+  if (n !== null && n > 0) {
+    // Unix seconds (< 1e12) vs Unix milliseconds (>= 1e12).
+    return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+  }
+  const s = str(raw)?.trim();
+  if (s) {
+    const parsed = Date.parse(s);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+function parseRetryAfterMs(info: Json | null): number | null {
+  if (!info) return null;
+  const ms = num(info.retryAfterMs ?? info.retry_after_ms);
+  if (ms !== null && ms > 0) return Math.round(ms);
+  const secs = num(info.retryAfter ?? info.retry_after);
+  if (secs !== null && secs > 0) return Math.round(secs * 1000);
+  return null;
+}
+
+function formatRateLimitNotice(info: RateLimitState): string {
+  const parts: string[] = [];
+  if (info.limitType) {
+    parts.push(`The agent hit a usage limit (${info.limitType})`);
+  } else {
+    parts.push("The agent hit a usage limit");
+  }
+  if (info.retryAfterMs !== null && info.retryAfterMs > 0) {
+    const secs = Math.max(1, Math.ceil(info.retryAfterMs / 1000));
+    parts.push(`retrying in ${secs}s`);
+  } else if (info.resetsAt !== null) {
+    if (info.since !== null && info.resetsAt > info.since) {
+      const secs = Math.max(1, Math.ceil((info.resetsAt - info.since) / 1000));
+      parts.push(`resets in ${secs}s`);
+    } else {
+      parts.push(`resets at ${new Date(info.resetsAt).toISOString()}`);
+    }
+  }
+  return `${parts.join(" · ")}.`;
+}
+
 /**
  * Applies one line. Lines at or below `lastSeq` are skipped (replay overlap).
  * `at` is when the host received it (`MaviEntry.at_ms`), which dates the
@@ -682,6 +761,9 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
   }
   const json = obj(value);
   if (!json) return;
+  if (state.lineAt !== null && json.mavi_history !== true) {
+    state.lastActivityAt = state.lineAt;
+  }
   const s = scratchOf(state);
   const type = str(json.type) ?? "";
   if (type.startsWith("mavi_")) return onMavi(state, json);
@@ -701,10 +783,31 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
     case "system":
       return onSystem(state, json, s);
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
-      if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status);
+      if (!status) return;
+      if (status === "allowed" || status === "allowed_warning") {
+        state.rateLimit = null;
+        return;
       }
+      const resetsAt = parseTimestampMs(info?.resetsAt ?? info?.resets_at);
+      const retryAfterMs = parseRetryAfterMs(info);
+      const limitType = str(info?.rateLimitType) ?? str(info?.limitType) ?? str(info?.limit_type);
+      const rateLimit: RateLimitState = {
+        status,
+        resetsAt,
+        retryAfterMs,
+        limitType,
+        since: state.lineAt,
+      };
+      state.rateLimit = rateLimit;
+      push(state, {
+        kind: "notice",
+        id: `n${uid(state)}`,
+        turn: state.turn,
+        tone: "warn",
+        text: formatRateLimitNotice(rateLimit),
+      });
       return;
     }
     default:
