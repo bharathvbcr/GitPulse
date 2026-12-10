@@ -99,10 +99,11 @@ describe("DiffViewer source contracts", () => {
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 
-  it("parses through one reference-identity cache and composes each line's spans once", () => {
+  it("parses through the Web Worker pipeline and composes each line's spans once", () => {
     // A scroll frame must not re-parse the diff or re-tokenize a visible line;
     // a render check sees the same rows either way and cannot tell.
-    expect(source).toContain("const parseCache = createParseCache();");
+    expect(source).toContain("const diffWorkerClient = getSharedDiffWorkerClient();");
+    expect(source).toContain("diffWorkerClient.parseDiff(");
     expect(source).not.toContain("parseUnifiedDiff($repoStore.selectedDiff || \"\")");
     expect(source).toContain("const spanCache = new WeakMap<");
   });

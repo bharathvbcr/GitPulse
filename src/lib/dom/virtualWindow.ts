@@ -119,3 +119,149 @@ export function ensureNonEmptyWindow(
   // no band is expressible and the input window is returned as-is.
   return end > start ? { start, end } : win;
 }
+
+export interface VariableVirtualWindow extends VirtualWindow {
+  /** Pixel offset of row `start` from the top of the list. */
+  offsetTop: number;
+  /** Total estimated + measured pixel height of all rows. */
+  totalHeight: number;
+}
+
+/**
+ * Fenwick-tree (Binary Indexed Tree) height index for variable-height virtual
+ * lists (such as word-wrapped diffs).
+ *
+ * Stores only deltas from `estimatedRowHeight` in a compact `Float64Array`, so:
+ * - Initialization is O(N) zero-fill with no DOM measurement required up front.
+ * - `setHeight(index, height)` is O(log N) and returns the height delta so the
+ *   scroller can compensate when a row above the viewport grows or shrinks.
+ * - `offsetOf(index)` is O(log N).
+ * - `totalHeight` is O(1).
+ * - `indexAtOffset(offset)` is O(log N) via binary search.
+ */
+export class VariableHeightIndex {
+  readonly count: number;
+  readonly estimatedRowHeight: number;
+  private readonly deltas: Float64Array;
+  private readonly bit: Float64Array;
+  private totalDelta = 0;
+
+  constructor(count: number, estimatedRowHeight: number) {
+    this.count = Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+    this.estimatedRowHeight =
+      Number.isFinite(estimatedRowHeight) && estimatedRowHeight > 0 ? estimatedRowHeight : 20;
+    this.deltas = new Float64Array(this.count);
+    this.bit = new Float64Array(this.count + 1);
+  }
+
+  /** Total height of all rows in pixels (O(1)). */
+  get totalHeight(): number {
+    return Math.max(0, this.count * this.estimatedRowHeight + this.totalDelta);
+  }
+
+  /** Current height of `index` in pixels (measured if known, else estimated). */
+  heightOf(index: number): number {
+    if (index < 0 || index >= this.count) return this.estimatedRowHeight;
+    return this.estimatedRowHeight + this.deltas[index];
+  }
+
+  /**
+   * Records a measured height for `index` and returns the change in pixels
+   * (`newHeight - previousHeight`). Sub-0.5px jitter is ignored to prevent
+   * ResizeObserver feedback loops.
+   */
+  setHeight(index: number, measuredHeight: number): number {
+    if (index < 0 || index >= this.count) return 0;
+    if (!Number.isFinite(measuredHeight) || measuredHeight <= 0) return 0;
+    const nextDelta = measuredHeight - this.estimatedRowHeight;
+    const prevDelta = this.deltas[index];
+    const diff = nextDelta - prevDelta;
+    if (Math.abs(diff) < 0.5) return 0;
+
+    this.deltas[index] = nextDelta;
+    this.totalDelta += diff;
+    for (let i = index + 1; i <= this.count; i += i & -i) {
+      this.bit[i] += diff;
+    }
+    return diff;
+  }
+
+  /** Pixel offset of the top edge of `index` (O(log N)). */
+  offsetOf(index: number): number {
+    if (index <= 0 || this.count === 0) return 0;
+    const clamped = Math.min(index, this.count);
+    let deltaSum = 0;
+    for (let i = clamped; i > 0; i -= i & -i) {
+      deltaSum += this.bit[i];
+    }
+    return Math.max(0, clamped * this.estimatedRowHeight + deltaSum);
+  }
+
+  /**
+   * Index of the row whose vertical span contains `offset` (O(log N)).
+   * Clamped to `[0, count]`.
+   */
+  indexAtOffset(offset: number): number {
+    if (this.count === 0 || !Number.isFinite(offset) || offset <= 0) return 0;
+    if (offset >= this.totalHeight) return this.count;
+    let lo = 0;
+    let hi = this.count - 1;
+    let ans = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.offsetOf(mid) <= offset) {
+        ans = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return ans;
+  }
+}
+
+/**
+ * Computes the visible row band `[start, end)` and top translation offset for a
+ * variable-height virtual list in O(log N).
+ */
+export function computeVariableWindow(
+  index: VariableHeightIndex,
+  scrollTop: number,
+  viewportHeight: number,
+  overscan: number,
+): VariableVirtualWindow {
+  const total = index.count;
+  const totalHeight = index.totalHeight;
+  if (total === 0 || !Number.isFinite(scrollTop)) {
+    return { start: 0, end: 0, offsetTop: 0, totalHeight };
+  }
+
+  const safeViewport = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+  const maxScroll = Math.max(0, totalHeight - safeViewport);
+  const clampedScroll = Math.min(Math.max(0, scrollTop), maxScroll);
+  const scan =
+    overscan === Number.POSITIVE_INFINITY
+      ? total
+      : Number.isFinite(overscan)
+        ? Math.max(0, Math.floor(overscan))
+        : 0;
+
+  const firstVisible = Math.min(index.indexAtOffset(clampedScroll), total - 1);
+  const lastVisible =
+    safeViewport > 0
+      ? Math.min(index.indexAtOffset(clampedScroll + safeViewport) + 1, total)
+      : firstVisible;
+
+  const start = Math.max(0, firstVisible - scan);
+  let end = Math.max(start, Math.min(total, lastVisible + scan));
+  if (end === start && safeViewport > 0 && total > 0) {
+    end = Math.min(total, start + 1);
+  }
+
+  return {
+    start,
+    end,
+    offsetTop: index.offsetOf(start),
+    totalHeight,
+  };
+}

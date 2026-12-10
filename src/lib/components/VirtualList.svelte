@@ -2,8 +2,10 @@
   import type { Snippet } from "svelte";
   import {
     clampScrollTop,
+    computeVariableWindow,
     computeWindow,
     ensureNonEmptyWindow,
+    VariableHeightIndex,
   } from "../dom/virtualWindow";
   import { observeResize } from "../dom/observeResize";
   import ScrollCue from "./ScrollCue.svelte";
@@ -12,18 +14,19 @@
     /** Rows to window over. Omit and pass `itemCount` to render blanks. */
     items?: readonly T[];
     itemCount?: number;
-    /** Fixed row height in px; rows must not wrap while virtualizing. */
+    /** Fixed row height in px (or estimated row height when `variableHeight` is true). */
     rowHeight: number;
     /**
      * Set false to lay every row out in normal flow instead of windowing.
-     *
-     * Windowing positions row `n` at `n * rowHeight`, so it is only correct
-     * while every row really is that tall. A row that wraps is not: it draws
-     * over its neighbours and its own overflow is clipped away. Callers that
-     * allow wrapping turn this off and accept rendering the whole list, which
-     * is why they also have to bound how much they will render.
+     * Prefer `variableHeight={true}` for wrapped rows so virtualization stays active.
      */
     virtualize?: boolean;
+    /**
+     * Enable measured variable-height virtualization (e.g. for word-wrapped diffs
+     * or rows with inline review comments). Keeps DOM node count bounded to the
+     * visible viewport + overscan instead of mounting the entire list.
+     */
+    variableHeight?: boolean;
     overscan?: number;
     /**
      * Size the row container to its widest row instead of to the viewport.
@@ -68,6 +71,7 @@
     itemCount,
     rowHeight,
     virtualize = true,
+    variableHeight = false,
     overscan = 8,
     contentWidth = false,
     scrollTop = $bindable(0),
@@ -79,8 +83,21 @@
 
   let scroller: HTMLDivElement | undefined = $state();
   let viewportHeight = $state(0);
+  let heightVersion = $state(0);
 
   let total = $derived(itemCount ?? items?.length ?? 0);
+
+  let heightIndex = $derived(
+    virtualize && variableHeight ? new VariableHeightIndex(total, rowHeight) : null
+  );
+
+  let variableWindow = $derived.by(() => {
+    if (!heightIndex) return null;
+    // Subscribe to measured height updates.
+    void heightVersion;
+    return computeVariableWindow(heightIndex, scrollTop, viewportHeight, overscan);
+  });
+
   // Render from the clamped anchor: when the list shrinks under a deep
   // scroll (whitespace collapse, file switch), the raw bindable sits past
   // the content for a frame until the browser's async clamp round-trips.
@@ -90,7 +107,7 @@
   // stays at total * rowHeight, so the scrollbar keeps telling the truth and
   // the 0.5px sync guard lets the bindable converge on its own.
   let effectiveScrollTop = $derived(clampScrollTop(scrollTop, total, rowHeight, viewportHeight));
-  let win = $derived(
+  let fixedWin = $derived(
     ensureNonEmptyWindow(
       computeWindow(effectiveScrollTop, viewportHeight, total, rowHeight, overscan),
       total,
@@ -99,11 +116,85 @@
     )
   );
 
+  let win = $derived(
+    variableWindow ? { start: variableWindow.start, end: variableWindow.end } : fixedWin
+  );
+  let spacerHeight = $derived(variableWindow ? variableWindow.totalHeight : total * rowHeight);
+  let translateY = $derived(variableWindow ? variableWindow.offsetTop : win.start * rowHeight);
+
   let keyedRows = $derived(
     key && items
       ? items.slice(win.start, win.end).map((item, i) => ({ item, index: win.start + i }))
       : null
   );
+
+  function recordMeasuredHeight(index: number, measured: number) {
+    const idx = heightIndex;
+    if (!idx || !Number.isFinite(measured) || measured <= 0) return;
+    const rowTop = idx.offsetOf(index);
+    const delta = idx.setHeight(index, measured);
+    if (delta === 0) return;
+    // Keep scroll position stable when a row above the current viewport changes height.
+    if (scroller && scrollTop > 0 && rowTop < scrollTop) {
+      const nextTop = Math.max(0, scrollTop + delta);
+      scroller.scrollTop = nextTop;
+      scrollTop = nextTop;
+    }
+    heightVersion += 1;
+  }
+
+  const observedNodes = new Map<Element, number>();
+  let rowObserver: ResizeObserver | null = null;
+
+  function ensureRowObserver(): ResizeObserver | null {
+    if (typeof ResizeObserver === "undefined") return null;
+    if (!rowObserver) {
+      rowObserver = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const index = observedNodes.get(entry.target);
+          if (index === undefined) continue;
+          const borderBox = entry.borderBoxSize?.[0]?.blockSize;
+          const height =
+            Number.isFinite(borderBox) && borderBox > 0
+              ? borderBox
+              : entry.contentRect.height;
+          recordMeasuredHeight(index, height);
+        }
+      });
+    }
+    return rowObserver;
+  }
+
+  $effect(() => {
+    return () => {
+      rowObserver?.disconnect();
+      rowObserver = null;
+      observedNodes.clear();
+    };
+  });
+
+  function measureRow(node: HTMLDivElement, index: number) {
+    let currentIndex = index;
+    const obs = ensureRowObserver();
+    const sync = () => {
+      const rect = node.getBoundingClientRect();
+      if (rect.height > 0) recordMeasuredHeight(currentIndex, rect.height);
+    };
+    observedNodes.set(node, currentIndex);
+    obs?.observe(node);
+    sync();
+    return {
+      update(nextIndex: number) {
+        currentIndex = nextIndex;
+        observedNodes.set(node, currentIndex);
+        sync();
+      },
+      destroy() {
+        obs?.unobserve(node);
+        observedNodes.delete(node);
+      },
+    };
+  }
 
   function handleScroll(event: Event) {
     scrollTop = (event.target as HTMLDivElement).scrollTop;
@@ -133,12 +224,27 @@
 
 {#snippet body()}
   {#if virtualize}
-    <div style="height: {total * rowHeight}px; position: relative;">
+    <div style="height: {spacerHeight}px; position: relative;">
       <div
         class="absolute top-0 {contentWidth ? 'left-0 w-max min-w-full' : 'inset-x-0'}"
-        style="transform: translate3d(0, {win.start * rowHeight}px, 0);"
+        style="transform: translate3d(0, {translateY}px, 0);"
       >
-        {#if key && keyedRows}
+        {#if variableHeight}
+          {#if key && keyedRows}
+            {#each keyedRows as r (key(r.item, r.index))}
+              <div use:measureRow={r.index}>
+                {@render row(r.item, r.index)}
+              </div>
+            {/each}
+          {:else}
+            {#each { length: win.end - win.start } as _, i}
+              {@const rowIndex = win.start + i}
+              <div use:measureRow={rowIndex}>
+                {@render row(items?.[rowIndex], rowIndex)}
+              </div>
+            {/each}
+          {/if}
+        {:else if key && keyedRows}
           {#each keyedRows as r (key(r.item, r.index))}
             {@render row(r.item, r.index)}
           {/each}

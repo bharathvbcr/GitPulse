@@ -235,6 +235,43 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PrDiffFileManifestEntry` in src-tauri/src/github/diff_cache.rs. */
+export interface PrDiffFileManifestEntry {
+  path: string;
+  old_path: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  line_count: number;
+  byte_len: number;
+  binary: boolean;
+}
+
+/** Mirrors `PrDiffManifest` in src-tauri/src/github/diff_cache.rs. */
+export interface PrDiffManifest {
+  number: number;
+  head_oid: string;
+  total_bytes: number;
+  total_files: number;
+  total_additions: number;
+  total_deletions: number;
+  files: PrDiffFileManifestEntry[];
+}
+
+/** Mirrors `PrDiffFileChunk` in src-tauri/src/github/diff_cache.rs. */
+export interface PrDiffFileChunk {
+  number: number;
+  head_oid: string;
+  file_path: string;
+  start_line: number;
+  line_count: number;
+  total_lines: number;
+  has_more: boolean;
+  next_start_line: number;
+  patch: string;
+  byte_len: number;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 

@@ -1,6 +1,12 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "./virtualWindow";
+import {
+  clampScrollTop,
+  computeVariableWindow,
+  computeWindow,
+  ensureNonEmptyWindow,
+  VariableHeightIndex,
+} from "./virtualWindow";
 
 describe("computeWindow", () => {
   it("returns an empty window for an empty list", () => {
@@ -281,5 +287,38 @@ describe("every fixed-row list windows through this owner", () => {
       ).toBe(true);
       expect(fixed && variable, `${name} mixes both windowing owners`).toBe(false);
     }
+  });
+});
+
+describe("VariableHeightIndex and computeVariableWindow", () => {
+  it("tracks measured wrapped row heights, prefix offsets, and binary-search lookup", () => {
+    const idx = new VariableHeightIndex(10, 20);
+    expect(idx.totalHeight).toBe(200);
+    expect(idx.offsetOf(5)).toBe(100);
+    expect(idx.indexAtOffset(105)).toBe(5);
+
+    // Row 2 wraps to 3 lines (60px -> +40px delta).
+    expect(idx.setHeight(2, 60)).toBe(40);
+    expect(idx.totalHeight).toBe(240);
+    expect(idx.offsetOf(2)).toBe(40);
+    expect(idx.offsetOf(3)).toBe(100);
+    expect(idx.offsetOf(5)).toBe(140);
+    expect(idx.indexAtOffset(99)).toBe(2);
+    expect(idx.indexAtOffset(100)).toBe(3);
+
+    // Sub-0.5px jitter is ignored.
+    expect(idx.setHeight(2, 60.2)).toBe(0);
+    expect(idx.totalHeight).toBe(240);
+  });
+
+  it("keeps rendered row band bounded under 20,000 wrapped rows", () => {
+    const idx = new VariableHeightIndex(20_000, 20);
+    for (let i = 0; i < 20_000; i += 7) {
+      idx.setHeight(i, 60);
+    }
+    const win = computeVariableWindow(idx, 120_000, 600, 10);
+    expect(win.end - win.start).toBeLessThan(80);
+    expect(win.offsetTop).toBe(idx.offsetOf(win.start));
+    expect(win.totalHeight).toBe(idx.totalHeight);
   });
 });
