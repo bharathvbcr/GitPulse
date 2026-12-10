@@ -232,6 +232,7 @@
                   type="text"
                   readonly
                   value="Press keys… (Esc cancels)"
+                  aria-label={`Record shortcut for ${entry.label}`}
                   class="gp-field w-44 text-center font-mono text-micro text-accent"
                   data-testid="keybindings-record-input"
                   onkeydown={(e) => handleRecordKeydown(e, activeScope, entry.id)}
@@ -310,6 +311,7 @@
       <textarea
         class="gp-field-multi w-full min-h-24 font-mono text-micro"
         placeholder="Paste Waylode config JSON here to import…"
+        aria-label="Waylode config JSON to import"
         bind:value={importJsonText}
         data-testid="config-import-textarea"
       ></textarea>

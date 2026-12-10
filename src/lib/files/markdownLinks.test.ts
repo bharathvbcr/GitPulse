@@ -260,4 +260,59 @@ describe("footnote ids", () => {
       source.indexOf("element.id = `${MARKDOWN_ID_PREFIX}${element.id}`"),
     );
   });
+
+  it("namespaces aria-labelledby and for references idempotently alongside ids", async () => {
+    const { prepareRenderedMarkdown } = await import("./markdownLinks");
+    const ids = [
+      element({ id: "task-item-1" }),
+      element({ id: "task-item-2" }),
+      element({ id: `${MARKDOWN_ID_PREFIX}already` }),
+    ];
+    const labelled = [
+      element({ "aria-labelledby": "task-item-1" }),
+      element({ "aria-labelledby": `task-item-1 ${MARKDOWN_ID_PREFIX}already task-item-2` }),
+    ];
+    const fors = [
+      element({ for: "task-item-1" }),
+      element({ for: `${MARKDOWN_ID_PREFIX}already` }),
+    ];
+    const root = {
+      ownerDocument: {},
+      querySelectorAll(selector: string) {
+        if (selector === "[id]") return ids;
+        if (selector === "[aria-labelledby]") return labelled;
+        if (selector === "[for]") return fors;
+        return [];
+      },
+    };
+    const fakeDoc = {
+      createElement: () => ({ innerHTML: "", content: root }),
+    } as unknown as Document;
+
+    prepareRenderedMarkdown("<ul><li>mock</li></ul>", note, fakeDoc);
+    expect(ids.map((e) => e.id)).toEqual([
+      `${MARKDOWN_ID_PREFIX}task-item-1`,
+      `${MARKDOWN_ID_PREFIX}task-item-2`,
+      `${MARKDOWN_ID_PREFIX}already`,
+    ]);
+    expect(labelled.map((e) => e.getAttribute("aria-labelledby"))).toEqual([
+      `${MARKDOWN_ID_PREFIX}task-item-1`,
+      `${MARKDOWN_ID_PREFIX}task-item-1 ${MARKDOWN_ID_PREFIX}already ${MARKDOWN_ID_PREFIX}task-item-2`,
+    ]);
+    expect(fors.map((e) => e.getAttribute("for"))).toEqual([
+      `${MARKDOWN_ID_PREFIX}task-item-1`,
+      `${MARKDOWN_ID_PREFIX}already`,
+    ]);
+
+    // Idempotency: a second pass does not double-prefix.
+    prepareRenderedMarkdown("<ul><li>mock</li></ul>", note, fakeDoc);
+    expect(labelled.map((e) => e.getAttribute("aria-labelledby"))).toEqual([
+      `${MARKDOWN_ID_PREFIX}task-item-1`,
+      `${MARKDOWN_ID_PREFIX}task-item-1 ${MARKDOWN_ID_PREFIX}already ${MARKDOWN_ID_PREFIX}task-item-2`,
+    ]);
+    expect(fors.map((e) => e.getAttribute("for"))).toEqual([
+      `${MARKDOWN_ID_PREFIX}task-item-1`,
+      `${MARKDOWN_ID_PREFIX}already`,
+    ]);
+  });
 });

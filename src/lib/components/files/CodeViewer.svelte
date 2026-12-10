@@ -941,15 +941,16 @@
   });
 </script>
 
+<!-- svelte-ignore a11y_no_noninteractive_tabindex — role="textbox" and tabindex={0} are paired dynamically when !isEditing -->
 <div
   bind:this={codeViewerRoot}
   class="flex flex-col h-full bg-background font-sans text-xs min-h-0 relative overflow-hidden select-text"
   onkeydown={handleKeydown}
-  tabindex="0"
-  role="textbox"
-  aria-multiline="true"
-  aria-readonly={isEditing ? "false" : "true"}
-  aria-label="Code viewer"
+  tabindex={isEditing ? undefined : 0}
+  role={isEditing ? undefined : "textbox"}
+  aria-multiline={isEditing ? undefined : "true"}
+  aria-readonly={isEditing ? undefined : "true"}
+  aria-label={isEditing ? undefined : "Code viewer"}
 >
   <!--
     Editor chrome. The two clusters used to share one justify-between row and
@@ -1210,6 +1211,7 @@
         oninput={onEditInput}
         disabled={isSaving}
         spellcheck="false"
+        aria-label={filePath ? `Edit ${filePath}` : "Code editor"}
         class="flex-1 w-full h-full p-4 bg-background font-mono text-xs text-textPrimary leading-relaxed focus:outline-hidden resize-none border-none {wordWrap ? 'whitespace-pre-wrap' : 'whitespace-pre overflow-x-auto'}"
         style="font-size: {0.75 * (zoomPercent / 100)}rem;"
       ></textarea>

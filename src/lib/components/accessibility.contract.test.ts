@@ -71,3 +71,39 @@ describe("segmented-control semantics", () => {
     expect(text).toContain('alt={`After version of ${filePath}`}');
   });
 });
+
+describe("form-control accessible-name contract", () => {
+  const formTagPattern = /<(input|textarea)\b[\s\S]*?>/g;
+
+  function assertEveryFormControlIsLabeled(file: string) {
+    const text = source(file);
+    const controls = [...text.matchAll(formTagPattern)];
+    expect(controls.length, `${file} should contain form controls`).toBeGreaterThan(0);
+
+    for (const match of controls) {
+      const tag = match[0];
+      const offset = match.index ?? 0;
+      const hasAriaLabel = /\baria-label(?:ledby)?\s*=/.test(tag);
+      const idMatch = /\bid\s*=\s*"([^"]+)"/.exec(tag);
+      const hasForLabel = idMatch ? text.includes(`for="${idMatch[1]}"`) : false;
+      const preceding = text.slice(Math.max(0, offset - 400), offset);
+      const lastLabelOpen = preceding.lastIndexOf("<label");
+      const lastLabelClose = preceding.lastIndexOf("</label>");
+      const insideLabel = lastLabelOpen !== -1 && lastLabelOpen > lastLabelClose;
+
+      expect(
+        hasAriaLabel || hasForLabel || insideLabel,
+        `${file} has unlabeled <${match[1]}>: ${tag.slice(0, 120)}`,
+      ).toBe(true);
+    }
+  }
+
+  it.each([
+    "files/CodeViewer.svelte",
+    "AgentInbox.svelte",
+    "KeybindingsSettings.svelte",
+    "settings/ProfilesSettingsSection.svelte",
+  ])("gives every <input> and <textarea> in %s a programmatic label", (file) => {
+    assertEveryFormControlIsLabeled(file);
+  });
+});

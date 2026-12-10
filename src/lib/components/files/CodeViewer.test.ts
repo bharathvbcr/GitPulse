@@ -183,10 +183,18 @@ describe("CodeViewer", () => {
     expect(warnings.filter(({ code }) => code.startsWith("a11y_"))).toEqual([]);
   });
 
-  it("exposes the focused code surface as a read-only-capable multiline text editor", () => {
-    expect(source).toContain('role="textbox"');
-    expect(source).toContain('aria-multiline="true"');
-    expect(source).toContain("aria-readonly=");
+  it("exposes the focused code surface as a read-only multiline textbox and labels the edit-mode textarea", () => {
+    expect(source).toContain('tabindex={isEditing ? undefined : 0}');
+    expect(source).toContain('role={isEditing ? undefined : "textbox"}');
+    expect(source).toContain('aria-multiline={isEditing ? undefined : "true"}');
+    expect(source).toContain('aria-readonly={isEditing ? undefined : "true"}');
+    expect(source).toContain('aria-label={filePath ? `Edit ${filePath}` : "Code editor"}');
+
+    const readOnlyView = render(CodeViewer, {
+      props: { filePath: "src/app.ts", content: "const x = 1;\n", readOnly: false },
+    }).body;
+    expect(readOnlyView).toContain('role="textbox"');
+    expect(readOnlyView).toContain('aria-readonly="true"');
   });
 
   describe("reveal requests", () => {

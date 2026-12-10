@@ -845,6 +845,9 @@ struct ExportContext {
     /// then nothing is read.
     vault_canonical: Option<PathBuf>,
     remote_media: bool,
+    /// Monotonic counter for generated task-list label IDs across a document
+    /// and any transcluded notes.
+    task_counter: usize,
 }
 
 impl ExportContext {
@@ -891,6 +894,7 @@ impl ExportContext {
             access: export.file_access,
             vault_canonical,
             remote_media: export.remote_media,
+            task_counter: 0,
         }
     }
 
@@ -1247,6 +1251,29 @@ enum Quote {
     Callout { foldable: bool },
 }
 
+/// An open `<span class="task-list-label" id="...">` that must close before its
+/// enclosing paragraph, list item, or nested block element.
+struct TaskLabelScope {
+    item_depth: usize,
+    paragraph_depth: Option<usize>,
+}
+
+fn is_task_label_block_start(tag: &Tag<'_>) -> bool {
+    matches!(
+        tag,
+        Tag::Paragraph
+            | Tag::Heading { .. }
+            | Tag::BlockQuote(_)
+            | Tag::CodeBlock(_)
+            | Tag::HtmlBlock
+            | Tag::List(_)
+            | Tag::Table(_)
+            | Tag::DefinitionList
+            | Tag::FootnoteDefinition(_)
+            | Tag::MetadataBlock(_)
+    )
+}
+
 /// Streams parser events through sanitization, heading anchors, and the
 /// Obsidian dialect.
 ///
@@ -1280,6 +1307,9 @@ struct ExportEvents<'a, 'c> {
     outline: Vec<FragmentHeading>,
     /// The text of the note's first frontmatter block.
     frontmatter: Option<String>,
+    item_depth: usize,
+    paragraph_depth: usize,
+    task_labels: Vec<TaskLabelScope>,
 }
 
 impl<'a, 'c> ExportEvents<'a, 'c> {
@@ -1305,6 +1335,9 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             skip: None,
             outline: Vec::new(),
             frontmatter: None,
+            item_depth: 0,
+            paragraph_depth: 0,
+            task_labels: Vec::new(),
         }
     }
 
@@ -1337,6 +1370,85 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
             self.slugs.entry(slug.clone()).or_insert(1);
         }
         slug
+    }
+
+    fn next_task_label_id(&mut self) -> String {
+        loop {
+            self.context.task_counter += 1;
+            let candidate = format!("task-item-{}", self.context.task_counter);
+            if !self.slugs.contains_key(&candidate) {
+                self.slugs.insert(candidate.clone(), 1);
+                return candidate;
+            }
+        }
+    }
+
+    fn close_task_labels_for_block_start(&mut self) {
+        while self
+            .task_labels
+            .last()
+            .is_some_and(|scope| scope.item_depth == self.item_depth && scope.paragraph_depth.is_none())
+        {
+            self.task_labels.pop();
+            self.html("</span>".to_owned());
+        }
+    }
+
+    /// Peeks ahead across leading whitespace to determine whether a task item
+    /// has inline label text before its enclosing paragraph, item, or nested
+    /// block begins.
+    fn peek_has_task_label_content(&mut self) -> bool {
+        let mut buffered: Vec<(Event<'a>, Range<usize>)> = Vec::new();
+        let mut has_content = false;
+        while let Some((event, range)) = self.pull() {
+            let Some((event, range)) = self.apply_skip(event, range) else {
+                continue;
+            };
+            match &event {
+                Event::End(TagEnd::Item | TagEnd::Paragraph) | Event::Rule => {
+                    buffered.push((event, range));
+                    break;
+                }
+                Event::Start(tag) if is_task_label_block_start(tag) => {
+                    buffered.push((event, range));
+                    break;
+                }
+                Event::Text(text) if text.trim().is_empty() => {
+                    buffered.push((event, range));
+                }
+                Event::SoftBreak | Event::HardBreak => {
+                    buffered.push((event, range));
+                }
+                _ => {
+                    has_content = true;
+                    buffered.push((event, range));
+                    break;
+                }
+            }
+        }
+        for item in buffered.into_iter().rev() {
+            self.replay.push_front(item);
+        }
+        has_content
+    }
+
+    fn emit_task_checkbox(&mut self, checked: bool, extra_attrs: &str) {
+        let checked_attr = if checked { " checked=\"\"" } else { "" };
+        if self.peek_has_task_label_content() {
+            let id = self.next_task_label_id();
+            self.html(format!(
+                "<input disabled=\"\" type=\"checkbox\"{checked_attr}{extra_attrs} aria-labelledby=\"{id}\"/>\n<span class=\"task-list-label\" id=\"{id}\">"
+            ));
+            let paragraph_depth = (self.paragraph_depth > 0).then_some(self.paragraph_depth);
+            self.task_labels.push(TaskLabelScope {
+                item_depth: self.item_depth,
+                paragraph_depth,
+            });
+        } else {
+            self.html(format!(
+                "<input disabled=\"\" type=\"checkbox\"{checked_attr}{extra_attrs} aria-label=\"Task\"/>\n"
+            ));
+        }
     }
 
     /// Drops or trims events inside [`Self::skip`].
@@ -1376,6 +1488,11 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
     }
 
     fn handle(&mut self, event: Event<'a>, range: Range<usize>) {
+        if matches!(&event, Event::Rule)
+            || matches!(&event, Event::Start(tag) if is_task_label_block_start(tag))
+        {
+            self.close_task_labels_for_block_start();
+        }
         match event {
             Event::Start(Tag::Heading {
                 level,
@@ -1482,6 +1599,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                 _ => self.pending.push_back(Event::End(TagEnd::BlockQuote(kind))),
             },
             Event::Start(Tag::Item) => {
+                self.item_depth += 1;
                 self.pending.push_back(Event::Start(Tag::Item));
                 if let Some(task) = obsidian::custom_task_at(self.source, range.start) {
                     let bytes = self.source.as_bytes();
@@ -1491,10 +1609,47 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                     }
                     self.skip = Some(task.marker.start..end);
                     let status = escape_html(&task.status.to_string());
-                    self.html(format!(
-                        "<input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"{status}\"/>\n"
-                    ));
+                    let extra_attrs = format!(" data-task=\"{status}\"");
+                    if let Some((next_event, next_range)) = self.pull() {
+                        if matches!(next_event, Event::Start(Tag::Paragraph)) {
+                            self.paragraph_depth += 1;
+                            self.pending.push_back(next_event);
+                        } else {
+                            self.replay.push_front((next_event, next_range));
+                        }
+                    }
+                    self.emit_task_checkbox(true, &extra_attrs);
                 }
+            }
+            Event::End(TagEnd::Item) => {
+                while self
+                    .task_labels
+                    .last()
+                    .is_some_and(|scope| scope.item_depth == self.item_depth)
+                {
+                    self.task_labels.pop();
+                    self.html("</span>".to_owned());
+                }
+                self.item_depth = self.item_depth.saturating_sub(1);
+                self.pending.push_back(Event::End(TagEnd::Item));
+            }
+            Event::Start(Tag::Paragraph) => {
+                self.paragraph_depth += 1;
+                self.pending.push_back(Event::Start(Tag::Paragraph));
+            }
+            Event::End(TagEnd::Paragraph) => {
+                while self.task_labels.last().is_some_and(|scope| {
+                    scope.item_depth == self.item_depth
+                        && scope.paragraph_depth == Some(self.paragraph_depth)
+                }) {
+                    self.task_labels.pop();
+                    self.html("</span>".to_owned());
+                }
+                self.paragraph_depth = self.paragraph_depth.saturating_sub(1);
+                self.pending.push_back(Event::End(TagEnd::Paragraph));
+            }
+            Event::TaskListMarker(checked) => {
+                self.emit_task_checkbox(checked, "");
             }
             Event::Start(Tag::Image {
                 link_type,
@@ -2013,6 +2168,10 @@ impl<'a> Iterator for ExportEvents<'a, '_> {
                 continue;
             }
             let Some((event, range)) = self.pull() else {
+                if self.task_labels.pop().is_some() {
+                    self.html("</span>".to_owned());
+                    continue;
+                }
                 // A highlight still open at the end of the note closes here.
                 let run = self.mark.take()?;
                 self.ready.extend(place_marks(run));
@@ -2188,6 +2347,9 @@ fn is_inline_end(end: &TagEnd) -> bool {
 /// display math), and so cannot sit inside a `<mark>`.
 fn is_block_markup(markup: &str) -> bool {
     let markup = markup.trim_start();
+    if markup.trim_end() == "</span>" {
+        return true;
+    }
     [
         "<div",
         "</div",
@@ -2198,6 +2360,8 @@ fn is_block_markup(markup: &str) -> bool {
         "<p>",
         "<p ",
         "</p>",
+        "<input ",
+        "<span class=\"task-list-label\"",
     ]
     .iter()
     .any(|prefix| markup.starts_with(prefix))
@@ -2789,7 +2953,7 @@ hr { height: 1px; margin: 2em 0; border: 0; background: var(--border); }
 ul, ol { padding-inline-start: 1.8em; }
 li + li { margin-top: .25em; }
 li > ul, li > ol { margin-bottom: 0; }
-li:has(> input[type="checkbox"]) { list-style: none; margin-inline-start: -1.4em; }
+li:has(> input[type="checkbox"], > p > input[type="checkbox"]) { list-style: none; margin-inline-start: -1.4em; }
 input[type="checkbox"] { width: 1em; height: 1em; margin: 0 .45em 0 0; vertical-align: -.1em; accent-color: var(--accent); }
 dt { font-weight: 650; margin-top: .6em; }
 dd { margin-inline-start: 1.5em; }
@@ -2879,7 +3043,9 @@ const DOCUMENT_SUFFIX: &str = "</main>\n</body>\n</html>\n";
 
 #[cfg(test)]
 mod tests {
-    use super::BoundedHTMLWriter;
+    use super::{
+        render_document_with_options, render_fragment, BoundedHTMLWriter, ExportOptions,
+    };
     use std::io::Write;
 
     #[test]
@@ -2889,6 +3055,98 @@ mod tests {
         assert!(writer.write_all(b"5").is_err());
         assert_eq!(writer.bytes, b"1234");
         assert_eq!(writer.attempted, 5);
+    }
+
+    #[test]
+    fn task_list_checkboxes_emit_aria_labelledby_for_tight_loose_and_nested_lists() {
+        let tight = render_fragment("- [ ] open `code`\n- [x] done [link](https://example.com)", &ExportOptions::default())
+            .unwrap()
+            .html;
+        assert!(
+            tight.contains(
+                "<li><input disabled=\"\" type=\"checkbox\" aria-labelledby=\"task-item-1\"/>\n<span class=\"task-list-label\" id=\"task-item-1\">open <code>code</code></span></li>"
+            ),
+            "{tight}"
+        );
+        assert!(
+            tight.contains(
+                "<li><input disabled=\"\" type=\"checkbox\" checked=\"\" aria-labelledby=\"task-item-2\"/>\n<span class=\"task-list-label\" id=\"task-item-2\">done <a href=\"https://example.com\">link</a></span></li>"
+            ),
+            "{tight}"
+        );
+
+        let loose = render_fragment("- [ ] first task\n\n- [x] second task", &ExportOptions::default())
+            .unwrap()
+            .html;
+        assert!(
+            loose.contains(
+                "<p><input disabled=\"\" type=\"checkbox\" aria-labelledby=\"task-item-1\"/>\n<span class=\"task-list-label\" id=\"task-item-1\">first task</span></p>"
+            ),
+            "{loose}"
+        );
+        assert!(
+            loose.contains(
+                "<p><input disabled=\"\" type=\"checkbox\" checked=\"\" aria-labelledby=\"task-item-2\"/>\n<span class=\"task-list-label\" id=\"task-item-2\">second task</span></p>"
+            ),
+            "{loose}"
+        );
+
+        let nested = render_fragment("- [ ] parent\n  - [x] child", &ExportOptions::default())
+            .unwrap()
+            .html;
+        assert!(
+            nested.contains(
+                "<li><input disabled=\"\" type=\"checkbox\" aria-labelledby=\"task-item-1\"/>\n<span class=\"task-list-label\" id=\"task-item-1\">parent</span>\n<ul>\n<li><input disabled=\"\" type=\"checkbox\" checked=\"\" aria-labelledby=\"task-item-2\"/>\n<span class=\"task-list-label\" id=\"task-item-2\">child</span></li>\n</ul>\n</li>"
+            ),
+            "{nested}"
+        );
+    }
+
+    #[test]
+    fn task_list_checkboxes_handle_empty_items_custom_tasks_and_heading_collisions() {
+        let empty = render_fragment("- [ ]\n- [x] ", &ExportOptions::default())
+            .unwrap()
+            .html;
+        assert!(
+            empty.contains("<input disabled=\"\" type=\"checkbox\" aria-label=\"Task\"/>"),
+            "{empty}"
+        );
+        assert!(
+            empty.contains("<input disabled=\"\" type=\"checkbox\" checked=\"\" aria-label=\"Task\"/>"),
+            "{empty}"
+        );
+
+        let custom = render_fragment("- [/] in progress", &ExportOptions::default())
+            .unwrap()
+            .html;
+        assert!(
+            custom.contains(
+                "<input disabled=\"\" type=\"checkbox\" checked=\"\" data-task=\"/\" aria-labelledby=\"task-item-1\"/>\n<span class=\"task-list-label\" id=\"task-item-1\">in progress</span>"
+            ),
+            "{custom}"
+        );
+
+        let collision = render_fragment(
+            "# Task item 1\n\n- [ ] real task\n\n## Task item 2",
+            &ExportOptions::default(),
+        )
+        .unwrap()
+        .html;
+        assert!(collision.contains("id=\"task-item-1\""), "{collision}");
+        assert!(collision.contains("aria-labelledby=\"task-item-2\""), "{collision}");
+        assert!(collision.contains("id=\"task-item-2-1\""), "{collision}");
+
+        let doc = render_document_with_options(
+            "- [ ] exported task",
+            "Doc",
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            doc.contains("aria-labelledby=\"task-item-1\"")
+                && doc.contains("<span class=\"task-list-label\" id=\"task-item-1\">exported task</span>"),
+            "{doc}"
+        );
     }
 }
 
