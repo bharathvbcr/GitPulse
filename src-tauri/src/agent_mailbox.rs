@@ -38,10 +38,13 @@
 //!   files 0600 with `O_NOFOLLOW`; symlinks, non-regular files, foreign owners,
 //!   or group/other permissions are refused.
 
+use notify::event::ModifyKind;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -71,8 +74,10 @@ const TEMP_TTL: Duration = Duration::from_secs(60);
 pub(crate) const WAITER_STALE: Duration = Duration::from_secs(10);
 /// How often a waiter shows it is alive.
 pub(crate) const HEARTBEAT: Duration = Duration::from_secs(2);
-/// How often a waiter looks for a message. A directory read, not a busy loop.
-pub(crate) const POLL: Duration = Duration::from_millis(250);
+/// Poll interval used only when OS file-watcher initialization or watching fails.
+const FALLBACK_POLL: Duration = Duration::from_secs(2);
+/// Periodic safety-rescan interval when the OS file watcher is active.
+const WATCH_SAFETY_RESCAN: Duration = Duration::from_secs(10);
 /// Why a wait that ended with only refused envelopes pending says it was declined.
 const PAUSED_AT_HOP_LIMIT: &str =
     "pending peer message paused at hop limit; leaving unclaimed for manual review";
@@ -1183,20 +1188,22 @@ impl Mailbox {
 
     /// Removes what has outlived its time.
     fn expire_session(&self, session_uuid: &str, dir: &Path, now: SystemTime) {
-        for (name, modified) in regular_files(dir) {
-            let ttl = if name.starts_with("p-") {
-                PENDING_TTL
-            } else if name.starts_with("c-") {
-                CLAIMED_TTL
-            } else if name.starts_with(".tmp-") {
-                TEMP_TTL
-            } else if is_waiter_name(&name) {
-                WAITER_STALE
-            } else {
-                continue;
-            };
-            if age(now, modified) > ttl && std::fs::remove_file(dir.join(&name)).is_ok() {
-                if let Some((kind, _, id)) = parse_message_name(&name) {
+        let files = regular_files(dir);
+        self.expire_session_from_files(session_uuid, dir, &files, now);
+    }
+
+    /// Removes expired files from a pre-scanned `regular_files` snapshot.
+    fn expire_session_from_files(
+        &self,
+        session_uuid: &str,
+        dir: &Path,
+        files: &[(String, SystemTime)],
+        now: SystemTime,
+    ) {
+        for (name, modified) in files {
+            if is_file_expired(name, *modified, now) && std::fs::remove_file(dir.join(name)).is_ok()
+            {
+                if let Some((kind, _, id)) = parse_message_name(name) {
                     if kind == 'p' {
                         self.record_expired_peer(session_uuid, id, now);
                     }
@@ -1679,12 +1686,35 @@ impl Mailbox {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), false)),
             Err(e) => return Err(io("could not look at the session's mailbox", &e)),
         }
-        let _session_lock = self.lock_session(&key)?;
-        self.expire_session(&key, &dir, now);
-        let mut pending: Vec<String> = regular_files(&dir)
+        let pre_scan = regular_files(&dir);
+        if !has_pending_or_expired(&pre_scan, now) {
+            return Ok((Vec::new(), false));
+        }
+        self.claim_batch_reporting_refused_locked(&key, &dir, max_items, now, accept)
+    }
+
+    fn claim_batch_reporting_refused_locked<F>(
+        &self,
+        key: &str,
+        dir: &Path,
+        max_items: usize,
+        now: SystemTime,
+        accept: F,
+    ) -> Result<(Vec<ClaimedEnvelope>, bool), MailboxError>
+    where
+        F: Fn(&EnvelopeProvenance) -> bool,
+    {
+        let _session_lock = self.lock_session(key)?;
+        let files = regular_files(dir);
+        self.expire_session_from_files(key, dir, &files, now);
+        let mut pending: Vec<String> = files
             .into_iter()
+            .filter(|(name, modified)| {
+                name.starts_with("p-")
+                    && parse_message_name(name).is_some()
+                    && !is_file_expired(name, *modified, now)
+            })
             .map(|(name, _)| name)
-            .filter(|name| name.starts_with("p-") && parse_message_name(name).is_some())
             .collect();
         pending.sort();
         let mut claimed_batch = Vec::new();
@@ -1696,16 +1726,16 @@ impl Mailbox {
             if let Some((_, _, id)) = parse_message_name(&name) {
                 if let (Ok(text), Ok(prov)) = (
                     read_message(&dir.join(&name)),
-                    self.read_provenance(&key, id),
+                    self.read_provenance(key, id),
                 ) {
-                    let (effective, _) = self.authenticate_provenance(&key, id, &text, prov);
+                    let (effective, _) = self.authenticate_provenance(key, id, &text, prov);
                     if !accept(&effective) {
                         refused = true;
                         continue;
                     }
                 }
             }
-            if !rename_to_claimed(&dir, &name, now)? {
+            if !rename_to_claimed(dir, &name, now)? {
                 continue;
             }
             let claimed = format!("c-{}", &name[2..]);
@@ -1714,11 +1744,11 @@ impl Mailbox {
                 .unwrap_or_default();
             match (
                 read_message(&dir.join(&claimed)),
-                self.read_provenance(&key, &id),
+                self.read_provenance(key, &id),
             ) {
                 (Ok(text), Ok(provenance)) => {
                     let (provenance, human_verified) =
-                        self.authenticate_provenance(&key, &id, &text, provenance);
+                        self.authenticate_provenance(key, &id, &text, provenance);
                     claimed_batch.push(ClaimedEnvelope {
                         claim: Claim {
                             request_id: id,
@@ -1732,7 +1762,7 @@ impl Mailbox {
                 (Err(error), _) | (_, Err(error)) => {
                     log::warn!(target: "mailbox", "dropped an unreadable envelope: {error}");
                     let _ = std::fs::remove_file(dir.join(&claimed));
-                    self.remove_provenance(&key, &id);
+                    self.remove_provenance(key, &id);
                 }
             }
         }
@@ -2255,24 +2285,54 @@ impl Mailbox {
             Err(MailboxError::Full(why)) => return Ok(EnvelopeWait::Declined(why)),
             Err(other) => return Err(other),
         };
-        let mut last_beat = Instant::now();
-        loop {
-            if let Some(reason) = waiter.displaced_reason()? {
-                return Ok(EnvelopeWait::Declined(reason));
+        let epochs_dir = self.root.join(".epochs");
+        private_dir(&epochs_dir)?;
+        // Arm the watcher before the initial scan so any deposit, waiter, or epoch
+        // update arriving after the scan is guaranteed to queue a wake signal.
+        let mut watcher = match start_mailbox_watcher(&dir, &epochs_dir, &key) {
+            Ok(watcher) => Some(watcher),
+            Err(error) => {
+                log::debug!(
+                    target: "mailbox",
+                    "mailbox watcher unavailable for session {key}; falling back to {}s polling: {error}",
+                    FALLBACK_POLL.as_secs()
+                );
+                None
             }
-            // One lock acquisition both claims the first acceptable envelope (skipping any
-            // `accept` refuses, such as a peer message at its hop limit) and notes whether a
-            // refused one is pending, so the two cannot disagree.
-            let (mut claimed, refused) =
-                self.claim_batch_reporting_refused(&key, 1, SystemTime::now(), &accept)?;
-            if let Some(envelope) = claimed.pop() {
-                return Ok(EnvelopeWait::Message(envelope));
+        };
+        let mut last_beat = Instant::now();
+        let mut last_scan = Instant::now();
+        let mut should_scan = true;
+        let mut last_refused = false;
+        loop {
+            if should_scan {
+                let now = SystemTime::now();
+                let files = regular_files(&dir);
+                if let Some(reason) = waiter.displaced_reason_from_files(&files, now)? {
+                    return Ok(EnvelopeWait::Declined(reason));
+                }
+                if has_pending_or_expired(&files, now) {
+                    private_dir(&dir)?;
+                    // One lock acquisition both claims the first acceptable envelope (skipping any
+                    // `accept` refuses, such as a peer message at its hop limit) and notes whether
+                    // a refused one is pending, so the two cannot disagree.
+                    let (mut claimed, refused) =
+                        self.claim_batch_reporting_refused_locked(&key, &dir, 1, now, &accept)?;
+                    if let Some(envelope) = claimed.pop() {
+                        return Ok(EnvelopeWait::Message(envelope));
+                    }
+                    last_refused = refused;
+                } else {
+                    last_refused = false;
+                }
+                last_scan = Instant::now();
+                should_scan = false;
             }
             let spent = started.elapsed();
             if spent >= limit {
                 // Refused envelopes do not end the wait early (an acceptable one may still
                 // arrive), but one still pending at the limit is reported as paused.
-                return Ok(if refused {
+                return Ok(if last_refused {
                     EnvelopeWait::Declined(PAUSED_AT_HOP_LIMIT.into())
                 } else {
                     EnvelopeWait::TimedOut
@@ -2282,9 +2342,153 @@ impl Mailbox {
                 waiter.beat();
                 last_beat = Instant::now();
             }
-            std::thread::sleep(POLL.min(limit - spent));
+            let remaining = limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(if last_refused {
+                    EnvelopeWait::Declined(PAUSED_AT_HOP_LIMIT.into())
+                } else {
+                    EnvelopeWait::TimedOut
+                });
+            }
+            let next_beat = HEARTBEAT.saturating_sub(last_beat.elapsed());
+            if let Some(ref active_watcher) = watcher {
+                let next_rescan = WATCH_SAFETY_RESCAN.saturating_sub(last_scan.elapsed());
+                let wait_for = remaining.min(next_beat).min(next_rescan);
+                match active_watcher.rx.recv_timeout(wait_for) {
+                    Ok(()) => {
+                        while active_watcher.rx.try_recv().is_ok() {}
+                        should_scan = true;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if last_scan.elapsed() >= WATCH_SAFETY_RESCAN {
+                            should_scan = true;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        log::debug!(
+                            target: "mailbox",
+                            "mailbox watcher disconnected for session {key}; falling back to {}s polling",
+                            FALLBACK_POLL.as_secs()
+                        );
+                        watcher = None;
+                        should_scan = true;
+                    }
+                }
+            } else {
+                std::thread::sleep(FALLBACK_POLL.min(next_beat).min(remaining));
+                should_scan = true;
+            }
         }
     }
+}
+
+struct MailboxWatcher {
+    _watcher: RecommendedWatcher,
+    rx: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_WATCHER_INIT_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REGULAR_FILES_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn start_mailbox_watcher(
+    session_dir: &Path,
+    epochs_dir: &Path,
+    session_key: &str,
+) -> Result<MailboxWatcher, notify::Error> {
+    #[cfg(test)]
+    if FORCE_WATCHER_INIT_FAILURE.with(std::cell::Cell::get) {
+        return Err(notify::Error::generic(
+            "simulated mailbox watcher initialization failure",
+        ));
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let owned_session_key = session_key.to_owned();
+    let mut watcher =
+        notify::recommended_watcher(move |res: Result<Event, notify::Error>| match res {
+            Ok(event) => {
+                if should_wake_for_event(&event, &owned_session_key) {
+                    let _ = tx.try_send(());
+                }
+            }
+            Err(_) => {
+                let _ = tx.try_send(());
+            }
+        })?;
+    watcher.watch(session_dir, RecursiveMode::NonRecursive)?;
+    watcher.watch(epochs_dir, RecursiveMode::NonRecursive)?;
+    Ok(MailboxWatcher {
+        _watcher: watcher,
+        rx,
+    })
+}
+
+/// Returns `true` if a filesystem event from watching `<root>/<session>` and
+/// `<root>/.epochs` should wake an idle mailbox waiter.
+fn should_wake_for_event(event: &Event, session_key: &str) -> bool {
+    if matches!(event.kind, EventKind::Access(_)) {
+        return false;
+    }
+    if event.paths.is_empty() {
+        return true;
+    }
+    // `Waiter::beat` updates mtime (`set_modified`) on waiter files, producing
+    // `Modify(Metadata(_))` or `Modify(Data(_))` (Linux `utimensat` with
+    // `UTIME_OMIT` emits `IN_MODIFY`) on Unix and `Modify(Any)` on Windows.
+    // Waiter files never have content written after creation, so filtering
+    // non-rename `Modify` events on waiter files prevents heartbeat self-wake
+    // loops while still waking on new waiter creation (`Create`), renames
+    // (`Modify(Name(_))`), or removal (`Remove`).
+    if matches!(
+        event.kind,
+        EventKind::Modify(kind) if !matches!(kind, ModifyKind::Name(_))
+    ) && event.paths.iter().all(|path| {
+        path.file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(is_waiter_name)
+    }) {
+        return false;
+    }
+    // `<root>/.epochs` is shared across all sessions; ignore events that only
+    // touch other sessions or temporary files inside `.epochs`.
+    let all_in_epochs = event
+        .paths
+        .iter()
+        .all(|path| path.parent().and_then(Path::file_name) == Some(OsStr::new(".epochs")));
+    if all_in_epochs {
+        return event
+            .paths
+            .iter()
+            .any(|path| path.file_name() == Some(OsStr::new(session_key)));
+    }
+    true
+}
+
+fn file_ttl(name: &str) -> Option<Duration> {
+    if name.starts_with("p-") {
+        Some(PENDING_TTL)
+    } else if name.starts_with("c-") {
+        Some(CLAIMED_TTL)
+    } else if name.starts_with(".tmp-") {
+        Some(TEMP_TTL)
+    } else if is_waiter_name(name) {
+        Some(WAITER_STALE)
+    } else {
+        None
+    }
+}
+
+fn is_file_expired(name: &str, modified: SystemTime, now: SystemTime) -> bool {
+    file_ttl(name).is_some_and(|ttl| age(now, modified) > ttl)
+}
+
+fn has_pending_or_expired(files: &[(String, SystemTime)], now: SystemTime) -> bool {
+    files.iter().any(|(name, modified)| {
+        (name.starts_with("p-") && parse_message_name(name).is_some())
+            || is_file_expired(name, *modified, now)
+    })
 }
 
 /// Renames one pending `p-*` file to its `c-*` name. `Ok(false)` means the file
@@ -2564,7 +2768,20 @@ impl Waiter {
 
     /// Returns `Some(reason)` when either a newer user turn bumped `turn_epoch`
     /// on this session or [`MAX_WAITERS_PER_SESSION`] newer waiters arrived.
+    #[cfg(test)]
     fn displaced_reason(&mut self) -> Result<Option<String>, MailboxError> {
+        let now = SystemTime::now();
+        let files = regular_files(&self.dir);
+        self.displaced_reason_from_files(&files, now)
+    }
+
+    /// Evaluates displacement using a pre-scanned `regular_files` snapshot so
+    /// the wait loop performs a single directory scan per wake.
+    fn displaced_reason_from_files(
+        &mut self,
+        files: &[(String, SystemTime)],
+        now: SystemTime,
+    ) -> Result<Option<String>, MailboxError> {
         if !self.session_uuid.is_empty() {
             let current_epoch = self
                 .mailbox
@@ -2575,15 +2792,14 @@ impl Waiter {
                 ));
             }
         }
-        let now = SystemTime::now();
         let (mut newer, mut present) = (0, false);
-        for (name, modified) in regular_files(&self.dir) {
-            if !is_waiter_name(&name) || age(now, modified) > WAITER_STALE {
+        for (name, modified) in files {
+            if !is_waiter_name(name) || age(now, *modified) > WAITER_STALE {
                 continue;
             }
-            if name == self.name {
+            if name == &self.name {
                 present = true;
-            } else if name > self.name {
+            } else if name > &self.name {
                 newer += 1;
             }
         }
@@ -2621,6 +2837,8 @@ impl Drop for Waiter {
 /// Regular files directly in `dir` with their modification times, at most
 /// [`SCAN_LIMIT`] entries looked at.
 fn regular_files(dir: &Path) -> Vec<(String, SystemTime)> {
+    #[cfg(test)]
+    REGULAR_FILES_SCANS.with(|count| count.set(count.get().saturating_add(1)));
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
