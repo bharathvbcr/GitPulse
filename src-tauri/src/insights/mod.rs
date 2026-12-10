@@ -3146,7 +3146,10 @@ pub(crate) fn windows_hook_handler(
         "args".into(),
         Value::Array(words.iter().map(|w| Value::String((*w).into())).collect()),
     );
-    if matches!(words.first(), Some(&("collision-guard" | "command-gate"))) {
+    if matches!(
+        words.first(),
+        Some(&("collision-guard" | "command-gate" | "spend-gate"))
+    ) {
         fields.insert("onFailure".into(), Value::String("block".into()));
     }
     Ok(())
@@ -3271,7 +3274,7 @@ fn hooks_config_for(
                     format!("sh {} {quoted} {args}", sh_quote(&launcher))
                 } else {
                     match args.split_whitespace().next() {
-                        Some("collision-guard" | "command-gate") => format!(
+                        Some("collision-guard" | "command-gate" | "spend-gate") => format!(
                             "[ -x {quoted} ] || {{ echo {} >&2; exit 2; }}; exec {quoted} {args}",
                             sh_quote(&blocked_reason(binary))
                         ),
@@ -6056,7 +6059,7 @@ mod tests {
         let handlers = windows_handlers(binary);
         for (sub, handler) in &handlers {
             match sub.as_str() {
-                "collision-guard" | "command-gate" => {
+                "collision-guard" | "command-gate" | "spend-gate" => {
                     assert_eq!(handler["command"], binary, "{sub}");
                     assert_eq!(handler["args"], serde_json::json!([sub]), "{sub}");
                     assert_eq!(handler["onFailure"], "block", "{sub}");
@@ -6073,7 +6076,12 @@ mod tests {
                 }
             }
         }
-        for sub in ["collision-guard", "command-gate", "session-brief"] {
+        for sub in [
+            "collision-guard",
+            "command-gate",
+            "spend-gate",
+            "session-brief",
+        ] {
             assert!(handlers.iter().any(|(s, _)| s == sub), "{sub} missing");
         }
         // `notify <matcher>` keeps its second word as its own argument.

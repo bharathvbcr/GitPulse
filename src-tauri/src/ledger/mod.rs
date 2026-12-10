@@ -2094,7 +2094,21 @@ pub fn append_numbered(draft: Draft, ordinal: i64) -> Result<i64, LedgerError> {
     let result = with_conn(&draft.repo_path, |conn| insert(conn, &event));
 
     match &result {
-        Ok(cursor) => announce(&draft.repo_path, *cursor),
+        Ok(cursor) => {
+            if event.action == "session.usage" {
+                crate::insights::spend::mirror_ledger_usage_event(
+                    &event.repo_path,
+                    &event.ulid,
+                    &event.ts,
+                    event.actor_id.as_deref(),
+                    event.actor_kind,
+                    event.session_id.as_deref(),
+                    event.object.as_deref(),
+                    event.detail.as_deref(),
+                );
+            }
+            announce(&draft.repo_path, *cursor);
+        }
         // The entry is already in the ledger: nothing was lost.
         Err(e) if e.code == "duplicate_reflog" => {}
         Err(_) => {
@@ -2321,6 +2335,18 @@ fn insert_transcript_row(
     static SQL: OnceLock<String> = OnceLock::new();
     let sql = SQL.get_or_init(|| format!("{INSERT_SQL} ON CONFLICT(ulid) DO NOTHING"));
     if let Some(id) = insert_with(conn, event, sql)? {
+        if event.action == "session.usage" {
+            crate::insights::spend::mirror_ledger_usage_event(
+                &event.repo_path,
+                &event.ulid,
+                &event.ts,
+                event.actor_id.as_deref(),
+                event.actor_kind,
+                event.session_id.as_deref(),
+                event.object.as_deref(),
+                event.detail.as_deref(),
+            );
+        }
         return Ok(TranscriptInsert::Recorded(id));
     }
     // The held row is the same one only if it names the same line AND says the

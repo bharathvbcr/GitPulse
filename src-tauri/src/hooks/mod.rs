@@ -407,7 +407,7 @@ pub struct HookInput {
 /// its own (`hookEventName`).
 fn antigravity_event_for(subcommand: &str) -> &'static str {
     match subcommand {
-        "collision-guard" | "command-gate" => PRE_TOOL_USE,
+        "collision-guard" | "command-gate" | "spend-gate" => PRE_TOOL_USE,
         "session-brief" => SESSION_START,
         "deliver" | "stop-or-notify" => "Stop",
         _ => "",
@@ -1627,13 +1627,14 @@ pub const BYPASS_PERMISSIONS: &str = "bypassPermissions";
 /// that passed.
 ///
 /// One exception, and it is deliberate: the host-load refusal
-/// (`load_gate`) and `shared_checkout_guard` in `Enforce` mode are **not**
-/// passed through here. The refusals above are permission questions, which
-/// bypass mode exists to stop asking. A load refusal protects the machine from
-/// every session at once, and `shared_checkout_guard = enforce` protects
-/// concurrent agents in a shared checkout from overwriting one another's
-/// active (< 5 min) edits, not a permission the person waived. A person turns
-/// either down in Settings / `tools.json`.
+/// (`load_gate`), `shared_checkout_guard` in `Enforce` mode, and the armed
+/// spend circuit breaker (`run_spend_gate`) are **not** passed through here.
+/// The refusals above are permission questions, which bypass mode exists to
+/// stop asking. A load refusal protects the machine from every session at once,
+/// `shared_checkout_guard = enforce` protects concurrent agents in a shared
+/// checkout from overwriting one another's active (< 5 min) edits, and
+/// `run_spend_gate` enforces the user's hard USD spend cap — none of these is
+/// a permission the person waived. A person turns them down in Settings / `tools.json`.
 ///
 /// The host is documented to enforce a hook `deny` in this mode: "A hook deny
 /// applies even in `bypassPermissions` mode."
@@ -5631,9 +5632,10 @@ fn report_agent_touched_file(_input: &HookInput) {}
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
 /// Every subcommand `gitpulse-hook` answers to.
-pub const SUBCOMMANDS: [&str; 10] = [
+pub const SUBCOMMANDS: [&str; 11] = [
     "collision-guard",
     "command-gate",
+    "spend-gate",
     "session-brief",
     "notify",
     "deliver",
@@ -5648,7 +5650,7 @@ pub const SUBCOMMANDS: [&str; 10] = [
 
 /// The subcommands GitPulse puts on the sessions it launches, beside any the
 /// plugin runs (`workbench::claude_hook`). Two copies may judge one call.
-pub const INJECTED_SUBCOMMANDS: [&str; 2] = ["collision-guard", "command-gate"];
+pub const INJECTED_SUBCOMMANDS: [&str; 3] = ["collision-guard", "command-gate", "spend-gate"];
 
 /// The arguments that ask this binary who it is instead of running a hook.
 pub const IDENTITY_FLAGS: [&str; 2] = ["--version", "-V"];
@@ -5665,6 +5667,7 @@ fn summary(name: &str) -> &'static str {
     match name {
         "collision-guard" => "PreToolUse: warn or block an edit another worktree or session holds",
         "command-gate" => "PreToolUse: judge a shell command against the command policy",
+        "spend-gate" => "PreToolUse: fail-closed local USD spend circuit breaker across all tools",
         "session-brief" => "SessionStart: brief the agent on live worktrees, sessions and tasks",
         "notify" => {
             "Notification: forward an agent notification to the app (takes the matcher name)"
@@ -5744,6 +5747,62 @@ pub const BINARY_MODES: [&str; 1] = ["lease"];
 /// An unknown subcommand is an `Err` for the binary to report on stderr; it is
 /// deliberately not a silent no-op, because a plugin whose hook name has
 /// drifted would otherwise look like a check that ran.
+/// Fail-closed PreToolUse spend circuit breaker gate.
+///
+/// Deliberately bypasses [`under_bypass`]: `bypassPermissions` mode waives
+/// permission prompts, never the user's armed daily or per-session USD cap.
+pub fn run_spend_gate(input: &HookInput) -> HookOutput {
+    let cwd = input.cwd.clone();
+    let file_path = input.file_path.clone();
+    let session_id = input.session_id.clone();
+    let transcript_path = input.transcript_path.clone();
+    let decision = within_budget(BUDGET, move || {
+        crate::insights::spend::hook_refusal_for_hook(
+            &cwd,
+            &file_path,
+            &session_id,
+            &transcript_path,
+        )
+    });
+    match decision {
+        Some(Some(reason)) => HookOutput {
+            hook_specific_output: Some(HookSpecificOutput {
+                hook_event_name: PRE_TOOL_USE.to_string(),
+                permission_decision: Some(PermissionDecision::Deny),
+                permission_decision_reason: Some(reason.clone()),
+                additional_context: None,
+            }),
+            system_message: Some(reason),
+        },
+        Some(None) => HookOutput::silent(),
+        None => {
+            // Timed out before reading the ledger: fail closed if the breaker is armed.
+            let breakers = crate::insights::spend::load_breaker_config_in_dir(
+                crate::insights::spend::effective_config_dir().as_deref(),
+            );
+            if breakers.enabled {
+                let reason = format!(
+                    "spend_breaker_tripped: Spend gate timed out after {}ms before reading {}. Repair or remove {}, or disable the solo spend circuit breaker in Settings to resume.",
+                    BUDGET.as_millis(),
+                    crate::insights::spend::SPEND_LEDGER_FILE,
+                    crate::insights::spend::SPEND_LEDGER_FILE,
+                );
+                HookOutput {
+                    hook_specific_output: Some(HookSpecificOutput {
+                        hook_event_name: PRE_TOOL_USE.to_string(),
+                        permission_decision: Some(PermissionDecision::Deny),
+                        permission_decision_reason: Some(reason.clone()),
+                        additional_context: None,
+                    }),
+                    system_message: Some(reason),
+                }
+            } else {
+                HookOutput::silent()
+            }
+        }
+    }
+}
+
 pub fn dispatch(
     subcommand: &str,
     argument: Option<&str>,
@@ -5752,6 +5811,7 @@ pub fn dispatch(
     match subcommand {
         "collision-guard" => Ok(run_collision_guard(input)),
         "command-gate" => Ok(run_command_gate(input)),
+        "spend-gate" => Ok(run_spend_gate(input)),
         "session-brief" => Ok(run_session_brief(input)),
         "notify" => run_notify(argument, input, notify_send, notify_outcome::TRANSPORT_AVAILABLE),
         "deliver" => deliver::run(input),
@@ -16758,5 +16818,104 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod spend_gate_tests {
+    use super::*;
+
+    #[test]
+    fn spend_gate_denies_all_tools_even_under_bypass_permissions_and_resumes_when_disabled() {
+        let serial = crate::test_support::env::env_serial();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("waylode-config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let tool_cfg = cfg_dir.join("tools.json");
+
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tool_cfg);
+
+        crate::insights::spend::save_breaker_config_in_dir(
+            &cfg_dir,
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(5.0),
+                session_cap_usd: Some(2.0),
+            },
+        )
+        .unwrap();
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        let ts_utc = crate::ledger::ids::iso8601_utc(now_ms);
+        crate::insights::spend::record_live_spend_in_dir(
+            &cfg_dir,
+            &crate::insights::spend::LiveSpendEvent {
+                event_key: "evt-bypass-1".to_string(),
+                ts_utc,
+                repo_path: tmp.path().to_string_lossy().into_owned(),
+                session_id: "sess-bypass-1".to_string(),
+                agent_kind: "claude".to_string(),
+                model: "claude-sonnet-4-6".to_string(),
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_tokens: 0,
+                cache_creation_tokens: 0,
+                cost_nano_usd: 6_000_000_000, // $6.00 > $5.00 daily cap
+                source: "test-live".to_string(),
+            },
+        )
+        .unwrap();
+
+        for tool_name in ["Read", "Write", "Edit", "Bash", "mcp__github__list_issues"] {
+            let input = HookInput {
+                host: HostKind::Claude,
+                hook_event_name: PRE_TOOL_USE.to_string(),
+                session_id: "sess-bypass-1".to_string(),
+                cwd: tmp.path().to_string_lossy().into_owned(),
+                tool_name: tool_name.to_string(),
+                permission_mode: BYPASS_PERMISSIONS.to_string(),
+                ..Default::default()
+            };
+            let out = dispatch("spend-gate", None, &input).expect("dispatch spend-gate");
+            let specific = out
+                .hook_specific_output
+                .unwrap_or_else(|| panic!("expected deny output for tool {tool_name}"));
+            assert_eq!(
+                specific.permission_decision,
+                Some(PermissionDecision::Deny),
+                "tool {tool_name} must be denied even under bypassPermissions"
+            );
+            let reason = specific.permission_decision_reason.unwrap_or_default();
+            assert!(
+                reason.contains("Daily AI spend cap reached"),
+                "unexpected reason for {tool_name}: {reason}"
+            );
+        }
+
+        // Disabling the breaker in Settings takes effect immediately without restart.
+        crate::insights::spend::save_breaker_config_in_dir(
+            &cfg_dir,
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: false,
+                daily_cap_usd: Some(5.0),
+                session_cap_usd: Some(2.0),
+            },
+        )
+        .unwrap();
+
+        let input = HookInput {
+            host: HostKind::Claude,
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            session_id: "sess-bypass-1".to_string(),
+            cwd: tmp.path().to_string_lossy().into_owned(),
+            tool_name: "Read".to_string(),
+            permission_mode: BYPASS_PERMISSIONS.to_string(),
+            ..Default::default()
+        };
+        let out = dispatch("spend-gate", None, &input).expect("dispatch spend-gate");
+        assert!(out.is_silent(), "disabled breaker must allow immediately");
     }
 }

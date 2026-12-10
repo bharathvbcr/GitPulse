@@ -321,6 +321,8 @@ pub(super) fn spawn<R: tauri::Runtime>(
     if source.state != "prepared" || source.revision != launch.expected_revision {
         return Err(WorkbenchError::new("launch_consumed", "This attempt was already claimed or ended. Inspect its run state; starting again requires a new attempt."));
     }
+    crate::insights::spend::check_launch_gate(&source.cwd, None)
+        .map_err(|reason| WorkbenchError::new("spend_breaker_tripped", reason))?;
     let program = terminal_command::program(&source.provider)?;
     // Read once, so the flags the build is checked for are the flags it gets.
     let defaults = crate::tool_config::agent_defaults();

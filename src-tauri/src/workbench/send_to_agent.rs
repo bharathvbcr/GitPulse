@@ -633,6 +633,20 @@ pub(super) fn send_with_homes(
             ),
         ));
     }
+    let gate_cwd = match &route {
+        Route::Resume { found } => found["cwd"]
+            .as_str()
+            .or(request.repo_path.as_deref())
+            .unwrap_or(""),
+        _ => request.repo_path.as_deref().unwrap_or(""),
+    };
+    let gate_session = match &route {
+        Route::Mailbox { session, .. } => Some(session.as_str()),
+        Route::Resume { found } => found["session_id"].as_str(),
+        _ => None,
+    };
+    crate::insights::spend::check_launch_gate(gate_cwd, gate_session)
+        .map_err(|reason| WorkbenchError::new("spend_breaker_tripped", reason))?;
     match route {
         Route::Unavailable { reason } => Err(WorkbenchError::new("unavailable", reason)),
         Route::Mailbox { session, .. } => {
