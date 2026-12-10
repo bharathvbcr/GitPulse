@@ -3438,6 +3438,20 @@ impl ProfileConnection {
         Ok((sidecar.binary.clone(), sidecar.hello.clone()))
     }
 
+    /// Whether the currently live sidecar advertised `canonical_errors: true`
+    /// at handshake. Never spawns a new sidecar; returns `false` if none is
+    /// live or the slot is busy.
+    pub(crate) fn canonical_errors(&self) -> bool {
+        let Some(guard) = acquire_slot_for(&self.slot, Instant::now() + Duration::from_millis(50))
+        else {
+            return false;
+        };
+        guard
+            .sidecar
+            .as_ref()
+            .is_some_and(|sidecar| sidecar.hello.uses_canonical_errors())
+    }
+
     /// Drops the live child (6 s grace) so the next call can spawn with a new
     /// model selection. Distinct from [`Self::shutdown`]: the connection stays
     /// reusable and does not refuse later work.

@@ -691,6 +691,10 @@
           "type": "boolean",
           "required": true
         },
+        "canonical_errors": {
+          "type": "boolean",
+          "required": true
+        },
         "hard_rules": {
           "type": "boolean",
           "required": true
