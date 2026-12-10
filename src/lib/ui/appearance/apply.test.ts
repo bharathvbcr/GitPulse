@@ -98,15 +98,20 @@ describe("planAppearance: float blur", () => {
 
 describe("planAppearance: material intensity", () => {
   it("never draws thinner than the measured floor, and says so", () => {
-    const plan = planAppearance(prefs({ materialIntensity: both(0) }), macLight);
-    expect(Number(plan.vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.light, 5);
+    const black = exportTheme({ name: "Black", appearance: "dark", colors: { base: "#000000", accent: "#d4d4d8" } });
+    if (!black.ok) throw new Error("fixture invalid");
+    const plan = planAppearance(prefs({ customTheme: black.theme, materialIntensity: both(0) }), mac);
+    expect(plan.materialFloor).toBeGreaterThan(0);
+    expect(Number(plan.vars["--gp-material"])).toBeCloseTo(plan.materialFloor, 5);
     expect(plan.notes.map((note) => note.id)).toContain("material-floor");
   });
 
-  it("lets the dark theme sit at the shipped alphas with no note", () => {
-    const plan = planAppearance(prefs({ materialIntensity: both(0) }), mac);
-    expect(plan.vars["--gp-material"]).toBeUndefined();
-    expect(plan.notes).toEqual([]);
+  it("lets both shipped themes sit at the shipped alphas with no note", () => {
+    for (const ctx of [mac, macLight]) {
+      const plan = planAppearance(prefs({ materialIntensity: both(0) }), ctx);
+      expect(plan.vars["--gp-material"]).toBeUndefined();
+      expect(plan.notes).toEqual([]);
+    }
   });
 
   it("passes a higher intensity through unchanged", () => {
@@ -118,7 +123,7 @@ describe("planAppearance: material intensity", () => {
 describe("material intensity is stored per appearance", () => {
   it("lets light sit at its floor while dark keeps its own value", () => {
     const stored = prefs({ materialIntensity: { light: 0, dark: 0.6 } });
-    expect(Number(planAppearance(stored, macLight).vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.light, 5);
+    expect(planAppearance(stored, macLight).vars["--gp-material"]).toBeUndefined();
     expect(planAppearance(stored, mac).vars["--gp-material"]).toBe("0.6");
   });
 
@@ -411,11 +416,11 @@ describe("installAppearance", () => {
     const platform = writable({ native_material: true });
     const stop = installAppearance({ prefs: store, theme, platform, target: root });
     expect(root.attributes.get("data-density")).toBe("comfortable");
-    store.set(prefs({ materialIntensity: both(0) }));
+    store.set(prefs({ materialIntensity: { light: 0.4, dark: 0 } }));
     expect(root.values.has("--gp-material")).toBe(false);
     theme.set("light");
-    expect(Number(root.values.get("--gp-material"))).toBeCloseTo(MATERIAL_FLOOR.light, 5);
-    expect(get(appearanceNotes).map((note) => note.id)).toContain("material-floor");
+    expect(root.values.get("--gp-material")).toBe("0.4");
+    expect(get(appearanceNotes)).toEqual([]);
     store.set(prefs({ reduceTransparency: true }));
     // The reader's choice reaches the bridge, which owns the attribute on the real document.
     const probe = new FakeRoot();

@@ -151,7 +151,7 @@ export const SHIPPED_LADDER = {
     surfaceHover: [236, 238, 248],
     border: [96, 104, 136],
     text: [34, 40, 62],
-    textMuted: [99, 108, 134],
+    textMuted: [85, 93, 118],
   },
 } as const satisfies Record<Appearance, Record<string, Rgb>>;
 
@@ -381,11 +381,13 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
 
   // Ink.
   const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
-  const faintDirection = appearance === "dark" ? -1 : 1;
-  const faintPlaced: Oklch = {
-    ...mutedPlaced,
-    l: Math.min(1, Math.max(0, mutedPlaced.l + faintDirection * FAINT_LIGHTNESS_STEP * scale)),
-  };
+  const faintPlaced: Oklch =
+    appearance === "dark"
+      ? {
+          ...mutedPlaced,
+          l: Math.min(1, Math.max(0, mutedPlaced.l - FAINT_LIGHTNESS_STEP * scale)),
+        }
+      : mutedPlaced;
   guard("--c-text", overrides.text ?? oklchToRgb(placeAt(anchor, offsets.text, scale)), surfaces, TEXT_MIN);
   guard("--c-text-muted", overrides.textMuted ?? oklchToRgb(mutedPlaced), surfaces, TEXT_MIN);
   guard("--c-text-faint", oklchToRgb(faintPlaced), surfaces, TEXT_MIN);

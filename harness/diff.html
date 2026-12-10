@@ -428,7 +428,7 @@ const lineBoxes=()=>[...preview.querySelectorAll('button[aria-label="Select line
  const spanOf=(word)=>[...preview.querySelectorAll(".gp-diff-text span")].find(el=>el.textContent===word);
  await open({text:twoHunks(),truncated:false});
  check("the header's language icon is the one file's own language, named for a screen reader",()=>/typescript/i.test(headerLogo()?.getAttribute("aria-label")??""));
- const stacked=section("src/lib.rs","let old = 1;","pub fn main() {}")+section("data.json",'{"a": 1}','{"b": 2}');
+ const stacked=section("src/lib.rs","pub fn old() {}","pub fn main() {}")+section("data.json",'{"a": 1}','{"b": 2}');
  await openAs("data.json",stacked);
  check("a two-file diff is titled by its count, not by the file the reader last clicked",()=>titleButton().textContent.trim()==="2 files");
  check("and wears no single-language icon, because no one language describes it",()=>headerLogo()===null);

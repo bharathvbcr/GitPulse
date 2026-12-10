@@ -1,10 +1,11 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
+import { TAB_COLORS, TAB_COLOR_INK, TAB_COLOR_ON_INK } from "../repos/tabColors";
 import { ACCENTS } from "./accents";
 import { TEXT_MIN } from "./color/guard";
 import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -74,6 +75,51 @@ describe("light-theme contrast contract", () => {
     };
     walk(new URL("../../", import.meta.url));
     expect(offenders).toEqual([]);
+  });
+
+  it("forbids scoped CSS opacity dimming on non-disabled text spans", () => {
+    // Dimming text via CSS `opacity` multiplies against the background and drops
+    // contrast below 4.5:1 (and degrades Windows Forced Colors mode). Use opaque
+    // `rgb(var(--c-text-faint))` instead.
+    const offenders: string[] = [];
+    const walk = (dir: URL) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const child = new URL(entry.name + (entry.isDirectory() ? "/" : ""), dir);
+        if (entry.isDirectory()) walk(child);
+        else if (/\.svelte$/.test(entry.name)) {
+          const text = readFileSync(child, "utf8");
+          for (const styleMatch of text.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style>/g)) {
+            const stripped = styleMatch[1]
+              .replace(/\/\*[\s\S]*?\*\//g, "")
+              .replace(/@keyframes\s+[^{]+\{(?:[^{}]|\{[^{}]*\})*\}/g, "");
+            for (const ruleMatch of stripped.matchAll(/([^{};@]+)\{([^{}]*)\}/g)) {
+              const selector = ruleMatch[1].trim();
+              const body = ruleMatch[2];
+              if (!/\bopacity\s*:\s*(?:0?\.\d+|0)\b/.test(body)) continue;
+              if (/:disabled|\.disabled|\[disabled\]|\[aria-disabled/.test(selector)) continue;
+              if (/(?:^|[\s>+~])span(?=$|[\s.:#[>+~,])|\.(?:chip-count|inspector-key)\b/.test(selector)) {
+                offenders.push(`${entry.name}: ${selector}`);
+              }
+            }
+          }
+        }
+      }
+    };
+    walk(new URL("../../", import.meta.url));
+    expect(offenders).toEqual([]);
+  });
+
+  it("pairs every TAB_COLOR_INK swatch with an accessible TAB_COLOR_ON_INK foreground", () => {
+    for (const color of TAB_COLORS) {
+      const bg = parseHex(TAB_COLOR_INK[color]);
+      const fg = parseHex(TAB_COLOR_ON_INK[color]);
+      expect(bg, `TAB_COLOR_INK.${color}`).not.toBeNull();
+      expect(fg, `TAB_COLOR_ON_INK.${color}`).not.toBeNull();
+      expect(
+        contrastRatio(fg!, bg!),
+        `${color}: ${TAB_COLOR_ON_INK[color]} on ${TAB_COLOR_INK[color]}`,
+      ).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
   });
 });
 
@@ -159,6 +205,27 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
     });
 
+    it("keeps muted text readable on 10% and 12% accent tints over every surface", () => {
+      const accent = triplet(theme, "c-accent");
+      const muted = triplet(theme, "c-text-muted");
+      const faint = triplet(theme, "c-text-faint");
+      for (const surface of surfaces) {
+        for (const alpha of [0.1, 0.12]) {
+          const tinted = over(accent, surface, alpha);
+          expect(
+            contrastRatio(muted, tinted),
+            `${theme} muted on accent/${alpha * 100}`,
+          ).toBeGreaterThanOrEqual(TEXT_MIN);
+          if (theme === "light") {
+            expect(
+              contrastRatio(faint, tinted),
+              `light faint on accent/${alpha * 100}`,
+            ).toBeGreaterThanOrEqual(TEXT_MIN);
+          }
+        }
+      }
+    });
+
     describe("syntax roles", () => {
       // The code background (viewer pane, panels it can sit in) plus the paints
       // that land under code: the added and removed row tints the diff viewer
@@ -171,6 +238,27 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
           over(triplet(theme, "c-accent"), surface, 0.15),
         ]),
       ];
+
+      it("keeps primary text readable on stacked word-diff highlights (15% row + 25% word)", () => {
+        const primary = triplet(theme, "c-text");
+        for (const role of ["ok", "danger"] as const) {
+          const tint = triplet(theme, `c-${role}`);
+          for (const surface of surfaces) {
+            const rowBg = over(tint, surface, 0.15);
+            const wordBg = over(tint, rowBg, 0.25);
+            expect(
+              contrastRatio(primary, wordBg),
+              `${theme} c-text on stacked ${role} word diff`,
+            ).toBeGreaterThanOrEqual(TEXT_MIN);
+          }
+        }
+        const diffViewer = readFileSync(new URL("../components/DiffViewer.svelte", import.meta.url), "utf8");
+        expect(diffViewer).not.toContain("bg-ok/35");
+        expect(diffViewer).not.toContain("bg-danger/35");
+        expect(diffViewer).toContain("bg-ok/25");
+        expect(diffViewer).toContain("bg-danger/25");
+        expect(diffViewer).toContain("text-textPrimary");
+      });
 
       function syntaxColour(name: string): Rgb {
         const match = blocks[theme].match(

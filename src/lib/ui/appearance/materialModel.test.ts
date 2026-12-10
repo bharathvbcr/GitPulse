@@ -7,6 +7,7 @@ import {
   materialIntensityFloor,
   measureFloor,
   over,
+  shippedPalette,
   thicken,
   worstContrast,
 } from "./materialModel";
@@ -74,22 +75,24 @@ describe("the measured floor", () => {
     expect(measureFloor("dark").floor).toBe(0);
   });
 
-  it("finds the light theme under AA at the shipped alphas over a black desktop", () => {
-    // Design language §14: "light theme over a dark desktop is unmeasured".
-    // Measured here: muted text reaches 4.17:1 on a field over black.
+  it("holds the light theme at the shipped alphas over both desktops with darkened muted text", () => {
+    // Darkening light --c-text-muted to 85 93 118 raises contrast on a field
+    // over a black desktop from 4.17:1 to 5.21:1, clearing WCAG AA at t = 0.
     const shipped = measureFloor("light").atShipped.textMuted;
-    expect(shipped.ratio).toBeLessThan(TEXT_MIN);
-    expect(shipped.ratio).toBeCloseTo(4.17, 1);
+    expect(shipped.ratio).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(shipped.ratio).toBeCloseTo(5.21, 1);
     expect(shipped.ground.desktop).toBe("black");
+    expect(measureFloor("light").floor).toBe(0);
   });
 
-  it("clamps the light theme to the intensity at which every ground passes", () => {
-    const light = measureFloor("light");
+  it("clamps a pale light palette to the intensity at which every ground passes", () => {
+    const pale = { ...shippedPalette("light"), textMuted: [99, 108, 134] as const };
+    const light = measureFloor("light", pale);
     expect(light.floor).toBeCloseTo(0.3, 5);
     expect(light.atFloor.text.ratio).toBeGreaterThanOrEqual(TEXT_MIN);
     expect(light.atFloor.textMuted.ratio).toBeGreaterThanOrEqual(TEXT_MIN);
     // One step lower fails: the floor is the least intensity that passes, not a round number.
-    const below = worstContrast("light", light.floor - 0.05, inks("light").textMuted);
+    const below = worstContrast("light", light.floor - 0.05, pale.textMuted, pale);
     expect(below.ratio).toBeLessThan(TEXT_MIN);
   });
 

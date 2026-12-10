@@ -3260,10 +3260,16 @@
        cannot be present on some rows and missing on others. -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
     >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
-        class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
+        class="{span.match && activeMatch?.lineIndex === index
+          ? ''
+          : span.changed
+            ? 'text-textPrimary'
+            : syntaxActive
+              ? tokenClass(span.token)
+              : ''} {span.changed
           ? line.type === 'del'
-            ? 'rounded-sm bg-danger/35 font-semibold'
-            : 'rounded-sm bg-ok/35 font-semibold'
+            ? 'rounded-sm bg-danger/25 ring-1 ring-danger/40 font-semibold'
+            : 'rounded-sm bg-ok/25 ring-1 ring-ok/40 font-semibold'
           : ''} {span.match
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
