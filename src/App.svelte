@@ -1945,7 +1945,12 @@
 
   $effect(() => {
     const path = $currentRepoPath;
-    if (trustRequired) return;
+    if (trustRequired) {
+      untrack(() => {
+        void invoke("cmd_wayloded_supervise", { repoPath: null }).catch(() => {});
+      });
+      return;
+    }
     let disposeTimer: (() => void) | null = null;
     untrack(() => {
       harnessStore.activateRepository(path);
@@ -1958,6 +1963,7 @@
           void harnessStore.catchUp(path);
         }, CATCH_UP_INTERVAL_MS);
       }
+      void invoke("cmd_wayloded_supervise", { repoPath: path ?? null }).catch(() => {});
     });
     return () => {
       disposeTimer?.();

@@ -460,8 +460,13 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 568 with #1161's competitor worktree hook importer and inline editor
     // commands: cmd_detect_competitor_hooks, cmd_import_competitor_hooks, and
     // cmd_save_worktree_hooks.
+    // 570 with #1197's desktop wayloded supervisor commands (cmd_wayloded_supervise,
+    // cmd_wayloded_status).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(568);
+    expect(found.size).toBe(570);
+    for (const waylodedCmd of ["cmd_wayloded_supervise", "cmd_wayloded_status"]) {
+      expect(found.has(waylodedCmd)).toBe(true);
+    }
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     for (const hookCmd of [
       "cmd_detect_competitor_hooks",

@@ -121,6 +121,8 @@
     "allow-cmd-create-branch",
     "allow-cmd-create-tag",
     "allow-cmd-daemon-status",
+    "allow-cmd-wayloded-status",
+    "allow-cmd-wayloded-supervise",
     "allow-cmd-deadbranch-clean",
     "allow-cmd-deadbranch-list-backups",
     "allow-cmd-deadbranch-restore",

@@ -275,4 +275,12 @@ describe("PolicyActivity journal", () => {
     expect(source).toContain('refreshingActivity ? "Refreshing…" : "Refresh"');
     expect(source).toContain('data-testid="policy-activity-refresh-error"');
   });
+
+  it("renders wayloded supervision status and manual Refresh button when open", () => {
+    const { body } = render(PolicyActivity, { props: { open: true } });
+    expect(body).toContain('data-testid="wayloded-supervision-status"');
+    expect(body).toContain('data-testid="policy-activity-refresh"');
+    expect(body).toContain("Refresh");
+    expect(source).toContain('invoke<WaylodedStatus>("cmd_wayloded_status"');
+  });
 });

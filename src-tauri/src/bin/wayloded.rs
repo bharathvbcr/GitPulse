@@ -690,6 +690,31 @@ fn main() {
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {
+            // When supervised by Waylode Desktop, the parent holds our stdin
+            // pipe open for its lifetime. Watching stdin for EOF guarantees
+            // this child exits cleanly even if the desktop process crashes
+            // without running its shutdown hook (e.g. SIGKILL).
+            if std::env::var_os("WAYLODE_EXIT_ON_STDIN_EOF").is_some_and(|v| v == "1") {
+                let _ = std::thread::Builder::new()
+                    .name("wayloded-stdin-watch".into())
+                    .spawn(|| {
+                        use std::io::Read as _;
+                        let mut stdin = std::io::stdin();
+                        let mut buf = [0u8; 64];
+                        loop {
+                            match stdin.read(&mut buf) {
+                                Ok(0) | Err(_) => {
+                                    log::info!(
+                                        target: "wayloded",
+                                        "supervisor stdin closed; stopping cleanly"
+                                    );
+                                    waylode_lib::procguard::exit(0);
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                    });
+            }
             // One daemon per profile. Held for the process's life; the kernel
             // drops it when we end, however we end. Refused loudly: two
             // writers on one ledger duplicate transcript rows, and an old

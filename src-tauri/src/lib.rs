@@ -1446,6 +1446,8 @@ pub fn run() {
             cmd_config_import,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
+            desktop::wayloded::cmd_wayloded_supervise,
+            desktop::wayloded::cmd_wayloded_status,
             // Multi-forge account & keychain management
             cmd_forge_accounts_list,
             cmd_forge_account_save,

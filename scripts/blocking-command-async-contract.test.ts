@@ -18,6 +18,8 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const OFF_THE_GUI_THREAD: { file: string; command: string }[] = [
   { file: "src-tauri/src/logging.rs", command: "cmd_diagnostic_log_tail" },
   { file: "src-tauri/src/daemon_lock.rs", command: "cmd_daemon_status" },
+  { file: "src-tauri/src/desktop/wayloded.rs", command: "cmd_wayloded_supervise" },
+  { file: "src-tauri/src/desktop/wayloded.rs", command: "cmd_wayloded_status" },
 ];
 
 function attributeOf(source: string, command: string): string {
