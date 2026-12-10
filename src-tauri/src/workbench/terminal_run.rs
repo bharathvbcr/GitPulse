@@ -528,6 +528,9 @@ impl<R: tauri::Runtime> RunObserver<R> {
                     announce(&self.app, result);
                 }
                 receipts::retire(&self.host, &self.run_id);
+                if observed.exit.is_some() {
+                    super::review::maybe_enqueue_for_ended_run(&self.host, &self.run_id);
+                }
                 Ok(())
             }
             Err(error) => {

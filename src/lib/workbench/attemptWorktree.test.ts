@@ -329,7 +329,7 @@ describe("merge and discard", () => {
 
 const BASE = "a".repeat(40);
 const HEAD = "b".repeat(40);
-const reviewRecord = (over: Record<string, unknown> = {}) => ({ run_id: "wt0attempt", branch: "gitpulse/fix-e42-wt0attem", base_oid: BASE, head_oid: HEAD, files_changed: 2, ended: true, review: { status: "unreviewed" }, gate_on: true, gate_error: null, ...over });
+const reviewRecord = (over: Record<string, unknown> = {}) => ({ run_id: "wt0attempt", branch: "gitpulse/fix-e42-wt0attem", base_oid: BASE, head_oid: HEAD, files_changed: 2, ended: true, review: { status: "unreviewed" }, gate_on: true, gate_error: null, pre_review_on: false, pre_review: null, ...over });
 const freshness = (over: Record<string, unknown> = {}) => ({ commit_sha: BASE, landed_on_base: true, on_base: true, base_oid: HEAD, merge_base: BASE, ahead: 0, behind: 2, base_relation_reason: "", ...over });
 /** The host as an attempt that committed two files shows it: its review record, and base reachable from head unless `over` says otherwise. */
 function committedAttempt(over: { review?: Record<string, unknown>; freshness?: unknown } = {}) {

@@ -597,6 +597,47 @@ pub async fn cmd_review_gate_save(repo_path: String, enabled: bool) -> Result<()
     .await
 }
 
+/// Turns automatic background pre-review on or off for ended attempts in `repo_path`'s repository.
+#[tauri::command(async)]
+pub async fn cmd_pre_review_gate_save(repo_path: String, enabled: bool) -> Result<(), IpcError> {
+    off_thread(move || {
+        let dir = crate::harness::review::common_dir(std::path::Path::new(&repo_path))?;
+        crate::tool_config::set_pre_review_gate(Some(&dir), Some(enabled))
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Re-queues an automated background pre-review for an ended attempt's current commit range.
+#[tauri::command(async)]
+pub async fn cmd_attempt_pre_review_retry(
+    run_id: String,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::review::AttemptReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || crate::workbench::review::retry_pre_review(&workbench, &run_id)).await
+}
+
+/// Acknowledges or unacknowledges one (or all) findings on an attempt's completed pre-review.
+#[tauri::command(async)]
+pub async fn cmd_attempt_pre_review_acknowledge(
+    run_id: String,
+    finding_id: Option<String>,
+    acknowledged: bool,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::workbench::review::AttemptReview, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::workbench::review::acknowledge_pre_review(
+            &workbench,
+            &run_id,
+            finding_id.as_deref(),
+            acknowledged,
+        )
+    })
+    .await
+}
+
 /// The features turned off in Settings → Features (`tools.json` `features`).
 #[tauri::command(async)]
 pub async fn cmd_features() -> Result<crate::tool_config::FeaturesView, IpcError> {

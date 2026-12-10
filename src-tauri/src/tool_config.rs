@@ -1432,6 +1432,12 @@ pub struct ReviewGateSettings {
     pub default_on: bool,
     #[serde(default)]
     pub repositories: std::collections::BTreeMap<String, bool>,
+    /// Whether ended agent attempts automatically trigger a background pre-review
+    /// by default, and per-repository overrides keyed by common Git dir.
+    #[serde(default)]
+    pub pre_review_default_on: bool,
+    #[serde(default)]
+    pub pre_review_repositories: std::collections::BTreeMap<String, bool>,
     /// Set when the stored block could not be read. The block is kept as it
     /// was (`raw`) and written back unchanged, so saving an unrelated setting
     /// cannot replace a setting nobody could read with "off".
@@ -4022,6 +4028,46 @@ pub fn set_review_gate(common_dir: Option<&str>, enabled: Option<bool>) -> Resul
     })
 }
 
+/// Whether automatic background pre-review on ended agent attempts is enabled
+/// for the repository whose canonical common Git directory is `common_dir`.
+pub fn pre_review_enabled(common_dir: &str) -> Result<bool, String> {
+    let settings = load()?.review_gate;
+    if settings.unreadable {
+        return Err("the review_gate block in tools.json could not be read".into());
+    }
+    Ok(settings
+        .pre_review_repositories
+        .get(common_dir)
+        .copied()
+        .unwrap_or(settings.pre_review_default_on))
+}
+
+/// Sets the host-wide default (`common_dir: None`) or one repository's override
+/// for automatic background pre-review on ended agent attempts.
+pub fn set_pre_review_gate(common_dir: Option<&str>, enabled: Option<bool>) -> Result<(), String> {
+    update(|cfg| {
+        if cfg.review_gate.unreadable {
+            return Err(
+                "the review_gate block in tools.json could not be read; fix or remove it first"
+                    .into(),
+            );
+        }
+        match (common_dir, enabled) {
+            (None, Some(on)) => cfg.review_gate.pre_review_default_on = on,
+            (None, None) => cfg.review_gate.pre_review_default_on = false,
+            (Some(dir), Some(on)) => {
+                cfg.review_gate
+                    .pre_review_repositories
+                    .insert(dir.to_string(), on);
+            }
+            (Some(dir), None) => {
+                cfg.review_gate.pre_review_repositories.remove(dir);
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The features block as the pane shows it. A config that cannot be loaded at
 /// all, like an unreadable block, is reported as `unreadable` with the reason,
 /// and nothing is claimed disabled.
@@ -4846,6 +4892,15 @@ mod tests {
                 review_gate_enabled("/repo/.git").unwrap(),
                 "cleared to the default"
             );
+            assert!(
+                !pre_review_enabled("/repo/.git").unwrap(),
+                "pre-review off by default"
+            );
+            set_pre_review_gate(Some("/repo/.git"), Some(true)).unwrap();
+            assert!(pre_review_enabled("/repo/.git").unwrap());
+            assert!(!pre_review_enabled("/other/.git").unwrap());
+            set_pre_review_gate(Some("/repo/.git"), None).unwrap();
+            assert!(!pre_review_enabled("/repo/.git").unwrap());
         });
     }
 
