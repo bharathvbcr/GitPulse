@@ -163,6 +163,7 @@ describe("the store", () => {
     ["cmd_ai_suggest_branch_name", (s: ReturnType<typeof createHarnessStore>) => s.suggestBranchName("/repo")],
     ["cmd_ai_fix_health", (s: ReturnType<typeof createHarnessStore>) => s.fixHealth("/repo", "report")],
     ["cmd_ai_coverage_report", (s: ReturnType<typeof createHarnessStore>) => s.coverageReport("/repo", "report")],
+    ["cmd_ai_pre_review", (s: ReturnType<typeof createHarnessStore>) => s.preReview("/repo", { kind: "working_tree" })],
   ])("%s leaves the route to the backend and sends only the saved loopback fallback", async (cmd, call) => {
     const { invokeFn, calls } = backend(manvi());
     const store = createHarnessStore({ invoke: invokeFn, confirm: async () => false });
