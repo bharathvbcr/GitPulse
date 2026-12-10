@@ -1,7 +1,6 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import {
-    X,
     Eye,
     EyeOff,
     Pencil,
@@ -14,7 +13,7 @@
   import { invoke } from "../../ipc/invoke";
   import { formatError } from "../../ui/formatError";
   import { keyedList } from "../../ui/eachKeys";
-  import { LAYERS } from "../../ui/layers";
+  import Dialog from "../Dialog.svelte";
   import { toastStore } from "../../stores/toastStore";
   import type {
     EnvFileParity,
@@ -104,13 +103,6 @@
   function handleClose() {
     purgeMemoryNow();
     onclose();
-  }
-
-  function handleKeydown(event: KeyboardEvent) {
-    if (open && event.key === "Escape") {
-      event.preventDefault();
-      handleClose();
-    }
   }
 
   async function revealRow(key: string) {
@@ -255,224 +247,209 @@
   } as const;
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+{#snippet drawerTitle()}
+  {#if file}
+    <span class="flex items-center gap-2 flex-wrap">
+      <span class="text-sm font-semibold text-textPrimary font-mono truncate">{file.relative_path}</span>
+      {#if badge}
+        <span
+          class="gp-chip"
+          data-kind="label"
+          data-tone={badge.tone}
+          title={badge.hint}
+        >{badge.label}</span>
+      {/if}
+    </span>
+  {/if}
+{/snippet}
 
-{#if open && file}
-  <div
-    class="fixed inset-0 flex justify-end bg-black/40"
-    style="z-index: {LAYERS.MODAL}"
-    data-testid="env-file-drawer-backdrop"
-    role="presentation"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) handleClose();
-    }}
-  >
-    <div
-      class="flex h-full flex-col bg-background shadow-2xl ring-1 ring-edge"
-      style="width: min(36rem, 100vw)"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="env-drawer-title"
-      data-testid="env-file-drawer"
-    >
-      <header class="flex items-start justify-between gap-3 px-4 py-3.5 bg-surface/60">
-        <div class="min-w-0 space-y-1">
-          <div class="flex items-center gap-2 flex-wrap">
-            <h2 id="env-drawer-title" class="text-sm font-semibold text-textPrimary font-mono truncate">
-              {file.relative_path}
-            </h2>
-            {#if badge}
-              <span
-                class="gp-chip"
-                data-kind="label"
-                data-tone={badge.tone}
-                title={badge.hint}
-              >{badge.label}</span>
-            {/if}
-          </div>
-          <p class="text-meta text-textMuted truncate" title={file.worktree_path}>
-            {file.worktree_name}{file.is_main ? " (main)" : ""} · Values masked by default; closing purges revealed memory.
-          </p>
-        </div>
-        <button
-          type="button"
-          class="gp-icon-btn shrink-0"
-          data-size="sm"
-          aria-label="Close .env drawer"
-          title="Close drawer and clear revealed values"
-          onclick={handleClose}
-        >
-          <X size={14} />
-        </button>
-      </header>
+{#snippet drawerSubtitle()}
+  {#if file}
+    <span class="block text-meta text-textMuted truncate" title={file.worktree_path}>
+      {file.worktree_name}{file.is_main ? " (main)" : ""} · Values masked by default; closing purges revealed memory.
+    </span>
+  {/if}
+{/snippet}
 
-      <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-surface/35">
-        <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter environment keys by parity status">
-          {#each FILTER_CHIPS as chip (chip.id)}
-            <button
-              type="button"
-              class="gp-chip cursor-pointer"
-              data-kind="label"
-              data-tone={filter === chip.id ? "accent" : "neutral"}
-              aria-pressed={filter === chip.id}
-              onclick={() => (filter = chip.id)}
-            >
-              {chip.label} {counts[chip.id]}
-            </button>
-          {/each}
-        </div>
-        {#if !file.is_template && file.missing_keys.length > 0}
+<Dialog
+  open={open && file !== null}
+  size="sheet"
+  edge="right"
+  title={drawerTitle}
+  subtitle={drawerSubtitle}
+  testid="env-file-drawer"
+  scrimDim="soft"
+  cardClass="max-w-xl! bg-background"
+  bodyClass="flex min-h-0 flex-col"
+  onclose={handleClose}
+>
+  {#if file}
+    <div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-surface/35">
+      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter environment keys by parity status">
+        {#each FILTER_CHIPS as chip (chip.id)}
           <button
             type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="env-drawer-add-missing"
-            disabled={syncingMissing}
-            onclick={() => void addMissingKeys()}
+            class="gp-chip cursor-pointer"
+            data-kind="label"
+            data-tone={filter === chip.id ? "accent" : "neutral"}
+            aria-pressed={filter === chip.id}
+            onclick={() => (filter = chip.id)}
           >
-            {#if syncingMissing}
-              <LoaderCircle size={12} class="animate-spin" />
-              Adding…
-            {:else}
-              <Plus size={12} />
-              Add missing keys ({file.missing_keys.length})
-            {/if}
+            {chip.label} {counts[chip.id]}
           </button>
-        {/if}
+        {/each}
       </div>
-
-      {#if drawerError}
-        <div class="mx-4 mt-3 gp-notice" data-tone="danger" role="alert">
-          <TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
-          <span class="text-xs min-w-0 flex-1 select-text">{drawerError}</span>
-        </div>
+      {#if !file.is_template && file.missing_keys.length > 0}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-testid="env-drawer-add-missing"
+          disabled={syncingMissing}
+          onclick={() => void addMissingKeys()}
+        >
+          {#if syncingMissing}
+            <LoaderCircle size={12} class="animate-spin" />
+            Adding…
+          {:else}
+            <Plus size={12} />
+            Add missing keys ({file.missing_keys.length})
+          {/if}
+        </button>
       {/if}
-
-      <div class="flex-1 overflow-y-auto px-4 py-3">
-        {#if visibleRows.length === 0}
-          <div class="py-8 text-center text-xs text-textMuted">
-            <ShieldCheck size={18} class="mx-auto mb-1.5 opacity-60" />
-            <p>No keys match the selected filter.</p>
-          </div>
-        {:else}
-          <ul class="space-y-2">
-            {#each keyedList(visibleRows, (row) => `${row.status}:${row.key}`) as { item: row, key } (key)}
-              {@const isRevealed = row.key in memory.revealed}
-              {@const isEditing = memory.editingKey === row.key}
-              {@const isRevealing = revealingKey === row.key}
-              {@const isSaving = savingKey === row.key}
-              <li class="px-3 py-2.5 space-y-2 rounded-xl border border-edge bg-surface/40" data-env-key={row.key}>
-                <div class="flex items-center justify-between gap-2">
-                  <div class="min-w-0 flex items-center gap-2">
-                    <span class="font-mono text-xs font-medium text-textPrimary truncate" title={row.key}>
-                      {row.key}
-                    </span>
-                    <span
-                      class="gp-chip shrink-0"
-                      data-kind="label"
-                      data-tone={statusTone[row.status]}
-                    >{row.status}</span>
-                    {#if row.line !== null}
-                      <span class="text-micro font-mono text-textMuted">L{row.line}</span>
-                    {/if}
-                  </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    {#if row.status !== "missing"}
-                      <button
-                        type="button"
-                        class="gp-btn"
-                        data-size="sm"
-                        aria-label={isRevealed ? `Hide value for ${row.key}` : `Reveal value for ${row.key}`}
-                        disabled={isRevealing || isSaving}
-                        onclick={() => (isRevealed ? hideRow(row.key) : void revealRow(row.key))}
-                      >
-                        {#if isRevealing}
-                          <LoaderCircle size={12} class="animate-spin" />
-                        {:else if isRevealed}
-                          <EyeOff size={12} />
-                          Hide
-                        {:else}
-                          <Eye size={12} />
-                          Reveal
-                        {/if}
-                      </button>
-                    {/if}
-                    {#if !isEditing}
-                      <button
-                        type="button"
-                        class="gp-btn"
-                        data-size="sm"
-                        aria-label={`Edit ${row.key}`}
-                        disabled={isSaving || isRevealing}
-                        onclick={() => void startEdit(row.key, row.status === "missing")}
-                      >
-                        <Pencil size={12} />
-                        {row.status === "missing" ? "Set" : "Edit"}
-                      </button>
-                    {/if}
-                  </div>
-                </div>
-
-                {#if isEditing}
-                  <div class="flex items-center gap-2">
-                    <input
-                      type="text"
-                      class="flex-1 min-w-0 rounded-lg border border-edge bg-surface px-2.5 py-1.5 font-mono text-xs text-textPrimary focus:outline-none focus:border-accent"
-                      aria-label={`Value for ${row.key}`}
-                      value={memory.drafts[row.key] ?? ""}
-                      oninput={(e) => {
-                        memory = {
-                          ...memory,
-                          drafts: {
-                            ...memory.drafts,
-                            [row.key]: (e.currentTarget as HTMLInputElement).value,
-                          },
-                        };
-                      }}
-                    />
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      data-tone="accent"
-                      disabled={isSaving}
-                      onclick={() => void saveRow(row.key)}
-                    >
-                      {#if isSaving}
-                        <LoaderCircle size={12} class="animate-spin" />
-                      {:else}
-                        <Check size={12} />
-                      {/if}
-                      Save
-                    </button>
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      disabled={isSaving}
-                      onclick={() => cancelEdit(row.key)}
-                    >
-                      Cancel
-                    </button>
-                  </div>
-                {:else}
-                  <div class="font-mono text-xs text-textMuted break-all">
-                    {#if row.status === "missing"}
-                      <span class="italic">Not defined in this file</span>
-                    {:else if isRevealed}
-                      <span class="text-textPrimary select-text" data-testid="env-revealed-value">
-                        {memory.revealed[row.key] === "" ? "(empty)" : memory.revealed[row.key]}
-                      </span>
-                    {:else}
-                      <span aria-label="Masked value">{row.is_empty ? "(empty)" : "••••••••"}</span>
-                    {/if}
-                  </div>
-                {/if}
-              </li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
     </div>
-  </div>
-{/if}
+
+    {#if drawerError}
+      <div class="mx-4 mt-3 gp-notice" data-tone="danger" role="alert">
+        <TriangleAlert size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+        <span class="text-xs min-w-0 flex-1 select-text">{drawerError}</span>
+      </div>
+    {/if}
+
+    <div class="flex-1 overflow-y-auto px-4 py-3">
+      {#if visibleRows.length === 0}
+        <div class="py-8 text-center text-xs text-textMuted">
+          <ShieldCheck size={18} class="mx-auto mb-1.5 opacity-60" />
+          <p>No keys match the selected filter.</p>
+        </div>
+      {:else}
+        <ul class="space-y-2">
+          {#each keyedList(visibleRows, (row) => `${row.status}:${row.key}`) as { item: row, key } (key)}
+            {@const isRevealed = row.key in memory.revealed}
+            {@const isEditing = memory.editingKey === row.key}
+            {@const isRevealing = revealingKey === row.key}
+            {@const isSaving = savingKey === row.key}
+            <li class="px-3 py-2.5 space-y-2 rounded-xl border border-edge bg-surface/40" data-env-key={row.key}>
+              <div class="flex items-center justify-between gap-2">
+                <div class="min-w-0 flex items-center gap-2">
+                  <span class="font-mono text-xs font-medium text-textPrimary truncate" title={row.key}>
+                    {row.key}
+                  </span>
+                  <span
+                    class="gp-chip shrink-0"
+                    data-kind="label"
+                    data-tone={statusTone[row.status]}
+                  >{row.status}</span>
+                  {#if row.line !== null}
+                    <span class="text-micro font-mono text-textMuted">L{row.line}</span>
+                  {/if}
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  {#if row.status !== "missing"}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      aria-label={isRevealed ? `Hide value for ${row.key}` : `Reveal value for ${row.key}`}
+                      disabled={isRevealing || isSaving}
+                      onclick={() => (isRevealed ? hideRow(row.key) : void revealRow(row.key))}
+                    >
+                      {#if isRevealing}
+                        <LoaderCircle size={12} class="animate-spin" />
+                      {:else if isRevealed}
+                        <EyeOff size={12} />
+                        Hide
+                      {:else}
+                        <Eye size={12} />
+                        Reveal
+                      {/if}
+                    </button>
+                  {/if}
+                  {#if !isEditing}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      aria-label={`Edit ${row.key}`}
+                      disabled={isSaving || isRevealing}
+                      onclick={() => void startEdit(row.key, row.status === "missing")}
+                    >
+                      <Pencil size={12} />
+                      {row.status === "missing" ? "Set" : "Edit"}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              {#if isEditing}
+                <div class="flex items-center gap-2">
+                  <input
+                    type="text"
+                    class="flex-1 min-w-0 rounded-lg border border-edge bg-surface px-2.5 py-1.5 font-mono text-xs text-textPrimary focus:outline-none focus:border-accent"
+                    aria-label={`Value for ${row.key}`}
+                    value={memory.drafts[row.key] ?? ""}
+                    oninput={(e) => {
+                      memory = {
+                        ...memory,
+                        drafts: {
+                          ...memory.drafts,
+                          [row.key]: (e.currentTarget as HTMLInputElement).value,
+                        },
+                      };
+                    }}
+                  />
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-tone="accent"
+                    disabled={isSaving}
+                    onclick={() => void saveRow(row.key)}
+                  >
+                    {#if isSaving}
+                      <LoaderCircle size={12} class="animate-spin" />
+                    {:else}
+                      <Check size={12} />
+                    {/if}
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={isSaving}
+                    onclick={() => cancelEdit(row.key)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              {:else}
+                <div class="font-mono text-xs text-textMuted break-all">
+                  {#if row.status === "missing"}
+                    <span class="italic">Not defined in this file</span>
+                  {:else if isRevealed}
+                    <span class="text-textPrimary select-text" data-testid="env-revealed-value">
+                      {memory.revealed[row.key] === "" ? "(empty)" : memory.revealed[row.key]}
+                    </span>
+                  {:else}
+                    <span aria-label="Masked value">{row.is_empty ? "(empty)" : "••••••••"}</span>
+                  {/if}
+                </div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </div>
+  {/if}
+</Dialog>

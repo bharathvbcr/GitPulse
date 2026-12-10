@@ -1,13 +1,7 @@
 <script lang="ts">
-  import { fade, fly } from "svelte/transition";
-  import { X } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { activeSectionFor } from "../views/viewRegistry";
-  import { portal } from "../dom/portal";
-  import { trapFocus } from "../ui/focusTrap";
-  import { LAYERS } from "../ui/layers";
-  import { backdropFade, backdropFadeOut, CARD_IN_MS, CARD_OUT_MS } from "../ui/transitions";
-  import { motionDuration } from "../motion/easing";
+  import Dialog from "./Dialog.svelte";
   import { closeInsightsInspector, insightsInspectorState } from "../insights/inspectorStore";
   import ViewSectionPanel from "./ViewSectionPanel.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
@@ -47,14 +41,6 @@
   } = $props();
 
   const section = $derived(activeSectionFor("insights", $repoStore.viewSections));
-
-  function onDrawerKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      closeInsightsInspector();
-    }
-  }
 </script>
 
 <div class="flex-1 flex flex-col min-h-0">
@@ -76,51 +62,23 @@
 </div>
 
 {#if $insightsInspectorState.open}
-  <div
-    use:portal={"body"}
-    class="fixed inset-0 flex justify-end bg-black/40"
-    style="z-index: {LAYERS.MODAL}"
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    role="presentation"
-    onclick={(event) => {
-      if (event.target === event.currentTarget) closeInsightsInspector();
-    }}
+  <Dialog
+    open={true}
+    size="sheet"
+    edge="right"
+    portal={true}
+    title="Session Search & MCP Inspector"
+    scrimDim="soft"
+    cardClass="max-w-2xl! bg-background"
+    bodyClass="flex-1 overflow-y-auto p-4"
+    onclose={closeInsightsInspector}
   >
-    <div
-      use:trapFocus
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="insights-inspector-title"
-      data-testid="insights-inspector-drawer"
-      tabindex="-1"
-      onkeydown={onDrawerKeydown}
-      in:fly={{ x: 24, duration: motionDuration(CARD_IN_MS) }}
-      out:fly={{ x: 24, duration: motionDuration(CARD_OUT_MS) }}
-      class="flex h-full w-full max-w-2xl flex-col bg-background shadow-2xl focus:outline-hidden"
-    >
-      <div class="gp-header shrink-0 justify-between px-4">
-        <h2 id="insights-inspector-title" class="gp-surface-title">
-          Session Search &amp; MCP Inspector
-        </h2>
-        <button
-          type="button"
-          class="gp-icon-btn"
-          data-size="sm"
-          aria-label="Close Session Search & MCP Inspector"
-          data-testid="insights-inspector-close"
-          onclick={closeInsightsInspector}
-        >
-          <X size={14} aria-hidden="true" />
-        </button>
-      </div>
-      <div class="flex-1 overflow-y-auto p-4">
-        <LazyView
-          load={loadSearchInspector}
-          name="Session Search & MCP Inspector"
-          props={{ initialTab: $insightsInspectorState.tab }}
-        />
-      </div>
+    <div data-testid="insights-inspector-drawer">
+      <LazyView
+        load={loadSearchInspector}
+        name="Session Search & MCP Inspector"
+        props={{ initialTab: $insightsInspectorState.tab }}
+      />
     </div>
-  </div>
+  </Dialog>
 {/if}
