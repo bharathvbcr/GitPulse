@@ -66,7 +66,7 @@ pub use git_reader::{
     AuthorOwnership, BlameLine, BranchInfo, BranchStatsReport, BranchStatsUpdate,
     CodeAgeDistribution, CommitDetails, CommitFileChange, DoraReport, FileStatus, GitReader,
     KnowledgeReport, OrphanedFile, PulseCommitSummary, PulseExtensionChurn, PulseFileChurn,
-    PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
+    PulseReport, ReflogEntry, ReflogPage, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
     GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,

@@ -291,8 +291,28 @@ pub async fn cmd_publish_release(
 pub async fn cmd_list_op_snapshots(
     repo_path: String,
     limit: Option<usize>,
+    before_seq: Option<u64>,
+    cursor: Option<String>,
+    query: Option<String>,
 ) -> Result<crate::engine::OpSnapshotList, IpcError> {
-    off_thread(move || GitWriter::list_op_snapshots(&repo_path, limit.unwrap_or(50))).await
+    off_thread(move || {
+        let resolved_before_seq = match before_seq {
+            Some(seq) => Some(seq),
+            None => match cursor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => Some(raw.parse::<u64>().map_err(|_| {
+                    CommandError::from(format!("Invalid op snapshot cursor: {raw}"))
+                })?),
+                None => None,
+            },
+        };
+        GitWriter::list_op_snapshots_cursor(
+            &repo_path,
+            resolved_before_seq,
+            limit.unwrap_or(50),
+            query.as_deref(),
+        )
+    })
+    .await
 }
 
 #[tauri::command(async)]

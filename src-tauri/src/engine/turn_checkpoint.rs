@@ -107,7 +107,7 @@ pub const SCAN_BUDGET: Duration = Duration::from_secs(20);
 /// Longest label kept, in characters.
 pub const MAX_LABEL_CHARS: usize = 200;
 /// Most checkpoints one list call returns.
-pub const MAX_LIST_LIMIT: usize = 50;
+pub const MAX_LIST_LIMIT: usize = 200;
 /// Bytes of patch one diff call returns.
 pub const MAX_DIFF_BYTES: usize = 256 * 1024;
 /// Bytes of `--numstat` read per listed checkpoint.
@@ -1243,7 +1243,13 @@ pub struct TurnCheckpointList {
     pub entries: Vec<TurnCheckpointSummary>,
     /// All checkpoints this worktree key holds.
     pub total: usize,
-    /// True when `entries` is shorter than `total`.
+    /// Checkpoints matching the active query (equals `total` when unfiltered).
+    pub filtered_total: usize,
+    /// Keyset cursor (`before_id`) to request the next older page, if any.
+    pub next_cursor: Option<String>,
+    /// True when older matching checkpoints remain after this page.
+    pub has_more: bool,
+    /// True when `entries` is shorter than `total` (or more pages remain).
     pub truncated: bool,
 }
 
@@ -1331,23 +1337,100 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
     Ok((files, additions, deletions, incomplete.is_none()))
 }
 
+fn turn_checkpoint_matches_terms(tip: &Tip, parsed: &Parsed, terms: &[String]) -> bool {
+    let haystack = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        parsed.label,
+        parsed.branch.as_deref().unwrap_or(""),
+        parsed.session_id.as_deref().unwrap_or(""),
+        tip.stamp,
+        parsed.event.as_deref().unwrap_or(""),
+        tip.oid,
+    )
+    .to_lowercase();
+    terms.iter().all(|term| haystack.contains(term.as_str()))
+}
+
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
+    list_turn_checkpoints_cursor(repo_path, None, limit, None)
+}
+
+/// Cursor-paginated listing of this worktree's checkpoints, newest first, with
+/// optional `before_id` keyset cursor and case-insensitive `query` filtering.
+///
+/// Each returned checkpoint's `numstat` is computed against its true
+/// chronological predecessor in the worktree's checkpoint timeline, even when
+/// `before_id` or `query` skips intermediate turns.
+pub fn list_turn_checkpoints_cursor(
+    repo_path: &str,
+    before_id: Option<&str>,
+    limit: usize,
+    query: Option<&str>,
+) -> Result<TurnCheckpointList, String> {
+    const TURN_SCAN_CAP: usize = 2_000;
+    const TURN_SCAN_TIMEOUT: Duration = Duration::from_secs(5);
+
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(&repo, &prefix)?;
     let total = tips.len();
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
-    // Newest first; one more than `limit` so the last listed has a baseline.
-    let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
-    let mut entries = Vec::new();
-    for (position, tip) in window.iter().take(limit).enumerate() {
+
+    let bound = before_id.map(str::trim).filter(|s| !s.is_empty());
+    let terms: Vec<String> = query
+        .unwrap_or("")
+        .trim()
+        .to_lowercase()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let has_query = !terms.is_empty();
+
+    // Newest first so `newest_first.get(pos + 1)` is always the true chronological predecessor.
+    let newest_first: Vec<&Tip> = tips.iter().rev().collect();
+    let deadline = Instant::now() + TURN_SCAN_TIMEOUT;
+
+    let mut entries = Vec::with_capacity(limit);
+    let mut filtered_total = 0usize;
+    let mut has_more = false;
+    let mut scanned = 0usize;
+
+    for (pos, tip) in newest_first.iter().enumerate() {
+        if let Some(before) = bound {
+            if tip.stamp.as_str() >= before {
+                continue;
+            }
+        }
+        if scanned >= TURN_SCAN_CAP || Instant::now() >= deadline {
+            if entries.len() >= limit {
+                has_more = true;
+            }
+            break;
+        }
+        if !has_query && entries.len() >= limit {
+            has_more = true;
+            break;
+        }
+        scanned += 1;
+
         let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
         let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
         let parsed = parse_message(body);
+
+        if has_query && !turn_checkpoint_matches_terms(tip, &parsed, &terms) {
+            continue;
+        }
+        filtered_total += 1;
+
+        if entries.len() >= limit {
+            has_more = true;
+            continue;
+        }
+
         let (tree, parent) = commit_tree_and_parent(&repo, &tip.oid)?;
-        let base = match window.get(position + 1) {
+        let base = match newest_first.get(pos + 1) {
             Some(previous) => previous.oid.clone(),
             None => match &parent {
                 Some(parent) => parent.clone(),
@@ -1375,11 +1458,22 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
             omissions: parsed.omissions,
         });
     }
+
+    let final_filtered_total = if has_query { filtered_total } else { total };
+    let next_cursor = if has_more {
+        entries.last().map(|entry| entry.id.clone())
+    } else {
+        None
+    };
+
     Ok(TurnCheckpointList {
         key: line.key,
-        truncated: entries.len() < total,
+        truncated: has_more || entries.len() < total,
         entries,
         total,
+        filtered_total: final_filtered_total,
+        next_cursor,
+        has_more,
     })
 }
 

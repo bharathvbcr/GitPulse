@@ -1,15 +1,16 @@
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
-
+  import type { ReflogPage } from "../branches/types";
+  import type { OpSnapshotList } from "../ops/model";
 
   // Survives the per-tab remount so revisiting the reflog view renders the
   // last-known table instantly; the fetch then refreshes it in place.
-  const reflogCache = createRepoPanelCache<ReflogEntry[]>();
-  const opCache = createRepoPanelCache<OpSnapshotSummary[]>();
+  const reflogCache = createRepoPanelCache<ReflogPage>();
+  const opCache = createRepoPanelCache<OpSnapshotList>();
 </script>
 
 <script lang="ts">
-  import type { ReflogEntry } from "../branches/types";
+  import type { ReflogEntry, ReflogPage } from "../branches/types";
   import type {
     OpRefEntry,
     OpSnapshotList,
@@ -22,14 +23,13 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { filterStore } from "../stores/filterStore";
-  import { filterReflogEntries } from "../branches/reflogFilter";
   import { invoke } from "../ipc/invoke";
   import { AlertCircle, History, RotateCcw } from "@lucide/svelte";
   import EmptyState from "./EmptyState.svelte";
   import Checkbox from "./Checkbox.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { LAYERS } from "../ui/layers";
+  import VirtualHistoryList from "./VirtualHistoryList.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatDate, plural, shortHash } from "../format";
@@ -42,44 +42,41 @@
     { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
   ];
 
-  const REFLOG_ENTRY_LIMIT = 200;
-  const OP_LIST_LIMIT = 50;
+  const REFLOG_PAGE_SIZE = 100;
+  const OP_PAGE_SIZE = 50;
+  const SEARCH_DEBOUNCE_MS = 180;
 
   let mode: ReflogMode = $state("reflog");
   let entries: ReflogEntry[] = $state([]);
+  let total = $state(0);
+  let filteredTotal = $state(0);
+  let nextCursor = $state<string | null>(null);
+  let hasMore = $state(false);
   let loading = $state(false);
+  let loadingMore = $state(false);
   let errorMsg = $state<string | null>(null);
   let inflight: AsyncGuard | null = null;
+  let loadMoreInflight: AsyncGuard | null = null;
   /** The entry last selected here; several entries can name one commit. */
   let selectedSelector = $state<string | null>(null);
 
   let opEntries: OpSnapshotSummary[] = $state([]);
   let opTotal = $state(0);
+  let opFilteredTotal = $state(0);
+  let opNextCursor = $state<string | null>(null);
+  let opHasMore = $state(false);
   let opLoading = $state(false);
+  let opLoadingMore = $state(false);
   let opErrorMsg = $state<string | null>(null);
   let opInflight: AsyncGuard | null = null;
+  let opLoadMoreInflight: AsyncGuard | null = null;
   let reviewingOp: OpSnapshotSummary | null = $state(null);
   let confirmDirty = $state(false);
   let undoing = $state(false);
   let undoError = $state<string | null>(null);
   let undoSuccess = $state<string | null>(null);
 
-  // History's commit filter sits above this list, as it does above the graph.
-  // It narrows the entries already loaded (up to REFLOG_ENTRY_LIMIT); the
-  // branch chip cannot apply, because this is HEAD's log, not a branch's.
-  let shown = $derived(filterReflogEntries(entries, $filterStore.searchQuery));
-  let shownOps = $derived.by(() => {
-    const q = $filterStore.searchQuery.trim().toLowerCase();
-    if (!q) return opEntries;
-    return opEntries.filter(
-      (snap) =>
-        snap.command.toLowerCase().includes(q) ||
-        snap.op_ref.toLowerCase().includes(q) ||
-        `#${snap.seq}`.includes(q) ||
-        (snap.head_ref?.toLowerCase().includes(q) ?? false) ||
-        snap.refs.some((r) => r.refname.toLowerCase().includes(q)),
-    );
-  });
+  let activeQuery = $state($filterStore.searchQuery.trim());
   let selectedCommitId = $derived($graphStore.selectedCommit?.id ?? null);
   // Commits the Suspects list ranked, marked here too: a HEAD move that is
   // also a suspect is the recovery point worth reading first.
@@ -95,23 +92,43 @@
     return snap.refs.filter((r) => r.current_oid !== r.oid).length;
   }
 
-  async function loadOps() {
+  function applyReflogPage(page: ReflogPage) {
+    entries = page.entries;
+    total = page.total;
+    filteredTotal = page.filtered_total;
+    nextCursor = page.next_cursor;
+    hasMore = page.has_more;
+  }
+
+  function applyOpPage(list: OpSnapshotList) {
+    opEntries = list.entries;
+    opTotal = list.total;
+    opFilteredTotal = list.filtered_total;
+    opNextCursor = list.next_cursor;
+    opHasMore = list.has_more;
+  }
+
+  async function loadOps(queryOverride?: string) {
     const repo = $repoStore.currentPath;
     if (!repo) return;
+    const query = (queryOverride ?? activeQuery).trim();
     opInflight?.cancel();
+    opLoadMoreInflight?.cancel();
     const guard = createAsyncGuard();
     opInflight = guard;
     opLoading = true;
+    opLoadingMore = false;
     opErrorMsg = null;
     try {
-      const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", {
+      const payload: Record<string, unknown> = {
         repoPath: repo,
-        limit: OP_LIST_LIMIT,
-      });
+        limit: OP_PAGE_SIZE,
+      };
+      if (query) payload.query = query;
+      const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", payload);
       if (!guard.isLive()) return;
-      opEntries = list.entries;
-      opTotal = list.total;
-      opCache.set(repo, list.entries);
+      applyOpPage(list);
+      if (!query) opCache.set(repo, list);
       if (reviewingOp) {
         const refreshed = list.entries.find((item) => item.seq === reviewingOp?.seq) ?? null;
         reviewingOp = refreshed;
@@ -122,21 +139,73 @@
       opErrorMsg = `${describeFailure({ verb: "load", object: "agent operations" }, err).headline} ${reported}`;
       opEntries = [];
       opTotal = 0;
+      opFilteredTotal = 0;
+      opNextCursor = null;
+      opHasMore = false;
     } finally {
       if (guard.isLive()) opLoading = false;
+    }
+  }
+
+  async function loadMoreOps() {
+    const repo = $repoStore.currentPath;
+    const cursor = opNextCursor;
+    if (!repo || !cursor || opLoading || opLoadingMore) return;
+    const query = activeQuery.trim();
+    opLoadMoreInflight?.cancel();
+    const guard = createAsyncGuard();
+    opLoadMoreInflight = guard;
+    opLoadingMore = true;
+    try {
+      const parsedSeq = Number(cursor);
+      const payload: Record<string, unknown> = {
+        repoPath: repo,
+        limit: OP_PAGE_SIZE,
+        cursor,
+      };
+      if (Number.isSafeInteger(parsedSeq) && parsedSeq >= 0) {
+        payload.beforeSeq = parsedSeq;
+      }
+      if (query) payload.query = query;
+      const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", payload);
+      if (!guard.isLive()) return;
+      const seen = new Set(opEntries.map((item) => item.seq));
+      const appended = list.entries.filter((item) => !seen.has(item.seq));
+      opEntries = [...opEntries, ...appended];
+      opTotal = list.total;
+      if (!query) {
+        opFilteredTotal = list.total;
+      } else {
+        opFilteredTotal = Math.max(opFilteredTotal, opEntries.length);
+      }
+      opNextCursor = list.next_cursor;
+      opHasMore = list.has_more;
+    } catch (err) {
+      if (!guard.isLive()) return;
+      const reported = reportPanelError("reflog", err);
+      opErrorMsg = `${describeFailure({ verb: "load", object: "more agent operations" }, err).headline} ${reported}`;
+    } finally {
+      if (guard.isLive()) opLoadingMore = false;
     }
   }
 
   function selectMode(next: ReflogMode) {
     if (mode === next) return;
     mode = next;
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
     if (next === "ops") {
-      const repo = $repoStore.currentPath;
-      if (repo) {
+      if (!activeQuery) {
         const cached = opCache.get(repo);
-        if (cached) opEntries = cached;
-        void loadOps();
+        if (cached) applyOpPage(cached);
       }
+      void loadOps();
+    } else {
+      if (!activeQuery) {
+        const cached = reflogCache.get(repo);
+        if (cached) applyReflogPage(cached);
+      }
+      void load();
     }
   }
 
@@ -194,29 +263,72 @@
     }
   }
 
-  async function load() {
+  async function load(queryOverride?: string) {
     const repo = $repoStore.currentPath;
     if (!repo) return;
+    const query = (queryOverride ?? activeQuery).trim();
     inflight?.cancel();
+    loadMoreInflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
     loading = true;
+    loadingMore = false;
     errorMsg = null;
     try {
-      const next = await invoke<ReflogEntry[]>("cmd_get_reflog", {
+      const payload: Record<string, unknown> = {
         repoPath: repo,
-        maxEntries: REFLOG_ENTRY_LIMIT,
-      });
+        limit: REFLOG_PAGE_SIZE,
+      };
+      if (query) payload.query = query;
+      const page = await invoke<ReflogPage>("cmd_get_reflog_cursor", payload);
       if (!guard.isLive()) return;
-      entries = next;
-      reflogCache.set(repo, next);
+      applyReflogPage(page);
+      if (!query) reflogCache.set(repo, page);
     } catch (err) {
       if (!guard.isLive()) return;
       const reported = reportPanelError("reflog", err);
       errorMsg = `${describeFailure({ verb: "load", object: "the reflog" }, err).headline} ${reported}`;
       entries = [];
+      total = 0;
+      filteredTotal = 0;
+      nextCursor = null;
+      hasMore = false;
     } finally {
       if (guard.isLive()) loading = false;
+    }
+  }
+
+  async function loadMore() {
+    const repo = $repoStore.currentPath;
+    const cursor = nextCursor;
+    if (!repo || !cursor || loading || loadingMore) return;
+    const query = activeQuery.trim();
+    loadMoreInflight?.cancel();
+    const guard = createAsyncGuard();
+    loadMoreInflight = guard;
+    loadingMore = true;
+    try {
+      const payload: Record<string, unknown> = {
+        repoPath: repo,
+        cursor,
+        limit: REFLOG_PAGE_SIZE,
+      };
+      if (query) payload.query = query;
+      const page = await invoke<ReflogPage>("cmd_get_reflog_cursor", payload);
+      if (!guard.isLive()) return;
+      const seen = new Set(entries.map((item) => item.selector));
+      const appended = page.entries.filter((item) => !seen.has(item.selector));
+      entries = [...entries, ...appended];
+      total = page.total;
+      filteredTotal = page.filtered_total;
+      nextCursor = page.next_cursor;
+      hasMore = page.has_more;
+    } catch (err) {
+      if (!guard.isLive()) return;
+      const reported = reportPanelError("reflog", err);
+      errorMsg = `${describeFailure({ verb: "load", object: "more reflog entries" }, err).headline} ${reported}`;
+    } finally {
+      if (guard.isLive()) loadingMore = false;
     }
   }
 
@@ -260,10 +372,27 @@
     });
   });
 
+  // Debounce backend query execution when the shared history search input changes.
+  $effect(() => {
+    const nextQuery = $filterStore.searchQuery.trim();
+    if (nextQuery === activeQuery) return;
+    const timer = setTimeout(() => {
+      activeQuery = nextQuery;
+      if (mode === "ops") {
+        void loadOps(nextQuery);
+      } else {
+        void load(nextQuery);
+      }
+    }, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  });
+
   $effect(() => {
     return () => {
       inflight?.cancel();
+      loadMoreInflight?.cancel();
       opInflight?.cancel();
+      opLoadMoreInflight?.cancel();
     };
   });
 
@@ -275,14 +404,25 @@
     return untrack(() => {
       if (!repo) {
         inflight?.cancel();
+        loadMoreInflight?.cancel();
         opInflight?.cancel();
+        opLoadMoreInflight?.cancel();
         entries = [];
+        total = 0;
+        filteredTotal = 0;
+        nextCursor = null;
+        hasMore = false;
         errorMsg = null;
         loading = false;
+        loadingMore = false;
         opEntries = [];
         opTotal = 0;
+        opFilteredTotal = 0;
+        opNextCursor = null;
+        opHasMore = false;
         opErrorMsg = null;
         opLoading = false;
+        opLoadingMore = false;
         reviewingOp = null;
         confirmDirty = false;
         undoError = null;
@@ -291,20 +431,26 @@
       }
       // Hydrate last-known entries synchronously so a revisit renders
       // instantly and the refresh below updates the table in place.
-      const cached = reflogCache.get(repo);
-      if (cached) entries = cached;
+      if (!activeQuery) {
+        const cached = reflogCache.get(repo);
+        if (cached) applyReflogPage(cached);
+      }
       void load();
       const started = inflight;
       if (mode === "ops") {
-        const cachedOps = opCache.get(repo);
-        if (cachedOps) opEntries = cachedOps;
+        if (!activeQuery) {
+          const cachedOps = opCache.get(repo);
+          if (cachedOps) applyOpPage(cachedOps);
+        }
         void loadOps();
       }
       return () => {
         if (inflight === started) {
           started?.cancel();
         }
+        loadMoreInflight?.cancel();
         opInflight?.cancel();
+        opLoadMoreInflight?.cancel();
       };
     });
   });
@@ -321,15 +467,15 @@
     />
     <span class="min-w-0 flex-1 truncate text-textMuted" role="status">
       {#if mode === "ops"}
-        {#if $filterStore.searchQuery.trim() && opEntries.length > 0}
-          {shownOps.length} of {plural(opEntries.length, "snapshot", "snapshots")} match
+        {#if activeQuery}
+          {opFilteredTotal} of {plural(opTotal, "snapshot", "snapshots")} match{#if opEntries.length < opFilteredTotal} · showing {opEntries.length}{/if}
         {:else}
-          Agent ops · {plural(opEntries.length, "snapshot", "snapshots")}{#if opTotal > opEntries.length} (of {opTotal}){/if}
+          Agent ops · {plural(opTotal, "snapshot", "snapshots")}{#if opTotal > opEntries.length} · showing {opEntries.length}{/if}
         {/if}
-      {:else if $filterStore.searchQuery.trim() && entries.length > 0}
-        {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match
+      {:else if activeQuery}
+        {filteredTotal} of {plural(total, "entry", "entries")} match{#if entries.length < filteredTotal} · showing {entries.length}{/if}
       {:else}
-        HEAD's reflog · {plural(entries.length, "entry", "entries")}
+        HEAD's reflog · {plural(total || entries.length, "entry", "entries")}{#if total > entries.length} · showing {entries.length}{/if}
       {/if}
     </span>
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
@@ -337,39 +483,42 @@
 
   <div class="flex-1 min-h-0 flex flex-col">
     {#if mode === "reflog"}
-    {#if loading && entries.length === 0}
-      <div class="p-4"><Skeleton variant="tree-row" count={6} /></div>
-    {:else if errorMsg}
-      <div class="p-4">
-        <div class="gp-notice" data-tone="unknown" role="alert">
-          <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
-          <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={load}>Try again</button>
-        </div>
-      </div>
-    {:else if entries.length === 0}
-      <EmptyState
-        icon={History}
-        title="No reflog entries"
-        hint="Reference updates (commits, checkouts, resets, merges) will appear here."
-      />
-    {:else if shown.length === 0}
-      <EmptyState
-        icon={History}
-        title="No reflog entries match"
-        hint="The commit filter narrows the entries already loaded. Clear it to see them all."
-      />
-    {:else}
-      {#if entries.length >= REFLOG_ENTRY_LIMIT}
-        <div class="shrink-0 px-3 pt-2">
-          <div class="gp-notice text-meta" data-tone="warn" role="status">
-            Showing the 200 most recent reflog entries. Older reflog history may exist.
+      {#if loading && entries.length === 0}
+        <div class="p-4"><Skeleton variant="tree-row" count={6} /></div>
+      {:else if errorMsg}
+        <div class="p-4">
+          <div class="gp-notice" data-tone="unknown" role="alert">
+            <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+            <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>Try again</button>
           </div>
         </div>
-      {/if}
-      <div class="flex-1 min-h-0 overflow-auto">
-        <table class="w-full text-left">
-          <thead class="sticky top-0 bg-surface text-textMuted" style="z-index: {LAYERS.STICKY}">
+      {:else if entries.length === 0 && !activeQuery}
+        <EmptyState
+          icon={History}
+          title="No reflog entries"
+          hint="Reference updates (commits, checkouts, resets, merges) will appear here."
+        />
+      {:else if entries.length === 0}
+        <EmptyState
+          icon={History}
+          title="No reflog entries match"
+          hint="No entries in HEAD's reflog match the current search. Clear the filter to see all entries."
+        />
+      {:else}
+        <VirtualHistoryList
+          mode="table"
+          items={entries}
+          itemHeight={32}
+          colSpan={5}
+          getKey={(entry) => entry.selector}
+          {hasMore}
+          {loadingMore}
+          loadMoreLabel="Load older entries"
+          statusText={hasMore ? `Showing ${entries.length} of ${activeQuery ? filteredTotal : total} entries` : undefined}
+          onLoadMore={() => void loadMore()}
+        >
+          {#snippet header()}
             <tr>
               <th class="gp-label px-3 py-2">Selector</th>
               <th class="gp-label px-3 py-2">SHA</th>
@@ -377,43 +526,40 @@
               <th class="gp-label px-3 py-2">Message</th>
               <th class="gp-label px-3 py-2">When</th>
             </tr>
-          </thead>
-          <tbody>
-            {#each shown as entry (entry.selector)}
-              {@const current = entry.selector === selectedSelector && entry.commit_id === selectedCommitId}
-              <tr
-                aria-current={current ? "true" : undefined}
-                class="group hover:bg-surfaceHover/60 transition-colors focus-within:bg-surfaceHover {current ? 'bg-accent/10' : ''}"
-              >
-                <td class="px-3 py-1.5 font-mono rounded-l-lg">
-                  <button
-                    type="button"
-                    aria-label={`Inspect ${entry.selector}, commit ${shortHash(entry.commit_id, 8)}, ${entry.action}: ${entry.message}, ${formatDate(entry.timestamp)}`}
-                    title="Show this commit below, where it can be branched from or reset to"
-                    onclick={() => inspectEntry(entry)}
-                    class="gp-btn -mx-2.5 font-mono focus-visible:ring-1 focus-visible:ring-accent"
-                    data-variant="ghost"
-                    data-size="sm"
-                  >
-                    {entry.selector}
-                  </button>
-                </td>
-                <td class="px-3 py-1.5 font-mono whitespace-nowrap">
-                  {shortHash(entry.commit_id, 8)}
-                  {#if marks.get(entry.commit_id)}
-                    {@const mark = marks.get(entry.commit_id)!}
-                    <span class="gp-chip ml-1 font-sans" data-tone="danger" title={mark.title}>suspect #{mark.rank}</span>
-                  {/if}
-                </td>
-                <td class="px-3 py-1.5 text-textPrimary">{entry.action}</td>
-                <td class="px-3 py-1.5 text-textMuted truncate max-w-md">{entry.message}</td>
-                <td class="px-3 py-1.5 text-textMuted whitespace-nowrap rounded-r-lg">{formatDate(entry.timestamp)}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
-    {/if}
+          {/snippet}
+          {#snippet row(entry)}
+            {@const current = entry.selector === selectedSelector && entry.commit_id === selectedCommitId}
+            <tr
+              aria-current={current ? "true" : undefined}
+              class="group hover:bg-surfaceHover/60 transition-colors focus-within:bg-surfaceHover {current ? 'bg-accent/10' : ''}"
+            >
+              <td class="px-3 py-1.5 font-mono rounded-l-lg">
+                <button
+                  type="button"
+                  aria-label={`Inspect ${entry.selector}, commit ${shortHash(entry.commit_id, 8)}, ${entry.action}: ${entry.message}, ${formatDate(entry.timestamp)}`}
+                  title="Show this commit below, where it can be branched from or reset to"
+                  onclick={() => inspectEntry(entry)}
+                  class="gp-btn -mx-2.5 font-mono focus-visible:ring-1 focus-visible:ring-accent"
+                  data-variant="ghost"
+                  data-size="sm"
+                >
+                  {entry.selector}
+                </button>
+              </td>
+              <td class="px-3 py-1.5 font-mono whitespace-nowrap">
+                {shortHash(entry.commit_id, 8)}
+                {#if marks.get(entry.commit_id)}
+                  {@const mark = marks.get(entry.commit_id)!}
+                  <span class="gp-chip ml-1 font-sans" data-tone="danger" title={mark.title}>suspect #{mark.rank}</span>
+                {/if}
+              </td>
+              <td class="px-3 py-1.5 text-textPrimary">{entry.action}</td>
+              <td class="px-3 py-1.5 text-textMuted truncate max-w-md">{entry.message}</td>
+              <td class="px-3 py-1.5 text-textMuted whitespace-nowrap rounded-r-lg">{formatDate(entry.timestamp)}</td>
+            </tr>
+          {/snippet}
+        </VirtualHistoryList>
+      {/if}
     {:else}
       {#if undoSuccess}
         <div class="shrink-0 px-3 pt-2">
@@ -481,67 +627,75 @@
           <div class="gp-notice" data-tone="unknown" role="alert">
             <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
             <span class="min-w-0 flex-1 break-words">{opErrorMsg}</span>
-            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={loadOps}>Try again</button>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadOps()}>Try again</button>
           </div>
         </div>
-      {:else if opEntries.length === 0}
+      {:else if opEntries.length === 0 && !activeQuery}
         <EmptyState
           icon={RotateCcw}
           title="No agent op snapshots"
           hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
         />
-      {:else if shownOps.length === 0}
+      {:else if opEntries.length === 0}
         <EmptyState
           icon={RotateCcw}
           title="No agent ops match"
-          hint="The filter narrows the snapshots already loaded. Clear it to see them all."
+          hint="No snapshots under refs/gitpulse/ops match the current search. Clear the filter to see all snapshots."
         />
       {:else}
-        <div class="flex-1 min-h-0 overflow-auto">
-          <table class="w-full text-left" aria-label="Agent operation snapshots">
-            <thead class="sticky top-0 bg-surface text-textMuted" style="z-index: {LAYERS.STICKY}">
-              <tr>
-                <th class="gp-label px-3 py-2">Snapshot</th>
-                <th class="gp-label px-3 py-2">Command</th>
-                <th class="gp-label px-3 py-2">Refs</th>
-                <th class="gp-label px-3 py-2">When</th>
-                <th class="gp-label px-3 py-2">Undo</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each shownOps as snap (snap.op_ref)}
-                {@const changed = changedRefCount(snap)}
-                {@const reviewing = reviewingOp?.seq === snap.seq}
-                <tr
-                  aria-current={reviewing ? "true" : undefined}
-                  class="group hover:bg-surfaceHover/60 transition-colors focus-within:bg-surfaceHover {reviewing ? 'bg-accent/10' : ''}"
+        <VirtualHistoryList
+          mode="table"
+          tableAriaLabel="Agent operation snapshots"
+          items={opEntries}
+          itemHeight={32}
+          colSpan={5}
+          getKey={(snap) => snap.op_ref}
+          hasMore={opHasMore}
+          loadingMore={opLoadingMore}
+          loadMoreLabel="Load older snapshots"
+          statusText={opHasMore ? `Showing ${opEntries.length} of ${activeQuery ? opFilteredTotal : opTotal} snapshots` : undefined}
+          onLoadMore={() => void loadMoreOps()}
+        >
+          {#snippet header()}
+            <tr>
+              <th class="gp-label px-3 py-2">Snapshot</th>
+              <th class="gp-label px-3 py-2">Command</th>
+              <th class="gp-label px-3 py-2">Refs</th>
+              <th class="gp-label px-3 py-2">When</th>
+              <th class="gp-label px-3 py-2">Undo</th>
+            </tr>
+          {/snippet}
+          {#snippet row(snap)}
+            {@const changed = changedRefCount(snap)}
+            {@const reviewing = reviewingOp?.seq === snap.seq}
+            <tr
+              aria-current={reviewing ? "true" : undefined}
+              class="group hover:bg-surfaceHover/60 transition-colors focus-within:bg-surfaceHover {reviewing ? 'bg-accent/10' : ''}"
+            >
+              <td class="px-3 py-1.5 font-mono whitespace-nowrap rounded-l-lg" title={snap.op_ref}>
+                #{snap.seq}
+                {#if snap.stash_oid}
+                  <span class="gp-chip ml-1 font-sans" title={`Worktree snapshot ${snap.stash_oid}`}>worktree stash</span>
+                {/if}
+              </td>
+              <td class="px-3 py-1.5 font-mono text-textPrimary truncate max-w-md">{snap.command}</td>
+              <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">
+                {changed > 0 ? `${plural(changed, "changed", "changed")} / ${snap.refs.length}` : `${snap.refs.length} matching`}
+              </td>
+              <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">{formatDate(snap.created_at)}</td>
+              <td class="px-3 py-1.5 whitespace-nowrap rounded-r-lg">
+                <button
+                  type="button"
+                  class="gp-btn focus-visible:ring-1 focus-visible:ring-accent"
+                  data-size="sm"
+                  onclick={() => beginReviewUndo(snap)}
                 >
-                  <td class="px-3 py-1.5 font-mono whitespace-nowrap rounded-l-lg" title={snap.op_ref}>
-                    #{snap.seq}
-                    {#if snap.stash_oid}
-                      <span class="gp-chip ml-1 font-sans" title={`Worktree snapshot ${snap.stash_oid}`}>worktree stash</span>
-                    {/if}
-                  </td>
-                  <td class="px-3 py-1.5 font-mono text-textPrimary truncate max-w-md">{snap.command}</td>
-                  <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">
-                    {changed > 0 ? `${plural(changed, "changed", "changed")} / ${snap.refs.length}` : `${snap.refs.length} matching`}
-                  </td>
-                  <td class="px-3 py-1.5 text-textMuted whitespace-nowrap">{formatDate(snap.created_at)}</td>
-                  <td class="px-3 py-1.5 whitespace-nowrap rounded-r-lg">
-                    <button
-                      type="button"
-                      class="gp-btn focus-visible:ring-1 focus-visible:ring-accent"
-                      data-size="sm"
-                      onclick={() => beginReviewUndo(snap)}
-                    >
-                      {reviewing ? "Close review" : "Review undo"}
-                    </button>
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
+                  {reviewing ? "Close review" : "Review undo"}
+                </button>
+              </td>
+            </tr>
+          {/snippet}
+        </VirtualHistoryList>
       {/if}
     {/if}
   </div>

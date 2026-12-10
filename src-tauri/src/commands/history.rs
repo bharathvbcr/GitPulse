@@ -362,12 +362,24 @@ pub(super) fn rebase_planned_commands(
 pub async fn cmd_list_turn_checkpoints(
     repo_path: String,
     limit: Option<usize>,
+    before_id: Option<String>,
+    cursor: Option<String>,
+    query: Option<String>,
 ) -> Result<crate::engine::turn_checkpoint::TurnCheckpointList, IpcError> {
     off_thread(move || {
         let _ = validate_repo(&repo_path)?;
         let capped = limit.unwrap_or(50).clamp(1, 200);
-        crate::engine::turn_checkpoint::list_turn_checkpoints(&repo_path, capped)
-            .map_err(CommandError::from)
+        let resolved_before_id = before_id
+            .or(cursor)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        crate::engine::turn_checkpoint::list_turn_checkpoints_cursor(
+            &repo_path,
+            resolved_before_id.as_deref(),
+            capped,
+            query.as_deref(),
+        )
+        .map_err(CommandError::from)
     })
     .await
 }

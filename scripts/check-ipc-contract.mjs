@@ -99,7 +99,10 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
  * quietly grow. Stale entries (handler removed from the registry) also fail,
  * keeping the list honest.
  */
-export const ORPHAN_ALLOWLIST = Object.freeze({});
+export const ORPHAN_ALLOWLIST = Object.freeze({
+  cmd_get_reflog:
+    "Kept for backward compatibility and ipc_bridge_integration tests while ReflogViewer.svelte uses cmd_get_reflog_cursor.",
+});
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke
 // sites, while vitest's coverage/ output lives at the repo root, which is

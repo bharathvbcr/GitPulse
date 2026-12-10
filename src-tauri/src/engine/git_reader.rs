@@ -313,7 +313,7 @@ pub struct CommitDetails {
     pub numstat_truncation_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReflogEntry {
     pub index: usize,
     pub commit_id: String,
@@ -327,6 +327,17 @@ pub struct ReflogEntry {
     pub timestamp: i64,
 }
 
+/// Cursor-paginated slice of `HEAD`'s reflog, newest first, with optional
+/// backend query filtering and total/filtered counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReflogPage {
+    pub entries: Vec<ReflogEntry>,
+    pub total: usize,
+    pub filtered_total: usize,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
 /// Splits `HEAD@{1785000000}`, a reflog selector rendered with `--date=unix`,
 /// into the ref and the Unix second the ref moved at. `None` for any other
 /// spelling, which a caller then keeps as git printed it.
@@ -334,6 +345,42 @@ fn split_dated_selector(selector: &str) -> Option<(&str, i64)> {
     let (name, rest) = selector.split_once("@{")?;
     let seconds = rest.strip_suffix('}')?.parse::<i64>().ok()?;
     Some((name, seconds))
+}
+
+fn encode_reflog_cursor(anchor_oid: &str, anchor_ts: i64, offset: usize) -> String {
+    format!("{anchor_oid}:{anchor_ts}:{offset}")
+}
+
+fn parse_reflog_cursor(raw: &str) -> Result<(String, i64, usize), CommandError> {
+    let parts: Vec<&str> = raw.split(':').collect();
+    let (oid, ts, offset_str) = match parts.as_slice() {
+        [oid, offset] => (*oid, 0i64, *offset),
+        [oid, ts_str, offset] => {
+            let ts = ts_str.parse::<i64>().map_err(|_| {
+                CommandError::from(format!("Invalid reflog cursor timestamp: {raw}"))
+            })?;
+            (*oid, ts, *offset)
+        }
+        _ => return Err(CommandError::from(format!("Invalid reflog cursor: {raw}"))),
+    };
+    if oid.is_empty() || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CommandError::from(format!(
+            "Invalid reflog cursor anchor OID: {raw}"
+        )));
+    }
+    let offset = offset_str
+        .parse::<usize>()
+        .map_err(|_| CommandError::from(format!("Invalid reflog cursor offset: {raw}")))?;
+    Ok((oid.to_string(), ts, offset))
+}
+
+fn reflog_entry_matches_terms(entry: &ReflogEntry, terms: &[String]) -> bool {
+    let haystack = format!(
+        "{}\n{}\n{}\n{}",
+        entry.selector, entry.commit_id, entry.action, entry.message
+    )
+    .to_lowercase();
+    terms.iter().all(|term| haystack.contains(term.as_str()))
 }
 
 /// One commit named in a [`ResetPreview`].
@@ -2184,6 +2231,187 @@ impl GitReader {
         max_entries: usize,
     ) -> Result<Vec<ReflogEntry>, CommandError> {
         Self::get_reflog_within(repo_path, "HEAD", max_entries, None)
+    }
+
+    /// Cursor-paginated `HEAD` reflog with optional case-insensitive search.
+    ///
+    /// The cursor encodes `<anchor_oid>:<anchor_ts>:<offset>` relative to the
+    /// `HEAD@{0}` entry seen on the first page. When new reflog entries arrive
+    /// at the head mid-session, locating the anchor shifts the read window so
+    /// older pages never duplicate or skip entries. Both total counting and
+    /// filtered scans run under bounded entry and wall-clock limits.
+    pub fn get_reflog_cursor(
+        repo_path: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        query: Option<&str>,
+    ) -> Result<ReflogPage, CommandError> {
+        const REFLOG_PAGE_MAX_LIMIT: usize = 500;
+        const REFLOG_SCAN_CAP: usize = 5_000;
+        const REFLOG_SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let repo = validate_repo_git_safe(repo_path)?;
+        let cap = limit.clamp(1, REFLOG_PAGE_MAX_LIMIT);
+
+        let parsed_cursor = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_reflog_cursor(raw)?),
+            None => None,
+        };
+
+        let terms: Vec<String> = query
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let has_query = !terms.is_empty();
+
+        // Compute total reflog entries via `git rev-list --walk-reflogs --count HEAD`.
+        // An unborn repository (no HEAD yet) returns a non-zero exit code; treat
+        // that as an empty reflog when `git reflog show` is also empty.
+        let total_opt = crate::engine::git_cli::git_text_with_timeout(
+            &repo,
+            &["rev-list", "--walk-reflogs", "--count", "HEAD"],
+            REFLOG_SCAN_TIMEOUT,
+        )
+        .ok()
+        .and_then(|out| out.trim().parse::<usize>().ok());
+
+        if total_opt == Some(0) {
+            return Ok(ReflogPage {
+                entries: Vec::new(),
+                total: 0,
+                filtered_total: 0,
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+
+        // Choose a bounded scan window: when searching, scan up to REFLOG_SCAN_CAP
+        // so matches older than the first page are found directly; when unfiltered,
+        // read only enough to cover the cursor offset, potential head drift, and one
+        // extra entry to determine `has_more`.
+        let scan_limit = if has_query {
+            REFLOG_SCAN_CAP
+        } else if let Some((_, _, offset)) = &parsed_cursor {
+            offset
+                .saturating_add(cap)
+                .saturating_add(512)
+                .min(REFLOG_SCAN_CAP)
+        } else {
+            cap.saturating_add(1).min(REFLOG_SCAN_CAP)
+        };
+
+        let all_entries =
+            match Self::get_reflog_within(repo_path, "HEAD", scan_limit, Some(REFLOG_SCAN_TIMEOUT))
+            {
+                Ok(entries) => entries,
+                Err(_) if total_opt.is_none() => {
+                    // Unborn HEAD with no reflog yet.
+                    return Ok(ReflogPage {
+                        entries: Vec::new(),
+                        total: 0,
+                        filtered_total: 0,
+                        next_cursor: None,
+                        has_more: false,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+
+        let total = total_opt
+            .unwrap_or(all_entries.len())
+            .max(all_entries.len());
+        if all_entries.is_empty() {
+            return Ok(ReflogPage {
+                entries: Vec::new(),
+                total,
+                filtered_total: 0,
+                next_cursor: None,
+                has_more: false,
+            });
+        }
+
+        // Resolve anchor position in the current reflog snapshot.
+        let (anchor_oid, anchor_ts, anchor_pos, start_offset) =
+            if let Some((ref cur_oid, cur_ts, cur_offset)) = parsed_cursor {
+                let pos = all_entries
+                    .iter()
+                    .position(|e| e.commit_id == *cur_oid && (cur_ts == 0 || e.timestamp == cur_ts))
+                    .or_else(|| all_entries.iter().position(|e| e.commit_id == *cur_oid))
+                    .unwrap_or(0);
+                (cur_oid.clone(), cur_ts, pos, cur_offset)
+            } else {
+                let head = &all_entries[0];
+                (head.commit_id.clone(), head.timestamp, 0usize, 0usize)
+            };
+
+        let effective_start = anchor_pos.saturating_add(start_offset);
+
+        if !has_query {
+            let slice = if effective_start < all_entries.len() {
+                &all_entries[effective_start..]
+            } else {
+                &[]
+            };
+            let take_count = slice.len().min(cap);
+            let page_entries: Vec<ReflogEntry> = slice[..take_count].to_vec();
+            let next_offset = start_offset.saturating_add(page_entries.len());
+            let has_more = !page_entries.is_empty()
+                && effective_start.saturating_add(page_entries.len()) < total;
+            let next_cursor = if has_more {
+                Some(encode_reflog_cursor(&anchor_oid, anchor_ts, next_offset))
+            } else {
+                None
+            };
+            return Ok(ReflogPage {
+                entries: page_entries,
+                total,
+                filtered_total: total,
+                next_cursor,
+                has_more,
+            });
+        }
+
+        let mut filtered_total = 0usize;
+        let mut page_entries = Vec::with_capacity(cap);
+        let mut last_rel_index = start_offset;
+        let mut has_more = false;
+
+        for (idx, entry) in all_entries.iter().enumerate() {
+            if !reflog_entry_matches_terms(entry, &terms) {
+                continue;
+            }
+            filtered_total += 1;
+            if idx < effective_start {
+                continue;
+            }
+            if page_entries.len() < cap {
+                last_rel_index = idx.saturating_sub(anchor_pos);
+                page_entries.push(entry.clone());
+            } else {
+                has_more = true;
+            }
+        }
+
+        let next_cursor = if has_more && !page_entries.is_empty() {
+            Some(encode_reflog_cursor(
+                &anchor_oid,
+                anchor_ts,
+                last_rel_index.saturating_add(1),
+            ))
+        } else {
+            None
+        };
+
+        Ok(ReflogPage {
+            entries: page_entries,
+            total,
+            filtered_total,
+            next_cursor,
+            has_more,
+        })
     }
 
     /// The newest `max_entries` of `ref_name`'s reflog (`HEAD`, or a full ref
@@ -20398,5 +20626,65 @@ mod relocated_cli_cycle_tests {
     ] {
         assert!(!head_is_unborn(dir.path(), err), "{err}");
     }
+    }
+
+    #[test]
+    fn get_reflog_cursor_pages_stably_across_concurrent_writes_and_filters() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        git_in(root, &["init", "-q", "-b", "main"]);
+        git_in(root, &["config", "user.name", "Test"]);
+        git_in(root, &["config", "user.email", "test@example.com"]);
+        let repo_str = root.to_str().unwrap();
+
+        for i in 1..=6 {
+            let file = root.join("log.txt");
+            std::fs::write(&file, format!("commit {i}\n")).unwrap();
+            git_in(root, &["add", "log.txt"]);
+            let msg = if i == 2 {
+                "needle-older-commit".to_string()
+            } else {
+                format!("regular commit {i}")
+            };
+            git_in(root, &["commit", "-q", "-m", &msg]);
+        }
+
+        let page1 = GitReader::get_reflog_cursor(repo_str, None, 2, None).expect("page 1");
+        assert_eq!(page1.total, 6);
+        assert_eq!(page1.filtered_total, 6);
+        assert_eq!(page1.entries.len(), 2);
+        assert!(page1.has_more);
+        let cursor1 = page1.next_cursor.as_deref().expect("cursor 1");
+
+        // Concurrent HEAD write arrives mid-session before page 2 is fetched.
+        std::fs::write(root.join("log.txt"), "concurrent 7\n").unwrap();
+        git_in(root, &["add", "log.txt"]);
+        git_in(root, &["commit", "-q", "-m", "concurrent commit 7"]);
+
+        let page2 = GitReader::get_reflog_cursor(repo_str, Some(cursor1), 2, None).expect("page 2");
+        assert_eq!(page2.total, 7);
+        assert_eq!(page2.entries.len(), 2);
+        assert!(page2.has_more);
+
+        // No overlap or skipped commit between page 1 and page 2 despite concurrent commit.
+        let p1_ids: Vec<&str> = page1.entries.iter().map(|e| e.commit_id.as_str()).collect();
+        let p2_ids: Vec<&str> = page2.entries.iter().map(|e| e.commit_id.as_str()).collect();
+        for id in &p2_ids {
+            assert!(!p1_ids.contains(id), "page 2 duplicated commit {id}");
+        }
+        assert!(
+            page2.entries[0].message.contains("regular commit 4"),
+            "expected commit 4 after commits 6 and 5, got {}",
+            page2.entries[0].message
+        );
+
+        // Backend query locates an entry older than page 1 directly.
+        let search =
+            GitReader::get_reflog_cursor(repo_str, None, 2, Some("needle-older")).expect("search");
+        assert_eq!(search.total, 7);
+        assert_eq!(search.filtered_total, 1);
+        assert_eq!(search.entries.len(), 1);
+        assert!(!search.has_more);
+        assert!(search.entries[0].message.contains("needle-older-commit"));
     }
 }
