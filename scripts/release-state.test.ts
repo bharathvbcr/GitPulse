@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
-import { bundleSpecs, expectedAssetNames, expectedInstallerNames, supplementNames } from "./check-release-assets.mjs";
+import { bundleSpecs, expectedAssetNames, expectedCliArchiveNames, expectedReleaseUploadNames, supplementNames } from "./check-release-assets.mjs";
 import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, verifyChecksumsManifest, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
@@ -817,7 +817,7 @@ describe("attest stage", () => {
   const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
   function installersOnly(extra: {id: number, name: string}[] = []) {
     const release = draft();
-    const installers = new Set(expectedInstallerNames("1.2.3"));
+    const installers = new Set(expectedReleaseUploadNames("1.2.3"));
     return {...release, assets: [...release.assets.filter(asset => installers.has(asset.name)),
       ...extra.map(asset => ({...asset, size: 1, state: "uploaded", digest: `sha256:${"d".repeat(64)}`}))]};
   }
@@ -921,11 +921,14 @@ describe("attest stage", () => {
     };
     runReleaseStage(attest, spy);
     const lines = manifest.trimEnd().split("\n");
-    expect(lines).toHaveLength(expectedInstallerNames("1.2.3").length + 2);
+    expect(lines).toHaveLength(expectedReleaseUploadNames("1.2.3").length + 2);
     expect(lines).toContain(`${stubDigest("Waylode_1.2.3_arm64_en-US.msi").slice("sha256:".length)}  Waylode_1.2.3_arm64_en-US.msi`);
+    for (const cliArchive of expectedCliArchiveNames()) {
+      expect(lines).toContain(`${stubDigest(cliArchive).slice("sha256:".length)}  ${cliArchive}`);
+    }
     expect(lines).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
     expect(lines).toContain(`${sha(sboms.cargo)}  ${names.cargo}`);
-    expect(lines.every(line => /^[a-f0-9]{64} {2}Waylode[-_]1\.2\.3[-_]/.test(line))).toBe(true);
+    expect(lines.every(line => /^[a-f0-9]{64} {2}(?:Waylode[-_]1\.2\.3[-_]|waylode-cli-)/.test(line))).toBe(true);
     expect([...lines].sort((a, b) => compareCodePoints(a.slice(66), b.slice(66)))).toEqual(lines);
   });
 
@@ -946,7 +949,7 @@ describe("attest stage", () => {
     expect(() => parseChecksumsManifest(`${hexA}  a\n${hexB}  a\n`)).toThrow(/duplicate entry/);
 
     const fullDraft = draft();
-    expect(verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")}).size).toBe(14);
+    expect(verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")}).size).toBe(expectedReleaseUploadNames("1.2.3").length + 2);
     // Reversed line order fails canonical format check.
     const reversed = `${canonicalSumsBytes.toString("utf8").trimEnd().split("\n").reverse().join("\n")}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: reversed})).toThrow(/canonical sorted format/);

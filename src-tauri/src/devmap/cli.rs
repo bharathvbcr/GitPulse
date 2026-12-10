@@ -589,6 +589,14 @@ pub fn resolve_binary_uncached() -> Result<ResolvedDevmap, String> {
             lookup: DevmapLookup::SavedConfig,
         });
     }
+    if let Some(sibling) =
+        crate::tool_install::find_sibling_binary(crate::tool_install::ExternalTool::Devmap)
+    {
+        return Ok(ResolvedDevmap {
+            path: sibling.display().to_string(),
+            lookup: DevmapLookup::PathSearch,
+        });
+    }
     let bin_name = if cfg!(windows) {
         "devmap.exe"
     } else {

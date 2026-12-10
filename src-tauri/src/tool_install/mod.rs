@@ -6,7 +6,7 @@
 //! 3. `cargo install --git` / `go install …@latest` (toolchain, no checkout)
 //! 4. Build from a local checkout (sibling or saved source root)
 //!
-//! Precedence for resolution: env → saved config → sibling (source) → PATH.
+//! Precedence for resolution: env → saved config → sibling binary → PATH.
 //! Progress streams via rate-limited `tool-install-progress` events.
 
 pub mod components;
@@ -537,6 +537,35 @@ pub fn find_sibling(tool: ExternalTool, from: &Path) -> Option<PathBuf> {
     })
 }
 
+/// A sibling executable for `tool` placed beside `current_exe` (e.g. an
+/// unpacked standalone CLI archive containing `waylode-mcp`, `waylode-hook`,
+/// and `devmap` in the same directory).
+pub(crate) fn find_sibling_binary_next_to(
+    tool: ExternalTool,
+    current_exe: &Path,
+) -> Option<PathBuf> {
+    let dir = current_exe.parent()?;
+    let candidate = dir.join(release::binary_name(tool));
+    if candidate == current_exe || !candidate.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(&candidate).ok()?;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return None;
+        }
+    }
+    Some(candidate)
+}
+
+/// A sibling executable for `tool` next to the running Waylode executable.
+pub fn find_sibling_binary(tool: ExternalTool) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    find_sibling_binary_next_to(tool, &exe)
+}
+
 fn search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -894,6 +923,11 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
 }
 
 pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
+    let exe = std::env::current_exe().ok();
+    resolve_status_with_exe(tool, exe.as_deref())
+}
+
+fn resolve_status_with_exe(tool: ExternalTool, current_exe: Option<&Path>) -> ToolStatus {
     let ladder = assess_ladder_for_status(tool);
     let source = resolve_source_root(tool).ok();
     let target = source
@@ -1005,6 +1039,30 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
             installed: true,
             path: Some(path),
             lookup: ToolLookup::SavedConfig,
+            version,
+            reason: None,
+            source_checkout: source.map(|p| p.display().to_string()),
+            install_ready,
+            install_block,
+            install_command,
+            selected_rung: Some(InstallRung::AlreadyOnPath),
+            ladder: ladder.rungs,
+            stale_config,
+            disabled: false,
+        };
+    }
+
+    // Sibling binary next to the current executable (e.g. unpacked standalone
+    // CLI archive) takes precedence over PATH, while explicit env overrides
+    // and saved config above still win.
+    if let Some(sibling) = current_exe.and_then(|exe| find_sibling_binary_next_to(tool, exe)) {
+        let path = sibling.display().to_string();
+        let version = probe_version(&path, tool);
+        return ToolStatus {
+            tool,
+            installed: true,
+            path: Some(path),
+            lookup: ToolLookup::PathSearch,
             version,
             reason: None,
             source_checkout: source.map(|p| p.display().to_string()),
@@ -3449,5 +3507,101 @@ esac"#,
         assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
         assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
+    }
+
+    #[test]
+    fn sibling_devmap_binary_is_discovered_next_to_current_exe() {
+        let serial = crate::harness::sidecar::test_serial();
+        let tmp = TempDir::new().unwrap();
+        let fake_exe = tmp.path().join("waylode-hook");
+        let sibling_devmap = tmp.path().join(release::binary_name(ExternalTool::Devmap));
+        fs::write(&fake_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(
+            &sibling_devmap,
+            "#!/bin/sh\necho \"devmap 0.3.0 (store schema 30)\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&sibling_devmap, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let found = find_sibling_binary_next_to(ExternalTool::Devmap, &fake_exe);
+        assert_eq!(found.as_deref(), Some(sibling_devmap.as_path()));
+
+        let config_dir = tmp.path().join("cfg");
+        fs::create_dir_all(&config_dir).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("WAYLODE_DEVMAP_BIN")
+            .remove("GITPULSE_DEVMAP_BIN")
+            .set("PATH", "")
+            .set("WAYLODE_CONFIG_DIR", &config_dir)
+            .invalidating(|| tool_capability::invalidate(ExternalTool::Devmap));
+
+        let status = resolve_status_with_exe(ExternalTool::Devmap, Some(&fake_exe));
+        assert!(status.installed, "expected sibling devmap to be discovered");
+        assert_eq!(
+            status.path.as_deref(),
+            Some(sibling_devmap.to_string_lossy().as_ref())
+        );
+        assert_eq!(status.lookup, ToolLookup::PathSearch);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_executable_sibling_devmap_is_ignored() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let fake_exe = tmp.path().join("waylode-hook");
+        let sibling_devmap = tmp.path().join("devmap");
+        fs::write(&fake_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&sibling_devmap, "not executable").unwrap();
+        fs::set_permissions(&sibling_devmap, fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(
+            find_sibling_binary_next_to(ExternalTool::Devmap, &fake_exe),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_env_override_takes_precedence_over_sibling_devmap() {
+        let serial = crate::harness::sidecar::test_serial();
+        let tmp = TempDir::new().unwrap();
+        let fake_exe = tmp.path().join("waylode-hook");
+        let sibling_devmap = tmp.path().join(release::binary_name(ExternalTool::Devmap));
+        let explicit_devmap = tmp.path().join("custom-devmap");
+        fs::write(&fake_exe, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::write(&sibling_devmap, "#!/bin/sh\necho \"devmap sibling\"\n").unwrap();
+        fs::write(&explicit_devmap, "#!/bin/sh\necho \"devmap explicit\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sibling_devmap, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&explicit_devmap, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_DEVMAP_BIN", &explicit_devmap)
+            .remove("GITPULSE_DEVMAP_BIN")
+            .invalidating(|| tool_capability::invalidate(ExternalTool::Devmap));
+
+        let status = resolve_status_with_exe(ExternalTool::Devmap, Some(&fake_exe));
+        assert!(status.installed);
+        assert_eq!(status.lookup, ToolLookup::ExplicitEnv);
+        assert_eq!(
+            status.path.as_deref(),
+            Some(explicit_devmap.to_string_lossy().as_ref())
+        );
+
+        let _missing = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_DEVMAP_BIN", "/no/such/devmap-override")
+            .remove("GITPULSE_DEVMAP_BIN")
+            .invalidating(|| tool_capability::invalidate(ExternalTool::Devmap));
+        let missing_status = resolve_status_with_exe(ExternalTool::Devmap, Some(&fake_exe));
+        assert!(!missing_status.installed);
+        assert_eq!(missing_status.lookup, ToolLookup::ExplicitMissing);
     }
 }

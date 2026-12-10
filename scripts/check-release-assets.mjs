@@ -99,6 +99,39 @@ export function expectedInstallerNames(version) {
 }
 
 /**
+ * Target triples for standalone headless CLI archives (`waylode-cli-<target>.tar.gz`),
+ * each bundling `waylode-mcp`, `waylode-hook`, and the schema-matched `devmap` binary.
+ *
+ * @type {readonly string[]}
+ */
+export const CLI_TARGETS = Object.freeze([
+  "aarch64-apple-darwin",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+]);
+
+/**
+ * Standalone CLI release archive names published beside desktop installers.
+ *
+ * @returns {string[]}
+ */
+export function expectedCliArchiveNames() {
+  return CLI_TARGETS.map((target) => `waylode-cli-${target}.tar.gz`).sort();
+}
+
+/**
+ * Every build artifact uploaded in `publish` and covered by `SHA256SUMS.txt`:
+ * all desktop installers plus all standalone CLI archives.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedReleaseUploadNames(version) {
+  return [...expectedInstallerNames(version), ...expectedCliArchiveNames()].sort();
+}
+
+/**
  * Checks the installers one runner bundled locally (tauri-action's
  * `artifactPaths`) against the names that runner must upload. tauri-action
  * renames the macOS updater archive at upload time, so a local macOS bundle
@@ -141,13 +174,14 @@ export function supplementNames(version) {
 }
 
 /**
- * The complete published set: every installer plus every supplement.
+ * The complete published set: every installer, every standalone CLI archive,
+ * plus every supplement.
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedAssetNames(version) {
-  return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
+  return [...expectedReleaseUploadNames(version), ...Object.values(supplementNames(version))].sort();
 }
 
 /** @param {unknown} error */
