@@ -19,6 +19,7 @@ import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { parseWorkflowYaml } from "./check-workflows.mjs";
 import {
+  HARNESS_CRATE_DIRS,
   STANDALONE_CRATES,
   cargoArgsForMode,
 } from "./check-rust-crates.mjs";
@@ -246,8 +247,12 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(cargo.some((line) => line.startsWith("cargo fmt"))).toBe(true);
     expect(cargo.some((line) => line.startsWith("cargo clippy"))).toBe(true);
     expect(cargo.some((line) => line.includes("llvm-cov"))).toBe(true);
+    // src-tauri is the main workspace; the GTK-free headless test harness is the
+    // one standalone crate ci.yml lints directly (rust-headless job). Every
+    // other standalone crate goes through check:rust-crates:* below.
+    const manifests = ["src-tauri/Cargo.toml", "crates/waylode-headless-tests/Cargo.toml"];
     for (const line of cargo) {
-      expect(line).toContain("src-tauri/Cargo.toml");
+      expect(manifests.some((manifest) => line.includes(manifest))).toBe(true);
     }
   });
 
@@ -280,7 +285,7 @@ describe("ci:local mirrors the workflows it stands in for", () => {
 
   it("discovers every standalone crate under crates/ and src-tauri/crates/ so none are silently omitted", () => {
     const repoRoot = new URL("..", import.meta.url);
-    const EXCLUDED_STANDALONE_CRATES = new Set<string>([]);
+    const EXCLUDED_STANDALONE_CRATES = new Set<string>(HARNESS_CRATE_DIRS.map((dir) => `${dir}/Cargo.toml`));
     const discovered: string[] = [];
     for (const parent of ["crates", "src-tauri/crates"]) {
       const parentUrl = new URL(`${parent}/`, repoRoot);

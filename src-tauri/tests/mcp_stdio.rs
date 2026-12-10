@@ -16,8 +16,14 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use waylode_lib::procguard::LockedSpawn;
 
-fn mcp_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_waylode-mcp")
+fn mcp_bin() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("WAYLODE_TEST_MCP_BIN") {
+        return path.into();
+    }
+    if let Some(path) = option_env!("CARGO_BIN_EXE_waylode-mcp") {
+        return path.into();
+    }
+    panic!("set WAYLODE_TEST_MCP_BIN or run via src-tauri integration tests");
 }
 
 fn modern_meta() -> Value {
@@ -54,7 +60,7 @@ fn speak_once() -> Vec<Value> {
         .stderr(Stdio::piped())
         .env("GITPULSE_LOG_DIR", log_dir.path())
         .spawn_locked()
-        .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin()));
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin().display()));
 
     let mut stdin = child.stdin.take().expect("stdin");
     let stdout = child.stdout.take().expect("stdout");
@@ -178,7 +184,7 @@ fn run_with_args(args: &[&str]) -> (Option<i32>, String, String) {
         .stderr(Stdio::piped())
         .env("GITPULSE_LOG_DIR", log_dir.path())
         .spawn_locked()
-        .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin()));
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin().display()));
     let held_stdin = child.stdin.take();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let status = loop {
@@ -279,7 +285,7 @@ fn run_one_shot_with(
         .env_remove(waylode_lib::alerts::bridge::SESSION_ENV)
         .env_remove(waylode_lib::terminal::orchestrate::SESSION_TOKEN_ENV)
         .spawn_locked()
-        .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin()));
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin().display()));
     let drain = |mut pipe: Box<dyn std::io::Read + Send>| {
         std::thread::spawn(move || {
             let mut text = String::new();
@@ -775,7 +781,7 @@ impl Session {
         configure(home.path(), &mut command);
         let mut child = command
             .spawn_locked()
-            .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin()));
+            .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin().display()));
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().expect("stdout");
         let (tx, lines) = mpsc::channel();
