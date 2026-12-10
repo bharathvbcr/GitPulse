@@ -1446,3 +1446,63 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn list_since_by_key_matches_full_list_stats_respects_watermark_and_isolates_branches() {
+    let dir = init();
+    let root = dir.path();
+    let mut rig = rig(0);
+    for i in 0..3u64 {
+        std::fs::write(root.join("tracked.txt"), format!("v{i}\nline\n")).unwrap();
+        std::fs::write(root.join(format!("f{i}.txt")), format!("c{i}\n")).unwrap();
+        rig.cfg.now_ms = 20_000_000 + i * 1_000;
+        assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+    }
+
+    let all = list_turn_checkpoints(&path_of(&dir), 10).unwrap();
+    assert_eq!(all.entries.len(), 3);
+    let main_key = all.key.clone();
+
+    // Watermark set to the oldest checkpoint: returns the 2 newest with exact
+    // numstat parity against their true predecessors in the full window.
+    let partial =
+        list_turn_checkpoints_since_by_key(&path_of(&dir), 10, |_| Some(20_000_000)).unwrap();
+    assert_eq!(partial.entries.len(), 2);
+    assert_eq!(partial.total, 3);
+    for (got, expected) in partial.entries.iter().zip(all.entries.iter().take(2)) {
+        assert_eq!(got.id, expected.id);
+        assert_eq!(got.files, expected.files);
+        assert_eq!(got.additions, expected.additions);
+        assert_eq!(got.deletions, expected.deletions);
+        assert_eq!(got.stats_complete, expected.stats_complete);
+    }
+
+    // Watermark equal to the newest checkpoint returns an empty list.
+    let empty =
+        list_turn_checkpoints_since_by_key(&path_of(&dir), 10, |_| Some(20_002_000)).unwrap();
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.total, 3);
+
+    // Switching branches changes line.key; a newer watermark on `main` must not
+    // hide an older unindexed checkpoint on `feature`.
+    git_ok(root, &["checkout", "-q", "-b", "feature"]);
+    std::fs::write(root.join("feature.txt"), "branch\n").unwrap();
+    rig.cfg.now_ms = 15_000_000;
+    assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+
+    let mut watermarks = std::collections::HashMap::new();
+    watermarks.insert(main_key, 20_002_000u64);
+
+    let on_feature =
+        list_turn_checkpoints_since_by_key(&path_of(&dir), 10, |key| watermarks.get(key).copied())
+            .unwrap();
+    assert_ne!(on_feature.key, all.key);
+    assert_eq!(on_feature.entries.len(), 1);
+    assert_eq!(on_feature.entries[0].id.parse::<u64>().unwrap(), 15_000_000);
+
+    watermarks.insert(on_feature.key.clone(), 15_000_000);
+    let on_feature_again =
+        list_turn_checkpoints_since_by_key(&path_of(&dir), 10, |key| watermarks.get(key).copied())
+            .unwrap();
+    assert!(on_feature_again.entries.is_empty());
+}

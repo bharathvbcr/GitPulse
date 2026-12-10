@@ -16,7 +16,7 @@ use crate::engine::turn_checkpoint;
 use crate::idle_trim::trim_sqlite_connection;
 use crate::ipc_error::{CommandError, IpcError};
 use crate::ledger::{self, EventQuery};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -86,6 +86,9 @@ fn scrub_for_index(raw: &str) -> String {
     crate::ledger::redact::text(&stage1)
 }
 
+const FTS_ROWID_ALIGNED_KEY: &str = "fts_rowid_aligned";
+const TURN_CHECKPOINT_WATERMARK_PREFIX: &str = "last_turn_checkpoint_stamp:";
+
 /// Handle wrapping a WAL-mode SQLite FTS5 provenance store.
 pub struct TranscriptFtsStore {
     conn: Connection,
@@ -106,7 +109,9 @@ impl TranscriptFtsStore {
             .map_err(|e| format!("synchronous pragma: {e}"))?;
         conn.execute_batch(FTS_SCHEMA)
             .map_err(|e| format!("init FTS5 schema: {e}"))?;
-        Ok(Self { conn })
+        let mut store = Self { conn };
+        store.ensure_fts_rowid_alignment()?;
+        Ok(store)
     }
 
     /// Opens an in-memory FTS5 store (useful for fast deterministic unit tests).
@@ -114,7 +119,49 @@ impl TranscriptFtsStore {
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         conn.execute_batch(FTS_SCHEMA).map_err(|e| e.to_string())?;
-        Ok(Self { conn })
+        let mut store = Self { conn };
+        store.ensure_fts_rowid_alignment()?;
+        Ok(store)
+    }
+
+    /// One-time idempotent migration aligning `provenance_fts.rowid` with
+    /// `fts_docs.rowid` so `index_docs` can delete by indexed `rowid` instead
+    /// of scanning the unindexed `doc_id` column.
+    fn ensure_fts_rowid_alignment(&mut self) -> Result<(), String> {
+        let aligned: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM fts_sync_state WHERE key = ?1",
+                params![FTS_ROWID_ALIGNED_KEY],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("check FTS rowid alignment: {e}"))?;
+        if aligned.as_deref() == Some("1") {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("begin FTS rowid alignment tx: {e}"))?;
+        tx.execute("DELETE FROM provenance_fts", [])
+            .map_err(|e| format!("clear provenance_fts during alignment: {e}"))?;
+        tx.execute(
+            "INSERT INTO provenance_fts (rowid, doc_id, source_kind, session_id, file_path, timestamp, body)
+             SELECT rowid, doc_id, source_kind, session_id, COALESCE(file_path, ''), timestamp, body
+             FROM fts_docs",
+            [],
+        )
+        .map_err(|e| format!("rebuild provenance_fts during alignment: {e}"))?;
+        tx.execute(
+            "INSERT INTO fts_sync_state (key, value) VALUES (?1, '1')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![FTS_ROWID_ALIGNED_KEY],
+        )
+        .map_err(|e| format!("mark FTS rowid alignment complete: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit FTS rowid alignment tx: {e}"))?;
+        Ok(())
     }
 
     /// Upserts a batch of [`ProvenanceDoc`] records in a single transaction,
@@ -130,8 +177,11 @@ impl TranscriptFtsStore {
             .map_err(|e| format!("begin FTS tx: {e}"))?;
         let mut count = 0usize;
         {
+            let mut sel_rowid = tx
+                .prepare("SELECT rowid FROM fts_docs WHERE doc_id = ?1")
+                .map_err(|e| e.to_string())?;
             let mut del_fts = tx
-                .prepare("DELETE FROM provenance_fts WHERE doc_id = ?1")
+                .prepare("DELETE FROM provenance_fts WHERE rowid = ?1")
                 .map_err(|e| e.to_string())?;
             let mut ins_doc = tx
                 .prepare(
@@ -142,13 +192,14 @@ impl TranscriptFtsStore {
                        session_id  = excluded.session_id,
                        file_path   = excluded.file_path,
                        timestamp   = excluded.timestamp,
-                       body        = excluded.body",
+                       body        = excluded.body
+                     RETURNING rowid",
                 )
                 .map_err(|e| e.to_string())?;
             let mut ins_fts = tx
                 .prepare(
-                    "INSERT INTO provenance_fts (doc_id, source_kind, session_id, file_path, timestamp, body)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO provenance_fts (rowid, doc_id, source_kind, session_id, file_path, timestamp, body)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )
                 .map_err(|e| e.to_string())?;
 
@@ -159,21 +210,31 @@ impl TranscriptFtsStore {
                 let timestamp = scrub_for_index(&doc.timestamp);
                 let body = scrub_for_index(&doc.body);
 
-                del_fts
-                    .execute(params![doc.doc_id])
-                    .map_err(|e| e.to_string())?;
-                ins_doc
-                    .execute(params![
-                        doc.doc_id,
-                        source_kind,
-                        session_id,
-                        file_path,
-                        timestamp,
-                        body
-                    ])
+                if let Some(existing_rowid) = sel_rowid
+                    .query_row(params![doc.doc_id], |row| row.get::<_, i64>(0))
+                    .optional()
+                    .map_err(|e| e.to_string())?
+                {
+                    del_fts
+                        .execute(params![existing_rowid])
+                        .map_err(|e| e.to_string())?;
+                }
+                let rowid: i64 = ins_doc
+                    .query_row(
+                        params![
+                            doc.doc_id,
+                            source_kind,
+                            session_id,
+                            file_path,
+                            timestamp,
+                            body
+                        ],
+                        |row| row.get(0),
+                    )
                     .map_err(|e| e.to_string())?;
                 ins_fts
                     .execute(params![
+                        rowid,
                         doc.doc_id,
                         source_kind,
                         session_id,
@@ -245,6 +306,8 @@ impl TranscriptFtsStore {
     /// this FTS5 index.
     pub fn sync_repo_sources(&mut self, repo_path: &str) -> Result<usize, String> {
         let mut docs = Vec::new();
+        let mut pending_ledger_id: Option<i64> = None;
+        let mut pending_cp_watermark: Option<(String, u64)> = None;
 
         // 1) Ledger events since last synced id.
         if ledger::is_initialised(repo_path) {
@@ -301,18 +364,30 @@ impl TranscriptFtsStore {
                     });
                 }
                 if max_id > last_id {
-                    let _ = self.conn.execute(
-                        "INSERT INTO fts_sync_state (key, value) VALUES ('last_ledger_id', ?1)
-                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                        params![max_id.to_string()],
-                    );
+                    pending_ledger_id = Some(max_id);
                 }
             }
         }
 
-        // 2) Turn checkpoints (with branch, label, ref_name, session_id).
-        if let Ok(list) = turn_checkpoint::list_turn_checkpoints(repo_path, 200) {
+        // 2) Turn checkpoints newer than the per-line millisecond watermark.
+        if let Ok(list) =
+            turn_checkpoint::list_turn_checkpoints_since_by_key(repo_path, 200, |line_key| {
+                let wm_key = format!("{TURN_CHECKPOINT_WATERMARK_PREFIX}{line_key}");
+                self.conn
+                    .query_row(
+                        "SELECT value FROM fts_sync_state WHERE key = ?1",
+                        params![wm_key],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+        {
+            let mut max_cp_stamp: Option<u64> = None;
             for cp in list.entries {
+                if let Ok(stamp_ms) = cp.id.parse::<u64>() {
+                    max_cp_stamp = Some(max_cp_stamp.map_or(stamp_ms, |cur| cur.max(stamp_ms)));
+                }
                 let ts = crate::ledger::ids::iso8601_utc(
                     u64::try_from(cp.created_at)
                         .unwrap_or(0)
@@ -333,9 +408,32 @@ impl TranscriptFtsStore {
                     body,
                 });
             }
+            if let Some(stamp_ms) = max_cp_stamp {
+                pending_cp_watermark = Some((
+                    format!("{TURN_CHECKPOINT_WATERMARK_PREFIX}{}", list.key),
+                    stamp_ms,
+                ));
+            }
         }
 
-        self.index_docs(&docs)
+        let indexed = self.index_docs(&docs)?;
+
+        if let Some(max_id) = pending_ledger_id {
+            let _ = self.conn.execute(
+                "INSERT INTO fts_sync_state (key, value) VALUES ('last_ledger_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![max_id.to_string()],
+            );
+        }
+        if let Some((wm_key, max_stamp_ms)) = pending_cp_watermark {
+            let _ = self.conn.execute(
+                "INSERT INTO fts_sync_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![wm_key, max_stamp_ms.to_string()],
+            );
+        }
+
+        Ok(indexed)
     }
 
     /// Reads the raw SQLite WAL checkpoint state for diagnostics/tests.
@@ -571,5 +669,218 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-ledger-1");
         assert_eq!(hits[0].file_path.as_deref(), Some("src/auth.rs"));
+    }
+
+    #[test]
+    fn fts5_delete_by_rowid_uses_indexed_lookup_plan() {
+        let store = TranscriptFtsStore::open_in_memory().expect("in-memory FTS5");
+        let mut stmt = store
+            .conn
+            .prepare("EXPLAIN QUERY PLAN DELETE FROM provenance_fts WHERE rowid = ?1")
+            .expect("prepare EXPLAIN QUERY PLAN");
+        let details: Vec<String> = stmt
+            .query_map(params![1i64], |row| row.get::<_, String>(3))
+            .expect("query plan")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect plan rows");
+        assert!(
+            details.iter().any(|d| d.contains("INDEX 0:=")),
+            "expected indexed rowid delete plan containing 'INDEX 0:=', got: {details:?}"
+        );
+    }
+
+    #[test]
+    fn fts5_migrates_legacy_misaligned_rowids_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(".devcouncil").join("transcript_fts.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+
+        // Simulate a legacy database where provenance_fts.rowid != fts_docs.rowid
+        // and the fts_rowid_aligned marker is absent.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(FTS_SCHEMA).unwrap();
+            conn.execute(
+                "INSERT INTO fts_docs (rowid, doc_id, source_kind, session_id, file_path, timestamp, body)
+                 VALUES (1, 'doc-a', 'transcript', 'sess-1', 'src/a.rs', '2026-11-28T00:00:00Z', 'legacy_alpha_term')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO fts_docs (rowid, doc_id, source_kind, session_id, file_path, timestamp, body)
+                 VALUES (2, 'doc-b', 'ledger', 'sess-2', NULL, '2026-11-28T00:01:00Z', 'legacy_beta_term')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO provenance_fts (rowid, doc_id, source_kind, session_id, file_path, timestamp, body)
+                 VALUES (100, 'doc-a', 'transcript', 'sess-1', 'src/a.rs', '2026-11-28T00:00:00Z', 'legacy_alpha_term')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO provenance_fts (rowid, doc_id, source_kind, session_id, file_path, timestamp, body)
+                 VALUES (200, 'doc-b', 'ledger', 'sess-2', '', '2026-11-28T00:01:00Z', 'legacy_beta_term')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut store = TranscriptFtsStore::open(&db_path).expect("open migrates legacy DB");
+        let marker: String = store
+            .conn
+            .query_row(
+                "SELECT value FROM fts_sync_state WHERE key = ?1",
+                params![FTS_ROWID_ALIGNED_KEY],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(marker, "1");
+
+        let mismatched: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM fts_docs d
+                 LEFT JOIN provenance_fts f ON f.rowid = d.rowid AND f.doc_id = d.doc_id
+                 WHERE f.rowid IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mismatched, 0);
+
+        // Updating doc-a must replace the aligned row cleanly without leaving stale hits.
+        store
+            .index_docs(&[ProvenanceDoc {
+                doc_id: "doc-a".into(),
+                source_kind: "transcript".into(),
+                session_id: "sess-1".into(),
+                file_path: Some("src/a.rs".into()),
+                timestamp: "2026-11-28T00:05:00Z".into(),
+                body: "updated_gamma_term".into(),
+            }])
+            .unwrap();
+        assert!(store.search("legacy_alpha_term", 10).unwrap().is_empty());
+        assert_eq!(store.search("updated_gamma_term", 10).unwrap().len(), 1);
+        assert_eq!(store.search("legacy_beta_term", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn fts5_handles_duplicate_doc_id_updates_within_single_batch() {
+        let mut store = TranscriptFtsStore::open_in_memory().expect("in-memory FTS5");
+        let docs = vec![
+            ProvenanceDoc {
+                doc_id: "dup-1".into(),
+                source_kind: "transcript".into(),
+                session_id: "sess-dup".into(),
+                file_path: Some("src/dup.rs".into()),
+                timestamp: "2026-11-28T00:10:00Z".into(),
+                body: "first_obsolete_token".into(),
+            },
+            ProvenanceDoc {
+                doc_id: "dup-1".into(),
+                source_kind: "transcript".into(),
+                session_id: "sess-dup".into(),
+                file_path: Some("src/dup.rs".into()),
+                timestamp: "2026-11-28T00:11:00Z".into(),
+                body: "second_fresh_token".into(),
+            },
+        ];
+        assert_eq!(store.index_docs(&docs).unwrap(), 2);
+
+        let fts_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM provenance_fts", [], |r| r.get(0))
+            .unwrap();
+        let docs_count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM fts_docs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fts_count, 1);
+        assert_eq!(docs_count, 1);
+        assert!(store.search("first_obsolete_token", 10).unwrap().is_empty());
+        assert_eq!(store.search("second_fresh_token", 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sync_repo_sources_watermarks_turn_checkpoints_and_handles_same_second_stamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-q", "-b", "main"]);
+        for (k, v) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+            ("core.autocrlf", "false"),
+        ] {
+            crate::test_support::git_in(&repo, &["config", k, v]);
+        }
+        std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "tracked.txt"]);
+        crate::test_support::git_in(&repo, &["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(&repo);
+
+        let index_dir = tempfile::tempdir().unwrap();
+        let mut cfg = turn_checkpoint::CaptureConfig {
+            now_ms: 50_000_100,
+            index_dir: Some(index_dir.path().to_path_buf()),
+            ..turn_checkpoint::CaptureConfig::production()
+        };
+
+        std::fs::write(repo.join("tracked.txt"), "step1\n").unwrap();
+        let cp1 = turn_checkpoint::capture_turn_checkpoint(
+            &repo_str,
+            &turn_checkpoint::CaptureRequest {
+                event: turn_checkpoint::TurnEvent::TurnStart,
+                session_id: Some("sess-wm"),
+                label: Some("alpha_checkpoint_one"),
+            },
+            &cfg,
+        );
+        assert_eq!(cp1.outcome, turn_checkpoint::CaptureOutcome::Captured);
+
+        // Second checkpoint in the exact same second (created_at == 50_000).
+        cfg.now_ms = 50_000_250;
+        std::fs::write(repo.join("tracked.txt"), "step2\n").unwrap();
+        let cp2 = turn_checkpoint::capture_turn_checkpoint(
+            &repo_str,
+            &turn_checkpoint::CaptureRequest {
+                event: turn_checkpoint::TurnEvent::TurnEnd,
+                session_id: Some("sess-wm"),
+                label: Some("beta_checkpoint_two"),
+            },
+            &cfg,
+        );
+        assert_eq!(cp2.outcome, turn_checkpoint::CaptureOutcome::Captured);
+
+        let db_path = fts_db_path(&repo_str);
+        let mut store = TranscriptFtsStore::open(&db_path).unwrap();
+
+        // First sync indexes both checkpoints.
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap(), 2);
+        // Steady-state second sync returns 0 indexed docs.
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap(), 0);
+
+        // Third checkpoint still within the same second (50_000_900 ms) must not be skipped.
+        cfg.now_ms = 50_000_900;
+        std::fs::write(repo.join("tracked.txt"), "step3\n").unwrap();
+        let cp3 = turn_checkpoint::capture_turn_checkpoint(
+            &repo_str,
+            &turn_checkpoint::CaptureRequest {
+                event: turn_checkpoint::TurnEvent::TurnEnd,
+                session_id: Some("sess-wm"),
+                label: Some("gamma_checkpoint_three"),
+            },
+            &cfg,
+        );
+        assert_eq!(cp3.outcome, turn_checkpoint::CaptureOutcome::Captured);
+
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap(), 1);
+        assert_eq!(store.sync_repo_sources(&repo_str).unwrap(), 0);
+
+        assert_eq!(store.search("alpha_checkpoint_one", 10).unwrap().len(), 1);
+        assert_eq!(store.search("beta_checkpoint_two", 10).unwrap().len(), 1);
+        assert_eq!(store.search("gamma_checkpoint_three", 10).unwrap().len(), 1);
     }
 }
