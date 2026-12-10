@@ -1,4 +1,6 @@
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
+import type { MaviDefaultAgent } from "./prefs.svelte";
+import type { MaviBackendCapabilities } from "./types";
 
 export type TriggerKind = "/" | "@" | "&";
 
@@ -23,7 +25,7 @@ export interface SlashCommandItem {
 
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: MaviDefaultAgent;
   readonly agentLabel: string;
   readonly model: string | null;
   readonly label: string;
@@ -372,12 +374,14 @@ export function filterRepoFiles(
 }
 
 /**
- * Builds the combined agent and model list for `&` completion from Claude Code
- * aliases/catalog and Antigravity's loaded catalog.
+ * Builds the combined agent and model list for `&` completion from Claude Code,
+ * Codex, configured ACP backends, and Antigravity's loaded catalog.
  */
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
+  codex?: readonly { id: string; label: string | null }[];
   agy?: readonly { id: string; label: string | null }[];
+  backends?: readonly MaviBackendCapabilities[];
 }): AgentModelOption[] {
   const options: AgentModelOption[] = [
     {
@@ -390,15 +394,39 @@ export function buildAgentModelOptions(catalogs: {
       isAgentDefault: true,
     },
     {
-      id: "agy",
-      agent: "agy",
-      agentLabel: "Antigravity",
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
       model: null,
-      label: "Antigravity",
-      detail: "Use Antigravity's default model",
+      label: "Codex",
+      detail: "Use Codex's default model",
       isAgentDefault: true,
     },
   ];
+
+  for (const backend of catalogs.backends ?? []) {
+    if (backend.backend !== "acp" || !backend.launcher_id) continue;
+    const agent = `acp:${backend.launcher_id}` as MaviDefaultAgent;
+    options.push({
+      id: agent,
+      agent,
+      agentLabel: backend.label,
+      model: null,
+      label: backend.label,
+      detail: `Use ${backend.label} (ACP)`,
+      isAgentDefault: true,
+    });
+  }
+
+  options.push({
+    id: "agy",
+    agent: "agy",
+    agentLabel: "Antigravity",
+    model: null,
+    label: "Antigravity",
+    detail: "Use Antigravity's default model",
+    isAgentDefault: true,
+  });
 
   const claudeLabels = new Map<string, string | null>();
   for (const entry of catalogs.claude ?? []) {
@@ -427,6 +455,21 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Claude Code model",
+    });
+  }
+
+  const seenCodex = new Set<string>();
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
     });
   }
 

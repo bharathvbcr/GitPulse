@@ -219,7 +219,7 @@ describe("MaviNewThread attachments", () => {
     expect(newThreadSource).toContain("terminalDropZones.endInAppDrag()");
     expect(newThreadSource).toContain("extractClipboardImageFiles(event.clipboardData)");
     expect(newThreadSource).toContain("formatAttachmentsForPlainPrompt(finalMessage, attachments, repoPath)");
-    expect(newThreadSource).toContain("attachments: attachments.length > 0 ? [...attachments] : undefined");
+    expect(newThreadSource).toContain("attachments: supportsAttachments && attachments.length > 0 ? [...attachments] : undefined");
     expect(newThreadSource).toContain("Local file paths cannot be read directly on the remote SSH host; inline images still work.");
     expect(newThreadSource).toContain("Clipboard images without a file path can't be sent directly to Antigravity; save the image to a file first.");
   });

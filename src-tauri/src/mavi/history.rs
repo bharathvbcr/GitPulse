@@ -488,6 +488,199 @@ pub(crate) fn unavailable(reason: &str) -> History {
     }
 }
 
+/// Optional environment override for tests so transcript archives never touch
+/// the user's real Waylode application data directory.
+pub(crate) const ARCHIVE_DIR_ENV: &str = "WAYLODE_MAVI_TRANSCRIPT_DIR";
+
+/// Per-thread archive file size cap (4 MiB). When exceeded, older lines are
+/// trimmed on a line boundary so disk growth stays bounded.
+pub(crate) const MAX_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Target size after trimming an oversized archive file (3 MiB).
+const ARCHIVE_TRIM_TARGET_BYTES: usize = 3 * 1024 * 1024;
+
+fn archive_root() -> Option<std::path::PathBuf> {
+    if let Some(dir) = std::env::var_os(ARCHIVE_DIR_ENV) {
+        if !dir.is_empty() {
+            return Some(std::path::PathBuf::from(dir));
+        }
+    }
+    crate::tool_config::default_config_dir().map(|d| d.join("mavi-transcripts"))
+}
+
+/// Validates and normalizes an archive key (thread key or conversation id) so
+/// it can safely name a single `.jsonl` file inside the archive directory.
+pub(crate) fn sanitize_archive_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    if trimmed.starts_with('.') || trimmed.contains("..") {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+fn archive_path_in(root: &Path, archive_key: &str) -> Option<std::path::PathBuf> {
+    let safe = sanitize_archive_key(archive_key)?;
+    Some(root.join(format!("{safe}.jsonl")))
+}
+
+/// Whether a prepared timeline line should be persisted into the backend-neutral
+/// transcript archive. Drops ephemeral streaming deltas and prior history
+/// wrapper markers so repeated resumes never nest markers.
+fn should_archive_line(line: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    match v.get("type").and_then(Value::as_str) {
+        Some("stream_event")
+        | Some("mavi_history")
+        | Some("mavi_history_end")
+        | Some("mavi_reconnecting")
+        | Some("mavi_reconnected")
+        | Some("mavi_exit") => false,
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Appends one already-prepared (slimmed & redacted) timeline line to the
+/// backend-neutral archive for `archive_key`, keeping file size bounded.
+pub(crate) fn append_archive_line(archive_key: &str, line: &str) {
+    let Some(root) = archive_root() else {
+        return;
+    };
+    append_archive_line_in(&root, archive_key, line);
+}
+
+pub(crate) fn append_archive_line_in(root: &Path, archive_key: &str, line: &str) {
+    if !should_archive_line(line) {
+        return;
+    }
+    let Some(path) = archive_path_in(root, archive_key) else {
+        return;
+    };
+    if std::fs::create_dir_all(root).is_err() {
+        return;
+    }
+    // Always re-run through wire::prepare so no unredacted secret can land on disk.
+    let prepared = wire::prepare(line.to_owned());
+    if !prepared.keep {
+        return;
+    }
+    use std::io::Write;
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    if writeln!(file, "{}", prepared.text).is_err() {
+        return;
+    }
+    let len = file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+    drop(file);
+    if len > MAX_ARCHIVE_BYTES {
+        let _ = trim_archive_file(&path, ARCHIVE_TRIM_TARGET_BYTES);
+    }
+}
+
+fn trim_archive_file(path: &Path, target_bytes: usize) -> std::io::Result<()> {
+    let (tail, _) = read_tail(path, target_bytes as u64)?;
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, tail)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Loads earlier turns from the backend-neutral transcript archive for Codex
+/// and ACP threads, checking the candidate keys in order (e.g. `resume` id,
+/// then stable `thread_key`).
+pub(crate) fn load_archive_any(keys: &[&str]) -> Option<History> {
+    let root = archive_root()?;
+    for key in keys {
+        if let Some(history) = load_archive_in(&root, key) {
+            return Some(history);
+        }
+    }
+    None
+}
+
+pub(crate) fn load_archive_in(root: &Path, archive_key: &str) -> Option<History> {
+    let path = archive_path_in(root, archive_key)?;
+    if !path.is_file() {
+        return None;
+    }
+    let (text, cut) = read_tail(&path, MAX_READ_BYTES).ok()?;
+    convert_archive(&text, cut)
+}
+
+/// Converts archived Mavi NDJSON lines into a [`History`] ready to seed the
+/// session replay ring on resume.
+pub(crate) fn convert_archive(text: &str, cut: bool) -> Option<History> {
+    let mut out: Vec<String> = Vec::new();
+    let mut turns: u32 = 0;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(mut value) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let kind = value
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(
+            kind,
+            "" | "stream_event" | "mavi_history" | "mavi_history_end" | "mavi_exit"
+        ) {
+            continue;
+        }
+        if kind == "mavi_user" {
+            turns += 1;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("history".into(), json!(true));
+                obj.insert("turn".into(), json!(turns));
+            }
+        } else if kind == "result" {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("mavi_history".into(), json!(true));
+            }
+        }
+        out.push(value.to_string());
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let mut truncated = cut;
+    if out.len() > MAX_LINES {
+        out.drain(..out.len() - MAX_LINES);
+        truncated = true;
+    }
+    let mut lines = Vec::with_capacity(out.len() + 2);
+    lines.push(wire::synthetic(
+        "mavi_history",
+        json!({"available": true, "turns": turns, "truncated": truncated}),
+    ));
+    lines.extend(out.into_iter().map(|line| wire::prepare(line).text));
+    lines.push(wire::synthetic("mavi_history_end", json!({"turns": turns})));
+    Some(History {
+        lines,
+        turns,
+        resumed: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -733,6 +926,41 @@ mod tests {
         );
         assert!(parse_remote_tail(b"", 10).is_err());
         assert!(parse_remote_tail(b"no size\nx", 10).is_err());
+    }
+
+    #[test]
+    fn backend_neutral_archive_roundtrips_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = "thr-codex-archive-1";
+        let secret = "sk-ant-api03-1234567890abcdef1234567890abcdef1234567890";
+        let user_line = wire::synthetic(
+            "mavi_user",
+            serde_json::json!({ "text": format!("use key {secret}") }),
+        );
+        let assistant_line = serde_json::json!({
+            "type": "assistant",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": "Done." }] }
+        })
+        .to_string();
+        let result_line = serde_json::json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false
+        })
+        .to_string();
+        append_archive_line_in(dir.path(), key, &user_line);
+        append_archive_line_in(dir.path(), key, &assistant_line);
+        append_archive_line_in(dir.path(), key, &result_line);
+
+        let loaded = load_archive_in(dir.path(), key).expect("archive should load");
+        assert_eq!(loaded.turns, 1);
+        assert!(loaded.lines.len() >= 3);
+        let joined = loaded.lines.join("\n");
+        assert!(
+            !joined.contains(secret),
+            "secret must be redacted before landing in archive"
+        );
+        assert!(joined.contains("Done."));
     }
 }
 

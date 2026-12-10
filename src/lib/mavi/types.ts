@@ -28,6 +28,7 @@ export interface MaviRateLimit {
 export interface MaviSummary {
   readonly id: string;
   readonly backend: MaviBackend;
+  readonly launcher_id?: string;
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
@@ -88,6 +89,23 @@ export interface MaviProbe {
   readonly message: string;
   readonly root: string | null;
   readonly millis: number;
+}
+
+/** `MaviBackendCapabilities` in mod.rs (`cmd_mavi_backends`). */
+export interface MaviBackendCapabilities {
+  readonly backend: MaviBackend;
+  readonly id: string;
+  readonly label: string;
+  readonly launcher_id?: string | null;
+  readonly installed: boolean;
+  readonly binary: string;
+  readonly supports_local: boolean;
+  readonly supports_ssh: boolean;
+  readonly supports_resume: boolean;
+  readonly supports_live_mode_switch: boolean;
+  readonly supports_attachments: boolean;
+  readonly local_modes: readonly string[];
+  readonly ssh_modes: readonly string[];
 }
 
 /** `MaviTranscriptState` in src-tauri/src/mavi/history.rs. */

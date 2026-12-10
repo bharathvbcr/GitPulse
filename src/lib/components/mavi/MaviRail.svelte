@@ -12,7 +12,7 @@
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import { STATUS_LABEL, STATUS_PRIORITY, backendLabel, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
   import { formatRateLimitCountdown } from "../../mavi/rateLimit";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
@@ -51,7 +51,8 @@
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const backendText = `${backendLabel(record).toLowerCase()} ${record.backend}`;
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText} ${backendText}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
       const key = `${record.target.kind}:${label}`;
@@ -132,13 +133,18 @@
   async function remove(record: ThreadRecord) {
     const summary = maviStore.summaryOf(record);
     const live = !!summary && summary.phase !== "ended";
+    const backendName = backendLabel(record);
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
-        ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        `. ${backendName} keeps its conversation transcript` +
+        (record.conversationId
+          ? record.backend === "claude"
+            ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.`
+            : ` (id ${record.conversationId}).`
+          : "."),
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
@@ -273,6 +279,9 @@
                 ></span>
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
+                  <span class="block truncate text-micro text-textMuted">
+                    {backendLabel(record)}{record.target.kind === "ssh" ? " · SSH" : ""}{status === "not_running" && record.conversationId ? " · Resumable" : ""}
+                  </span>
                   <span
                     class="block text-micro"
                     class:tabular-nums={rlResumeAt !== null}

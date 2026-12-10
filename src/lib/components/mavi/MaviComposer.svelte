@@ -20,6 +20,8 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
+  import type { MaviDefaultAgent } from "../../mavi/prefs.svelte";
+  import { maviStore } from "../../mavi/store.svelte";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import {
     applyTriggerReplacement,
@@ -53,6 +55,7 @@
     onDropFiles,
     mode = "ask",
     remote = false,
+    supportsAttachments = true,
     onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
@@ -87,19 +90,21 @@
     mode?: MaviModeId;
     /** The thread runs over ssh, so the mode pill offers only the remote modes. */
     remote?: boolean;
+    /** False when the active backend does not accept file/image attachments. */
+    supportsAttachments?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
-    pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
+    pendingHandoff?: { agent: MaviDefaultAgent; model: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
-    onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
+    onPickAgentModel?: (agent: MaviDefaultAgent, model: string | null) => void;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
   } = $props();
@@ -168,7 +173,7 @@
       agyCatalogState?.status === "ready"
         ? agyCatalogState.catalog.models
         : agyCatalogState?.previous?.models;
-    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels });
+    return buildAgentModelOptions({ claude: claudeModels, agy: agyModels, backends: maviStore.backends });
   });
 
   let slashCommands = $derived(
@@ -570,7 +575,13 @@
     {#if pendingHandoff}
       <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {pendingHandoff.agent === "agy" ? "Hand off to Antigravity" : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
+          {pendingHandoff.agent === "agy"
+            ? "Hand off to Antigravity"
+            : pendingHandoff.agent === "codex"
+              ? "New Codex thread"
+              : pendingHandoff.agent.startsWith("acp:")
+                ? `New ${maviStore.backends.find((b) => b.backend === "acp" && b.launcher_id === pendingHandoff.agent.slice(4))?.label ?? pendingHandoff.agent.slice(4)} thread`
+                : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
         </span>
         <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
         <button
@@ -672,9 +683,9 @@
               type="button"
               class="gp-icon-btn"
               data-size="sm"
-              {disabled}
+              disabled={disabled || !supportsAttachments}
               aria-label="Attach files"
-              title="Attach files (/attach)"
+              title={supportsAttachments ? "Attach files (/attach)" : "This backend does not support file attachments yet"}
               onmousedown={(e) => e.preventDefault()}
               onclick={() => void triggerAttach()}
             >

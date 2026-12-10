@@ -436,12 +436,13 @@ const PROBE_SCRIPT_MARK_DIR: &str = "MAVI_NO_DIR";
 const PROBE_SCRIPT_MARK_AGENT: &str = "MAVI_AGENT_OK";
 const PROBE_SCRIPT_MARK_REPO: &str = "MAVI_NOT_REPO";
 
-fn probe_script(dir: &str) -> String {
+pub(crate) fn probe_script_for(dir: &str, binary: &str) -> String {
     in_sh(&format!(
         "cd {} 2>/dev/null || {{ echo {PROBE_SCRIPT_MARK_DIR}; exit 0; }}; {REMOTE_PATH_PREFIX}; \
-         command -v claude >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
+         command -v {} >/dev/null 2>&1 && echo {PROBE_SCRIPT_MARK_AGENT}; \
          git rev-parse --show-toplevel 2>/dev/null || echo {PROBE_SCRIPT_MARK_REPO}",
-        quoted_dir(dir)
+        quoted_dir(dir),
+        quote(binary),
     ))
 }
 
@@ -450,6 +451,19 @@ pub(crate) fn classify_probe(
     exit: Option<i32>,
     stdout: &str,
     stderr: &str,
+) -> (MaviProbeKind, String, Option<String>) {
+    classify_probe_for(exit, stdout, stderr, "claude", "Claude Code", None)
+}
+
+/// Backend-aware variant of [`classify_probe`] reporting the target binary and
+/// display label in ready / agent-missing messages.
+pub(crate) fn classify_probe_for(
+    exit: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+    binary: &str,
+    label: &str,
+    host: Option<&str>,
 ) -> (MaviProbeKind, String, Option<String>) {
     let err = stderr.to_ascii_lowercase();
     if exit == Some(255) || exit.is_none() && !err.is_empty() {
@@ -504,11 +518,12 @@ pub(crate) fn classify_probe(
         );
     }
     if !stdout.contains(PROBE_SCRIPT_MARK_AGENT) {
-        return (
-            MaviProbeKind::AgentMissing,
-            "Claude Code is not installed on the host, or not on its PATH.".into(),
-            None,
-        );
+        let missing_msg = if binary == "claude" && label == "Claude Code" {
+            "Claude Code is not installed on the host, or not on its PATH.".into()
+        } else {
+            format!("{label} ({binary}) is not installed on the host, or not on its PATH.")
+        };
+        return (MaviProbeKind::AgentMissing, missing_msg, None);
     }
     if stdout.contains(PROBE_SCRIPT_MARK_REPO) {
         return (
@@ -522,11 +537,21 @@ pub(crate) fn classify_probe(
         .map(str::trim)
         .find(|l| l.starts_with('/'))
         .map(str::to_owned);
-    (MaviProbeKind::Ok, "Ready.".into(), root)
+    let ready_msg = match host {
+        Some(h) if !h.trim().is_empty() => format!("{label} ready on {h}"),
+        _ => "Ready.".into(),
+    };
+    (MaviProbeKind::Ok, ready_msg, root)
 }
 
-/// Asks the host whether Mavi can run in `dir`, within [`PROBE_DEADLINE`].
+/// Asks the host whether Mavi can run `claude` in `dir`, within [`PROBE_DEADLINE`].
+#[allow(dead_code)]
 pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
+    probe_for(host, dir, "claude", "Claude Code")
+}
+
+/// Asks the host whether Mavi can run `binary` (`label`) in `dir`, within [`PROBE_DEADLINE`].
+pub(crate) fn probe_for(host: &str, dir: &str, binary: &str, label: &str) -> MaviProbe {
     let started = Instant::now();
     let done = |kind, message: String, root| MaviProbe {
         kind,
@@ -548,6 +573,14 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
             None,
         );
     }
+    let binary = binary.trim();
+    if binary.is_empty() || binary.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return done(
+            MaviProbeKind::Failed,
+            "Invalid agent binary name.".into(),
+            None,
+        );
+    }
     use crate::engine::process::{self, Incomplete};
     let Some(program) = process::find_external_tool("ssh") else {
         return done(
@@ -558,7 +591,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     };
     // Through the process seam: its deadline stops ssh (and anything it
     // started), and both streams are capped.
-    let args = ssh_args(host, &probe_script(dir));
+    let args = ssh_args(host, &probe_script_for(dir, binary));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -592,7 +625,8 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
-    let (kind, message, root) = classify_probe(code, &stdout, &stderr);
+    let (kind, message, root) =
+        classify_probe_for(code, &stdout, &stderr, binary, label, Some(host));
     done(kind, message, root)
 }
 
@@ -1400,5 +1434,30 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
             resume.err().as_deref(),
             Some("Claude Code saved no conversation with this id on the host.")
         );
+    }
+
+    #[test]
+    fn probe_script_and_classification_support_non_claude_backends() {
+        let script = probe_script_for("~/repo", "codex");
+        assert!(
+            script.contains("codex"),
+            "script should look for codex binary"
+        );
+        let (kind, msg, root) =
+            classify_probe_for(Some(0), "NO_AGENT\n", "", "codex", "Codex", Some("devbox"));
+        assert_eq!(kind, MaviProbeKind::AgentMissing);
+        assert!(msg.contains("Codex"));
+        assert!(root.is_none());
+        let ok_stdout = format!("{PROBE_SCRIPT_MARK_AGENT}\n/home/dev/repo\n");
+        let (ok_kind, _, ok_root) = classify_probe_for(
+            Some(0),
+            &ok_stdout,
+            "",
+            "opencode",
+            "OpenCode",
+            Some("devbox"),
+        );
+        assert_eq!(ok_kind, MaviProbeKind::Ok);
+        assert_eq!(ok_root.as_deref(), Some("/home/dev/repo"));
     }
 }

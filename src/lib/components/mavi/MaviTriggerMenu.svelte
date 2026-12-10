@@ -83,6 +83,11 @@
     return { dir: path.slice(0, slash + 1), name: path.slice(slash + 1) };
   }
 
+  function agentIconKind(agent: AgentModelOption["agent"]): "claude" | "codex" | "agy" | "shell" {
+    if (agent === "claude" || agent === "codex" || agent === "agy") return agent;
+    return "shell";
+  }
+
   $effect(() => {
     const idx = selectedIndex;
     if (!trigger || !listEl) return;
@@ -204,7 +209,7 @@
               onmouseenter={() => onHoverIndex(i)}
               onclick={() => onSelectAgentModel(opt)}
             >
-              <LauncherIcon kind={opt.agent} size={13} />
+              <LauncherIcon kind={agentIconKind(opt.agent)} size={13} />
               <span class="text-xs font-medium text-textPrimary shrink-0">{opt.label}</span>
               <span
                 class="gp-chip shrink-0"

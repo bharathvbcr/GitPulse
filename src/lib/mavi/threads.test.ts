@@ -54,6 +54,7 @@ describe("thread records in storage", () => {
         key: "loose",
         sessionId: null,
         title: "Untitled thread",
+        backend: "claude",
         target: { kind: "ssh", host: "gpu", dir: "~/x" },
         mode: "ask",
         model: null,
@@ -64,6 +65,45 @@ describe("thread records in storage", () => {
         movedToTerminalAt: null,
       },
     ]);
+  });
+
+  it("persists Codex and ACP backends with non-UUID conversation ids", () => {
+    const storage = new MemoryStorage();
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        {
+          key: "codex-1",
+          backend: "codex",
+          target: { kind: "ssh", host: "gpu", dir: "~/repo" },
+          conversationId: "thr-codex-42",
+          title: "Codex SSH",
+        },
+        {
+          key: "acp-1",
+          backend: "acp",
+          launcherId: "opencode",
+          launcherLabel: "OpenCode",
+          target: { kind: "local", root: "/code/app" },
+          conversationId: "sess:acp-99",
+          title: "OpenCode local",
+        },
+      ]),
+    );
+    const records = readThreadRecords(storage);
+    expect(records).toHaveLength(2);
+    expect(records[0]).toMatchObject({
+      key: "codex-1",
+      backend: "codex",
+      conversationId: "thr-codex-42",
+    });
+    expect(records[1]).toMatchObject({
+      key: "acp-1",
+      backend: "acp",
+      launcherId: "opencode",
+      launcherLabel: "OpenCode",
+      conversationId: "sess:acp-99",
+    });
   });
 
   it("reads nothing from no storage, an empty key, or text that is not a list", () => {

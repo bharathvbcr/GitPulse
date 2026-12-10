@@ -27,7 +27,7 @@ export type MaviDensity = "compact" | "comfortable" | "spacious";
 export type MaviTextSize = "sm" | "md" | "lg";
 export type MaviSendKey = "enter" | "mod_enter";
 export type MaviMessageStyle = "bubbles" | "editorial";
-export type MaviDefaultAgent = "claude" | "agy";
+export type MaviDefaultAgent = "claude" | "codex" | "agy" | `acp:${string}`;
 export type MaviSummaryEngine = "claude" | "ai";
 
 export interface MaviPrefs {
@@ -134,7 +134,8 @@ function isMessageStyle(value: unknown): value is MaviMessageStyle {
 }
 
 function isDefaultAgent(value: unknown): value is MaviDefaultAgent {
-  return value === "claude" || value === "agy";
+  if (value === "claude" || value === "codex" || value === "agy") return true;
+  return typeof value === "string" && /^acp:[a-zA-Z0-9._-]{1,64}$/.test(value);
 }
 
 function isSummaryEngine(value: unknown): value is MaviSummaryEngine {
