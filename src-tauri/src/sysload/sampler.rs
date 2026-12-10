@@ -38,6 +38,37 @@ pub const HIBERNATED_CADENCE_MS: u64 = 20_000;
 
 static APP_HIBERNATED: AtomicBool = AtomicBool::new(false);
 
+type TierChangeListener =
+    Box<dyn Fn(super::governor::Tier, super::governor::Tier) -> bool + Send + Sync>;
+
+fn tier_change_listeners() -> &'static Mutex<Vec<TierChangeListener>> {
+    static LISTENERS: OnceLock<Mutex<Vec<TierChangeListener>>> = OnceLock::new();
+    LISTENERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers a callback invoked whenever the host load governor changes [`super::governor::Tier`].
+///
+/// The callback returns `true` to stay registered or `false` to unsubscribe (e.g. when its
+/// target handle has been dropped).
+pub fn register_tier_change_listener(
+    listener: impl Fn(super::governor::Tier, super::governor::Tier) -> bool + Send + Sync + 'static,
+) {
+    tier_change_listeners()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(Box::new(listener));
+}
+
+pub(crate) fn notify_tier_change(prev: super::governor::Tier, next: super::governor::Tier) {
+    if prev == next {
+        return;
+    }
+    let mut listeners = tier_change_listeners()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    listeners.retain(|cb| cb(prev, next));
+}
+
 fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
     static SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
     SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
@@ -878,6 +909,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     let mut slot: u64 = 0;
     let mut was_hibernated_idle = false;
     let mut last_governor_clear = true;
+    let mut last_governor_tier: Option<super::governor::Tier> = None;
     let mut tick = TickStats::default();
     let mut last_sample = None;
     // The governor's held verdict after the last tick's count, for the next
@@ -1145,7 +1177,13 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         if let (Some(origin), Some(now)) = (cpu_origin, super::probe::thread_cpu_ns()) {
             tick.cpu_ns = now.saturating_sub(origin);
         }
-        let governor_clear = status.governor.verdict.tier == super::governor::Tier::Clear
+        let current_tier = status.governor.verdict.tier;
+        if let Some(prev_tier) = last_governor_tier.replace(current_tier) {
+            if prev_tier != current_tier {
+                notify_tier_change(prev_tier, current_tier);
+            }
+        }
+        let governor_clear = current_tier == super::governor::Tier::Clear
             && status.governor.verdict.admit
             && !status.governor.verdict.shed.background
             && !status.governor.verdict.shed.reactive;

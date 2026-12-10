@@ -12,6 +12,7 @@ pub mod git_boundary;
 pub mod os_sandbox;
 pub mod policy;
 pub mod provider_sandbox;
+pub mod rebalancer;
 pub mod reconcile;
 
 pub use backend::{
@@ -34,15 +35,19 @@ pub use os_sandbox::{sanitized_os_sandbox_env, wrap_command, OsSandboxCommand};
 pub use policy::{
     can_execute_host_mutation, can_spawn_child, default_protected_home_rel_paths,
     enforce_posture_floor, expand_protected_git_paths, expand_protected_home_paths, load_policy,
-    protected_git_admin_rel_paths, recommend_container_limits, resolve_core_hooks_path,
-    resolve_git_toplevel, save_policy, ContainerRuntimeKind, CredentialBinding, EffectiveIsolation,
-    EgressMode, EgressPolicy, EnterprisePostureFloor, FloorViolation, IsolationPolicy,
-    IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
-    SignedEnterpriseFloorBundle,
+    protected_git_admin_rel_paths, recommend_container_limits, recommend_container_limits_for_pool,
+    resolve_core_hooks_path, resolve_git_toplevel, save_policy, ContainerRuntimeKind,
+    CredentialBinding, EffectiveIsolation, EgressMode, EgressPolicy, EnterprisePostureFloor,
+    FloorViolation, IsolationPolicy, IsolationPosture, IsolationSpawnSpec, ResourceLimits,
+    SandboxOwner, SignedEnterpriseFloorBundle, MIN_LANE_MEMORY_MIB,
 };
 pub use provider_sandbox::{
     build_claude_permissions_value, build_claude_sandbox_settings, build_claude_sandbox_value,
     detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
     ContainedStrategy,
+};
+pub use rebalancer::{
+    compute_fair_share_targets, plan_lane_admission, rebalance_oci_lanes, RebalanceLaneEntry,
+    RebalanceReport, RebalanceTrigger, DEFAULT_SAFETY_HEADROOM_MIB,
 };
 pub use reconcile::{current_boot_id, reconcile_managed_lanes, ReconcileReport};

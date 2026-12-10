@@ -58,7 +58,10 @@ pub(crate) mod webcontent;
 pub(crate) mod winproc;
 
 pub use exec_probe::ExecLatency;
-pub use isolation::container_lane_memory_budget;
+pub use isolation::{
+    container_lane_memory_budget, host_container_pool_caps, live_host_resource_snapshot,
+    ContainerPoolCaps, HostResourceSnapshot,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use probe::boot_session_uuid;
 pub(crate) use thresholds::format_latency;
@@ -94,8 +97,8 @@ pub use profile::{
     ResourceBudgets, ResourceProfile, COMPACT_MAX_BYTES, STANDARD_MAX_BYTES,
 };
 pub use sampler::{
-    profile, pulse_of, set_app_hibernated, start, start_app, status, HostLoadPulse, HostLoadStatus,
-    PressureInput, Role, SamplerOptions, StopHandle,
+    profile, pulse_of, register_tier_change_listener, set_app_hibernated, start, start_app, status,
+    HostLoadPulse, HostLoadStatus, PressureInput, Role, SamplerOptions, StopHandle,
 };
 pub use sensor::{
     Compressor, CompressorDelta, CompressorSegments, CompressorTrend, Cores, CpuUsage, GpuSample,

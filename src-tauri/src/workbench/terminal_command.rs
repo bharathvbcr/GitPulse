@@ -740,7 +740,9 @@ pub(crate) fn build_container_spawn_spec(
     } else {
         SandboxOwner::OciContainer
     };
-    let limits = crate::sysload::container_lane_memory_budget(&policy.limits, 1);
+    // Preserve requested (sanitized) policy limits here; admission-time budgeting against the
+    // live committed-resource ledger and sysload pressure runs in `terminal::spawn`.
+    let limits = policy.limits.sanitized();
     let norm_provider = provider
         .map(str::trim)
         .filter(|s| !s.is_empty())
