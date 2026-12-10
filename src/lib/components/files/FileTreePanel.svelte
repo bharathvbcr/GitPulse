@@ -77,12 +77,12 @@
     hasUnstagedChanges,
     isUntrackedStatusCode,
     dirtyAncestorCounts,
-    mergeListedAndStatusPaths,
     statusBadgeClass,
     statusBadgeLabel,
     statusMatchesScope,
     statusPathKey,
     summarizeStatuses,
+    unlistedStatusKey,
   } from "../../files/fileStatus";
   import { copyText } from "../../desktop/clipboard";
   import { openInDefaultApp, revealInFileManager } from "../../desktop/openInShell";
@@ -760,11 +760,10 @@
     });
   });
 
+  const listedFileSet = $derived(new Set(files));
+  const unlistedKey = $derived(unlistedStatusKey(listedFileSet, effectiveStatuses));
   let listedPaths = $derived.by(() =>
-    mergeListedAndStatusPaths(
-      files,
-      effectiveStatuses.map((s) => s.path),
-    ),
+    unlistedKey === "" ? files : files.concat(unlistedKey.split("\0")),
   );
 
   /**

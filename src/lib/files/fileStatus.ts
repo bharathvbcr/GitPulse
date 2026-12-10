@@ -149,20 +149,66 @@ export function dirtyAncestorCounts(statusPaths: readonly string[]): Map<string,
 export function mergeListedAndStatusPaths(
   listed: readonly string[],
   statusPaths: readonly string[],
+  listedSet?: ReadonlySet<string>,
 ): readonly string[] {
   // `listed` itself when nothing is added: the tree downstream is rebuilt
   // only when this array's identity changes, so a copy here would rebuild it
   // on every publish.
   if (statusPaths.length === 0) return listed;
-  const seen = new Set(listed);
+  const base = listedSet ?? new Set(listed);
   const extra: string[] = [];
+  let extraSeen: Set<string> | null = null;
   for (const path of statusPaths) {
-    if (seen.has(path)) continue;
-    seen.add(path);
-    extra.push(path);
+    if (base.has(path)) continue;
+    if (extraSeen?.has(path)) continue;
+    if (extra.length === 0) {
+      extra.push(path);
+    } else {
+      if (!extraSeen) {
+        extraSeen = new Set(extra);
+        if (extraSeen.has(path)) continue;
+      }
+      extraSeen.add(path);
+      extra.push(path);
+    }
   }
   if (extra.length === 0) return listed;
   return listed.concat(extra);
+}
+
+/**
+ * Stable key of status paths absent from `listedSet`, sorted, deduplicated,
+ * and joined with NUL. Returning a primitive string lets reactive derivations
+ * keep the same merged array identity across status polls when the unlisted
+ * path set has not changed, skipping full tree rebuilds.
+ */
+export function unlistedStatusKey(
+  listedSet: ReadonlySet<string>,
+  statuses: readonly Pick<StatusLike, "path">[],
+): string {
+  if (statuses.length === 0) return "";
+  let extra: string[] | null = null;
+  let seen: Set<string> | null = null;
+  for (let i = 0; i < statuses.length; i += 1) {
+    const path = statuses[i].path;
+    if (listedSet.has(path)) continue;
+    if (!extra) {
+      extra = [path];
+    } else {
+      if (!seen) {
+        if (extra[0] === path) continue;
+        seen = new Set(extra);
+      } else if (seen.has(path)) {
+        continue;
+      }
+      seen.add(path);
+      extra.push(path);
+    }
+  }
+  if (!extra) return "";
+  if (extra.length === 1) return extra[0];
+  extra.sort();
+  return extra.join("\0");
 }
 
 /**
