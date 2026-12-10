@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import RunnersPanel from "./RunnersPanel.svelte";
+import RunnersPanel from "@waylode/ui/components/runners/RunnersPanel.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "RunnersPanel.svelte"), "utf8");

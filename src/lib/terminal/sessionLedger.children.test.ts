@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
-import InterruptedAgentsNotice from "../components/InterruptedAgentsNotice.svelte";
+import InterruptedAgentsNotice from "@waylode/ui/components/InterruptedAgentsNotice.svelte";
 import {
   interruptedNoticeText,
   normalizeSessionLedgerView,

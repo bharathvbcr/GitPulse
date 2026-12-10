@@ -6,8 +6,8 @@
    * check can see what a re-render leaves behind.
    */
   import { untrack } from "svelte";
-  import MarkDevViewer from "../src/lib/components/files/MarkDevViewer.svelte";
-  import MarkdownBody from "../src/lib/components/MarkdownBody.svelte";
+  import MarkDevViewer from "@waylode/ui/components/files/MarkDevViewer.svelte";
+  import MarkdownBody from "@waylode/ui/components/MarkdownBody.svelte";
 
   type Shown = { filePath: string; text: string; commitBody: string };
   let { initial, width, height = 640 }: { initial: Shown; width: number; height?: number } = $props();

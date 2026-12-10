@@ -12,8 +12,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import StatusBar from "./StatusBar.svelte";
-import TerminalPill from "./TerminalPill.svelte";
+import StatusBar from "@waylode/ui/components/StatusBar.svelte";
+import TerminalPill from "@waylode/ui/components/TerminalPill.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 import { terminalSessions } from "../terminal/sessionRegistry";
 
@@ -169,7 +169,7 @@ describe("terminal pill", () => {
 
   it("lazy-loads TerminalPillMenu as its own chunk so the hover menu stays out of the entry bundle", () => {
     expect(source).not.toMatch(/^\s*import\s+TerminalPillMenu\b/m);
-    expect(source).toContain('import("./TerminalPillMenu.svelte")');
+    expect(source).toContain('import("@waylode/ui/components/TerminalPillMenu.svelte")');
     expect(source).toContain('diagnostics.error("terminal-pill:menu", error)');
     expect(source).toContain("onToggleDock={toggleDock}");
   });

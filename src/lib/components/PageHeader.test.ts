@@ -5,7 +5,7 @@ import { createRawSnippet } from "svelte";
 import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
 import { stripMarkupComments } from "../dom/markupText";
-import PageHeader from "./PageHeader.svelte";
+import PageHeader from "@waylode/ui/components/PageHeader.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 

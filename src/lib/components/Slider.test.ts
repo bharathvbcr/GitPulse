@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ComponentProps } from "svelte";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import Slider, { PAGE_STEPS, pageKeySteps, stepValue } from "./Slider.svelte";
+import Slider, { PAGE_STEPS, pageKeySteps, stepValue } from "@waylode/ui/components/Slider.svelte";
 
 const source = readFileSync(new URL("./Slider.svelte", import.meta.url), "utf8");
 

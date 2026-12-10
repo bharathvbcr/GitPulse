@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { compile } from "svelte/compiler";
-import TaskRefine from "./TaskRefine.svelte";
+import TaskRefine from "@waylode/ui/components/TaskRefine.svelte";
 import { refineResult } from "../workbench/proposals";
 import { refine, task } from "../workbench/proposals.fixtures";
 import type { Task } from "../workbench/client";

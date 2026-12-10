@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { render } from "svelte/server";
-import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
+import BlastRadiusPanel from "@waylode/ui/components/BlastRadiusPanel.svelte";
 import type { ComposedBlastRadius } from "../codeintel/blastCompose";
 import { QUERY_CANCELLED_REASON } from "../codeintel/blastCompose";
 

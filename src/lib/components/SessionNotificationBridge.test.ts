@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
-import SessionNotificationBridge from "./SessionNotificationBridge.svelte";
+import SessionNotificationBridge from "@waylode/ui/components/SessionNotificationBridge.svelte";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
 const read = (...path: string[]) => readFileSync(join(root, ...path), "utf8");

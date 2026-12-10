@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import StoragePanel from "./StoragePanel.svelte";
+import StoragePanel from "@waylode/ui/components/StoragePanel.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "StoragePanel.svelte"), "utf8");

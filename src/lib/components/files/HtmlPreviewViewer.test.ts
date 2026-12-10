@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import HtmlPreviewViewer from "./HtmlPreviewViewer.svelte";
+import HtmlPreviewViewer from "@waylode/ui/components/files/HtmlPreviewViewer.svelte";
 import {
   clearHtmlViewMode,
   clearRememberedHtmlViewModes,

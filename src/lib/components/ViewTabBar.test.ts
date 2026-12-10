@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { get } from "svelte/store";
-import ViewTabBar from "./ViewTabBar.svelte";
+import ViewTabBar from "@waylode/ui/components/ViewTabBar.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
 import { VIEW_NAV } from "../views/viewNav";

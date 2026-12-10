@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import TaskRelations from "./TaskRelations.svelte";
+import TaskRelations from "@waylode/ui/components/TaskRelations.svelte";
 import type { Task, TaskCard } from "../workbench/client";
 import type { TaskReadiness } from "../workbench/readiness";
 import type { AgentInboxThread } from "../agents/inboxTypes";

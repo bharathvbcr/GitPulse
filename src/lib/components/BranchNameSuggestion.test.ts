@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { functionBody } from "../stores/sourceScan";
-import BranchNameSuggestion from "./BranchNameSuggestion.svelte";
+import BranchNameSuggestion from "@waylode/ui/components/BranchNameSuggestion.svelte";
 
 const dir = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(dir, "BranchNameSuggestion.svelte"), "utf8");
@@ -58,7 +58,7 @@ describe("WorktreesPanel hosts the suggestion beside the new-branch field", () =
     expect(branchField).toBeGreaterThan(-1);
     expect(suggestion).toBeGreaterThan(branchField);
     expect(worktrees.slice(branchField, suggestion)).toContain('placeholder="start point"');
-    expect(worktrees).toContain('const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");');
+    expect(worktrees).toContain('const loadBranchNameSuggestion: ViewLoader = () => import("@waylode/ui/components/BranchNameSuggestion.svelte");');
     expect(worktrees).toContain("onUse: (name: string) => (newBranch = name)");
   });
 });

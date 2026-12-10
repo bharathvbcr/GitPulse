@@ -16,7 +16,7 @@ describe("PulseExportModal component", () => {
   it("is the shared Dialog, so it ships with an outro, a labelled dialog role and a close button", () => {
     // The scrim, focus trap, Escape, scrim click, stacking and the in/out
     // transitions used to be hand-rolled here; Dialog.svelte owns them now.
-    expect(source).toContain('import Dialog from "../Dialog.svelte"');
+    expect(source).toContain('import Dialog from "@waylode/ui/components/Dialog.svelte"');
     expect(source).toContain("<Dialog");
     expect(source).toContain('title="Export Pulse summary card"');
     expect(source).not.toContain("gp-scrim");

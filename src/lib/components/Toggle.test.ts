@@ -3,8 +3,8 @@ import { describe, expect, it } from "vitest";
 import type { ComponentProps } from "svelte";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import Toggle, { requestedState } from "./Toggle.svelte";
-import SettingToggle from "./SettingToggle.svelte";
+import Toggle, { requestedState } from "@waylode/ui/components/Toggle.svelte";
+import SettingToggle from "@waylode/ui/components/SettingToggle.svelte";
 
 const source = readFileSync(new URL("./Toggle.svelte", import.meta.url), "utf8");
 

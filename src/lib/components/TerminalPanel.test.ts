@@ -3,8 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalPanel from "./TerminalPanel.svelte";
-import DockHeader from "./DockHeader.svelte";
+import TerminalPanel from "@waylode/ui/components/TerminalPanel.svelte";
+import DockHeader from "@waylode/ui/components/DockHeader.svelte";
 import { stripMarkupTags } from "../dom/markupText";
 import { sessionCountLabel } from "../terminal/sessionList";
 
@@ -42,7 +42,7 @@ describe("TerminalPanel source contracts & safety hygiene", () => {
     // The strip owns which sessions exist, never how one talks to its shell.
     // Asserted as an absence so a session endpoint cannot creep back into the
     // panel and become a second owner of the PTY protocol.
-    expect(source).toContain('import TerminalSession from "./TerminalSession.svelte";');
+    expect(source).toContain('import TerminalSession from "@waylode/ui/components/TerminalSession.svelte";');
     for (const endpoint of [
       "cmd_terminal_spawn",
       "cmd_terminal_write",

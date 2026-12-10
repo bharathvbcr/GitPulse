@@ -1,8 +1,8 @@
 <script lang="ts">
   import { slide } from "svelte/transition";
   import { AlertCircle, Archive, ArrowDown, ArrowUp, ArrowUpRight, Bell, Bot, Check, ChevronDown, ChevronRight, CircleAlert, Command, Copy, FileDiff, FolderOpen, GitBranch, Globe, HeartPulse, History, Layers, LayoutGrid, Moon, Power, RefreshCw, Settings2, ShieldAlert, Sun, Terminal } from "@lucide/svelte";
-  import Logo from "../components/Logo.svelte";
-  import LauncherIcon from "../components/LauncherIcon.svelte";
+  import Logo from "@waylode/ui/components/Logo.svelte";
+  import LauncherIcon from "@waylode/ui/components/LauncherIcon.svelte";
   import type { TabKind } from "../terminal/tabs";
   import { formatAge } from "../storage/format";
   import type { MenuState } from "./menuState";

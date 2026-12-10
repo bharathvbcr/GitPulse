@@ -169,7 +169,7 @@ describe("a wire type has one declaring module", () => {
 });
 
 describe("wire types live in modules, not components", () => {
-  const components = svelteFiles(COMPONENT_ROOT);
+  const components = [...svelteFiles(COMPONENT_ROOT), ...svelteFiles(fileURLToPath(new URL("../packages/waylode-ui/src/components", import.meta.url)))];
 
   it("finds components to scan at all", () => {
     expect(components.length).toBeGreaterThan(30);

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import PermissionsSettings from "./PermissionsSettings.svelte";
+import PermissionsSettings from "@waylode/ui/components/PermissionsSettings.svelte";
 import { DEFAULT_NEVER_REQUESTED_PERMISSIONS } from "../desktop/permissions";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 

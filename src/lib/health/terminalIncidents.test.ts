@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalIncidentsSection from "../components/health/TerminalIncidentsSection.svelte";
+import TerminalIncidentsSection from "@waylode/ui/components/health/TerminalIncidentsSection.svelte";
 import {
   MAX_INCIDENTS_SHOWN,
   describeSender,

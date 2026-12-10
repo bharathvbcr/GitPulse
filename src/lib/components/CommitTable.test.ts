@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import CommitTable from "./CommitTable.svelte";
+import CommitTable from "@waylode/ui/components/CommitTable.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CommitTable.svelte"),

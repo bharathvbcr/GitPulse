@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
-import AwakeSettings from "../components/AwakeSettings.svelte";
+import AwakeSettings from "@waylode/ui/components/AwakeSettings.svelte";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import {
   VENTILATION_SAFETY_NOTICE,

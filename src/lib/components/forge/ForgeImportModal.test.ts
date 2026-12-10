@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ForgeImportModal from "./ForgeImportModal.svelte";
+import ForgeImportModal from "@waylode/ui/components/forge/ForgeImportModal.svelte";
 
 describe("ForgeImportModal", () => {
   it("renders nothing when closed", () => {

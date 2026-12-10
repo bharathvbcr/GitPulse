@@ -1,5 +1,5 @@
 <script lang="ts">
-  import BlameViewer from "../src/lib/components/BlameViewer.svelte";
+  import BlameViewer from "@waylode/ui/components/BlameViewer.svelte";
   import { densityStore } from "../src/lib/stores/densityStore";
   import { interfaceStore } from "../src/lib/stores/interfaceStore";
   import { themeStore } from "../src/lib/stores/themeStore";

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { get } from "svelte/store";
-import PageSearch from "./PageSearch.svelte";
+import PageSearch from "@waylode/ui/components/PageSearch.svelte";
 import { repoStore } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { activeSectionFor } from "../views/viewRegistry";
@@ -166,6 +166,6 @@ describe("PageSearch", () => {
     // The view bar is in the entry chunk; the palette loads the first time the
     // results card has to open.
     expect(source).not.toMatch(/^\s*import\s+\w+\s+from\s+"\.\/CommandPalette\.svelte"/m);
-    expect(source).toContain('import("./CommandPalette.svelte")');
+    expect(source).toContain('import("@waylode/ui/components/CommandPalette.svelte")');
   });
 });

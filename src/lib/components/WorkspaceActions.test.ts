@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { showsWorkspaceControls } from "./WorkspaceActions.svelte";
+import { showsWorkspaceControls } from "@waylode/ui/components/WorkspaceActions.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "WorkspaceActions.svelte"), "utf8");

@@ -3,10 +3,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import LiveSpendHud from "./LiveSpendHud.svelte";
-import PolicyActivity from "./PolicyActivity.svelte";
-import CodeStackViewer from "./CodeStackViewer.svelte";
-import StatusBar from "./StatusBar.svelte";
+import LiveSpendHud from "@waylode/ui/components/LiveSpendHud.svelte";
+import PolicyActivity from "@waylode/ui/components/PolicyActivity.svelte";
+import CodeStackViewer from "@waylode/ui/components/CodeStackViewer.svelte";
+import StatusBar from "@waylode/ui/components/StatusBar.svelte";
 import { TERMINAL_AGENT_SCROLLBACK_DEFAULT, TERMINAL_SCROLLBACK_DEFAULT } from "../terminal/viewControls";
 
 const here = dirname(fileURLToPath(import.meta.url));

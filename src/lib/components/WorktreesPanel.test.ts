@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { escapeRegExp } from "../text/lineSearch";
-import WorktreesPanel from "./WorktreesPanel.svelte";
+import WorktreesPanel from "@waylode/ui/components/WorktreesPanel.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "WorktreesPanel.svelte"),

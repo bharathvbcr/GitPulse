@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { inflateSync } from "node:zlib";
 import { render } from "svelte/server";
 import { describe, expect, it } from "vitest";
-import Logo from "./Logo.svelte";
+import Logo from "@waylode/ui/components/Logo.svelte";
 
 /**
  * The Waylode mark is written out four times, because three of its users

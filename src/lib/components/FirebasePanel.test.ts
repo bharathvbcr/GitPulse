@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import FirebasePanel from "./FirebasePanel.svelte";
+import FirebasePanel from "@waylode/ui/components/FirebasePanel.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "FirebasePanel.svelte"),

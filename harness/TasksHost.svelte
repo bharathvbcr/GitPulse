@@ -1,6 +1,6 @@
 <script lang="ts">
-  import PromptModal from "../src/lib/components/PromptModal.svelte";
-  import TaskBoard from "../src/lib/components/TaskBoard.svelte";
+  import PromptModal from "@waylode/ui/components/PromptModal.svelte";
+  import TaskBoard from "@waylode/ui/components/TaskBoard.svelte";
   let repositoryPath = $state<string | null>(null);
 </script>
 

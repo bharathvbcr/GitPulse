@@ -47,6 +47,10 @@ function repoRelative(target) {
 }
 export const DEFAULT_LIB_RS = path.join(REPO_ROOT, "src-tauri", "src", "lib.rs");
 export const DEFAULT_SRC_DIR = path.join(REPO_ROOT, "src");
+export const DEFAULT_UI_PKG_DIR = path.join(REPO_ROOT, "packages", "waylode-ui", "src");
+export const DEFAULT_SRC_DIRS = existsSync(DEFAULT_UI_PKG_DIR)
+  ? [DEFAULT_SRC_DIR, DEFAULT_UI_PKG_DIR]
+  : [DEFAULT_SRC_DIR];
 
 /**
  * The main window's capability file, beside `src/` in the crate. build.rs puts
@@ -935,7 +939,7 @@ export function formatReport(result, libLabel) {
 function parseArgs(argv) {
   const opts = /** @type {{libPath: string, srcDirs: string[], extraDirs: string[], json: boolean}} */ ({
     libPath: DEFAULT_LIB_RS,
-    srcDirs: [DEFAULT_SRC_DIR],
+    srcDirs: [...DEFAULT_SRC_DIRS],
     extraDirs: [],
     json: false,
   });

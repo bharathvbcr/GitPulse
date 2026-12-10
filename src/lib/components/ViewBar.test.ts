@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import ViewBar from "./ViewBar.svelte";
+import ViewBar from "@waylode/ui/components/ViewBar.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
 
@@ -148,7 +148,7 @@ describe("ViewBar", () => {
     // A static import would put it in the entry chunk, which has no room for
     // it (vite.config.ts MAX_PRODUCTION_CHUNK_BYTES).
     expect(source).not.toMatch(/^\s*import\s+ViewBarGlance\b/m);
-    expect(source).toContain('import("./ViewBarGlance.svelte")');
+    expect(source).toContain('import("@waylode/ui/components/ViewBarGlance.svelte")');
     expect(source).toContain('diagnostics.error("viewbar:glance", error)');
     const glanceAt = source.indexOf("<Glance onOpenAgents={openAgents} />");
     expect(glanceAt).toBeGreaterThan(source.indexOf('class="h-full min-w-12 flex-1"'));

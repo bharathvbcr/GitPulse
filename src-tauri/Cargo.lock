@@ -6977,6 +6977,7 @@ dependencies = [
  "url",
  "vt100",
  "waylode-protocol",
+ "waylode-remote-gate",
  "windows-sys 0.61.2",
  "wry",
  "zeroize",
@@ -6999,6 +7000,18 @@ dependencies = [
  "thiserror 2.0.20",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-remote-gate"
+version = "0.2.0-beta.2"
+dependencies = [
+ "base64 0.23.1",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
 ]
 
 [[package]]

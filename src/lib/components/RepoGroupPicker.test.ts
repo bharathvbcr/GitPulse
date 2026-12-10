@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import RepoGroupPicker from "./RepoGroupPicker.svelte";
+import RepoGroupPicker from "@waylode/ui/components/RepoGroupPicker.svelte";
 
 const noop = () => {};
 

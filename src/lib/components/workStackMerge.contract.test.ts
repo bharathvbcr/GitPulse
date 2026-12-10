@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 
-import WorkView from "./WorkView.svelte";
+import WorkView from "@waylode/ui/components/WorkView.svelte";
 
 const workSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "WorkView.svelte"),

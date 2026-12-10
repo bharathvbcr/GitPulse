@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { render } from "svelte/server";
-import SecretsSection from "./SecretsSection.svelte";
+import SecretsSection from "@waylode/ui/components/health/SecretsSection.svelte";
 import { HEALTH_SECTION_IDS } from "../../health/sections";
 
 const here = dirname(fileURLToPath(import.meta.url));

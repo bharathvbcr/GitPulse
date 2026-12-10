@@ -90,13 +90,20 @@ function strip(source: string): string {
 }
 
 describe("the frontend reaches the tuning apply from one place", () => {
-  const frontend = sources("src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name));
+  const frontend = [
+    ...sources("src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name)),
+    ...sources("packages/waylode-ui/src", (name) => /\.(ts|svelte)$/.test(name) && !isTest(name)),
+  ];
+  const normalize = (file: string) =>
+    (file.startsWith("packages/waylode-ui/src") ? "lib/" + relative("packages/waylode-ui/src", file) : relative("src", file))
+      .split(sep)
+      .join("/");
 
   it("only the tuning flow invokes cmd_tuning_apply, and only the component builds the flow", () => {
     const invokers = frontend.filter((file) => APPLY.test(strip(read(file))));
-    expect(invokers.map((file) => relative("src", file).split(sep).join("/"))).toEqual(["lib/health/tuningApply.ts"]);
+    expect(invokers.map(normalize)).toEqual(["lib/health/tuningApply.ts"]);
     const builders = frontend.filter((file) => read(file).includes("createTuningApplyFlow("));
-    expect(builders.map((file) => relative("src", file).split(sep).join("/")).sort()).toEqual([
+    expect(builders.map(normalize).sort()).toEqual([
       "lib/components/TuningApply.svelte",
       "lib/health/tuningApply.ts",
     ]);
@@ -116,7 +123,7 @@ describe("the frontend reaches the tuning apply from one place", () => {
   });
 
   it("the component calls confirm from exactly one click handler: the confirm button", () => {
-    const component = read("src/lib/components/TuningApply.svelte");
+    const component = read("packages/waylode-ui/src/components/TuningApply.svelte");
     expect(component.match(/flow\.confirm\(\)/g)).toHaveLength(1);
     const at = component.indexOf("flow.confirm()");
     expect(component.slice(component.lastIndexOf("<button", at), at)).toContain('data-testid="tuning-apply-confirm"');
@@ -128,7 +135,7 @@ describe("the frontend reaches the tuning apply from one place", () => {
   });
 
   it("the preview names each argv, what it writes and where, and how to undo it", () => {
-    const component = read("src/lib/components/TuningApply.svelte");
+    const component = read("packages/waylode-ui/src/components/TuningApply.svelte");
     for (const testid of [
       "tuning-step-argv",
       "tuning-step-write",
@@ -144,7 +151,7 @@ describe("the frontend reaches the tuning apply from one place", () => {
   });
 
   it("the panel mounts the component and never invokes the command itself", () => {
-    const panel = read("src/lib/components/StoragePanel.svelte");
+    const panel = read("packages/waylode-ui/src/components/StoragePanel.svelte");
     expect(panel).toContain("<TuningApply");
     expect(panel).not.toMatch(/cmd_tuning/);
   });

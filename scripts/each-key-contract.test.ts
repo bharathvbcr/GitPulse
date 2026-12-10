@@ -18,7 +18,7 @@ function span(source: string, node: unknown): string {
 
 /** Evaluate the actual template's iterable and key, rather than a copy of it. */
 function templateKeys(file: string, iterable: string, scope: Record<string, unknown>): unknown[] {
-  const source = readFileSync(fileURLToPath(new URL(`../src/lib/components/${file}`, import.meta.url)), "utf8");
+  const source = readFileSync(fileURLToPath(new URL(`../packages/waylode-ui/src/components/${file}`, import.meta.url)), "utf8");
   const found: Record<string, unknown>[] = [];
   const visit = (node: unknown): void => {
     if (!record(node)) return;

@@ -29,7 +29,7 @@ vi.mock("../stores/repoStore", () => ({
 }));
 vi.mock("../agents/store", () => ({ agentPlaneStore: { subscribe: plane.subscribe } }));
 
-const { default: ViewBarGlance } = await import("./ViewBarGlance.svelte");
+const { default: ViewBarGlance } = await import("@waylode/ui/components/ViewBarGlance.svelte");
 const { notePullRequests } = await import("../github/pullRequestReads");
 
 const source = readFileSync(new URL("./ViewBarGlance.svelte", import.meta.url), "utf8");

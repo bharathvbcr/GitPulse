@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it, beforeEach } from "vitest";
 import { render } from "svelte/server";
-import ToastContainer from "./ToastContainer.svelte";
+import ToastContainer from "@waylode/ui/components/ToastContainer.svelte";
 import { toastStore } from "../stores/toastStore";
 
 describe("ToastContainer", () => {

@@ -115,7 +115,7 @@ describe("Settings → Agents", () => {
   });
 
   it("displays Manvi's BrandMark on the manvi CLI row", () => {
-    expect(externalTools).toContain('import BrandMark from "./BrandMark.svelte"');
+    expect(externalTools).toContain('import BrandMark from "@waylode/ui/components/BrandMark.svelte"');
     expect(externalTools).toMatch(/\{#if row\.tool === "manvi"\}\s*<BrandMark mark="manvi"/);
   });
 });

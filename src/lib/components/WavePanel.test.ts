@@ -7,7 +7,7 @@ vi.mock("../workbench/waveHost", () => ({
   beginWave: vi.fn(), resumeActiveWave: vi.fn(async () => ({ runner: null, complete: true })),
   currentWave: () => (wave.record ? { record: () => wave.record, finished: new Promise(() => {}), cancel: async () => {} } : null),
 }));
-const { default: WavePanel } = await import("./WavePanel.svelte");
+const { default: WavePanel } = await import("@waylode/ui/components/WavePanel.svelte");
 
 const html = (repositoryId: string | null) => render(WavePanel, { props: { repositoryId } }).body;
 const running = (members: unknown[], over: Record<string, unknown> = {}) => ({ v: 1, id: "w", repositoryId: "repo-1", n: 3, batchesLeft: 1, batch: 1, state: "running", members, attempted: [], note: "", seq: 1, ...over });

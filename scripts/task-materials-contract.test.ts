@@ -2,10 +2,10 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import TaskBoard from "../src/lib/components/TaskBoard.svelte";
+import TaskBoard from "../packages/waylode-ui/src/components/TaskBoard.svelte";
 
 const panels = ["TaskEditor", "WorkspaceEditor", "AutomaticEnhancements", "AttentionInbox", "TaskManviAssist", "TaskAgentPanel", "TaskHandoffForm", "TaskHandoffSheet", "AgentDecisions", "NativeNotificationSettings", "NativeNotificationBridgeView"];
-const read = (name: string) => readFileSync(new URL(`../src/lib/components/${name}.svelte`, import.meta.url), "utf8");
+const read = (name: string) => readFileSync(new URL(`../packages/waylode-ui/src/components/${name}.svelte`, import.meta.url), "utf8");
 
 describe("Tasks material coverage", () => {
   it.each(panels)("%s participates in the shared materials, including its fields and nested panels", (name) => {

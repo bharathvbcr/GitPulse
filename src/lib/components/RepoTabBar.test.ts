@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { compile } from "svelte/compiler";
 import { get } from "svelte/store";
-import RepoTabBar from "./RepoTabBar.svelte";
+import RepoTabBar from "@waylode/ui/components/RepoTabBar.svelte";
 
 import { repoStore } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";

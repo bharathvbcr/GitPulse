@@ -9,7 +9,7 @@ import DiagnosticsModal, {
   hiddenByFilterNotice,
   isCurrentBackendLoad,
   selectedDiagnosticEntries,
-} from "./DiagnosticsModal.svelte";
+} from "@waylode/ui/components/DiagnosticsModal.svelte";
 import { diagnostics, formatDiagnosticReport, groupDiagnostics } from "../diagnostics/diagnostics";
 import { withBackendLogSection } from "../diagnostics/report";
 

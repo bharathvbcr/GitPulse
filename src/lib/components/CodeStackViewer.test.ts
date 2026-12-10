@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 
-import CodeStackViewer from "./CodeStackViewer.svelte";
+import CodeStackViewer from "@waylode/ui/components/CodeStackViewer.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CodeStackViewer.svelte"),

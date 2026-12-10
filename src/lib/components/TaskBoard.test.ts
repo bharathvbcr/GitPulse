@@ -66,7 +66,7 @@ describe("TaskBoard source contracts", () => {
   });
 
   it("keeps its controls on the shared owners instead of scoped widget classes", () => {
-    expect(source).toContain('import Checkbox from "./Checkbox.svelte"');
+    expect(source).toContain('import Checkbox from "@waylode/ui/components/Checkbox.svelte"');
     for (const dialect of ["archive-toggle", "hint-action", "chip-remove", "class=\"tab-close\"", "agents-chip", "gp-pill", "gp-btn-primary", "gp-btn-danger", 'class="link"']) {
       expect(source, `${dialect} is a retired dialect`).not.toContain(dialect);
     }

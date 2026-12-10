@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import GitHubPanel from "./GitHubPanel.svelte";
+import GitHubPanel from "@waylode/ui/components/GitHubPanel.svelte";
 import { stripMarkupTags } from "../dom/markupText";
 import { VIEW_REGISTRY } from "../views/viewRegistry";
 

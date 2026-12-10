@@ -5,7 +5,7 @@ import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import type { ToolsStatus } from "../tools/externalTools";
 import { onboardingStore } from "../tools/onboardingStore";
-import MissingToolNotice from "./MissingToolNotice.svelte";
+import MissingToolNotice from "@waylode/ui/components/MissingToolNotice.svelte";
 
 const source = readFileSync(new URL("./MissingToolNotice.svelte", import.meta.url), "utf8");
 

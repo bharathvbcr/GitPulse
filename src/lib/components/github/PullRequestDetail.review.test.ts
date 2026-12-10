@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
-import UnifiedPatchView from "../UnifiedPatchView.svelte";
+import UnifiedPatchView from "@waylode/ui/components/UnifiedPatchView.svelte";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
 
 const SAMPLE_PATCH = [

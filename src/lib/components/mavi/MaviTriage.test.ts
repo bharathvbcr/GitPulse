@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import MaviApproval from "./MaviApproval.svelte";
-import MaviChanges from "./MaviChanges.svelte";
-import MaviRail from "./MaviRail.svelte";
+import MaviApproval from "@waylode/ui/components/mavi/MaviApproval.svelte";
+import MaviChanges from "@waylode/ui/components/mavi/MaviChanges.svelte";
+import MaviRail from "@waylode/ui/components/mavi/MaviRail.svelte";
 import type { ThreadState, ToolItem } from "../../mavi/types";
 import { fallbackHostPlatform, type HostOS } from "../../platform";
 import { resetHostPlatformForTests } from "../../stores/platformStore";

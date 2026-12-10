@@ -47,10 +47,10 @@
   import { createMenuSync } from "./lib/desktop/menuSync";
   import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
-  import Logo from "./lib/components/Logo.svelte";
-  import HarnessBadge from "./lib/components/HarnessBadge.svelte";
-  import Sidebar from "./lib/components/Sidebar.svelte";
-  import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
+  import Logo from "@waylode/ui/components/Logo.svelte";
+  import HarnessBadge from "@waylode/ui/components/HarnessBadge.svelte";
+  import Sidebar from "@waylode/ui/components/Sidebar.svelte";
+  import RepoPaneRecovery from "@waylode/ui/components/RepoPaneRecovery.svelte";
   import {
     COMMIT_FILTER_SECTION,
     FOCUS_PAGE_SEARCH_EVENT,
@@ -66,15 +66,15 @@
   import { featureStore } from "./lib/features/featureStore";
   import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
-  import Tooltip from "./lib/components/Tooltip.svelte";
-  import ToastContainer from "./lib/components/ToastContainer.svelte";
-  import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
-  import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
-  import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
-  import StatusBar from "./lib/components/StatusBar.svelte";
-  import CoachMark from "./lib/components/CoachMark.svelte";
+  import Tooltip from "@waylode/ui/components/Tooltip.svelte";
+  import ToastContainer from "@waylode/ui/components/ToastContainer.svelte";
+  import NativeNotificationBridge from "@waylode/ui/components/NativeNotificationBridge.svelte";
+  import SessionNotificationBridge from "@waylode/ui/components/SessionNotificationBridge.svelte";
+  import MaviBridge from "@waylode/ui/components/mavi/MaviBridge.svelte";
+  import StatusBar from "@waylode/ui/components/StatusBar.svelte";
+  import CoachMark from "@waylode/ui/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
-  import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
+  import ProductTour from "@waylode/ui/components/onboarding/ProductTourGate.svelte";
   // The mods store (and the palette-action table it brings) is not needed for
   // first paint: it loads after mount, and again on demand for the Help menu.
   const loadModsBoot = () => import("./lib/mods/boot");
@@ -93,7 +93,7 @@
   }
   import { modsFailureMessage } from "./lib/mods/failure";
   const reportMods = (message: string) => toastStore.error(message);
-  import DropOverlay from "./lib/components/DropOverlay.svelte";
+  import DropOverlay from "@waylode/ui/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
     onboardingStore,
@@ -104,17 +104,17 @@
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
-  import WorkspaceView from "./lib/components/WorkspaceView.svelte";
-  import LazyView from "./lib/components/LazyView.svelte";
-  import LazyMount from "./lib/components/LazyMount.svelte";
+  import WorkspaceView from "@waylode/ui/components/WorkspaceView.svelte";
+  import LazyView from "@waylode/ui/components/LazyView.svelte";
+  import LazyMount from "@waylode/ui/components/LazyMount.svelte";
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
   import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
-  import TerminalDock from "./lib/components/TerminalDock.svelte";
-  import Splash from "./lib/components/Splash.svelte";
-  import Skeleton from "./lib/components/Skeleton.svelte";
+  import TerminalDock from "@waylode/ui/components/TerminalDock.svelte";
+  import Splash from "@waylode/ui/components/Splash.svelte";
+  import Skeleton from "@waylode/ui/components/Skeleton.svelte";
   import { clearWakeSkeletonHint, idleStage } from "./lib/runtime/idleShedder";
   import { createAdaptiveTimer } from "./lib/runtime/adaptiveTimer";
   import {
@@ -137,25 +137,25 @@
   // Declared at module scope on purpose. LazyView keys its cache on the
   // loader's identity, so an inline `load={() => import(...)}` would be a
   // fresh function each render and remount the view every update.
-  const loadCoverageViewer = () => import("./lib/components/CoverageViewer.svelte");
-  const loadHealthPanel = () => import("./lib/components/HealthPanel.svelte");
-  const loadStoragePanel = () => import("./lib/components/StoragePanel.svelte");
-  const loadTerminalPanel = () => import("./lib/components/TerminalPanel.svelte");
-  const loadCodeStackViewer = () => import("./lib/components/CodeStackViewer.svelte");
-  const loadGitHubPanel = () => import("./lib/components/GitHubPanel.svelte");
-  const loadReflogViewer = () => import("./lib/components/ReflogViewer.svelte");
-  const loadSuspectsList = () => import("./lib/components/SuspectsList.svelte");
-  const loadRepoMapPanel = () => import("./lib/components/RepoMapPanel.svelte");
-  const loadConflictEditor = () => import("./lib/components/ConflictEditor.svelte");
-  const loadPulseView = () => import("./lib/components/pulse/PulseView.svelte");
-  const loadFleetView = () => import("./lib/components/FleetView.svelte");
-  const loadAgentsView = () => import("./lib/components/AgentsView.svelte");
-  const loadTaskBoard = () => import("./lib/components/TaskBoard.svelte");
-  const loadCodeView = () => import("./lib/components/CodeView.svelte");
-  const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
-  const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
-  const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
-  const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
+  const loadCoverageViewer = () => import("@waylode/ui/components/CoverageViewer.svelte");
+  const loadHealthPanel = () => import("@waylode/ui/components/HealthPanel.svelte");
+  const loadStoragePanel = () => import("@waylode/ui/components/StoragePanel.svelte");
+  const loadTerminalPanel = () => import("@waylode/ui/components/TerminalPanel.svelte");
+  const loadCodeStackViewer = () => import("@waylode/ui/components/CodeStackViewer.svelte");
+  const loadGitHubPanel = () => import("@waylode/ui/components/GitHubPanel.svelte");
+  const loadReflogViewer = () => import("@waylode/ui/components/ReflogViewer.svelte");
+  const loadSuspectsList = () => import("@waylode/ui/components/SuspectsList.svelte");
+  const loadRepoMapPanel = () => import("@waylode/ui/components/RepoMapPanel.svelte");
+  const loadConflictEditor = () => import("@waylode/ui/components/ConflictEditor.svelte");
+  const loadPulseView = () => import("@waylode/ui/components/pulse/PulseView.svelte");
+  const loadFleetView = () => import("@waylode/ui/components/FleetView.svelte");
+  const loadAgentsView = () => import("@waylode/ui/components/AgentsView.svelte");
+  const loadTaskBoard = () => import("@waylode/ui/components/TaskBoard.svelte");
+  const loadCodeView = () => import("@waylode/ui/components/CodeView.svelte");
+  const loadHistoryView = () => import("@waylode/ui/components/HistoryView.svelte");
+  const loadMaviView = () => import("@waylode/ui/components/mavi/MaviView.svelte");
+  const loadInsightsView = () => import("@waylode/ui/components/InsightsView.svelte");
+  const loadPopoutShell = () => import("@waylode/ui/components/PopoutShell.svelte");
 
   // Overlays. None of these is on screen at startup and most sessions open
   // none of them, yet all six were parsed at boot because App mounted them
@@ -163,19 +163,19 @@
   // open and kept mounted afterwards, so exit transitions still play and a
   // second open costs nothing. Module scope for the same reason as above:
   // LazyMount keys its cache on the loader's identity.
-  const loadRebaseModal = () => import("./lib/components/RebaseModal.svelte");
-  const loadCloneModal = () => import("./lib/components/CloneModal.svelte");
-  const loadSettingsModal = () => import("./lib/components/SettingsModal.svelte");
-  const loadShortcutsModal = () => import("./lib/components/ShortcutsModal.svelte");
-  const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
-  const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
-  const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
+  const loadRebaseModal = () => import("@waylode/ui/components/RebaseModal.svelte");
+  const loadCloneModal = () => import("@waylode/ui/components/CloneModal.svelte");
+  const loadSettingsModal = () => import("@waylode/ui/components/SettingsModal.svelte");
+  const loadShortcutsModal = () => import("@waylode/ui/components/ShortcutsModal.svelte");
+  const loadCommandPalette = () => import("@waylode/ui/components/CommandPalette.svelte");
+  const loadDiagnosticsModal = () => import("@waylode/ui/components/DiagnosticsModal.svelte");
+  const loadBranchCleanupModal = () => import("@waylode/ui/components/BranchCleanupModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
-  const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
-  import RepoTabBar from "./lib/components/RepoTabBar.svelte";
-  import ViewBar from "./lib/components/ViewBar.svelte";
-  import PromptModal from "./lib/components/PromptModal.svelte";
+  const loadSetupWizard = () => import("@waylode/ui/components/onboarding/SetupWizard.svelte");
+  import RepoTabBar from "@waylode/ui/components/RepoTabBar.svelte";
+  import ViewBar from "@waylode/ui/components/ViewBar.svelte";
+  import PromptModal from "@waylode/ui/components/PromptModal.svelte";
   import {
     FolderOpen,
     Download,
@@ -228,7 +228,7 @@
   } from "./lib/stores/keymapStore";
   import { focusModeStore } from "./lib/stores/focusModeStore";
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
-  import LeaderHud from "./lib/components/LeaderHud.svelte";
+  import LeaderHud from "@waylode/ui/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
   import {

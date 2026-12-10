@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
-import UngatedChip from "./UngatedChip.svelte";
-import BringBackReview from "./BringBackReview.svelte";
-import RunnerApprovals from "./RunnerApprovals.svelte";
+import RunnerProbeFindings from "@waylode/ui/components/runners/RunnerProbeFindings.svelte";
+import UngatedChip from "@waylode/ui/components/runners/UngatedChip.svelte";
+import BringBackReview from "@waylode/ui/components/runners/BringBackReview.svelte";
+import RunnerApprovals from "@waylode/ui/components/runners/RunnerApprovals.svelte";
 import type { ApprovalList, ApprovalView, SnapshotReview } from "../../runners/client";
 
 const noop = () => {};

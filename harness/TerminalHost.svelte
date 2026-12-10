@@ -1,9 +1,9 @@
 <script lang="ts">
-  import TerminalDock from "../src/lib/components/TerminalDock.svelte";
-  import CodeViewer from "../src/lib/components/files/CodeViewer.svelte";
+  import TerminalDock from "@waylode/ui/components/TerminalDock.svelte";
+  import CodeViewer from "@waylode/ui/components/files/CodeViewer.svelte";
   import { repoStore } from "../src/lib/stores/repoStore";
   import { themeStore } from "../src/lib/stores/themeStore";
-  const load = () => import("../src/lib/components/TerminalPanel.svelte");
+  const load = () => import("@waylode/ui/components/TerminalPanel.svelte");
   let narrow = $state(false);
   // App's rule: an open, expanded dock covers the view above it.
   let expanded = $state(false);

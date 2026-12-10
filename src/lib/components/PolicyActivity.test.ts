@@ -11,7 +11,7 @@ import {
   adoptionOffered,
   createRepositoryRefreshTimer,
 } from "../harness/policyPresentation";
-import PolicyActivity from "./PolicyActivity.svelte";
+import PolicyActivity from "@waylode/ui/components/PolicyActivity.svelte";
 import { policyActivityVisible } from "../harness/policyPresentation";
 
 const source = readFileSync(

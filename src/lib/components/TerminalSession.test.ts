@@ -10,7 +10,7 @@ import TerminalSession, {
   isTranslucentHexColor,
   probeTerminalLinkTarget,
   shouldRefit,
-} from "./TerminalSession.svelte";
+} from "@waylode/ui/components/TerminalSession.svelte";
 import type { ResolvedPathTarget } from "../files/explorerFolder";
 
 /**

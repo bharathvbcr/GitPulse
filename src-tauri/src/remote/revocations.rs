@@ -33,14 +33,10 @@ use zeroize::Zeroizing;
 /// Default staleness ceiling for the host's cached revocation list (15 minutes).
 pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// Keychain service identifier for Waylode remote-control trust anchors.
-pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
-/// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
-pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
-/// Keychain account name storing the 32-byte host device Ed25519 signing seed.
-pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
-/// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
-pub const HOST_NOISE_X25519_ACCOUNT: &str = "host-noise-static-x25519";
+pub use waylode_remote_gate::{
+    HOST_ED25519_SEED_ACCOUNT, HOST_NOISE_X25519_ACCOUNT, IDENTITY_PUB_ACCOUNT,
+    LEGACY_TRUST_ANCHOR_SERVICE, TRUST_ANCHOR_SERVICE,
+};
 
 /// Errors produced when loading trust anchors from the platform Keychain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,7 +130,33 @@ impl PlatformTrustAnchor {
         }
         #[cfg(target_os = "macos")]
         {
-            macos_data_protection::read_item_32(&self.access_group, &self.service, account)
+            use crate::remote::config::{
+                DEFAULT_KEYCHAIN_ACCESS_GROUP, LEGACY_KEYCHAIN_ACCESS_GROUP,
+            };
+            match macos_data_protection::read_item_32(&self.access_group, &self.service, account) {
+                Ok(v) => Ok(v),
+                Err(first_err) => {
+                    if self.access_group == DEFAULT_KEYCHAIN_ACCESS_GROUP
+                        && self.service == TRUST_ANCHOR_SERVICE
+                    {
+                        macos_data_protection::read_item_32(
+                            LEGACY_KEYCHAIN_ACCESS_GROUP,
+                            LEGACY_TRUST_ANCHOR_SERVICE,
+                            account,
+                        )
+                        .or(Err(first_err))
+                    } else if self.service == TRUST_ANCHOR_SERVICE {
+                        macos_data_protection::read_item_32(
+                            &self.access_group,
+                            LEGACY_TRUST_ANCHOR_SERVICE,
+                            account,
+                        )
+                        .or(Err(first_err))
+                    } else {
+                        Err(first_err)
+                    }
+                }
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {

@@ -5,8 +5,8 @@
  */
 import { describe, expect, it, beforeEach } from "vitest";
 import { render } from "svelte/server";
-import MaviView from "./MaviView.svelte";
-import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
+import MaviView from "@waylode/ui/components/mavi/MaviView.svelte";
+import MaviSharedContextBar from "@waylode/ui/components/mavi/MaviSharedContextBar.svelte";
 import { maviStore } from "../../mavi/store.svelte";
 import { emptyThread } from "../../mavi/reduce";
 import type { ThreadRecord } from "../../mavi/threads";

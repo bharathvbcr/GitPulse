@@ -1,5 +1,5 @@
 <script lang="ts">
-  import AppearanceSettings from "../src/lib/components/AppearanceSettings.svelte";
+  import AppearanceSettings from "@waylode/ui/components/AppearanceSettings.svelte";
   import { themeStore, type ThemePreference } from "../src/lib/stores/themeStore";
 
   /**

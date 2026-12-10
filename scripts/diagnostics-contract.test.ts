@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -185,6 +186,8 @@ describe("every declared panel source actually reports", () => {
       }
     };
     walk(root);
+  const uiRoot = fileURLToPath(new URL("../packages/waylode-ui/src/", import.meta.url));
+  if (existsSync(uiRoot)) walk(uiRoot);
     reported = found;
     return found;
   };

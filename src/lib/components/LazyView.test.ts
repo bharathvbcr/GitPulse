@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import LazyView from "./LazyView.svelte";
+import LazyView from "@waylode/ui/components/LazyView.svelte";
 
 /**
  * Tests run in vitest's `node` environment, so only the server-rendered

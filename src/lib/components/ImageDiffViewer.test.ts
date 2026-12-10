@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ImageDiffViewer from "./ImageDiffViewer.svelte";
+import ImageDiffViewer from "@waylode/ui/components/ImageDiffViewer.svelte";
 
 // The pane's states are rendered server-side here; the live behaviour — a
 // previous file's picture clearing on selection, Retry reading again — is

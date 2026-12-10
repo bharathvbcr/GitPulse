@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { parseUnifiedDiff } from "../diff/wordDiff";
 import { buildFilePatchForHunk } from "../diff/patchBuilder";
-import { expandDiffLinesWithContext } from "./DiffViewer.svelte";
+import { expandDiffLinesWithContext } from "@waylode/ui/components/DiffViewer.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"),

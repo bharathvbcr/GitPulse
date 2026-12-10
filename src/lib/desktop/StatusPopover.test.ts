@@ -211,7 +211,7 @@ describe("reduced transparency in the status popover", () => {
 
 describe("status popover logo and agent requests overhaul", () => {
   it("replaces legacy Activity icons with the current Waylode Logo badge", () => {
-    expect(source).toContain('import Logo from "../components/Logo.svelte"');
+    expect(source).toContain('import Logo from "@waylode/ui/components/Logo.svelte"');
     expect(source).toContain("<Logo ");
     expect(source).not.toContain("Activity");
     const { body } = render(StatusPopover, { props: { snapshot: statusFixture("changes"), onaction: () => {} } });

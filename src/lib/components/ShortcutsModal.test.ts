@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { COMMIT_FILTER_VIEW } from "../views/commitFilter";
 import { VIEW_REGISTRY } from "../views/viewRegistry";
 import { render } from "svelte/server";
-import ShortcutsModal from "./ShortcutsModal.svelte";
+import ShortcutsModal from "@waylode/ui/components/ShortcutsModal.svelte";
 
 describe("ShortcutsModal", () => {
   it("renders nothing when closed", () => {

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
-import PulseDora from "./PulseDora.svelte";
+import PulseDora from "@waylode/ui/components/pulse/PulseDora.svelte";
 import type { DoraReport } from "../../pulse/types";
 
 const source = readFileSync(new URL("./PulseDora.svelte", import.meta.url), "utf8");

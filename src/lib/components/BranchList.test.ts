@@ -8,7 +8,7 @@ import { render } from "svelte/server";
 import { folderToggleAction } from "../branches/flattenRows";
 import { groupBranches } from "../branches/groupBranches";
 import type { BranchInfo, BranchSection } from "../branches/types";
-import BranchList from "./BranchList.svelte";
+import BranchList from "@waylode/ui/components/BranchList.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "BranchList.svelte"),

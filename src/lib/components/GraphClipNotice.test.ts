@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import GraphClipNotice from "./GraphClipNotice.svelte";
+import GraphClipNotice from "@waylode/ui/components/GraphClipNotice.svelte";
 
 describe("GraphClipNotice", () => {
   it("renders a status line naming the lanes the canvas cannot draw", () => {

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { get, writable } from "svelte/store";
-import HarnessBadge from "./HarnessBadge.svelte";
+import HarnessBadge from "@waylode/ui/components/HarnessBadge.svelte";
 import { MANVI_FOCUS_IDS } from "../ui/manviFocus";
 import {
   harnessStore,

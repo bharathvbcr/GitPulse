@@ -15,7 +15,7 @@ describe("PulseHeatmap", () => {
   });
 
   it("switches between commits and lines changed through the shared segmented control", () => {
-    expect(source).toContain('import SettingSegment from "../SettingSegment.svelte"');
+    expect(source).toContain('import SettingSegment from "@waylode/ui/components/SettingSegment.svelte"');
     expect(source).toContain('{ value: "count", label: "Commits" }');
     expect(source).toContain('{ value: "churn", label: "Lines changed" }');
   });

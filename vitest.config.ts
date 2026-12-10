@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import tailwindcss from "@tailwindcss/vite";
@@ -9,6 +10,12 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
 const coverageRun = process.argv.includes("--coverage") || process.env.npm_lifecycle_event === "coverage";
 
 export default defineConfig({
+  resolve: {
+    alias: {
+      "@waylode/ui": fileURLToPath(new URL("./packages/waylode-ui/src", import.meta.url)),
+      "$waylode-lib": fileURLToPath(new URL("./src/lib", import.meta.url)),
+    },
+  },
   // `vitest` watch mode runs on a vite dev server and its file watcher.
   plugins: [tailwindcss(), svelte(), gitpulseIgnoreNestedWorktrees()],
   // Same definition as the production build, from the same source.
@@ -27,7 +34,12 @@ export default defineConfig({
     // Tests whose cost is serial process spawns rather than CPU derive their
     // own budget from case count (src/lib/commit/agentCommit.stress.test.ts).
     maxWorkers: 4,
-    include: ["src/**/*.{test,spec}.{js,ts}", "scripts/**/*.test.ts", "harness/**/*.test.ts"],
+    include: [
+      "src/**/*.{test,spec}.{js,ts}",
+      "scripts/**/*.test.ts",
+      "harness/**/*.test.ts",
+      "packages/waylode-ui/tests/**/*.test.ts",
+    ],
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov", "json-summary"],

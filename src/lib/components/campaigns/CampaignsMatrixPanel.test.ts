@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import CampaignsMatrixPanel from "./CampaignsMatrixPanel.svelte";
+import CampaignsMatrixPanel from "@waylode/ui/components/campaigns/CampaignsMatrixPanel.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "CampaignsMatrixPanel.svelte"), "utf8");

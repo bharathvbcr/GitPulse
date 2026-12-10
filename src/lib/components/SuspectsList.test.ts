@@ -120,7 +120,7 @@ describe("the list is one of Graph's lists", () => {
     // The empty card disappears once there are results; the form must not.
     const headerAt = list.indexOf("<SuspectsQueryBar />");
     expect(headerAt).toBeGreaterThan(-1);
-    expect(list).toContain('import SuspectsQueryBar from "./SuspectsQueryBar.svelte"');
+    expect(list).toContain('import SuspectsQueryBar from "@waylode/ui/components/SuspectsQueryBar.svelte"');
     expect(headerAt).toBeLessThan(list.indexOf("{#if !answer}"));
     expect(headerAt).toBeLessThan(list.indexOf('aria-label="Regression suspects"'));
     expect(list).toContain("in the form above, then rank suspects");

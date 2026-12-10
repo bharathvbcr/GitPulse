@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalFilePane from "./TerminalFilePane.svelte";
+import TerminalFilePane from "@waylode/ui/components/TerminalFilePane.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalFilePane.svelte"), "utf8");
@@ -12,9 +12,9 @@ const railSource = readFileSync(join(here, "files", "ExplorerRail.svelte"), "utf
 
 describe("TerminalFilePane contracts", () => {
   it("reuses ExplorerRail, MediaViewer, and EditorConflictBanner, and reads, drafts and saves through the shared open-file store", () => {
-    expect(source).toContain('import ExplorerRail from "./files/ExplorerRail.svelte"');
-    expect(source).toContain('import MediaViewer from "./files/MediaViewer.svelte"');
-    expect(source).toContain('import EditorConflictBanner from "./files/EditorConflictBanner.svelte"');
+    expect(source).toContain('import ExplorerRail from "@waylode/ui/components/files/ExplorerRail.svelte"');
+    expect(source).toContain('import MediaViewer from "@waylode/ui/components/files/MediaViewer.svelte"');
+    expect(source).toContain('import EditorConflictBanner from "@waylode/ui/components/files/EditorConflictBanner.svelte"');
     // One document per (checkout, path), shared with the Code page: no draft,
     // save queue run or registry write of the pane's own.
     expect(source).toContain('from "../files/openDocuments"');

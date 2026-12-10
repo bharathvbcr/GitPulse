@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ReleasePublish from "./ReleasePublish.svelte";
+import ReleasePublish from "@waylode/ui/components/ReleasePublish.svelte";
 import { asRunOutcome, type WorkflowRunInfo } from "../github/types";
 
 const here = dirname(fileURLToPath(import.meta.url));

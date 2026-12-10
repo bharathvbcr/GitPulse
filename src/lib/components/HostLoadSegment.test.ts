@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { invoke } from "@tauri-apps/api/core";
-import HostLoadSegment from "./HostLoadSegment.svelte";
+import HostLoadSegment from "@waylode/ui/components/HostLoadSegment.svelte";
 import { stripMarkupComments } from "../dom/markupText";
 import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
 import {

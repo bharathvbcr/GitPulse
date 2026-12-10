@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import RebaseModal from "./RebaseModal.svelte";
+import RebaseModal from "@waylode/ui/components/RebaseModal.svelte";
 
 const source = readFileSync(new URL("./RebaseModal.svelte", import.meta.url), "utf8");
 

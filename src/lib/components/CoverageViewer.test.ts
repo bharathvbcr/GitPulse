@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import CoverageViewer from "./CoverageViewer.svelte";
+import CoverageViewer from "@waylode/ui/components/CoverageViewer.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CoverageViewer.svelte"),

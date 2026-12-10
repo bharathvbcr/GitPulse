@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { scopedRunnerPresentation } from "../harness/policyPresentation";
-import ManviConnection from "./ManviConnection.svelte";
+import ManviConnection from "@waylode/ui/components/ManviConnection.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "ManviConnection.svelte"),

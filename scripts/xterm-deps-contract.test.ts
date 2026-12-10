@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -74,7 +74,7 @@ export function xtermImports(text: string): Set<string> {
 }
 
 function importedXtermPackages(): Set<string> {
-  const files = execFileSync("git", ["ls-files", "-z", "--", "src", "scripts", "harness"], {
+  const files = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src", "scripts", "harness", "packages/waylode-ui/src"], {
     cwd: REPO,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
@@ -83,7 +83,9 @@ function importedXtermPackages(): Set<string> {
     .filter((file) => SOURCE.test(file) && !file.endsWith(".test.ts"));
   const found = new Set<string>();
   for (const file of files) {
-    for (const name of xtermImports(readFileSync(join(REPO, file), "utf8"))) found.add(name);
+    const full = join(REPO, file);
+    if (!existsSync(full)) continue;
+    for (const name of xtermImports(readFileSync(full, "utf8"))) found.add(name);
   }
   return found;
 }

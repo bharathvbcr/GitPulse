@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
-import PulseCodeAge from "./PulseCodeAge.svelte";
-import PulseDora from "./PulseDora.svelte";
-import PulseKnowledgeMap from "./PulseKnowledgeMap.svelte";
+import PulseCodeAge from "@waylode/ui/components/pulse/PulseCodeAge.svelte";
+import PulseDora from "@waylode/ui/components/pulse/PulseDora.svelte";
+import PulseKnowledgeMap from "@waylode/ui/components/pulse/PulseKnowledgeMap.svelte";
 import type { DoraReport, KnowledgeReport } from "../../pulse/types";
 
 /**

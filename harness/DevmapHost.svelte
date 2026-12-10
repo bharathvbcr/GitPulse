@@ -3,7 +3,7 @@
   import { stressFrameBudget } from "./frameBudget";
   import { createChecks, type CheckRow } from "./checks";
   import { onMount } from "svelte";
-  import CodeGraphCanvas from "../src/lib/components/CodeGraphCanvas.svelte";
+  import CodeGraphCanvas from "@waylode/ui/components/CodeGraphCanvas.svelte";
   import type { GraphVizLoad, GraphVizPayload } from "../src/lib/codeintel/types";
   import { themeStore } from "../src/lib/stores/themeStore";
 

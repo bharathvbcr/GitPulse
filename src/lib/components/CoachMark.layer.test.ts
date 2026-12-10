@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import CoachMark from "./CoachMark.svelte";
+import CoachMark from "@waylode/ui/components/CoachMark.svelte";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { LAYERS } from "../ui/layers";
 

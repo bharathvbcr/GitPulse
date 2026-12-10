@@ -3,9 +3,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import GithubAlertsSection from "./GithubAlertsSection.svelte";
-import HealthSection from "./HealthSection.svelte";
-import HealthTable from "./HealthTable.svelte";
+import GithubAlertsSection from "@waylode/ui/components/health/GithubAlertsSection.svelte";
+import HealthSection from "@waylode/ui/components/health/HealthSection.svelte";
+import HealthTable from "@waylode/ui/components/health/HealthTable.svelte";
 import * as sections from "../../health/sections";
 import { HEALTH_SECTIONS } from "../../health/sections";
 

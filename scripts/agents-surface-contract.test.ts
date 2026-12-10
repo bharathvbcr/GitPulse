@@ -13,7 +13,7 @@ const repo = (relative: string): string =>
 const actions = repo("src-tauri/src/desktop/actions.rs");
 const menu = repo("src-tauri/src/desktop/menu.rs");
 const nativeActions = repo("src/lib/desktop/nativeActions.ts");
-const tabBar = repo("src/lib/components/RepoTabBar.svelte");
+const tabBar = repo("packages/waylode-ui/src/components/RepoTabBar.svelte");
 const palette = repo("src/lib/palette/catalog.ts");
 const app = repo("src/App.svelte");
 const persist = repo("src/lib/repos/persist.ts");

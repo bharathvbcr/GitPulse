@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import SettingsModal from "./SettingsModal.svelte";
+import SettingsModal from "@waylode/ui/components/SettingsModal.svelte";
 import { SETTINGS_SECTIONS } from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
 import { SETTINGS_GROUPS } from "../ui/settingsGroups";

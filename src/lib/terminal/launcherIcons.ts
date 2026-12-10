@@ -12,7 +12,7 @@
  */
 
 import { FileText, Globe } from "@lucide/svelte";
-import type { BrandMarkKind } from "../components/BrandMark.svelte";
+import type { BrandMarkKind } from "@waylode/ui/components/BrandMark.svelte";
 import type { TabKind } from "./tabs";
 
 export interface LauncherIconSpec {

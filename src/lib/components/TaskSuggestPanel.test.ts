@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TaskSuggestPanel from "./TaskSuggestPanel.svelte";
+import TaskSuggestPanel from "@waylode/ui/components/TaskSuggestPanel.svelte";
 import type { TaskSuggestions } from "../workbench/client";
 
 const answer = (over: Partial<TaskSuggestions> = {}): TaskSuggestions => ({

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
-import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
+import DockConsoleSection, { type ConsoleExecutionEntry } from "@waylode/ui/components/DockConsoleSection.svelte";
 import type { CollisionRisk } from "../insights/types";
 import type { PolicyVerdict } from "../stores/harnessStore";
 

@@ -1,10 +1,10 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
-import DiffFileRail from "./DiffFileRail.svelte";
-import OperationBanner from "./OperationBanner.svelte";
-import SessionAlertSettings from "./SessionAlertSettings.svelte";
-import ToastContainer from "./ToastContainer.svelte";
+import DiffFileRail from "@waylode/ui/components/DiffFileRail.svelte";
+import OperationBanner from "@waylode/ui/components/OperationBanner.svelte";
+import SessionAlertSettings from "@waylode/ui/components/SessionAlertSettings.svelte";
+import ToastContainer from "@waylode/ui/components/ToastContainer.svelte";
 import { buildFileRail } from "../diff/fileRail";
 import { buildResolvedProposalTree, loadConflictProposal } from "../diff/conflictSession";
 import { notificationRoutingStore } from "../notifications/routing";

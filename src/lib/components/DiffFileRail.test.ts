@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { createRawSnippet } from "svelte";
 import { render } from "svelte/server";
-import DiffFileRail from "./DiffFileRail.svelte";
-import DiffHistoryGraph from "./DiffHistoryGraph.svelte";
+import DiffFileRail from "@waylode/ui/components/DiffFileRail.svelte";
+import DiffHistoryGraph from "@waylode/ui/components/DiffHistoryGraph.svelte";
 import { buildFileRail, type RailInput } from "../diff/fileRail";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 

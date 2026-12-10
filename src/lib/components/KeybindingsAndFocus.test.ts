@@ -3,9 +3,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import LeaderHud from "./LeaderHud.svelte";
-import KeybindingsSettings from "./KeybindingsSettings.svelte";
-import ViewBar from "./ViewBar.svelte";
+import LeaderHud from "@waylode/ui/components/LeaderHud.svelte";
+import KeybindingsSettings from "@waylode/ui/components/KeybindingsSettings.svelte";
+import ViewBar from "@waylode/ui/components/ViewBar.svelte";
 import { keymapStore } from "../stores/keymapStore";
 import { focusModeStore } from "../stores/focusModeStore";
 

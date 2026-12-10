@@ -6,7 +6,7 @@ import { render } from "svelte/server";
 
 vi.mock("../ipc/invoke", () => ({ invoke: vi.fn(async () => { throw new Error("not under test"); }) }));
 
-import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
+import TrustedFoldersSetting from "@waylode/ui/components/TrustedFoldersSetting.svelte";
 import {
   FOLDER_NOT_CONFIRMED,
   FOLDER_NOT_LIVE_NOTE,

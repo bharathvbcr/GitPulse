@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
-import PulseLineTrend from "./PulseLineTrend.svelte";
+import PulseLineTrend from "@waylode/ui/components/pulse/PulseLineTrend.svelte";
 import { visibleMarkupText } from "../../dom/markupText";
 import type { PulseCommitSummary } from "../../pulse/types";
 

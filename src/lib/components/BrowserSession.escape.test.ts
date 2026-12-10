@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import BrowserSession from "./BrowserSession.svelte";
+import BrowserSession from "@waylode/ui/components/BrowserSession.svelte";
 
 describe("BrowserSession host focus escape", () => {
   it("renders an explicit escape-browser button and shortcut hint", () => {

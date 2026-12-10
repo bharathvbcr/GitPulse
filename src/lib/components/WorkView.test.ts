@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import type { RepoState } from "../stores/repoStore";
-import WorkView from "./WorkView.svelte";
+import WorkView from "@waylode/ui/components/WorkView.svelte";
 import { stripMarkupComments } from "../dom/markupText";
 import { ALL_STATUSES } from "../work/projection";
 import { functionBody } from "../stores/sourceScan";

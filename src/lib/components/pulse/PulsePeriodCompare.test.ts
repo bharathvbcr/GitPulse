@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
-import PulsePeriodCompare from "./PulsePeriodCompare.svelte";
+import PulsePeriodCompare from "@waylode/ui/components/pulse/PulsePeriodCompare.svelte";
 import { visibleMarkupText } from "../../dom/markupText";
 import type { PulseCommitSummary } from "../../pulse/types";
 

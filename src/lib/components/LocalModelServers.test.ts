@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import { functionBody } from "../stores/sourceScan";
-import LocalModelServers from "./LocalModelServers.svelte";
+import LocalModelServers from "@waylode/ui/components/LocalModelServers.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "LocalModelServers.svelte"),

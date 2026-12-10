@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import WatchScopeSetting from "./WatchScopeSetting.svelte";
+import WatchScopeSetting from "@waylode/ui/components/WatchScopeSetting.svelte";
 import { hostPlatformNow, resetHostPlatformForTests } from "../stores/platformStore";
 
 afterEach(() => resetHostPlatformForTests());

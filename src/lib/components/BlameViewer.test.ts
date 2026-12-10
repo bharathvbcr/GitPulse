@@ -46,7 +46,7 @@ describe("BlameViewer source contracts", () => {
   });
 
   it("provides inline find, inline match slicing, and unified go-to-line over blame lines", () => {
-    expect(source).toContain('import FindField from "./FindField.svelte"');
+    expect(source).toContain('import FindField from "@waylode/ui/components/FindField.svelte"');
     expect(source).toContain("firstMatchFrom");
     expect(source).toContain("sliceTokensWithMatches");
     expect(source).toContain("blameFindFieldRef");

@@ -9,6 +9,7 @@ import { STRESS_TIMEOUT_MS } from "../src/lib/__tests__/perfBudget";
 import {
   DEFAULT_LIB_RS,
   DEFAULT_SRC_DIR,
+  DEFAULT_SRC_DIRS,
   ORPHAN_ALLOWLIST,
   allowPermissionFor,
   formatReport,
@@ -571,7 +572,7 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
   });
 
   it("reports multiplexed HostWorkbenchMethod sub-commands over cmd_workbench_request and fails on drift", async () => {
-    const real = runContractCheck({ libPath: DEFAULT_LIB_RS, srcDirs: [DEFAULT_SRC_DIR] });
+    const real = runContractCheck({ libPath: DEFAULT_LIB_RS, srcDirs: DEFAULT_SRC_DIRS });
     expect(real.hostWorkbench).not.toBeNull();
     expect(real.hostWorkbench?.declaredCount).toBe(21);
     expect(real.hostWorkbench?.invokedCount).toBe(21);

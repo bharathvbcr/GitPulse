@@ -4,7 +4,7 @@ import { functionBody } from "../stores/sourceScan";
 import { render } from "svelte/server";
 import { compile } from "svelte/compiler";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
-import CommitRow from "./CommitRow.svelte";
+import CommitRow from "@waylode/ui/components/CommitRow.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 
 const source = readFileSync(new URL("./CommitRow.svelte", import.meta.url), "utf8");

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import CommitComposer from "./CommitComposer.svelte";
+import CommitComposer from "@waylode/ui/components/CommitComposer.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CommitComposer.svelte"),

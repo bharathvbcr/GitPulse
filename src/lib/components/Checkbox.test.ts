@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ComponentProps } from "svelte";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import Checkbox, { requestedCheck } from "./Checkbox.svelte";
+import Checkbox, { requestedCheck } from "@waylode/ui/components/Checkbox.svelte";
 
 const source = readFileSync(new URL("./Checkbox.svelte", import.meta.url), "utf8");
 

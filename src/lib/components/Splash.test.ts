@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { DURATION_MS } from "../motion/tokens";
-import { SPLASH_ID, handOffSplash, type SplashElement } from "./Splash.svelte";
+import { SPLASH_ID, handOffSplash, type SplashElement } from "@waylode/ui/components/Splash.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "Splash.svelte"), "utf8");

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import CardVerdict from "./CardVerdict.svelte";
+import CardVerdict from "@waylode/ui/components/CardVerdict.svelte";
 import { VERDICT_LABELS, type CardVerdict as Verdict } from "../workbench/verification";
 
 const STATES: Verdict["state"][] = ["running", "passed", "failed", "degraded", "could_not_run"];

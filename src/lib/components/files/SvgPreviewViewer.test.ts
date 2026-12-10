@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import SvgPreviewViewer from "./SvgPreviewViewer.svelte";
+import SvgPreviewViewer from "@waylode/ui/components/files/SvgPreviewViewer.svelte";
 import {
   clearRememberedSvgViewModes,
   clearSvgPreviewPreferences,

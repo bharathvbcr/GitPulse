@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import SettingSegment from "./SettingSegment.svelte";
+import SettingSegment from "@waylode/ui/components/SettingSegment.svelte";
 
 const options = [
   { value: "names", label: "Names" },

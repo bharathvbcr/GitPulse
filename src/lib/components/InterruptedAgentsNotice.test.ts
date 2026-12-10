@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import InterruptedAgentsNotice from "./InterruptedAgentsNotice.svelte";
+import InterruptedAgentsNotice from "@waylode/ui/components/InterruptedAgentsNotice.svelte";
 import { setSessionLedgerViewForTest, type SessionLedgerOffer } from "../terminal/sessionLedger";
 
 function offer(overrides: Partial<SessionLedgerOffer>): SessionLedgerOffer {

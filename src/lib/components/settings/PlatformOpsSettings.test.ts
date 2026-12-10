@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import WorkspaceImportModal from "./WorkspaceImportModal.svelte";
-import CustomLaunchersEditor from "./CustomLaunchersEditor.svelte";
-import DiagnosticsBundleCard from "./DiagnosticsBundleCard.svelte";
+import WorkspaceImportModal from "@waylode/ui/components/settings/WorkspaceImportModal.svelte";
+import CustomLaunchersEditor from "@waylode/ui/components/settings/CustomLaunchersEditor.svelte";
+import DiagnosticsBundleCard from "@waylode/ui/components/settings/DiagnosticsBundleCard.svelte";
 
 describe("Settings Wave-3 Platform Ops & Custom Launchers UI", () => {
   it("renders WorkspaceImportModal when open", () => {

@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 // its import graph then happens while the file is collected, outside the 5 s
 // per-test timeout it used to exhaust on a loaded host.
 import { render } from "svelte/server";
-import PulseHotspotMap from "./PulseHotspotMap.svelte";
+import PulseHotspotMap from "@waylode/ui/components/pulse/PulseHotspotMap.svelte";
 
 const source = readFileSync(new URL("./PulseHotspotMap.svelte", import.meta.url), "utf8");
 

@@ -113,6 +113,9 @@ export interface SnapshotReview {
   files_truncated: boolean;
 }
 
+/** Canonical alias shared with `@waylode/ui` (`RunnersPanel` / `BringBackReview`). */
+export type RunnerBringBackReview = SnapshotReview;
+
 export interface CloudVmView {
   id: string;
   alias: string;

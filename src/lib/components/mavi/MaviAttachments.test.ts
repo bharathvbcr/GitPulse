@@ -2,10 +2,10 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
-import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
-import MaviComposer from "./MaviComposer.svelte";
-import MaviNewThread from "./MaviNewThread.svelte";
-import MaviTimeline from "./MaviTimeline.svelte";
+import MaviAttachmentBar from "@waylode/ui/components/mavi/MaviAttachmentBar.svelte";
+import MaviComposer from "@waylode/ui/components/mavi/MaviComposer.svelte";
+import MaviNewThread from "@waylode/ui/components/mavi/MaviNewThread.svelte";
+import MaviTimeline from "@waylode/ui/components/mavi/MaviTimeline.svelte";
 import { emptyThread } from "../../mavi/reduce";
 import type { MaviAttachmentDraft, MaviAttachmentInfo, ThreadState } from "../../mavi/types";
 

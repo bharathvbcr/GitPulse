@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import ExplorerOpenTarget from "./ExplorerOpenTarget.svelte";
+import ExplorerOpenTarget from "@waylode/ui/components/files/ExplorerOpenTarget.svelte";
 import type { SidebarFileOpenTarget } from "../../sidebar/layoutStore";
 
 const here = dirname(fileURLToPath(import.meta.url));

@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import type { RepoState } from "../stores/repoStore";
-import WorkOverviewPane from "./WorkOverviewPane.svelte";
+import WorkOverviewPane from "@waylode/ui/components/WorkOverviewPane.svelte";
 
 const state = vi.hoisted(() => ({
   conflicted: false,

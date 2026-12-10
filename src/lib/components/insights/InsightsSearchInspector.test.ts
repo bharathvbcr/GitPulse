@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import InsightsSearchInspector from "./InsightsSearchInspector.svelte";
+import InsightsSearchInspector from "@waylode/ui/components/insights/InsightsSearchInspector.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "InsightsSearchInspector.svelte"), "utf8");

@@ -3,7 +3,7 @@ import { render } from "svelte/server";
 import { DURATION_MS, EXIT_MS } from "../motion/tokens";
 import { isMacOS } from "../platform";
 import { cardScale, cardScaleOut, liquidSelection } from "./transitions";
-import ViewTabBar from "../components/ViewTabBar.svelte";
+import ViewTabBar from "@waylode/ui/components/ViewTabBar.svelte";
 
 afterEach(() => vi.unstubAllGlobals());
 

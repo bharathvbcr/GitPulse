@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { get } from "svelte/store";
 import { invoke } from "@tauri-apps/api/core";
-import HostLoadSection from "./HostLoadSection.svelte";
+import HostLoadSection from "@waylode/ui/components/health/HostLoadSection.svelte";
 import { hostLoadStatusFixture } from "../../../../harness/hostLoadFixture";
 import { bytes, execLatencyLine } from "../../health/hostLoad";
 import { hostLoadStatus, refreshHostLoad, resetHostLoadForTests } from "../../stores/hostLoadStore";

@@ -72,7 +72,7 @@ describe("SetupWizard dialog accessibility", () => {
   });
 
   it("displays Manvi's BrandMark in the wizard header and manvi tool selector", () => {
-    expect(source).toContain('import BrandMark from "../BrandMark.svelte"');
+    expect(source).toContain('import BrandMark from "@waylode/ui/components/BrandMark.svelte"');
     expect(source).toMatch(/\{#if \$wizard\.tool === "manvi"\}\s*<BrandMark mark="manvi"/);
     expect(source).toMatch(/\{#if t === "manvi"\}\s*<BrandMark mark="manvi"/);
   });

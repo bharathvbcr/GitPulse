@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { render } from "svelte/server";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
-import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
+import GraphNodeTooltip from "@waylode/ui/components/GraphNodeTooltip.svelte";
 import { interfaceStore } from "../stores/interfaceStore";
 
 const row: VisualCommitRow = {

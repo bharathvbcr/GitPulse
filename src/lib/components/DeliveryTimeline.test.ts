@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import DeliveryTimeline from "./DeliveryTimeline.svelte";
+import DeliveryTimeline from "@waylode/ui/components/DeliveryTimeline.svelte";
 import { TIMELINE_PREVIEW_COUNT, type TimelineRow } from "../delivery/timeline";
 import type { MonitorPhase } from "../delivery/phase";
 

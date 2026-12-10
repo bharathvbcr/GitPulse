@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 // its import graph then happens while the file is collected, outside the 5 s
 // per-test timeout it used to exhaust on a loaded host.
 import { render } from "svelte/server";
-import PulseCodeAge from "./PulseCodeAge.svelte";
+import PulseCodeAge from "@waylode/ui/components/pulse/PulseCodeAge.svelte";
 
 const source = readFileSync(new URL("./PulseCodeAge.svelte", import.meta.url), "utf8");
 

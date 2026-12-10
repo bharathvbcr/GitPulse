@@ -3,7 +3,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import Skeleton from "./Skeleton.svelte";
+import Skeleton from "@waylode/ui/components/Skeleton.svelte";
 
 describe("Skeleton", () => {
   it("renders with status role and aria attributes", () => {

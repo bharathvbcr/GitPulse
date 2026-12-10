@@ -15,7 +15,7 @@ import ConflictEditor, {
   conflictDraftKey,
   flushCustomDrafts,
   type ConflictCustomDrafts,
-} from "./ConflictEditor.svelte";
+} from "@waylode/ui/components/ConflictEditor.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "ConflictEditor.svelte"),

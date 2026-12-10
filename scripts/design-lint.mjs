@@ -2186,6 +2186,7 @@ export function collectFiles(root) {
     }
   };
   if (existsSync(path.join(root, "src"))) walk("src");
+  if (existsSync(path.join(root, "packages/waylode-ui/src"))) walk("packages/waylode-ui/src");
   return out.sort();
 }
 

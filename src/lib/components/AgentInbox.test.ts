@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import type { AgentInboxThread } from "../agents/inboxTypes";
-import AgentInbox from "./AgentInbox.svelte";
+import AgentInbox from "@waylode/ui/components/AgentInbox.svelte";
 
 const mockThreads: AgentInboxThread[] = [
   {

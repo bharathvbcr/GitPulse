@@ -13,9 +13,9 @@ import { sessionActivity, setSignalledAsksForReader } from "../terminal/sessionA
 import { terminalSessions } from "../terminal/sessionRegistry";
 import { requestInboxFocus, takeInboxFocus } from "../agents/inboxFocus";
 import { agentsRepositoryScope, setAgentsRepositoryScope } from "../agents/scope";
-import AgentInbox from "./AgentInbox.svelte";
-import AgentsView from "./AgentsView.svelte";
-import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+import AgentInbox from "@waylode/ui/components/AgentInbox.svelte";
+import AgentsView from "@waylode/ui/components/AgentsView.svelte";
+import MaviAgentsTable from "@waylode/ui/components/mavi/MaviAgentsTable.svelte";
 
 const source = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "AgentsView.svelte"), "utf8");
 

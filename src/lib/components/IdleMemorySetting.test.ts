@@ -16,7 +16,7 @@ vi.mock("../platform", async (importOriginal) => {
 const { loadIdleMemoryMode, resetIdleMemoryStateForTests, saveIdleMemoryMode } = await import(
   "../runtime/idleShedderWiring"
 );
-const { default: IdleMemorySetting } = await import("./IdleMemorySetting.svelte");
+const { default: IdleMemorySetting } = await import("@waylode/ui/components/IdleMemorySetting.svelte");
 
 const source = readFileSync(new URL("./IdleMemorySetting.svelte", import.meta.url), "utf8");
 

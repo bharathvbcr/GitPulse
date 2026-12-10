@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import Sidebar, { workingTreeSegments } from "./Sidebar.svelte";
+import Sidebar, { workingTreeSegments } from "@waylode/ui/components/Sidebar.svelte";
 import { summarizeStatuses, type StatusLike } from "../files/fileStatus";
 
 const source = readFileSync(
@@ -295,7 +295,7 @@ describe("Sidebar change lists", () => {
   });
 
   it("windows both lists through VirtualList instead of growing them in steps", () => {
-    expect(source).toContain('import VirtualList from "./VirtualList.svelte"');
+    expect(source).toContain('import VirtualList from "@waylode/ui/components/VirtualList.svelte"');
     expect(source).toContain("items={filteredStaged}");
     expect(source).toContain("items={filteredUnstaged}");
     expect((source.match(/rowHeight=\{CHANGE_ROW_HEIGHT\}/g) ?? []).length).toBe(2);
@@ -371,8 +371,8 @@ describe("Sidebar change lists", () => {
     expect(source).toContain('data-testid="sidebar-rail-files"');
     expect(source).toContain("FolderTree");
     // Lazy-loaded Explorer chunk so main stays under the 640 kB budget
-    expect(source).toContain('const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte")');
-    expect(source).not.toContain('from "./files/ExplorerRail.svelte"');
+    expect(source).toContain('const loadSidebarExplorer = () => import("@waylode/ui/components/SidebarExplorerPane.svelte")');
+    expect(source).not.toContain('from "@waylode/ui/components/files/ExplorerRail.svelte"');
     expect(source).toContain("load={loadSidebarExplorer}");
     // Explicit user control over where clicked files open (Auto | Code | Tab |
     // Split), through the shared control (ExplorerOpenTarget.test.ts renders it
@@ -413,9 +413,9 @@ describe("Sidebar change lists", () => {
     // Its own chunk (the canvas renderer and the hover card's Markdown are
     // not in the entry), and not mounted behind a hidden tab, where it would
     // page history and read provenance for rows nobody is looking at.
-    expect(source).toContain('const loadSidebarGraph = () => import("./SidebarGraphPane.svelte")');
-    expect(source).not.toContain('from "./SidebarGraphPane.svelte"');
-    expect(source).not.toContain('from "./CommitGraphRail.svelte"');
+    expect(source).toContain('const loadSidebarGraph = () => import("@waylode/ui/components/SidebarGraphPane.svelte")');
+    expect(source).not.toContain('from "@waylode/ui/components/SidebarGraphPane.svelte"');
+    expect(source).not.toContain('from "@waylode/ui/components/CommitGraphRail.svelte"');
     expect(source).toMatch(/\{#if sidebarView === "graph"\}\s*<LazyView load=\{loadSidebarGraph\}/);
     // The panel itself always exists, so the tab's aria-controls resolves.
     expect(source).toContain('id={panelId("sidebar-view", "graph")}');
@@ -431,7 +431,7 @@ describe("Sidebar change lists", () => {
   });
 
   it("draws the Git | Explorer switcher as tabs whose panels exist for them to point at", () => {
-    expect(source).toContain('import SidebarViewSwitch from "./SidebarViewSwitch.svelte"');
+    expect(source).toContain('import SidebarViewSwitch from "@waylode/ui/components/SidebarViewSwitch.svelte"');
     expect(source).toContain("<SidebarViewSwitch view={sidebarView} onSelect={selectSidebarView} />");
     // Each panel names itself after its tab, so aria-controls resolves and a
     // screen reader can say which tab a panel belongs to.

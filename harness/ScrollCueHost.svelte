@@ -1,5 +1,5 @@
 <script lang="ts">
-  import ScrollCue from "../src/lib/components/ScrollCue.svelte";
+  import ScrollCue from "@waylode/ui/components/ScrollCue.svelte";
   import type { OverflowHint } from "../src/lib/dom/overflowHint";
 
   /**

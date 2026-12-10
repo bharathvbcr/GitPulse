@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import VerificationChip from "./VerificationChip.svelte";
-import TaskVerification from "./TaskVerification.svelte";
+import VerificationChip from "@waylode/ui/components/VerificationChip.svelte";
+import TaskVerification from "@waylode/ui/components/TaskVerification.svelte";
 import { VERDICT_LABELS, VERDICT_STATES, decodeVerification, type Verification, type VerdictState } from "../workbench/verification";
 
 const record = {
