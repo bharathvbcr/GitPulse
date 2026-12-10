@@ -197,3 +197,79 @@ export function describePrAction(
     }
   }
 }
+
+export type ForgePrAction =
+  | { kind: "note"; number: number; body: string }
+  | { kind: "approve"; number: number; body?: string }
+  | { kind: "merge"; number: number; method: "merge" | "squash" | "rebase"; delete_branch: boolean; head_oid: string };
+
+/**
+ * Builds the explicit user confirmation dialog copy for a GitLab or Bitbucket
+ * publish action (note, approval, or merge), mirroring {@link describePrAction}.
+ */
+export function describeForgeAction(
+  action: ForgePrAction,
+  forgeLabel: string,
+  prNoun: string,
+  prefix: "!" | "#",
+  slug: string,
+  pr?: PullRequestDetail | null,
+): PrActionConfirmation {
+  const published = `This is published on ${forgeLabel} (${slug}) under your configured token.`;
+  const subject = pr ? `${prefix}${action.number} ${pr.title}` : `${prefix}${action.number}`;
+  switch (action.kind) {
+    case "note":
+      return {
+        title: `Post Note on ${prNoun}`,
+        message: [
+          `Post a review note on ${subject}?`,
+          `Note text:\n${action.body.trim()}`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post note",
+        destructive: false,
+      };
+    case "approve": {
+      const noteLine = action.body?.trim()
+        ? `Also posts review note:\n${action.body.trim()}`
+        : "No additional review note.";
+      return {
+        title: `Approve ${prNoun}`,
+        message: [`Approve ${subject}?`, noteLine, published].join("\n\n"),
+        confirmLabel: "Approve",
+        destructive: false,
+      };
+    }
+    case "merge": {
+      const lines = [
+        `Merge ${subject}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
+      ];
+      if (action.head_oid) {
+        lines.push(`Head commit: ${shortHash(action.head_oid)}.`);
+      }
+      if (action.delete_branch) {
+        lines.push(`The source branch${pr ? ` ${pr.head_ref}` : ""} will be removed on ${forgeLabel}.`);
+      }
+      lines.push(`${published} A merge cannot be undone from here.`);
+      return {
+        title: `Merge ${prNoun}`,
+        message: lines.join("\n\n"),
+        confirmLabel: "Merge",
+        destructive: true,
+      };
+    }
+  }
+}
+
+/**
+ * Confirms with the user before running a GitLab or Bitbucket publish action.
+ * Returns `null` when the user cancels.
+ */
+export async function confirmAndRunForgeAction<T>(
+  confirmation: PrActionConfirmation,
+  run: () => Promise<T>,
+): Promise<T | null> {
+  const confirmed = await askConfirm(confirmation);
+  if (!confirmed) return null;
+  return await run();
+}

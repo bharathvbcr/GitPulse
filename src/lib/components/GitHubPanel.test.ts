@@ -152,3 +152,15 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("GitHubPanel multi-forge routing and Keychain setup", () => {
+  it("routes loadFor by discovered ForgeKind and mounts ForgeTokenCard for non-GitHub forges", () => {
+    expect(source).toContain("discoverForgeRemote(repo)");
+    expect(source).toContain('if (forge && forge.kind !== "git_hub")');
+    expect(source).toContain("loadForgeContext(forge)");
+    expect(source).toContain("<ForgeTokenCard");
+    expect(source).toContain("forgeKindLabel(activeForgeKind)");
+    expect(source).toContain("forgePrNoun(activeForgeKind)");
+    expect(source).toContain("forgePrPrefix(activeForgeKind)");
+  });
+});

@@ -5,13 +5,15 @@
 //! zero corporate proxy hooks, zero relay dependency, and zero sign-in gating.
 
 pub mod bitbucket;
+pub mod checkout;
 pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestDetail, PullRequestDiff,
+    PullRequestInfo, WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -191,6 +193,17 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
+/// Presence and storage status for a non-GitHub forge token.
+/// Never carries the raw token value across IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeTokenStatus {
+    pub configured: bool,
+    /// `"keychain"`, `"env"`, or `"none"`.
+    pub source: String,
+    pub keychain_supported: bool,
+    pub env_var_hint: String,
+}
+
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
@@ -206,6 +219,109 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDiff, CommandError>;
+    fn approve_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<String, CommandError>;
+    fn merge_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        method: &str,
+        delete_branch: bool,
+        head_oid: Option<&str>,
+    ) -> Result<String, CommandError>;
+}
+
+fn forge_credential_spec(
+    kind: ForgeKind,
+) -> Result<(&'static str, &'static [&'static str], &'static str), CommandError> {
+    match kind {
+        ForgeKind::GitLab => Ok((
+            gitlab::GITLAB_KEYCHAIN_SERVICE,
+            gitlab::GITLAB_TOKEN_ENVS,
+            "GITLAB_TOKEN",
+        )),
+        ForgeKind::Bitbucket => Ok((
+            bitbucket::BITBUCKET_KEYCHAIN_SERVICE,
+            bitbucket::BITBUCKET_TOKEN_ENVS,
+            "BITBUCKET_TOKEN",
+        )),
+        ForgeKind::GitHub => Err(CommandError::from(
+            "GitHub authentication is managed by the GitHub CLI (`gh auth login`).",
+        )),
+    }
+}
+
+fn normalize_token_host(host: &str) -> Result<String, CommandError> {
+    let trimmed = host.trim().to_ascii_lowercase();
+    if !is_valid_forge_host(&trimmed) {
+        return Err(CommandError::from("Invalid forge host"));
+    }
+    Ok(trimmed)
+}
+
+/// Checks whether a token is configured in the OS Keychain or environment for `(kind, host)`
+/// without returning the secret value.
+pub fn forge_token_status(kind: ForgeKind, host: &str) -> Result<ForgeTokenStatus, CommandError> {
+    let (service, env_vars, env_hint) = forge_credential_spec(kind)?;
+    let normalized_host = normalize_token_host(host)?;
+    let keychain_supported = keychain::is_keychain_supported();
+
+    if keychain::has_token(service, &normalized_host).unwrap_or(false) {
+        return Ok(ForgeTokenStatus {
+            configured: true,
+            source: "keychain".to_string(),
+            keychain_supported,
+            env_var_hint: env_hint.to_string(),
+        });
+    }
+
+    let env_present = env_vars.iter().any(|var| {
+        std::env::var(var)
+            .ok()
+            .is_some_and(|val| validate_forge_token(&val).is_ok())
+    });
+
+    Ok(ForgeTokenStatus {
+        configured: env_present,
+        source: if env_present { "env" } else { "none" }.to_string(),
+        keychain_supported,
+        env_var_hint: env_hint.to_string(),
+    })
+}
+
+/// Stores a GitLab or Bitbucket token in the OS Keychain for `host` and returns updated status.
+pub fn save_forge_token(
+    kind: ForgeKind,
+    host: &str,
+    token: &str,
+) -> Result<ForgeTokenStatus, CommandError> {
+    let (service, _env_vars, _env_hint) = forge_credential_spec(kind)?;
+    let normalized_host = normalize_token_host(host)?;
+    let clean = validate_forge_token(token).map_err(CommandError::from)?;
+    keychain::store_non_interactive(service, &normalized_host, clean)
+        .map_err(CommandError::from)?;
+    forge_token_status(kind, &normalized_host)
+}
+
+/// Removes a GitLab or Bitbucket token from the OS Keychain for `host` and returns updated status.
+pub fn delete_forge_token(kind: ForgeKind, host: &str) -> Result<ForgeTokenStatus, CommandError> {
+    let (service, _env_vars, _env_hint) = forge_credential_spec(kind)?;
+    let normalized_host = normalize_token_host(host)?;
+    keychain::delete_non_interactive(service, &normalized_host).map_err(CommandError::from)?;
+    forge_token_status(kind, &normalized_host)
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -612,9 +728,13 @@ pub(crate) fn forge_http_request(
 ) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let has_accept = headers
+        .iter()
+        .any(|&(name, _, _)| name.eq_ignore_ascii_case("accept"));
+    let mut req = client.request(method, url);
+    if !has_accept {
+        req = req.header(header::ACCEPT, "application/json");
+    }
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;

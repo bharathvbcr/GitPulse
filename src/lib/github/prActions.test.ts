@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
+  describeForgeAction,
   describePrAction,
   describePrWorktree,
   openPullRequestWorktree,
@@ -159,5 +160,50 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+});
+
+describe("describeForgeAction", () => {
+  it("uses ! for GitLab MRs and # for Bitbucket PRs", () => {
+    const glApprove = describeForgeAction(
+      { kind: "approve", number: 12 },
+      "GitLab",
+      "Merge Request",
+      "!",
+      "acme/core/app",
+      pr,
+    );
+    expect(glApprove.destructive).toBe(false);
+    expect(glApprove.message).toContain("Approve !12 Add search?");
+    expect(glApprove.message).toContain("published on GitLab (acme/core/app)");
+
+    const bbNote = describeForgeAction(
+      { kind: "note", number: 12, body: "Looks good" },
+      "Bitbucket",
+      "Pull Request",
+      "#",
+      "acme/app",
+      pr,
+    );
+    expect(bbNote.destructive).toBe(false);
+    expect(bbNote.message).toContain("Post a review note on #12 Add search?");
+    expect(bbNote.message).toContain("Looks good");
+    expect(bbNote.message).toContain("published on Bitbucket (acme/app)");
+  });
+
+  it("marks forge merge as destructive and mentions branch deletion and head pin", () => {
+    const glMerge = describeForgeAction(
+      { kind: "merge", number: 12, method: "squash", delete_branch: true, head_oid: pr.head_oid },
+      "GitLab",
+      "Merge Request",
+      "!",
+      "acme/core/app",
+      pr,
+    );
+    expect(glMerge.destructive).toBe(true);
+    expect(glMerge.message).toContain("Merge !12 Add search from feat/search into main as one squashed commit?");
+    expect(glMerge.message).toContain("removed on GitLab");
+    expect(glMerge.message).toContain("Head commit: ccccccc");
+    expect(glMerge.message).toContain("cannot be undone");
   });
 });

@@ -593,6 +593,168 @@ pub async fn cmd_forge_post_note(
     .await
 }
 
+/// Inspect whether a GitLab or Bitbucket token is configured in the OS Keychain or environment.
+/// Never returns the raw token value.
+#[tauri::command(async)]
+pub async fn cmd_forge_token_status(
+    kind: crate::github::forge::ForgeKind,
+    host: String,
+) -> Result<crate::github::forge::ForgeTokenStatus, IpcError> {
+    off_thread(move || crate::github::forge::forge_token_status(kind, &host)).await
+}
+
+/// Save a GitLab or Bitbucket token in the OS Keychain for `host` and return updated status.
+#[tauri::command(async)]
+pub async fn cmd_forge_save_token(
+    kind: crate::github::forge::ForgeKind,
+    host: String,
+    token: String,
+) -> Result<crate::github::forge::ForgeTokenStatus, IpcError> {
+    off_thread(move || crate::github::forge::save_forge_token(kind, &host, &token)).await
+}
+
+/// Delete a stored GitLab or Bitbucket token from the OS Keychain for `host`.
+#[tauri::command(async)]
+pub async fn cmd_forge_delete_token(
+    kind: crate::github::forge::ForgeKind,
+    host: String,
+) -> Result<crate::github::forge::ForgeTokenStatus, IpcError> {
+    off_thread(move || crate::github::forge::delete_forge_token(kind, &host)).await
+}
+
+/// Fetch detailed metadata for a single GitLab MR or Bitbucket PR.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_detail(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<crate::github::PullRequestDetail, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        match repo.kind {
+            ForgeKind::GitLab => GitLabProvider::new().get_pull_request_detail(&repo, pr_number),
+            ForgeKind::Bitbucket => {
+                BitbucketProvider::new().get_pull_request_detail(&repo, pr_number)
+            }
+            ForgeKind::GitHub => Err(CommandError::plain(
+                "Use GitHub CLI actions for GitHub pull requests.",
+            )),
+        }
+    })
+    .await
+}
+
+/// Fetch the unified diff for a GitLab MR or Bitbucket PR.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_diff(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        match repo.kind {
+            ForgeKind::GitLab => GitLabProvider::new().get_pull_request_diff(&repo, pr_number),
+            ForgeKind::Bitbucket => {
+                BitbucketProvider::new().get_pull_request_diff(&repo, pr_number)
+            }
+            ForgeKind::GitHub => Err(CommandError::plain(
+                "Use GitHub CLI actions for GitHub pull requests.",
+            )),
+        }
+    })
+    .await
+}
+
+/// Approve a GitLab MR or Bitbucket PR.
+#[tauri::command(async)]
+pub async fn cmd_forge_approve_pr(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        match repo.kind {
+            ForgeKind::GitLab => GitLabProvider::new().approve_pull_request(&repo, pr_number),
+            ForgeKind::Bitbucket => BitbucketProvider::new().approve_pull_request(&repo, pr_number),
+            ForgeKind::GitHub => Err(CommandError::plain(
+                "Use GitHub CLI actions for GitHub pull requests.",
+            )),
+        }
+    })
+    .await
+}
+
+/// Merge a GitLab MR or Bitbucket PR using the chosen merge strategy.
+#[tauri::command(async)]
+pub async fn cmd_forge_merge_pr(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    method: String,
+    delete_branch: bool,
+    head_oid: Option<String>,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        match repo.kind {
+            ForgeKind::GitLab => GitLabProvider::new().merge_pull_request(
+                &repo,
+                pr_number,
+                &method,
+                delete_branch,
+                head_oid.as_deref(),
+            ),
+            ForgeKind::Bitbucket => BitbucketProvider::new().merge_pull_request(
+                &repo,
+                pr_number,
+                &method,
+                delete_branch,
+                head_oid.as_deref(),
+            ),
+            ForgeKind::GitHub => Err(CommandError::plain(
+                "Use GitHub CLI actions for GitHub pull requests.",
+            )),
+        }
+    })
+    .await
+}
+
+/// Fetch and check out a non-GitHub request's `head_ref` branch in place.
+#[tauri::command(async)]
+pub async fn cmd_forge_checkout_pr(
+    repo_path: String,
+    head_ref: String,
+    pr_number: u64,
+) -> Result<String, IpcError> {
+    off_thread(move || {
+        crate::github::forge::checkout::checkout_forge_pr(&repo_path, &head_ref, pr_number)
+    })
+    .await
+}
+
+/// Fetch a non-GitHub request's `head_ref` and open it in a new linked worktree.
+#[tauri::command(async)]
+pub async fn cmd_forge_open_pr_worktree(
+    repo_path: String,
+    head_ref: String,
+    pr_number: u64,
+    cow_caches: bool,
+    run_hooks: bool,
+) -> Result<crate::github::pr_worktree::PrWorktreeOpened, IpcError> {
+    off_thread(move || {
+        crate::github::forge::checkout::open_forge_pr_worktree(
+            &repo_path, &head_ref, pr_number, cow_caches, run_hooks,
+        )
+    })
+    .await
+}
+
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(

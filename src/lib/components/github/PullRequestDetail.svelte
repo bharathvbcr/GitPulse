@@ -17,11 +17,26 @@
   import { verdictLabel } from "../../stores/harnessStore";
   import {
     checkoutPullRequestInPlace,
+    confirmAndRunForgeAction,
     confirmAndRunPrAction,
+    describeForgeAction,
     describePrWorktree,
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
+  import {
+    approveForgePr,
+    checkoutForgePr,
+    forgeKindLabel,
+    forgePrNoun,
+    forgePrPrefix,
+    getForgePrDetail,
+    getForgePrDiff,
+    mergeForgePr,
+    openForgePrWorktree,
+    postForgeNote,
+    type ForgeRepoRef,
+  } from "../../forge/client";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
@@ -44,6 +59,8 @@
     repoPath,
     number,
     slug,
+    forge = null,
+    headRef = "",
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +70,10 @@
     repoPath: string;
     number: number;
     slug: string;
+    /** Non-null when viewing a GitLab or Bitbucket request; null/git_hub uses the `gh` CLI path. */
+    forge?: ForgeRepoRef | null;
+    /** Fallback source branch name for checkout/worktree before full detail loads. */
+    headRef?: string;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -69,6 +90,12 @@
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
   } = $props();
+
+  const isNonGitHub = $derived(forge !== null && forge.kind !== "git_hub");
+  const activeKind = $derived(forge?.kind ?? "git_hub");
+  const forgeLabel = $derived(forgeKindLabel(activeKind));
+  const prNoun = $derived(forgePrNoun(activeKind));
+  const prPrefix = $derived(forgePrPrefix(activeKind));
 
   let detail = $state<PullRequestDetail | null>(null);
   let loadError = $state<string | null>(null);
@@ -96,10 +123,13 @@
     inflight = guard;
     loadError = null;
     try {
-      const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      const next =
+        forge && forge.kind !== "git_hub"
+          ? await getForgePrDetail(forge, number)
+          : await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) detail = next;
     } catch (error) {
-      if (guard.isLive()) loadError = failure("load", `#${number}`, error);
+      if (guard.isLive()) loadError = failure("load", `${prPrefix}${number}`, error);
     }
   }
 
@@ -137,10 +167,20 @@
     busy = true;
     actionError = null;
     try {
-      const result = await checkoutPullRequestInPlace(repoPath, number);
-      onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      if (forge && forge.kind !== "git_hub") {
+        const branch = detail?.head_ref || headRef;
+        if (!branch) {
+          actionError = `Couldn't check out ${prPrefix}${number}. Source branch name is unavailable.`;
+          return;
+        }
+        const message = await checkoutForgePr(repoPath, branch, number);
+        onCheckedOut(message || `Checked out ${prNoun.toLowerCase()} ${prPrefix}${number} in place.`);
+      } else {
+        const result = await checkoutPullRequestInPlace(repoPath, number);
+        onCheckedOut(withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy));
+      }
     } catch (error) {
-      actionError = failure("check out", `#${number}`, error);
+      actionError = failure("check out", `${prPrefix}${number}`, error);
     } finally {
       busy = false;
     }
@@ -151,21 +191,131 @@
     busy = true;
     actionError = null;
     try {
-      const result = await openPullRequestWorktree(repoPath, number);
-      (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
+      if (forge && forge.kind !== "git_hub") {
+        const branch = detail?.head_ref || headRef;
+        if (!branch) {
+          actionError = `Couldn't open ${prPrefix}${number} in a worktree. Source branch name is unavailable.`;
+          return;
+        }
+        const opened = await openForgePrWorktree(repoPath, branch, number, true, false);
+        (onWorktreeOpened ?? onChanged)(describePrWorktree(opened));
+      } else {
+        const result = await openPullRequestWorktree(repoPath, number);
+        (onWorktreeOpened ?? onChanged)(withVerdict(describePrWorktree(result.output), result.policy));
+      }
     } catch (error) {
-      actionError = failure("open", `#${number} in a worktree`, error);
+      actionError = failure("open", `${prPrefix}${number} in a worktree`, error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function runForgeNote() {
+    if (!forge || forge.kind === "git_hub" || busy || !reviewBody.trim()) return;
+    const text = reviewBody.trim();
+    busy = true;
+    actionError = null;
+    try {
+      const confirmation = describeForgeAction(
+        { kind: "note", number, body: text },
+        forgeLabel,
+        prNoun,
+        prPrefix,
+        slug,
+        detail,
+      );
+      const receipt = await confirmAndRunForgeAction(confirmation, () =>
+        postForgeNote(forge, number, text),
+      );
+      if (!receipt) return;
+      reviewBody = "";
+      onChanged(`Posted note #${receipt.id} on ${prPrefix}${number}.`);
+      await load();
+    } catch (error) {
+      actionError = failure("post", `a note on ${prPrefix}${number}`, error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function runForgeApprove() {
+    if (!forge || forge.kind === "git_hub" || busy) return;
+    const noteText = reviewBody.trim();
+    busy = true;
+    actionError = null;
+    try {
+      const confirmation = describeForgeAction(
+        { kind: "approve", number, body: noteText },
+        forgeLabel,
+        prNoun,
+        prPrefix,
+        slug,
+        detail,
+      );
+      const msg = await confirmAndRunForgeAction(confirmation, async () => {
+        if (noteText) {
+          await postForgeNote(forge, number, noteText);
+        }
+        return await approveForgePr(forge, number);
+      });
+      if (!msg) return;
+      reviewBody = "";
+      onChanged(msg);
+      await load();
+    } catch (error) {
+      actionError = failure("approve", `${prPrefix}${number}`, error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function runForgeMerge() {
+    if (!forge || forge.kind === "git_hub" || !detail || busy) return;
+    busy = true;
+    actionError = null;
+    try {
+      const confirmation = describeForgeAction(
+        {
+          kind: "merge",
+          number,
+          method: mergeMethod,
+          delete_branch: deleteBranch,
+          head_oid: detail.head_oid,
+        },
+        forgeLabel,
+        prNoun,
+        prPrefix,
+        slug,
+        detail,
+      );
+      const msg = await confirmAndRunForgeAction(confirmation, () =>
+        mergeForgePr(forge, number, mergeMethod, deleteBranch, detail?.head_oid ?? null),
+      );
+      if (!msg) return;
+      onChanged(msg || `Merged ${prPrefix}${number}.`);
+      await load();
+    } catch (error) {
+      actionError = failure("merge", `${prPrefix}${number}`, error);
     } finally {
       busy = false;
     }
   }
 
   function review(verdict: PrReviewVerdict) {
+    if (isNonGitHub) {
+      if (verdict === "approve") void runForgeApprove();
+      else void runForgeNote();
+      return;
+    }
     void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.");
   }
 
   function merge() {
     if (!detail) return;
+    if (isNonGitHub) {
+      void runForgeMerge();
+      return;
+    }
     void run(
       { kind: "merge", number, method: mergeMethod, delete_branch: deleteBranch, head_oid: detail.head_oid },
       `Merged #${number}.`,
@@ -223,13 +373,16 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next =
+        forge && forge.kind !== "git_hub"
+          ? await getForgePrDiff(forge, number)
+          : await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (guard.isLive()) diffError = failure("load", `${prPrefix}${number} files`, error);
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
@@ -377,7 +530,7 @@
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
       {#if detail.body_truncated}
-        <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
+        <div class="text-meta text-warn">The description is longer than shown here; open it on {forgeLabel} for the rest.</div>
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
@@ -404,21 +557,25 @@
       <div class="space-y-1.5">
         <textarea
           class="gp-field-multi w-full min-h-16 font-sans"
-          placeholder="Review comment (required to comment or request changes)"
-          aria-label="Review comment for #{number}"
+          placeholder={isNonGitHub ? "Add a review note…" : "Review comment (required to comment or request changes)"}
+          aria-label="Review comment for {prPrefix}{number}"
           bind:value={reviewBody}
           disabled={busy || locked}
         ></textarea>
         <div class="flex flex-wrap gap-1.5">
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>
+            {isNonGitHub ? "Post note…" : "Comment…"}
+          </button>
+          {#if !isNonGitHub}
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          {/if}
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2 pt-3">
         <label class="flex items-center gap-1.5 text-meta text-textMuted">
           Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
+          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for {prPrefix}{number}">
             <option value="squash">squash</option>
             <option value="merge">merge commit</option>
             <option value="rebase">rebase</option>
@@ -434,7 +591,7 @@
           data-variant="danger"
           data-size="sm"
           disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
+          title={detail.is_draft ? "A draft cannot be merged" : detail.head_oid ? `Merge, pinned to ${shortHash(detail.head_oid)}` : `Merge ${prPrefix}${number}`}
           onclick={merge}
         >Merge…</button>
       </div>
