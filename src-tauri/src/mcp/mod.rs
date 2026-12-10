@@ -6747,6 +6747,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     op,
                     Some(&a.child_session_id),
                     caller_session_id.as_deref(),
+                    caller_token.as_deref(),
+                    external_caller_id.as_deref(),
                 ) {
                     Some(Ok(reply)) => Ok(reply),
                     Some(Err(err)) => Err(err),
@@ -7655,29 +7657,18 @@ fn handle_host_load(a: HostLoadArgs) -> Result<Value, String> {
 }
 
 fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
-    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-        .map_err(CommandError::into_message)?;
+    let (repo_root, caller_sid, caller_tok, external_caller_id) =
+        resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+    if let Some(ref tok) = caller_tok {
+        if !crate::terminal::orchestrate::is_well_formed_token(tok) {
+            return Err(crate::terminal::orchestrate::CREDENTIAL_REFUSAL.to_string());
+        }
+    }
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
 
     let mode = a.mode.as_deref().unwrap_or("single");
     let dry_run = a.dry_run.unwrap_or(false);
     let force_busy = a.force_busy.unwrap_or(false);
-    let _ = &a.caller_token;
-    let caller_sid = read_caller_env(|| {
-        a.caller_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::terminal::TERMINAL_SESSION_ENV,
-                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-                )
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            })
-    });
 
     if mode == "single"
         && a.terminal_session_id.is_none()
@@ -7701,10 +7692,6 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         }
     }
 
-    let repo_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| a.repo_path.clone());
-
     let mut closed_terminals: Vec<String> = Vec::new();
     let mut skipped_terminals: Vec<Value> = Vec::new();
     let mut stopped_run_id: Option<String> = None;
@@ -7720,7 +7707,14 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         if dry_run {
             op.push_str(":dry");
         }
-        match a2a::reach_desktop_teardown(&repo_root, &op, None, caller_sid.as_deref()) {
+        match a2a::reach_desktop_teardown(
+            &repo_root,
+            &op,
+            None,
+            caller_sid.as_deref(),
+            caller_tok.as_deref(),
+            external_caller_id.as_deref(),
+        ) {
             Some(Ok(reply)) => {
                 if let Some(arr) = reply["closed_terminals"].as_array() {
                     closed_terminals
@@ -7751,8 +7745,14 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                 } else {
                     "teardown:terminal"
                 };
-                match a2a::reach_desktop_teardown(&repo_root, op, Some(tid), caller_sid.as_deref())
-                {
+                match a2a::reach_desktop_teardown(
+                    &repo_root,
+                    op,
+                    Some(tid),
+                    caller_sid.as_deref(),
+                    caller_tok.as_deref(),
+                    external_caller_id.as_deref(),
+                ) {
                     Some(Ok(_)) => closed_terminals.push(tid.to_string()),
                     Some(Err(err)) => errors.push(format!("terminal teardown {tid}: {err}")),
                     None => errors.push(format!(
@@ -7768,6 +7768,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                     "teardown:managed",
                     Some(rid),
                     caller_sid.as_deref(),
+                    caller_tok.as_deref(),
+                    external_caller_id.as_deref(),
                 ) {
                     Some(Ok(_)) => stopped_run_id = Some(rid.to_string()),
                     Some(Err(err)) => errors.push(format!("managed run stop {rid}: {err}")),
@@ -7786,26 +7788,26 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
     {
         if !dry_run {
-            match crate::engine::agent_bus::deregister_peer(&a.repo_path, pid) {
+            let writer = a2a::caller_peer_writer(&a.repo_path);
+            match crate::engine::agent_bus::deregister_peer_as(&a.repo_path, pid, writer) {
                 Ok(removed_ids) => {
-                    deregistered_peer = Some(pid.to_string());
-                    if a.release_lane.unwrap_or(true) {
-                        if crate::engine::agent_bus::release_lane(&a.repo_path, pid)
-                            .unwrap_or(false)
-                        {
-                            lane_released = true;
-                        }
-                        for id in &removed_ids {
-                            if id != pid
-                                && crate::engine::agent_bus::release_lane(&a.repo_path, id)
+                    if !removed_ids.is_empty() {
+                        deregistered_peer = Some(pid.to_string());
+                        if a.release_lane.unwrap_or(true) {
+                            for id in &removed_ids {
+                                if crate::engine::agent_bus::release_lane(&a.repo_path, id)
                                     .unwrap_or(false)
-                            {
-                                lane_released = true;
+                                {
+                                    lane_released = true;
+                                }
                             }
                         }
                     }
                 }
-                Err(err) => errors.push(format!("peer deregister {pid}: {}", err.into_message())),
+                Err(err) => errors.push(format!(
+                    "peer deregister {pid}: {}",
+                    err.into_command_error().into_message()
+                )),
             }
         }
     }

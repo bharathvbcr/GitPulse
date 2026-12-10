@@ -722,6 +722,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
         branch,
         prompt,
         task_id,
+        caller_token,
+        external_caller_id,
         ..
     } = request
     else {
@@ -755,10 +757,25 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("managed teardown requires run_id")?;
+        let terminals = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or("terminal sessions state is unavailable")?;
         let wb = app
             .try_state::<crate::workbench::WorkbenchState>()
             .map(|s| s.inner().clone())
             .ok_or("workbench state is unavailable")?;
+        let row = wb
+            .request("runs.get", &serde_json::json!({ "id": run_id }).to_string())
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        crate::terminal::orchestrate::authorize_managed_run_teardown(
+            terminals.inner(),
+            repo,
+            run_id,
+            &row["item"],
+            branch.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
+        )?;
         wb.request(
             "runs.stop_managed",
             &serde_json::json!({ "id": run_id }).to_string(),
@@ -791,6 +808,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             repo,
             target_sid,
             branch.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
             force_busy,
         );
     }
@@ -807,6 +826,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             &ui,
             repo,
             branch.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
             force_busy,
             dry_run,
         );
@@ -2475,6 +2496,8 @@ mod tests {
                 branch: None,
                 prompt: None,
                 task_id: None,
+                caller_token: None,
+                external_caller_id: None,
             };
             let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
             assert_eq!(
@@ -2803,6 +2826,8 @@ mod tests {
             branch: None,
             prompt: None,
             task_id: None,
+            caller_token: None,
+            external_caller_id: None,
         };
         let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
         assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");
