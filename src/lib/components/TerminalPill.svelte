@@ -4,8 +4,9 @@
   import { maviStore } from "../mavi/store.svelte";
   import { STATUS_LABEL, STATUS_PRIORITY } from "../mavi/threads";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import { PanelBottom } from "@lucide/svelte";
+  import { BellRing, PanelBottom } from "@lucide/svelte";
   import { onDestroy, untrack } from "svelte";
+  import { agentAlertStore } from "../agents/alertStore.svelte";
   import type { LeaseWaiter } from "../stores/hostLoadStore";
   import type { TerminalContext } from "../terminal/sessionContext";
   import { panelTabCounts } from "../terminal/panelTabCounts";
@@ -113,6 +114,7 @@
     ...maviUrgentSessions,
   ]);
   let openDockTabs = $derived(panelTabCounts.countFor($panelTabCounts, $repoStore.currentPath));
+  let alertSnapshot = $derived(agentAlertStore.snapshot);
   let terminalPill = $derived(
     terminalPillView(pillSessions, {
       open: $repoStore.terminalOpen,
@@ -121,20 +123,31 @@
       openTabs: openDockTabs,
       checkouts: $repoStore.openTabs ?? [],
       buildQueue,
+      alerts: {
+        total: alertSnapshot.total,
+        failed: alertSnapshot.failedCount,
+        waiting: alertSnapshot.waitingCount,
+        highestSeverity: alertSnapshot.highestSeverity,
+      },
     }),
   );
   let pillLabel = $derived.by(() => {
+    if (terminalPill.alertSummary) {
+      return `Dock, ${terminalPill.alertSummary}`;
+    }
     const parts = ["Dock"];
     if (terminalPill.summary) parts.push(terminalPill.summary);
     if (terminalPill.attentionLabel) parts.push(terminalPill.attentionLabel);
     if (terminalPill.alive > 1) parts.push(`${terminalPill.alive} sessions`);
     return parts.join(", ");
   });
+  /** Unified alerts (agentAlertStore) tone the pill first; otherwise the highlighted session's attention does. */
+  let pillTone = $derived(terminalPill.alertTone ?? terminalPill.attentionTone);
   let pillChrome = $derived.by(() => {
-    if (terminalPill.attentionTone === "danger") {
+    if (pillTone === "danger") {
       return "border-danger/65 bg-danger/15 text-danger hover:border-danger hover:bg-danger/20";
     }
-    if (terminalPill.attentionTone === "warn") {
+    if (pillTone === "warn") {
       return "border-warn/65 bg-warn/15 text-warn hover:border-warn hover:bg-warn/20";
     }
     if ($repoStore.terminalOpen) {
@@ -250,42 +263,51 @@
       type="button"
       {@attach trackPill}
       data-testid="terminal-pill"
+      data-alert-tone={terminalPill.alertTone ?? undefined}
+      data-alert-count={terminalPill.alertCount > 0 ? terminalPill.alertCount : undefined}
       aria-pressed={$repoStore.terminalOpen}
       aria-expanded={menuOpen}
       aria-controls="terminal-pill-menu"
       aria-label={pillLabel}
       onclick={toggleDock}
       onkeydown={onPillKeydown}
-      data-attention-tone={terminalPill.attentionTone ?? undefined}
-      title="Toggle the dock ({shortcutTextLabel('⌃`', $hostPlatform.os)})"
+      data-attention-tone={pillTone ?? undefined}
+      title={terminalPill.alertSummary
+        ? `${terminalPill.alertSummary} — hover or press ↓ to triage urgent alerts; click to toggle the dock (${shortcutTextLabel('⌃`', $hostPlatform.os)})`
+        : `Toggle the dock (${shortcutTextLabel('⌃`', $hostPlatform.os)})`}
       class="inline-flex h-6 max-w-[16rem] shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-meta font-medium leading-none transition-colors {pillChrome}"
     >
-      <PanelBottom size={12} class="shrink-0" />
-      <span>Dock</span>
-      {#if terminalPill.summary}
-        {#if terminalPill.highlightedLauncher}
-          <LauncherIcon kind={terminalPill.highlightedLauncher} size={11} class="shrink-0" />
+      {#if terminalPill.alertSummary}
+        <BellRing size={12} class="shrink-0" aria-hidden="true" />
+        <span class="font-semibold tabular-nums" data-testid="terminal-pill-alert-summary">{terminalPill.alertSummary}</span>
+      {:else}
+        <PanelBottom size={12} class="shrink-0" />
+        <span>Dock</span>
+        {#if terminalPill.summary}
+          {#if terminalPill.highlightedLauncher}
+            <LauncherIcon kind={terminalPill.highlightedLauncher} size={11} class="shrink-0" />
+          {/if}
+          <span class="min-w-0 max-w-[8rem] truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
         {/if}
-        <span class="min-w-0 max-w-[8rem] truncate font-mono opacity-80" data-testid="terminal-pill-summary">{terminalPill.summary}</span>
-      {/if}
-      {#if terminalPill.attentionLabel}
-        <span
-          class="inline-flex h-4 shrink-0 items-center rounded-full px-1.5 text-micro font-medium leading-none {terminalPill.attentionTone === 'danger'
-            ? 'bg-danger/20 text-danger'
-            : 'bg-warn/20 text-warn'}"
-          data-testid="terminal-pill-attention"
-          data-tone={terminalPill.attentionTone ?? "warn"}
-        >{terminalPill.attentionLabel}</span>
-      {/if}
-      {#if terminalPill.alive > 0}
-        <span
-          class="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full px-1 font-mono leading-none {terminalPill.attentionTone === 'danger'
-            ? 'bg-danger/25 text-danger'
-            : terminalPill.attentionTone === 'warn'
-              ? 'bg-warn/25 text-warn'
-              : 'bg-accent/25 text-accent'}"
-          data-testid="terminal-pill-count"
-        >{terminalPill.alive}</span>
+        {#if terminalPill.attentionLabel}
+          <span
+            class="inline-flex h-4 shrink-0 items-center rounded-full px-1.5 text-micro font-medium leading-none {terminalPill.attentionTone === 'danger'
+              ? 'bg-danger/20 text-danger'
+              : 'bg-warn/20 text-warn'}"
+            data-testid="terminal-pill-attention"
+            data-tone={terminalPill.attentionTone ?? "warn"}
+          >{terminalPill.attentionLabel}</span>
+        {/if}
+        {#if terminalPill.alive > 0}
+          <span
+            class="inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded-full px-1 font-mono leading-none {terminalPill.attentionTone === 'danger'
+              ? 'bg-danger/25 text-danger'
+              : terminalPill.attentionTone === 'warn'
+                ? 'bg-warn/25 text-warn'
+                : 'bg-accent/25 text-accent'}"
+            data-testid="terminal-pill-count"
+          >{terminalPill.alive}</span>
+        {/if}
       {/if}
     </button>
   </div>

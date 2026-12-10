@@ -80,6 +80,7 @@
   import { liveAgentCount, plural } from "../agents/plane";
   import { agentDirectories } from "../agents/cwd";
   import { headerAgentPlane } from "../agents/headerPlane";
+  import { agentAlertStore } from "../agents/alertStore.svelte";
   import { repoAgentPill, type RepoAgentPill } from "../agents/repoAttention";
   import { tabCardRows } from "../repos/tabCard";
   import { markEnter, markExit, popupEnter, tabEnter, tabExit } from "../ui/headerMotion";
@@ -198,6 +199,7 @@
         collapsedInactiveGroups: $collapsedInactiveGroups,
         expandedGroups: $explicitlyExpandedGroups,
         keepActiveShells: !$interfaceStore.collapseInactiveIncludeShells,
+        repoAlerts: agentAlertStore.byRepo,
       },
       agentStates,
     ),
@@ -269,6 +271,22 @@
     return inherited ? { color: inherited, source: "group" } : { color: null, source: null };
   }
 
+  /**
+   * One alert count per group header: the unified agentAlertStore count when
+   * it has alerts, otherwise the number of member repositories whose agents
+   * ask for the reader (repoAttention), so neither source is ever hidden.
+   */
+  function groupAlertCount(info: GroupHeaderItem): number {
+    return info.alertCount > 0 ? info.alertCount : info.agentAttentionCount;
+  }
+
+  /** Highest tone across both sources (`danger` > `warn` > `info`). */
+  function groupAlertTone(info: GroupHeaderItem): "danger" | "warn" | "info" {
+    if (info.alertSeverity === "danger" || info.agentAttentionTone === "danger") return "danger";
+    if (info.alertSeverity === "warn" || info.agentAttentionTone === "warn") return "warn";
+    return info.agentAttentionTone ?? "warn";
+  }
+
   function groupAriaLabel(info: GroupHeaderItem): string {
     const count = `${info.tabCount} ${info.tabCount === 1 ? "repository" : "repositories"}`;
     const collapsed = info.isCollapsed
@@ -276,9 +294,10 @@
       : info.collapsedInactiveCount > 0
         ? `, ${info.collapsedInactiveCount} inactive collapsed`
         : "";
+    const alertCount = groupAlertCount(info);
     const alerts =
-      info.agentAttentionCount > 0
-        ? `, ${info.agentAttentionCount} agent ${info.agentAttentionCount === 1 ? "alert" : "alerts"}`
+      alertCount > 0
+        ? `, ${alertCount} agent ${alertCount === 1 ? "alert" : "alerts"}`
         : "";
     const color = info.color ? `, ${TAB_COLOR_LABEL[info.color]}` : "";
     return `Group ${info.label}, ${count}${collapsed}${alerts}${pinnedShownNote(info, ", ")}${color}`;
@@ -298,9 +317,10 @@
       info.collapsedInactiveCount > 0
         ? ` (${info.collapsedInactiveCount} inactive collapsed)`
         : "";
+    const alertCount = groupAlertCount(info);
     const alertsNote =
-      info.agentAttentionCount > 0
-        ? ` · ${info.agentAttentionCount} agent alert${info.agentAttentionCount === 1 ? "" : "s"}`
+      alertCount > 0
+        ? ` · ${alertCount} agent alert${alertCount === 1 ? "" : "s"}`
         : "";
     const shellsNote =
       info.terminalCount > 0
@@ -350,6 +370,17 @@
   const viewingRepo = $derived($interfaceStore.globalSurface === "repository");
 
   function agentRequest(path: string): RepoAgentPill | null {
+    const unified = agentAlertStore.forRepo(path);
+    if (unified && unified.count > 0) {
+      return {
+        state: "attention",
+        live: agentStates.get(path)?.live ?? 0,
+        reason: unified.topReason ?? (unified.severity === "danger" ? "error" : "needs-you"),
+        tone: unified.severity,
+        phrase: unified.topLabel,
+        why: "",
+      };
+    }
     const state = agentStates.get(path);
     return state?.state === "attention" ? state : null;
   }
@@ -1427,17 +1458,22 @@
         {#if info.conflictedCount > 0}
           <span class="text-warn text-micro font-mono shrink-0" title="{info.conflictedCount} conflicted files in {info.label}">{info.conflictedCount}</span>
         {/if}
-        {#if info.agentAttentionCount > 0}
+        {#if info.alertCount > 0 || info.agentAttentionCount > 0}
+          {@const groupAlerts = groupAlertCount(info)}
+          {@const groupTone = groupAlertTone(info)}
           <span
-            class="shrink-0 inline-flex items-center gap-0.5 {info.agentAttentionTone === 'danger' ? 'text-danger' : info.agentAttentionTone === 'info' ? 'text-info' : 'text-warn'}"
-            data-group-agent-attention={info.agentAttentionTone ?? "warn"}
-            title={`${info.agentAttentionCount} agent alert${info.agentAttentionCount === 1 ? '' : 's'} in ${info.label}`}
+            class="shrink-0 inline-flex items-center gap-0.5 tabular-nums {groupTone === 'danger' ? 'text-danger' : groupTone === 'info' ? 'text-info' : 'text-warn'}"
+            data-tone={groupTone}
+            data-testid="group-alert-badge"
+            data-group-agent-attention={info.agentAttentionTone ?? info.alertSeverity ?? "warn"}
+            data-group-alert-severity={info.alertSeverity ?? undefined}
+            title={`${groupAlerts} urgent agent ${groupAlerts === 1 ? "alert" : "alerts"} in ${info.label}`}
             in:markEnter
             out:markExit
           >
             <BellRing size={10} aria-hidden="true" />
-            <span class="text-micro font-medium tabular-nums" aria-hidden="true">{info.agentAttentionCount}</span>
-            <span class="sr-only">, {info.agentAttentionCount} agent {info.agentAttentionCount === 1 ? 'alert' : 'alerts'}</span>
+            <span class="text-micro font-medium tabular-nums" aria-hidden="true">{groupAlerts}</span>
+            <span class="sr-only">, {groupAlerts} urgent agent {groupAlerts === 1 ? "alert" : "alerts"}</span>
           </span>
         {/if}
         {#if info.terminalCount > 0}

@@ -109,22 +109,22 @@ describe("DockHeader section switcher", () => {
     expect(one).toContain('data-testid="dock-agents-attention"');
     expect(one).toContain('data-tone="warn"');
     expect(one).toContain("bg-warn/20 text-warn");
-    expect(one).toContain(">1<");
+    expect(one).toContain("1 waiting");
     expect(one).toContain("1 agent needs you");
 
     const three = html({ agentAttention: 3, agentAttentionTone: "warn" });
-    expect(three).toContain(">3<");
+    expect(three).toContain("3 waiting");
     expect(three).toContain("3 agents need you");
 
     const failed = html({ agentAttention: 2, agentAttentionTone: "danger", agentErrorCount: 1 });
     expect(failed).toContain('data-tone="danger"');
     expect(failed).toContain("bg-danger/20 text-danger");
-    expect(failed).toContain(">2<");
+    expect(failed).toContain("1 failed");
     expect(failed).toContain("1 agent failed, 1 waiting");
     expect(tagOf(failed, 'data-testid="dock-section-agents"')).toContain("1 failed, 1 waiting");
   });
 
-  it("shows the running spinner alongside the attention badge when both are active", () => {
+  it("shows the running spinner alongside failure and waiting counts without hiding the running indicator", () => {
     expect(html({ agentsRunning: 0 })).not.toContain("dock-agents-running");
     const running = html({ agentsRunning: 2, agentAttention: 0 });
     expect(running).toContain("dock-agents-running");
@@ -139,7 +139,7 @@ describe("DockHeader section switcher", () => {
     expect(bothWarn).toContain("dock-agents-running");
     expect(bothWarn).toContain('data-testid="dock-agents-running-count">2<');
     expect(bothWarn).toContain("1 agent needs you");
-    expect(bothWarn).toContain("2 agents running");
+    expect(bothWarn).toContain("1 agent needs you, 2 running");
     expect(tagOf(bothWarn, 'data-testid="dock-section-agents"')).toContain("1 needs you, 2 running");
 
     const bothDanger = html({ agentsRunning: 3, agentAttention: 2, agentAttentionTone: "danger", agentErrorCount: 2 });
@@ -148,8 +148,38 @@ describe("DockHeader section switcher", () => {
     expect(bothDanger).toContain("dock-agents-running");
     expect(bothDanger).toContain('data-testid="dock-agents-running-count">3<');
     expect(bothDanger).toContain("2 agents failed");
-    expect(bothDanger).toContain("3 agents running");
+    expect(bothDanger).toContain("2 agents failed, 3 running");
     expect(tagOf(bothDanger, 'data-testid="dock-section-agents"')).toContain("2 failed, 3 running");
+
+    // Alert badges and running indicator render side by side.
+    const both = html({ agentsRunning: 2, agentAttention: 1 });
+    expect(both).toContain("dock-agents-attention");
+    expect(both).toContain('data-testid="dock-agents-waiting"');
+    expect(both).toContain("1 waiting");
+    expect(both).toContain("dock-agents-running");
+    expect(both).toContain('data-testid="dock-agents-running-count">2<');
+    expect(both).toContain("1 agent needs you, 2 running");
+    expect(tagOf(both, 'data-testid="dock-section-agents"')).toContain("1 needs you, 2 running");
+
+    // Failed + waiting + running all render together with distinct severity tones.
+    const mixed = html({ agentsRunning: 3, agentFailed: 1, agentWaiting: 2, agentAttention: 3 });
+    expect(tagOf(mixed, 'data-testid="dock-agents-failed"')).toContain('data-tone="danger"');
+    expect(mixed).toContain("1 failed");
+    expect(tagOf(mixed, 'data-testid="dock-agents-waiting"')).toContain('data-tone="warn"');
+    expect(mixed).toContain("2 waiting");
+    expect(mixed).toContain('data-testid="dock-agents-running-count">3<');
+  });
+
+  it("renders a Next alert jump control when an alert exists in another tab", () => {
+    expect(html()).not.toContain("dock-next-alert");
+    const body = html({
+      nextAlert: { label: "Claude (Failed)", repository: "alpha", severity: "danger" },
+      onNextAlert: () => {},
+    });
+    const chip = tagOf(body, 'data-testid="dock-next-alert"');
+    expect(chip).toContain('data-tone="danger"');
+    expect(chip).toContain("Jump to Claude (Failed) in alpha");
+    expect(body).toContain("Next alert");
   });
 });
 

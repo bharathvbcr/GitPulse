@@ -11,6 +11,7 @@
    */
   import { tick } from "svelte";
   import {
+    BellRing,
     Bot,
     ChevronDown,
     ChevronsUpDown,
@@ -56,14 +57,21 @@
     /** No checkout to show a tree for. */
     explorerDisabled?: boolean;
     os: HostOS;
-    /** Agents here that want the reader: drawn as a severity-toned count badge on the Agents button. */
+    /** Agents here that want the reader: total alert count, drawn as severity-toned failed/waiting chips on Agents. */
     agentAttention?: number;
     /** Highest severity tone among agents needing attention (`danger` over `warn`), or null. */
     agentAttentionTone?: "danger" | "warn" | null;
-    /** Number of agents currently in a failed/error state. */
+    /** Number of agents currently in a failed/error state (used when `agentFailed` is not given). */
     agentErrorCount?: number;
-    /** Live running agents across repositories: shown alongside attention on Agents. */
+    /** Failed agents across repositories: rendered as a compact danger chip beside Agents. */
+    agentFailed?: number;
+    /** Waiting/blocked agents across repositories: rendered as a compact warn chip beside Agents. */
+    agentWaiting?: number;
+    /** Live running agents across repositories: kept visible alongside any alert counts. */
     agentsRunning?: number;
+    /** Highest-priority alert in another tab/repository/Mavi thread, for the Next alert jump control. */
+    nextAlert?: { label: string; repository: string; severity: "danger" | "warn" } | null;
+    onNextAlert?: () => void;
     repoName: string | null;
     repoPath: string | null;
     /** Tooltip for the context chip; the full repository, checkout and branch. */
@@ -117,7 +125,11 @@
     agentAttention = 0,
     agentAttentionTone = null,
     agentErrorCount = 0,
+    agentFailed,
+    agentWaiting,
     agentsRunning = 0,
+    nextAlert = null,
+    onNextAlert,
     repoName,
     repoPath,
     contextTitle = null,
@@ -161,27 +173,53 @@
     return id === "files" ? explorerOpen : section === id;
   }
 
-  const effectiveAttentionTone = $derived<"danger" | "warn">(
-    agentAttentionTone ?? (agentErrorCount > 0 ? "danger" : "warn"),
+  const effectiveFailed = $derived(Math.max(0, agentFailed ?? agentErrorCount));
+  const effectiveWaiting = $derived(
+    agentWaiting !== undefined
+      ? Math.max(0, agentWaiting)
+      : Math.max(0, agentAttention - effectiveFailed),
   );
+  const totalAlerts = $derived(effectiveFailed + effectiveWaiting);
+  const effectiveAttentionTone = $derived<"danger" | "warn">(
+    agentAttentionTone ?? (effectiveFailed > 0 ? "danger" : "warn"),
+  );
+  const agentsSrLabel = $derived.by(() => {
+    const parts: string[] = [];
+    if (effectiveFailed > 0) {
+      parts.push(`${effectiveFailed} ${effectiveFailed === 1 ? "agent" : "agents"} failed`);
+    }
+    if (effectiveWaiting > 0) {
+      parts.push(
+        effectiveFailed > 0
+          ? `${effectiveWaiting} waiting`
+          : `${effectiveWaiting} ${effectiveWaiting === 1 ? "agent needs" : "agents need"} you`,
+      );
+    }
+    if (agentsRunning > 0) {
+      parts.push(
+        totalAlerts > 0
+          ? `${agentsRunning} running`
+          : `${agentsRunning} ${agentsRunning === 1 ? "agent" : "agents"} running`,
+      );
+    }
+    return parts.length > 0 ? `, ${parts.join(", ")}` : "";
+  });
 
   function sectionTitle(entry: (typeof DOCK_SECTIONS)[number]): string {
     const chord = dockSectionChordLabel(entry.id, os);
     if (entry.id === "agents") {
-      const attentionPart =
-        agentAttention > 0
-          ? agentErrorCount > 0
-            ? `${agentErrorCount} failed${agentAttention > agentErrorCount ? `, ${agentAttention - agentErrorCount} waiting` : ""}`
-            : `${agentAttention} ${agentAttention === 1 ? "needs" : "need"} you`
-          : null;
-      if (attentionPart && agentsRunning > 0) {
-        return `${entry.hint} — ${attentionPart}, ${agentsRunning} running (${chord})`;
+      const parts: string[] = [];
+      if (effectiveFailed > 0) parts.push(`${effectiveFailed} failed`);
+      if (effectiveWaiting > 0) {
+        parts.push(
+          effectiveFailed > 0
+            ? `${effectiveWaiting} waiting`
+            : `${effectiveWaiting} ${effectiveWaiting === 1 ? "needs" : "need"} you`,
+        );
       }
-      if (attentionPart) {
-        return `${entry.hint} — ${attentionPart} (${chord})`;
-      }
-      if (agentsRunning > 0) {
-        return `${entry.hint} — ${agentsRunning} running (${chord})`;
+      if (agentsRunning > 0) parts.push(`${agentsRunning} running`);
+      if (parts.length > 0) {
+        return `${entry.hint} — ${parts.join(", ")} (${chord})`;
       }
     }
     return `${entry.hint} (${chord})`;
@@ -283,23 +321,27 @@
     onclick={() => onSection(entry.id)}
   >
     <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
-    {#if entry.id === "agents" && agentAttention > 0}
+    {#if entry.id === "agents" && totalAlerts > 0}
       <span
-        class="inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono text-micro font-medium tabular-nums leading-none shrink-0 {effectiveAttentionTone === 'danger'
-          ? 'bg-danger/20 text-danger'
-          : 'bg-warn/20 text-warn'}"
-        aria-hidden="true"
+        class="inline-flex items-center gap-1 shrink-0"
         data-testid="dock-agents-attention"
         data-tone={effectiveAttentionTone}
-      >{agentAttention}</span>
-      <span class="sr-only">, {agentErrorCount > 0
-        ? `${agentErrorCount} ${agentErrorCount === 1 ? "agent" : "agents"} failed${agentAttention > agentErrorCount ? `, ${agentAttention - agentErrorCount} waiting` : ""}`
-        : `${agentAttention} ${agentAttention === 1 ? "agent needs" : "agents need"} you`}</span>
+        aria-hidden="true"
+      >
+        {#if effectiveFailed > 0}
+          <span class="inline-flex h-4 items-center rounded-full px-1 font-mono text-micro font-medium tabular-nums leading-none shrink-0 bg-danger/20 text-danger" data-tone="danger" data-testid="dock-agents-failed">{effectiveFailed} failed</span>
+        {/if}
+        {#if effectiveWaiting > 0}
+          <span class="inline-flex h-4 items-center rounded-full px-1 font-mono text-micro font-medium tabular-nums leading-none shrink-0 bg-warn/20 text-warn" data-tone="warn" data-testid="dock-agents-waiting">{effectiveWaiting} waiting</span>
+        {/if}
+      </span>
     {/if}
     {#if entry.id === "agents" && agentsRunning > 0}
       <Loader2 size={10} class="animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running" />
       <span class="tabular-nums text-micro text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running-count">{agentsRunning}</span>
-      <span class="sr-only">, {agentsRunning} {agentsRunning === 1 ? "agent" : "agents"} running</span>
+    {/if}
+    {#if entry.id === "agents" && agentsSrLabel}
+      <span class="sr-only">{agentsSrLabel}</span>
     {/if}
   </button>
 {/snippet}
@@ -327,6 +369,20 @@
         {/each}
       </div>
     </div>
+
+    {#if nextAlert && onNextAlert}
+      <button
+        type="button"
+        class="gp-chip shrink-0 cursor-pointer gap-1 {FOCUS_RING}"
+        data-tone={nextAlert.severity}
+        data-testid="dock-next-alert"
+        title={`Jump to ${nextAlert.label} in ${nextAlert.repository}`}
+        onclick={onNextAlert}
+      >
+        <BellRing size={11} class="shrink-0" aria-hidden="true" />
+        <span>Next alert</span>
+      </button>
+    {/if}
 
     <span
       class="min-w-0 max-w-64 truncate font-mono text-micro text-textMuted @max-[34rem]:hidden"

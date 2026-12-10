@@ -50,6 +50,13 @@ export function parentFolderName(rawPath: string): string | null {
   return normalizeGroupName(parent);
 }
 
+export type TabAlertSeverity = "danger" | "warn";
+
+export interface TabAlertInfo {
+  count: number;
+  severity: TabAlertSeverity;
+}
+
 export interface GroupHeaderItem {
   kind: "group-header";
   id: string;
@@ -65,6 +72,10 @@ export interface GroupHeaderItem {
   agentAttentionCount: number;
   /** Highest severity tone among member agent alerts (`danger` > `warn` > `info`), or null. */
   agentAttentionTone: RepoAgentTone | null;
+  /** Total urgent alerts from the unified agent alert store across member repositories. */
+  alertCount: number;
+  /** Highest severity among those unified alerts, or null when there are none. */
+  alertSeverity: TabAlertSeverity | null;
   tabIds: string[];
   color: TabColor | null;
   /** Tabs a collapse-inactive hides: never the active ones or the pinned ones. */
@@ -108,6 +119,8 @@ export interface StackHeaderItem {
   isDirty: boolean;
   conflictedCount: number;
   terminalCount: number;
+  alertCount: number;
+  alertSeverity: TabAlertSeverity | null;
 }
 
 export interface TabItem {
@@ -156,6 +169,10 @@ export interface GroupingOptions {
    * When true, tabs with running terminal shells are treated as active and kept visible.
    */
   keepActiveShells?: boolean;
+  /**
+   * Per-repository urgent agent alerts from `agentAlertStore`, keyed by repo path or normalized identity.
+   */
+  repoAlerts?: ReadonlyMap<string, TabAlertInfo>;
 }
 
 export interface TabLayoutResult {
@@ -214,6 +231,28 @@ export function computeTabLayout(
   );
   const globalCollapseInactive = grouping.collapseInactive ?? false;
   const keepActiveShells = grouping.keepActiveShells ?? false;
+  const expandedStacks = new Set(stacking.expanded ?? []);
+  const identity = stacking.identity ?? ((path: string) => normalizeRepoPath(path) ?? path);
+
+  const repoAlertsByIdentity = new Map<string, TabAlertInfo>();
+  if (grouping.repoAlerts) {
+    for (const [rawKey, info] of grouping.repoAlerts.entries()) {
+      if (info.count <= 0) continue;
+      const key = identity(rawKey);
+      const existing = repoAlertsByIdentity.get(key);
+      if (!existing) {
+        repoAlertsByIdentity.set(key, { count: info.count, severity: info.severity });
+      } else {
+        repoAlertsByIdentity.set(key, {
+          count: existing.count + info.count,
+          severity: existing.severity === "danger" || info.severity === "danger" ? "danger" : "warn",
+        });
+      }
+    }
+  }
+
+  const alertForTab = (tab: OpenRepoTab): TabAlertInfo | undefined =>
+    grouping.repoAlerts?.get(tab.path) ?? repoAlertsByIdentity.get(identity(tab.path));
 
   const shouldCollapseInactiveForGroup = (group: string): boolean => {
     if (explicitlyExpandedGroups.has(group)) return false;
@@ -225,12 +264,13 @@ export function computeTabLayout(
 
   const hasAgentAttention = (tab: OpenRepoTab): boolean =>
     agentStates?.get(tab.path)?.state === "attention";
+  const hasUrgentAlert = (tab: OpenRepoTab): boolean => (alertForTab(tab)?.count ?? 0) > 0;
 
   /**
    * Whether a collapse hides a unit (one tab, or every checkout of a stack).
    * The one rule every visibility answer below asks: a pinned member keeps the
    * unit on screen through any collapse, and an active one (or one with a live
-   * shell, when those are kept, or an urgent agent request) keeps it through a
+   * shell, when those are kept, or an urgent agent request or alert) keeps it through a
    * collapse of inactive tabs.
    */
   const collapseHides = (group: string | null, members: readonly OpenRepoTab[]): boolean => {
@@ -238,11 +278,10 @@ export function computeTabLayout(
     if (members.some((tab) => tab.pinned)) return false;
     if (collapsedSet.has(group)) return true;
     if (!shouldCollapseInactiveForGroup(group)) return false;
-    return !members.some((tab) => tab.isActive || hasLiveShell(tab) || hasAgentAttention(tab));
+    return !members.some(
+      (tab) => tab.isActive || hasLiveShell(tab) || hasAgentAttention(tab) || hasUrgentAlert(tab),
+    );
   };
-
-  const expandedStacks = new Set(stacking.expanded ?? []);
-  const identity = stacking.identity ?? ((path: string) => normalizeRepoPath(path) ?? path);
 
   const stackKeyOf = (tab: OpenRepoTab, group: string | null): string | null => {
     if (!stacking.enabled) return null;
@@ -273,6 +312,8 @@ export function computeTabLayout(
     let terminalCount = 0;
     let agentAttentionCount = 0;
     let agentAttentionTone: RepoAgentTone | null = null;
+    let alertCount = 0;
+    let alertSeverity: TabAlertSeverity | null = null;
     const tabIds: string[] = [];
 
     for (const t of groupTabs) {
@@ -288,11 +329,17 @@ export function computeTabLayout(
         agentAttentionCount += 1;
         agentAttentionTone = higherAgentTone(agentAttentionTone, agentState.tone ?? "warn");
       }
+      const tabAlert = alertForTab(t);
+      if (tabAlert && tabAlert.count > 0) {
+        alertCount += tabAlert.count;
+        alertSeverity = alertSeverity === "danger" || tabAlert.severity === "danger" ? "danger" : "warn";
+      }
     }
 
     const collapseInactive = shouldCollapseInactiveForGroup(group);
     const hasLiveShells = terminalCount > 0;
-    const isGroupActive = hasActiveTab || (keepActiveShells && hasLiveShells) || agentAttentionCount > 0;
+    const isGroupActive =
+      hasActiveTab || (keepActiveShells && hasLiveShells) || agentAttentionCount > 0 || alertCount > 0;
     const isCollapsed = isFullyCollapsed || (collapseInactive && !isGroupActive);
 
     groupHeaders.set(group, {
@@ -308,6 +355,8 @@ export function computeTabLayout(
       terminalCount,
       agentAttentionCount,
       agentAttentionTone,
+      alertCount,
+      alertSeverity,
       tabIds,
       color: lookupGroupColor(groupColors, group),
       // Both counted from the drawn units once the tree exists, below.
@@ -416,10 +465,17 @@ export function computeTabLayout(
     let isDirty = false;
     let conflictedCount = 0;
     let terminalCount = 0;
+    let alertCount = 0;
+    let alertSeverity: TabAlertSeverity | null = null;
     for (const { tab } of members) {
       if (tab.isDirty) isDirty = true;
       conflictedCount += tab.conflictedCount || 0;
       terminalCount += terminalCounts?.get(tab.path) || 0;
+      const tabAlert = alertForTab(tab);
+      if (tabAlert && tabAlert.count > 0) {
+        alertCount += tabAlert.count;
+        alertSeverity = alertSeverity === "danger" || tabAlert.severity === "danger" ? "danger" : "warn";
+      }
     }
     const stackHasActive = members.some((m) => m.tab.isActive);
     const memberTabs = members.map((m) => m.tab);
@@ -439,6 +495,8 @@ export function computeTabLayout(
       isDirty,
       conflictedCount,
       terminalCount,
+      alertCount,
+      alertSeverity,
     };
     stackHeaders.push(header);
     const memberItems = members.map((m) => tabItem(m.tab, m.index, pending.group, key, memberTabs));

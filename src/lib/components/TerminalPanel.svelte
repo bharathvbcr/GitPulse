@@ -28,6 +28,8 @@
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
   import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
   import { fetchAgentPeers } from "../agents/collaboration";
+  import { agentAlertStore } from "../agents/alertStore.svelte";
+  import { jumpToAgentAlert, pickNextAlert } from "../agents/alertJump";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import {
     dockExplorerMove,
@@ -1942,15 +1944,27 @@
   );
   const isErrorAttention = (row: DockAgentRow): boolean =>
     Boolean(row.attention && /fail|error/i.test(row.attention));
-  /** Agents here that want the reader: the badge on the header's Agents button. */
-  const agentAttention = $derived(
+  /** Dock agent rows that want the reader (including unread replies here). */
+  const rowAttention = $derived(
     agentRowsHere.filter((row) => row.attention || row.unread).length +
       agentRowsElsewhere.filter((row) => row.attention).length,
   );
-  const agentErrorCount = $derived(
+  const rowErrorCount = $derived(
     agentRowsHere.filter(isErrorAttention).length +
       agentRowsElsewhere.filter(isErrorAttention).length,
   );
+  /**
+   * Unified agent alert counts from agentAlertStore, keeping DockHeader in
+   * lockstep with RepoTabBar and TerminalPill. The dock's own rows never
+   * undercount it: an unread reply or a failed row listed here still counts.
+   */
+  const agentFailed = $derived(Math.max(agentAlertStore.failedCount, rowErrorCount));
+  const agentWaiting = $derived(
+    Math.max(agentAlertStore.waitingCount, rowAttention - rowErrorCount),
+  );
+  /** Agents that want the reader: the badge on the header's Agents button. */
+  const agentAttention = $derived(Math.max(agentAlertStore.total, agentFailed + agentWaiting));
+  const agentErrorCount = $derived(agentFailed);
   const agentAttentionTone = $derived<"danger" | "warn" | null>(
     agentErrorCount > 0 ? "danger" : agentAttention > 0 ? "warn" : null,
   );
@@ -1958,6 +1972,28 @@
     agentRowsHere.filter((row) => row.running).length +
       agentRowsElsewhere.filter((row) => row.running).length,
   );
+  const nextAlertTarget = $derived(
+    pickNextAlert(agentAlertStore.alerts, {
+      currentRepoPath: repoPath,
+      activeSessionId: activeId ? backendSessionIdByTabId[activeId] ?? null : null,
+      activeTabId: activeId,
+      viewingShell: section === "shell",
+      paths: pathOpts,
+    }),
+  );
+  const nextAlertSummary = $derived(
+    nextAlertTarget
+      ? {
+          label: `${nextAlertTarget.agentName} (${nextAlertTarget.label})`,
+          repository: nextAlertTarget.repository,
+          severity: nextAlertTarget.severity,
+        }
+      : null,
+  );
+  function jumpToNextAlert() {
+    if (!nextAlertTarget) return;
+    void jumpToAgentAlert(nextAlertTarget);
+  }
   /** The active tab is an agent, so the Agents list already highlights it. */
   const activeSessionListed = $derived(agentRowsHere.some((row) => row.active));
 
@@ -5278,7 +5314,11 @@
     {agentAttention}
     {agentAttentionTone}
     {agentErrorCount}
+    {agentFailed}
+    {agentWaiting}
     {agentsRunning}
+    nextAlert={nextAlertSummary}
+    onNextAlert={jumpToNextAlert}
     {activeSessionListed}
     repoName={repoPath?.split(/[\\/]/).pop() ?? null}
     {repoPath}

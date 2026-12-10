@@ -232,12 +232,18 @@ describe("TerminalPanel dock sections", () => {
     expect(toggle).not.toContain("3rd split pane");
   });
 
-  it("counts agents elsewhere that need the reader in the Agents dot, and tells the header when the active tab is listed", () => {
-    const attention = source.slice(source.indexOf("const agentAttention"), source.indexOf("function selectAgentRow"));
-    expect(attention).toContain("agentRowsElsewhere.filter((row) => row.attention)");
-    expect(attention).toContain("const agentErrorCount");
-    expect(attention).toContain("const agentAttentionTone");
-    expect(attention).toContain('agentErrorCount > 0 ? "danger" : agentAttention > 0 ? "warn" : null');
+  it("counts dock agent rows and unified agentAlertStore alerts on the Agents badge, wires Next alert jumping, and tells the header when the active tab is listed", () => {
+    const rowsBlock = source.slice(source.indexOf("const isErrorAttention"), source.indexOf("function selectAgentRow"));
+    expect(rowsBlock).toContain("agentRowsElsewhere.filter((row) => row.attention)");
+    expect(rowsBlock).toContain("const agentErrorCount");
+    expect(rowsBlock).toContain("const agentAttentionTone");
+    expect(rowsBlock).toContain('agentErrorCount > 0 ? "danger" : agentAttention > 0 ? "warn" : null');
+    const attention = source.slice(source.indexOf("const agentFailed"), source.indexOf("function selectAgentRow"));
+    expect(attention).toContain("agentAlertStore.failedCount");
+    expect(attention).toContain("agentAlertStore.waitingCount");
+    expect(attention).toContain("agentAlertStore.total");
+    expect(attention).toContain("pickNextAlert(agentAlertStore.alerts");
+    expect(attention).toContain("jumpToAgentAlert(nextAlertTarget)");
     expect(attention).toContain("const activeSessionListed");
     expect(source).toContain("{agentAttentionTone}");
     expect(source).toContain("{agentErrorCount}");
