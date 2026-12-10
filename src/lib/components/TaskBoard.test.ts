@@ -87,4 +87,12 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain('data-testid="task-repo-sort-trigger"');
     expect(source).toContain('data-testid="task-repo-sort-menu"');
   });
+
+  it("exposes an explicit Current repository / All workspaces scope toggle defaulting to the active repository", () => {
+    expect(source).toContain('data-testid="task-scope-toggle"');
+    expect(source).toContain('data-testid="task-scope-current-repo"');
+    expect(source).toContain('data-testid="task-scope-all-workspaces"');
+    expect(source).toContain("Current repository");
+    expect(source).toContain("All workspaces");
+  });
 });

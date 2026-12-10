@@ -21,6 +21,8 @@ export interface AttentionContext {
   maviNeedsYou?: number;
   /** Mavi threads whose last turn or agent failed and that no one has looked at. */
   maviFailed?: number;
+  /** Repository agent rows asking for the reader's attention. */
+  repoAgentAttention?: number;
 }
 
 export type AttentionTone = "rose" | "amber";
@@ -64,11 +66,20 @@ export function sectionAttention(
  */
 export function maviAttention(context: AttentionContext): SectionAttention | null {
   const waiting = context.maviNeedsYou ?? 0;
-  if (waiting > 0) {
+  const repoAgents = context.repoAgentAttention ?? 0;
+  const totalWaiting = waiting + repoAgents;
+  if (totalWaiting > 0) {
     return {
       tone: "amber",
-      count: waiting,
-      reason: waiting === 1 ? "1 Mavi thread is waiting for your answer" : `${waiting} Mavi threads are waiting for your answer`,
+      count: totalWaiting,
+      reason:
+        waiting > 0 && repoAgents === 0
+          ? waiting === 1
+            ? "1 Mavi thread is waiting for your answer"
+            : `${waiting} Mavi threads are waiting for your answer`
+          : totalWaiting === 1
+            ? "1 agent needs your attention in this repository"
+            : `${totalWaiting} agents need your attention in this repository`,
     };
   }
   const failed = context.maviFailed ?? 0;

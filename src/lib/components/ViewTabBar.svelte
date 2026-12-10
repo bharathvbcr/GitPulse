@@ -1,5 +1,8 @@
 <script lang="ts">
   import { maviStore } from "../mavi/store.svelte";
+  import { headerAgentPlane } from "../agents/headerPlane";
+  import { repoAttentionCount } from "../agents/repoAttention";
+  import { isCaseInsensitiveFs } from "../repos/paths";
   import { repoStore } from "../stores/repoStore";
   import { harnessStore } from "../stores/harnessStore";
   import { handleTablistKeydown } from "../dom/tablist";
@@ -87,12 +90,17 @@
       $featureStore.disabled,
     ),
   );
+  const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
   let maviCounts = $derived(maviStore.attention());
+  let repoAgentAttention = $derived(
+    repoAttentionCount($headerAgentPlane.plane, $repoStore.currentPath ?? "", pathOpts),
+  );
   let attention: AttentionContext = $derived({
     conflictedCount,
     verdictStatus: $harnessStore.lastVerdict?.status ?? null,
     maviNeedsYou: maviCounts.needsYou,
     maviFailed: maviCounts.failed,
+    repoAgentAttention,
   });
 
   function selectTab(tab: ViewTab, section?: string) {

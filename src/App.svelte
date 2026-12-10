@@ -240,7 +240,7 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import { resolveSettingsTarget, type SettingsSectionId, type SettingsTargetId } from "./lib/ui/settingsSections";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -287,13 +287,15 @@
     paletteOpenSignal += 1;
   }
 
-  /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
-    requestedSettingsSection = section;
+  /** Opens Settings directly to a category or section, waiting for the lazy chunk on first open. */
+  async function openSettingsSection(section: SettingsTargetId) {
+    const resolved = resolveSettingsTarget(section);
+    const targetSection: SettingsSectionId = resolved?.section ?? "appearance";
+    requestedSettingsSection = targetSection;
     isSettingsModalOpen = true;
     await loadSettingsModal();
     await tick();
-    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
+    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: targetSection } }));
   }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
@@ -831,12 +833,13 @@
     track(() => window.removeEventListener("gitpulse:settings", openSettings));
 
     const openSettingsWithSection = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (typeof section !== "string" || section.length === 0) return;
-      const typed = section as SettingsSectionId;
-      requestedSettingsSection = typed;
+      const target = resolveSettingsTarget(
+        (event as CustomEvent<{ section?: unknown }>).detail?.section,
+      );
+      if (!target) return;
+      requestedSettingsSection = target.section;
       if (!isSettingsModalOpen) {
-        void openSettingsSection(typed);
+        void openSettingsSection(target.section);
       }
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
@@ -1455,7 +1458,8 @@
     // section natively; route them through the one section-opening path so an
     // already-open modal switches too.
     const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
-      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+      const target = resolveSettingsTarget(event.payload);
+      void openSettingsSection(target?.section ?? "awake");
     }).then(
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),

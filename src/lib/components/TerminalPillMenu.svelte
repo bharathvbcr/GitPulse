@@ -1,7 +1,5 @@
 <script lang="ts">
   import { maviStore } from "../mavi/store.svelte";
-  import { showMaviThread } from "../mavi/navigate";
-  import { STATUS_LABEL, STATUS_PRIORITY } from "../mavi/threads";
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { describeError } from "../ui/copy/describeFailure";
@@ -451,17 +449,24 @@
     onLaunchingChange(false);
   });
 
-  /** Mavi threads with a running agent, most urgent first: the pill lists every agent, not only terminals. */
+  /** Active Mavi threads: TerminalPill stays scoped to shell/terminal sessions,
+   *  offering one shortcut to Mavi when conversational threads are running. */
   let maviLive = $derived(
     maviStore.records
       .filter((record) => {
         const phase = maviStore.summaryOf(record)?.phase;
         return !!phase && phase !== "ended";
       })
-      .map((record) => ({ key: record.key, title: record.title, status: maviStore.status(record) }))
-      .sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))
-      .slice(0, 6),
+      .map((record) => ({ key: record.key, status: maviStore.status(record) })),
   );
+  let maviNeedsYouCount = $derived(
+    maviLive.filter((thread) => thread.status === "needs_you" || thread.status === "failed").length,
+  );
+  function openMaviView() {
+    closeMenu();
+    interfaceStore.setGlobalSurface("repository");
+    repoStore.setActiveTab("mavi");
+  }
 </script>
 
 <!-- Justified: pointer enter/leave keep the portaled menu open across
@@ -784,20 +789,21 @@
     </div>
     {#if maviLive.length > 0}
       <div class="gp-menu-sep" role="separator"></div>
-      <div class="flex flex-col gap-0.5 py-0.5" role="group" aria-label="Mavi threads" data-testid="terminal-pill-mavi">
-        <span class="gp-label px-2.5 py-0.5">Mavi</span>
-        {#each maviLive as thread (thread.key)}
-          <button
-            type="button"
-            class="gp-menu-item text-meta"
-            title="Open this conversation in Mavi"
-            onclick={() => { closeMenu(); void showMaviThread(thread.key); }}
-          >
-            <MessagesSquare size={13} class="shrink-0 {thread.status === 'needs_you' ? 'text-warn' : 'text-accent'}" />
-            <span class="min-w-0 flex-1 truncate">{thread.title}</span>
-            <span class="gp-chip shrink-0" data-tone={thread.status === "needs_you" ? "warn" : thread.status === "failed" ? "danger" : "neutral"}>{STATUS_LABEL[thread.status]}</span>
-          </button>
-        {/each}
+      <div class="flex flex-col gap-0.5 py-0.5" role="group" aria-label="Mavi" data-testid="terminal-pill-mavi">
+        <button
+          type="button"
+          class="gp-menu-item text-meta"
+          data-testid="terminal-pill-open-mavi"
+          title="Open active agent conversations in Mavi"
+          onclick={openMaviView}
+        >
+          <MessagesSquare size={13} class="shrink-0 {maviNeedsYouCount > 0 ? 'text-warn' : 'text-accent'}" />
+          <span class="min-w-0 flex-1 truncate text-left">Open Mavi</span>
+          <span
+            class="gp-chip shrink-0"
+            data-tone={maviNeedsYouCount > 0 ? "warn" : "neutral"}
+          >{maviLive.length} active</span>
+        </button>
       </div>
     {/if}
     <div class="gp-menu-sep" role="separator"></div>

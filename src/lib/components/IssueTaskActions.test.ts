@@ -80,7 +80,7 @@ describe("IssueTaskActions task integration", () => {
 
   it("navigates to the Tasks board from a row and from the notice", () => {
     expect(source).toContain("function openTasksView()");
-    expect(source).toContain('repoStore.setViewSection("work", "tasks")');
+    expect(source).toContain("interfaceStore.setTasksOpen(true)");
     expect(source).toContain("Open Tasks");
   });
 

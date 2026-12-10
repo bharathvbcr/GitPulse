@@ -81,7 +81,8 @@
   import { liveAgentCount, plural } from "../agents/plane";
   import { agentDirectories } from "../agents/cwd";
   import { headerAgentPlane } from "../agents/headerPlane";
-  import { repoAgentPill, type RepoAgentPill } from "../agents/repoAttention";
+  import { repoAgentPill, totalAttentionCount, type RepoAgentPill } from "../agents/repoAttention";
+  import { maviStore } from "../mavi/store.svelte";
   import { tabCardRows } from "../repos/tabCard";
   import { markEnter, markExit, popupEnter, tabEnter, tabExit } from "../ui/headerMotion";
   import { hostPlatform } from "../stores/platformStore";
@@ -317,8 +318,15 @@
   const agentsOpen = $derived($interfaceStore.globalSurface === "agents");
   const fleetOpen = $derived($interfaceStore.globalSurface === "fleet");
   // The Agents plane's own definition, over the directories it last read, so
-  // the chip and the plane's "live terminals" are one number.
+  // the chip and the plane's "live terminals" are one number. When any agent
+  // across repositories or Mavi threads needs attention, surface that count
+  // directly on the global Agents tab.
   const liveAgents = $derived(liveAgentCount($terminalSessions, $agentDirectories));
+  const maviAttentionCounts = $derived(maviStore.attention());
+  const agentAttentionCount = $derived(
+    totalAttentionCount($headerAgentPlane.plane) + maviAttentionCounts.needsYou + maviAttentionCounts.failed,
+  );
+  const agentsTabCount = $derived(agentAttentionCount > 0 ? agentAttentionCount : liveAgents);
   const viewingRepo = $derived($interfaceStore.globalSurface === "repository");
 
   /**
@@ -1301,10 +1309,12 @@
   count?: number;
   countTitle?: string;
   countNoun?: string;
+  countTone?: "accent" | "warn" | "danger";
   tour?: string;
 })}
   {@const Icon = spec.icon}
   {@const surfaceCount = spec.count ?? 0}
+  {@const surfaceCountTone = spec.countTone ?? "accent"}
   <!-- The tab and its close control are siblings, as a repository tab's are:
        a second target inside a tab is how a close gets mis-hit. -->
   <div class="{surfaceChipClass(spec.open)} pr-1!" data-testid="{spec.id}-tab-chip" data-surface={spec.id}>
@@ -1332,7 +1342,7 @@
           <!-- Below 1100px the label and pill give way to this badge on the
                icon: a count is never a bare number. -->
           <span
-            class="gp-attention-badge bg-accent text-onAccent! @min-[1100px]:hidden"
+            class="gp-attention-badge {surfaceCountTone === 'warn' ? 'bg-warn text-white' : surfaceCountTone === 'danger' ? 'bg-danger text-white' : 'bg-accent text-onAccent!'} @min-[1100px]:hidden"
             aria-hidden="true"
             title={spec.countTitle}
           >{surfaceCount}</span>
@@ -1341,7 +1351,7 @@
       <span class="hidden @min-[1100px]:inline">{spec.label}</span>
       {#if surfaceCount > 0}
         <span class="hidden @min-[1100px]:inline-flex" aria-hidden="true" title={spec.countTitle}>
-          <span class="gp-chip" data-kind="count" data-tone="accent">{surfaceCount}</span>
+          <span class="gp-chip" data-kind="count" data-tone={surfaceCountTone}>{surfaceCount}</span>
         </span>
       {/if}
     </button>
@@ -1788,9 +1798,12 @@
         icon: Bot,
         onselect: () => interfaceStore.setAgentsOpen(true),
         onclose: () => interfaceStore.setAgentsOpen(false),
-        count: liveAgents,
-        countTitle: `${plural(liveAgents, "live agent terminal", "live agent terminals")} this window started`,
-        countNoun: "running",
+        count: agentsTabCount,
+        countTone: agentAttentionCount > 0 ? "warn" : "accent",
+        countTitle: agentAttentionCount > 0
+          ? `${plural(agentAttentionCount, "agent", "agents")} need attention`
+          : `${plural(liveAgents, "live agent terminal", "live agent terminals")} this window started`,
+        countNoun: agentAttentionCount > 0 ? "need attention" : "running",
         tour: "agents",
       })}
       {/if}

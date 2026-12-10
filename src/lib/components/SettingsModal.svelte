@@ -70,9 +70,13 @@
   import { repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
   import {
+    SETTINGS_CATEGORIES,
     SETTINGS_SECTIONS,
-    isSettingsSectionId,
+    categoryForSection,
+    resolveSettingsTarget,
+    type SettingsCategoryId,
     type SettingsSectionId,
+    type SettingsTargetId,
   } from "../ui/settingsSections";
   import {
     matchSettings,
@@ -171,7 +175,7 @@
     onClose,
   }: {
     isOpen?: boolean;
-    requestedSection?: SettingsSectionId | null;
+    requestedSection?: SettingsTargetId | null;
     onClose?: () => void;
   } = $props();
 
@@ -195,24 +199,30 @@
   const COMPRESSOR_INPUT = "compressor_segments" as const;
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
-  let activeSection = $state<SettingsSectionId>("appearance");
+  let activeSection = $state<SettingsSectionId>(
+    untrack(() => resolveSettingsTarget(requestedSection)?.section ?? "appearance"),
+  );
+  const activeCategory = $derived<SettingsCategoryId>(categoryForSection(activeSection).id);
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (!isSettingsSectionId(section)) return;
+      const target = resolveSettingsTarget(
+        (event as CustomEvent<{ section?: unknown }>).detail?.section,
+      );
+      if (!target) return;
       query = "";
-      activeSection = section;
+      activeSection = target.section;
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
   });
 
   $effect(() => {
-    if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+    const target = isOpen ? resolveSettingsTarget(requestedSection) : null;
+    if (target) {
       untrack(() => {
         query = "";
-        activeSection = requestedSection;
+        activeSection = target.section;
       });
     }
   });
@@ -365,7 +375,42 @@
         (!modifiedOnly || isSectionModified(entry.id, $interfaceStore)),
     ),
   );
+  const railSectionIds = $derived(new Set(railSections.map((entry) => entry.id)));
+  const railCategories = $derived(
+    SETTINGS_CATEGORIES.filter((category) =>
+      category.sections.some((sectionId) => railSectionIds.has(sectionId)),
+    ),
+  );
+  const activeCategoryEntry = $derived(categoryForSection(activeSection));
+  const activeCategorySections = $derived(
+    activeCategoryEntry.sections
+      .map((id) => SETTINGS_SECTIONS.find((entry) => entry.id === id))
+      .filter((entry): entry is (typeof SETTINGS_SECTIONS)[number] =>
+        entry !== undefined && railSectionIds.has(entry.id),
+      ),
+  );
   const noMatches = $derived(!filter.all && railSections.length === 0);
+
+  function selectCategory(categoryId: SettingsCategoryId) {
+    const category = SETTINGS_CATEGORIES.find((entry) => entry.id === categoryId);
+    if (!category) return;
+    if (category.sections.includes(activeSection) && railSectionIds.has(activeSection)) return;
+    const firstVisible = category.sections.find((id) => railSectionIds.has(id)) ?? category.sections[0];
+    if (firstVisible) activeSection = firstVisible;
+  }
+
+  function isCategoryModified(categoryId: SettingsCategoryId): boolean {
+    const category = SETTINGS_CATEGORIES.find((entry) => entry.id === categoryId);
+    if (!category) return false;
+    return category.sections.some((id) => isSectionModified(id, $interfaceStore));
+  }
+
+  function categoryTooltip(category: (typeof SETTINGS_CATEGORIES)[number]): string {
+    const names = category.sections
+      .filter((id) => railSectionIds.has(id))
+      .map((id) => SETTINGS_SECTIONS.find((s) => s.id === id)?.label ?? id);
+    return names.length > 0 ? `${category.label}\n${names.join(" · ")}` : category.label;
+  }
 
   /** Whether one control survives the filter; `data-setting` ids match the catalog. */
   // One gate for both reasons a control is not on screen: the reader filtered it
@@ -632,9 +677,9 @@
   function onRailKeydown(event: KeyboardEvent) {
     const keys = ["ArrowDown", "ArrowUp", "Home", "End"];
     if (!keys.includes(event.key)) return;
-    const index = railSections.findIndex((entry) => entry.id === activeSection);
+    const index = railCategories.findIndex((entry) => entry.id === activeCategory);
     if (index < 0) return;
-    const last = railSections.length - 1;
+    const last = railCategories.length - 1;
     const next =
       event.key === "ArrowDown"
         ? index === last
@@ -648,10 +693,11 @@
             ? 0
             : last;
     event.preventDefault();
-    activeSection = railSections[next].id;
+    const targetCategory = railCategories[next];
+    selectCategory(targetCategory.id);
     // Selection follows focus, so the focused tab has to move with it or the
     // next arrow press would jump back to where the DOM focus was left.
-    railEl?.querySelector<HTMLElement>(`#settings-tab-${railSections[next].id}`)?.focus();
+    railEl?.querySelector<HTMLElement>(`#settings-category-${targetCategory.id}`)?.focus();
   }
 
   /** Result of the most recent manual check; null until one is pressed or synced. */
@@ -794,6 +840,14 @@
     interfaceStore.restoreUserDefaults();
     setTheme("system");
   }
+
+  const CATEGORY_ICONS: Record<SettingsCategoryId, typeof Settings> = {
+    "appearance-layout": Palette,
+    "views-features": PanelsTopLeft,
+    "git-code": GitBranch,
+    "agents-terminal": Plug,
+    "system-security": ShieldCheck,
+  };
 
   const SECTION_ICONS: Record<SettingsSectionId, typeof Settings> = {
     appearance: Palette,
@@ -1041,30 +1095,35 @@
         <div
           bind:this={railEl}
           role="tablist"
-          aria-label="Settings sections"
+          aria-label="Settings categories"
           aria-orientation="vertical"
-          class="w-52 shrink-0 overflow-y-auto bg-surfaceHover/30 px-3 py-3 flex flex-col gap-0.5"
+          data-settings-rail
+          class="w-56 shrink-0 overflow-y-auto bg-surfaceHover/30 px-3 py-3 flex flex-col gap-0.5"
         >
-          {#each railSections as entry (entry.id)}
-            {@const Icon = SECTION_ICONS[entry.id]}
-            {@const active = activeSection === entry.id}
-            {@const modified = isSectionModified(entry.id, $interfaceStore)}
+          {#each railCategories as category (category.id)}
+            {@const Icon = CATEGORY_ICONS[category.id]}
+            {@const active = activeCategory === category.id}
+            {@const modified = isCategoryModified(category.id)}
+            {@const targetSectionId = category.sections.includes(activeSection)
+              ? activeSection
+              : (category.sections.find((id) => railSectionIds.has(id)) ?? category.sections[0])}
             <button
               type="button"
               role="tab"
-              id="settings-tab-{entry.id}"
+              id="settings-category-{category.id}"
+              data-settings-category={category.id}
               aria-selected={active}
-              aria-controls="settings-panel-{entry.id}"
+              aria-controls="settings-panel-{targetSectionId}"
               tabindex={active ? 0 : -1}
-              onclick={() => (activeSection = entry.id)}
+              onclick={() => selectCategory(category.id)}
               onkeydown={onRailKeydown}
-              title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
+              title={categoryTooltip(category)}
               class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
                 ? 'bg-surface text-accent font-semibold shadow-xs'
                 : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
             >
               <Icon size={14} class="shrink-0" />
-              <span class="truncate flex-1">{entry.label}</span>
+              <span class="truncate flex-1">{category.label}</span>
               {#if modified}
                 <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
               {/if}
@@ -1078,6 +1137,45 @@
         </div>
 
         <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+        <!-- Sub-navigation pills for the active category's sections. Keeps
+             every legacy section reachable in one click without crowding the
+             left rail. -->
+        {#if !noMatches && activeCategorySections.length > 0}
+          <div
+            role="tablist"
+            aria-label="{activeCategoryEntry.label} sections"
+            data-settings-subnav={activeCategory}
+            class="shrink-0 px-8 pt-4 pb-2 flex flex-wrap items-center gap-1.5"
+          >
+            {#each activeCategorySections as entry (entry.id)}
+              {@const Icon = SECTION_ICONS[entry.id]}
+              {@const active = activeSection === entry.id}
+              {@const modified = isSectionModified(entry.id, $interfaceStore)}
+              <button
+                type="button"
+                role="tab"
+                id="settings-tab-{entry.id}"
+                data-settings-subtab={entry.id}
+                aria-selected={active}
+                aria-controls="settings-panel-{entry.id}"
+                tabindex={active ? 0 : -1}
+                onclick={() => (activeSection = entry.id)}
+                title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
+                class="gp-chip cursor-pointer inline-flex items-center gap-1.5 {active
+                  ? 'font-semibold'
+                  : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
+                data-kind="label"
+                data-tone={active ? "accent" : undefined}
+              >
+                <Icon size={12} class="shrink-0" aria-hidden="true" />
+                <span>{entry.label}</span>
+                {#if modified}
+                  <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
         <!-- What the open page holds, outside the scroller so it stays in view
              (a sticky bar would sit under the scroller's edge fade). The pill
              for the group under the top of the view is marked current. One
@@ -1085,7 +1183,7 @@
         {#if activeGroups.length > 1}
           <nav
             aria-label="On this page"
-            class="shrink-0 px-8 pt-4 pb-1 flex flex-wrap items-center gap-1.5"
+            class="shrink-0 px-8 pt-3 pb-1 flex flex-wrap items-center gap-1.5"
             data-settings-groups={activeSection}
           >
             {#each activeGroups as group (group.label)}

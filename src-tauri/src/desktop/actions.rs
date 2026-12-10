@@ -107,7 +107,6 @@ pub const SECTION_MENUS: &[SectionMenu] = &[
         entries: &[
             ("section:work:overview", "Overview"),
             ("section:work:remote", "Remote"),
-            ("section:work:tasks", "Tasks"),
         ],
     },
     SectionMenu {

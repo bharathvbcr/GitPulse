@@ -251,6 +251,15 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // that answers it rather than on nothing.
     ...(view.id === "work" ? [
       {
+        id: "work:tasks", label: "Open repository Tasks — issues, bugs and features",
+        description: "Tasks · Track this repository's issues, bugs, features and shared tasks on the unified Kanban board.",
+        keywords: "Work Tasks Kanban issues bugs features repository board", category: "Workspace", icon: icons.work,
+        disabledReason: unavailable,
+        action: () => {
+          interfaceStore.setTasksOpen(true);
+        },
+      },
+      {
         id: "work:conflicts", label: "Resolve conflicts — open the conflict editor or finish a parked merge",
         description: "Work → Overview · Open the conflict editor, review saved drafts, or finish a parked merge, rebase or cherry-pick.",
         keywords: "Work Overview Resolve conflicts editor drafts merge rebase cherry-pick parked continue abort markers", category: "Views", icon: icons.work,

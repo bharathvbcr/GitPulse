@@ -130,6 +130,13 @@
   }
   const [sendScope, receiveScope] = crossfade(liquidSelection());
   let scope = $state<Scope>({ kind: "global" });
+  let activeRepoId = $state<string | null>(null);
+  let activeRepoName = $state<string | null>(null);
+  let userChoseScope = $state(false);
+  const currentRepoPath = $derived(repositoryPath ?? $repoStore.currentPath ?? null);
+  const onCurrentRepositoryScope = $derived(
+    scope.kind === "repository" && activeRepoId !== null && scope.id === activeRepoId,
+  );
   let repositories = $state<Repository[]>([]), workspaces = $state<WorkspaceCard[]>([]);
   let repositoryCursor = $state<string | null>(null), workspaceCursor = $state<string | null>(null);
   let repositoryTotal = $state(0), workspaceTotal = $state(0);
@@ -474,8 +481,27 @@
   }
   /** Picking a scope from the overlay is the end of that visit: the board is what they came for. */
   function chooseScope(next: Scope) {
+    userChoseScope = true;
     scope = next;
     closeRail({ restoreFocus: true });
+  }
+  async function selectCurrentRepositoryScope() {
+    userChoseScope = true;
+    if (activeRepoId) {
+      chooseScope({ kind: "repository", id: activeRepoId });
+      return;
+    }
+    const path = currentRepoPath;
+    if (!path) return;
+    try {
+      const repo = await registerRepository(path);
+      if (disposed) return;
+      activeRepoId = repo.id;
+      activeRepoName = repo.name;
+      chooseScope({ kind: "repository", id: repo.id });
+    } catch {
+      // Leave current scope intact if the active path cannot be registered.
+    }
   }
   const railDismissal = $derived({
     dismiss: {
@@ -1169,18 +1195,39 @@
     onError: (cause) => { if (!disposed) liveNotice = `${failure("keep", "live updates running", cause)} Use Refresh.`; },
   });
   function scheduleRefresh() { background.schedule(); }
-  async function initialize(path: string | null = repositoryPath) {
+  async function initialize(path: string | null = repositoryPath ?? untrack(() => $repoStore.currentPath) ?? null) {
     const ticket = ++initializationRevision;
     revision++; unreadRevision++; initialized = false; loading = true; catalogError = "";
     try {
-      const repo = path ? await registerRepository(path) : null;
+      let repo: Repository | null = null;
+      if (path) {
+        if (repositoryPath) {
+          repo = await registerRepository(path);
+        } else {
+          try {
+            repo = await registerRepository(path);
+          } catch {
+            repo = null;
+          }
+        }
+      }
       if (disposed || ticket !== initializationRevision) return;
-      scope = repo ? { kind: "repository", id: repo.id } : { kind: "global" };
+      activeRepoId = repo?.id ?? null;
+      activeRepoName = repo?.name ?? null;
+      if (repositoryPath || !userChoseScope) {
+        scope = repo ? { kind: "repository", id: repo.id } : { kind: "global" };
+      }
       await catalog();
       if (!disposed && ticket === initializationRevision) initialized = true;
     } catch (cause) { if (!disposed && ticket === initializationRevision) { catalogError = failure("load", "tasks", cause); loading = false; } }
   }
-  $effect(() => { const path = repositoryPath; untrack(() => { void initialize(path); }); });
+  $effect(() => {
+    const propPath = repositoryPath;
+    untrack(() => {
+      userChoseScope = false;
+      void initialize(propPath ?? $repoStore.currentPath ?? null);
+    });
+  });
   // The back link from a terminal session (see `taskOpen.ts`). Waits for the
   // board to finish starting — its restore of the last open tab would
   // otherwise replace the task asked for — and for any edit in progress,
@@ -3044,6 +3091,34 @@
         <!-- Always drawn, so showing it moves nothing: the board is keeping what it last read because the store is busy. -->
         <span class="paused" role="status" data-testid="task-board-paused" data-held={paused ? "true" : "false"} title={paused ? `Storage is busy, so the board is showing what it read at ${new Date(heldSince).toLocaleTimeString()}. It keeps trying.` : undefined}><CircleAlert size={12} aria-hidden="true" />{#if paused}<span class="sr-only">Updating paused: storage is busy</span>{/if}</span>
         {#if inProgressCount > 0}<span class="gp-chip" data-kind="label" data-tone="accent">{inProgressCount} in progress</span>{/if}
+        {#if !repositoryPath && (currentRepoPath || activeRepoId)}
+          <div
+            class="gp-segmented"
+            class:gp-liquid-tabs={macos}
+            role="group"
+            aria-label="Task scope"
+            data-testid="task-scope-toggle"
+          >
+            <button
+              type="button"
+              class="gp-seg-btn"
+              data-testid="task-scope-current-repo"
+              data-active={onCurrentRepositoryScope}
+              aria-pressed={onCurrentRepositoryScope}
+              title={activeRepoName ? `Show tasks for ${activeRepoName}` : "Show tasks for the active repository"}
+              onclick={() => void selectCurrentRepositoryScope()}
+            >Current repository</button>
+            <button
+              type="button"
+              class="gp-seg-btn"
+              data-testid="task-scope-all-workspaces"
+              data-active={scope.kind === "global"}
+              aria-pressed={scope.kind === "global"}
+              title="Show tasks across all repositories and workspaces"
+              onclick={() => chooseScope({ kind: "global" })}
+            >All workspaces</button>
+          </div>
+        {/if}
         <!-- A repository's board has no navigator, so this is its one way to
              the boards for every task and for its workspaces. -->
         {#if repositoryPath}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="task-board-all" title="Open the Tasks board for every repository and workspace" onclick={() => interfaceStore.setGlobalSurface("tasks")}>All tasks</button>{/if}

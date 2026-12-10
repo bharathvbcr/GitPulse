@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import SettingsModal from "./SettingsModal.svelte";
-import { SETTINGS_SECTIONS } from "../ui/settingsSections";
+import { SETTINGS_CATEGORIES, SETTINGS_SECTIONS } from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
 import { SETTINGS_GROUPS } from "../ui/settingsGroups";
 import { ACCENTS } from "../ui/accents";
@@ -166,16 +166,43 @@ describe("SettingsModal", () => {
 describe("SettingsModal category rail", () => {
   const body = open();
 
+  it("renders exactly five primary categories in the left rail", () => {
+    expect(SETTINGS_CATEGORIES).toHaveLength(5);
+    const railStart = body.indexOf("data-settings-rail");
+    const subnavStart = body.indexOf("data-settings-subnav=");
+    expect(railStart).toBeGreaterThan(-1);
+    expect(subnavStart).toBeGreaterThan(railStart);
+    const railMarkup = body.slice(railStart, subnavStart);
+    const categoryTabs = railMarkup.match(/data-settings-category="[^"]+"/g) ?? [];
+    expect(categoryTabs).toHaveLength(5);
+    for (const category of SETTINGS_CATEGORIES) {
+      expect(railMarkup).toContain(`id="settings-category-${category.id}"`);
+      expect(railMarkup).toContain(asRendered(category.label));
+    }
+  });
+
+  it("renders sub-navigation pills for the active category's sections", () => {
+    const subnavStart = body.indexOf('data-settings-subnav="appearance-layout"');
+    expect(subnavStart).toBeGreaterThan(-1);
+    const subnavEnd = body.indexOf("</div>", subnavStart);
+    const subnav = body.slice(subnavStart, subnavEnd);
+    for (const id of ["appearance", "layout", "profiles"]) {
+      expect(subnav).toContain(`id="settings-tab-${id}"`);
+      expect(subnav).toContain(`aria-controls="settings-panel-${id}"`);
+    }
+  });
+
   it.each(SETTINGS_SECTIONS.map((entry) => [entry.id, entry.label] as const))(
-    "gives %s a rail tab and a panel it controls",
+    "gives %s a panel and routes deep links to it",
     (id, label) => {
-      // Derived from the catalog, so adding a category without its panel
-      // fails here instead of rendering an empty pane.
-      expect(body).toContain(`id="settings-tab-${id}"`);
-      expect(body).toContain(`aria-controls="settings-panel-${id}"`);
       expect(body).toContain(`id="settings-panel-${id}"`);
       expect(body).toContain(`aria-labelledby="settings-tab-${id}"`);
       expect(body).toContain(asRendered(label));
+      const deepLinked = render(SettingsModal, {
+        props: { isOpen: true, requestedSection: id },
+      }).body;
+      expect(deepLinked).toContain(`id="settings-tab-${id}"`);
+      expect(deepLinked).toContain(`aria-controls="settings-panel-${id}"`);
     },
   );
 
@@ -464,18 +491,18 @@ describe("SettingsModal is wired to the search catalog", () => {
 describe("SettingsModal category rail keyboard support", () => {
   const body = open();
 
-  it("is a single tab stop with the selected category focusable", () => {
-    // `role="tab"` promises arrow-key movement. Before the roving tabindex
-    // the rail was a tablist in name only: eight separate tab stops, none of
-    // which answered an arrow key.
-    expect(body.match(/tabindex="0"/g) ?? []).toHaveLength(1);
+  it("is a single tab stop per tablist with the selected category and sub-section focusable", () => {
+    // One roving stop for the 5-category left rail and one for the active
+    // category's sub-navigation tablist.
+    expect(body.match(/tabindex="0"/g) ?? []).toHaveLength(2);
     const settingsManviAnchors = MANVI_FOCUS_LIST.filter(
       (target) => target.destination.kind === "settings",
     ).length;
+    const activeCategorySubSections = SETTINGS_CATEGORIES[0].sections.length;
     expect(body.match(/tabindex="-1"/g) ?? []).toHaveLength(
-      // Every unselected tab, the dialog container itself, and the Settings Manvi
-      // card anchors (programmatic focus targets for deep links, not tab stops).
-      SETTINGS_SECTIONS.length - 1 + 1 + settingsManviAnchors,
+      // Unselected rail categories, unselected sub-tabs in the active category,
+      // the dialog container itself, and the Settings Manvi card anchors.
+      SETTINGS_CATEGORIES.length - 1 + (activeCategorySubSections - 1) + 1 + settingsManviAnchors,
     );
   });
 
@@ -906,8 +933,11 @@ describe("SettingsModal group pills and rail tooltips", () => {
     expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
   });
 
-  it("lists a page's groups and settings in its rail tab's tooltip", () => {
-    const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
+  it("lists a page's groups and settings in its sub-navigation tab's tooltip", () => {
+    const graphBody = render(SettingsModal, {
+      props: { isOpen: true, requestedSection: "graph" },
+    }).body;
+    const tab = graphBody.slice(graphBody.indexOf('id="settings-tab-graph"'));
     const tag = tab.slice(0, tab.indexOf(">"));
     expect(tag).toContain(
       asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
