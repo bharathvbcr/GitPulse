@@ -9,8 +9,11 @@ import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
   SCHEMAS,
   SERVE_CONTRACT,
+  SHARED_ENVELOPE_KEYS,
+  SHARED_STATUS_KEYS,
   contractRow,
   devmapReading,
+  envelopeParityRow,
   gitpulseToolNames,
   jarvisPin,
   judge,
@@ -22,10 +25,15 @@ import {
   rustConstant,
   schemasAt,
   serverReading,
+  statusParityRow,
   summarize,
   toolNamesRow,
   toolNamesRowAt,
+  upstreamEnvelopeProperties,
+  upstreamStatusProperties,
   upstreamToolNames,
+  waylodeEnvelopeProperties,
+  waylodeStatusProperties,
 } from "./check-schema-parity.mjs";
 
 const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
@@ -606,4 +614,77 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+});
+
+describe("MCP envelope and status readiness parity", () => {
+  const realWaylodeSrc = readFileSync(
+    fileURLToPath(new URL("../src-tauri/src/mcp/devmap_parity.rs", import.meta.url)),
+    "utf8",
+  );
+
+  it("extracts every shared envelope and status readiness property from Waylode's real devmap_parity.rs", () => {
+    const envProps = waylodeEnvelopeProperties(realWaylodeSrc);
+    expect(envProps).not.toBeNull();
+    for (const key of SHARED_ENVELOPE_KEYS) {
+      expect(envProps).toHaveProperty(key);
+    }
+    const statusProps = waylodeStatusProperties(realWaylodeSrc);
+    expect(statusProps).not.toBeNull();
+    for (const key of SHARED_STATUS_KEYS) {
+      expect(statusProps).toHaveProperty(key);
+    }
+  });
+
+  it("matches identical envelope and status schemas and flags type or missing-field drift as stale", () => {
+    const upstreamSrc = `
+fn budgeted_envelope(items: &str) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "source_freshness": {"type": "object"},
+            "items": {"type": "array"},
+            "shown": {"type": "integer"},
+            "hidden": {"type": "integer"},
+            "total": {"type": "integer"},
+            "truncated": {"type": "boolean"},
+            "walk_incomplete": {"type": ["string", "null"]},
+            "note": {"type": ["string", "null"]}
+        }
+    })
+}
+fn describe_output(cmd: &str) -> Value {
+    match cmd {
+        "status" => json!({
+            "type": "object",
+            "properties": {
+                "source_freshness": {"type": "object"},
+                "query_ready": {"type": "boolean"},
+                "schema_outdated": {"type": "boolean"},
+                "rebuild_required": {"type": "boolean"},
+                "degraded_reason": {"type": ["string", "null"]}
+            }
+        }),
+        _ => json!({})
+    }
+}
+`;
+    const wEnv = waylodeEnvelopeProperties(realWaylodeSrc);
+    const uEnv = upstreamEnvelopeProperties(upstreamSrc);
+    expect(envelopeParityRow(wEnv, uEnv).verdict).toBe("match");
+
+    const wStatus = waylodeStatusProperties(realWaylodeSrc);
+    const uStatus = upstreamStatusProperties(upstreamSrc);
+    expect(statusParityRow(wStatus, uStatus).verdict).toBe("match");
+
+    const driftedEnv = envelopeParityRow(wEnv, { ...(uEnv ?? {}), walk_incomplete: "boolean" });
+    expect(driftedEnv.verdict).toBe("stale");
+    expect(driftedEnv.detail).toContain("walk_incomplete");
+
+    const missingStatus = statusParityRow(wStatus, { ...(uStatus ?? {}), query_ready: undefined as never });
+    expect(missingStatus.verdict).toBe("stale");
+    expect(missingStatus.detail).toContain("query_ready");
+
+    expect(envelopeParityRow(null, uEnv).verdict).toBe("unverifiable");
+    expect(statusParityRow(wStatus, null).verdict).toBe("unverifiable");
+  });
 });
