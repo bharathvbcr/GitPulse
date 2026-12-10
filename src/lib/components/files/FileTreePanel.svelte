@@ -1921,14 +1921,14 @@
                 ondblclick={() => { if (r.kind === "file") pinFile(r.path); }}
                 onkeydown={(e) => { if (e.key === "Enter") rowAction(r); }}
                 oncontextmenu={(e) => openContextMenu(r, e)}
+                data-selected={isOpen ? "true" : undefined}
+                data-active={isCursor && !isOpen ? "true" : undefined}
                 style="height: {ROW_HEIGHT}px;"
-                class="relative flex items-center gap-1 w-max min-w-full pr-1.5 text-left cursor-pointer group transition-colors {isOpen
-                  ? 'bg-accent/15 text-textPrimary'
+                class="gp-list-row relative w-max min-w-full px-0 pr-1.5 rounded-none cursor-pointer group {isOpen
+                  ? 'text-textPrimary'
                   : isCursor
-                    ? 'bg-surfaceHover text-textPrimary'
-                    : 'hover:bg-surfaceHover/70 text-textPrimary/90'} {isCursor && !isOpen
-                  ? 'ring-1 ring-inset ring-accent/40'
-                  : ''}"
+                    ? 'text-textPrimary ring-1 ring-inset ring-accent/40'
+                    : 'text-textPrimary/90'}"
                 title={r.path}
               >
                 <!--

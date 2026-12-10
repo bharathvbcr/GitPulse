@@ -247,6 +247,17 @@
           await repoStore.activateTab(get(repoStore).openTabs.find(tab => tab.path === homeRepo).id);
           await until(() => get(repoStore).currentPath === homeRepo && input().value === "needle");
 
+          // --- target-size (WCAG 2.2 SC 2.5.8) across density modes ----------
+          for (const density of ["comfortable", "compact"]) {
+            document.documentElement.dataset.density = density;
+            await tick(); await wait();
+            const listRows = [...document.querySelectorAll(".gp-list-row")];
+            check(`search file header and match rows meet the 24px target-size floor in ${density} density`, () =>
+              listRows.length >= 5 && listRows.every(el => el.getBoundingClientRect().height >= 24 && el.getBoundingClientRect().width >= 24));
+          }
+          document.documentElement.dataset.density = "comfortable";
+          await tick();
+
           check("no unhandled runtime errors", () => errors.length === 0);
           report();
         } catch (error) {

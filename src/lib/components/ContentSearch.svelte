@@ -287,12 +287,12 @@
     {:else}
       {#each groups as group (group.path)}
         <section class="mb-2">
-          <button type="button" class="w-full text-left px-2 py-1 font-mono text-meta text-accent hover:underline truncate" title="Open {group.path}" onclick={() => open(group.path)}>
-            {group.path} <span class="text-textMuted">({group.matches.length})</span>
+          <button type="button" class="gp-list-row gap-1 font-mono text-meta text-accent hover:underline" title="Open {group.path}" onclick={() => open(group.path)}>
+            <span class="truncate">{group.path}</span> <span class="shrink-0 text-textMuted">({group.matches.length})</span>
           </button>
           {#each group.matches as match (`${match.line}:${match.column}`)}
             {@const lineSpans = highlightResultLine(match.text)}
-            <button type="button" data-search-match class="w-full text-left flex gap-2 px-2 py-0.5 rounded hover:bg-surfaceHover font-mono text-meta" onclick={() => open(match.path, match)}>
+            <button type="button" data-search-match class="gp-list-row gap-2 font-mono text-meta" onclick={() => open(match.path, match)}>
               <span class="w-9 shrink-0 text-right text-faint tabular-nums">{match.line}</span>
               <span class="whitespace-pre truncate text-textPrimary">{#if lineSpans}{#each lineSpans as span}<span class={span.match === 'match' ? 'rounded-sm bg-warn/30' : ''}>{span.text}</span>{/each}{:else}{match.text}{/if}{match.text_clipped ? " …" : ""}</span>
             </button>
