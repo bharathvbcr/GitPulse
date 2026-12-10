@@ -1723,9 +1723,14 @@ fn capture_gh_api(
     capture_gh_args(&args, timeout)
 }
 
-/// Argv of a read-only `gh api graphql` call for this remote. Variables go in
-/// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
-pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
+/// Argv of a read-only `gh api graphql` call for this remote with optional
+/// extra raw-string variables. Variables always go in as `-f` (raw strings),
+/// never `-F`, which reads `@file` and guesses types.
+pub(crate) fn gh_graphql_args_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["api".to_string(), "graphql".to_string()];
     for (key, value) in [
         ("owner", remote.owner.as_str()),
@@ -1735,8 +1740,18 @@ pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String
         args.push("-f".to_string());
         args.push(format!("{key}={value}"));
     }
+    for (key, value) in extra_vars {
+        args.push("-f".to_string());
+        args.push(format!("{key}={value}"));
+    }
     args.extend(api_host_flags(remote));
     args
+}
+
+/// Argv of a read-only `gh api graphql` call for this remote. Variables go in
+/// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
+pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
+    gh_graphql_args_with_vars(remote, query, &[])
 }
 
 /// Runs one read-only `gh api graphql` call pinned to this remote's host.
@@ -1746,6 +1761,19 @@ fn capture_gh_graphql(
     timeout: Duration,
 ) -> Result<CapturedOutput, CommandError> {
     capture_gh_args(&gh_graphql_args(remote, query), timeout)
+}
+
+/// Runs one read-only `gh api graphql` call with extra `-f` string variables.
+fn capture_gh_graphql_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    capture_gh_args(
+        &gh_graphql_args_with_vars(remote, query, extra_vars),
+        timeout,
+    )
 }
 
 fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {
@@ -2997,6 +3025,403 @@ pub fn fetch_pull_request_diff(
     Ok(parse_pr_diff(number, &patch))
 }
 
+/// Maximum number of GraphQL review-thread pages fetched per PR (50 threads per page).
+const MAX_PR_THREAD_PAGES: usize = 5;
+/// Maximum byte length kept for a single review comment body.
+const MAX_REVIEW_COMMENT_BODY_BYTES: usize = 16 * 1024;
+/// Maximum number of inline review comments accepted in one batched review.
+const MAX_BATCH_REVIEW_COMMENTS: usize = 50;
+
+/// One comment inside a GitHub pull-request review thread.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReviewComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub url: String,
+}
+
+/// One GitHub pull-request review thread anchored to a file and line.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReviewThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u64>,
+    pub original_line: Option<u64>,
+    pub start_line: Option<u64>,
+    pub diff_side: String,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub comments: Vec<PullRequestReviewComment>,
+    pub comments_truncated: bool,
+}
+
+/// Paginated GraphQL review-threads payload for one pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestThreadsReport {
+    pub number: u64,
+    pub pull_request_id: String,
+    pub threads: Vec<PullRequestReviewThread>,
+    pub total_count: u64,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGraphqlError {
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhThreadsGraphqlResponse {
+    data: Option<GhThreadsRepoWrapper>,
+    #[serde(default)]
+    errors: Vec<GhGraphqlError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhThreadsRepoWrapper {
+    repository: Option<GhThreadsPrWrapper>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhThreadsPrWrapper {
+    #[serde(rename = "pullRequest")]
+    pull_request: Option<GhThreadsPullRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhThreadsPullRequest {
+    id: String,
+    #[serde(rename = "reviewThreads")]
+    review_threads: GhReviewThreadsConnection,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReviewThreadsConnection {
+    #[serde(rename = "totalCount", default)]
+    total_count: u64,
+    #[serde(rename = "pageInfo")]
+    page_info: GhPageInfo,
+    #[serde(default)]
+    nodes: Vec<Option<GhReviewThreadNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor")]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReviewThreadNode {
+    id: String,
+    #[serde(rename = "isResolved", default)]
+    is_resolved: bool,
+    #[serde(rename = "isOutdated", default)]
+    is_outdated: bool,
+    #[serde(default)]
+    path: String,
+    line: Option<u64>,
+    #[serde(rename = "originalLine")]
+    original_line: Option<u64>,
+    #[serde(rename = "startLine")]
+    start_line: Option<u64>,
+    #[serde(rename = "diffSide")]
+    diff_side: Option<String>,
+    comments: GhReviewCommentsConnection,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReviewCommentsConnection {
+    #[serde(rename = "pageInfo")]
+    page_info: GhPageInfo,
+    #[serde(default)]
+    nodes: Vec<Option<GhReviewCommentNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReviewCommentNode {
+    id: String,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "createdAt", default)]
+    created_at: String,
+    #[serde(default)]
+    url: String,
+    author: Option<GhAuthor>,
+}
+
+#[derive(Debug)]
+struct ParsedThreadsPage {
+    pull_request_id: String,
+    threads: Vec<PullRequestReviewThread>,
+    total_count: u64,
+    has_next_page: bool,
+    end_cursor: Option<String>,
+    any_comments_truncated: bool,
+}
+
+fn pr_threads_graphql_query(number: u64, has_cursor: bool) -> String {
+    let (var_decl, cursor_arg) = if has_cursor {
+        (
+            "query($owner: String!, $name: String!, $after: String!)",
+            ", after: $after",
+        )
+    } else {
+        ("query($owner: String!, $name: String!)", "")
+    };
+    format!(
+        "{var_decl} {{ repository(owner: $owner, name: $name) {{ pullRequest(number: {number}) {{ id reviewThreads(first: 50{cursor_arg}) {{ totalCount pageInfo {{ hasNextPage endCursor }} nodes {{ id isResolved isOutdated path line originalLine startLine diffSide comments(first: 50) {{ pageInfo {{ hasNextPage }} nodes {{ id body createdAt url author {{ login }} }} }} }} }} }} }} }}"
+    )
+}
+
+fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_string()
+}
+
+fn parse_pr_threads_page(number: u64, raw: &str) -> Result<ParsedThreadsPage, String> {
+    let parsed: GhThreadsGraphqlResponse = serde_json::from_str(raw.trim())
+        .map_err(|e| format!("could not parse gh review threads response: {e}"))?;
+    if !parsed.errors.is_empty() {
+        let joined = parsed
+            .errors
+            .iter()
+            .map(|e| e.message.trim())
+            .filter(|m| !m.is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(if joined.is_empty() {
+            "GitHub GraphQL returned an error while loading review threads".into()
+        } else {
+            bounded_error(joined)
+        });
+    }
+    let pr = parsed
+        .data
+        .and_then(|d| d.repository)
+        .and_then(|r| r.pull_request)
+        .ok_or_else(|| format!("Pull request #{number} was not found on GitHub"))?;
+
+    let mut any_comments_truncated = false;
+    let mut threads = Vec::with_capacity(pr.review_threads.nodes.len());
+    for node in pr.review_threads.nodes.into_iter().flatten() {
+        let comments_truncated = node.comments.page_info.has_next_page;
+        if comments_truncated {
+            any_comments_truncated = true;
+        }
+        let comments = node
+            .comments
+            .nodes
+            .into_iter()
+            .flatten()
+            .map(|c| PullRequestReviewComment {
+                id: c.id,
+                author: c
+                    .author
+                    .map(|a| sanitize_gh_title(&a.login))
+                    .unwrap_or_default(),
+                body: truncate_utf8_bytes(
+                    &sanitize_gh_body(&c.body),
+                    MAX_REVIEW_COMMENT_BODY_BYTES,
+                ),
+                created_at: c.created_at,
+                url: c.url,
+            })
+            .collect();
+        let diff_side = match node.diff_side.as_deref() {
+            Some("LEFT") => "LEFT".to_string(),
+            _ => "RIGHT".to_string(),
+        };
+        threads.push(PullRequestReviewThread {
+            id: node.id,
+            path: sanitize_gh_title(&node.path),
+            line: node.line,
+            original_line: node.original_line,
+            start_line: node.start_line,
+            diff_side,
+            is_resolved: node.is_resolved,
+            is_outdated: node.is_outdated,
+            comments,
+            comments_truncated,
+        });
+    }
+
+    Ok(ParsedThreadsPage {
+        pull_request_id: pr.id,
+        threads,
+        total_count: pr.review_threads.total_count,
+        has_next_page: pr.review_threads.page_info.has_next_page,
+        end_cursor: pr.review_threads.page_info.end_cursor,
+        any_comments_truncated,
+    })
+}
+
+/// Fetches paginated GraphQL review threads for one pull request. Read-only.
+pub fn fetch_pull_request_threads(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestThreadsReport, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+
+    let mut all_threads: Vec<PullRequestReviewThread> = Vec::new();
+    let mut pull_request_id = String::new();
+    let mut total_count: u64 = 0;
+    let mut truncated = false;
+    let mut cursor: Option<String> = None;
+
+    for page_idx in 0..MAX_PR_THREAD_PAGES {
+        let query = pr_threads_graphql_query(number, cursor.is_some());
+        let out = match cursor.as_deref() {
+            None => capture_gh_graphql(&remote, &query, Duration::from_secs(30))?,
+            Some(c) => capture_gh_graphql_with_vars(
+                &remote,
+                &query,
+                &[("after", c)],
+                Duration::from_secs(30),
+            )?,
+        };
+        let stdout = out.stdout_text();
+        if !out.success {
+            // gh exits non-zero on GraphQL errors while printing the JSON body.
+            if let Err(graphql_err) = parse_pr_threads_page(number, &stdout) {
+                if serde_json::from_str::<Value>(stdout.trim())
+                    .is_ok_and(|v| v.get("errors").is_some())
+                {
+                    return Err(CommandError::from(graphql_err));
+                }
+            }
+            return Err(CommandError::from(bounded_error(gh_api_error_message(
+                &out,
+            ))));
+        }
+
+        let page = parse_pr_threads_page(number, &stdout).map_err(CommandError::from)?;
+        if pull_request_id.is_empty() {
+            pull_request_id = page.pull_request_id;
+        }
+        total_count = page.total_count;
+        if page.any_comments_truncated {
+            truncated = true;
+        }
+        all_threads.extend(page.threads);
+
+        if !page.has_next_page {
+            break;
+        }
+        if page_idx + 1 == MAX_PR_THREAD_PAGES {
+            truncated = true;
+            break;
+        }
+        match page.end_cursor {
+            Some(next_cursor) if !next_cursor.is_empty() => cursor = Some(next_cursor),
+            _ => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+
+    Ok(PullRequestThreadsReport {
+        number,
+        pull_request_id,
+        threads: all_threads,
+        total_count,
+        truncated,
+    })
+}
+
+/// Which side of the diff an inline review comment anchors to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum PrDiffSide {
+    Left,
+    Right,
+}
+
+/// One inline review comment included in a batched GitHub pull-request review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrInlineReviewComment {
+    pub path: String,
+    pub line: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u64>,
+    pub side: PrDiffSide,
+    pub body: String,
+}
+
+/// Validates a GitHub GraphQL node ID (opaque ASCII token, never flag-shaped).
+fn validate_gh_node_id(subject: &str, id: &str) -> Result<(), String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed != id {
+        return Err(format!("{subject} ID must not be empty or padded"));
+    }
+    if trimmed.len() > 256 {
+        return Err(format!("{subject} ID exceeds the 256 character limit"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!("{subject} ID must not start with '-'"));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '='))
+    {
+        return Err(format!("{subject} ID contains invalid characters"));
+    }
+    Ok(())
+}
+
+/// Validates a repository-relative diff file path for an inline review comment.
+fn validate_review_comment_path(path: &str) -> Result<(), String> {
+    if path.is_empty() || path.trim() != path {
+        return Err("Review comment file path must not be empty".into());
+    }
+    if path.len() > 4096 {
+        return Err("Review comment file path exceeds 4096 bytes".into());
+    }
+    if path.starts_with('/') || path.starts_with('\\') {
+        return Err("Review comment file path must be repository-relative".into());
+    }
+    if path.split('/').any(|seg| seg == "..") {
+        return Err("Review comment file path must not contain '..'".into());
+    }
+    if path
+        .chars()
+        .any(|c| c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c))
+    {
+        return Err("Review comment file path contains unsafe characters".into());
+    }
+    Ok(())
+}
+
+/// Validates a 40- or 64-character hex commit OID.
+fn validate_commit_oid(subject: &str, oid: &str) -> Result<(), String> {
+    if !matches!(oid.len(), 40 | 64) || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "{subject} needs the head commit the pull request was reviewed at"
+        ));
+    }
+    Ok(())
+}
+
 /// What a review says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3040,7 +3465,33 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Posts a reply to an existing GitHub pull-request review thread.
+    ReplyThread {
+        number: u64,
+        thread_id: String,
+        body: String,
+    },
+    /// Resolves or unresolves an existing GitHub pull-request review thread.
+    ResolveThread {
+        number: u64,
+        thread_id: String,
+        resolved: bool,
+    },
+    /// Submits a batched GitHub review with optional summary body and inline
+    /// line-anchored comments, pinned to `head_oid`.
+    ReviewWithComments {
+        number: u64,
+        pull_request_id: String,
+        head_oid: String,
+        verdict: PrReviewVerdict,
+        body: String,
+        comments: Vec<PrInlineReviewComment>,
+    },
 }
+
+const REPLY_THREAD_MUTATION: &str = "mutation($threadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) { comment { id url } } }";
+const RESOLVE_THREAD_MUTATION: &str = "mutation($threadId: ID!) { resolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }";
+const UNRESOLVE_THREAD_MUTATION: &str = "mutation($threadId: ID!) { unresolveReviewThread(input: {threadId: $threadId}) { thread { id isResolved } } }";
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
 /// value both the command gate judges and [`run_pr_action`] executes.
@@ -3050,6 +3501,167 @@ pub fn pr_action_argv(
     action: &PrAction,
     head_branch: Option<&str>,
 ) -> Result<Vec<String>, CommandError> {
+    match action {
+        PrAction::ReplyThread {
+            number,
+            thread_id,
+            body,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_gh_node_id("Review thread", thread_id)?;
+            validate_gh_body("Reply", body)?;
+            if body.trim().is_empty() {
+                return Err("A thread reply must not be empty".into());
+            }
+            let mut args = vec![
+                "gh".to_string(),
+                "api".to_string(),
+                "graphql".to_string(),
+                "-f".to_string(),
+                format!("query={REPLY_THREAD_MUTATION}"),
+                "-f".to_string(),
+                format!("threadId={thread_id}"),
+                "-f".to_string(),
+                format!("body={body}"),
+            ];
+            args.extend(api_host_flags(remote));
+            return Ok(args);
+        }
+        PrAction::ResolveThread {
+            number,
+            thread_id,
+            resolved,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_gh_node_id("Review thread", thread_id)?;
+            let mutation = if *resolved {
+                RESOLVE_THREAD_MUTATION
+            } else {
+                UNRESOLVE_THREAD_MUTATION
+            };
+            let mut args = vec![
+                "gh".to_string(),
+                "api".to_string(),
+                "graphql".to_string(),
+                "-f".to_string(),
+                format!("query={mutation}"),
+                "-f".to_string(),
+                format!("threadId={thread_id}"),
+            ];
+            args.extend(api_host_flags(remote));
+            return Ok(args);
+        }
+        PrAction::ReviewWithComments {
+            number,
+            pull_request_id,
+            head_oid,
+            verdict,
+            body,
+            comments,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_gh_node_id("Pull request", pull_request_id)?;
+            validate_commit_oid("Review", head_oid)?;
+            validate_gh_body("Review", body)?;
+            if comments.len() > MAX_BATCH_REVIEW_COMMENTS {
+                return Err(format!(
+                    "At most {MAX_BATCH_REVIEW_COMMENTS} inline review comments may be submitted at once"
+                )
+                .into());
+            }
+            if !matches!(verdict, PrReviewVerdict::Approve)
+                && body.trim().is_empty()
+                && comments.is_empty()
+            {
+                return Err(
+                    "A review that comments or requests changes needs a body or inline comments"
+                        .into(),
+                );
+            }
+            let event = match verdict {
+                PrReviewVerdict::Approve => "APPROVE",
+                PrReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+                PrReviewVerdict::Comment => "COMMENT",
+            };
+            let mut var_decls = vec![
+                "$prId: ID!".to_string(),
+                "$commitOid: GitObjectID!".to_string(),
+                "$body: String!".to_string(),
+            ];
+            let mut thread_entries = Vec::with_capacity(comments.len());
+            let mut extra_vars: Vec<(String, String)> = Vec::with_capacity(comments.len() * 2);
+
+            for (idx, comment) in comments.iter().enumerate() {
+                validate_review_comment_path(&comment.path)?;
+                if comment.line == 0 {
+                    return Err("Review comment line must be greater than zero".into());
+                }
+                validate_gh_body("Review comment", &comment.body)?;
+                if comment.body.trim().is_empty() {
+                    return Err("Review comment body must not be empty".into());
+                }
+                let side = match comment.side {
+                    PrDiffSide::Left => "LEFT",
+                    PrDiffSide::Right => "RIGHT",
+                };
+                let start_fragment = match comment.start_line {
+                    Some(start) if start == 0 || start > comment.line => {
+                        return Err("Review comment start_line must be between 1 and line".into());
+                    }
+                    Some(start) if start < comment.line => {
+                        format!(", startLine: {start}, startSide: {side}")
+                    }
+                    _ => String::new(),
+                };
+                var_decls.push(format!("$path{idx}: String!"));
+                var_decls.push(format!("$body{idx}: String!"));
+                thread_entries.push(format!(
+                    "{{ path: $path{idx}, line: {}, side: {side}{start_fragment}, body: $body{idx} }}",
+                    comment.line
+                ));
+                extra_vars.push((format!("path{idx}"), comment.path.clone()));
+                extra_vars.push((format!("body{idx}"), comment.body.clone()));
+            }
+
+            let threads_clause = if thread_entries.is_empty() {
+                String::new()
+            } else {
+                format!(", threads: [{}]", thread_entries.join(", "))
+            };
+            let mutation = format!(
+                "mutation({}) {{ addPullRequestReview(input: {{ pullRequestId: $prId, commitOID: $commitOid, event: {event}, body: $body{threads_clause} }}) {{ pullRequestReview {{ id url state }} }} }}",
+                var_decls.join(", ")
+            );
+
+            let mut args = vec![
+                "gh".to_string(),
+                "api".to_string(),
+                "graphql".to_string(),
+                "-f".to_string(),
+                format!("query={mutation}"),
+                "-f".to_string(),
+                format!("prId={pull_request_id}"),
+                "-f".to_string(),
+                format!("commitOid={head_oid}"),
+                "-f".to_string(),
+                format!("body={body}"),
+            ];
+            for (k, v) in extra_vars {
+                args.push("-f".to_string());
+                args.push(format!("{k}={v}"));
+            }
+            args.extend(api_host_flags(remote));
+            return Ok(args);
+        }
+        _ => {}
+    }
+
     let mut args: Vec<String> = vec!["gh".into(), "pr".into()];
     match action {
         PrAction::Create {
@@ -3119,11 +3731,7 @@ pub fn pr_action_argv(
             if *number == 0 {
                 return Err("Invalid pull request number".into());
             }
-            if !matches!(head_oid.len(), 40 | 64)
-                || !head_oid.chars().all(|c| c.is_ascii_hexdigit())
-            {
-                return Err("Merge needs the head commit the pull request was reviewed at".into());
-            }
+            validate_commit_oid("Merge", head_oid)?;
             let flag = match method {
                 PrMergeMethod::Merge => "--merge",
                 PrMergeMethod::Squash => "--squash",
@@ -3143,6 +3751,9 @@ pub fn pr_action_argv(
                 args.push("--delete-branch".into());
             }
         }
+        PrAction::ReplyThread { .. }
+        | PrAction::ResolveThread { .. }
+        | PrAction::ReviewWithComments { .. } => unreachable!(),
     }
     args.extend(gh_repo_flags(remote));
     Ok(args)
@@ -3153,7 +3764,7 @@ pub fn pr_action_argv(
 pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
     if argv.first().map(String::as_str) != Some("gh")
-        || argv.get(1).map(String::as_str) != Some("pr")
+        || !matches!(argv.get(1).map(String::as_str), Some("pr" | "api"))
     {
         return Err("Not a pull-request command".into());
     }
@@ -3163,7 +3774,26 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
     let refs: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
     let stdout = run_command_in("gh", &refs, Duration::from_secs(120), Some(&repo))
         .map_err(|e| e.wrap(|e| bounded_error(e.to_string())))?;
-    Ok(String::from_utf8_lossy(&stdout).trim().to_string())
+    let text = String::from_utf8_lossy(&stdout).trim().to_string();
+    if argv.get(1).map(String::as_str) == Some("api") {
+        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+            if let Some(errors) = val.get("errors").and_then(Value::as_array) {
+                if !errors.is_empty() {
+                    let msg = errors
+                        .iter()
+                        .filter_map(|e| e.get("message").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(CommandError::from(if msg.is_empty() {
+                        "GitHub GraphQL mutation failed".to_string()
+                    } else {
+                        bounded_error(msg)
+                    }));
+                }
+            }
+        }
+    }
+    Ok(text)
 }
 
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
@@ -4316,6 +4946,257 @@ mod tests {
                 ..
             }
         ));
+        let reply: PrAction = serde_json::from_str(
+            r#"{"kind":"reply_thread","number":4,"thread_id":"PRRT_kwDOA","body":"Fixed!"}"#,
+        )
+        .unwrap();
+        assert!(matches!(reply, PrAction::ReplyThread { number: 4, .. }));
+        let resolve: PrAction = serde_json::from_str(
+            r#"{"kind":"resolve_thread","number":4,"thread_id":"PRRT_kwDOA","resolved":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve,
+            PrAction::ResolveThread { resolved: true, .. }
+        ));
+        let batched: PrAction = serde_json::from_str(
+            r#"{"kind":"review_with_comments","number":4,"pull_request_id":"PR_kwDOA","head_oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verdict":"request_changes","body":"Needs fixes","comments":[{"path":"src/a.ts","line":12,"side":"RIGHT","body":"Check null"}]}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            batched,
+            PrAction::ReviewWithComments {
+                verdict: PrReviewVerdict::RequestChanges,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn pr_action_argv_builds_graphql_mutations_with_raw_f_flags_and_ghe_host() {
+        let ghe = GitHubRepoRef {
+            host: "git.corp.example".into(),
+            owner: "acme".into(),
+            name: "gitpulse".into(),
+        };
+        let reply = PrAction::ReplyThread {
+            number: 7,
+            thread_id: "PRRT_kwDO123".into(),
+            body: "@not-a-file-expansion".into(),
+        };
+        let reply_argv = pr_action_argv(&ghe, &reply, None).unwrap();
+        assert_eq!(reply_argv[0], "gh");
+        assert_eq!(reply_argv[1], "api");
+        assert_eq!(reply_argv[2], "graphql");
+        assert!(!reply_argv.iter().any(|a| a == "-F"), "must never use -F");
+        assert!(reply_argv.contains(&"threadId=PRRT_kwDO123".to_string()));
+        assert!(reply_argv.contains(&"body=@not-a-file-expansion".to_string()));
+        assert!(reply_argv.ends_with(&["--hostname".to_string(), "git.corp.example".to_string()]));
+
+        let resolve = PrAction::ResolveThread {
+            number: 7,
+            thread_id: "PRRT_kwDO123".into(),
+            resolved: true,
+        };
+        let resolve_argv = pr_action_argv(&acme(), &resolve, None).unwrap();
+        assert!(resolve_argv[4].contains("resolveReviewThread"));
+        assert!(!resolve_argv.contains(&"--hostname".to_string()));
+
+        let unresolve = PrAction::ResolveThread {
+            number: 7,
+            thread_id: "PRRT_kwDO123".into(),
+            resolved: false,
+        };
+        let unresolve_argv = pr_action_argv(&acme(), &unresolve, None).unwrap();
+        assert!(unresolve_argv[4].contains("unresolveReviewThread"));
+
+        let oid = "b".repeat(40);
+        let review = PrAction::ReviewWithComments {
+            number: 7,
+            pull_request_id: "PR_kwDO999".into(),
+            head_oid: oid.clone(),
+            verdict: PrReviewVerdict::RequestChanges,
+            body: "Summary".into(),
+            comments: vec![
+                PrInlineReviewComment {
+                    path: "src/auth.ts".into(),
+                    line: 15,
+                    start_line: Some(12),
+                    side: PrDiffSide::Right,
+                    body: "Handle empty token".into(),
+                },
+                PrInlineReviewComment {
+                    path: "src/old.ts".into(),
+                    line: 8,
+                    start_line: None,
+                    side: PrDiffSide::Left,
+                    body: "Why removed?".into(),
+                },
+            ],
+        };
+        let review_argv = pr_action_argv(&ghe, &review, None).unwrap();
+        assert!(!review_argv.iter().any(|a| a == "-F"), "must never use -F");
+        assert!(review_argv[4].contains("addPullRequestReview"));
+        assert!(review_argv[4].contains("event: REQUEST_CHANGES"));
+        assert!(review_argv[4].contains("line: 15, side: RIGHT, startLine: 12, startSide: RIGHT"));
+        assert!(review_argv[4].contains("line: 8, side: LEFT, body: $body1"));
+        assert!(review_argv.contains(&format!("commitOid={oid}")));
+        assert!(review_argv.contains(&"prId=PR_kwDO999".to_string()));
+        assert!(review_argv.contains(&"path0=src/auth.ts".to_string()));
+        assert!(review_argv.contains(&"body0=Handle empty token".to_string()));
+        assert!(review_argv.ends_with(&["--hostname".to_string(), "git.corp.example".to_string()]));
+    }
+
+    #[test]
+    fn pr_action_argv_rejects_invalid_thread_and_batched_review_inputs() {
+        let oid = "a".repeat(40);
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::ReplyThread {
+                number: 7,
+                thread_id: "-evil".into(),
+                body: "hi".into(),
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::ReplyThread {
+                number: 7,
+                thread_id: "PRRT_1".into(),
+                body: "   ".into(),
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::ResolveThread {
+                number: 0,
+                thread_id: "PRRT_1".into(),
+                resolved: true,
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::ReviewWithComments {
+                number: 7,
+                pull_request_id: "PR_1".into(),
+                head_oid: "not-a-sha".into(),
+                verdict: PrReviewVerdict::Comment,
+                body: "hi".into(),
+                comments: vec![],
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::ReviewWithComments {
+                number: 7,
+                pull_request_id: "PR_1".into(),
+                head_oid: oid.clone(),
+                verdict: PrReviewVerdict::RequestChanges,
+                body: " ".into(),
+                comments: vec![],
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::ReviewWithComments {
+                number: 7,
+                pull_request_id: "PR_1".into(),
+                head_oid: oid,
+                verdict: PrReviewVerdict::Comment,
+                body: String::new(),
+                comments: vec![PrInlineReviewComment {
+                    path: "../escape.ts".into(),
+                    line: 10,
+                    start_line: None,
+                    side: PrDiffSide::Right,
+                    body: "nope".into(),
+                }],
+            },
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parse_pr_threads_page_parses_threads_sanitizes_and_surfaces_errors() {
+        let json = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "id": "PR_kwDO1",
+                        "reviewThreads": {
+                            "totalCount": 2,
+                            "pageInfo": { "hasNextPage": true, "endCursor": "Y3Vyc29y" },
+                            "nodes": [
+                                {
+                                    "id": "PRRT_1",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "path": "src/auth.ts",
+                                    "line": 14,
+                                    "originalLine": 14,
+                                    "startLine": null,
+                                    "diffSide": "RIGHT",
+                                    "comments": {
+                                        "pageInfo": { "hasNextPage": false },
+                                        "nodes": [
+                                            {
+                                                "id": "PRRC_1",
+                                                "body": "Check\u{202E} this",
+                                                "createdAt": "2026-01-02T03:04:05Z",
+                                                "url": "https://github.com/acme/gitpulse/pull/7#discussion_r1",
+                                                "author": { "login": "alice" }
+                                            }
+                                        ]
+                                    }
+                                },
+                                {
+                                    "id": "PRRT_2",
+                                    "isResolved": true,
+                                    "isOutdated": true,
+                                    "path": "src/old.ts",
+                                    "line": null,
+                                    "originalLine": 9,
+                                    "startLine": null,
+                                    "diffSide": "LEFT",
+                                    "comments": {
+                                        "pageInfo": { "hasNextPage": true },
+                                        "nodes": []
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let page = parse_pr_threads_page(7, &json.to_string()).unwrap();
+        assert_eq!(page.pull_request_id, "PR_kwDO1");
+        assert_eq!(page.total_count, 2);
+        assert!(page.has_next_page);
+        assert_eq!(page.end_cursor.as_deref(), Some("Y3Vyc29y"));
+        assert!(page.any_comments_truncated);
+        assert_eq!(page.threads.len(), 2);
+        assert_eq!(page.threads[0].comments[0].body, "Check this");
+        assert_eq!(page.threads[0].diff_side, "RIGHT");
+        assert!(page.threads[1].is_resolved);
+        assert!(page.threads[1].is_outdated);
+        assert_eq!(page.threads[1].diff_side, "LEFT");
+
+        let err_json = r#"{"errors":[{"message":"Resource not accessible by integration"}]}"#;
+        assert!(parse_pr_threads_page(7, err_json)
+            .unwrap_err()
+            .contains("Resource not accessible"));
     }
 
     #[test]
