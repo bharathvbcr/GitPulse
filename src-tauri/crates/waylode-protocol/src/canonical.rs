@@ -318,7 +318,7 @@ pub fn input_sha256_hex(tool_name: &str, tool_input: &Value, cwd: &str) -> Resul
 /// for a [`crate::wire::SignedApprovalDecision`]:
 ///
 /// ```text
-/// gitpulse-approval/v1\n{"decision":...,"expires_at":...,"host_id":...,"input_sha256":...,"issued_at":...,"nonce":...,"ticket_id":...}
+/// gitpulse-approval/v1\n{"decision":...,"expires_at":...,"host_id":...,"input_sha256":...,"issued_at":...,"nonce":...,"step_up_confirmed":...,"ticket_id":...}
 /// ```
 #[allow(clippy::too_many_arguments)]
 pub fn approval_signing_bytes(
@@ -329,6 +329,7 @@ pub fn approval_signing_bytes(
     nonce: &str,
     issued_at: i64,
     expires_at: i64,
+    step_up_confirmed: bool,
 ) -> Result<Vec<u8>> {
     validate_non_empty_id(host_id, "host_id", 128)?;
     validate_non_empty_id(ticket_id, "ticket_id", 128)?;
@@ -340,7 +341,7 @@ pub fn approval_signing_bytes(
         ));
     }
 
-    let mut map = serde_json::Map::with_capacity(7);
+    let mut map = serde_json::Map::with_capacity(8);
     map.insert(
         "decision".to_string(),
         Value::String(decision.as_wire_str().to_string()),
@@ -353,6 +354,10 @@ pub fn approval_signing_bytes(
     );
     map.insert("issued_at".to_string(), Value::from(issued_at));
     map.insert("nonce".to_string(), Value::String(nonce.to_string()));
+    map.insert(
+        "step_up_confirmed".to_string(),
+        Value::Bool(step_up_confirmed),
+    );
     map.insert(
         "ticket_id".to_string(),
         Value::String(ticket_id.to_string()),
