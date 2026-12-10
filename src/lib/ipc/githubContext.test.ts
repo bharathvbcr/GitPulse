@@ -254,4 +254,17 @@ describe("Work's GitHub read goes through the shared owner", () => {
     }
     expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
   });
+
+  it("keys non-default display caps separately and invalidates all caps for a repo", async () => {
+    await readGitHubContext("/repo", { force: false });
+    await readGitHubContext("/repo", { force: false, limit: 250 });
+    expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+    // Re-reading at 250 within the freshness window reuses the 250 cache entry.
+    await readGitHubContext("/repo", { force: false, limit: 250 });
+    expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(2);
+    // Invalidating the repo drops both the default and 250 entries.
+    invalidateGitHubContext("/repo");
+    await readGitHubContext("/repo", { force: false, limit: 250 });
+    expect(calls.filter((c) => c === "cmd_github_context")).toHaveLength(3);
+  });
 });

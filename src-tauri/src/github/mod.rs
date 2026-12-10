@@ -132,6 +132,33 @@ pub struct ReleaseInfo {
     pub url: String,
 }
 
+/// Default and bounds for configurable remote list display caps (PRs, issues,
+/// releases, alerts, workflows). Initial loads stay at 50 items to keep startup
+/// latency and memory unchanged; users can expand up to 500 items on demand.
+pub const DEFAULT_DISPLAY_LIMIT: usize = 50;
+pub const MIN_DISPLAY_LIMIT: usize = 50;
+pub const MAX_DISPLAY_LIMIT: usize = 500;
+
+/// Default and bounds for workflow-run / pipeline display caps.
+pub const DEFAULT_RUN_DISPLAY_LIMIT: usize = 20;
+pub const MIN_RUN_DISPLAY_LIMIT: usize = 20;
+pub const MAX_RUN_DISPLAY_LIMIT: usize = 200;
+
+/// Clamps an optional user-requested display cap to `50..=500`, defaulting to 50.
+pub fn clamp_display_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(DEFAULT_DISPLAY_LIMIT)
+        .clamp(MIN_DISPLAY_LIMIT, MAX_DISPLAY_LIMIT)
+}
+
+/// Clamps an optional user-requested display cap for workflow runs to `20..=200`,
+/// defaulting to 20 when omitted.
+pub fn clamp_run_display_limit(limit: Option<usize>) -> usize {
+    limit
+        .unwrap_or(DEFAULT_RUN_DISPLAY_LIMIT)
+        .clamp(MIN_RUN_DISPLAY_LIMIT, MAX_RUN_DISPLAY_LIMIT)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubContext {
     pub available: bool,
@@ -144,6 +171,9 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    /// True remote count of open pull requests, when reported by the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_total: Option<u64>,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -151,6 +181,9 @@ pub struct GitHubContext {
     pub prs_error: Option<String>,
     pub issues: Vec<IssueInfo>,
     pub issues_truncated: bool,
+    /// True remote count of open issues, when reported by the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issues_total: Option<u64>,
     pub issues_error: Option<String>,
     pub workflow_runs: Vec<WorkflowRunInfo>,
     /// Set when the `gh` workflow-run listing could not run or be parsed,
@@ -160,10 +193,16 @@ pub struct GitHubContext {
     /// True when more workflow runs exist than the display cap kept.
     #[serde(default)]
     pub runs_truncated: bool,
+    /// True remote count of workflow runs / pipelines, when reported by the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_total: Option<u64>,
     #[serde(default)]
     pub releases: Vec<ReleaseInfo>,
     #[serde(default)]
     pub releases_truncated: bool,
+    /// True remote count of releases, when reported by the forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_total: Option<u64>,
     #[serde(default)]
     pub releases_error: Option<String>,
     pub error: Option<String>,
@@ -277,7 +316,7 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return GitHubRunsReport::unavailable(cli_present, Some(&remote), reason);
     }
-    match list_workflow_runs(&remote) {
+    match list_workflow_runs(&remote, DEFAULT_RUN_DISPLAY_LIMIT) {
         Ok((runs, truncated)) => GitHubRunsReport {
             available: true,
             checked: true,
@@ -909,9 +948,12 @@ struct GhIssue {
     author: Option<GhAuthor>,
 }
 
-fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
-    const DISPLAY_LIMIT: usize = 50;
-    let fetch_limit = (DISPLAY_LIMIT + 1).to_string();
+fn list_issues(
+    remote: &GitHubRepoRef,
+    display_limit: usize,
+) -> Result<(Vec<IssueInfo>, bool), CommandError> {
+    let display_limit = clamp_display_limit(Some(display_limit));
+    let fetch_limit = (display_limit + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
@@ -927,7 +969,7 @@ fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), Command
         Duration::from_secs(45),
         None,
     )?;
-    parse_issue_list(&stdout, DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_issue_list(&stdout, display_limit).map_err(CommandError::from)
 }
 
 fn parse_issue_list(stdout: &[u8], display_limit: usize) -> Result<(Vec<IssueInfo>, bool), String> {
@@ -1125,14 +1167,12 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Display cap for the open-PR list. One extra row is fetched so a capped
-/// result is flagged instead of silently looking complete.
-const PR_DISPLAY_LIMIT: usize = 50;
-
 fn list_pull_requests(
     remote: &GitHubRepoRef,
+    display_limit: usize,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
-    let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
+    let display_limit = clamp_display_limit(Some(display_limit));
+    let fetch_limit = (display_limit + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
@@ -1151,7 +1191,7 @@ fn list_pull_requests(
         Duration::from_secs(45),
         None,
     )?;
-    parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_pr_list(&stdout, display_limit).map_err(CommandError::from)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1181,14 +1221,12 @@ struct GhWorkflowRun {
     event: Option<String>,
 }
 
-/// Display cap for the recent workflow-run list; one extra row is fetched so
-/// capping is reported, matching every other section's convention.
-const RUN_DISPLAY_LIMIT: usize = 20;
-
 fn list_workflow_runs(
     remote: &GitHubRepoRef,
+    display_limit: usize,
 ) -> Result<(Vec<WorkflowRunInfo>, bool), CommandError> {
-    let fetch_limit = (RUN_DISPLAY_LIMIT + 1).to_string();
+    let display_limit = clamp_run_display_limit(Some(display_limit));
+    let fetch_limit = (display_limit + 1).to_string();
     let stdout = run_gh(
         remote,
         &[
@@ -1202,7 +1240,7 @@ fn list_workflow_runs(
         Duration::from_secs(45),
         None,
     )?;
-    parse_workflow_runs(&stdout, RUN_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_workflow_runs(&stdout, display_limit).map_err(CommandError::from)
 }
 
 fn parse_pr_list(
@@ -1290,8 +1328,6 @@ struct GhRelease {
     url: Option<String>,
 }
 
-const RELEASE_DISPLAY_LIMIT: usize = 50;
-
 /// Leading argv for `gh release list`, before the repo-pinning flags.
 ///
 /// `url` must not be requested: it is not one of `gh release list`'s JSON
@@ -1312,13 +1348,16 @@ fn release_list_leading_args(fetch_limit: &str) -> Vec<String> {
     .collect()
 }
 
-fn list_releases(remote: &GitHubRepoRef) -> Result<(Vec<ReleaseInfo>, bool), CommandError> {
-    let fetch_limit = (RELEASE_DISPLAY_LIMIT + 1).to_string();
+fn list_releases(
+    remote: &GitHubRepoRef,
+    display_limit: usize,
+) -> Result<(Vec<ReleaseInfo>, bool), CommandError> {
+    let display_limit = clamp_display_limit(Some(display_limit));
+    let fetch_limit = (display_limit + 1).to_string();
     let leading = release_list_leading_args(&fetch_limit);
     let refs: Vec<&str> = leading.iter().map(String::as_str).collect();
     let stdout = run_gh(remote, &refs, Duration::from_secs(45), None)?;
-    parse_release_list(&stdout, &remote.html_url(), RELEASE_DISPLAY_LIMIT)
-        .map_err(CommandError::from)
+    parse_release_list(&stdout, &remote.html_url(), display_limit).map_err(CommandError::from)
 }
 
 /// Percent-encodes every byte outside a URL-safe tag vocabulary so a
@@ -1380,10 +1419,9 @@ fn parse_release_list(
     Ok((releases, truncated))
 }
 
-/// Upper bound on open Dependabot alerts shown in the Health view. One extra
-/// row is fetched so a capped result is reported instead of silently looking
-/// complete.
-const ALERT_DISPLAY_LIMIT: usize = 50;
+/// Default upper bound on open Dependabot/code-scanning alerts shown in the
+/// Health view. Callers can pass a bounded limit up to [`MAX_DISPLAY_LIMIT`].
+const ALERT_DISPLAY_LIMIT: usize = DEFAULT_DISPLAY_LIMIT;
 
 /// Loads open Dependabot alerts for the opened repository via `gh api`.
 ///
@@ -1548,13 +1586,25 @@ impl<T> AlertList<T> {
 fn list_dependabot_alerts(
     remote: &GitHubRepoRef,
 ) -> Result<AlertList<DependabotAlertInfo>, CommandError> {
+    list_dependabot_alerts_with_limit(remote, None)
+}
+
+fn list_dependabot_alerts_with_limit(
+    remote: &GitHubRepoRef,
+    limit: Option<usize>,
+) -> Result<AlertList<DependabotAlertInfo>, CommandError> {
+    let display_limit = clamp_display_limit(limit);
     let endpoint = format!(
         "repos/{}/{}/dependabot/alerts?state=open",
         remote.owner, remote.name
     );
-    let fetched =
-        fetch_alerts_worst_first(remote, &endpoint, &["critical", "high", "medium", "low"])?;
-    let (alerts, truncated) = parse_dependabot_alerts(&fetched.text, ALERT_DISPLAY_LIMIT)?;
+    let fetched = fetch_alerts_worst_first(
+        remote,
+        &endpoint,
+        &["critical", "high", "medium", "low"],
+        display_limit,
+    )?;
+    let (alerts, truncated) = parse_dependabot_alerts(&fetched.text, display_limit)?;
     Ok(AlertList::new(alerts, truncated, fetched.partial_tiers))
 }
 
@@ -1601,6 +1651,7 @@ fn fetch_alerts_worst_first(
     remote: &GitHubRepoRef,
     endpoint: &str,
     tiers: &[&str],
+    display_limit: usize,
 ) -> Result<AlertFetch, CommandError> {
     let page =
         |query: &str, per_page: usize, timeout: Duration| -> Result<Vec<Value>, CommandError> {
@@ -1618,15 +1669,32 @@ fn fetch_alerts_worst_first(
                 Err(error) => Err(format!("could not parse gh alerts output: {error}").into()),
             }
         };
-    collect_alerts_worst_first(&page, tiers, Instant::now() + ALERT_FETCH_DEADLINE)
+    collect_alerts_worst_first_with_limit(
+        &page,
+        tiers,
+        Instant::now() + ALERT_FETCH_DEADLINE,
+        display_limit,
+    )
 }
 
 /// [`fetch_alerts_worst_first`] over an injected page fetcher and deadline.
+#[cfg_attr(not(test), allow(dead_code))]
 fn collect_alerts_worst_first(
     page: &AlertPageFetch<'_>,
     tiers: &[&str],
     deadline: Instant,
 ) -> Result<AlertFetch, CommandError> {
+    collect_alerts_worst_first_with_limit(page, tiers, deadline, ALERT_DISPLAY_LIMIT)
+}
+
+fn collect_alerts_worst_first_with_limit(
+    page: &AlertPageFetch<'_>,
+    tiers: &[&str],
+    deadline: Instant,
+    display_limit: usize,
+) -> Result<AlertFetch, CommandError> {
+    let display_limit = clamp_display_limit(Some(display_limit));
+    let tier_page_size = (display_limit + 1).min(ALERT_PAGE_MAX);
     let remaining = || deadline.saturating_duration_since(Instant::now());
     let json = |rows: &[Value]| serde_json::to_string(rows).map_err(|e| e.to_string());
     let first = page("", ALERT_PAGE_MAX, remaining())?;
@@ -1642,7 +1710,7 @@ fn collect_alerts_worst_first(
     let mut worst: Vec<Value> = Vec::new();
     let mut partial_tiers: Vec<String> = Vec::new();
     let mut next = 0;
-    while next < tiers.len() && worst.len() <= ALERT_DISPLAY_LIMIT {
+    while next < tiers.len() && worst.len() <= display_limit {
         let budget = remaining();
         if budget.is_zero() {
             partial_tiers.extend(tiers[next..].iter().map(|tier| (*tier).to_string()));
@@ -1655,7 +1723,7 @@ fn collect_alerts_worst_first(
                 .iter()
                 .map(|tier| {
                     let query = format!("&severity={tier}");
-                    scope.spawn(move || page(&query, ALERT_DISPLAY_LIMIT + 1, budget))
+                    scope.spawn(move || page(&query, tier_page_size, budget))
                 })
                 .collect();
             handles
@@ -2054,6 +2122,14 @@ pub fn load_code_scanning_alerts(repo_path: &str) -> CodeScanningReport {
 fn list_code_scanning_alerts(
     remote: &GitHubRepoRef,
 ) -> Result<AlertList<CodeScanningAlertInfo>, CommandError> {
+    list_code_scanning_alerts_with_limit(remote, None)
+}
+
+fn list_code_scanning_alerts_with_limit(
+    remote: &GitHubRepoRef,
+    limit: Option<usize>,
+) -> Result<AlertList<CodeScanningAlertInfo>, CommandError> {
+    let display_limit = clamp_display_limit(limit);
     // Official REST: GET /repos/{owner}/{repo}/code-scanning/alerts
     // Query params confirmed: state, per_page (max 100), ref, tool_name,
     // severity, page. We request open alerts, worst first when there are more
@@ -2070,8 +2146,9 @@ fn list_code_scanning_alerts(
         &[
             "critical", "high", "error", "medium", "warning", "low", "note",
         ],
+        display_limit,
     )?;
-    let (alerts, truncated) = parse_code_scanning_alerts(&fetched.text, ALERT_DISPLAY_LIMIT)?;
+    let (alerts, truncated) = parse_code_scanning_alerts(&fetched.text, display_limit)?;
     Ok(AlertList::new(alerts, truncated, fetched.partial_tiers))
 }
 
@@ -3166,7 +3243,63 @@ pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, Command
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
+/// True remote counts fetched in one lightweight GraphQL round trip alongside
+/// the section listings.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GitHubRemoteTotals {
+    pub prs_total: Option<u64>,
+    pub issues_total: Option<u64>,
+    pub releases_total: Option<u64>,
+}
+
+const GITHUB_REMOTE_TOTALS_QUERY: &str = r#"query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN) { totalCount }
+    issues(states: OPEN) { totalCount }
+    releases { totalCount }
+  }
+}"#;
+
+/// Parses the GraphQL count response into [`GitHubRemoteTotals`]. Missing or
+/// null fields stay `None` rather than failing the whole context.
+pub(crate) fn parse_github_remote_totals(stdout: &[u8]) -> Result<GitHubRemoteTotals, String> {
+    let root: Value = serde_json::from_slice(stdout)
+        .map_err(|error| format!("GitHub returned invalid GraphQL totals: {error}"))?;
+    let Some(repo) = root.get("data").and_then(|d| d.get("repository")) else {
+        return Ok(GitHubRemoteTotals::default());
+    };
+    if repo.is_null() {
+        return Ok(GitHubRemoteTotals::default());
+    }
+    let count = |field: &str| {
+        repo.get(field)
+            .and_then(|obj| obj.get("totalCount"))
+            .and_then(Value::as_u64)
+    };
+    Ok(GitHubRemoteTotals {
+        prs_total: count("pullRequests"),
+        issues_total: count("issues"),
+        releases_total: count("releases"),
+    })
+}
+
+fn fetch_github_remote_totals(remote: &GitHubRepoRef) -> GitHubRemoteTotals {
+    match capture_gh_graphql(remote, GITHUB_REMOTE_TOTALS_QUERY, Duration::from_secs(15)) {
+        Ok(out) if out.success => parse_github_remote_totals(&out.stdout).unwrap_or_default(),
+        _ => GitHubRemoteTotals::default(),
+    }
+}
+
 pub fn load_github_context(repo_path: &str) -> GitHubContext {
+    load_github_context_with_limit(repo_path, None)
+}
+
+/// Loads GitHub pull requests, issues, workflow runs, releases, and true remote
+/// totals with a bounded per-section display cap (`50..=500`, default 50;
+/// workflow runs `20..=200`, default 20).
+pub fn load_github_context_with_limit(repo_path: &str, limit: Option<usize>) -> GitHubContext {
+    let item_limit = clamp_display_limit(limit);
+    let run_limit = clamp_run_display_limit(limit);
     let gh = probe_gh_cli();
     let cli_present = gh_cli_reported_present(&gh);
     let remote = match discover_github_remote(repo_path) {
@@ -3181,15 +3314,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total: None,
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
@@ -3205,15 +3342,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total: None,
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
@@ -3231,15 +3372,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total: None,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
+            issues_total: None,
             runs_error: None,
             issues_error: None,
             workflow_runs: Vec::new(),
             runs_truncated: false,
+            runs_total: None,
             releases: Vec::new(),
             releases_truncated: false,
+            releases_total: None,
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
@@ -3251,17 +3396,19 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
+        totals,
     ) = std::thread::scope(|s| {
-        let issues_handle = s.spawn(|| match list_issues(&remote) {
+        let issues_handle = s.spawn(|| match list_issues(&remote, item_limit) {
             Ok((issues, truncated)) => (issues, truncated, None),
             Err(error) => (Vec::new(), false, Some(error)),
         });
-        let releases_handle = s.spawn(|| match list_releases(&remote) {
+        let releases_handle = s.spawn(|| match list_releases(&remote, item_limit) {
             Ok((releases, truncated)) => (releases, truncated, None),
             Err(error) => (Vec::new(), false, Some(error)),
         });
-        let pr_handle = s.spawn(|| list_pull_requests(&remote));
-        let runs_handle = s.spawn(|| list_workflow_runs(&remote));
+        let pr_handle = s.spawn(|| list_pull_requests(&remote, item_limit));
+        let runs_handle = s.spawn(|| list_workflow_runs(&remote, run_limit));
+        let totals_handle = s.spawn(|| fetch_github_remote_totals(&remote));
 
         (
             issues_handle
@@ -3276,6 +3423,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             runs_handle
                 .join()
                 .unwrap_or_else(|_| Err("thread panic".into())),
+            totals_handle.join().unwrap_or_default(),
         )
     });
 
@@ -3285,6 +3433,7 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         (releases, releases_truncated, releases_error),
         pr_outcome,
         run_outcome,
+        totals,
     )
 }
 
@@ -3298,6 +3447,7 @@ fn assemble_github_context(
     (releases, releases_truncated, releases_error): (Vec<ReleaseInfo>, bool, Option<CommandError>),
     pr_outcome: ListingOutcome<PullRequestInfo>,
     run_outcome: ListingOutcome<WorkflowRunInfo>,
+    totals: GitHubRemoteTotals,
 ) -> GitHubContext {
     let html_url = remote.html_url();
     // Degrade each section independently: a fetch/parse failure keeps the
@@ -3362,6 +3512,29 @@ fn assemble_github_context(
         (true, None)
     };
 
+    let prs_total = if pr_error.is_none() {
+        totals.prs_total
+    } else {
+        None
+    };
+    let issues_total = if issues_error.is_none() {
+        totals.issues_total
+    } else {
+        None
+    };
+    let releases_total = if releases_error.is_none() {
+        totals.releases_total
+    } else {
+        None
+    };
+
+    let prs_truncated =
+        prs_truncated || prs_total.is_some_and(|total| total as usize > pull_requests.len());
+    let issues_truncated =
+        issues_truncated || issues_total.is_some_and(|total| total as usize > issues.len());
+    let releases_truncated =
+        releases_truncated || releases_total.is_some_and(|total| total as usize > releases.len());
+
     GitHubContext {
         available,
         cli_present: true,
@@ -3371,15 +3544,19 @@ fn assemble_github_context(
         html_url,
         pull_requests,
         prs_truncated,
+        prs_total,
         prs_error: pr_error.map(CommandError::into_message),
         issues,
         issues_truncated,
+        issues_total,
         issues_error: issues_error.map(CommandError::into_message),
         workflow_runs,
         runs_error: runs_error.map(CommandError::into_message),
         runs_truncated,
+        runs_total: None,
         releases,
         releases_truncated,
+        releases_total,
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
@@ -3505,7 +3682,72 @@ mod tests {
             (Vec::new(), false, None),
             pr_outcome,
             Ok((Vec::new(), false)),
+            GitHubRemoteTotals::default(),
         )
+    }
+
+    #[test]
+    fn display_limit_clamping_respects_defaults_and_bounds() {
+        assert_eq!(clamp_display_limit(None), 50);
+        assert_eq!(clamp_display_limit(Some(0)), 50);
+        assert_eq!(clamp_display_limit(Some(10)), 50);
+        assert_eq!(clamp_display_limit(Some(50)), 50);
+        assert_eq!(clamp_display_limit(Some(100)), 100);
+        assert_eq!(clamp_display_limit(Some(250)), 250);
+        assert_eq!(clamp_display_limit(Some(500)), 500);
+        assert_eq!(clamp_display_limit(Some(5000)), 500);
+
+        assert_eq!(clamp_run_display_limit(None), 20);
+        assert_eq!(clamp_run_display_limit(Some(0)), 20);
+        assert_eq!(clamp_run_display_limit(Some(50)), 50);
+        assert_eq!(clamp_run_display_limit(Some(200)), 200);
+        assert_eq!(clamp_run_display_limit(Some(500)), 200);
+    }
+
+    #[test]
+    fn parses_github_graphql_remote_totals() {
+        let payload = br#"{
+            "data": {
+                "repository": {
+                    "pullRequests": { "totalCount": 140 },
+                    "issues": { "totalCount": 1200 },
+                    "releases": { "totalCount": 64 }
+                }
+            }
+        }"#;
+        let totals = parse_github_remote_totals(payload).expect("parses totals");
+        assert_eq!(totals.prs_total, Some(140));
+        assert_eq!(totals.issues_total, Some(1200));
+        assert_eq!(totals.releases_total, Some(64));
+
+        let missing_repo = br#"{"data": {"repository": null}}"#;
+        assert_eq!(
+            parse_github_remote_totals(missing_repo).expect("null repo defaults"),
+            GitHubRemoteTotals::default()
+        );
+        assert!(parse_github_remote_totals(b"not-json").is_err());
+    }
+
+    #[test]
+    fn assemble_github_context_propagates_totals_and_marks_truncation_when_total_exceeds_loaded() {
+        let ctx = assemble_github_context(
+            assembly_remote(),
+            (Vec::new(), false, None),
+            (Vec::new(), false, None),
+            Ok((Vec::new(), false)),
+            Ok((Vec::new(), false)),
+            GitHubRemoteTotals {
+                prs_total: Some(140),
+                issues_total: Some(1200),
+                releases_total: Some(0),
+            },
+        );
+        assert_eq!(ctx.prs_total, Some(140));
+        assert!(ctx.prs_truncated);
+        assert_eq!(ctx.issues_total, Some(1200));
+        assert!(ctx.issues_truncated);
+        assert_eq!(ctx.releases_total, Some(0));
+        assert!(!ctx.releases_truncated);
     }
 
     /// Regression: a failed `gh pr list` became an empty, untruncated list

@@ -152,3 +152,22 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("GitHubPanel configurable display caps and true totals", () => {
+  it("defaults to 50 items, resets on repo switch, and reloads with limit when expanded", () => {
+    expect(source).toContain("let displayCap = $state<DisplayCap>(DEFAULT_DISPLAY_CAP);");
+    expect(source).toContain("displayCap = DEFAULT_DISPLAY_CAP;");
+    expect(source).toContain("function setDisplayCap(nextCap: DisplayCap)");
+    expect(source).toContain("readGitHubContext<GitHubContext>(repo, { force, limit: displayCap })");
+  });
+
+  it("renders true total badges, cap selector options, and search scope counters", () => {
+    expect(source).toContain('data-testid="prs-total-badge"');
+    expect(source).toContain('data-testid="issues-total-badge"');
+    expect(source).toContain('data-testid="runs-total-badge"');
+    expect(source).toContain('data-testid="releases-total-badge"');
+    expect(source).toContain("DISPLAY_CAP_OPTIONS");
+    expect(source).toContain("formatShowingBanner(loaded, total, kind)");
+    expect(source).toContain("formatFilterScope(");
+  });
+});
