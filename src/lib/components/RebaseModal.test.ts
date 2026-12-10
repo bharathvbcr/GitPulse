@@ -52,3 +52,12 @@ describe("RebaseModal scroll edge", () => {
     expect(source).toMatch(/overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/);
   });
 });
+
+describe("RebaseModal native rebase capabilities", () => {
+  it("offers Edit as a per-commit action and loads onto..HEAD dynamically", () => {
+    expect(source).toContain('<option value="Edit">edit</option>');
+    expect(source).toContain("repoStore.rebasePlanCommits");
+    expect(source).toContain("rangeHasMerges");
+    expect(source).toContain("rangeTruncated");
+  });
+});

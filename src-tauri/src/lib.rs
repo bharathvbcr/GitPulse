@@ -1084,6 +1084,7 @@ pub fn run() {
             cmd_get_folder_file_blob,
             cmd_rebase_interactive,
             cmd_cancel_rebase,
+            cmd_rebase_plan_commits,
             cmd_get_stack_hierarchy,
             cmd_list_tags,
             cmd_get_reflog,

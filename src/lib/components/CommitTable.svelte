@@ -75,6 +75,11 @@
    */
   const COMMIT_OVERSCAN = 8;
   import { LAYERS } from "../ui/layers";
+  import {
+    buildQuickRebaseRequest,
+    computeHeadLineage,
+    type QuickRebaseAction,
+  } from "../rebase/planner";
   import { GitCommitHorizontal, Loader } from "@lucide/svelte";
   import CommitRow from "./CommitRow.svelte";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
@@ -346,6 +351,17 @@
   }
 
   let refsByCommit = $derived(buildRefsByCommit($graphRefsStore, $repoTagsStore));
+  // The quick rebase actions plan against HEAD's first-parent lineage in the
+  // unfiltered commit list, not the filtered rows on screen.
+  let headCommitId = $derived($graphStore.headId);
+  let commitsById = $derived(new Map($graphStore.commits.map((c) => [c.id, c])));
+  let headLineage = $derived(computeHeadLineage($graphStore.commits, headCommitId));
+
+  function launchRebaseForCommit(row: VisualCommitRow, action: QuickRebaseAction) {
+    const request = buildQuickRebaseRequest(row, action, commitsById, headCommitId);
+    if (!request) return;
+    window.dispatchEvent(new CustomEvent("gitpulse:rebase", { detail: request }));
+  }
 
   let totalCommits = $derived(filteredRows.length);
   let paneState = $derived(
@@ -1045,6 +1061,8 @@
         style="transform: translate3d(0, {startIndex * rowHeight}px, 0); width: 100%;"
       >
         {#each visibleRows as row (row.id)}
+          {@const onHeadLineage = headLineage.has(row.id)}
+          {@const parentRow = row.parent_ids[0] ? commitsById.get(row.parent_ids[0]) : undefined}
           <CommitRow
             {row}
             density={$densityStore}
@@ -1057,6 +1075,10 @@
             onBlurRow={handleRowBlur}
             onSelect={() => repoStore.selectHistoryCommit(row.id)}
             suspect={suspectByCommit.get(row.id) ?? null}
+            canRebaseFromHere={onHeadLineage && headCommitId !== null && row.id !== headCommitId}
+            canRewriteCommit={onHeadLineage && row.parent_ids.length > 0}
+            canFoldIntoParent={onHeadLineage && Boolean(parentRow && parentRow.parent_ids.length > 0)}
+            onRebaseAction={(action) => launchRebaseForCommit(row, action)}
           />
         {/each}
       </div>

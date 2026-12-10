@@ -342,8 +342,18 @@
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
 
+  let rebaseRequest = $state<import("./lib/rebase/planner").RebaseLaunchRequest | null>(null);
   function openCloneDialog() { isCloneModalOpen = true; }
-  function openRebaseDialog() { isRebaseModalOpen = true; }
+  function openRebaseDialog(eventOrRequest?: Event | import("./lib/rebase/planner").RebaseLaunchRequest) {
+    if (eventOrRequest instanceof CustomEvent) {
+      rebaseRequest = (eventOrRequest.detail as import("./lib/rebase/planner").RebaseLaunchRequest | null) ?? null;
+    } else if (eventOrRequest && !(eventOrRequest instanceof Event)) {
+      rebaseRequest = eventOrRequest;
+    } else {
+      rebaseRequest = null;
+    }
+    isRebaseModalOpen = true;
+  }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
   function openPatchDrawerEvent(event: Event) {
     const detail = (event as CustomEvent<{ tab?: "export" | "apply"; commitId?: string | null }>).detail;
@@ -2379,9 +2389,9 @@
       <LazyMount
         load={loadRebaseModal}
         name="The rebase planner"
-        props={{ isOpen: isRebaseModalOpen, onClose: () => (isRebaseModalOpen = false) }}
+        props={{ isOpen: isRebaseModalOpen, initialRequest: rebaseRequest, onClose: () => { isRebaseModalOpen = false; rebaseRequest = null; } }}
         onError={() => { rebaseMounted = false; isRebaseModalOpen = false; }}
-        onRetry={openRebaseDialog}
+        onRetry={() => openRebaseDialog(rebaseRequest ?? undefined)}
       />
     {/if}
     {#if cloneMounted}

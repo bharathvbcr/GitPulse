@@ -176,6 +176,10 @@ pub struct RepoOperation {
     pub conflicted_total: usize,
     /// Actions git will accept for this operation right now.
     pub available: Vec<OperationAction>,
+    /// True when an interactive rebase stopped on an `edit` step with no
+    /// conflicts (`.git/rebase-merge/amend` is present and no unmerged files).
+    #[serde(default)]
+    pub paused_for_edit: bool,
     /// Probes that failed while assembling this report. A degraded field is
     /// never allowed to read as an honest empty one.
     #[serde(default)]
@@ -254,9 +258,19 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
     let (current_step, total_steps) =
         progress(kind, &paths, marker, bisect.as_ref(), &mut warnings);
     let head_ref = head_ref_for(repo, kind, &paths, bisect.as_ref(), &mut warnings);
-    let incoming_ref = incoming_ref_for(repo, kind, &paths, bisect.as_ref(), &mut warnings);
     let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
-    let available = available_actions(kind, conflicted_total);
+    let paused_for_edit = kind == OperationKind::Rebase
+        && conflicted_total == 0
+        && paths[IDX_REBASE_MERGE].join("amend").exists();
+    let incoming_ref = incoming_ref_for(
+        repo,
+        kind,
+        &paths,
+        bisect.as_ref(),
+        paused_for_edit,
+        &mut warnings,
+    );
+    let available = available_actions(kind, conflicted_total, paused_for_edit);
 
     Ok(Some(RepoOperation {
         kind,
@@ -267,6 +281,7 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         conflicted_paths,
         conflicted_total,
         available,
+        paused_for_edit,
         warnings,
         bisect,
     }))
@@ -907,6 +922,7 @@ fn incoming_ref_for(
     kind: OperationKind,
     paths: &[PathBuf],
     bisect: Option<&BisectState>,
+    paused_for_edit: bool,
     warnings: &mut Vec<String>,
 ) -> Option<String> {
     match kind {
@@ -927,9 +943,22 @@ fn incoming_ref_for(
             read_control(&paths[IDX_MERGE_HEAD], warnings)
                 .and_then(|raw| describe_oid(repo, raw.trim()))
         }
-        // A rebase's "incoming" is the base it is replaying onto.
-        OperationKind::Rebase => read_control(&paths[IDX_REBASE_MERGE].join("onto"), warnings)
-            .and_then(|raw| describe_oid(repo, raw.trim())),
+        // A rebase's "incoming" is the commit paused for editing when stopped
+        // on an `edit` step, or the base it is replaying onto otherwise.
+        OperationKind::Rebase => {
+            if paused_for_edit {
+                read_control(&paths[IDX_REBASE_MERGE].join("stopped-sha"), warnings)
+                    .or_else(|| read_control(&paths[IDX_REBASE_MERGE].join("amend"), warnings))
+                    .and_then(|raw| describe_oid(repo, raw.trim()))
+                    .or_else(|| {
+                        read_control(&paths[IDX_REBASE_MERGE].join("onto"), warnings)
+                            .and_then(|raw| describe_oid(repo, raw.trim()))
+                    })
+            } else {
+                read_control(&paths[IDX_REBASE_MERGE].join("onto"), warnings)
+                    .and_then(|raw| describe_oid(repo, raw.trim()))
+            }
+        }
         OperationKind::RebaseApply | OperationKind::ApplyMailbox => {
             read_control(&paths[IDX_REBASE_APPLY].join("onto"), warnings)
                 .and_then(|raw| describe_oid(repo, raw.trim()))
@@ -1008,7 +1037,11 @@ fn conflicted_files(repo: &Path, warnings: &mut Vec<String>) -> (Vec<String>, us
 }
 
 /// Which verbs git will accept for this kind right now.
-fn available_actions(kind: OperationKind, conflicted_total: usize) -> Vec<OperationAction> {
+fn available_actions(
+    kind: OperationKind,
+    conflicted_total: usize,
+    paused_for_edit: bool,
+) -> Vec<OperationAction> {
     match kind {
         // `git merge --continue` refuses while the index has conflicts, and
         // there is no such thing as skipping a merge's single step.
@@ -1018,6 +1051,9 @@ fn available_actions(kind: OperationKind, conflicted_total: usize) -> Vec<Operat
                 actions.push(OperationAction::Continue);
             }
             actions
+        }
+        OperationKind::Rebase if paused_for_edit && conflicted_total == 0 => {
+            vec![OperationAction::Abort, OperationAction::Continue]
         }
         OperationKind::Rebase
         | OperationKind::RebaseApply
@@ -1567,7 +1603,7 @@ mod tests {
             OperationKind::CherryPick,
             OperationKind::Revert,
         ] {
-            let blocked = available_actions(kind, 3);
+            let blocked = available_actions(kind, 3, false);
             assert!(
                 !blocked.contains(&OperationAction::Continue),
                 "{kind:?} offered continue with conflicts outstanding"
@@ -1576,7 +1612,7 @@ mod tests {
                 blocked.contains(&OperationAction::Abort),
                 "{kind:?} must always abort"
             );
-            let clear = available_actions(kind, 0);
+            let clear = available_actions(kind, 0, false);
             assert!(
                 clear.contains(&OperationAction::Continue),
                 "{kind:?} withheld continue on a clean index"
@@ -1585,9 +1621,18 @@ mod tests {
     }
 
     #[test]
+    fn rebase_paused_for_edit_offers_continue_and_abort() {
+        let actions = available_actions(OperationKind::Rebase, 0, true);
+        assert_eq!(
+            actions,
+            vec![OperationAction::Abort, OperationAction::Continue]
+        );
+    }
+
+    #[test]
     fn bisect_only_offers_abort_and_maps_to_reset() {
         assert_eq!(
-            available_actions(OperationKind::Bisect, 0),
+            available_actions(OperationKind::Bisect, 0, false),
             vec![OperationAction::Abort]
         );
         assert_eq!(
@@ -1599,7 +1644,7 @@ mod tests {
     #[test]
     fn merge_never_offers_skip() {
         for conflicts in [0, 5] {
-            assert!(!available_actions(OperationKind::Merge, conflicts)
+            assert!(!available_actions(OperationKind::Merge, conflicts, false)
                 .contains(&OperationAction::Skip));
         }
     }

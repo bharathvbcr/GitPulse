@@ -373,6 +373,7 @@
     "allow-cmd-rate-limit-resume-now",
     "allow-cmd-rate-limit-resumes-list",
     "allow-cmd-rebase-interactive",
+    "allow-cmd-rebase-plan-commits",
     "allow-cmd-record-pulse-snapshot",
     "allow-cmd-remote-change",
     "allow-cmd-remove-worktree",

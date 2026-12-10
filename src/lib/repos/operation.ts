@@ -67,6 +67,7 @@ export interface RepoOperation {
   conflicted_paths: string[];
   conflicted_total: number;
   available: OperationAction[];
+  paused_for_edit?: boolean;
   warnings?: string[];
   bisect?: BisectState;
 }
@@ -146,6 +147,9 @@ export function headline(op: RepoOperation): string {
     parts.push(`${branchPreposition(op.kind)} ${op.head_ref}`);
   }
   const suffix = parts.length > 0 ? ` — ${parts.join(", ")}` : "";
+  if (op.kind === "Rebase" && op.paused_for_edit && op.conflicted_total === 0) {
+    return `Rebase paused for editing${suffix}`;
+  }
   return `${kindTitle(op.kind)} in progress${suffix}`;
 }
 
@@ -182,6 +186,9 @@ export function nextStep(op: RepoOperation, options: NextStepOptions = {}): stri
       return `Resolve ${files} below and stage each file, then continue.`;
     }
     return `Resolve ${files} in ${describeDestination("work", "overview")}, stage the result, then continue.`;
+  }
+  if (op.kind === "Rebase" && op.paused_for_edit) {
+    return "Paused for editing — make changes or amend this commit, then continue the rebase.";
   }
   if (op.available.includes("continue")) {
     return "All conflicts are resolved — continue to finish the operation.";
