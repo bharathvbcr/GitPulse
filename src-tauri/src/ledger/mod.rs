@@ -95,7 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_events_reflog   ON events(worktree_path, object)
     WHERE action LIKE 'reflog.%';
 CREATE INDEX IF NOT EXISTS idx_events_task     ON events(task_id)    WHERE task_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_events_session  ON events(session_id) WHERE session_id IS NOT NULL;
--- The two indexes the filtered `gitpulse_ledger_events` read adds, for the
+-- The two indexes the filtered `waylode_ledger_events` read adds, for the
 -- `since_ts` and `action` filters (`task_id` and `session_id` use the two
 -- above). `object`, `worktree_path` and `after_ref` are deliberately not
 -- indexed: each index is an append-time cost on every event, and those filters

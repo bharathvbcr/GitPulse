@@ -241,7 +241,8 @@ describe("the agent guidance every task handoff carries", () => {
     // Shared by every permission mode, so the completion rule stays per lane:
     // an inspect launch is told not to change the task's status.
     expect(text).not.toMatch(/(?:waylode|gitpulse)_complete_task/);
-    expect(AGENT_COPY_COMPLETION).toMatch(/(?:waylode|gitpulse)_complete_task/);
+    expect(AGENT_COPY_COMPLETION).toContain("waylode_complete_task");
+    expect(AGENT_COPY_COMPLETION).not.toContain("gitpulse_complete_task");
   });
 
   it("names DevCouncil alongside Waylode and DevMap, without making its loop mandatory", () => {
