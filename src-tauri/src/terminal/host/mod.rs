@@ -10,8 +10,10 @@
 //! the previous protocol through [`compat_v4`], a frozen copy of its frames, so
 //! a protocol bump does not orphan the sessions that host still holds.
 
+pub mod attach;
 pub mod client;
 pub mod compat_v4;
+pub mod connect;
 pub mod legacy;
 pub mod proto;
 mod receipts;
