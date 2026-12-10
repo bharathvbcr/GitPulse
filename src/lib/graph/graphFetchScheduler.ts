@@ -64,14 +64,45 @@ export interface GraphFetchSchedulerOptions {
 
 /**
  * Canonical form of a filter query for the backend: tokens joined by one
- * space. Every query term runs in `cmd_get_commit_graph` — the backend owns
- * the filter language and rewrites history so a filtered graph stays
- * connected — so this is the ONE place that decides when two queries are
- * the same request. The scheduler key and the store's cache both use it,
- * and a stray space never re-walks history.
+ * space, preserving whitespace inside double-quoted segments (such as
+ * `path:"src/my file.ts"` or `pickaxe:"foo  bar"`). Every query term runs in
+ * `cmd_get_commit_graph` — the backend owns the filter language and rewrites
+ * history so a filtered graph stays connected — so this is the ONE place that
+ * decides when two queries are the same request. The scheduler key and the
+ * store's cache both use it, and a stray space never re-walks history.
  */
 export function normalizeGraphQuery(query: string): string {
-  return query.trim().split(/\s+/).filter(Boolean).join(" ");
+  const trimmed = query.trim();
+  if (!trimmed) return "";
+  let out = "";
+  let inQuotes = false;
+  let pendingSpace = false;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (inQuotes) {
+      out += ch;
+      if (ch === "\\" && i + 1 < trimmed.length) {
+        out += trimmed[i + 1];
+        i += 1;
+      } else if (ch === '"') {
+        inQuotes = false;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace && out.length > 0) {
+      out += " ";
+    }
+    pendingSpace = false;
+    out += ch;
+    if (ch === '"') {
+      inQuotes = true;
+    }
+  }
+  return out;
 }
 
 /**

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { describeSearchReport, groupByFile } from "./contentSearch";
+import { buildHistorySearchQuery, describeSearchReport, groupByFile } from "./contentSearch";
 import type { ContentMatch, ContentSearchReport } from "./types";
 
 const m = (path: string, line: number): ContentMatch => ({ path, line, column: 1, text: "x", text_clipped: false });
@@ -40,5 +40,15 @@ describe("describeSearchReport", () => {
 
   it("names the revision searched", () => {
     expect(describeSearchReport(report({ revision: "d".repeat(40) }))).toContain("at ddddddd");
+  });
+});
+
+describe("buildHistorySearchQuery", () => {
+  it("uses pickaxe: for fixed strings and diff: for regexes, quoting when needed", () => {
+    expect(buildHistorySearchQuery("parseConfig", false)).toBe("pickaxe:parseConfig");
+    expect(buildHistorySearchQuery("parse config", false)).toBe('pickaxe:"parse config"');
+    expect(buildHistorySearchQuery("fn\\s+parse", true)).toBe("diff:fn\\s+parse");
+    expect(buildHistorySearchQuery("fn parse.*", true)).toBe('diff:"fn parse.*"');
+    expect(buildHistorySearchQuery("   ", false)).toBe("");
   });
 });

@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { fileHistoryQuery, loadFileHistory, MAX_FILE_HISTORY, WHITESPACE_PATH_REASON } from "./fileHistory";
+import {
+  EMPTY_PATH_REASON,
+  fileHistoryQuery,
+  loadFileHistory,
+  MAX_FILE_HISTORY,
+  quoteFilterValue,
+} from "./fileHistory";
 
 const row = (i: number) => ({
   id: String(i).padStart(40, "0"),
@@ -16,19 +22,34 @@ function fakeInvoke(result: unknown, fail = false) {
 }
 
 describe("file history", () => {
-  it("asks the graph for the file's own history, path given literally", () => {
-    expect(fileHistoryQuery("src/routes/[id]/+page.svelte")).toBe("path:src/routes/[id]/+page.svelte");
+  it("asks the graph for the file's own rename-following history, path given literally", () => {
+    expect(fileHistoryQuery("src/routes/[id]/+page.svelte")).toBe(
+      "follow:true path:src/routes/[id]/+page.svelte",
+    );
   });
 
-  it("refuses a path the query grammar cannot express instead of searching messages", async () => {
-    expect(fileHistoryQuery("docs/my notes.md")).toBeNull();
+  it("quotes paths containing spaces or quotes instead of refusing them", async () => {
+    expect(fileHistoryQuery("docs/my notes.md")).toBe('follow:true path:"docs/my notes.md"');
+    expect(quoteFilterValue('src/"quoted" file.ts')).toBe('"src/\\"quoted\\" file.ts"');
     expect(fileHistoryQuery("")).toBeNull();
-    const invoke = fakeInvoke({ rows: [] });
-    expect(await loadFileHistory(invoke, "/r", "docs/my notes.md", 10)).toEqual({
-      status: "unsupported",
-      reason: WHITESPACE_PATH_REASON,
+
+    const invoke = fakeInvoke({ rows: [row(0)], has_more: false });
+    const loaded = await loadFileHistory(invoke, "/r", "docs/my notes.md", 10);
+    expect(loaded.status).toBe("loaded");
+    expect(invoke).toHaveBeenCalledWith("cmd_get_commit_graph", {
+      repoPath: "/r",
+      maxCommits: 10,
+      query: 'follow:true path:"docs/my notes.md"',
+      revision: "HEAD",
+      skip: 0,
     });
-    expect(invoke).not.toHaveBeenCalled();
+
+    const emptyInvoke = fakeInvoke({ rows: [] });
+    expect(await loadFileHistory(emptyInvoke, "/r", "", 10)).toEqual({
+      status: "unsupported",
+      reason: EMPTY_PATH_REASON,
+    });
+    expect(emptyInvoke).not.toHaveBeenCalled();
   });
 
   it("maps rows newest first and says when older commits were left out", async () => {
@@ -37,7 +58,7 @@ describe("file history", () => {
     expect(invoke).toHaveBeenCalledWith("cmd_get_commit_graph", {
       repoPath: "/r",
       maxCommits: 2,
-      query: "path:a.ts",
+      query: "follow:true path:a.ts",
       // From HEAD: with no revision the graph walks every branch and tag,
       // listing changes that were never part of this file's past.
       revision: "HEAD",
@@ -51,6 +72,10 @@ describe("file history", () => {
         { id: row(1).id, author: "author 1", date: row(1).timestamp * 1000, message: "change 1" },
       ],
     });
+  });
+
+  it("raises the history cap to 200 commits", () => {
+    expect(MAX_FILE_HISTORY).toBe(200);
   });
 
   it("caps an oversized answer and reports it as more", async () => {

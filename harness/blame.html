@@ -485,6 +485,29 @@
           }
           buttonNamed("Toggle narrow layout").click(); await tick();
 
+          // --- Blame options popover (-w, -M, -C, .git-blame-ignore-revs) ------
+          const beforeOptions = blameCalls.length;
+          document.querySelector("[data-blame-options-toggle]").click(); await tick();
+          check("Blame Options popover opens from the toolbar", () =>
+            !!document.querySelector("[data-blame-options-menu]"));
+          document.querySelector('[aria-label="Ignore whitespace (-w)"]').click();
+          await until(() => blameCalls.length > beforeOptions);
+          check("toggling Ignore whitespace reloads blame with -w option", () =>
+            blameCalls.at(-1)?.options?.ignore_whitespace === true &&
+            blameCalls.at(-1)?.options?.detect_moves === false);
+          const beforeMoves = blameCalls.length;
+          document.querySelector('[aria-label="Detect moves (-M)"]').click();
+          await until(() => blameCalls.length > beforeMoves);
+          check("toggling Detect moves reloads blame with -M option", () =>
+            blameCalls.at(-1)?.options?.ignore_whitespace === true &&
+            blameCalls.at(-1)?.options?.detect_moves === true);
+          const beforeIgnoreRevs = blameCalls.length;
+          document.querySelector('[aria-label="Use .git-blame-ignore-revs"]').click();
+          await until(() => blameCalls.length > beforeIgnoreRevs);
+          check("toggling ignore-revs reloads blame with .git-blame-ignore-revs", () =>
+            blameCalls.at(-1)?.options?.ignore_revs_file === ".git-blame-ignore-revs");
+          document.querySelector("[data-blame-options-toggle]").click(); await tick();
+
           // --- Blame's way into Suspects ---------------------------------------
           // The open file is the symptom: the button lands History › Graph on
           // its Suspects list and asks there, against the default window.

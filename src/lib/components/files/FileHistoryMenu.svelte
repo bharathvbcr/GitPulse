@@ -20,8 +20,9 @@
   import { popover, restoreFocusTo, popoverExit } from "../../ui/popover";
   import { LAYERS } from "../../ui/layers";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
-  import { loadFileHistory, type FileHistory } from "../../files/fileHistory";
+  import { fileHistoryQuery, loadFileHistory, type FileHistory } from "../../files/fileHistory";
   import { formatAge } from "../../storage/format";
+  import { filterStore } from "../../stores/filterStore";
   import { repoStore } from "../../stores/repoStore";
 
   let {
@@ -109,6 +110,16 @@
     void repoStore.selectCommitFileDiff(commitId, path);
   }
 
+  function openFullHistory() {
+    const query = fileHistoryQuery(path);
+    if (!query) return;
+    close(false);
+    filterStore.selectBranch(null);
+    filterStore.setSearch(query);
+    repoStore.setHistoryList("commits");
+    repoStore.setActiveTab("history", "graph");
+  }
+
   function handleListKeydown(event: KeyboardEvent) {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     const items = [...(listEl?.querySelectorAll<HTMLButtonElement>("button[data-file-history-commit]") ?? [])];
@@ -181,7 +192,17 @@
           </button>
         {/each}
         {#if history.hasMore}
-          <p class="note pt-1">The {history.commits.length} most recent changes. Older ones are in History.</p>
+          <div class="pt-1 mt-0.5 flex items-center justify-between gap-2 px-1.5">
+            <span class="text-micro text-textMuted">Showing newest {history.commits.length}.</span>
+            <button
+              type="button"
+              data-file-history-open-graph
+              class="text-micro text-accent hover:underline font-medium shrink-0"
+              onclick={openFullHistory}
+            >
+              Open full history in Graph
+            </button>
+          </div>
         {/if}
       {/if}
     </div>

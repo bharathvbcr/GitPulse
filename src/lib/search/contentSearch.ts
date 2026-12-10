@@ -1,5 +1,17 @@
 import type { ContentMatch, ContentSearchReport, SearchTruncation } from "./types";
 import { plural, shortHash } from "../format";
+import { quoteFilterValue } from "../files/fileHistory";
+
+/**
+ * Builds a Commit Graph filter query (`pickaxe:` for fixed-string searches,
+ * `diff:` for regex searches) from a ContentSearch pattern.
+ */
+export function buildHistorySearchQuery(pattern: string, isRegex: boolean): string {
+  const trimmed = pattern.trim();
+  if (!trimmed) return "";
+  const op = isRegex ? "diff" : "pickaxe";
+  return `${op}:${quoteFilterValue(trimmed)}`;
+}
 
 /** Matches grouped by file, in the order the search engine reported the files. */
 export function groupByFile(matches: readonly ContentMatch[]): { path: string; matches: ContentMatch[] }[] {

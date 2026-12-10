@@ -147,7 +147,7 @@ fn assemble(query: &str) -> CommitGraphPayload {
     assemble_commit_graph(
         history(),
         10,
-        &CommitFilter::parse(query),
+        &CommitFilter::parse(query).expect("valid test query"),
         main_ref(),
         Some("main"),
         Some("m0".to_string()),
@@ -167,7 +167,7 @@ fn a_filtered_graph_that_hit_the_parent_cap_says_so() {
     let payload = assemble_commit_graph(
         raw,
         10,
-        &CommitFilter::parse("author:Ada"),
+        &CommitFilter::parse("author:Ada").unwrap(),
         Vec::new(),
         None,
         None,
@@ -318,7 +318,7 @@ fn the_probe_row_is_cut_before_the_filter_runs() {
     let payload = assemble_commit_graph(
         history(),
         4,
-        &CommitFilter::parse("author:ada"),
+        &CommitFilter::parse("author:ada").unwrap(),
         main_ref(),
         Some("main"),
         None,
@@ -544,4 +544,24 @@ fn a_command_error_that_says_nothing_reaches_the_frontend_unclassified() {
             .expect_err("the body failed");
     assert_eq!(error.kind, crate::ipc_error::IpcErrorKind::Unclassified);
     assert_eq!(error.message, "Nothing to commit");
+}
+
+#[test]
+fn follow_and_lines_walks_render_a_linear_single_lane_commit_list() {
+    for query in ["follow:true path:src/app.ts", "path:src/app.ts lines:1-10"] {
+        let payload = assemble(query);
+        assert_eq!(ids(&payload), ["m0", "f1", "m1", "m2", "m3"]);
+        for (idx, row) in payload.rows.iter().enumerate() {
+            assert_eq!(
+                row.lane, 0,
+                "{query}: row {idx} ({}) should stay on column 0",
+                row.id
+            );
+            if idx + 1 < payload.rows.len() {
+                assert_eq!(row.parent_ids, [payload.rows[idx + 1].id.clone()]);
+            } else {
+                assert!(row.parent_ids.is_empty());
+            }
+        }
+    }
 }
