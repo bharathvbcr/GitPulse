@@ -7,10 +7,12 @@ import { describe, expect, it } from "vitest";
 import { GATES } from "./ci-local.mjs";
 import {
   INSTALL_HINT,
+  actionsWritePermissions,
   checkoutsPersistingCredentials,
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
   interpret,
+  parseWorkflowYaml,
   pipedDownloads,
   unpinnedActions,
   workflowFiles,
@@ -71,6 +73,65 @@ describe("check:workflows", () => {
 
     const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
     expect(workflowsMissingPermissions(dir)).toEqual([]);
+  });
+
+  it("refuses workflow-level and job-level actions: write or write-all while allowing actions: read, read-all, and {}", () => {
+    expect(
+      actionsWritePermissions("on: push\npermissions:\n  contents: read\n  actions: write\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toEqual(["workflow-level `actions: write`"]);
+
+    expect(
+      actionsWritePermissions("on: push\npermissions: write-all\njobs:\n  a:\n    runs-on: ubuntu-latest\n"),
+    ).toEqual(["workflow-level `permissions: write-all`"]);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions:\n  contents: read\njobs:\n  coverage:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: write\n",
+      ),
+    ).toEqual(['job "coverage" `actions: write`']);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions:\n  contents: read\njobs:\n  coverage:\n    runs-on: ubuntu-latest\n    permissions: write-all\n",
+      ),
+    ).toEqual(['job "coverage" `permissions: write-all`']);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions: { contents: read, actions: write }\njobs:\n  a:\n    runs-on: ubuntu-latest\n",
+      ),
+    ).toEqual(["workflow-level `actions: write`"]);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions: read-all\njobs:\n  analysis:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: read\n",
+      ),
+    ).toEqual([]);
+
+    expect(
+      actionsWritePermissions(
+        "on: push\npermissions: {}\njobs:\n  stale:\n    runs-on: ubuntu-latest\n    permissions:\n      issues: write\n    steps:\n      - run: echo 'actions: write'\n",
+      ),
+    ).toEqual([]);
+  });
+
+  it("runs coverage.yml with top-level contents: read only and no job-level permissions override", () => {
+    const coverage = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/coverage.yml", import.meta.url)),
+      "utf8",
+    );
+    expect(actionsWritePermissions(coverage)).toEqual([]);
+    const root = parseWorkflowYaml(coverage);
+    expect(root).toBeInstanceOf(Map);
+    const rootMap = root as Map<string, unknown>;
+    const topPermissions = rootMap.get("permissions") as Map<string, { kind: string; value: string }>;
+    expect(topPermissions).toBeInstanceOf(Map);
+    expect([...topPermissions.keys()]).toEqual(["contents"]);
+    expect(topPermissions.get("contents")?.value).toBe("read");
+    const jobs = rootMap.get("jobs") as Map<string, Map<string, unknown>>;
+    const coverageJob = jobs.get("coverage");
+    expect(coverageJob).toBeInstanceOf(Map);
+    expect(coverageJob?.has("permissions")).toBe(false);
   });
 
   it("refuses a third-party action that is not pinned to a commit", () => {
