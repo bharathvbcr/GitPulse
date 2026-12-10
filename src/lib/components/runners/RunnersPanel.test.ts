@@ -46,4 +46,13 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("surfaces approval status in the launch form and refreshes approvals on approval refusal", () => {
+    expect(source).toContain("runnerApprovalState");
+    expect(source).toContain('data-testid="runner-start-approval-status"');
+    expect(source).toContain("Approved hosts &amp; Mac sign-in");
+    expect(source).toContain("isApprovalRefusalError");
+    const startFn = source.slice(source.indexOf("async function handleStartSession"), source.indexOf("async function handleReconnect"));
+    expect(startFn).toContain("refreshApprovals()");
+  });
 });
