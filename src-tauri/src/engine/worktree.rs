@@ -5807,6 +5807,9 @@ pub(crate) fn merge_and_teardown_configured(
     // refresh that needs the lock cannot deadlock with the wait.
     let _no_refresh =
         crate::devmap::live::quiesce_for_removal(&plain_path_text(&worktree.to_string_lossy()))?;
+    // Release any native tab or scan watcher handles on the worktree outside
+    // `repo_mutation_lock` before `remove_worktree_split` renames or deletes it.
+    crate::watcher::quiesce_worktree_watch(&plain_path_text(&worktree.to_string_lossy()));
 
     // Steps 3-6 hold one lock: the checks that the worktree is clean and that
     // the branch is what will be merged, the merge, and the removal and branch
@@ -7790,6 +7793,9 @@ pub fn remove_worktree_with(
     // A seeded background index refresh may still be writing into the target;
     // hold its writer slot, bounded, before anything is renamed or deleted.
     let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_path_text(target_path))?;
+    // Release any native tab or scan watcher handles on the worktree outside
+    // `repo_mutation_lock` before renaming or deleting the directory.
+    crate::watcher::quiesce_worktree_watch(&plain_path_text(target_path));
     let sweep_problems = sweep_teardown_asides(&repo).notes();
     let aside = {
         let _repo_lock = repo_mutation_lock(&repo);
@@ -20066,5 +20072,113 @@ mod scan_once_adversarial_tests {
             git_text(src, &["status", "--porcelain"]).unwrap(),
             src_porcelain
         );
+    }
+
+    #[test]
+    fn remove_worktree_with_quiesces_registered_watcher_outside_repo_mutation_lock() {
+        let _lock = crate::watcher::lifecycle::test_support::registry_lock();
+        let (dir, wt) = super::tests::teardown_fixture(None);
+        let repo_canon = validate_repo(dir.path().to_str().unwrap()).unwrap();
+        let wt_canon = validate_repo(wt.path().to_str().unwrap()).unwrap();
+        let wt_key = wt_canon.to_string_lossy().into_owned();
+
+        let watcher_state = crate::watcher::WatcherState::default();
+        let _guard = crate::watcher::lifecycle::test_support::register_scoped(&watcher_state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = watcher_state.insert_mock_session(&wt_key, Some(rx));
+
+        let repo_for_worker = repo_canon.clone();
+        let wt_for_worker = wt_canon.clone();
+        let ack = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop.is_stopped() {
+                assert!(
+                    Instant::now() < deadline,
+                    "remove_worktree_with must quiesce target worktree watcher"
+                );
+                std::thread::yield_now();
+            }
+            // Directory must still exist when quiesce runs (before rename/delete).
+            assert!(
+                wt_for_worker.exists(),
+                "watcher must be quiesced before worktree directory is moved or deleted"
+            );
+            // `repo_mutation_lock` must NOT be held while waiting for shutdown receipt.
+            let lock = repo_mutation_lock(&repo_for_worker);
+            assert!(
+                lock.try_lock().is_ok(),
+                "repo_mutation_lock must not be held during watcher quiesce"
+            );
+            tx.send(Ok(())).unwrap();
+        });
+
+        let removed = remove_worktree_with(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            true,
+            &mut delete_dir_tree,
+        )
+        .expect("remove_worktree_with succeeds");
+        ack.join().unwrap();
+        assert!(removed.cleanup_error.is_none());
+        assert_eq!(watcher_state.watch_count().unwrap(), 0);
+        assert!(!wt.path().exists());
+    }
+
+    #[test]
+    fn merge_and_teardown_quiesces_registered_watcher_outside_repo_mutation_lock() {
+        let _lock = crate::watcher::lifecycle::test_support::registry_lock();
+        let (dir, wt) = super::tests::teardown_fixture(None);
+        let repo_canon = validate_repo(dir.path().to_str().unwrap()).unwrap();
+        let wt_canon = validate_repo(wt.path().to_str().unwrap()).unwrap();
+        let wt_key = wt_canon.to_string_lossy().into_owned();
+
+        // Add a commit on the feature worktree so merge_and_teardown merges and removes it.
+        std::fs::write(wt.path().join("feature.txt"), "hello\n").unwrap();
+        git_in(wt.path(), &["add", "feature.txt"]);
+        git_in(wt.path(), &["commit", "-q", "-m", "feature commit"]);
+
+        let watcher_state = crate::watcher::WatcherState::default();
+        let _guard = crate::watcher::lifecycle::test_support::register_scoped(&watcher_state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = watcher_state.insert_mock_session(&wt_key, Some(rx));
+
+        let repo_for_worker = repo_canon.clone();
+        let wt_for_worker = wt_canon.clone();
+        let ack = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop.is_stopped() {
+                assert!(
+                    Instant::now() < deadline,
+                    "merge_and_teardown must quiesce target worktree watcher"
+                );
+                std::thread::yield_now();
+            }
+            assert!(
+                wt_for_worker.exists(),
+                "watcher must be quiesced before remove_worktree_split"
+            );
+            let lock = repo_mutation_lock(&repo_for_worker);
+            assert!(
+                lock.try_lock().is_ok(),
+                "repo_mutation_lock must not be held during watcher quiesce"
+            );
+            tx.send(Ok(())).unwrap();
+        });
+
+        let result = merge_and_teardown_worktree(
+            dir.path().to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut |_| Ok(()),
+        )
+        .expect("merge_and_teardown succeeds");
+        ack.join().unwrap();
+        assert!(result.merged);
+        assert!(result.worktree_removed);
+        assert_eq!(watcher_state.watch_count().unwrap(), 0);
+        assert!(!wt.path().exists());
     }
 }

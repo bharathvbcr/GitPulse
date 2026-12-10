@@ -5,6 +5,7 @@ mod ancestors;
 pub mod bench_seam;
 pub mod debouncer;
 pub(crate) mod filter;
+pub(crate) mod lifecycle;
 #[cfg(test)]
 mod registration_timing;
 pub(crate) mod scan_watch;
@@ -17,6 +18,7 @@ mod turn_ref_tests;
 pub(crate) mod vouch;
 
 pub use debouncer::{RepoFileWatcher, WatchDegradation, WatchDegradationKind};
+pub(crate) use lifecycle::quiesce_worktree_watch;
 pub use scope::WatchScope;
 
 use crate::engine::git_cli::{
@@ -110,6 +112,10 @@ pub struct WatchSession {
     /// can re-register this live watch. `None` only for a slot reserved
     /// without a backend.
     registration: Option<Arc<debouncer::Registration>>,
+    /// Monotonic watcher lifecycle epoch at which this session was created or
+    /// re-asserted. Hibernation retirement only drains sessions with
+    /// `epoch <= max_epoch` so a rapid wake never loses post-wake watches.
+    epoch: u64,
 }
 
 impl Drop for WatchSession {
@@ -340,6 +346,42 @@ impl WatcherState {
         }
         Ok(())
     }
+
+    /// Drains only sessions whose lifecycle `epoch <= max_epoch`, leaving
+    /// newer post-wake sessions untouched, and releases the sessions mutex
+    /// before returning.
+    pub(crate) fn drain_sessions_up_to_epoch(
+        &self,
+        max_epoch: u64,
+    ) -> Result<Vec<WatchSession>, String> {
+        let mut guard = self.lock_sessions()?;
+        let eligible: Vec<String> = guard
+            .iter()
+            .filter(|(_, session)| session.epoch <= max_epoch)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut drained = Vec::with_capacity(eligible.len());
+        for key in eligible {
+            if let Some(session) = guard.remove(&key) {
+                drained.push(session);
+            }
+        }
+        Ok(drained)
+    }
+
+    /// Inserts a mock watch session (with optional shutdown receipt channel)
+    /// for cross-module lifecycle tests without starting an OS watcher backend.
+    #[cfg(test)]
+    pub(crate) fn insert_mock_session(
+        &self,
+        key: &str,
+        retired: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
+    ) -> Arc<StopSignal> {
+        let mut guard = self.lock_sessions().expect("lock sessions");
+        insert_watch_session(&mut guard, key, &[], retired)
+            .expect("insert mock session")
+            .expect("mock session slot was not occupied")
+    }
 }
 
 fn insert_watch_session(
@@ -369,6 +411,7 @@ fn insert_watch_session(
             aliases,
             filter: None,
             registration: None,
+            epoch: lifecycle::current_epoch(),
         },
     );
     Ok(Some(stop))
@@ -1717,9 +1760,15 @@ where
     };
 
     let existing = {
-        let guard = state.lock_sessions()?;
-        match guard.get(&key) {
-            Some(session) => Some(session.registration.clone()),
+        let mut guard = state.lock_sessions()?;
+        match guard.get_mut(&key) {
+            Some(session) => {
+                // Refresh the lifecycle epoch so a rapid wake that re-asserts
+                // an existing watch protects it from an in-flight hibernation
+                // retirement pass.
+                session.epoch = lifecycle::current_epoch();
+                Some(session.registration.clone())
+            }
             None => {
                 if guard.len() >= MAX_WATCHES {
                     return Err(format!("Too many watched repositories (max {MAX_WATCHES})").into());
@@ -1897,8 +1946,14 @@ fn lexical_normalizations(repo_path: &str) -> Vec<String> {
     out
 }
 
-pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
-    let keys = watch_lookup_keys(&repo_path);
+/// Removes every session in `state` that matches `repo_path` (either by
+/// canonical/validated lookup keys or by lexical/alias fallback after
+/// deletion) and releases the sessions mutex before returning them.
+pub(crate) fn take_matching_sessions(
+    state: &WatcherState,
+    repo_path: &str,
+) -> Result<Vec<WatchSession>, String> {
+    let keys = watch_lookup_keys(repo_path);
     let mut guard = state.lock_sessions()?;
     let mut retired = Vec::new();
     // Pass 1: exact matches against map keys. Covers the healthy case where
@@ -1912,7 +1967,7 @@ pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
     // canonicalize()/validate_repo() lookups above failed; fall back to
     // lexical variants matched against both the map keys and every spelling
     // recorded when each session was created.
-    let lexical = lexical_normalizations(&repo_path);
+    let lexical = lexical_normalizations(repo_path);
     let stale: Vec<String> = guard
         .iter()
         .filter(|(key, session)| {
@@ -1927,7 +1982,11 @@ pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
             retired.push(session);
         }
     }
-    drop(guard);
+    Ok(retired)
+}
+
+pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
+    let retired = take_matching_sessions(state, &repo_path)?;
     retire_sessions(retired)
 }
 
@@ -1990,8 +2049,17 @@ pub fn unwatch_all(state: &WatcherState) -> Result<(), String> {
 /// Signal every session first, then share one deadline across all receipts.
 /// Reaping and callbacks may use the sessions mutex, so callers release it
 /// before entering this function. A timeout is a failed shutdown, never success.
-fn retire_sessions(mut sessions: Vec<WatchSession>) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(3);
+fn retire_sessions(sessions: Vec<WatchSession>) -> Result<(), String> {
+    retire_sessions_within(sessions, lifecycle::WATCHER_RETIRE_DEADLINE)
+}
+
+/// Like [`retire_sessions`], with an explicit shared `budget` across all
+/// drained sessions.
+pub(crate) fn retire_sessions_within(
+    mut sessions: Vec<WatchSession>,
+    budget: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
     for session in &sessions {
         session.stop.stop();
     }
@@ -2132,7 +2200,7 @@ mod tests {
             Ok(insert_watch_session(&mut guard, key, &[], None)?.is_some())
         }
 
-        fn watch_count(&self) -> Result<usize, String> {
+        pub(crate) fn watch_count(&self) -> Result<usize, String> {
             Ok(self.lock_sessions()?.len())
         }
 

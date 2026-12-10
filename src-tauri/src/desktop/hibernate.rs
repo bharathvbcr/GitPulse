@@ -434,6 +434,10 @@ impl HibernationState {
         self.closing_to_quit.store(false, Ordering::Release);
         self.set_main_ready(false);
         self.set_lifecycle(MainWindowLifecycle::Waking);
+        // Advance the watcher lifecycle epoch before the rebuilt WebView
+        // mounts so any tab watches registered during boot receive a strictly
+        // newer epoch than an in-flight hibernation trim.
+        crate::watcher::lifecycle::advance_epoch();
     }
 
     /// Records that a reveal arrived after `Hibernated` was marked while the
@@ -930,10 +934,13 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
     crate::sysload::set_main_window_visible(false);
     crate::sysload::set_main_window_focused(false);
     crate::sysload::sampler::set_app_hibernated(true);
+    // O(1) on the main thread: pause scan_watch admission and capture the
+    // cutoff epoch; native watcher shutdown runs off-thread inside idle-trim.
+    let retire_epoch = crate::watcher::lifecycle::begin_hibernation();
 
     let trim_app = app.clone();
     if let Err(error) = crate::supervisor::spawn_once("idle-trim", "idle memory trim", move || {
-        let report = crate::idle_trim::run_idle_trim(&trim_app);
+        let report = crate::idle_trim::run_idle_trim_for_epoch(&trim_app, retire_epoch);
         if let Some(state) = trim_app.try_state::<super::DesktopState>() {
             state.hibernation.record_trim_report(report);
         }
@@ -1034,6 +1041,7 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
         .map(|desktop| desktop.hibernation.finish_wake(!tray_hidden))
         .unwrap_or_default();
     crate::sysload::sampler::set_app_hibernated(false);
+    crate::watcher::lifecycle::resume_from_hibernation();
     crate::workbench::external_changes::note_main_window_on_screen(on_screen);
     crate::sysload::set_main_window_visible(on_screen);
 
@@ -1519,5 +1527,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_boot_tray_hint_from(&v1), Some((true, true)));
+    }
+
+    #[test]
+    fn complete_hibernated_transition_retires_watchers_off_main_thread_and_records_count() {
+        let _lock = crate::watcher::lifecycle::test_support::registry_lock();
+        let tab_pool = crate::watcher::WatcherState::default();
+        let _guard = crate::watcher::lifecycle::test_support::register_scoped(&tab_pool);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = tab_pool.insert_mock_session("/hibernate/repo", Some(rx));
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(MainWindowLifecycle::Hibernating);
+
+        // Must return immediately without waiting on `rx` (off-main-thread rule).
+        let started = Instant::now();
+        complete_hibernated_transition(app.handle());
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "complete_hibernated_transition blocked the calling thread"
+        );
+
+        // Wait until the off-thread idle-trim worker signals the watcher, then
+        // acknowledge native shutdown.
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !stop.is_stopped() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "idle-trim worker never signalled pre-hibernation watcher"
+            );
+            std::thread::yield_now();
+        }
+        tx.send(Ok(())).unwrap();
+
+        // Wait for the trim report to be recorded with watchers_retired == 1.
+        let report_deadline = Instant::now() + Duration::from_secs(2);
+        let report = loop {
+            if let Some(r) = desktop.hibernation.status().last_trim_report {
+                break r;
+            }
+            assert!(
+                Instant::now() < report_deadline,
+                "idle-trim report was never recorded"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(report.watchers_retired, 1);
+        assert_eq!(tab_pool.watch_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn rapid_wake_preserves_post_wake_watches_from_in_flight_hibernate_trim() {
+        let _lock = crate::watcher::lifecycle::test_support::registry_lock();
+        let tab_pool = crate::watcher::WatcherState::default();
+        let _guard = crate::watcher::lifecycle::test_support::register_scoped(&tab_pool);
+
+        let (pre_tx, pre_rx) = std::sync::mpsc::channel();
+        let pre_stop = tab_pool.insert_mock_session("/hibernate/old", Some(pre_rx));
+        pre_tx.send(Ok(())).unwrap();
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+
+        // Simulate hibernation capturing cutoff epoch, followed immediately by
+        // a rapid wake (`main_ready`) registering a new watch BEFORE the
+        // background idle-trim worker executes.
+        let retire_epoch = crate::watcher::lifecycle::begin_hibernation();
+        let _ = main_ready(app.handle());
+
+        let (_post_tx, post_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let post_stop = tab_pool.insert_mock_session("/hibernate/post-wake", Some(post_rx));
+
+        let report = crate::idle_trim::run_idle_trim_for_epoch(app.handle(), retire_epoch);
+        assert_eq!(report.watchers_retired, 1);
+        assert!(
+            pre_stop.is_stopped(),
+            "pre-hibernation watch must be retired"
+        );
+        assert!(
+            !post_stop.is_stopped(),
+            "post-wake watch must survive an in-flight hibernation trim"
+        );
+        assert_eq!(tab_pool.watch_count().unwrap(), 1);
     }
 }

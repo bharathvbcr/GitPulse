@@ -53,6 +53,10 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     // leave a build frozen with nothing left to resume it.
     crate::desktop::awake::shutdown();
     crate::sysload::relief::shutdown();
+    // Retire all registered tab and scan watchers within a bounded 3-second
+    // budget before closing terminals and sweeping child processes.
+    let watcher_deadline = deadline.min(crate::watcher::lifecycle::WATCHER_RETIRE_DEADLINE);
+    let _ = crate::watcher::lifecycle::retire_all_watchers_within(watcher_deadline);
     close_terminals_within(terminals, deadline);
     // Restore any agent child processes placed into OS background throttle and
     // remove `<config>/steward/active.json` before stopping Manvi workers.
@@ -114,5 +118,74 @@ fn stop_terminals(terminals: &TerminalSessions, deadline: Duration) {
             }
         },
         Err(error) => log::warn!(target: "terminal", "terminal shutdown did not start: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::watcher::lifecycle::test_support::{register_scoped, registry_lock};
+    use crate::watcher::WatcherState;
+    use std::time::Instant;
+
+    #[test]
+    fn teardown_steps_retires_tab_and_scan_watchers_within_deadline() {
+        let _lock = registry_lock();
+        let tab_pool = WatcherState::default();
+        let scan_pool = WatcherState::default();
+        let _g1 = register_scoped(&tab_pool);
+        let _g2 = register_scoped(&scan_pool);
+
+        let (tx1, rx1) = mpsc::channel();
+        let (tx2, rx2) = mpsc::channel();
+        let stop1 = tab_pool.insert_mock_session("/exit/tab", Some(rx1));
+        let stop2 = scan_pool.insert_mock_session("/exit/scan", Some(rx2));
+
+        let ack = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !(stop1.is_stopped() && stop2.is_stopped()) {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            tx1.send(Ok(())).unwrap();
+            tx2.send(Ok(())).unwrap();
+        });
+
+        let terminals = TerminalSessions::default();
+        let mut swept = false;
+        steps(&terminals, Duration::from_secs(2), || {
+            swept = true;
+        });
+        ack.join().unwrap();
+
+        assert!(swept, "sweep callback must still run");
+        assert_eq!(tab_pool.watch_count().unwrap(), 0);
+        assert_eq!(scan_pool.watch_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn teardown_steps_bounds_wedged_watcher_backend_within_deadline() {
+        let _lock = registry_lock();
+        let tab_pool = WatcherState::default();
+        let _g1 = register_scoped(&tab_pool);
+
+        let (_wedged_tx, wedged_rx) = mpsc::channel::<Result<(), String>>();
+        let stop = tab_pool.insert_mock_session("/exit/wedged", Some(wedged_rx));
+
+        let terminals = TerminalSessions::default();
+        let started = Instant::now();
+        let mut swept = false;
+        steps(&terminals, Duration::from_millis(150), || {
+            swept = true;
+        });
+        let elapsed = started.elapsed();
+
+        assert!(swept, "sweep must still execute after watcher timeout");
+        assert!(stop.is_stopped(), "wedged watcher must still be signalled");
+        assert_eq!(tab_pool.watch_count().unwrap(), 0);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "teardown exceeded configured deadline: {elapsed:?}"
+        );
     }
 }
