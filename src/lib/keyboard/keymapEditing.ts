@@ -4,15 +4,25 @@ import {
   acceptedKeymapOverrides,
   canonicalChordKey,
   effectiveChordKeys,
+  findCanonicalAction,
   formatParsedChord,
   normalizeKeyName,
   overrideProblem,
   parseChord,
   reservedDefaultOwners,
   resolveKeymap,
+  scopedOverrideProblem,
   takenByOthers,
+  type KeyActionScope,
   type KeybindingActionId,
 } from "./keymap";
+import {
+  TERMINAL_PASSTHROUGH,
+  UNBIND_VALUE,
+  canonicalAction,
+  normalizeChord,
+  type UserKeysConfig,
+} from "../stores/keymapStore";
 
 /*
  * What Settings → Keyboard needs to rebind a key: capturing a chord from an
@@ -51,11 +61,70 @@ export function validateKeybinding(
   currentOverrides: Readonly<Record<string, string>>,
   os: HostOS,
 ): { ok: true } | { ok: false; reason: string } {
-  const spec = KEYBINDING_SPECS.find((entry) => entry.id === actionId);
+  const spec =
+    KEYBINDING_SPECS.find((entry) => entry.id === actionId || entry.canonicalId === actionId) ??
+    findCanonicalAction(actionId);
   if (!spec) return { ok: false, reason: "unknown action" };
   const { accepted } = acceptedKeymapOverrides(currentOverrides, os);
-  const taken = takenByOthers(effectiveChordKeys(accepted, os), actionId);
+  const taken = takenByOthers(effectiveChordKeys(accepted, os), spec.id);
   const reason = overrideProblem(spec, parseChord(chord, os), taken, reservedDefaultOwners());
+  return reason ? { ok: false, reason } : { ok: true };
+}
+
+/**
+ * Unified rebind validator used by both `KeybindingsSettings.svelte` and
+ * `ShortcutsModal.svelte`. Enforces `overrideProblem` safety rules and
+ * cross-action conflict detection directly against `keymapStore`'s `UserKeysConfig`.
+ */
+export function validateKeymapRebind(
+  actionId: string,
+  chord: string,
+  scope: KeyActionScope,
+  currentKeys: UserKeysConfig,
+  os: HostOS,
+): { ok: true } | { ok: false; reason: string } {
+  const canonical = canonicalAction(actionId);
+  const mac = os === "macos";
+  const norm = normalizeChord(chord, mac);
+  if (norm === "alt+ctrl+shift+escape") {
+    return { ok: false, reason: "reserved escape hatch" };
+  }
+
+  if (scope === "leader") {
+    const trimmed = chord.trim();
+    if (!trimmed) return { ok: false, reason: "not a key chord" };
+    if (trimmed.toLowerCase() === "escape" || trimmed.toLowerCase() === "esc") {
+      return { ok: false, reason: "Escape cannot be rebound" };
+    }
+    for (const [k, rawAct] of Object.entries(currentKeys.leader ?? {})) {
+      const act = canonicalAction(rawAct);
+      if (act === UNBIND_VALUE || act === canonical) continue;
+      if (k.toLowerCase() === trimmed.toLowerCase()) {
+        return { ok: false, reason: `already used by ${act}` };
+      }
+    }
+    return { ok: true };
+  }
+
+  const bucket = currentKeys[scope] ?? {};
+  const taken = new Map<string, string>();
+  for (const [existingChord, rawAct] of Object.entries(bucket)) {
+    const act = canonicalAction(rawAct);
+    if (act === UNBIND_VALUE || act === TERMINAL_PASSTHROUGH || act === canonical) continue;
+    const parsedExisting = parseChord(existingChord, os);
+    if (parsedExisting) {
+      taken.set(canonicalChordKey(parsedExisting), act);
+    }
+  }
+
+  const parsed = parseChord(chord, os);
+  if (scope === "global") {
+    const spec = findCanonicalAction(canonical) ?? { id: canonical, allowInInput: false };
+    const reason = overrideProblem(spec, parsed, taken, reservedDefaultOwners());
+    return reason ? { ok: false, reason } : { ok: true };
+  }
+
+  const reason = scopedOverrideProblem(parsed, taken);
   return reason ? { ok: false, reason } : { ok: true };
 }
 

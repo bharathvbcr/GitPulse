@@ -18,8 +18,33 @@ export type KeybindingActionId =
   | "view.insights"
   | "view.mavi";
 
+export type KeyActionScope = "global" | "diff" | "terminal" | "tasks" | "leader";
+
+export interface KeyActionDescriptor {
+  readonly id: string;
+  readonly label: string;
+  readonly scope: KeyActionScope;
+  readonly description: string;
+  /** Optional legacy alias used by `KEYBINDING_SPECS` and `waylode-profile/1` exports. */
+  readonly legacyId?: KeybindingActionId;
+  readonly category?: "Navigation" | "Workspace" | "Views" | "Appearance" | "Agents" | "Diff" | "Code";
+  /** macOS-first canonical chord string (e.g. `"⌘K"`, `"⌃`"`, `"⌥⌘1"`, `"F10"`). */
+  readonly defaultMac?: string;
+  /** Windows/Linux canonical chord string. */
+  readonly defaultOther?: string;
+  /** Portable config chord used in `DEFAULT_KEYS` (e.g. `"CmdOrCtrl+K"`, `"AltCmdOrCtrlShift+1"`). */
+  readonly defaultConfigChord?: string;
+  /** Whether the chord still fires when focus is inside an input/textarea. */
+  readonly allowInInput?: boolean;
+  /** Optional feature id (spec 005) that must not be off for this binding to run. */
+  readonly feature?: string;
+  /** Native menu item id, if mirrored into the desktop menu bar. */
+  readonly nativeMenuId?: string;
+}
+
 export interface KeybindingSpec {
   readonly id: KeybindingActionId;
+  readonly canonicalId?: string;
   readonly label: string;
   readonly category: "Navigation" | "Workspace" | "Views" | "Appearance";
   /** macOS-first canonical chord string (e.g. `"⌘K"`, `"⌃`"`, `"⌥⌘1"`, `"F10"`). */
@@ -34,24 +59,93 @@ export interface KeybindingSpec {
   readonly nativeMenuId?: string;
 }
 
-export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
-  { id: "palette.open", label: "Open Command Palette", category: "Navigation", defaultMac: "⌘K", defaultOther: "Ctrl+K", allowInInput: true },
-  { id: "shortcuts.open", label: "Keyboard Shortcuts", category: "Navigation", defaultMac: "⌘/", defaultOther: "Ctrl+/", allowInInput: true },
-  { id: "settings.open", label: "Open Settings", category: "Workspace", defaultMac: "⌘,", defaultOther: "Ctrl+,", allowInInput: true },
-  { id: "dock.toggle", label: "Toggle Terminal Dock", category: "Workspace", defaultMac: "⌃`", defaultOther: "Ctrl+`", allowInInput: true, feature: "hide:terminal" },
-  { id: "search.find", label: "Find in Page / Commit Search", category: "Navigation", defaultMac: "⌘F", defaultOther: "Ctrl+F", allowInInput: true },
-  { id: "zoom.in", label: "Zoom In", category: "Appearance", defaultMac: "⌘+", defaultOther: "Ctrl+=", allowInInput: true },
-  { id: "zoom.out", label: "Zoom Out", category: "Appearance", defaultMac: "⌘-", defaultOther: "Ctrl+-", allowInInput: true },
-  { id: "zoom.reset", label: "Actual Size (Reset Zoom)", category: "Appearance", defaultMac: "⌘0", defaultOther: "Ctrl+0", allowInInput: true },
-  { id: "zen.toggle", label: "Toggle Zen Mode", category: "Appearance", defaultMac: "⌥⇧Z", defaultOther: "Alt+Shift+Z" },
-  { id: "surface.fleet", label: "Open Fleet", category: "Views", defaultMac: "⌘⇧F", defaultOther: "Ctrl+Shift+F", feature: "surface:fleet" },
-  { id: "surface.agents", label: "Open Agents", category: "Views", defaultMac: "⌘⇧A", defaultOther: "Ctrl+Shift+A", feature: "surface:agents" },
-  { id: "view.work", label: "Open Work", category: "Views", defaultMac: "F10", defaultOther: "F10", feature: "view:work", nativeMenuId: "tab-work" },
-  { id: "view.code", label: "Open Code", category: "Views", defaultMac: "⌥⌘1", defaultOther: "Ctrl+Shift+1", feature: "view:code", nativeMenuId: "tab-code" },
-  { id: "view.history", label: "Open History", category: "Views", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", feature: "view:history", nativeMenuId: "tab-history" },
-  { id: "view.insights", label: "Open Insights", category: "Views", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", feature: "view:insights", nativeMenuId: "tab-insights" },
-  { id: "view.mavi", label: "Open Mavi", category: "Views", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", feature: "view:mavi", nativeMenuId: "tab-mavi" },
+/**
+ * Legacy-to-canonical action ID aliases for the three actions that had
+ * different names between `KEYBINDING_SPECS` and `KEY_ACTION_CATALOG`.
+ */
+export const LEGACY_TO_CANONICAL_ACTION: Readonly<Record<string, string>> = {
+  "dock.toggle": "terminal.dock",
+  "surface.fleet": "fleet.open",
+  "surface.agents": "agents.open",
+};
+
+/** Reverse compatibility map for `waylode-profile/1` exports. */
+export const CANONICAL_TO_LEGACY_PROFILE_ACTION: Readonly<Record<string, KeybindingActionId>> = {
+  "terminal.dock": "dock.toggle",
+  "fleet.open": "surface.fleet",
+  "agents.open": "surface.agents",
+};
+
+export function toLegacyProfileActionId(actionId: string): string {
+  return CANONICAL_TO_LEGACY_PROFILE_ACTION[actionId] ?? actionId;
+}
+
+/**
+ * Single canonical registry combining all 24 catalog actions and 16 app-level
+ * actions (31 unique canonical actions).
+ */
+export const CANONICAL_KEY_ACTIONS: readonly KeyActionDescriptor[] = [
+  { id: "palette.open", legacyId: "palette.open", label: "Open Command Palette", scope: "global", category: "Navigation", description: "Open command palette", defaultMac: "⌘K", defaultOther: "Ctrl+K", defaultConfigChord: "CmdOrCtrl+K", allowInInput: true },
+  { id: "shortcuts.open", legacyId: "shortcuts.open", label: "Keyboard Shortcuts", scope: "global", category: "Navigation", description: "Open shortcuts sheet", defaultMac: "⌘/", defaultOther: "Ctrl+/", defaultConfigChord: "CmdOrCtrl+/", allowInInput: true },
+  { id: "settings.open", legacyId: "settings.open", label: "Open Settings", scope: "global", category: "Workspace", description: "Open Settings modal", defaultMac: "⌘,", defaultOther: "Ctrl+,", defaultConfigChord: "CmdOrCtrl+,", allowInInput: true },
+  { id: "terminal.dock", legacyId: "dock.toggle", label: "Toggle Terminal Dock", scope: "global", category: "Workspace", description: "Show or hide terminal dock", defaultMac: "⌃`", defaultOther: "Ctrl+`", defaultConfigChord: "Ctrl+`", allowInInput: true, feature: "hide:terminal" },
+  { id: "search.find", legacyId: "search.find", label: "Find in Page / Commit Search", scope: "global", category: "Navigation", description: "Search commits or find in active file/diff", defaultMac: "⌘F", defaultOther: "Ctrl+F", defaultConfigChord: "CmdOrCtrl+F", allowInInput: true },
+  { id: "zoom.in", legacyId: "zoom.in", label: "Zoom In", scope: "global", category: "Appearance", description: "Increase interface zoom", defaultMac: "⌘+", defaultOther: "Ctrl+=", defaultConfigChord: "CmdOrCtrl+=", allowInInput: true },
+  { id: "zoom.out", legacyId: "zoom.out", label: "Zoom Out", scope: "global", category: "Appearance", description: "Decrease interface zoom", defaultMac: "⌘-", defaultOther: "Ctrl+-", defaultConfigChord: "CmdOrCtrl+-", allowInInput: true },
+  { id: "zoom.reset", legacyId: "zoom.reset", label: "Actual Size (Reset Zoom)", scope: "global", category: "Appearance", description: "Reset interface zoom", defaultMac: "⌘0", defaultOther: "Ctrl+0", defaultConfigChord: "CmdOrCtrl+0", allowInInput: true },
+  { id: "zen.toggle", legacyId: "zen.toggle", label: "Toggle Zen Mode", scope: "global", category: "Appearance", description: "Toggle distraction-free Zen mode", defaultMac: "⌥⇧Z", defaultOther: "Alt+Shift+Z", defaultConfigChord: "Alt+Shift+Z" },
+  { id: "fleet.open", legacyId: "surface.fleet", label: "Open Fleet", scope: "global", category: "Views", description: "Open Fleet surface", defaultMac: "⌘⇧F", defaultOther: "Ctrl+Shift+F", defaultConfigChord: "CmdOrCtrl+Shift+F", feature: "surface:fleet" },
+  { id: "agents.open", legacyId: "surface.agents", label: "Open Agents", scope: "global", category: "Views", description: "Open Agents surface", defaultMac: "⌘⇧A", defaultOther: "Ctrl+Shift+A", defaultConfigChord: "CmdOrCtrl+Shift+A", feature: "surface:agents" },
+  { id: "view.work", legacyId: "view.work", label: "Open Work", scope: "global", category: "Views", description: "Switch to Work view", defaultMac: "F10", defaultOther: "F10", defaultConfigChord: "F10", feature: "view:work", nativeMenuId: "tab-work" },
+  { id: "view.code", legacyId: "view.code", label: "Open Code", scope: "global", category: "Views", description: "Switch to Code view", defaultMac: "⌥⌘1", defaultOther: "Ctrl+Shift+1", defaultConfigChord: "AltCmdOrCtrlShift+1", feature: "view:code", nativeMenuId: "tab-code" },
+  { id: "view.history", legacyId: "view.history", label: "Open History", scope: "global", category: "Views", description: "Switch to History view", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", defaultConfigChord: "AltCmdOrCtrlShift+2", feature: "view:history", nativeMenuId: "tab-history" },
+  { id: "view.insights", legacyId: "view.insights", label: "Open Insights", scope: "global", category: "Views", description: "Switch to Insights view", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", defaultConfigChord: "AltCmdOrCtrlShift+3", feature: "view:insights", nativeMenuId: "tab-insights" },
+  { id: "view.mavi", legacyId: "view.mavi", label: "Open Mavi", scope: "global", category: "Views", description: "Switch to Mavi view", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", defaultConfigChord: "AltCmdOrCtrlShift+4", feature: "view:mavi", nativeMenuId: "tab-mavi" },
+  { id: "agent.next", label: "Next agent", scope: "global", category: "Agents", description: "Cycle to next agent session", defaultMac: "⌘]", defaultOther: "Ctrl+]", defaultConfigChord: "CmdOrCtrl+]" },
+  { id: "agent.prev", label: "Previous agent", scope: "global", category: "Agents", description: "Cycle to previous agent session", defaultMac: "⌘[", defaultOther: "Ctrl+[", defaultConfigChord: "CmdOrCtrl+[" },
+  { id: "agent.next_urgent", label: "Next urgent agent", scope: "global", category: "Agents", description: "Jump to next agent needing input", defaultMac: "⌘⇧U", defaultOther: "Ctrl+Shift+U", defaultConfigChord: "CmdOrCtrl+Shift+U" },
+  { id: "focus.toggle", label: "Toggle Agent Focus", scope: "global", category: "Workspace", description: "Hide secondary views and focus Work + Mavi + Dock", defaultMac: "⌘⇧Z", defaultOther: "Ctrl+Shift+Z", defaultConfigChord: "CmdOrCtrl+Shift+Z" },
+  { id: "mavi.approve", label: "Approve Mavi request", scope: "global", category: "Agents", description: "Approve active Mavi permission prompt (⌘Enter)", defaultMac: "⌘Enter", defaultOther: "Ctrl+Enter", defaultConfigChord: "CmdOrCtrl+Enter" },
+  { id: "mavi.deny", label: "Deny Mavi request", scope: "global", category: "Agents", description: "Deny active Mavi permission prompt (⌘⌫)", defaultMac: "⌘Backspace", defaultOther: "Ctrl+Backspace", defaultConfigChord: "CmdOrCtrl+Backspace" },
+  { id: "mavi.next_waiting", label: "Next waiting Mavi thread", scope: "global", category: "Agents", description: "Jump to next Mavi thread awaiting input (]w)", defaultConfigChord: "]w" },
+  { id: "mavi.prev_waiting", label: "Previous waiting Mavi thread", scope: "global", category: "Agents", description: "Jump to previous Mavi thread awaiting input ([w)", defaultConfigChord: "[w" },
+  { id: "worktree.next_review", label: "Next worktree review", scope: "global", category: "Workspace", description: "Step to next worktree in review stepper (]l)", defaultConfigChord: "]l" },
+  { id: "worktree.prev_review", label: "Previous worktree review", scope: "global", category: "Workspace", description: "Step to previous worktree in review stepper ([l)", defaultConfigChord: "[l" },
+  { id: "diff.next_file", label: "Next diff file", scope: "diff", category: "Diff", description: "Jump to next file in diff rail (]f)", defaultConfigChord: "]f" },
+  { id: "diff.prev_file", label: "Previous diff file", scope: "diff", category: "Diff", description: "Jump to previous file in diff rail ([f)", defaultConfigChord: "[f" },
+  { id: "diff.stage_line", label: "Stage diff line", scope: "diff", category: "Diff", description: "Stage selected line or hunk (s)", defaultConfigChord: "s" },
+  { id: "diff.unstage_line", label: "Unstage diff line", scope: "diff", category: "Diff", description: "Unstage selected line or hunk (u)", defaultConfigChord: "u" },
+  { id: "code.goto_definition", label: "Go to definition", scope: "global", category: "Code", description: "Jump to DevMap symbol definition (F12 / gd)", defaultMac: "F12", defaultOther: "F12", defaultConfigChord: "F12" },
 ];
+
+const CANONICAL_BY_ID: ReadonlyMap<string, KeyActionDescriptor> = new Map(
+  CANONICAL_KEY_ACTIONS.map((entry) => [entry.id, entry]),
+);
+
+export function findCanonicalAction(actionId: string): KeyActionDescriptor | undefined {
+  const canonical = LEGACY_TO_CANONICAL_ACTION[actionId] ?? actionId;
+  return CANONICAL_BY_ID.get(canonical);
+}
+
+/** App-level specs derived from `CANONICAL_KEY_ACTIONS` (retains legacy IDs for compatibility). */
+export const KEYBINDING_SPECS: readonly KeybindingSpec[] = CANONICAL_KEY_ACTIONS
+  .filter((entry): entry is KeyActionDescriptor & {
+    legacyId: KeybindingActionId;
+    category: "Navigation" | "Workspace" | "Views" | "Appearance";
+    defaultMac: string;
+    defaultOther: string;
+  } => Boolean(entry.legacyId && entry.defaultMac && entry.defaultOther))
+  .map((entry) => ({
+    id: entry.legacyId,
+    canonicalId: entry.id,
+    label: entry.label,
+    category: entry.category,
+    defaultMac: entry.defaultMac,
+    defaultOther: entry.defaultOther,
+    ...(entry.allowInInput !== undefined ? { allowInInput: entry.allowInInput } : {}),
+    ...(entry.feature !== undefined ? { feature: entry.feature } : {}),
+    ...(entry.nativeMenuId !== undefined ? { nativeMenuId: entry.nativeMenuId } : {}),
+  }));
 
 export interface ParsedChord {
   readonly meta: boolean;
@@ -108,19 +202,29 @@ export function parseChord(chord: string, os: HostOS = "macos"): ParsedChord | n
     return { meta, ctrl, alt, shift, key };
   }
 
-  const parts = input.split("+").map((p) => p.trim()).filter(Boolean);
+  const parts = input.endsWith("++")
+    ? [...input.slice(0, -2).split("+").map((p) => p.trim()).filter(Boolean), "+"]
+    : input.split("+").map((p) => p.trim()).filter(Boolean);
   if (parts.length === 0) return null;
   const rawKey = parts.pop()!;
   for (const mod of parts) {
     const m = mod.toLowerCase();
-    if (m === "cmdorctrl" || m === "primary") {
+    if (m === "cmdorctrl" || m === "commandorcontrol" || m === "primary" || m === "mod") {
       if (os === "macos") meta = true;
       else ctrl = true;
+    } else if (m === "altcmdorctrlshift") {
+      if (os === "macos") {
+        alt = true;
+        meta = true;
+      } else {
+        ctrl = true;
+        shift = true;
+      }
     } else if (m === "cmd" || m === "meta" || m === "super" || m === "command") {
       meta = true;
     } else if (m === "ctrl" || m === "control") {
       ctrl = true;
-    } else if (m === "alt" || m === "option") {
+    } else if (m === "alt" || m === "option" || m === "opt") {
       alt = true;
     } else if (m === "shift") {
       shift = true;
@@ -192,13 +296,14 @@ type KeyEventLike = Pick<KeyboardEvent, "metaKey" | "ctrlKey" | "altKey" | "shif
  * palette), or Ctrl with any Shift (the terminal dock). An explicit override
  * never gets this leniency; it matches exactly.
  */
-const LENIENT_DEFAULTS: Readonly<Record<string, (event: KeyEventLike) => boolean>> = {
+export const LENIENT_DEFAULTS: Readonly<Record<string, (event: KeyEventLike) => boolean>> = {
   "zoom.in": (e) => (e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+"),
   "zoom.out": (e) => (e.metaKey || e.ctrlKey) && e.key === "-",
   "zoom.reset": (e) => (e.metaKey || e.ctrlKey) && e.key === "0",
   "palette.open": (e) => (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k",
   "shortcuts.open": (e) => (e.metaKey || e.ctrlKey) && e.key === "/",
   "dock.toggle": (e) => e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`",
+  "terminal.dock": (e) => e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`",
 };
 
 /** Whether a keydown triggers a resolved binding: exactly, or, for an un-overridden built-in, as it always has. */
@@ -299,7 +404,7 @@ function defaultChordKey(spec: KeybindingSpec, os: HostOS): string | null {
  * `taken` maps every other action to the chord it currently uses.
  */
 export function overrideProblem(
-  spec: KeybindingSpec,
+  spec: Pick<KeyActionDescriptor, "id" | "allowInInput"> & { readonly canonicalId?: string; readonly legacyId?: string },
   parsed: ParsedChord | null,
   taken: ReadonlyMap<string, string>,
   owners: ReadonlyMap<string, KeybindingActionId>,
@@ -321,8 +426,32 @@ export function overrideProblem(
   }
   const canonical = canonicalChordKey(parsed);
   const owner = owners.get(canonical);
-  if (owner && owner !== spec.id) return "reserved for Settings, the palette or the shortcut list";
+  if (owner && owner !== spec.id && owner !== spec.canonicalId && owner !== spec.legacyId) {
+    return "reserved for Settings, the palette or the shortcut list";
+  }
   const holder = taken.get(canonical);
+  if (holder) return "already used by " + holder;
+  return null;
+}
+
+/**
+ * Safety check for a single non-global scoped binding (diff, tasks, terminal,
+ * leader): still forbids Escape, reserved OS editing/quit chords, and unknown
+ * keys, while permitting single printable keys in scoped contexts.
+ */
+export function scopedOverrideProblem(
+  parsed: ParsedChord | null,
+  taken: ReadonlyMap<string, string>,
+): string | null {
+  if (!parsed) return "not a key chord";
+  const { meta, ctrl, alt, shift, key } = parsed;
+  if (key === "esc") return "Escape cannot be rebound";
+  if (!VALID_KEY_NAMES.has(key)) return "not a key this app can bind";
+  const onlyPrimary = (meta !== ctrl) && !alt && !shift;
+  if (onlyPrimary && RESERVED_PRIMARY_LETTERS.has(key)) {
+    return "reserved for quit, close window and text editing";
+  }
+  const holder = taken.get(canonicalChordKey(parsed));
   if (holder) return "already used by " + holder;
   return null;
 }
@@ -334,17 +463,28 @@ export function effectiveChordKeys(
   // action id -> canonical chord currently bound
   const bound = new Map<string, string>();
   for (const spec of KEYBINDING_SPECS) {
-    const override = accepted[spec.id];
+    const override = accepted[spec.id] ?? (spec.canonicalId ? accepted[spec.canonicalId] : undefined);
     const parsed = override ? parseChord(override, os) : null;
     const key = parsed ? canonicalChordKey(parsed) : defaultChordKey(spec, os);
     if (key) bound.set(spec.id, key);
+  }
+  for (const entry of CANONICAL_KEY_ACTIONS) {
+    if (entry.scope !== "global" || entry.legacyId) continue;
+    const override = accepted[entry.id];
+    if (!override) continue;
+    const parsed = parseChord(override, os);
+    if (parsed) bound.set(entry.id, canonicalChordKey(parsed));
   }
   return bound;
 }
 
 export function takenByOthers(bound: ReadonlyMap<string, string>, actionId: string): Map<string, string> {
+  const canonicalTarget = LEGACY_TO_CANONICAL_ACTION[actionId] ?? actionId;
   const taken = new Map<string, string>();
-  for (const [id, key] of bound) if (id !== actionId) taken.set(key, id);
+  for (const [id, key] of bound) {
+    const canonicalId = LEGACY_TO_CANONICAL_ACTION[id] ?? id;
+    if (canonicalId !== canonicalTarget) taken.set(key, id);
+  }
   return taken;
 }
 
@@ -360,16 +500,37 @@ export function acceptedKeymapOverrides(
   const accepted: Record<string, string> = {};
   const rejected: RejectedKeybinding[] = [];
   const owners = reservedDefaultOwners();
+  const seenInputKeys = new Set<string>();
+
   for (const spec of KEYBINDING_SPECS) {
-    const chord = overrides[spec.id];
-    if (typeof chord !== "string" || chord === "") continue;
+    const hasLegacy = typeof overrides[spec.id] === "string" && overrides[spec.id] !== "";
+    const hasCanonical = Boolean(spec.canonicalId && spec.canonicalId !== spec.id && typeof overrides[spec.canonicalId] === "string" && overrides[spec.canonicalId] !== "");
+    if (!hasLegacy && !hasCanonical) continue;
+    const inputKey = hasLegacy ? spec.id : spec.canonicalId!;
+    seenInputKeys.add(inputKey);
+    if (hasLegacy && hasCanonical) seenInputKeys.add(spec.canonicalId!);
+    const chord = overrides[inputKey];
     const taken = takenByOthers(effectiveChordKeys(accepted, os), spec.id);
     const reason = overrideProblem(spec, parseChord(chord, os), taken, owners);
-    if (reason) rejected.push({ actionId: spec.id, chord, reason });
-    else accepted[spec.id] = chord;
+    if (reason) rejected.push({ actionId: inputKey, chord, reason });
+    else accepted[inputKey] = chord;
   }
+
+  for (const entry of CANONICAL_KEY_ACTIONS) {
+    if (entry.scope !== "global" || entry.legacyId) continue;
+    const chord = overrides[entry.id];
+    if (typeof chord !== "string" || chord === "") continue;
+    seenInputKeys.add(entry.id);
+    const taken = takenByOthers(effectiveChordKeys(accepted, os), entry.id);
+    const reason = overrideProblem(entry, parseChord(chord, os), taken, owners);
+    if (reason) rejected.push({ actionId: entry.id, chord, reason });
+    else accepted[entry.id] = chord;
+  }
+
   for (const [actionId, chord] of Object.entries(overrides)) {
-    if (!KEYBINDING_SPECS.some((spec) => spec.id === actionId)) {
+    if (seenInputKeys.has(actionId)) continue;
+    if (typeof chord !== "string" || chord === "") continue;
+    if (!findCanonicalAction(actionId)) {
       rejected.push({ actionId, chord: String(chord), reason: "unknown action" });
     }
   }
@@ -384,12 +545,82 @@ export function resolveKeymap(
   const { accepted } = acceptedKeymapOverrides({ ...modBindings, ...overrides }, os);
   return KEYBINDING_SPECS.map((spec) => {
     const defaultChord = os === "macos" ? spec.defaultMac : spec.defaultOther;
-    const rawOverride = accepted[spec.id];
+    const rawOverride = accepted[spec.id] ?? (spec.canonicalId ? accepted[spec.canonicalId] : undefined);
     const parsed = rawOverride ? parseChord(rawOverride, os) : null;
     return {
       ...spec,
       chord: parsed ? formatParsedChord(parsed, os) : defaultChord,
       overridden: Boolean(parsed),
+    };
+  });
+}
+
+/**
+ * Resolves the 16 app-level `KEYBINDING_SPECS` directly from `keymapStore`'s
+ * `global` chord map (`Record<chord, actionId>`), honoring canonical and legacy
+ * IDs, unbinds, and `overrideProblem` safety validation.
+ */
+export function resolveKeymapFromKeys(
+  globalMap: Readonly<Record<string, string>>,
+  os: HostOS,
+): ResolvedKeybinding[] {
+  const overrides: Record<string, string> = {};
+  const unboundCanonical = new Set<string>();
+  const owners = reservedDefaultOwners();
+
+  // Build chord -> canonical action map from keymapStore's global bucket
+  for (const [rawChord, rawAction] of Object.entries(globalMap)) {
+    const trimmedAction = rawAction.trim();
+    if (!trimmedAction || trimmedAction === "unbind") {
+      // Check if an unbound chord corresponds to any default spec chord
+      const parsedUnbound = parseChord(rawChord, os);
+      if (parsedUnbound) {
+        const key = canonicalChordKey(parsedUnbound);
+        for (const spec of KEYBINDING_SPECS) {
+          if (defaultChordKey(spec, os) === key) {
+            unboundCanonical.add(spec.canonicalId ?? spec.id);
+          }
+        }
+      }
+      continue;
+    }
+    const canonical = LEGACY_TO_CANONICAL_ACTION[trimmedAction] ?? trimmedAction;
+    const spec = KEYBINDING_SPECS.find((s) => (s.canonicalId ?? s.id) === canonical);
+    if (!spec) continue;
+    const parsed = parseChord(rawChord, os);
+    if (!parsed) continue;
+    const defKey = defaultChordKey(spec, os);
+    if (canonicalChordKey(parsed) !== defKey) {
+      overrides[spec.id] = rawChord;
+    }
+  }
+
+  const { accepted } = acceptedKeymapOverrides(overrides, os);
+  return KEYBINDING_SPECS.map((spec) => {
+    const canonicalId = spec.canonicalId ?? spec.id;
+    const defaultChord = os === "macos" ? spec.defaultMac : spec.defaultOther;
+    const rawOverride = accepted[spec.id];
+    const parsed = rawOverride ? parseChord(rawOverride, os) : null;
+    if (parsed) {
+      return {
+        ...spec,
+        chord: formatParsedChord(parsed, os),
+        overridden: true,
+      };
+    }
+    if (unboundCanonical.has(canonicalId)) {
+      return {
+        ...spec,
+        chord: "",
+        overridden: true,
+      };
+    }
+    // Check if an explicit override in globalMap was rejected by safety rules; fall back to default.
+    void owners;
+    return {
+      ...spec,
+      chord: defaultChord,
+      overridden: false,
     };
   });
 }

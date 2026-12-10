@@ -2,7 +2,8 @@ import { isViewTab, VIEW_TABS, type ViewTab } from "../repos/persist";
 import type { GlobalSurfaceName } from "../features/catalog";
 import { reconcileDisabled } from "../features/clamp";
 import { get } from "svelte/store";
-import { acceptedKeymapOverrides } from "../keyboard/keymap";
+import { acceptedKeymapOverrides, toLegacyProfileActionId } from "../keyboard/keymap";
+import { keymapStore } from "../stores/keymapStore";
 import type { HostOS } from "../platform";
 import { hostPlatform } from "../stores/platformStore";
 import { isAccentId } from "../ui/accents";
@@ -129,11 +130,24 @@ export function exportProfileDocument(
   prefs: InterfacePrefs,
   name: string,
   disabledFeatures: readonly string[] = [],
+  os: HostOS = get(hostPlatform).os,
 ): ProfileDocument {
   const settings: Record<string, unknown> = {};
   for (const key of PROFILE_ALLOWLIST_KEYS) {
     settings[key] = prefs[key];
   }
+  // Export live overrides from the unified keymapStore using reverse-compatibility
+  // legacy IDs (dock.toggle, surface.fleet, surface.agents) so older Waylode
+  // versions can still import exported profiles.
+  const storeOverrides = keymapStore.getOverrides(os);
+  const exportedOverrides: Record<string, string> = {};
+  for (const [canonicalId, chord] of Object.entries(storeOverrides)) {
+    exportedOverrides[toLegacyProfileActionId(canonicalId)] = chord;
+  }
+  settings.keymapOverrides =
+    Object.keys(exportedOverrides).length > 0
+      ? exportedOverrides
+      : { ...(prefs.keymapOverrides ?? {}) };
   settings[PROFILE_FEATURES_KEY] = [...disabledFeatures];
   return {
     schema: PROFILE_SCHEMA_ID,
@@ -141,6 +155,19 @@ export function exportProfileDocument(
     exportedAt: Date.now(),
     settings,
   };
+}
+
+/**
+ * Applies validated `waylode-profile/1` `keymapOverrides` to the unified
+ * `keymapStore`, normalizing legacy alias IDs (`dock.toggle`, `surface.fleet`,
+ * `surface.agents`) to canonical IDs.
+ */
+export function applyProfileKeymapOverrides(
+  overrides: Readonly<Record<string, string>> | undefined,
+  os: HostOS = get(hostPlatform).os,
+): { applied: string[]; rejected: readonly { actionId: string; chord: string; reason: string }[] } {
+  if (!overrides) return { applied: [], rejected: [] };
+  return keymapStore.applyOverrides(overrides, os);
 }
 
 export interface ProfileImportValidation {

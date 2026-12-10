@@ -39,14 +39,15 @@ Configure visual appearance in **Settings → Appearance** (see [macOS appearanc
 ## Mods & Custom Keybindings
 
 - **Declarative Mods (`Settings → Mods`, `waylode-mod/1`)**: extend Waylode with scoped, sanitized CSS, custom Command Palette commands, and status-bar slots. Every mod stays off until you explicitly enable its card (consent-gated by content hash), and **Help → Enable Safe Mode (Disable Mods)** disables all mods at once.
-- **Custom Keybindings**: open the keyboard shortcuts window, click any chord to record a replacement, or click **Reset all** to restore defaults.
+- **Custom Keybindings**: **Settings → Keybindings** and the **Keyboard Shortcuts** modal (`?` / `⌘/`) are live views over the same unified keybinding store. Recording a new chord in either editor validates safety and cross-scope conflicts immediately, updates the live shortcuts sheet, and syncs native menu accelerators. Click **Reset keymap** or **Reset all** to restore defaults.
 - **Command Palette (`⌘K`)**: 8 modes (`>`, `/`, `%`, `#`, `@`, `:`, `::`, `?`, with `~` suffix support on `::` queries).
 
 ## Portable Profiles
 
 In **Settings → Profiles & Sync**, export or import:
 
-- **UI Profiles (`waylode-profile/1`)**: portable JSON snapshots of your allow-listed appearance, layout, keybinding overrides, and `disabledFeatures` settings.
+- **UI Profiles (`waylode-profile/1`)**: portable JSON snapshots of your allow-listed appearance, layout, custom keybinding overrides, and `disabledFeatures` settings (backward-compatible with legacy action aliases).
+- **Dotfiles Config (`waylode-config.json`)**: portable JSON for all global, scoped, leader, and app-level keybindings, editor preferences, notification routing, and terminal split recipes.
 - **Tool Settings (`waylode-tools-export/1`)**: portable `tools.json` settings (secrets and protection modes are never exported or imported).
 
 ## More Coming Soon

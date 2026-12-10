@@ -1,5 +1,31 @@
 import { get, writable } from "svelte/store";
 import { isMacOS, type HostOS } from "../platform";
+import {
+  CANONICAL_KEY_ACTIONS,
+  CANONICAL_TO_LEGACY_PROFILE_ACTION,
+  LEGACY_TO_CANONICAL_ACTION,
+  LENIENT_DEFAULTS,
+  canonicalChordKey,
+  eventMatchesChord,
+  findCanonicalAction,
+  overrideProblem,
+  parseChord,
+  reservedDefaultOwners,
+  scopedOverrideProblem,
+  toLegacyProfileActionId,
+  type KeyActionDescriptor,
+  type RejectedKeybinding,
+} from "../keyboard/keymap";
+
+export {
+  CANONICAL_KEY_ACTIONS,
+  CANONICAL_TO_LEGACY_PROFILE_ACTION,
+  LEGACY_TO_CANONICAL_ACTION,
+  toLegacyProfileActionId,
+  findCanonicalAction,
+  type KeyActionDescriptor,
+  type RejectedKeybinding,
+};
 
 export type OptionAsAlt = "auto" | "left" | "right";
 export type KeyScope = "global" | "terminal" | "tasks" | "diff" | `view:${string}`;
@@ -65,46 +91,15 @@ export interface KeybindingConflict {
   actions: string[];
 }
 
-export interface KeyActionDescriptor {
-  id: string;
-  label: string;
-  scope: "global" | "diff" | "terminal" | "tasks" | "leader";
-  description: string;
-}
-
 export const ESCAPE_HATCH_LABEL = "ctrl-alt-shift-escape";
 export const TERMINAL_PASSTHROUGH = "terminal";
 export const UNBIND_VALUE = "unbind";
 
 const STORAGE_KEY = "waylode.keymap.v1";
+const LEGACY_MIGRATION_KEY = "waylode.keymap.legacy-migrated.v1";
 
 /** Canonical action catalog shown in Settings Keybindings Editor & LeaderHud. */
-export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
-  { id: "palette.open", label: "Command palette", scope: "global", description: "Open command palette" },
-  { id: "shortcuts.open", label: "Keyboard shortcuts", scope: "global", description: "Open shortcuts sheet" },
-  { id: "settings.open", label: "Settings", scope: "global", description: "Open Settings modal" },
-  { id: "terminal.dock", label: "Toggle Terminal dock", scope: "global", description: "Show or hide terminal dock" },
-  { id: "agent.next", label: "Next agent", scope: "global", description: "Cycle to next agent session" },
-  { id: "agent.prev", label: "Previous agent", scope: "global", description: "Cycle to previous agent session" },
-  { id: "agent.next_urgent", label: "Next urgent agent", scope: "global", description: "Jump to next agent needing input" },
-  { id: "agents.open", label: "Open Agents", scope: "global", description: "Open Agents surface" },
-  { id: "fleet.open", label: "Open Fleet", scope: "global", description: "Open Fleet surface" },
-  { id: "focus.toggle", label: "Toggle Agent Focus", scope: "global", description: "Hide secondary views and focus Work + Mavi + Dock" },
-  { id: "mavi.approve", label: "Approve Mavi request", scope: "global", description: "Approve active Mavi permission prompt (⌘Enter)" },
-  { id: "mavi.deny", label: "Deny Mavi request", scope: "global", description: "Deny active Mavi permission prompt (⌘⌫)" },
-  { id: "mavi.next_waiting", label: "Next waiting Mavi thread", scope: "global", description: "Jump to next Mavi thread awaiting input (]w)" },
-  { id: "mavi.prev_waiting", label: "Previous waiting Mavi thread", scope: "global", description: "Jump to previous Mavi thread awaiting input ([w)" },
-  { id: "worktree.next_review", label: "Next worktree review", scope: "global", description: "Step to next worktree in review stepper (]l)" },
-  { id: "worktree.prev_review", label: "Previous worktree review", scope: "global", description: "Step to previous worktree in review stepper ([l)" },
-  { id: "diff.next_file", label: "Next diff file", scope: "diff", description: "Jump to next file in diff rail (]f)" },
-  { id: "diff.prev_file", label: "Previous diff file", scope: "diff", description: "Jump to previous file in diff rail ([f)" },
-  { id: "diff.stage_line", label: "Stage diff line", scope: "diff", description: "Stage selected line or hunk (s)" },
-  { id: "diff.unstage_line", label: "Unstage diff line", scope: "diff", description: "Unstage selected line or hunk (u)" },
-  { id: "code.goto_definition", label: "Go to definition", scope: "global", description: "Jump to DevMap symbol definition (F12 / gd)" },
-  { id: "zoom.in", label: "Zoom in", scope: "global", description: "Increase interface zoom" },
-  { id: "zoom.out", label: "Zoom out", scope: "global", description: "Decrease interface zoom" },
-  { id: "zoom.reset", label: "Actual size", scope: "global", description: "Reset interface zoom" },
-];
+export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = CANONICAL_KEY_ACTIONS;
 
 export const DEFAULT_KEYS: UserKeysConfig = {
   version: 2,
@@ -113,18 +108,25 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     "CmdOrCtrl+/": "shortcuts.open",
     "CmdOrCtrl+,": "settings.open",
     "Ctrl+`": "terminal.dock",
+    "CmdOrCtrl+F": "search.find",
     "CmdOrCtrl+]": "agent.next",
     "CmdOrCtrl+[": "agent.prev",
     "CmdOrCtrl+Shift+U": "agent.next_urgent",
     "CmdOrCtrl+Shift+A": "agents.open",
     "CmdOrCtrl+Shift+F": "fleet.open",
     "CmdOrCtrl+Shift+Z": "focus.toggle",
+    "Alt+Shift+Z": "zen.toggle",
     "CmdOrCtrl+Enter": "mavi.approve",
     "CmdOrCtrl+Backspace": "mavi.deny",
     "]w": "mavi.next_waiting",
     "[w": "mavi.prev_waiting",
     "]l": "worktree.next_review",
     "[l": "worktree.prev_review",
+    F10: "view.work",
+    "AltCmdOrCtrlShift+1": "view.code",
+    "AltCmdOrCtrlShift+2": "view.history",
+    "AltCmdOrCtrlShift+3": "view.insights",
+    "AltCmdOrCtrlShift+4": "view.mavi",
     F12: "code.goto_definition",
     "CmdOrCtrl+=": "zoom.in",
     "CmdOrCtrl+-": "zoom.out",
@@ -216,7 +218,9 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "agents.urgent": "agent.next_urgent",
   "agent-next-urgent": "agent.next_urgent",
   "agent.urgent": "agent.next_urgent",
+  "surface.agents": "agents.open",
   agents: "agents.open",
+  "surface.fleet": "fleet.open",
   fleet: "fleet.open",
   "focus.mode": "focus.toggle",
   "agent.focus": "focus.toggle",
@@ -257,6 +261,24 @@ function normKey(raw: string): string {
 export function normalizeChord(raw: string, mac: boolean): string | null {
   const t = raw.trim();
   if (!t) return null;
+
+  // Symbolic macOS modifier prefixes (e.g. "⌘K", "⌥⌘1", "⌃`", "⌘⇧F")
+  if (/[⌘⌥⌃⇧]/.test(t)) {
+    const mods = new Set<string>();
+    let rem = t;
+    for (;;) {
+      if (rem.startsWith("⌘")) { mods.add("cmd"); rem = rem.slice(1); continue; }
+      if (rem.startsWith("⌥")) { mods.add("alt"); rem = rem.slice(1); continue; }
+      if (rem.startsWith("⌃")) { mods.add("ctrl"); rem = rem.slice(1); continue; }
+      if (rem.startsWith("⇧")) { mods.add("shift"); rem = rem.slice(1); continue; }
+      break;
+    }
+    if (!rem) return null;
+    const sorted = [...mods].sort();
+    const key = normKey(rem);
+    return sorted.length > 0 ? `${sorted.join("+")}+${key}` : key;
+  }
+
   let parts: string[];
   if (t.includes("+")) {
     parts = t.endsWith("++") ? [...t.slice(0, -2).split("+").filter(Boolean), "+"] : t.split("+");
@@ -270,12 +292,27 @@ export function normalizeChord(raw: string, mac: boolean): string | null {
   const mods = new Set<string>();
   for (const m of parts) {
     const l = m.trim().toLowerCase();
-    if (l === "cmdorctrl" || l === "commandorcontrol" || l === "mod") mods.add(mac ? "cmd" : "ctrl");
-    else if (l === "cmd" || l === "command" || l === "meta" || l === "super") mods.add("cmd");
-    else if (l === "ctrl" || l === "control") mods.add("ctrl");
-    else if (l === "alt" || l === "option" || l === "opt") mods.add("alt");
-    else if (l === "shift") mods.add("shift");
-    else return null;
+    if (l === "cmdorctrl" || l === "commandorcontrol" || l === "mod" || l === "primary") {
+      mods.add(mac ? "cmd" : "ctrl");
+    } else if (l === "altcmdorctrlshift") {
+      if (mac) {
+        mods.add("alt");
+        mods.add("cmd");
+      } else {
+        mods.add("ctrl");
+        mods.add("shift");
+      }
+    } else if (l === "cmd" || l === "command" || l === "meta" || l === "super") {
+      mods.add("cmd");
+    } else if (l === "ctrl" || l === "control") {
+      mods.add("ctrl");
+    } else if (l === "alt" || l === "option" || l === "opt") {
+      mods.add("alt");
+    } else if (l === "shift") {
+      mods.add("shift");
+    } else {
+      return null;
+    }
   }
   const sorted = [...mods].sort();
   const key = normKey(keyRaw);
@@ -502,6 +539,143 @@ export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
   };
 }
 
+function mergeMissingGlobalDefaults(keys: UserKeysConfig, preset: KeymapPresetId): UserKeysConfig {
+  const defaults = preset === "vim-triage" ? VIM_TRIAGE_KEYS.global : DEFAULT_KEYS.global;
+  const next = cloneKeysConfig(keys);
+  const existingActions = new Set(
+    Object.values(next.global).map((a) => canonicalAction(a)),
+  );
+  const mac = isMacOS();
+  const existingChords = new Set(
+    Object.keys(next.global).map((c) => normalizeChord(c, mac) ?? c.toLowerCase()),
+  );
+  for (const [chord, action] of Object.entries(defaults)) {
+    const canonical = canonicalAction(action);
+    const norm = normalizeChord(chord, mac) ?? chord.toLowerCase();
+    if (!existingActions.has(canonical) && !existingChords.has(norm)) {
+      next.global[chord] = canonical;
+    }
+  }
+  return next;
+}
+
+/**
+ * Validates and sanitizes a `UserKeysConfig` (e.g. from `waylode-config.json`),
+ * normalizing legacy action aliases and enforcing `overrideProblem` safety rules
+ * so unsafe chords (Escape, bare printable keys in global scope, reserved OS
+ * chords, unknown keys, or escape hatch overrides) can never be imported.
+ */
+export function validateAndSanitizeKeysConfig(
+  raw: UserKeysConfig,
+  os: HostOS = isMacOS() ? "macos" : "linux",
+): { keys: UserKeysConfig; rejected: RejectedKeybinding[] } {
+  const mac = os === "macos";
+  const rejected: RejectedKeybinding[] = [];
+  const owners = reservedDefaultOwners();
+  const out: UserKeysConfig = {
+    version: raw.version ?? 2,
+    global: {},
+    terminal: {},
+    tasks: {},
+    diff: {},
+    views: {},
+    leader: {},
+  };
+
+  const isTwoKeySequence = (chord: string): boolean =>
+    !chord.includes("+") && !/[⌘⌥⌃⇧]/.test(chord) && chord.length === 2;
+
+  const isEscapeHatchChordString = (chord: string): boolean => {
+    const norm = normalizeChord(chord, mac);
+    return norm === "alt+ctrl+shift+escape";
+  };
+
+  // Validate global bucket
+  const takenGlobal = new Map<string, string>();
+  for (const [rawChord, rawAction] of Object.entries(raw.global ?? {})) {
+    const chord = rawChord.trim();
+    if (!chord) continue;
+    if (isEscapeHatchChordString(chord)) {
+      rejected.push({ actionId: canonicalAction(rawAction), chord, reason: "reserved escape hatch" });
+      continue;
+    }
+    const action = canonicalAction(rawAction);
+    if (action === UNBIND_VALUE || action === TERMINAL_PASSTHROUGH) {
+      out.global[chord] = action;
+      continue;
+    }
+    if (isTwoKeySequence(chord)) {
+      out.global[chord] = action;
+      continue;
+    }
+    const parsed = parseChord(chord, os);
+    const spec = findCanonicalAction(action) ?? { id: action, allowInInput: false };
+    const reason = overrideProblem(spec, parsed, takenGlobal, owners);
+    if (reason) {
+      rejected.push({ actionId: action, chord, reason });
+      continue;
+    }
+    if (parsed) takenGlobal.set(canonicalChordKey(parsed), action);
+    out.global[chord] = action;
+  }
+
+  // Validate scoped buckets (diff, tasks, terminal)
+  const validateScopedBucket = (
+    bucket: Record<string, string> | undefined,
+    target: Record<string, string>,
+  ) => {
+    const taken = new Map<string, string>();
+    for (const [rawChord, rawAction] of Object.entries(bucket ?? {})) {
+      const chord = rawChord.trim();
+      if (!chord) continue;
+      if (isEscapeHatchChordString(chord)) {
+        rejected.push({ actionId: canonicalAction(rawAction), chord, reason: "reserved escape hatch" });
+        continue;
+      }
+      const action = canonicalAction(rawAction);
+      if (action === UNBIND_VALUE || action === TERMINAL_PASSTHROUGH) {
+        target[chord] = action;
+        continue;
+      }
+      if (isTwoKeySequence(chord)) {
+        target[chord] = action;
+        continue;
+      }
+      const parsed = parseChord(chord, os);
+      const reason = scopedOverrideProblem(parsed, taken);
+      if (reason) {
+        rejected.push({ actionId: action, chord, reason });
+        continue;
+      }
+      if (parsed) taken.set(canonicalChordKey(parsed), action);
+      target[chord] = action;
+    }
+  };
+
+  validateScopedBucket(raw.diff, out.diff);
+  validateScopedBucket(raw.tasks, out.tasks);
+  validateScopedBucket(raw.terminal, out.terminal);
+
+  for (const [view, map] of Object.entries(raw.views ?? {})) {
+    out.views[view] = {};
+    validateScopedBucket(map, out.views[view]);
+  }
+
+  // Leader strokes are single keys (or escape-forbidden)
+  for (const [rawKey, rawAction] of Object.entries(raw.leader ?? {})) {
+    const key = rawKey.trim();
+    if (!key) continue;
+    const action = canonicalAction(rawAction);
+    if (key.toLowerCase() === "escape" || key.toLowerCase() === "esc") {
+      rejected.push({ actionId: action, chord: key, reason: "Escape cannot be rebound" });
+      continue;
+    }
+    out.leader[key] = action;
+  }
+
+  return { keys: out, rejected };
+}
+
 function loadPersistedState(): { keys: UserKeysConfig; preset: KeymapPresetId; leaderKey: string } {
   try {
     const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
@@ -509,7 +683,9 @@ function loadPersistedState(): { keys: UserKeysConfig; preset: KeymapPresetId; l
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const preset: KeymapPresetId = parsed.preset === "vim-triage" ? "vim-triage" : "default";
     const leaderKey = typeof parsed.leaderKey === "string" ? parsed.leaderKey.trim() : "Ctrl+Space";
-    const keys = parsed.keys ? sanitizeUserKeysConfig(parsed.keys) : cloneDefaultKeys(preset);
+    const keys = parsed.keys
+      ? mergeMissingGlobalDefaults(sanitizeUserKeysConfig(parsed.keys), preset)
+      : cloneDefaultKeys(preset);
     return { keys, preset, leaderKey };
   } catch {
     return { keys: cloneDefaultKeys(), preset: "default", leaderKey: "Ctrl+Space" };
@@ -544,6 +720,7 @@ function createKeymapStore() {
     revision: 0,
   };
   let leaderTimer: ReturnType<typeof setTimeout> | null = null;
+  let legacyMigratedInSession = false;
   const { subscribe, set } = writable<KeymapState>(state);
 
   function publish(next: KeymapState, save = false) {
@@ -643,15 +820,16 @@ function createKeymapStore() {
     actionId: string,
     newChord: string,
   ): void {
+    const canonical = canonicalAction(actionId);
     const next = cloneKeysConfig(state.keys);
     const bucket = next[scope];
     for (const [chord, act] of Object.entries(bucket)) {
-      if (canonicalAction(act) === canonicalAction(actionId)) {
+      if (canonicalAction(act) === canonical) {
         delete bucket[chord];
       }
     }
     if (newChord.trim()) {
-      bucket[newChord.trim()] = canonicalAction(actionId);
+      bucket[newChord.trim()] = canonical;
     }
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
   }
@@ -660,14 +838,263 @@ function createKeymapStore() {
     scope: "global" | "diff" | "terminal" | "tasks" | "leader",
     actionId: string,
   ): void {
+    const canonical = canonicalAction(actionId);
     const next = cloneKeysConfig(state.keys);
     const bucket = next[scope];
     for (const [chord, act] of Object.entries(bucket)) {
-      if (canonicalAction(act) === canonicalAction(actionId)) {
+      if (canonicalAction(act) === canonical) {
         bucket[chord] = UNBIND_VALUE;
       }
     }
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
+  }
+
+  function defaultChordForAction(
+    scope: "global" | "diff" | "terminal" | "tasks" | "leader",
+    actionId: string,
+    preset: KeymapPresetId = state.preset,
+  ): string | null {
+    const canonical = canonicalAction(actionId);
+    const defaults = (preset === "vim-triage" ? VIM_TRIAGE_KEYS : DEFAULT_KEYS)[scope];
+    for (const [chord, act] of Object.entries(defaults)) {
+      if (canonicalAction(act) === canonical) return chord;
+    }
+    return null;
+  }
+
+  function resetActionToDefault(
+    scope: "global" | "diff" | "terminal" | "tasks" | "leader",
+    actionId: string,
+  ): void {
+    const canonical = canonicalAction(actionId);
+    const next = cloneKeysConfig(state.keys);
+    const bucket = next[scope];
+    for (const [chord, act] of Object.entries(bucket)) {
+      if (canonicalAction(act) === canonical) {
+        delete bucket[chord];
+      }
+    }
+    const defChord = defaultChordForAction(scope, canonical);
+    if (defChord) {
+      bucket[defChord] = canonical;
+    }
+    publish({ ...state, keys: next, revision: state.revision + 1 }, true);
+  }
+
+  function boundChordInGlobal(actionId: string): string | null {
+    const canonical = canonicalAction(actionId);
+    for (const [chord, act] of Object.entries(state.keys.global)) {
+      if (canonicalAction(act) === canonical) return chord;
+    }
+    return null;
+  }
+
+  function isActionOverriddenOrUnbound(actionId: string, os: HostOS): boolean {
+    const canonical = canonicalAction(actionId);
+    const defChord = defaultChordForAction("global", canonical);
+    const current = boundChordInGlobal(canonical);
+    if (!current) return Boolean(defChord);
+    if (!defChord) return true;
+    const parsedCur = parseChord(current, os);
+    const parsedDef = parseChord(defChord, os);
+    if (!parsedCur || !parsedDef) return current !== defChord;
+    return canonicalChordKey(parsedCur) !== canonicalChordKey(parsedDef);
+  }
+
+  function getOverrides(os: HostOS = isMacOS() ? "macos" : "linux"): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [chord, rawAction] of Object.entries(state.keys.global)) {
+      const action = canonicalAction(rawAction);
+      if (action === UNBIND_VALUE || action === TERMINAL_PASSTHROUGH) continue;
+      const defChord = defaultChordForAction("global", action);
+      if (!defChord) {
+        out[action] = chord;
+        continue;
+      }
+      const parsedCur = parseChord(chord, os);
+      const parsedDef = parseChord(defChord, os);
+      if (!parsedCur || !parsedDef) {
+        if (chord !== defChord) out[action] = chord;
+      } else if (canonicalChordKey(parsedCur) !== canonicalChordKey(parsedDef)) {
+        out[action] = chord;
+      }
+    }
+    return out;
+  }
+
+  function applyOverrides(
+    overrides: Readonly<Record<string, string>>,
+    os: HostOS = isMacOS() ? "macos" : "linux",
+  ): { applied: string[]; rejected: RejectedKeybinding[] } {
+    const next = cloneKeysConfig(state.keys);
+    const applied: string[] = [];
+    const rejected: RejectedKeybinding[] = [];
+    const owners = reservedDefaultOwners();
+
+    const buildTaken = (excludeAction: string): Map<string, string> => {
+      const taken = new Map<string, string>();
+      for (const [c, rawAct] of Object.entries(next.global)) {
+        const act = canonicalAction(rawAct);
+        if (act === UNBIND_VALUE || act === TERMINAL_PASSTHROUGH || act === excludeAction) continue;
+        const parsed = parseChord(c, os);
+        if (parsed) taken.set(canonicalChordKey(parsed), act);
+      }
+      return taken;
+    };
+
+    for (const [rawActionId, rawChord] of Object.entries(overrides)) {
+      if (typeof rawChord !== "string" || !rawChord.trim()) continue;
+      const actionId = canonicalAction(rawActionId);
+      const spec = findCanonicalAction(actionId);
+      if (!spec) {
+        rejected.push({ actionId: rawActionId, chord: rawChord, reason: "unknown action" });
+        continue;
+      }
+      const parsed = parseChord(rawChord, os);
+      const taken = buildTaken(actionId);
+      const reason = overrideProblem(spec, parsed, taken, owners);
+      if (reason) {
+        rejected.push({ actionId: rawActionId, chord: rawChord, reason });
+        continue;
+      }
+      for (const [existingChord, act] of Object.entries(next.global)) {
+        if (canonicalAction(act) === actionId) {
+          delete next.global[existingChord];
+        }
+      }
+      next.global[rawChord.trim()] = actionId;
+      applied.push(actionId);
+    }
+
+    if (applied.length > 0) {
+      publish({ ...state, keys: next, revision: state.revision + 1 }, true);
+    }
+    return { applied, rejected };
+  }
+
+  function migrateLegacyOverrides(
+    legacyOverrides: Readonly<Record<string, string>> | null | undefined,
+    os: HostOS = isMacOS() ? "macos" : "linux",
+    options?: { force?: boolean },
+  ): { migrated: string[]; skipped: string[] } {
+    if (!options?.force) {
+      if (legacyMigratedInSession) {
+        return { migrated: [], skipped: [] };
+      }
+      try {
+        if (globalThis.localStorage?.getItem(LEGACY_MIGRATION_KEY) === "1") {
+          legacyMigratedInSession = true;
+          return { migrated: [], skipped: [] };
+        }
+      } catch {
+        // Ignore restricted storage errors.
+      }
+    }
+    const entries = Object.entries(legacyOverrides ?? {});
+    if (entries.length === 0) {
+      legacyMigratedInSession = true;
+      try {
+        globalThis.localStorage?.setItem(LEGACY_MIGRATION_KEY, "1");
+      } catch {
+        // Ignore restricted storage errors.
+      }
+      return { migrated: [], skipped: [] };
+    }
+
+    const toApply: Record<string, string> = {};
+    const skipped: string[] = [];
+    for (const [rawId, chord] of entries) {
+      const canonical = canonicalAction(rawId);
+      // Do not overwrite newer explicit user overrides or explicit unbinds in keymapStore.
+      if (isActionOverriddenOrUnbound(canonical, os)) {
+        skipped.push(canonical);
+        continue;
+      }
+      toApply[canonical] = chord;
+    }
+
+    const { applied, rejected } = applyOverrides(toApply, os);
+    for (const r of rejected) skipped.push(r.actionId);
+
+    legacyMigratedInSession = true;
+    try {
+      globalThis.localStorage?.setItem(LEGACY_MIGRATION_KEY, "1");
+    } catch {
+      // Ignore restricted storage errors.
+    }
+    return { migrated: applied, skipped };
+  }
+
+  function matchesAction(e: KeyEventLike, actionId: string, os: HostOS): boolean {
+    if (isEscapeHatchEvent(e)) return false;
+    const canonical = canonicalAction(actionId);
+    const bound = boundChordInGlobal(canonical);
+    if (!bound) return false;
+    const eventWithCode = { ...e, code: e.code ?? "" };
+    if (eventMatchesChord(eventWithCode, bound, os)) return true;
+    if (!isActionOverriddenOrUnbound(canonical, os)) {
+      return LENIENT_DEFAULTS[canonical]?.(eventWithCode) ?? false;
+    }
+    return false;
+  }
+
+  function resolveGlobalEvent(
+    e: KeyEventLike,
+    os: HostOS,
+    options?: {
+      isInput?: boolean;
+      isFeatureDisabled?: (feature: string) => boolean;
+    },
+  ): KeyMatchResult {
+    if (isEscapeHatchEvent(e)) return null;
+    const isInput = Boolean(options?.isInput);
+    const isFeatureDisabled = options?.isFeatureDisabled;
+    const eventWithCode = { ...e, code: e.code ?? "" };
+
+    // 1. Exact chord match against state.keys.global
+    for (const [rawChord, rawAction] of Object.entries(state.keys.global)) {
+      // Skip 2-key sequences (e.g. "]w", "[l") — handled by resolveSequence
+      if (!rawChord.includes("+") && !/[⌘⌥⌃⇧]/.test(rawChord) && rawChord.length === 2) {
+        continue;
+      }
+      if (!eventMatchesChord(eventWithCode, rawChord, os)) continue;
+      const action = canonicalAction(rawAction);
+      if (action === TERMINAL_PASSTHROUGH) return { kind: "terminal" };
+      if (action === UNBIND_VALUE) {
+        if (!isInput) return { kind: "unbound" };
+        // If an allowInInput default chord was explicitly unbound, keep it unbound.
+        const parsedUnbound = parseChord(rawChord, os);
+        const unboundKey = parsedUnbound ? canonicalChordKey(parsedUnbound) : null;
+        if (unboundKey) {
+          const matchedAllowInInput = CANONICAL_KEY_ACTIONS.some((spec) => {
+            if (!spec.allowInInput || !spec.defaultConfigChord) return false;
+            const defParsed = parseChord(spec.defaultConfigChord, os);
+            return defParsed && canonicalChordKey(defParsed) === unboundKey;
+          });
+          if (matchedAllowInInput) return { kind: "unbound" };
+        }
+        return null;
+      }
+      const spec = findCanonicalAction(action);
+      if (isInput && !spec?.allowInInput) continue;
+      if (spec?.feature && isFeatureDisabled?.(spec.feature)) continue;
+      return { kind: "action", action };
+    }
+
+    // 2. Lenient built-in defaults for un-overridden, non-unbound actions
+    for (const [actionId, predicate] of Object.entries(LENIENT_DEFAULTS)) {
+      const canonical = canonicalAction(actionId);
+      if (canonical !== actionId) continue;
+      if (isActionOverriddenOrUnbound(canonical, os)) continue;
+      const spec = findCanonicalAction(canonical);
+      if (isInput && !spec?.allowInInput) continue;
+      if (spec?.feature && isFeatureDisabled?.(spec.feature)) continue;
+      if (predicate(eventWithCode)) {
+        return { kind: "action", action: canonical };
+      }
+    }
+
+    return null;
   }
 
   function applyPreset(preset: KeymapPresetId): void {
@@ -715,6 +1142,13 @@ function createKeymapStore() {
     },
     rebindAction,
     unbindAction,
+    resetActionToDefault,
+    getOverrides,
+    applyOverrides,
+    migrateLegacyOverrides,
+    isActionOverriddenOrUnbound,
+    matchesAction,
+    resolveGlobalEvent,
     applyPreset,
     resetToDefaults: () => {
       clearLeaderTimer();
