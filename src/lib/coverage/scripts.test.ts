@@ -184,7 +184,43 @@ describe("missingCoveragePipelines", () => {
     ]);
     expect(go[0]?.mode).toBe("all");
     expect(coverageCommandsAreCumulative("go")).toBe(true);
+    expect(coverageCommandsAreCumulative("native")).toBe(true);
     expect(coverageCommandsAreCumulative("javascript")).toBe(false);
+
+    const native = missingCoveragePipelines([
+      family({
+        family: "native",
+        command_mode: "all",
+        suggested_commands: [
+          "cmake -S . -B build-gitpulse-coverage",
+          "cmake --build build-gitpulse-coverage",
+          "ctest --test-dir build-gitpulse-coverage --output-on-failure",
+          "gcovr -r . build-gitpulse-coverage --lcov build-gitpulse-coverage/lcov.info",
+        ],
+      }),
+    ]);
+    expect(native[0]?.mode).toBe("all");
+    expect(native[0]?.steps).toHaveLength(4);
+
+    // Explicit backend command_mode overrides the family-name fallback.
+    const explicit = missingCoveragePipelines([
+      family({
+        family: "javascript",
+        command_mode: "all",
+        suggested_commands: ["npm run cov:a", "npm run cov:b"],
+      }),
+    ]);
+    expect(explicit[0]?.mode).toBe("all");
+    expect(
+      coverageCommandsAreCumulative(
+        family({ family: "javascript", command_mode: "all" }),
+      ),
+    ).toBe(true);
+    expect(
+      coverageCommandsAreCumulative(
+        family({ family: "rust", command_mode: "first_success" }),
+      ),
+    ).toBe(false);
   });
 
   it("does not invent setup when tool_ready is omitted", () => {
@@ -403,13 +439,21 @@ describe("coverageFamilyViews (one decision point)", () => {
     expect(ready.commands).toEqual([".venv/bin/python -m pytest --cov --cov-report=xml"]);
   });
 
-  it("offers nothing for a family that already has a report", () => {
-    const [view] = coverageFamilyViews([
-      family({ family: "go", found: true, tool_ready: true, suggested_commands: ["go test ./..."] }),
-    ]);
+  it("preserves the backend pipeline for a found family so it can be regenerated, without exposing bare chips or missing pipelines", () => {
+    const foundFamily = family({
+      family: "go",
+      found: true,
+      tool_ready: true,
+      suggested_commands: ["go test ./..."],
+    });
+    const [view] = coverageFamilyViews([foundFamily]);
     expect(view.found).toBe(true);
-    expect(view.pipeline).toBeNull();
+    expect(view.pipeline).not.toBeNull();
+    expect(view.pipeline?.steps).toEqual([
+      { family: "go", command: "go test ./...", kind: "generate" },
+    ]);
     expect(view.commands).toEqual([]);
+    expect(missingCoveragePipelines([foundFamily])).toEqual([]);
   });
 
   it("survives hostile family payloads without inventing an offer", () => {

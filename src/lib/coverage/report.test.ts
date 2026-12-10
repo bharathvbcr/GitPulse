@@ -415,6 +415,29 @@ describe("formatCoverageReport", () => {
     expect(text).toContain("several minutes");
   });
 
+  it("joins sequential native and command_mode=all commands with 'then'", () => {
+    const report = representativeReport();
+    report.families = [
+      family({
+        family: "native",
+        found: false,
+        tool_ready: true,
+        command_mode: "all",
+        suggested_commands: [
+          "cmake -S . -B build-gitpulse-coverage",
+          "cmake --build build-gitpulse-coverage",
+          "ctest --test-dir build-gitpulse-coverage --output-on-failure",
+          "gcovr -r . build-gitpulse-coverage --lcov build-gitpulse-coverage/lcov.info",
+        ],
+      }),
+    ];
+    const text = formatCoverageReport(report, "/repo");
+    expect(text).toContain(
+      "run `cmake -S . -B build-gitpulse-coverage` then `cmake --build build-gitpulse-coverage` then `ctest --test-dir build-gitpulse-coverage --output-on-failure` then `gcovr -r . build-gitpulse-coverage --lcov build-gitpulse-coverage/lcov.info`",
+    );
+    expect(text).not.toContain("` or `cmake --build");
+  });
+
   it("renders a fully empty report as an explicit no-data header without throwing", () => {
     // Was asserted as "0.0% (0/0 lines)" — the same line a repo whose code is
     // real but entirely uncovered would get. One is "we could not measure",

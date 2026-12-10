@@ -411,6 +411,7 @@
   );
   let missingPipelines = $derived.by<MissingCoveragePipeline[]>(() =>
     familyViews
+      .filter((view) => !view.found)
       .map((view) => view.pipeline)
       .filter((pipeline): pipeline is MissingCoveragePipeline => pipeline !== null),
   );
@@ -1176,7 +1177,7 @@
 
   async function runCoverageFamily(familyName: string) {
     if (runningMissing || runningAll || anyScriptRunning || issueSubmitting) return;
-    const pipeline = missingPipelines.find((item) => item.family === familyName);
+    const pipeline = familyViews.find((view) => view.family === familyName)?.pipeline ?? null;
     if (!pipeline) return;
     runningMissing = true;
     const guard = beginOps();
@@ -1458,16 +1459,18 @@
      ready, so a chip can never stand in for a pipeline whose first step
      installs the tool the command needs. -->
 {#snippet commandChips(view: CoverageFamilyView)}
-  {#each view.commands as cmd (`${view.family}:${cmd}`)}
-    <button
-      type="button"
-      class="gp-btn min-w-0 max-w-full truncate font-mono"
-      data-size="sm"
-      title="Run with Manvi: {cmd}"
-      disabled={runControlsDisabled}
-      onclick={() => void runCoverageScript(view.family, cmd, { durationHint: view.durationHint })}
-    >{cmd}</button>
-  {/each}
+  {#if !(view.family === "native" && view.pipeline?.mode === "all")}
+    {#each view.commands as cmd (`${view.family}:${cmd}`)}
+      <button
+        type="button"
+        class="gp-btn min-w-0 max-w-full truncate font-mono"
+        data-size="sm"
+        title="Run with Manvi: {cmd}"
+        disabled={runControlsDisabled}
+        onclick={() => void runCoverageScript(view.family, cmd, { durationHint: view.durationHint })}
+      >{cmd}</button>
+    {/each}
+  {/if}
 {/snippet}
 
 
@@ -1697,6 +1700,27 @@
             class="shrink-0 text-faint"
             title={foundViews.map((view) => `${view.status.languages.join(", ")} (${view.family}): ${view.status.expected_paths.join(", ")}`).join("\n")}
           >{foundViews.length} other {foundViews.length === 1 ? "report" : "reports"} found</span>
+          {#each foundViews as view (view.family)}
+            {#if view.pipeline}
+              <button
+                type="button"
+                data-coverage-regenerate={view.family}
+                class="gp-btn shrink-0"
+                data-variant="ghost"
+                data-size="sm"
+                title={view.durationHint || `Regenerate ${view.label} coverage with Manvi`}
+                disabled={runControlsDisabled}
+                onclick={() => void runCoverageFamily(view.family)}
+              >
+                {#if activeFamily === view.family}
+                  <LoaderCircle size={11} class="animate-spin" />
+                  Running…
+                {:else}
+                  Regenerate {view.label}
+                {/if}
+              </button>
+            {/if}
+          {/each}
         {/if}
         {#if report.truncated}
           <!-- "scan capped" alone leaves the reader to assume the numbers on
@@ -2063,7 +2087,7 @@
                     First installs: {#each setup as step, i (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{i < setup.length - 1 ? ", " : ""}{/each}
                   </p>
                 {/if}
-                {#if view.commands.length > 0}
+                {#if view.commands.length > 0 && !(view.family === "native" && view.pipeline?.mode === "all")}
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="text-meta text-textMuted shrink-0">Runs</span>
                     {@render commandChips(view)}

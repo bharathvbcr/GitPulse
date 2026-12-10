@@ -290,7 +290,7 @@ export function formatCoverageReport(
         parts.push(`setup ${setup.map((cmd) => `\`${cmd}\``).join(" then ")}`);
       }
       if (commands.length > 0) {
-        const separator = coverageCommandsAreCumulative(family.family) ? " then " : " or ";
+        const separator = coverageCommandsAreCumulative(family) ? " then " : " or ";
         parts.push(`run ${commands.map((cmd) => `\`${cmd}\``).join(separator)}`);
       }
       if (duration) parts.push(duration);

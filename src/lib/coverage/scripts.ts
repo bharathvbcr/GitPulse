@@ -25,12 +25,34 @@ function stringCommands(value: unknown): string[] {
 }
 
 /**
- * Rust workspace and Go module commands are cumulative (every module must
- * run). Other ecosystems expose alternative runners, so the pipeline stops
- * at the first success.
+ * Rust workspace, Go module, and C/C++ sequential commands are cumulative
+ * (`"all"`). Other ecosystems expose alternative runners (`"first_success"`).
+ * When a `CoverageFamilyStatus` carries an explicit `command_mode`, that wins
+ * over the family-name fallback (used only for older cached reports).
  */
-export function coverageCommandsAreCumulative(family: string): boolean {
-  return family === "rust" || family === "go";
+export function coverageCommandsAreCumulative(
+  family: CoverageFamilyStatus | string,
+): boolean {
+  if (family && typeof family === "object") {
+    if (family.command_mode === "all") return true;
+    if (family.command_mode === "first_success") return false;
+    return coverageCommandsAreCumulative(family.family);
+  }
+  return family === "rust" || family === "go" || family === "native";
+}
+
+export function coverageCommandMode(
+  family: CoverageFamilyStatus | string | null | undefined,
+): "all" | "first_success" {
+  if (family && typeof family === "object") {
+    if (family.command_mode === "all" || family.command_mode === "first_success") {
+      return family.command_mode;
+    }
+    return coverageCommandsAreCumulative(family.family) ? "all" : "first_success";
+  }
+  return coverageCommandsAreCumulative(typeof family === "string" ? family : "")
+    ? "all"
+    : "first_success";
 }
 
 /**
@@ -143,7 +165,7 @@ export function coverageFamilyViews(
       !toolReady && typeof family.tool_detail === "string" ? family.tool_detail : "";
 
     let pipeline: MissingCoveragePipeline | null = null;
-    if (!found && generate.length > 0) {
+    if (generate.length > 0) {
       const setup = toolReady ? [] : setupCoverageCommands(family);
       pipeline = {
         family: name,
@@ -151,7 +173,7 @@ export function coverageFamilyViews(
         toolReady,
         toolDetail,
         durationHint,
-        mode: coverageCommandsAreCumulative(name) ? "all" : "first_success",
+        mode: coverageCommandMode(family),
         steps: [
           ...setup.map((command) => ({ family: name, command, kind: "setup" as const })),
           ...generate.map((command) => ({ family: name, command, kind: "generate" as const })),
@@ -185,6 +207,7 @@ export function missingCoveragePipelines(
   families: CoverageFamilyStatus[] | null | undefined,
 ): MissingCoveragePipeline[] {
   return coverageFamilyViews(families)
+    .filter((view) => !view.found)
     .map((view) => view.pipeline)
     .filter((pipeline): pipeline is MissingCoveragePipeline => pipeline !== null);
 }
