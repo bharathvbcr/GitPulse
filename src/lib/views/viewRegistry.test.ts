@@ -44,7 +44,7 @@ describe("viewRegistry", () => {
     // regression would read as "a card exists but nothing navigates to it":
     // every focus target must land on a live section or the Settings dialog.
     const work = VIEW_REGISTRY.work.sections?.map((section) => section.id) ?? [];
-    expect(work).toEqual(["overview", "remote", "tasks"]);
+    expect(work).toEqual(["overview", "remote"]);
     for (const target of MANVI_FOCUS_LIST) {
       const destination = target.destination;
       if (destination.kind === "view") {
@@ -69,7 +69,6 @@ describe("viewRegistry", () => {
   it("keeps declaration order stable, because it is the header order", () => {
     expect(REGISTERED_VIEWS.map((view) => view.id)).toEqual([
       "work",
-      "mavi",
       "code",
       "history",
       "insights",

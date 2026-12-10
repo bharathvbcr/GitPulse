@@ -17,10 +17,10 @@ describe("profiles export/import and presets", () => {
     interfaceStore.reset();
     interfaceStore.setSidebarSide("right");
 
-    const doc = exportProfileDocument(get(interfaceStore), "Workstation", ["view:mavi"]);
+    const doc = exportProfileDocument(get(interfaceStore), "Workstation", ["view:insights"]);
     expect(doc.schema).toBe(PROFILE_SCHEMA_ID);
     expect(doc.settings.sidebarSide).toBe("right");
-    expect(doc.settings.disabledFeatures).toEqual(["view:mavi"]);
+    expect(doc.settings.disabledFeatures).toEqual(["view:insights"]);
 
     const dirtyDoc = {
       ...doc,
@@ -36,7 +36,7 @@ describe("profiles export/import and presets", () => {
     expect(validated.patch.sidebarSide).toBe("right");
     expect(validated.patch.zenMode).toBe(true);
     expect(validated.patch.uiFontScale).toBeUndefined();
-    expect(validated.disabledFeatures).toEqual(["view:mavi"]);
+    expect(validated.disabledFeatures).toEqual(["view:insights"]);
     expect(validated.skippedFields).toEqual(expect.arrayContaining(["uiFontScale", "evilSecretKey"]));
     expect((validated.patch as Record<string, unknown>).evilSecretKey).toBeUndefined();
   });
@@ -47,8 +47,8 @@ describe("profiles export/import and presets", () => {
       name: "Hostile",
       settings: {
         disabledFeatures: [
-          "view:mavi",
-          "view:mavi", // duplicate: Rust refuses a list that names an id twice
+          "view:insights",
+          "view:insights", // duplicate: Rust refuses a list that names an id twice
           "view:work", // pinned: never disableable
           "manvi", // agy's old id: not in the grammar
           "hide:host_load", // wrong separator
@@ -60,7 +60,7 @@ describe("profiles export/import and presets", () => {
       },
     });
     expect(imported.ok).toBe(true);
-    expect(imported.disabledFeatures).toEqual(["view:mavi", "surface:fleet"]);
+    expect(imported.disabledFeatures).toEqual(["view:insights", "surface:fleet"]);
     for (const id of imported.disabledFeatures ?? []) expect(id).toMatch(RUST_SHAPE);
     expect(imported.skippedFields.some((field) => field.includes("manvi"))).toBe(true);
     expect(imported.skippedFields.some((field) => field.includes("view:work"))).toBe(true);
@@ -186,16 +186,16 @@ describe("hidden is cosmetic and disabled is the one off switch", () => {
     const res = validateProfileImport({
       schema: PROFILE_SCHEMA_ID,
       settings: {
-        disabledFeatures: ["surface:fleet", "view:mavi", "section:code:map"],
+        disabledFeatures: ["surface:fleet", "view:history", "section:code:map"],
         hiddenSurfaces: ["fleet", "tasks"],
-        hiddenViews: ["mavi", "insights"],
+        hiddenViews: ["history", "insights"],
         hiddenSections: ["code:map", "insights:storage"],
       },
     });
     expect(res.patch.hiddenSurfaces).toEqual(["tasks"]);
     expect(res.patch.hiddenViews).toEqual(["insights"]);
     expect(res.patch.hiddenSections).toEqual(["insights:storage"]);
-    expect(res.disabledFeatures).toEqual(["surface:fleet", "view:mavi", "section:code:map"]);
+    expect(res.disabledFeatures).toEqual(["surface:fleet", "view:history", "section:code:map"]);
   });
 });
 

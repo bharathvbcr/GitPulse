@@ -23,6 +23,9 @@ function createFocusModeStore() {
     for (const tab of VIEW_TABS) {
       interfaceStore.setViewHidden(tab, hiddenSet.has(tab));
     }
+    if (next.active && get(interfaceStore).globalSurface !== "repository") {
+      interfaceStore.setGlobalSurface("repository");
+    }
     if (get(repoStore).currentPath) {
       repoStore.setActiveTab(next.activeTab);
       repoStore.setTerminalOpen(next.dockExpanded);
@@ -32,7 +35,7 @@ function createFocusModeStore() {
   return {
     subscribe: state.subscribe,
     getState: () => get(state),
-    enter(preferredTab: "work" | "mavi" = "work"): FocusPresetState {
+    enter(preferredTab: ViewTab = "work"): FocusPresetState {
       const iface = get(interfaceStore);
       const repo = get(repoStore);
       const current = get(state);
@@ -56,7 +59,7 @@ function createFocusModeStore() {
       applyToApp(next);
       return next;
     },
-    toggle(preferredTab: "work" | "mavi" = "work"): FocusPresetState {
+    toggle(preferredTab: ViewTab = "work"): FocusPresetState {
       return get(state).active ? this.exit() : this.enter(preferredTab);
     },
   };

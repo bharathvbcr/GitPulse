@@ -116,8 +116,10 @@
     if (forgeImportOpen) forgeImportMounted = true;
   });
 
-  let { repositoryPath = null, active = true, acceptsOpenRequests = false }: {
+  let { repositoryPath = null, activeRepositoryPath = null, active = true, acceptsOpenRequests = false }: {
     repositoryPath?: string | null;
+    /** Active repository in the shell; automatically scopes the global Tasks rail view on entry. */
+    activeRepositoryPath?: string | null;
     active?: boolean;
     /** Only the global board opens a task asked for from elsewhere (`taskOpen.ts`). */
     acceptsOpenRequests?: boolean;
@@ -1169,7 +1171,7 @@
     onError: (cause) => { if (!disposed) liveNotice = `${failure("keep", "live updates running", cause)} Use Refresh.`; },
   });
   function scheduleRefresh() { background.schedule(); }
-  async function initialize(path: string | null = repositoryPath) {
+  async function initialize(path: string | null = repositoryPath ?? activeRepositoryPath) {
     const ticket = ++initializationRevision;
     revision++; unreadRevision++; initialized = false; loading = true; catalogError = "";
     try {
@@ -1180,7 +1182,7 @@
       if (!disposed && ticket === initializationRevision) initialized = true;
     } catch (cause) { if (!disposed && ticket === initializationRevision) { catalogError = failure("load", "tasks", cause); loading = false; } }
   }
-  $effect(() => { const path = repositoryPath; untrack(() => { void initialize(path); }); });
+  $effect(() => { const path = repositoryPath ?? activeRepositoryPath; untrack(() => { void initialize(path); }); });
   // The back link from a terminal session (see `taskOpen.ts`). Waits for the
   // board to finish starting — its restore of the last open tab would
   // otherwise replace the task asked for — and for any edit in progress,

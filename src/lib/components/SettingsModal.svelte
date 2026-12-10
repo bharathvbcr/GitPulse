@@ -70,8 +70,11 @@
   import { repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
   import {
+    SETTINGS_CATEGORIES,
     SETTINGS_SECTIONS,
     isSettingsSectionId,
+    type SettingsCategory,
+    type SettingsSection,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import {
@@ -167,10 +170,13 @@
 
   let {
     isOpen = false,
+    embedded = false,
     requestedSection = null,
     onClose,
   }: {
     isOpen?: boolean;
+    /** When true, renders as a full-bleed Settings workspace view reachable from the Activity Rail. */
+    embedded?: boolean;
     requestedSection?: SettingsSectionId | null;
     onClose?: () => void;
   } = $props();
@@ -929,15 +935,27 @@
       title: `Render a tab as ${width} columns`,
     }));
 
+  const groupedRailCategories = $derived.by((): readonly { category: SettingsCategory; entries: SettingsSection[] }[] => {
+    const visibleById = new Map(railSections.map((entry) => [entry.id, entry]));
+    return SETTINGS_CATEGORIES.map((category) => ({
+      category,
+      entries: category.sections
+        .map((id) => visibleById.get(id))
+        .filter((entry): entry is SettingsSection => entry !== undefined),
+    })).filter((group) => group.entries.length > 0);
+  });
+
 </script>
 
 {#if isOpen}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    role="dialog"
-    aria-modal="true"
+    role={embedded ? "region" : "dialog"}
+    aria-modal={embedded ? undefined : "true"}
     aria-labelledby="settings-modal-title"
+    data-testid={embedded ? "settings-view" : "settings-modal"}
     tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && onClose?.()}
+    onclick={(e) => !embedded && e.target === e.currentTarget && onClose?.()}
     onkeydown={(e) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
@@ -945,20 +963,24 @@
         searchInputEl?.select();
         return;
       }
-      return isDialogEscape(e) && onClose?.();
+      return !embedded && isDialogEscape(e) && onClose?.();
     }}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim {peekPreview ? 'bg-black/5' : 'bg-black/40'} flex items-center justify-center p-4 select-none gp-gpu transition-colors"
-    style="z-index: {LAYERS.MODAL}"
+    class={embedded
+      ? "flex-1 flex flex-col min-h-0 min-w-0 bg-background select-none"
+      : `gp-scrim ${peekPreview ? 'bg-black/5' : 'bg-black/40'} flex items-center justify-center p-4 select-none gp-gpu transition-colors`}
+    style={embedded ? undefined : `z-index: ${LAYERS.MODAL}`}
   >
     <div
-      use:trapFocus
+      use:trapFocus={{ enabled: !embedded }}
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
-      class="w-full max-w-5xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
+      class={embedded
+        ? "flex-1 min-h-0 min-w-0 flex flex-col font-sans text-xs bg-background overflow-hidden"
+        : `w-full max-w-5xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu transition-opacity ${peekPreview ? 'opacity-25 hover:opacity-95' : ''}`}
     >
-      <div class="px-6 pt-5 pb-4 flex items-center justify-between gap-4 shrink-0">
+      <div class="px-6 pt-5 pb-4 flex items-center justify-between gap-4 shrink-0 {embedded ? 'bg-surface/60' : ''}">
         <div
           id="settings-modal-title"
           class="flex items-center gap-2.5 text-base font-semibold text-textPrimary shrink-0"
@@ -1013,29 +1035,31 @@
           >
             Modified
           </button>
-          <button
-            type="button"
-            class="gp-icon-btn {peekPreview ? 'text-accent' : ''}"
-            data-size="sm"
-            aria-pressed={peekPreview}
-            title="Peek workspace & wallpaper behind Settings"
-            onclick={() => (peekPreview = !peekPreview)}
-          >
-            {#if peekPreview}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
-          </button>
-          <button
-            type="button"
-            class="gp-icon-btn"
-            data-size="sm"
-            aria-label="Close settings"
-            onclick={onClose}
-          >
-            <X size={15} />
-          </button>
+          {#if !embedded}
+            <button
+              type="button"
+              class="gp-icon-btn {peekPreview ? 'text-accent' : ''}"
+              data-size="sm"
+              aria-pressed={peekPreview}
+              title="Peek workspace & wallpaper behind Settings"
+              onclick={() => (peekPreview = !peekPreview)}
+            >
+              {#if peekPreview}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              aria-label="Close settings"
+              onclick={onClose}
+            >
+              <X size={15} />
+            </button>
+          {/if}
         </div>
       </div>
 
-      <!-- Category rail + panel. Both scroll independently so a long panel
+      <!-- Five-category rail + panel. Both scroll independently so a long panel
            can never push the rail (or the footer) out of a 900x600 window. -->
       <div class="flex flex-1 min-h-0">
         <div
@@ -1043,32 +1067,39 @@
           role="tablist"
           aria-label="Settings sections"
           aria-orientation="vertical"
-          class="w-52 shrink-0 overflow-y-auto bg-surfaceHover/30 px-3 py-3 flex flex-col gap-0.5"
+          class="w-52 shrink-0 overflow-y-auto bg-surfaceHover/30 px-3 py-3 flex flex-col gap-3"
         >
-          {#each railSections as entry (entry.id)}
-            {@const Icon = SECTION_ICONS[entry.id]}
-            {@const active = activeSection === entry.id}
-            {@const modified = isSectionModified(entry.id, $interfaceStore)}
-            <button
-              type="button"
-              role="tab"
-              id="settings-tab-{entry.id}"
-              aria-selected={active}
-              aria-controls="settings-panel-{entry.id}"
-              tabindex={active ? 0 : -1}
-              onclick={() => (activeSection = entry.id)}
-              onkeydown={onRailKeydown}
-              title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
-              class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
-                ? 'bg-surface text-accent font-semibold shadow-xs'
-                : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
-            >
-              <Icon size={14} class="shrink-0" />
-              <span class="truncate flex-1">{entry.label}</span>
-              {#if modified}
-                <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
-              {/if}
-            </button>
+          {#each groupedRailCategories as { category, entries } (category.id)}
+            <div class="flex flex-col gap-0.5" data-settings-category={category.id}>
+              <div class="px-3 pb-1 gp-label text-textMuted">
+                {category.label}
+              </div>
+              {#each entries as entry (entry.id)}
+                {@const Icon = SECTION_ICONS[entry.id]}
+                {@const active = activeSection === entry.id}
+                {@const modified = isSectionModified(entry.id, $interfaceStore)}
+                <button
+                  type="button"
+                  role="tab"
+                  id="settings-tab-{entry.id}"
+                  aria-selected={active}
+                  aria-controls="settings-panel-{entry.id}"
+                  tabindex={active ? 0 : -1}
+                  onclick={() => (activeSection = entry.id)}
+                  onkeydown={onRailKeydown}
+                  title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
+                  class="w-full flex items-center gap-2.5 rounded-lg px-3 py-1.5 text-left text-xs transition-colors {active
+                    ? 'bg-surface text-accent font-semibold shadow-xs'
+                    : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
+                >
+                  <Icon size={14} class="shrink-0" />
+                  <span class="truncate flex-1">{entry.label}</span>
+                  {#if modified}
+                    <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
           {/each}
           {#if noMatches}
             <p class="px-3 py-2 text-micro text-textMuted">

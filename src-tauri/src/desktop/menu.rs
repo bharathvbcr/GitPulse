@@ -56,10 +56,9 @@ const VIEW_TAB_BINDINGS_MACOS: &[(&str, &str, &str)] = &[
     (actions::TAB_CODE, "Code", "CmdOrCtrl+Alt+1"),
     (actions::TAB_HISTORY, "History", "CmdOrCtrl+Alt+2"),
     (actions::TAB_INSIGHTS, "Insights", "CmdOrCtrl+Alt+3"),
-    (actions::TAB_MAVI, "Mavi", "CmdOrCtrl+Alt+4"),
 ];
 
-/// View-menu digit shortcuts on Windows and Linux: Ctrl+Shift+1–4. Not
+/// View-menu digit shortcuts on Windows and Linux: Ctrl+Shift+1–3. Not
 /// Ctrl+Alt+digit, which is AltGr on many keyboard layouts and so types a
 /// character instead of reaching the menu; not Alt+digit, which the webview
 /// owns for sections. Ctrl+Shift is also the off-macOS convention the
@@ -68,7 +67,6 @@ const VIEW_TAB_BINDINGS_OTHER: &[(&str, &str, &str)] = &[
     (actions::TAB_CODE, "Code", "Ctrl+Shift+1"),
     (actions::TAB_HISTORY, "History", "Ctrl+Shift+2"),
     (actions::TAB_INSIGHTS, "Insights", "Ctrl+Shift+3"),
-    (actions::TAB_MAVI, "Mavi", "Ctrl+Shift+4"),
 ];
 
 /// Nine digits are available; consolidation frees them as views merge, and

@@ -9,12 +9,12 @@ import {
 /**
  * One-click "Agent Focus" layout preset over `viewVisibility.ts`.
  *
- * Keeps Work and Mavi (Agents) plus the Terminal dock front and center while
- * hiding secondary Code, History, and Insights tabs from the header bar.
+ * Keeps Work plus the Terminal dock front and center while hiding secondary
+ * Code, History, and Insights tabs from the repository view bar.
  * Exiting restores the user's exact pre-focus hidden-view list, active tab,
  * and dock state in one click.
  */
-export const AGENT_FOCUS_VISIBLE_VIEWS: readonly ViewTab[] = ["work", "mavi"] as const;
+export const AGENT_FOCUS_VISIBLE_VIEWS: readonly ViewTab[] = ["work"] as const;
 export const AGENT_FOCUS_HIDDEN_VIEWS: readonly ViewTab[] = [
   "code",
   "history",
@@ -60,11 +60,10 @@ export function isAgentFocusActive(state: FocusPresetState): boolean {
  */
 export function enterAgentFocus(
   state: FocusPresetState,
-  preferredTab: "work" | "mavi" = "work",
+  preferredTab: ViewTab = "work",
 ): FocusPresetState {
   if (state.active) return state;
-  const keepCurrent =
-    state.activeTab === "work" || state.activeTab === "mavi";
+  const keepCurrent = state.activeTab === "work";
   return {
     active: true,
     hiddenViews: [...AGENT_FOCUS_HIDDEN_VIEWS],
@@ -97,7 +96,7 @@ export function exitAgentFocus(state: FocusPresetState): FocusPresetState {
 /** One-click toggle between Agent Focus and the user's normal layout. */
 export function toggleAgentFocus(
   state: FocusPresetState,
-  preferredTab: "work" | "mavi" = "work",
+  preferredTab: ViewTab = "work",
 ): FocusPresetState {
   return state.active
     ? exitAgentFocus(state)

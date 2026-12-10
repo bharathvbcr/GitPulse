@@ -18,7 +18,6 @@
   import { showMaviThread } from "../../mavi/navigate";
   import type { ThreadRecord, ThreadStatus } from "../../mavi/threads";
   import { toastStore } from "../../stores/toastStore";
-  import { repoStore } from "../../stores/repoStore";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { sessionAlerts, loadSessionAlerts } from "../../stores/sessionAlertsStore";
   import {
@@ -34,7 +33,7 @@
   // The whole store publishes on every poll; a derived of the one field read
   // here compares by value, so the attendance effect below re-runs on a tab
   // switch, not on every status refresh.
-  const maviTabActive = $derived($repoStore.activeTab === "mavi");
+  const maviTabActive = $derived($interfaceStore.globalSurface === "agents");
   const seen = new Map<string, ThreadStatus>();
   const announced = new Map<string, number>();
   let profileMutedRepos = $state<string[]>([]);

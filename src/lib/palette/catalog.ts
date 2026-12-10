@@ -35,7 +35,7 @@ import { toastStore } from "../stores/toastStore";
 /** The most Mavi threads the palette lists by name. */
 const MAX_PALETTE_THREADS = 12;
 
-const icons = { work: GitBranch, mavi: MessagesSquare, code: FileCode, history: Search, insights: Percent };
+const icons = { work: GitBranch, code: FileCode, history: Search, insights: Percent };
 /** Palette phrases for the Manvi cards Policy used to hold, by focus target. */
 const MANVI_PALETTE_LABELS: Readonly<Record<ManviFocusId, string>> = {
   harness: "Open Manvi policy settings — connection and capability boundary",
