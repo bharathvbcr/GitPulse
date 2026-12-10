@@ -386,7 +386,7 @@
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
-  import { composeMaviThread } from "../mavi/navigate";
+  import { sendToMaviForWorktree, type MaviDispatchOutcome } from "../mavi/navigate";
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
     dispatchReviewCommentsToAgent,
@@ -1216,6 +1216,7 @@
     if (reviewComments.length === 0 || sendingReviewComments) return;
     sendingReviewComments = true;
     try {
+      let maviOutcome: MaviDispatchOutcome | null = null;
       const res = await dispatchReviewCommentsToAgent(
         reviewComments,
         {
@@ -1225,15 +1226,25 @@
         },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
-          sendToMavi: (text) => composeMaviThread(text),
+          sendToMavi: async (text) => {
+            maviOutcome = await sendToMaviForWorktree(text, $currentRepoPath);
+          },
         },
       );
       if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
-        );
+        const plural = reviewComments.length === 1 ? "" : "s";
+        if (target === "mavi") {
+          const mode = (maviOutcome as MaviDispatchOutcome | null)?.mode;
+          toastStore.success(
+            mode === "sent"
+              ? `Sent ${reviewComments.length} review comment${plural} to active Mavi thread.`
+              : mode === "prefilled"
+                ? `Prefilled active Mavi thread composer with ${reviewComments.length} review comment${plural}.`
+                : `Opened Mavi composer with ${reviewComments.length} review comment${plural}.`,
+          );
+        } else {
+          toastStore.success(`Sent ${reviewComments.length} review comment${plural} to agent.`);
+        }
       }
     } finally {
       sendingReviewComments = false;

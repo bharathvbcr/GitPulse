@@ -259,6 +259,15 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+/** Checkpoint recorded under `refs/gitpulse/turns/` when a local turn ends. */
+export interface TurnCheckpointRef {
+  readonly refName: string | null;
+  readonly id: string | null;
+  readonly commit: string | null;
+  readonly outcome: string;
+  readonly reason: string | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -277,6 +286,8 @@ export interface ThreadState {
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
+  /** Local turn checkpoints recorded at turn boundaries, keyed by turn number. */
+  turnCheckpoints: Record<number, TurnCheckpointRef>;
   stderr: string[];
   ended: string | null;
   lastSeq: number;

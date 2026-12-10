@@ -1656,38 +1656,119 @@ impl Session {
         }
     }
 
-    /// Fingerprints the worktree again and records what moved during the turn,
-    /// off the processor thread (git status can take seconds).
+    /// Fingerprints the worktree again, captures a local turn checkpoint under
+    /// `refs/gitpulse/turns/`, and records what moved during the turn off the
+    /// processor thread (git status and checkpointing can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
         let Some(baseline) = baseline else {
             let no_repo = self.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
-            if let Some(files) = unbaselined_turn_files(no_repo, turn) {
+            let checkpoint = if !no_repo {
+                Self::capture_local_turn_checkpoint(&self.target, &self.id, turn)
+            } else {
+                None
+            };
+            if let Some(mut files) = unbaselined_turn_files(no_repo, turn) {
+                if let Some(cp) = checkpoint {
+                    files["checkpoint"] = cp;
+                }
                 self.note("mavi_turn_files", files);
+            } else if let Some(cp) = checkpoint {
+                self.note("mavi_turn_checkpoint", json!({"turn": turn, "checkpoint": cp}));
             }
             return;
         };
         let target = self.target.clone();
         let me = Arc::clone(self);
         let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+            let checkpoint = Self::capture_local_turn_checkpoint(&target, &me.id, turn);
             match take_fingerprint(&target).and_then(|print| {
                 print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
             }) {
                 Ok(after) => {
                     let moved = worktree::moved(&baseline, &after);
-                    me.note(
-                        "mavi_turn_files",
-                        json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
-                    );
+                    let mut payload = json!({
+                        "turn": turn,
+                        "available": true,
+                        "partial": baseline.partial || after.partial,
+                        "moved": moved,
+                    });
+                    if let Some(cp) = checkpoint {
+                        payload["checkpoint"] = cp;
+                    }
+                    me.note("mavi_turn_files", payload);
                 }
                 Err(reason) => {
-                    me.note(
-                        "mavi_turn_files",
-                        json!({"turn": turn, "available": false, "reason": reason}),
-                    );
+                    let mut payload = json!({
+                        "turn": turn,
+                        "available": false,
+                        "reason": reason,
+                    });
+                    if let Some(cp) = checkpoint {
+                        payload["checkpoint"] = cp;
+                    }
+                    me.note("mavi_turn_files", payload);
                 }
             }
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
+    }
+
+    /// Captures a local turn-end checkpoint under `refs/gitpulse/turns/` and
+    /// returns its wire metadata. Remote SSH targets return `None`.
+    fn capture_local_turn_checkpoint(
+        target: &MaviTarget,
+        session_id: &str,
+        turn: u32,
+    ) -> Option<Value> {
+        let MaviTarget::Local { root } = target else {
+            return None;
+        };
+        let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+        let label = format!("Mavi turn {turn}");
+        let result = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+            root,
+            &crate::engine::turn_checkpoint::CaptureRequest {
+                event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                session_id: Some(session_id),
+                label: Some(&label),
+            },
+            &cfg,
+        );
+        crate::ledger::record_turn_checkpoint_event(
+            root,
+            Some(session_id),
+            result.event.as_str(),
+            result.outcome.as_str(),
+            result.reason.as_deref(),
+            result.ref_name.as_deref(),
+            result.head.as_deref(),
+            &json!({
+                "untracked_found": result.omissions.untracked_found,
+                "untracked_admitted": result.omissions.untracked_admitted,
+                "untracked_omitted": result.omissions.untracked_omitted(),
+                "env_files": result.omissions.env_files,
+                "secret_flagged": result.omissions.secret_flagged,
+                "unreadable_or_special": result.omissions.unreadable_or_special,
+                "too_large": result.omissions.too_large,
+                "nested_repos": result.omissions.nested_repos,
+                "tool_state": result.omissions.tool_state,
+                "wholesale": result.omissions.wholesale,
+                "wholesale_detail": result.omissions.wholesale_detail,
+                "cap_files": result.omissions.cap_files,
+                "cap_bytes": result.omissions.cap_bytes,
+                "found_bytes": result.omissions.found_bytes,
+                "pruned": result.pruned,
+                "prune_error": result.prune_error,
+            }),
+            cfg.now_ms,
+        );
+        Some(json!({
+            "ref_name": result.ref_name,
+            "id": result.id,
+            "commit": result.commit,
+            "outcome": result.outcome.as_str(),
+            "reason": result.reason,
+        }))
     }
 }
 
@@ -2154,6 +2235,21 @@ read never
         assert!(
             moved.contains(&"a.txt") && moved.contains(&"made-by-shell.txt"),
             "{moved:?}"
+        );
+        let checkpoint_ref = turn["checkpoint"]["ref_name"]
+            .as_str()
+            .expect("local turn should record a checkpoint ref");
+        assert!(
+            checkpoint_ref.starts_with("refs/gitpulse/turns/"),
+            "unexpected checkpoint ref: {checkpoint_ref}"
+        );
+        assert!(
+            matches!(
+                turn["checkpoint"]["outcome"].as_str(),
+                Some("captured" | "unchanged")
+            ),
+            "unexpected checkpoint outcome: {:?}",
+            turn["checkpoint"]
         );
 
         // The answer echoed the agent's own input.
