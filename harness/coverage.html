@@ -146,7 +146,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         const select = document.querySelector(`select[aria-label="${label}"]`);
         select.value = value; select.dispatchEvent(new Event("change", { bubbles: true })); await tick();
       };
-      const launch = async agent => { await choose("Coverage coding agent", agent); button(agent === "codex" ? "Run in Codex" : "Run in Claude Code").click(); };
+      const launch = async agent => { await choose("Coverage coding agent", agent); visible("button").find(node => (node.getAttribute("aria-label") || "").endsWith(agent === "codex" ? " in Codex" : " in Claude Code")).click(); };
       // Derived, never transcribed. The renderer sends only the prompt; the
       // notification and permission flags are added by the backend at spawn
       // (`terminal_command::notify_flags`), so they never reach this mock.
@@ -165,7 +165,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         let copiedText = "";
         try {
           await until(() => prompt().includes("TypeScript"));
-          check("empty coverage can copy and run", !button("Copy agent prompt").disabled && !button("Run in Claude Code").disabled);
+          check("empty coverage can copy and run", !button("Copy prompt for coverage agent").disabled && !button("Generate coverage in Claude Code").disabled);
           check("empty coverage is unmeasured", prompt().includes("No coverage data"));
           check("scanner-owned path is included", prompt().includes("coverage/coverage-final.json"));
           // A qualified measurement has to say what qualifies it. The header
@@ -176,11 +176,11 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           document.querySelector("summary").click(); await tick();
           check("preview is read-only and visible", document.querySelector("textarea").readOnly && document.querySelector("textarea").getBoundingClientRect().height > 0);
           window.__gpStubs.set("clipboard", { writeText: async text => { copiedText = text; } });
-          button("Copy agent prompt").click(); await wait();
+          button("Copy prompt for coverage agent").click(); await wait();
           check("copy equals preview", copiedText === prompt());
-          check("copy success is visible", !!button("Agent prompt copied"));
+          check("copy success is visible", !!button("Copied coverage agent prompt"));
           button("Measured coverage").click(); button("Rescan coverage artifacts").click(); await until(() => prompt().includes("62.5%"));
-          check("fresh report resets copy feedback", !!button("Copy agent prompt"));
+          check("fresh report resets copy feedback", !!button("Copy prompt for coverage agent"));
           check("measured snapshot is included", prompt().includes("10/16 lines"));
           await until(() => !!button("Next missed block") && !button("Next missed block").disabled);
           mode = "slow-detail";
@@ -224,11 +224,11 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
           check("external scan recovery clears stale status", !prompt().includes("last scan failed"));
           button("Failed scan").click(); button("Rescan coverage artifacts").click(); await until(() => prompt().includes("last scan failed"));
           check("failed scan retains previous snapshot", prompt().includes("62.5%"));
-          check("failed scan keeps actions available", !button("Run in Claude Code").disabled);
+          check("failed scan keeps actions available", !visible("button").find(node => (node.getAttribute("aria-label") || "").endsWith(" in Claude Code")).disabled);
           window.__gpStubs.set("clipboard", { writeText: async () => { throw new Error("fixture denied"); } });
           document.execCommand = () => false;
-          button("Copy agent prompt").click(); await until(() => document.body.textContent.includes("Couldn't copy the prompt.") && document.body.textContent.includes("Select and copy it from the preview."));
-          check("failed copy exposes manual preview", document.querySelector("details").open && !button("Copy agent prompt").disabled);
+          button("Copy prompt for coverage agent").click(); await until(() => document.body.textContent.includes("Couldn't copy the prompt.") && document.body.textContent.includes("Select and copy it from the preview."));
+          check("failed copy exposes manual preview", document.querySelector("details").open && !button("Copy prompt for coverage agent").disabled);
           mode = "empty";
           const expectedPrompt = prompt();
           await launch("codex");

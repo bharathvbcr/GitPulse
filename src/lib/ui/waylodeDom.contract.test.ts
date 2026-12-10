@@ -74,7 +74,7 @@ describe("recovery doors are outside what a mod can style", () => {
     for (const [source, anchor] of [
       [statusBar, 'data-tour="palette"'],
       [statusBar, "onclick={openShortcuts}"],
-      [app, 'aria-label="Open Diagnostics"'],
+      [app, 'title="Diagnostics — errors, warnings and crash logs"'],
     ] as const) {
       expect(tagAround(source, anchor), anchor).toContain('data-waylode-protected="true"');
     }

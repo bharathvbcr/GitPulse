@@ -3062,13 +3062,13 @@
           <!-- Unread is a call for attention, so it is a corner badge on the
                icon; the archived total is only a size, so it reads as muted
                text beside the icon. Both stay the button's whole text. -->
-          <button type="button" class="gp-icon-btn relative" aria-pressed={showInbox} aria-label="Inbox" title={unreadError ? `Notifications unavailable: ${unreadError}` : "Inbox"} onclick={() => { showInbox = !showInbox; }}>
+          <button type="button" class="gp-icon-btn relative" aria-pressed={showInbox} aria-label={!unreadError && unread > 0 ? `Inbox, ${unread} unread` : "Inbox"} title={unreadError ? `Notifications unavailable: ${unreadError}` : "Inbox"} onclick={() => { showInbox = !showInbox; }}>
             <Inbox size={13} />
-            {#if !unreadError && unread > 0}<span class="gp-attention-badge bg-accent text-onAccent!">{unread}</span>{/if}
+            {#if !unreadError && unread > 0}<span class="gp-attention-badge bg-accent text-onAccent!" aria-hidden="true">{unread}</span>{/if}
           </button>
-          <button type="button" class="gp-icon-btn" aria-pressed={showArchive} aria-controls="task-archive-dock" aria-label="Archive" title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showArchive = !showArchive; }}>
+          <button type="button" class="gp-icon-btn" aria-pressed={showArchive} aria-controls="task-archive-dock" aria-label={archivedCount > 0 ? `Archive, ${archivedCount} archived` : "Archive"} title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showArchive = !showArchive; }}>
             <Archive size={13} />
-            {#if archivedCount > 0}<span class="tally">{archivedCount}</span>{/if}
+            {#if archivedCount > 0}<span class="tally" aria-hidden="true">{archivedCount}</span>{/if}
           </button>
         {/if}
         <button type="button" class="gp-icon-btn" aria-label="Refresh" title="Refresh" onclick={() => { void boardAgents.refresh(); checkoutToken++; void explicitRefresh(); }} disabled={refreshing || blank || (!initialized && loading)}><RefreshCw size={13} /></button>

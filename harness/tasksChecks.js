@@ -599,10 +599,11 @@ const settle = async (ms = 30) => {
 // the assertion, and a popover that stays still fails it.
 const untilGone = async probe => { for (const end = Date.now() + 3000; probe() && Date.now() < end;) await settle(30); };
 const wait = async (predicate, budgetMs = 15_000) => { const deadline = Date.now() + budgetMs; while (Date.now() < deadline) { if (predicate()) return; await settle(); } throw Error(`Timed out waiting for task UI [${describeForeground()}]`); };
-const aliases = {"Quick Enhance":"Quick Enhance…","Add task to Ready":"New task in Ready","Close workspace details":"Close workspace settings", "Refresh tasks":"Refresh", "List view":"List", "Board view":"Board", "Duplicate task…":"Duplicate…", "Delete task":"Delete",  "Copy for agent":"Copy task for an AI agent"};
+const aliases = {"Quick Enhance":"Quick Enhance…","Add task to Ready":"New task in Ready","Close workspace details":"Close workspace settings", "Refresh tasks":"Refresh", "List view":"List", "Board view":"Board", "Duplicate task…":"Duplicate…", "Delete task":"Delete",  "Copy for agent":"Copy for agent — task packet"};
 const button = (text, within = root) => [...within.querySelectorAll("button")].find(el => {
   const names = [text, aliases[text]].filter(Boolean);
-  return names.includes(el.textContent.trim()) || names.includes(el.getAttribute("aria-label")) || names.includes(el.querySelector(":scope > span.flex-1")?.textContent.trim());
+  const aria = el.getAttribute("aria-label");
+  return names.includes(el.textContent.trim()) || names.some(n => aria === n || aria?.startsWith(`${n}, `)) || names.includes(el.querySelector(":scope > span.flex-1")?.textContent.trim());
 });
 const field = (text) => [...root.querySelectorAll(".task-editor label")].find(el => el.firstChild?.textContent.trim() === (text === "Due date" || text === "Due" ? "Due" : text === "Custom type" ? "Type" : text))?.querySelector("input,textarea,select");
 // The label carries the engine's name, so matching on text alone stopped
@@ -2430,7 +2431,10 @@ if (params.has("check")) {
     const archive = () => root.querySelector('[data-testid="task-archive"]');
     const archiveRows = () => [...root.querySelectorAll('[data-testid="task-archive-row"]')];
     const archiveSummaryText = () => root.querySelector('[data-testid="task-archive-summary"]')?.textContent.replace(/\s+/g, " ").trim();
-    const archiveToggle = () => [...root.querySelectorAll("header button")].find(el => el.getAttribute("aria-label") === "Archive");
+    const archiveToggle = () => [...root.querySelectorAll("header button")].find(el => {
+      const label = el.getAttribute("aria-label") ?? "";
+      return label === "Archive" || label.startsWith("Archive, ");
+    });
     // Counted from the fixture rather than written as a literal: earlier
     // checks move tasks between columns and delete some, so a hard-coded
     // total would measure this block's position in the script, not the archive.
@@ -4003,7 +4007,7 @@ if (params.has("check")) {
       const drawn = root.textContent;
       const banned = ["GLOBAL BOARD", "WORKSPACE BOARD", "REPOSITORY BOARD", "Drop a Git repository", "Drop a task here", "Activity inbox", "Add repositories to start creating linked tasks"];
       check(`the board chrome carries none of the generic marketing labels (${banned.filter(label => drawn.includes(label)).join(", ")})`, banned.every(label => !drawn.includes(label)));
-      check("the header offers New task and an Inbox", Boolean(button("New task")) && Boolean(root.querySelector('[aria-label="Inbox"]')));
+      check("the header offers New task and an Inbox", Boolean(button("New task")) && Boolean(root.querySelector('[aria-label="Inbox"], [aria-label^="Inbox, "]')));
       const urgent = card("task-2")?.querySelector('[aria-label$=" priority"]');
       check("a card names its priority for a screen reader, not by colour alone", /^High priority$/.test(urgent?.getAttribute("aria-label") ?? ""));
 
@@ -4019,7 +4023,7 @@ if (params.has("check")) {
           notice(50, "run_quarantined", "Coding agent was quarantined"),
         ];
         // (This is the notification inbox, not a board column.)
-        const toggle = root.querySelector('.gp-icon-btn[aria-label="Inbox"]');
+        const toggle = root.querySelector('.gp-icon-btn[aria-label="Inbox"], .gp-icon-btn[aria-label^="Inbox, "]');
         const inbox = () => root.querySelector('section.inbox[aria-label="Inbox"]');
         if (!inbox()) toggle.click();
         // Three notices are a pile: the front card and a button that spreads them.

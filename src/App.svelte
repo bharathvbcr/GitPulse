@@ -1823,13 +1823,14 @@
       <button
         onclick={() => (isDiagnosticsOpen = true)}
         title="Diagnostics — errors, warnings and crash logs"
-        aria-label="Open Diagnostics"
         data-waylode-protected="true"
+        aria-label={diagnosticErrorCount > 0 ? `Open Diagnostics, ${diagnosticErrorCount} ${diagnosticErrorCount === 1 ? "error" : "errors"}` : "Open Diagnostics"}
         class="gp-icon-btn relative"
       >
         <Bug size={14} />
         {#if diagnosticErrorCount > 0}
           <span
+            aria-hidden="true"
             class="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-danger text-white text-micro leading-[15px] font-semibold text-center"
             title="{diagnosticErrorCount} error{diagnosticErrorCount === 1 ? '' : 's'} recorded"
           >

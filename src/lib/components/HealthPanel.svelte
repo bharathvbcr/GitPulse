@@ -1408,7 +1408,7 @@
         class="gp-btn"
         data-size="sm"
         title="Copy the prompt for an agent session you already have open"
-        aria-label={agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}
+        aria-label={agentCopied ? "Copied health agent prompt" : "Copy prompt for health agent"}
         disabled={!agentPrompt}
         onclick={() => void copyHealthAgentPrompt()}
       >

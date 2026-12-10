@@ -170,13 +170,13 @@ export async function runHealthChecks(ctx) {
     await startLaunch();
     check("the channel is free for the next launch after an aborted one", () => get(terminalLaunchRequests) !== null);
     terminalLaunchRequests.take(REPO).complete(); await wait();
-    button("Copy health agent prompt").click(); await wait();
+    button("Copy prompt for health agent").click(); await wait();
     check("Copy prompt copies the prompt for this repository", () => copied.at(-1).includes(REPO));
-    await until(() => !!button("Copy health agent prompt"));
+    await until(() => !!button("Copy prompt for health agent"));
     const execBefore = document.execCommand;
     setClipboard(async () => { throw new Error("fixture denied"); });
     document.execCommand = () => false;
-    button("Copy health agent prompt").click(); await wait();
+    button("Copy prompt for health agent").click(); await wait();
     check("a refused prompt copy says so and opens the preview to copy from", () =>
       has(agentBar(), "Couldn't copy the prompt. Open Preview prompt and copy it from there.") && !!agentBar().querySelector('button[aria-expanded="true"]'));
     document.execCommand = execBefore;
