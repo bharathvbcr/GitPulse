@@ -220,6 +220,14 @@ fn launch_with(
     // A refusal here, before Manvi is asked, hands the repository back like
     // any other: left at `prepared`, the row would hold it until expiry.
     terminal_launch::revalidate(&row).map_err(|error| release_unclaimed(state, &id, error))?;
+    let launch_cwd = row["item"]["cwd"].as_str().unwrap_or("");
+    crate::insights::spend::check_launch_gate(launch_cwd, None).map_err(|reason| {
+        release_unclaimed(
+            state,
+            &id,
+            WorkbenchError::new("spend_breaker_tripped", reason),
+        )
+    })?;
     let isolation_policy =
         crate::isolation::effective::effective_isolation_policy().map_err(|msg| {
             release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
@@ -622,6 +630,12 @@ pub(super) fn follow_up_with(
             "invalid_state",
             "This managed attempt has no running process to send a follow-up to.",
         ));
+    }
+    if message.is_some() {
+        let cwd = row["item"]["cwd"].as_str().unwrap_or("");
+        let session_id = row["item"]["provider_thread_id"].as_str();
+        crate::insights::spend::check_launch_gate(cwd, session_id)
+            .map_err(|reason| WorkbenchError::new("spend_breaker_tripped", reason))?;
     }
     follow_up_answer(call(OP_CONTINUE, continue_params(id, request_id, message)))
 }

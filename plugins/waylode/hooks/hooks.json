@@ -2,6 +2,16 @@
   "hooks": {
     "PreToolUse": [
       {
+        "matcher": "^.*$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook spend-gate",
+            "timeout": 10
+          }
+        ]
+      },
+      {
         "matcher": "^(Edit|MultiEdit|NotebookEdit|Write)$",
         "hooks": [
           {

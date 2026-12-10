@@ -161,6 +161,7 @@ struct Core {
     conversation_id: Option<String>,
     turns: u32,
     cost_usd: f64,
+    recorded_cost_usd: f64,
     touched: Vec<String>,
     background: HashSet<String>,
     /// The worktree's fingerprint when the running turn was sent.
@@ -295,6 +296,11 @@ impl Session {
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
     ) -> Result<Arc<Session>, String> {
+        let local_root = match &target {
+            MaviTarget::Local { root } => root.as_str(),
+            MaviTarget::Ssh { .. } => "",
+        };
+        crate::insights::spend::check_launch_gate(local_root, history.resumed.as_deref())?;
         let resumed = history.resumed.clone();
         command
             .stdin(Stdio::piped())
@@ -339,6 +345,7 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                recorded_cost_usd: 0.0,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -402,6 +409,11 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
     ) -> Result<Arc<Session>, String> {
+        let local_root = match &target {
+            MaviTarget::Local { root } => root.as_str(),
+            MaviTarget::Ssh { .. } => "",
+        };
+        crate::insights::spend::check_launch_gate(local_root, resumed.as_deref())?;
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
@@ -428,6 +440,7 @@ impl Session {
         cwd: String,
         emit: Emit,
     ) -> Result<Arc<Session>, String> {
+        crate::insights::spend::check_launch_gate(&cwd, None)?;
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
@@ -480,6 +493,7 @@ impl Session {
                 conversation_id: None,
                 turns: 0,
                 cost_usd: 0.0,
+                recorded_cost_usd: 0.0,
                 touched: Vec::new(),
                 background: HashSet::new(),
                 baseline: None,
@@ -873,6 +887,11 @@ impl Session {
             MaviTarget::Local { root } => Some(root.as_str()),
             MaviTarget::Ssh { .. } => None,
         };
+        {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let active_sid = core.conversation_id.as_deref().unwrap_or(&self.id);
+            crate::insights::spend::check_launch_gate(local_root.unwrap_or(""), Some(active_sid))?;
+        }
         let (line, timeline_attachments) =
             wire::user_message_with_attachments(text, attachments, local_root)?;
         let started = std::time::Instant::now();
@@ -1467,7 +1486,48 @@ impl Session {
                     .and_then(|v| v.get("total_cost_usd"))
                     .and_then(Value::as_f64)
                 {
-                    core.cost_usd = cost;
+                    if cost.is_finite() && cost >= 0.0 {
+                        let delta_usd = (cost - core.recorded_cost_usd).max(0.0);
+                        core.cost_usd = cost;
+                        if delta_usd > 0.0 {
+                            core.recorded_cost_usd = cost;
+                            let sid = core
+                                .conversation_id
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(&self.id)
+                                .to_string();
+                            let repo_path = match &self.target {
+                                MaviTarget::Local { root } => root.clone(),
+                                MaviTarget::Ssh { .. } => String::new(),
+                            };
+                            let model = self
+                                .model
+                                .clone()
+                                .unwrap_or_else(|| "claude-sonnet-4-6".to_string());
+                            let cost_nano_usd = (delta_usd * 1_000_000_000.0)
+                                .round()
+                                .clamp(0.0, u64::MAX as f64)
+                                as u64;
+                            let ts_utc = crate::ledger::ids::iso8601_utc(now_ms());
+                            let _ = crate::insights::spend::record_live_spend(
+                                &crate::insights::spend::LiveSpendEvent {
+                                    event_key: format!("mavi:{sid}:turn:{}", core.turn_ends),
+                                    ts_utc,
+                                    repo_path,
+                                    session_id: sid,
+                                    agent_kind: "mavi".to_string(),
+                                    model,
+                                    input_tokens: 0,
+                                    output_tokens: 0,
+                                    cache_read_tokens: 0,
+                                    cache_creation_tokens: 0,
+                                    cost_nano_usd,
+                                    source: "mavi_live".to_string(),
+                                },
+                            );
+                        }
+                    }
                 }
                 dirty = true;
             }

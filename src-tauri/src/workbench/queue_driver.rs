@@ -30,6 +30,8 @@ pub(crate) fn governed_concurrency_limit(
     governor: &RateGovernor,
     provider: &str,
 ) -> Result<i64, WorkbenchError> {
+    crate::insights::spend::check_launch_gate("", None)
+        .map_err(|reason| WorkbenchError::new("spend_breaker_tripped", reason))?;
     if let Some(wait) = governor.backoff_remaining(provider) {
         return Err(WorkbenchError::new(
             "rate_limited",
