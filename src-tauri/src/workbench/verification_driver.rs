@@ -51,11 +51,13 @@ use super::verification_gate::{
     self as gate, Gate, Memo, Record, EVIDENCE_TYPE, STATE_COULD_NOT_RUN,
 };
 use super::{query, WorkbenchError, WorkbenchState};
+use crate::desktop::admission::{AdmissionController, VerificationAdmission};
 use crate::ipc_error::CommandError;
 use dc_store::Store;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Verifications this driver keeps in flight at once. Each is a critic turn
@@ -264,6 +266,19 @@ pub(crate) struct Driver {
     attempts: HashMap<(String, String), Attempt>,
     /// Cards whose landed-commit pass the gate held, and when to ask again.
     landed_held: HashMap<(String, String), Instant>,
+    /// Unified admission controller gating auto-verification caps, cooldowns,
+    /// daily workspace quota, and the local spend circuit breaker.
+    admission: Arc<AdmissionController>,
+}
+
+impl Driver {
+    pub(crate) fn with_admission(admission: Arc<AdmissionController>) -> Self {
+        Self {
+            attempts: HashMap::new(),
+            landed_held: HashMap::new(),
+            admission,
+        }
+    }
 }
 
 /// What a sweep did, for the log line and for tests.
@@ -420,6 +435,26 @@ impl Driver {
                 if self.attempts.len() >= MAX_ACTIVE {
                     return;
                 }
+                match self
+                    .admission
+                    .admit_auto_verification(id, &target.worktree, now)
+                {
+                    VerificationAdmission::CooldownDeferred => {
+                        return;
+                    }
+                    VerificationAdmission::TerminalRefusal(refusal) => {
+                        self.could_not_run(
+                            store,
+                            card,
+                            id,
+                            target,
+                            &refusal.format_error(),
+                            report,
+                        );
+                        return;
+                    }
+                    VerificationAdmission::Admitted => {}
+                }
                 match start(store, backend, card, id, target) {
                     Ok(()) => {
                         self.attempts.insert(
@@ -433,7 +468,9 @@ impl Driver {
                     }
                     // Same class as a deferred head read: the base was not
                     // read, so there is no verdict to store.
-                    Err(why) if git_question_unasked(why.message()) => {}
+                    Err(why) if git_question_unasked(why.message()) => {
+                        self.admission.rollback_auto_verification(id);
+                    }
                     Err(why) => {
                         self.could_not_run(store, card, id, target, why.message(), report);
                     }
@@ -1146,10 +1183,10 @@ pub(crate) fn driver_store(
 
 /// Start the driver thread. A thread that fails to start costs automatic
 /// verification only: the Verify action still works.
-pub(crate) fn install(host: WorkbenchState) {
+pub(crate) fn install(host: WorkbenchState, admission: Arc<AdmissionController>) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-verification", move || {
         let backend = HostBackend(host.clone());
-        let mut driver = Driver::default();
+        let mut driver = Driver::with_admission(admission.clone());
         // Its own connection: a sweep waits on the sidecar, and the
         // board's reads must not queue behind that.
         let mut own: Option<(Store, FileId)> = None;

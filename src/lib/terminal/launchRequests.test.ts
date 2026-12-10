@@ -460,4 +460,53 @@ describe("a session start in a repository that is not trusted", () => {
     await expect(requests.request("/inert", "shell", undefined, controller.signal)).rejects.toThrow(TERMINAL_SESSION_CANCELED);
     expect(ensureTrusted).not.toHaveBeenCalled();
   });
+
+  it("parses valid kickoff_depth metadata and rejects malformed depths", async () => {
+    const { parseAgentKickoffRequest } = await import("./launchRequests");
+    const ok = parseAgentKickoffRequest({
+      repo: "/repo",
+      provider: "claude",
+      prompt: "Implement subtask",
+      auto_wake: true,
+      kickoff_depth: 2,
+    });
+    expect(ok?.kickoffDepth).toBe(2);
+
+    const legacy = parseAgentKickoffRequest({
+      repo: "/repo",
+      provider: "claude",
+      prompt: "Legacy kickoff without depth",
+      auto_wake: true,
+    });
+    expect(legacy).not.toBeNull();
+    expect(legacy?.kickoffDepth).toBeUndefined();
+
+    expect(parseAgentKickoffRequest({
+      repo: "/repo",
+      provider: "claude",
+      prompt: "Bad negative depth",
+      kickoff_depth: -1,
+    })).toBeNull();
+
+    expect(parseAgentKickoffRequest({
+      repo: "/repo",
+      provider: "claude",
+      prompt: "Bad float depth",
+      kickoff_depth: 1.5,
+    })).toBeNull();
+  });
+
+  it("forwards kickoffDepth and permissionMode through terminalLaunchRequests.request", async () => {
+    const requests = createTerminalLaunchRequests();
+    const launched = requests.request("/repo", "claude", "Run task", undefined, {
+      autoWake: true,
+      permissionMode: "edit",
+      kickoffDepth: 2,
+    });
+    const claimed = requests.take("/repo");
+    expect(claimed?.kickoffDepth).toBe(2);
+    expect(claimed?.permissionMode).toBe("edit");
+    claimed?.complete();
+    await launched;
+  });
 });

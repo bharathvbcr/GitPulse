@@ -2309,3 +2309,151 @@ fn attack_a_base_that_spells_the_head_another_way_is_still_an_empty_range() {
     }
     assert!(breaks.is_empty(), "BREAKS:\n{}", breaks.join("\n"));
 }
+
+#[test]
+fn auto_verification_respects_cooldown_per_task_cap_parks_could_not_run_and_allows_manual_verify() {
+    use crate::desktop::admission::{AdmissionConfig, AdmissionController};
+    use std::sync::Arc;
+
+    let (_d, store, repo, id) = setup();
+    let fake = Fake::new();
+    let admission = Arc::new(AdmissionController::with_config(AdmissionConfig {
+        max_auto_verifications_per_task: 2,
+        verification_cooldown: Duration::from_secs(60),
+        max_auto_verifications_per_day: 10,
+        ..Default::default()
+    }));
+    let mut driver = Driver::with_admission(admission);
+
+    // Commit 1: starts 1st auto-verification, settles as failed.
+    claim(&store, &repo, &id);
+    assert_eq!(driver.sweep(&store, &fake).started, 1);
+    verdict(&store, &repo, &id, "failed", &fake);
+    assert_eq!(driver.sweep(&store, &fake).parked, 1);
+
+    // Commit 2: within 60s cooldown -> deferred without writing could_not_run.
+    crate::test_support::git_in(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "retry-2"],
+    );
+    claim(&store, &repo, &id);
+    fake.clock.set(Duration::from_secs(10));
+    assert_eq!(driver.sweep(&store, &fake), Report::default());
+
+    // After cooldown elapses -> 2nd auto-verification starts and settles as failed.
+    fake.clock.set(Duration::from_secs(65));
+    assert_eq!(driver.sweep(&store, &fake).started, 1);
+    verdict(&store, &repo, &id, "failed", &fake);
+    assert_eq!(driver.sweep(&store, &fake).parked, 1);
+
+    // Commit 3: past per-task cap -> parks terminal could_not_run and stops retrying.
+    crate::test_support::git_in(
+        repo.path(),
+        &["commit", "-q", "--allow-empty", "-m", "retry-3"],
+    );
+    claim(&store, &repo, &id);
+    fake.clock.set(Duration::from_secs(130));
+    let capped = driver.sweep(&store, &fake);
+    assert_eq!(capped.started, 0);
+    assert_eq!(capped.could_not_run, 1);
+    assert_eq!(fake.starts.borrow().len(), 2);
+
+    // Subsequent sweeps do not retry endlessly.
+    fake.clock.set(Duration::from_secs(200));
+    assert_eq!(driver.sweep(&store, &fake), Report::default());
+    let latest = fake.memo.latest(&store, &id).unwrap().unwrap();
+    assert_eq!(latest.state, STATE_COULD_NOT_RUN);
+    assert!(
+        latest
+            .degraded
+            .iter()
+            .any(|line| line.contains("verification_task_cap_reached")),
+        "{latest:?}"
+    );
+
+    // Manual Verify on the cap-held review card still runs a fresh Manvi verification.
+    let manual = run_now(&store, &fake, &id, None).expect("manual Verify must bypass auto cap");
+    assert_eq!(manual["ok"], true);
+    assert_eq!(fake.starts.borrow().len(), 3);
+    assert!(fake.starts.borrow().last().unwrap()["request_id"]
+        .as_str()
+        .unwrap()
+        .starts_with("manual-"));
+}
+
+#[test]
+fn tripped_spend_breaker_parks_auto_verification_with_spend_breaker_tripped() {
+    use crate::desktop::admission::{AdmissionConfig, AdmissionController};
+    use crate::insights::spend::{save_breaker_config_in_dir, SpendBreakerConfig};
+    use crate::ledger::{append, ActorKind, Draft, Outcome};
+    use std::sync::Arc;
+
+    let (_d, store, repo, id) = setup();
+    crate::test_support::trust_repo(repo.path());
+    let repo_str = repo
+        .path()
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let cfg_dir = tempfile::tempdir().unwrap();
+
+    append(Draft {
+        repo_path: repo_str,
+        action: "session.usage".into(),
+        actor_kind: Some(ActorKind::Agent),
+        actor_id: Some("claude".into()),
+        session_id: Some("sess-driver-spend".into()),
+        outcome: Some(Outcome::Ok),
+        detail_json: Some(
+            json!({
+                "model": "claude-sonnet-4-6",
+                "usage": {
+                    "input": 200_000.0,
+                    "output": 50_000.0,
+                    "cache_read": 0,
+                    "cache_creation": 0
+                }
+            })
+            .to_string(),
+        ),
+        ..Default::default()
+    })
+    .unwrap();
+
+    save_breaker_config_in_dir(
+        cfg_dir.path(),
+        &SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(0.01),
+            session_cap_usd: None,
+        },
+    )
+    .unwrap();
+
+    claim(&store, &repo, &id);
+    let fake = Fake::new();
+    let admission = Arc::new(AdmissionController::with_config(AdmissionConfig {
+        spend_config_dir: Some(cfg_dir.path().to_path_buf()),
+        ..Default::default()
+    }));
+    let mut driver = Driver::with_admission(admission);
+
+    let report = driver.sweep(&store, &fake);
+    assert_eq!(report.started, 0);
+    assert_eq!(report.could_not_run, 1);
+    assert!(fake.starts.borrow().is_empty());
+
+    let latest = fake.memo.latest(&store, &id).unwrap().unwrap();
+    assert_eq!(latest.state, STATE_COULD_NOT_RUN);
+    assert!(
+        latest
+            .degraded
+            .iter()
+            .any(|line| line.contains("spend_breaker_tripped")),
+        "{latest:?}"
+    );
+
+    // Terminal could_not_run prevents subsequent 3-second sweeps from retrying.
+    assert_eq!(driver.sweep(&store, &fake), Report::default());
+}

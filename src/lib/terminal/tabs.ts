@@ -130,6 +130,8 @@ export interface TerminalTab {
   childAlias?: string;
   /** Explicit permission mode forwarded from unattended agent kickoff. */
   permissionMode?: import("./agentDefaults").PermissionMode;
+  /** Incremented kickoff recursion depth forwarded from unattended agent kickoff. */
+  kickoffDepth?: number;
   /**
    * A browser tab's address: the one it was opened on, then whatever its page
    * last loaded (`setTabUrl`). What an agent's or a link's request for the
@@ -832,6 +834,16 @@ export function setTabPermissionMode(
 ): TabState {
   if (!state.tabs.some((tab) => tab.id === id)) return state;
   return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, permissionMode } : tab)) };
+}
+
+/** Records the incremented kickoff recursion depth for an unattended agent kickoff tab. */
+export function setTabKickoffDepth(
+  state: TabState,
+  id: string,
+  kickoffDepth: number,
+): TabState {
+  if (!state.tabs.some((tab) => tab.id === id)) return state;
+  return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, kickoffDepth } : tab)) };
 }
 
 /** Sets typed resume metadata (and optional display name) on a newly opened tab. */

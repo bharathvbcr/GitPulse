@@ -524,6 +524,7 @@
     splitSlot = null,
     attentionLabel = null,
     initialPermissionMode = null,
+    kickoffDepth = null,
     parentSessionId = null,
     childAlias = null,
     onGridChange = () => {},
@@ -550,6 +551,7 @@
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
     initialPermissionMode?: PermissionMode | null;
+    kickoffDepth?: number | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
     /** The grid or the cell size changed: what a pane next to this one would hold is worth asking again. */
@@ -2101,6 +2103,7 @@
           return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_spawn", {
             repoPath: workPath, rows, cols,
             program: cfg.program, args: cfg.args,
+            env: kickoffDepth !== null ? { WAYLODE_KICKOFF_DEPTH: String(kickoffDepth) } : null,
             startDir: startDir ?? null,
             permissionMode,
             // Sent only for the mode that needs it. The backend refuses an

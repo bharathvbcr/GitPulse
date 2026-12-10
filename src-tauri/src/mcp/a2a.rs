@@ -376,6 +376,25 @@ fn next_rpc_id(prefix: &str) -> String {
     format!("{prefix}-{}-{ms}-{seq}", std::process::id())
 }
 
+/// Resolves the caller identity for an unattended kickoff spawn, preferring
+/// the managed run id (`WAYLODE_RUN_ID`), then session id (`WAYLODE_SESSION_ID`),
+/// then terminal session id (`WAYLODE_TERMINAL_SESSION`), falling back to `from_agent`.
+pub(crate) fn resolve_kickoff_caller_id(from_agent: &str) -> String {
+    super::read_caller_env(|| {
+        crate::env_compat::var_compat(
+            crate::sysload::RUN_ID_ENV,
+            crate::sysload::LEGACY_RUN_ID_ENV,
+        )
+        .or_else(|| crate::env_compat::var_compat("WAYLODE_SESSION_ID", "GITPULSE_SESSION_ID"))
+        .or_else(|| {
+            crate::env_compat::var_compat("WAYLODE_TERMINAL_SESSION", "GITPULSE_TERMINAL_SESSION")
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    })
+    .unwrap_or_else(|| from_agent.trim().to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reach_desktop_agent_deliver(
     repo_root: &str,
@@ -386,6 +405,8 @@ pub(crate) fn reach_desktop_agent_deliver(
     branch: Option<String>,
     prompt: Option<String>,
     task_id: Option<String>,
+    caller_id: Option<String>,
+    kickoff_depth: Option<u32>,
 ) -> Option<Result<Value, String>> {
     #[cfg(target_os = "macos")]
     {
@@ -401,13 +422,24 @@ pub(crate) fn reach_desktop_agent_deliver(
             branch,
             prompt,
             task_id,
+            caller_id,
+            kickoff_depth,
         };
         Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (
-            repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
+            repo_root,
+            peer_id,
+            msg_id,
+            spawn,
+            provider,
+            branch,
+            prompt,
+            task_id,
+            caller_id,
+            kickoff_depth,
         );
         None
     }
@@ -429,6 +461,8 @@ pub(crate) fn dispatch_kickoff_spawn(
     task_id: &str,
     msg_id: &str,
     permission_mode: Option<&str>,
+    caller_id: Option<&str>,
+    kickoff_depth: Option<u32>,
 ) -> Result<KickoffSpawnOutcome, String> {
     let target_repo = crate::engine::git_cli::find_git_root(Path::new(worktree_path))
         .map(|p| p.to_string_lossy().into_owned())
@@ -437,6 +471,10 @@ pub(crate) fn dispatch_kickoff_spawn(
         Some(pm) => format!("kickoff:{pm}"),
         None => "kickoff:edit".to_string(),
     };
+    let clean_caller = caller_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     match reach_desktop_agent_deliver(
         &target_repo,
         &encoded_peer,
@@ -446,6 +484,8 @@ pub(crate) fn dispatch_kickoff_spawn(
         Some(branch.to_string()),
         Some(prompt.to_string()),
         Some(task_id.to_string()),
+        clean_caller,
+        kickoff_depth,
     ) {
         Some(Ok(reply)) => Ok(KickoffSpawnOutcome {
             delivery_outcome: reply["delivery_outcome"]
@@ -503,6 +543,8 @@ pub(crate) fn reach_desktop_teardown(
         caller_session_id.map(str::to_string),
         None,
         target_id.map(str::to_string),
+        caller_session_id.map(str::to_string),
+        None,
     )
 }
 
@@ -1359,6 +1401,8 @@ pub(super) fn deliver_existing_bus_message_to_target(
             root_repo,
             &target.peer_id,
             &msg_id,
+            None,
+            None,
             None,
             None,
             None,

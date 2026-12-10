@@ -6998,9 +6998,28 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 handoff_id: &slug,
             })?;
 
+            // Pre-flight admission checks before worktree creation, task update,
+            // and lane claim so a depth-exceeded or spend-blocked kickoff leaves
+            // no orphaned state behind.
+            let kickoff_caller_id = a2a::resolve_kickoff_caller_id(&a.from_agent);
+            let kickoff_caller_depth = crate::desktop::admission::read_kickoff_depth_from_env();
+            if a.spawn.is_some() {
+                crate::desktop::admission::check_kickoff_depth(
+                    kickoff_caller_depth,
+                    crate::desktop::admission::DEFAULT_MAX_KICKOFF_DEPTH,
+                )
+                .map_err(|refusal| refusal.format_error())?;
+                if let Some(reason) =
+                    crate::insights::spend::hook_refusal(&a.repo_path, &kickoff_caller_id)
+                {
+                    return Err(reason);
+                }
+            }
+
             // Provision or reuse an isolated worktree for `branch` when
             // `isolate_worktree` is enabled (default true) so delegated lanes
             // do not collide in the main checkout.
+            let mut created_worktree: Option<String> = None;
             let mut worktree_path: Option<String> =
                 crate::engine::worktree::list_worktrees_lite(&a.repo_path)
                     .ok()
@@ -7053,6 +7072,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         false,
                     )
                     .map_err(CommandError::into_message)?;
+                    created_worktree = Some(created_path.clone());
                     worktree_path = Some(created_path);
                 }
             }
@@ -7132,7 +7152,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .clone()
                     .unwrap_or_else(|| format!("msg-{}", message.seq));
                 let spawn_target = worktree_path.as_deref().unwrap_or(&a.repo_path);
-                let outcome = a2a::dispatch_kickoff_spawn(
+                let outcome = match a2a::dispatch_kickoff_spawn(
                     spawn_target,
                     mode,
                     provider,
@@ -7141,7 +7161,18 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &a.task_id,
                     &msg_id,
                     a.permission_mode.as_deref(),
-                )?;
+                    Some(&kickoff_caller_id),
+                    Some(kickoff_caller_depth),
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        if let Some(wt) = created_worktree.as_deref() {
+                            let _ =
+                                crate::engine::worktree::remove_worktree(&a.repo_path, wt, true);
+                        }
+                        return Err(err);
+                    }
+                };
                 if worktree_path.is_none() {
                     worktree_path = outcome.worktree_path;
                 }

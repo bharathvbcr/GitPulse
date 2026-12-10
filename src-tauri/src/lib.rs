@@ -441,6 +441,7 @@ pub fn run() {
                 use tauri::Manager as _;
                 workbench::verification_driver::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
+                    app.state::<desktop::DesktopState>().admission.clone(),
                 );
                 // CI results on an agent's branch reach its task and the
                 // inbox; delivery is the notification coordinator above.
