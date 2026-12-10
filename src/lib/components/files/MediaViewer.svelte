@@ -36,6 +36,8 @@
     revealTarget = null,
     onSendSelectionToAgent,
     agentSend,
+    showBlame = false,
+    showInlineDiff = false,
   }: {
     filePath: string;
     blob: {
@@ -60,6 +62,8 @@
     revealTarget?: { line: number | null; column?: number | null; seq: number } | null;
     onSendSelectionToAgent?: (reference: string, checkout?: string) => unknown;
     agentSend?: { repoPath: string; checkout: string };
+    showBlame?: boolean;
+    showInlineDiff?: boolean;
   } = $props();
 
   const effectiveRepoPath = $derived(repoPath ?? $repoStore.currentPath);
@@ -318,6 +322,7 @@
   <CodeViewer
     {filePath}
     content={blob.text || ""}
+    repoPath={effectiveRepoPath}
     eol={blob.eol ?? null}
     invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
     diskBase={blob.disk_base ?? null}
@@ -330,5 +335,7 @@
     {revealTarget}
     {onSendSelectionToAgent}
     {agentSend}
+    {showBlame}
+    {showInlineDiff}
   />
 {/if}
