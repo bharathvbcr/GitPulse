@@ -293,12 +293,17 @@ pub async fn cmd_peer_inbox_pending(
     provider_session_id: Option<String>,
     repo_path: Option<String>,
 ) -> Result<crate::desktop::peer_wake::PeerInboxPending, String> {
-    Ok(crate::desktop::peer_wake::inbox_pending(
-        &desktop.peer_wakes,
-        &session_id,
-        provider_session_id.as_deref(),
-        repo_path.as_deref(),
-    ))
+    let peer_wakes = desktop.peer_wakes.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::desktop::peer_wake::inbox_pending(
+            &peer_wakes,
+            &session_id,
+            provider_session_id.as_deref(),
+            repo_path.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("reading peer inbox failed: {e}"))
 }
 
 /// Stores the pill's Auto-wake choice on the tab's peer record (a person's write).
@@ -308,7 +313,11 @@ pub async fn cmd_peer_set_auto_wake(
     session_id: String,
     enabled: bool,
 ) -> Result<bool, String> {
-    crate::desktop::peer_wake::set_auto_wake(&repo_path, &session_id, enabled)
+    tokio::task::spawn_blocking(move || {
+        crate::desktop::peer_wake::set_auto_wake(&repo_path, &session_id, enabled)
+    })
+    .await
+    .map_err(|e| format!("updating peer auto-wake failed: {e}"))?
 }
 
 /// One split group as the terminal panel sends it: backend session ids in pane order.

@@ -13,8 +13,9 @@
 //! mailbox's own checks.
 
 use serde::Serialize;
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Most wakes held at once. The mailbox holds at most 7 pending messages per
@@ -48,15 +49,18 @@ impl PeerWake {
 }
 
 struct Held {
+    seq: u64,
     wake: PeerWake,
     queued_at: Instant,
 }
 
 /// Bounded, `msg_id`-keyed store of pending wakes. Lives in `DesktopState`, so
-/// it survives the main window's hibernation.
-#[derive(Default)]
+/// it survives the main window's hibernation. Cheaply cloneable so blocking
+/// tasks can snapshot and prune without holding a reference to `DesktopState`.
+#[derive(Clone, Default)]
 pub struct PeerWakeQueue {
-    held: Mutex<VecDeque<Held>>,
+    held: Arc<Mutex<VecDeque<Held>>>,
+    next_seq: Arc<AtomicU64>,
 }
 
 impl PeerWakeQueue {
@@ -74,7 +78,9 @@ impl PeerWakeQueue {
         while held.len() >= MAX_PENDING_WAKES {
             held.pop_front();
         }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         held.push_back(Held {
+            seq,
             wake,
             queued_at: Instant::now(),
         });
@@ -83,20 +89,44 @@ impl PeerWakeQueue {
 
     /// Drops every wake `still_pending` rejects or that outlived [`WAKE_TTL`],
     /// then returns, oldest first, the ones aimed at this session.
+    ///
+    /// Runs `still_pending` outside the queue mutex against a sequence-tagged
+    /// snapshot so concurrent `push` callers never block on mailbox disk I/O
+    /// and a wake re-pushed during the scan survives a stale rejection.
     pub fn pending_for(
         &self,
         session_id: &str,
         provider_session_id: Option<&str>,
         still_pending: impl Fn(&PeerWake) -> bool,
     ) -> Vec<PeerWake> {
-        let Ok(mut held) = self.held.lock() else {
-            return Vec::new();
+        let snapshot: Vec<(u64, PeerWake)> = {
+            let Ok(mut held) = self.held.lock() else {
+                return Vec::new();
+            };
+            held.retain(|h| h.queued_at.elapsed() < WAKE_TTL);
+            held.iter().map(|h| (h.seq, h.wake.clone())).collect()
         };
-        held.retain(|h| h.queued_at.elapsed() < WAKE_TTL && still_pending(&h.wake));
-        held.iter()
-            .filter(|h| h.wake.targets(session_id, provider_session_id))
-            .map(|h| h.wake.clone())
-            .collect()
+
+        let mut rejected = HashSet::new();
+        let mut surviving = Vec::new();
+        for (seq, wake) in snapshot {
+            if still_pending(&wake) {
+                if wake.targets(session_id, provider_session_id) {
+                    surviving.push(wake);
+                }
+            } else {
+                rejected.insert(seq);
+            }
+        }
+
+        if !rejected.is_empty() {
+            let Ok(mut held) = self.held.lock() else {
+                return Vec::new();
+            };
+            held.retain(|h| !rejected.contains(&h.seq));
+        }
+
+        surviving
     }
 
     #[cfg(test)]
@@ -418,6 +448,176 @@ mod tests {
         assert!(
             peers.is_empty(),
             "a refused write must not register a peer: {peers:?}"
+        );
+    }
+
+    #[test]
+    fn push_completes_while_pending_for_runs_still_pending() {
+        let queue = PeerWakeQueue::default();
+        queue.push(wake("m1", "t1"));
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let scan_queue = queue.clone();
+        let scan_handle = std::thread::spawn(move || {
+            scan_queue.pending_for("t1", None, move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                true
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pending_for should enter still_pending");
+
+        let (pushed_tx, pushed_rx) = std::sync::mpsc::channel();
+        let push_queue = queue.clone();
+        let push_handle = std::thread::spawn(move || {
+            let fresh = push_queue.push(wake("m2", "t2"));
+            let _ = pushed_tx.send(fresh);
+        });
+
+        let push_result = pushed_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_tx.send(());
+
+        let fresh = push_result.expect("push must not block while pending_for runs still_pending");
+        assert!(fresh);
+        push_handle.join().unwrap();
+
+        let pending = scan_handle.join().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].msg_id, "m1");
+        assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn repushed_wake_with_same_msg_id_survives_stale_rejection() {
+        let queue = PeerWakeQueue::default();
+        let mut initial = wake("m1", "t1");
+        initial.from_peer = Some("claude:first".into());
+        queue.push(initial);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        let scan_queue = queue.clone();
+        let scan_handle = std::thread::spawn(move || {
+            scan_queue.pending_for("t1", None, move |_| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                false
+            })
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pending_for should enter still_pending");
+
+        let mut replacement = wake("m1", "t1");
+        replacement.from_peer = Some("claude:second".into());
+        assert!(
+            !queue.push(replacement),
+            "re-pushing the same msg_id replaces the existing entry"
+        );
+
+        let _ = release_tx.send(());
+        let first_scan = scan_handle.join().unwrap();
+        assert!(
+            first_scan.is_empty(),
+            "the stale snapshot rejected the old entry"
+        );
+
+        let surviving = queue.pending_for("t1", None, |_| true);
+        assert_eq!(
+            surviving.len(),
+            1,
+            "re-pushed wake must survive stale pruning"
+        );
+        assert_eq!(surviving[0].from_peer.as_deref(), Some("claude:second"));
+    }
+
+    #[test]
+    fn offloading_peer_inbox_calls_keeps_two_worker_tokio_runtime_responsive() {
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap().to_string();
+        crate::test_support::trust_repo(repo_dir.path());
+        registered_agy(&repo, false);
+
+        let queue = PeerWakeQueue::default();
+        queue.push(wake("m1", "term-pill"));
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_time()
+            .build()
+            .unwrap();
+
+        let measure_latency = |offload: bool| -> Duration {
+            let repo = repo.clone();
+            let queue = queue.clone();
+            runtime.block_on(async move {
+                let mut handles = Vec::new();
+                for i in 0..4 {
+                    let repo = repo.clone();
+                    let queue = queue.clone();
+                    if offload {
+                        handles.push(tokio::spawn(async move {
+                            if i % 2 == 0 {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    inbox_pending(&queue, "term-pill", None, Some(&repo))
+                                })
+                                .await
+                                .unwrap();
+                                assert!(res.auto_wake.is_some());
+                            } else {
+                                let enabled = i == 1;
+                                let res = tokio::task::spawn_blocking(move || {
+                                    set_auto_wake(&repo, "term-pill", enabled)
+                                })
+                                .await
+                                .unwrap()
+                                .unwrap();
+                                assert_eq!(res, enabled);
+                            }
+                        }));
+                    } else {
+                        handles.push(tokio::spawn(async move {
+                            if i % 2 == 0 {
+                                let res = inbox_pending(&queue, "term-pill", None, Some(&repo));
+                                assert!(res.auto_wake.is_some());
+                            } else {
+                                let enabled = i == 1;
+                                let res = set_auto_wake(&repo, "term-pill", enabled).unwrap();
+                                assert_eq!(res, enabled);
+                            }
+                        }));
+                    }
+                }
+
+                // Yield once so the spawned tasks occupy workers (when inline) or
+                // hand off to the blocking pool (when offloaded), then time an
+                // independent async task's scheduling latency.
+                tokio::task::yield_now().await;
+                let ping_start = Instant::now();
+                let ping_latency = tokio::spawn(async move { ping_start.elapsed() })
+                    .await
+                    .unwrap();
+
+                for handle in handles {
+                    handle.await.unwrap();
+                }
+                ping_latency
+            })
+        };
+
+        let inline_latency = measure_latency(false);
+        let offloaded_latency = measure_latency(true);
+
+        assert!(
+            offloaded_latency < inline_latency,
+            "offloaded async ping ({offloaded_latency:?}) should beat inline blocking ({inline_latency:?})"
         );
     }
 }
