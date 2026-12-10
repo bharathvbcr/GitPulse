@@ -14,6 +14,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { rowHeight, scaledRowHeight } from "../ui/density";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
+  import { buildAccessibleName } from "../ui/accessibleName";
 
   const parseCache = createParseCache();
 
@@ -2548,7 +2549,7 @@
         data-size="sm"
         aria-pressed={turnsShowing}
         onclick={toggleTurns}
-        aria-label="Turn checkpoints"
+        aria-label={buildAccessibleName("Turns", "agent turn checkpoints")}
         title="{turnsShowing ? 'Back to the file list' : 'Agent turn checkpoints'} ({shortcutTextLabel('⌥T', $hostPlatform.os)})"
         data-diff-turns-toggle
       >
@@ -3384,7 +3385,7 @@
               onclick={() => void expandHunkContext(hunkMeta, "above")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-above"
-              aria-label="Expand context above hunk"
+              aria-label={buildAccessibleName(`+${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}`, "expand context above hunk")}
               title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"
@@ -3399,7 +3400,7 @@
               onclick={() => void expandHunkContext(hunkMeta, "below")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-below"
-              aria-label="Expand context below hunk"
+              aria-label={buildAccessibleName(`+${hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}`, "expand context below hunk")}
               title="Expand context lines below"
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"
@@ -3595,7 +3596,7 @@
               onclick={() => void expandHunkContext(hunkMeta, "above")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-above"
-              aria-label="Expand context above hunk"
+              aria-label={buildAccessibleName(`+${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}`, "expand context above hunk")}
               title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"
@@ -3610,7 +3611,7 @@
               onclick={() => void expandHunkContext(hunkMeta, "below")}
               disabled={expandingHunkKey === hunkMeta.key}
               data-testid="diff-expand-below"
-              aria-label="Expand context below hunk"
+              aria-label={buildAccessibleName(`+${hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}`, "expand context below hunk")}
               title="Expand context lines below"
               class="gp-btn shrink-0 px-1.5! font-sans text-micro"
               data-size="sm"

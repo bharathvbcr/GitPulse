@@ -9,6 +9,7 @@
   import { formatFetchAge, statusDetailRows, statusInsights, statusKeyAction, statusShortcuts } from "./menuState";
   import { formatRemainingSecs } from "../awake/format";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { buildAccessibleName } from "../ui/accessibleName";
   let { snapshot, error = null, pending = false, material = "opaque", onaction }: {
     snapshot: MenuState | null; error?: string | null; pending?: boolean;
     material?: "opaque" | "preview" | "native";
@@ -138,7 +139,7 @@
       <div class="mark" aria-hidden="true"><Logo size={24} variant="badge" /></div>
       <div class="identity">
         <button class="repository" onclick={() => choosing = !choosing} disabled={(snapshot?.repositories.length ?? 0) < 2}
-          aria-expanded={choosing} aria-label="Choose repository" title={snapshot?.activePath ?? "Waylode"}>
+          aria-expanded={choosing} aria-label={buildAccessibleName(card?.repository ?? "Waylode", "choose repository")} title={snapshot?.activePath ?? "Waylode"}>
           <span>{card?.repository ?? "Waylode"}</span>
           {#if snapshot && snapshot.repositories.length > 1}
             <ChevronDown size={13} class={choosing ? "expanded" : ""} />
@@ -401,7 +402,7 @@
             <button class="metric" class:attention={metric.label === "Conflicts" && !!metric.value}
               class:zero={metric.value === 0} class:unknown={metric.value == null}
               disabled={!enabled(metric.action) || !metric.value}
-              aria-label={`${metric.value ?? "Unknown"} ${metric.label.toLowerCase()}`} onclick={() => act(metric.action)}>
+              aria-label={`${metric.label} ${metric.value ?? "Unknown"}`} onclick={() => act(metric.action)}>
               <span class="metric-label"><metric.icon size={12} />{metric.label}</span>
               <strong>{metric.value ?? "—"}</strong>
             </button>

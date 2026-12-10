@@ -234,7 +234,7 @@ export async function checkStatusPopover() {
     check("last-fetch comparison remains explicit", /fetched \d+ min ago|never fetched/.test(element(".sync").textContent ?? "") && !!document.querySelector('[aria-label="3 ahead"]'));
     check("stashes and shortcuts are initially disclosed", !details() && !document.querySelector('[aria-label="2 stashes"], [aria-label="Go"], [aria-label="Tools"], [aria-label="Command palette"]'));
     check("only one primary action is visible", document.querySelectorAll(PRIMARY).length === 1 && element(PRIMARY).textContent?.includes("Review changes") === true);
-    check("zero conflicts cannot navigate", button('[aria-label="0 conflicts"]').disabled);
+    check("zero conflicts cannot navigate", button('[aria-label="Conflicts 0"]').disabled);
     await click(PRIMARY); check("review opens the existing work view", action("section:work:overview"));
     await click(DETAILS_TOGGLE);
     check("Details reveals the available stashes and utilities", !!details() && !button('[aria-label="2 stashes"]').disabled && !!document.querySelector('[aria-label="Tools"]'));
@@ -273,7 +273,7 @@ export async function checkStatusPopover() {
     await key("Escape"); check("Escape then dismisses the popover", action("dismiss"));
     await key("r"); check("R still refreshes", action("refresh"));
     await key("2"); check("metric shortcuts still open work", action("section:work:overview"));
-    await click('[aria-label="Choose repository"]');
+    await click('.repository[aria-label$=", choose repository"]');
     check("chooser exposes both repository paths", document.querySelectorAll(".repositories button").length === 2 && element(".repositories").textContent?.includes("/Projects/ScholarLM") === true);
     await click('.repositories button[title="/Projects/ScholarLM"]');
     // Three facts in one assertion, and on a runner it reported only that one
@@ -296,12 +296,12 @@ export async function checkStatusPopover() {
     const afterSwitch = switched();
     check(`switching updates the header and closes the chooser${observed(afterSwitch)}`,
       afterSwitch.action && afterSwitch.header && afterSwitch.closed);
-    await click('[aria-label="Choose repository"]'); await key("Escape");
+    await click('.repository[aria-label$=", choose repository"]'); await key("Escape");
     const afterEscape = switched();
     check(`Escape collapses the chooser before dismissing${afterEscape.closed && afterEscape.action ? "" : observed(afterEscape)}`,
       afterEscape.closed && afterEscape.action);
     await select(1, "conflicts");
-    check("conflicts receive a specific headline and card", element("h1").textContent === "Conflicts need your attention" && button('[aria-label="2 conflicts"]').classList.contains("attention"));
+    check("conflicts receive a specific headline and card", element("h1").textContent === "Conflicts need your attention" && button('[aria-label="Conflicts 2"]').classList.contains("attention"));
     await click(PRIMARY); check("the conflict action opens Overview, which leads with the conflicts", action("section:work:overview"));
     await select(1, "clean");
     check("clean state shows real zeros and disables all cards", metrics().every(m => m.disabled && m.querySelector("strong")?.textContent === "0"));
@@ -359,7 +359,7 @@ export async function checkStatusPopover() {
     await select(1, "operation");
     check("parked operations remain visible in both layers", element("h1").textContent?.includes("Merge in progress") === true && element('[aria-label="Workspace insights"]').textContent?.includes("Merge in progress") === true);
     await key("Escape"); await select(0, "light"); await select(1, "changes");
-    await click('[aria-label="Choose repository"]'); await click('.repositories button[title="/Projects/GitPulse"]');
+    await click('.repository[aria-label$=", choose repository"]'); await click('.repositories button[title="/Projects/GitPulse"]');
     await click('[aria-label="Settings"]'); check("footer settings keeps its route", action("settings"));
     await click(".open-app"); check("footer restores GitPulse", action("show"));
     await click('[aria-label="Quit Waylode"]'); check("footer retains guarded quit dispatch", action("quit"));

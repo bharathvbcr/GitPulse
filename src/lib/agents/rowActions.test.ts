@@ -125,7 +125,10 @@ describe("a child agent process", () => {
     const actions = agentRowActions(child, parent, "shell");
     expect(actions.map((action) => action.kind)).toEqual(["terminal", "task", "checkout"]);
     expect(actions[0].label).toBe("Show parent terminal");
+    expect(actions[0].ariaLabel).toBe(`Show parent terminal for ${parent.session}, parent of ${child.session}`);
     expect(actions[0].target).toBe(parent);
+    expect(actions[1].label).toBe("Open parent task");
+    expect(actions[1].ariaLabel).toBe(`Open parent task for ${parent.session}, parent of ${child.session}`);
     expect(actions[1].target).toBe(parent);
     // Never offered a start: the child is already an agent working there.
     expect(actions.some((action) => action.kind === "start")).toBe(false);

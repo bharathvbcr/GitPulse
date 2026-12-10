@@ -58,6 +58,7 @@
     type AutoScanBackoff,
   } from "../runtime/autoScan";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
+  import { buildAccessibleName } from "../ui/accessibleName";
   import {
     ShieldAlert,
     RefreshCw,
@@ -1408,7 +1409,7 @@
         class="gp-btn"
         data-size="sm"
         title="Copy the prompt for an agent session you already have open"
-        aria-label={agentCopied ? "Health agent prompt copied" : "Copy health agent prompt"}
+        aria-label={agentCopied ? buildAccessibleName("Copied", "health agent prompt") : buildAccessibleName("Copy prompt", "health agent")}
         disabled={!agentPrompt}
         onclick={() => void copyHealthAgentPrompt()}
       >

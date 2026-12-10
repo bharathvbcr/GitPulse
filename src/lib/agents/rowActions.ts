@@ -23,6 +23,7 @@ import { isPromptLauncher } from "../terminal/launchRequests";
 import type { SessionKind } from "../terminal/tabs";
 import { agentKindLabel } from "../work/agentWorktree";
 import { plural } from "../format";
+import { buildAccessibleName } from "../ui/accessibleName";
 import type { AgentRow } from "./plane";
 
 export type AgentRowActionKind = "terminal" | "task" | "start" | "review" | "checkout";
@@ -87,7 +88,10 @@ export function agentRowActions(
       actions.push({
         kind: "terminal",
         label: "Show parent terminal",
-        ariaLabel: `Show the terminal of ${parent.session}, which ${row.session} runs under`,
+        ariaLabel: buildAccessibleName(
+          `Show parent terminal for ${parent.session}`,
+          `parent of ${row.session}`,
+        ),
         title: `Shows ${parent.session}. This child process has no terminal of its own here.`,
         target: parent,
       });
@@ -96,7 +100,10 @@ export function agentRowActions(
       actions.push({
         kind: "task",
         label: "Open parent task",
-        ariaLabel: `Open the task of ${parent.session}, which ${row.session} runs under`,
+        ariaLabel: buildAccessibleName(
+          `Open parent task for ${parent.session}`,
+          `parent of ${row.session}`,
+        ),
         title: `Opens the task ${parent.session} runs for.`,
         target: parent,
       });

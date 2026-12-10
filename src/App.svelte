@@ -36,6 +36,7 @@
   import { requestConflictsFocus } from "./lib/ui/workConflicts";
   import { requestInboxFocus } from "./lib/agents/inboxFocus";
   import { showsDiagnosticsButton } from "./lib/ui/diagnosticsButton";
+  import { buildAccessibleName } from "./lib/ui/accessibleName";
   import {
     subscribeNativeShell,
     syncRecentMenu,
@@ -464,6 +465,14 @@
   /** Total occurrences across recorded errors, for the header badge. */
   let diagnosticErrorCount = $derived(
     $diagnostics.reduce((total, entry) => (entry.severity === "error" ? total + entry.count : total), 0),
+  );
+  let diagnosticsButtonLabel = $derived(
+    diagnosticErrorCount > 0
+      ? buildAccessibleName(
+          "Open Diagnostics",
+          `${diagnosticErrorCount > 99 ? "99+" : diagnosticErrorCount} ${diagnosticErrorCount === 1 ? "error" : "errors"}`,
+        )
+      : "Open Diagnostics",
   );
 
   const paneCrashes = createPaneCrashReporter(diagnostics, () => {
@@ -1823,7 +1832,7 @@
       <button
         onclick={() => (isDiagnosticsOpen = true)}
         title="Diagnostics — errors, warnings and crash logs"
-        aria-label="Open Diagnostics"
+        aria-label={diagnosticsButtonLabel}
         data-waylode-protected="true"
         class="gp-icon-btn relative"
       >
