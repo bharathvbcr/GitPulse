@@ -43,7 +43,7 @@ themeStore.setTheme(params.get("theme") === "light" ? "light" : "dark");
 await repoStore.openRepo("/fixture/GitPulse");
 const opener = document.getElementById("opener");
 const root = document.getElementById("app");
-opener.onclick = () => window.dispatchEvent(new CustomEvent("gitpulse:palette"));
+opener.onclick = () => window.dispatchEvent(new CustomEvent("waylode:palette"));
 mount(CommandPalette, { target: root });
 const promptRoot = document.createElement("div"); document.body.append(promptRoot);
 mount(PromptModal, { target: promptRoot });

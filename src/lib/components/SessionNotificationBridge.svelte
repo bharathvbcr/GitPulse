@@ -26,6 +26,7 @@
   import { bindAttention, sessionActivity } from "../terminal/sessionActivity";
   import { standingAttention } from "../stores/sessionAlertsStore";
   import { LAYERS } from "../ui/layers";
+  import { TAURI_EVENTS } from "../events";
   import Logo from "./Logo.svelte";
 
   let { initialMissed = null }: { initialMissed?: string | null } = $props();
@@ -94,7 +95,7 @@
       (error: unknown) => say(`Terminal sessions left running before the window reloaded couldn't be listed: ${describeError(error, "session-notifications")}`, 15000),
     );
     const listeners = createListenerTracker();
-    void listen<string>("gitpulse-session-notification-open", (event) => void open(event.payload))
+    void listen<string>(TAURI_EVENTS.SESSION_NOTIFICATION_OPEN, (event) => void open(event.payload))
       .then((unlisten) => listeners.track(unlisten))
       .catch(() => {
         missed = "Session notification clicks cannot be delivered. Open the terminal directly.";

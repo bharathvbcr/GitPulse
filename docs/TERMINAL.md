@@ -131,7 +131,7 @@ task; the agent marks it Done or Review itself through the Waylode MCP server.
 A task's agent gets the same notification flags as an agent tab (*Configure
 agent CLIs Waylode launches* in the session notification settings), so one waiting on a permission prompt in a
 hidden tab still raises an alert. The same notice also reaches the task's
-Agents pane, as `gitpulse-session-attention`: every agent notice is announced
+Agents pane, as `waylode:session-attention`: every agent notice is announced
 there within a second, whether or not a banner was shown (you were looking,
 banners are off, quiet hours), so the pane can say "Needs your permission"
 and what was asked.

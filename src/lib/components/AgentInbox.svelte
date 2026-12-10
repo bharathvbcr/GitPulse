@@ -11,6 +11,7 @@
    * Also provides thread-level messaging, ask withdrawal, and status rollups.
    */
   import { onMount, untrack } from "svelte";
+  import { DOM_EVENTS } from "../events";
   import {
     Bot,
     Check,
@@ -154,7 +155,7 @@
 
   function notifyInboxChanged() {
     if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("gitpulse:inbox-changed"));
+      window.dispatchEvent(new CustomEvent(DOM_EVENTS.INBOX_CHANGED));
     }
   }
 

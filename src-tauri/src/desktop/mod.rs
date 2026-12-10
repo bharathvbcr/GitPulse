@@ -43,12 +43,12 @@ use actions::NativeAction;
 use menu::build_native_menu;
 use tray::GlyphVariant;
 
-pub const MENU_EVENT: &str = "gitpulse-menu";
-pub const OPEN_REPO_EVENT: &str = "gitpulse-open-repo";
-pub const OPEN_ERROR_EVENT: &str = "gitpulse-open-error";
-pub const EXIT_REQUESTED_EVENT: &str = "gitpulse-exit-requested";
-pub const PEER_INBOX_EVENT: &str = "gitpulse-peer-inbox";
-pub const AGENT_KICKOFF_EVENT: &str = "gitpulse-agent-kickoff";
+pub const MENU_EVENT: &str = "waylode:menu";
+pub const OPEN_REPO_EVENT: &str = "waylode:open-repo";
+pub const OPEN_ERROR_EVENT: &str = "waylode:open-error";
+pub const EXIT_REQUESTED_EVENT: &str = "waylode:exit-requested";
+pub const PEER_INBOX_EVENT: &str = "waylode:peer-inbox";
+pub const AGENT_KICKOFF_EVENT: &str = "waylode:agent-kickoff";
 
 #[derive(Default)]
 pub struct DesktopState {

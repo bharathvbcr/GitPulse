@@ -27,7 +27,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Runtime};
 
 /// Emitted to every window whenever the setting is re-read after a change.
-pub const ACCESSIBILITY_EVENT: &str = "gitpulse-accessibility-display";
+pub const ACCESSIBILITY_EVENT: &str = "waylode:accessibility-display";
 
 /// Source of [`AccessibilityDisplay::seq`]; each read takes the next number.
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * The native wiring of installTransparencyPreference: the default source the
  * app uses inside Tauri (`cmd_get_accessibility_display`, the
- * `gitpulse-accessibility-display` event, and a re-read on window focus).
+ * `waylode:accessibility-display` event, and a re-read on window focus).
  * transparencyPreference.test.ts injects a fake source; this drives the real
  * one against mocked Tauri entry points, so the command and event names, the
  * focus re-read and the failure reporting are pinned where they are used.

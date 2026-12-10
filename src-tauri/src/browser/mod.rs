@@ -81,7 +81,7 @@ pub const EVENT: &str = "browser-pane";
 
 /// The event an agent's request for a browser session reaches the window as
 /// (`gitpulse_browser_open` → `desktop::instance::Request::Browse`).
-pub const BROWSE_EVENT: &str = "gitpulse-browse";
+pub const BROWSE_EVENT: &str = "waylode:browse";
 
 /// A browser session an agent asked for: repository `repo`'s dock, on `url`.
 #[derive(Clone, Debug, PartialEq, Serialize)]

@@ -16,13 +16,13 @@ describe("BrowserSession host focus escape", () => {
     expect(body).toContain("Return focus to Waylode");
   });
 
-  it("wires gitpulse:escape-browser from BrowserSession to App.svelte", () => {
+  it("wires waylode:escape-browser from BrowserSession to App.svelte", () => {
     const browserSource = readFileSync(new URL("./BrowserSession.svelte", import.meta.url), "utf8");
     const appSource = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
 
-    expect(browserSource).toContain('new CustomEvent("gitpulse:escape-browser"');
+    expect(browserSource).toContain("new CustomEvent(DOM_EVENTS.ESCAPE_BROWSER");
     expect(browserSource).toContain("escapeToWaylode");
-    expect(appSource).toContain('"gitpulse:escape-browser"');
+    expect(appSource).toContain("DOM_EVENTS.ESCAPE_BROWSER");
     expect(appSource).toContain("escapeBrowserFocus");
     expect(appSource).toContain("nextNeedsYouThread");
   });

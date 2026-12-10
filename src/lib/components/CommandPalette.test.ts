@@ -46,7 +46,7 @@ describe("CommandPalette", () => {
   it("exposes Settings and MCP setup as commands", () => {
     expect(source).toContain('id: "settings"');
     expect(source).toContain('id: "mcp_setup"');
-    expect(source).toContain("gitpulse:settings");
+    expect(source).toContain("DOM_EVENTS.SETTINGS");
     expect(source).toContain("MCP 2.0");
   });
 

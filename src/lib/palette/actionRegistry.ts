@@ -5,6 +5,7 @@ import { interfaceStore } from "../stores/interfaceStore";
 import { themeStore } from "../stores/themeStore";
 import { isViewTab, type ViewTab } from "../repos/persist";
 import { featureReason, sectionOff, viewDisabled } from "../features/clamp";
+import { DOM_EVENTS } from "../events";
 
 export type RegisteredActionId =
   | "view.work"
@@ -53,8 +54,8 @@ export const ACTION_REGISTRY: Readonly<Record<RegisteredActionId, RegisteredActi
   "dock.toggle": { id: "dock.toggle", label: "Toggle Terminal Dock", feature: "hide:terminal", run: () => repoStore.toggleTerminal() },
   "zen.toggle": { id: "zen.toggle", label: "Toggle Zen Mode", run: () => interfaceStore.toggleZenMode() },
   "theme.toggle": { id: "theme.toggle", label: "Toggle Dark / Light Appearance", run: () => themeStore.toggle() },
-  "settings.open": { id: "settings.open", label: "Open Settings", run: () => dispatchWindowEvent("gitpulse:settings") },
-  "shortcuts.open": { id: "shortcuts.open", label: "Open Keyboard Shortcuts", run: () => dispatchWindowEvent("gitpulse:shortcuts") },
+  "settings.open": { id: "settings.open", label: "Open Settings", run: () => dispatchWindowEvent(DOM_EVENTS.SETTINGS) },
+  "shortcuts.open": { id: "shortcuts.open", label: "Open Keyboard Shortcuts", run: () => dispatchWindowEvent(DOM_EVENTS.SHORTCUTS) },
   "zoom.in": { id: "zoom.in", label: "Zoom In", run: () => interfaceStore.zoomIn() },
   "zoom.out": { id: "zoom.out", label: "Zoom Out", run: () => interfaceStore.zoomOut() },
   "zoom.reset": { id: "zoom.reset", label: "Reset Zoom", run: () => interfaceStore.resetZoom() },

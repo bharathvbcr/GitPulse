@@ -112,7 +112,7 @@ Every view is registered in [`src/lib/views/viewRegistry.ts`](../src/lib/views/v
 3. Adding the render branch in `App.svelte`.
 
 The native menu is built in `src-tauri/src/desktop/menu.rs` during Tauri startup.
-`actions.rs` parses IDs, `desktop/mod.rs` emits `gitpulse-menu`, and
+`actions.rs` parses IDs, `desktop/mod.rs` emits `waylode:menu`, and
 `nativeActions.ts` dispatches to App's handlers. Section navigation uses a
 native projection of `viewRegistry.ts`, with a bidirectional ID/label contract
 test. It calls `setActiveTab(view, section)` and reveals the repository pane
@@ -821,7 +821,7 @@ connected) above the ended attempts. Live attempts are read per holding state
 `taskSessions.ts::attemptUrgency`. Each session's glance (`agentGlance`) joins
 `terminal/sessionActivity.ts` — output recency and OSC title from the
 session's own output path, and the agent's last notice from the alerts
-worker's `gitpulse-session-attention` event, announced on its own 1 s
+worker's `waylode:session-attention` event, announced on its own 1 s
 coalescing whatever the banner policy decided. The worker owns what each
 session stands asking for (`alerts::Tracked::standing`): a hook event's
 `bridge::Role` says whether it banners, only sets a state, or resolves one,

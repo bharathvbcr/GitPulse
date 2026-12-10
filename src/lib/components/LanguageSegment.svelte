@@ -9,6 +9,7 @@
   import { LAYERS } from "../ui/layers";
   import { popover, popoverExit } from "../ui/popover";
   import { locMetric } from "../metrics/repoMetrics";
+  import { DOM_EVENTS } from "../events";
   import type { MetricSnapshot } from "../metrics/freshness";
   import {
     describeLanguageMix,
@@ -91,7 +92,7 @@
     repoStore.setActiveTab("code", "explorer");
     if (typeof window !== "undefined") {
       window.dispatchEvent(
-        new CustomEvent("gitpulse:filter-lang", { detail: { language: lang.language } }),
+        new CustomEvent(DOM_EVENTS.FILTER_LANG, { detail: { language: lang.language } }),
       );
     }
     close();

@@ -40,7 +40,7 @@
 //!     arrive through the event plugin; close is idempotent.
 //! 11. **An agent's request.** A `Request::Browse`, handed to the app's own
 //!     `desktop::answer_forwarded` as the single-instance mailbox does, reaches
-//!     the page as the `gitpulse-browse` event the frontend listens for.
+//!     the page as the `waylode:browse` event the frontend listens for.
 //!
 //! The test builds without the `custom-protocol` feature, so Tauri runs in
 //! its dev mode (`tauri::is_dev()`), the mode in which `devUrl` is Local. The
@@ -905,7 +905,7 @@ mod mac {
   const r = { who: 'browse', events: [] };
   await window.__TAURI_INTERNALS__.invoke('cmd_main_ready');
   const handler = window.__TAURI_INTERNALS__.transformCallback((e) => r.events.push(e.payload));
-  await window.__TAURI_INTERNALS__.invoke('plugin:event|listen', { event: 'gitpulse-browse', target: { kind: 'Any' }, handler });
+  await window.__TAURI_INTERNALS__.invoke('plugin:event|listen', { event: 'waylode:browse', target: { kind: 'Any' }, handler });
   await fetch('/report', { method: 'POST', body: JSON.stringify({ who: 'browse-ready' }) });
   await new Promise((done) => setTimeout(done, 1500));
   await fetch('/report', { method: 'POST', body: JSON.stringify(r) });
@@ -932,7 +932,7 @@ mod mac {
                                 e["repo"] == "/fixture/repo" && e["url"] == "http://localhost:5173/app"
                             })
                         }),
-                        format!("browse: an agent's request reaches the page as gitpulse-browse (heard {})", r["events"]),
+                        format!("browse: an agent's request reaches the page as waylode:browse (heard {})", r["events"]),
                     ),
                     Err(e) => check.that(false, format!("browse: {e}")),
                 }

@@ -9,7 +9,7 @@ use tauri::{
 };
 
 pub const LABEL: &str = "status-popover";
-pub const EVENT: &str = "gitpulse-status-state";
+pub const EVENT: &str = "waylode:status-state";
 /// How long the popover may stay hidden before its webview is destroyed. A
 /// hidden WKWebView keeps a whole WebContent process resident; the next open
 /// rebuilds it, which costs a moment the reader is already waiting for anyway.

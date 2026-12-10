@@ -386,7 +386,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         await wait(()=>card().querySelector('[data-testid="agent-changes"]'));
         check("The checkout's uncommitted changes show once its status has been read",
           card().querySelector('[data-testid="agent-changes"]').textContent.includes("1 file changed in this shared worktree"));
-        await emit("gitpulse-session-attention",{session:sid,channel:"hook",event:"permission_prompt",detail:"Bash: cargo test"});
+        await emit("waylode:session-attention",{session:sid,channel:"hook",event:"permission_prompt",detail:"Bash: cargo test"});
         await wait(()=>card().dataset.tone==="needs-you");
         check("An agent asking for permission says so in its row, with what it asked",
           line().textContent.includes("Needs your permission")&&card().querySelector('[data-testid="agent-said"]').textContent==="Bash: cargo test");
@@ -401,17 +401,17 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         await wait(()=>report.writes.slice(writesBefore).some(write=>write.id===sid));
         await wait(()=>card().dataset.tone!=="needs-you");
         check("Typing into the agent's terminal answers it, and the pane stops asking",document.querySelector('[data-testid="host-working"]').dataset.asking==="0");
-        await emit("gitpulse-session-attention",{session:sid,channel:"hook",event:"agent_completed"});
+        await emit("waylode:session-attention",{session:sid,channel:"hook",event:"agent_completed"});
         await wait(()=>line().dataset.tone==="finished");
         pushOutput(sid,"> \r\n");await pause(1200);
         check("A finished agent stays finished when it repaints its prompt",line().dataset.tone==="finished"&&line().textContent.includes("Finished its work"));
         // Malformed notices for this very session: no channel, a non-string
         // session, an array. Each must leave the line as it was.
         for(const bad of [{session:sid,event:"permission_prompt"},{session:[sid],channel:"hook",event:"permission_prompt"},[sid,"hook","permission_prompt"]])
-          await emit("gitpulse-session-attention",bad);
+          await emit("waylode:session-attention",bad);
         await pause(300);
         check("A malformed notice is ignored, even one naming a live session",line().dataset.tone==="finished");
-        await emit("gitpulse-session-attention",{session:sid,channel:"bell"});
+        await emit("waylode:session-attention",{session:sid,channel:"bell"});
         await wait(()=>line().dataset.tone==="signalled");
         check("A bare terminal signal shows as signalled, never as a request",!line().textContent.includes("Needs")&&report.errors.length===0);
       }
@@ -647,7 +647,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         check("The Agents badge counts every attempt working now",document.querySelector('[data-testid="host-working"]').dataset.count===String(BURST));
         {
           const last=working().at(-1).dataset.runId, lastSession=runs.get(last).session_id;
-          await emit("gitpulse-session-attention",{session:lastSession,channel:"hook",event:"elicitation_dialog",detail:"Which branch?"});
+          await emit("waylode:session-attention",{session:lastSession,channel:"hook",event:"elicitation_dialog",detail:"Which branch?"});
           await wait(()=>working()[0].dataset.runId===last);
           check("The agent asking for you moves to the top of Working now, and the others keep their order",
             working()[0].dataset.tone==="needs-you"&&working().slice(1).every(card=>card.dataset.tone!=="needs-you")&&working().length===BURST);

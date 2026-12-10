@@ -300,7 +300,7 @@ fn native_id(key: &str) -> String {
 }
 
 /// The renderer event an [`Attention`] is emitted as.
-pub const ATTENTION_EVENT: &str = "gitpulse-session-attention";
+pub const ATTENTION_EVENT: &str = "waylode:session-attention";
 
 /// The shortest gap between two announcements for one session.
 ///

@@ -1,6 +1,6 @@
 /**
  * Browser sessions an agent asked for (`gitpulse_browser_open` →
- * `Request::Browse` → the `gitpulse-browse` event).
+ * `Request::Browse` → the `waylode:browse` event).
  *
  * Installed once at boot (`main.ts`), so a request is heard before any dock
  * has been opened. Several agents can ask at once, and the terminal's launch
@@ -15,6 +15,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { formatError } from "../ui/formatError";
 import { TERMINAL_SESSION_PENDING } from "../terminal/sessionMessages";
+import { TAURI_EVENTS } from "../events";
 
 export interface BrowseRequest {
   repo: string;
@@ -27,7 +28,7 @@ export const MAX_QUEUED_BROWSE = 8;
 /** How long a request waits for the launch channel to come free. */
 const CHANNEL_WAIT_MS = 10_000;
 
-/** A `gitpulse-browse` payload, or null for anything that is not one. */
+/** A `waylode:browse` payload, or null for anything that is not one. */
 export function parseBrowseRequest(payload: unknown): BrowseRequest | null {
   if (!payload || typeof payload !== "object") return null;
   const raw = payload as Record<string, unknown>;
@@ -119,7 +120,7 @@ export async function installBrowseRequests(): Promise<UnlistenFn> {
     launch: (repo, url) => terminalLaunchRequests.requestBrowser(repo, url),
     fail: (message) => toastStore.error(message),
   });
-  return listen("gitpulse-browse", (event) => {
+  return listen(TAURI_EVENTS.BROWSE, (event) => {
     const request = parseBrowseRequest(event.payload);
     if (request) queue.push(request);
   });

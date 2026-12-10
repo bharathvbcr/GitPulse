@@ -1094,7 +1094,7 @@ async function runSmoke(opts) {
               window.__gpOpenEvents.push(event?.payload ?? event);
             });
             await window.__TAURI_INTERNALS__.invoke("plugin:event|listen", {
-              event: "gitpulse-open-repo",
+              event: "waylode:open-repo",
               target: { kind: "Any" },
               handler,
             });
@@ -1104,7 +1104,7 @@ async function runSmoke(opts) {
           }
         })();
       `);
-      if (!listenerArmed?.ok) throw new Error(listenerArmed?.error ?? "Failed to subscribe to gitpulse-open-repo");
+      if (!listenerArmed?.ok) throw new Error(listenerArmed?.error ?? "Failed to subscribe to waylode:open-repo");
 
       // Spawn a second copy of the real gitpulse binary targeting repoBeta under the exact same isolated profile.
       const second = spawnSync(opts.binary, [repoBeta], {

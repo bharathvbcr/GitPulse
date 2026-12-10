@@ -73,7 +73,7 @@ describe("commit-search chord", () => {
     expect(tabForCommitSearch("history")).toBe("history");
     expect(tabForCommitSearch("code")).toBe("history");
     expect(COMMIT_FILTER_SECTION).toBe("graph");
-    expect(FOCUS_PAGE_SEARCH_EVENT).toBe("gitpulse:focus-page-search");
+    expect(FOCUS_PAGE_SEARCH_EVENT).toBe("waylode:focus-page-search");
   });
 });
 
@@ -83,7 +83,7 @@ describe("findChordTarget", () => {
     // text narrows), so the Suspects list asks its question in the context bar
     // and ⌘F focuses that question's symptom, as it did before the field.
     expect(findChordTarget({ tab: "history", section: "graph", historyList: "suspects" })).toBe("suspects-symptom");
-    expect(FOCUS_SUSPECTS_SYMPTOM_EVENT).toBe("gitpulse:focus-suspects-symptom");
+    expect(FOCUS_SUSPECTS_SYMPTOM_EVENT).toBe("waylode:focus-suspects-symptom");
   });
 
   it("sends it to the view bar's field everywhere else, Graph's other lists and Diff included", () => {

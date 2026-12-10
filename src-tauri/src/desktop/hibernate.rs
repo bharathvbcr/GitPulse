@@ -219,7 +219,7 @@ impl PendingMainEvent {
             Self::AgentKickoff(payload) => (super::AGENT_KICKOFF_EVENT.to_string(), payload),
             Self::Notification { id } => match crate::alerts::native_session_key(&id) {
                 Some(key) => (
-                    "gitpulse-session-notification-open".to_string(),
+                    crate::workbench::notifications::SESSION_NOTIFICATION_OPEN_EVENT.to_string(),
                     serde_json::Value::String(key.to_owned()),
                 ),
                 None => (
@@ -1174,7 +1174,7 @@ mod tests {
             serde_json::json!({"repo": "/r/a", "provider": "claude", "prompt": "hi"}),
         ));
         state.push_pending(PendingMainEvent::Emit {
-            event: "gitpulse-menu".into(),
+            event: super::MENU_EVENT.into(),
             payload: serde_json::json!({"id": "focus-agent:t1"}),
         });
         assert_eq!(state.pending_len(), 4);
@@ -1212,7 +1212,10 @@ mod tests {
             id: "gitpulse.session.term-1".into(),
         }
         .into_emit_parts();
-        assert_eq!(name, "gitpulse-session-notification-open");
+        assert_eq!(
+            name,
+            crate::workbench::notifications::SESSION_NOTIFICATION_OPEN_EVENT
+        );
         assert_eq!(payload, "term-1");
 
         let (name, payload) = PendingMainEvent::Notification {

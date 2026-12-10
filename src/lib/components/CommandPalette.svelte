@@ -23,6 +23,7 @@
   import { featureStore } from "../features/featureStore";
   import { buildModPaletteItems } from "../palette/actionRegistry";
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
+  import { DOM_EVENTS } from "../events";
   import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
   import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
 
@@ -305,10 +306,10 @@
   });
   onMount(() => {
     window.addEventListener("keydown", handleKeyDown, true);
-    if (!dropdown) window.addEventListener("gitpulse:palette", requestOpen);
+    if (!dropdown) window.addEventListener(DOM_EVENTS.PALETTE, requestOpen);
     return () => {
       window.removeEventListener("keydown", handleKeyDown, true);
-      window.removeEventListener("gitpulse:palette", requestOpen);
+      window.removeEventListener(DOM_EVENTS.PALETTE, requestOpen);
     };
   });
 

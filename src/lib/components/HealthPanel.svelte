@@ -58,6 +58,7 @@
     type AutoScanBackoff,
   } from "../runtime/autoScan";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
+  import { DOM_EVENTS } from "../events";
   import {
     ShieldAlert,
     RefreshCw,
@@ -1176,7 +1177,7 @@
         </button>
         <button
           type="button"
-          onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:diagnostics"))}
+          onclick={() => window.dispatchEvent(new CustomEvent(DOM_EVENTS.DIAGNOSTICS))}
           class="gp-btn"
           data-size="sm"
         >

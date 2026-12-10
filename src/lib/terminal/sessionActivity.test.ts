@@ -61,7 +61,7 @@ describe("the attention vocabulary matches the native notifier's", () => {
 
   it("listens on the event name the notifier emits", () => {
     const alerts = readFileSync(join(here, "../../../src-tauri/src/alerts/mod.rs"), "utf8");
-    expect(alerts).toContain('pub const ATTENTION_EVENT: &str = "gitpulse-session-attention";');
+    expect(alerts).toContain('pub const ATTENTION_EVENT: &str = "waylode:session-attention";');
   });
 
   it("parses the payload exactly as the notifier serializes it", () => {

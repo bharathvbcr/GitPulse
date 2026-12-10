@@ -23,6 +23,7 @@
   import { notificationRoutingStore } from "../notifications/routing";
   import { tabMarker, tabTooltip } from "../repos/operation";
   import { describeWatch, watchMarker } from "../repos/watchState";
+  import { DOM_EVENTS } from "../events";
   import { RadioTower } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { featureStore } from "../features/featureStore";
@@ -159,12 +160,12 @@
     if (onOpenShortcuts) {
       onOpenShortcuts();
     } else {
-      window.dispatchEvent(new CustomEvent("gitpulse:shortcuts"));
+      window.dispatchEvent(new CustomEvent(DOM_EVENTS.SHORTCUTS));
     }
   }
 
   function openCommandPalette() {
-    window.dispatchEvent(new CustomEvent("gitpulse:palette"));
+    window.dispatchEvent(new CustomEvent(DOM_EVENTS.PALETTE));
   }
 </script>
 

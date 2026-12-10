@@ -34,6 +34,7 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { describeError } from "../ui/copy/describeFailure";
   import { currentRepoPath } from "../stores/repoStore";
+  import { DOM_EVENTS } from "../events";
   import { CONTEXT_UNKNOWN, type ContextRead } from "../terminal/sessionContext";
   import {
     browserIpc,
@@ -383,7 +384,7 @@
     editing = false;
     addressInput?.blur();
     if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("gitpulse:escape-browser", { detail: { tabId } }));
+      window.dispatchEvent(new CustomEvent(DOM_EVENTS.ESCAPE_BROWSER, { detail: { tabId } }));
     }
   }
 

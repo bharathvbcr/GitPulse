@@ -132,7 +132,7 @@ describe("PulseView diagnostics affordance", () => {
   const source = readFileSync(new URL("./PulseView.svelte", import.meta.url), "utf8");
 
   it("routes the user to Diagnostics, where the backend log tail lands", () => {
-    expect(source).toContain('new CustomEvent("gitpulse:diagnostics")');
+    expect(source).toContain("new CustomEvent(DOM_EVENTS.DIAGNOSTICS)");
     expect(source).toContain("Open Diagnostics");
   });
 

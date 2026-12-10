@@ -23,7 +23,7 @@ describe("LanguageSegment", () => {
   it("keeps the click-to-filter jump into Code → Explorer", () => {
     expect(source).toContain("handleLanguageClick");
     expect(source).toContain('repoStore.setActiveTab("code", "explorer")');
-    expect(source).toContain("gitpulse:filter-lang");
+    expect(source).toContain("DOM_EVENTS.FILTER_LANG");
   });
 
   it("reads the shared LOC metric instead of fetching the scan again", () => {

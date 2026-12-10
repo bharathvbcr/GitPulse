@@ -557,7 +557,7 @@
             // `icons` sets Header button labels to Icons only first.
             if (words.includes("icons")) interfaceStore.setHeaderLabels("icons");
             if (words.some((w) => w.startsWith("settings"))) {
-              window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+              window.dispatchEvent(new CustomEvent("waylode:settings"));
               await sleepUntil(() => !!$('[role="dialog"][aria-labelledby="settings-modal-title"]'), 8000);
               // `settings-<panel>` (layout, views, agents, ...) opens that panel.
               const panelWord = words.find((w) => w.startsWith("settings-"))?.slice(9);
@@ -907,7 +907,7 @@
 
           // Settings is a lazy chunk with its own scroller. Its panels differ in
           // length, so the check runs on the longest one it can reach here.
-          window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+          window.dispatchEvent(new CustomEvent("waylode:settings"));
           await sleepUntil(() => !!$('[role="dialog"][aria-labelledby="settings-modal-title"]'), 8000);
           await wait(300);
           const settingsEnds = [];
@@ -1885,7 +1885,7 @@
           const sweep = repoStore.runAcrossOpenRepos("pull", { only: [ALPHA] });
           await sleepUntil(() => calls.some((c) => c.cmd === "cmd_pull" && c.repo === ALPHA));
           const { emit } = await import("@tauri-apps/api/event");
-          await emit("gitpulse-exit-requested");
+          await emit("waylode:exit-requested");
           await sleepUntil(() => promptTitle() !== null, 3000);
           check("quit: asking to quit during a bulk pull offers to finish the Git action first", () => promptTitle() === "Finish Git Actions Before Quit?");
           cancelPrompt();
@@ -1916,7 +1916,7 @@
           };
           const buttons = () => $$("button").map((b) => text(b));
           const askToQuit = async () => {
-            await emit("gitpulse-exit-requested");
+            await emit("waylode:exit-requested");
             await sleepUntil(() => promptTitle() !== null, 3000);
           };
           const backendWith = (managed) => () => ({ backend: "in-process", trouble: [], managed });

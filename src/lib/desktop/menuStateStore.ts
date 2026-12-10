@@ -18,6 +18,7 @@ import { createBoardAgents, type BoardAgents } from "../workbench/boardAgents";
 import { subscribeWorkbenchChanges } from "../workbench/client";
 import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
 import type { AgentInboxThread, InboxSnapshot } from "../agents/inboxTypes";
+import { DOM_EVENTS } from "../events";
 
 /** Dialog/read activity before a Git command starts; the store owns actual mutations. */
 export const menuActivity = writable<Record<string, string[]>>({});
@@ -262,8 +263,8 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
       const onInboxChanged = () => {
         void refreshInbox(true);
       };
-      window.addEventListener("gitpulse:inbox-changed", onInboxChanged);
-      stops.push(() => window.removeEventListener("gitpulse:inbox-changed", onInboxChanged));
+      window.addEventListener(DOM_EVENTS.INBOX_CHANGED, onInboxChanged);
+      stops.push(() => window.removeEventListener(DOM_EVENTS.INBOX_CHANGED, onInboxChanged));
     }
 
     void refreshInbox(true);

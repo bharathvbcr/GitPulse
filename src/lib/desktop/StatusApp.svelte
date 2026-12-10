@@ -9,6 +9,7 @@
   import { isMacOS, isTauri } from "../platform";
   import { formatError } from "../ui/formatError";
   import { installTransparencyPreference } from "../ui/transparencyPreference";
+  import { TAURI_EVENTS } from "../events";
   let snapshot = $state<MenuState | null>(null);
   let error = $state<string | null>(null);
   let pending = $state(false);
@@ -21,7 +22,7 @@
   }
   const connection = createStatusConnection({
     read: () => invoke<MenuState>("cmd_get_status_state"),
-    subscribe: (receive) => listen<MenuState>("gitpulse-status-state", ({ payload }) => receive(payload)),
+    subscribe: (receive) => listen<MenuState>(TAURI_EVENTS.STATUS_STATE, ({ payload }) => receive(payload)),
     apply,
     failed: (cause) => { error = formatError(cause); },
   });

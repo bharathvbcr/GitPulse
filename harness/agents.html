@@ -869,10 +869,10 @@
         check("G2-01: out-of-order slow cmd_inbox_read resolution cannot overwrite active repo threads", () =>
           text().includes("Deploy Repo B") && !text().includes("Deploy Slow A"));
 
-        // G2-02 end-to-end AgentInbox mutation -> gitpulse:inbox-changed -> nativeMenuState:
+        // G2-02 end-to-end AgentInbox mutation -> waylode:inbox-changed -> nativeMenuState:
         let inboxChangedEvents = 0;
         const onInboxEvt = () => { inboxChangedEvents += 1; };
-        window.addEventListener("gitpulse:inbox-changed", onInboxEvt);
+        window.addEventListener("waylode:inbox-changed", onInboxEvt);
         let menuSnap = null;
         const unsubMenu = nativeMenuState.subscribe((snap) => { menuSnap = snap; });
 
@@ -883,7 +883,7 @@
           }
           requestInboxFocus("ask-A", REPO_A);
           await until(() => text().includes("Deploy Repo A") && root().querySelector("[data-testid=decide-option-Yes]"), "Repo A decision ask did not render");
-          window.dispatchEvent(new CustomEvent("gitpulse:inbox-changed"));
+          window.dispatchEvent(new CustomEvent("waylode:inbox-changed"));
           await until(
             () => menuSnap?.agentsWaiting === 1 && menuSnap.agentRequests.some((r) => r.id === "inbox:ask-A"),
             () => `nativeMenuState did not pick up open ask-A: ${JSON.stringify({ waiting: menuSnap?.agentsWaiting, reqs: menuSnap?.agentRequests, tabs: get(repoStore).openTabs.map((t) => t.path) })}`,
@@ -894,10 +894,10 @@
           await settle();
           root().querySelector("[data-testid=confirm-decision-btn]").click();
           await until(() => menuSnap?.agentsWaiting === 0 && menuSnap.agentRequests.length === 0, "nativeMenuState did not clear after answering ask");
-          check("G2-02: answering an ask in AgentInbox dispatches gitpulse:inbox-changed and clears nativeMenuState waiting count", () =>
+          check("G2-02: answering an ask in AgentInbox dispatches waylode:inbox-changed and clears nativeMenuState waiting count", () =>
             inboxChangedEvents > beforeAnsEvents && menuSnap.agentsWaiting === 0 && menuSnap.agentRequests.length === 0);
 
-          // Remaining mutations dispatch gitpulse:inbox-changed on success:
+          // Remaining mutations dispatch waylode:inbox-changed on success:
           const setField = async (el, val) => {
             el.value = val;
             el.dispatchEvent(new Event("input", { bubbles: true }));
@@ -914,14 +914,14 @@
           await settle();
           await setField(root().querySelector("input[placeholder='Question or ask title…']"), "Posted question");
           root().querySelector("[data-testid=submit-new-ask-btn]").click();
-          await until(() => inboxChangedEvents > beforePost && text().includes("Posted question"), "handlePostStructuredAsk did not dispatch gitpulse:inbox-changed");
+          await until(() => inboxChangedEvents > beforePost && text().includes("Posted question"), "handlePostStructuredAsk did not dispatch waylode:inbox-changed");
 
           // 2) handleWithdraw
           const beforeWithdraw = inboxChangedEvents;
           button("Withdraw ask").click();
           await settle();
           button("Confirm withdrawal").click();
-          await until(() => inboxChangedEvents > beforeWithdraw && text().includes("Ask withdrawn"), "handleWithdraw did not dispatch gitpulse:inbox-changed");
+          await until(() => inboxChangedEvents > beforeWithdraw && text().includes("Ask withdrawn"), "handleWithdraw did not dispatch waylode:inbox-changed");
 
           // 3) handleBatchResolve & handleBatchWithdraw
           repoThreads.set(REPO_A, [
@@ -937,7 +937,7 @@
           await settle();
           await setField(root().querySelector("[aria-label='Batch resolution note']"), "Resolved together");
           root().querySelector("[data-testid=batch-resolve-btn]").click();
-          await until(() => inboxChangedEvents > beforeBatchResolve, "handleBatchResolve did not dispatch gitpulse:inbox-changed");
+          await until(() => inboxChangedEvents > beforeBatchResolve, "handleBatchResolve did not dispatch waylode:inbox-changed");
 
           repoThreads.set(REPO_A, [
             makeAskThread("batch-w1", "Batch Withdraw One", "answer"),
@@ -950,7 +950,7 @@
           selectAll1.click();
           await settle();
           root().querySelector("[data-testid=batch-withdraw-btn]").click();
-          await until(() => inboxChangedEvents > beforeBatchWithdraw, "handleBatchWithdraw did not dispatch gitpulse:inbox-changed");
+          await until(() => inboxChangedEvents > beforeBatchWithdraw, "handleBatchWithdraw did not dispatch waylode:inbox-changed");
 
           // 3b) Live peers strip and select-all checkbox, in a real layout.
           const threadsBeforePeers = repoThreads.get(REPO_A);
@@ -1029,9 +1029,9 @@
           await setField(root().querySelector("input[placeholder='Parent task title…']"), "Parent Task");
           await setField(root().querySelector("textarea[placeholder='Subtasks, one per line…']"), "Step 1\nStep 2");
           root().querySelector("[data-testid=submit-decompose-btn]").click();
-          await until(() => inboxChangedEvents > beforeDecompose, "handleDecomposeTask did not dispatch gitpulse:inbox-changed");
+          await until(() => inboxChangedEvents > beforeDecompose, "handleDecomposeTask did not dispatch waylode:inbox-changed");
 
-          check("G2-02: post, withdraw, batch-resolve, batch-withdraw, and decompose mutations all dispatch gitpulse:inbox-changed", () =>
+          check("G2-02: post, withdraw, batch-resolve, batch-withdraw, and decompose mutations all dispatch waylode:inbox-changed", () =>
             inboxChangedEvents > beforeAnsEvents + 5);
 
           // GAP-R3-01 Test 1: handleKickOffAgent cross-repo isolation on concurrent repo switch
@@ -1142,11 +1142,11 @@
           requestInboxFocus("mobile-bd-A", REPO_A);
           await until(() => root().querySelector("[data-testid=mobile-apply-subtasks-btn]") && !root().querySelector("[aria-label='Refresh inbox']").disabled, "Repo A mobile breakdown thread did not render");
 
-          // 2b-i) Immediate gitpulse:inbox-changed emission on un-switched success (before follow-up refreshInbox completes)
+          // 2b-i) Immediate waylode:inbox-changed emission on un-switched success (before follow-up refreshInbox completes)
           const holdFollowUpReadA = holdReadFor(REPO_A);
           const beforeApplyEvents = inboxChangedEvents;
           root().querySelector("[data-testid=mobile-apply-subtasks-btn]").click();
-          await until(() => inboxChangedEvents > beforeApplyEvents && holdFollowUpReadA.issued, "handleApplyMobileBreakdown did not emit gitpulse:inbox-changed immediately after decompose IPC");
+          await until(() => inboxChangedEvents > beforeApplyEvents && holdFollowUpReadA.issued, "handleApplyMobileBreakdown did not emit waylode:inbox-changed immediately after decompose IPC");
           const immediateInboxChanged = inboxChangedEvents > beforeApplyEvents;
           holdFollowUpReadA.resolve();
           await until(() => text().includes("Applied 2 subtasks") && root().querySelector("[aria-label='Refresh inbox']").disabled === false, "Repo A did not settle after mobile apply");
@@ -1203,7 +1203,7 @@
           await until(() => text().includes("Deploy Repo B") && root().querySelector("[aria-label='Refresh inbox']").disabled === false, "Repo B did not settle after mobile apply resolve");
           const statusAfterApplyResolve = root().querySelector("[role='status']")?.textContent ?? "";
 
-          check("GAP-R3-01: handleApplyMobileBreakdown emits gitpulse:inbox-changed immediately and isolates cross-repo reject/resolve", () =>
+          check("GAP-R3-01: handleApplyMobileBreakdown emits waylode:inbox-changed immediately and isolates cross-repo reject/resolve", () =>
             immediateInboxChanged
             && applyBusyKeptOnReject
             && !alertAfterApplyReject.includes("Couldn't apply the subtasks")
@@ -1211,7 +1211,7 @@
             && !statusAfterApplyResolve.includes("Applied 2 subtasks")
             && (agentInboxReadCounts.get(REPO_B) ?? 0) === readsBeforeApplyResolve + 1);
         } finally {
-          window.removeEventListener("gitpulse:inbox-changed", onInboxEvt);
+          window.removeEventListener("waylode:inbox-changed", onInboxEvt);
           unsubMenu();
           await unmount(t5View);
         }

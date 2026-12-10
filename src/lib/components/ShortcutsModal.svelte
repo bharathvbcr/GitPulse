@@ -23,6 +23,7 @@
   import type { HostOS } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { PALETTE_MODES } from "../palette/modes";
+  import { DOM_EVENTS } from "../events";
   import { shortcutKeyLabels, shortcutTextLabel } from "../ui/platformCopy";
 
   let {
@@ -265,11 +266,11 @@
     const openHandler = () => {
       isOpen = true;
     };
-    window.addEventListener("gitpulse:shortcuts", openHandler);
+    window.addEventListener(DOM_EVENTS.SHORTCUTS, openHandler);
 
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
-      window.removeEventListener("gitpulse:shortcuts", openHandler);
+      window.removeEventListener(DOM_EVENTS.SHORTCUTS, openHandler);
     };
   });
 </script>

@@ -2,8 +2,8 @@ import type { RepoState } from "../stores/repoStore";
 import { REGISTERED_VIEWS, viewTabForMenuId } from "../views/viewRegistry";
 
 /**
- * Payload for every native-shell event, not just menu ones — `gitpulse-menu`
- * and `gitpulse-open-repo` both carry it. Named for the Rust struct it
+ * Payload for every native-shell event, not just menu ones — `waylode:menu`
+ * and `waylode:open-repo` both carry it. Named for the Rust struct it
  * mirrors, which is what lets check:types compare them; the old name
  * (NativeMenuPayload) described only half its uses.
  */

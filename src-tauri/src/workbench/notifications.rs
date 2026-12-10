@@ -616,13 +616,16 @@ pub(crate) fn responses() -> Result<ResponseTap, String> {
         .map_err(|error| error.message)
 }
 
+/// Emitted to the main window when the user activates a native notification for a terminal session.
+pub const SESSION_NOTIFICATION_OPEN_EVENT: &str = "waylode:session-notification-open";
+
 fn deliver_notification_activation(opening: &tauri::AppHandle, session: Option<String>) {
     if let Err(error) = crate::desktop::reveal_main(opening) {
         log::warn!(target: "workbench", "notification window activation: {error}");
     }
     if crate::desktop::is_main_ready(opening) {
         let emitted = match &session {
-            Some(key) => opening.emit("gitpulse-session-notification-open", key.clone()),
+            Some(key) => opening.emit(SESSION_NOTIFICATION_OPEN_EVENT, key.clone()),
             None => opening.emit("workbench-notification-open", ()),
         };
         if let Err(error) = emitted {
@@ -631,7 +634,7 @@ fn deliver_notification_activation(opening: &tauri::AppHandle, session: Option<S
     } else {
         let (event, payload) = match &session {
             Some(key) => (
-                "gitpulse-session-notification-open",
+                SESSION_NOTIFICATION_OPEN_EVENT,
                 serde_json::Value::String(key.clone()),
             ),
             None => ("workbench-notification-open", serde_json::Value::Null),

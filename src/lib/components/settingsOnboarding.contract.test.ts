@@ -155,12 +155,12 @@ describe("Run setup from Settings (SO-3)", () => {
   it("closes Settings before it asks for the wizard", () => {
     const body = /function runToolsSetup\(\) \{([\s\S]*?)\n  \}/.exec(settings)?.[1] ?? "";
     expect(body.indexOf("onClose?.()")).toBeGreaterThanOrEqual(0);
-    expect(body.indexOf("onClose?.()")).toBeLessThan(body.indexOf("gitpulse:setup-tools"));
+    expect(body.indexOf("onClose?.()")).toBeLessThan(body.indexOf("DOM_EVENTS.SETUP_TOOLS"));
   });
 
   it("points the Run setup button at that function, not a bare dispatch", () => {
     expect(settings).toContain("onclick={runToolsSetup}");
-    expect(settings).not.toMatch(/onclick=\{\(\) => window\.dispatchEvent\(new CustomEvent\("gitpulse:setup-tools"\)\)\}/);
+    expect(settings).not.toMatch(/onclick=\{\(\) => window\.dispatchEvent\(new CustomEvent\((?:"waylode:setup-tools"|DOM_EVENTS\.SETUP_TOOLS)\)\)\}/);
   });
 
   it("stacks the wizard on the PROMPT layer, above the MODAL layer Settings uses", () => {

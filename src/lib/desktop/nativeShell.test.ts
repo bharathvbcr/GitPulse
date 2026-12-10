@@ -24,15 +24,15 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: vi.fn(async (channel: string, listener: NativeListener) => {
-    if (channel === "gitpulse-menu") {
+    if (channel === "waylode:menu") {
       menuListener = listener;
       return unlistenMenu;
     }
-    if (channel === "gitpulse-open-repo") {
+    if (channel === "waylode:open-repo") {
       openRepoListener = listener;
       return unlistenOpenRepo;
     }
-    if (channel === "gitpulse-open-error") {
+    if (channel === "waylode:open-error") {
       openErrorListener = listener;
       return unlistenOpenError;
     }
@@ -235,12 +235,12 @@ describe("native shell integration", () => {
   it("disposes already-mounted listeners when registration fails", async () => {
     const registrationFailure = new Error("listener setup failed");
     vi.spyOn(tauriEvent, "listen").mockImplementation(async (channel: string, listener: NativeListener) => {
-      if (channel === "gitpulse-open-error") throw registrationFailure;
-      if (channel === "gitpulse-menu") {
+      if (channel === "waylode:open-error") throw registrationFailure;
+      if (channel === "waylode:menu") {
         menuListener = listener;
         return unlistenMenu;
       }
-      if (channel === "gitpulse-open-repo") {
+      if (channel === "waylode:open-repo") {
         openRepoListener = listener;
         return unlistenOpenRepo;
       }

@@ -2,6 +2,7 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { DOM_EVENTS, TAURI_EVENTS } from "../src/lib/events";
 
 /**
  * Rust emits events by name; the frontend listens by name. Nothing checks that
@@ -27,18 +28,32 @@ const rustSource = filesUnder(path.join(ROOT, "src-tauri", "src"), [".rs"])
   .join("\n");
 
 // The whole frontend, not just src/lib: the watcher listener lives in App.svelte.
-const frontendSource = filesUnder(path.join(ROOT, "src"), [".ts", ".svelte"])
+const frontendFiles = filesUnder(path.join(ROOT, "src"), [".ts", ".svelte"]);
+const frontendSource = frontendFiles.map((f) => readFileSync(f, "utf8")).join("\n");
+const frontendProdSource = frontendFiles
+  .filter((f) => !f.endsWith(".test.ts"))
   .map((f) => readFileSync(f, "utf8"))
   .join("\n");
 
 /** Event names Rust emits, from `.emit("name"` and from EVENT constants. */
 function emittedEvents(): string[] {
   const names = new Set<string>();
-  for (const m of rustSource.matchAll(/\.emit(?:_to)?\(\s*"([a-z][a-z0-9-]*)"/g)) {
+  for (const m of rustSource.matchAll(/\.emit(?:_to)?\(\s*"([a-z][a-z0-9:-]*)"/g)) {
     names.add(m[1]);
   }
   for (const m of rustSource.matchAll(
-    /const [A-Z_]*EVENT[A-Z_]*: &str = "([a-z][a-z0-9-]*)"/g,
+    /const [A-Z_]*EVENT[A-Z_]*: &str = "([a-z][a-z0-9:-]*)"/g,
+  )) {
+    names.add(m[1]);
+  }
+  return [...names].sort();
+}
+
+/** Internal DOM CustomEvent names referenced in frontend production code. */
+function domCustomEvents(): string[] {
+  const names = new Set<string>(Object.values(DOM_EVENTS));
+  for (const m of frontendProdSource.matchAll(
+    /(?:new CustomEvent|(?:add|remove)EventListener|dispatchWindowEvent)\(\s*"([a-z][a-z0-9:-]*)"/g,
   )) {
     names.add(m[1]);
   }
@@ -72,6 +87,23 @@ describe("cross-language event contract", () => {
     // A regex that silently matched nothing would make this suite vacuous.
     expect(emitted.length).toBeGreaterThanOrEqual(5);
     expect(emitted).toContain("repo-changed");
+    expect(emitted).toContain("waylode:mods-changed");
+    for (const event of Object.values(TAURI_EVENTS)) {
+      expect(emitted).toContain(event);
+    }
+  });
+
+  it("rejects legacy gitpulse- or gitpulse: prefixes on internal Rust and DOM events", () => {
+    const legacyRustEvents = emitted.filter((name) => /^gitpulse[-:]/.test(name));
+    expect(legacyRustEvents).toEqual([]);
+
+    const legacyTauriConstants = Object.values(TAURI_EVENTS).filter((name) =>
+      /^gitpulse[-:]/.test(name),
+    );
+    expect(legacyTauriConstants).toEqual([]);
+
+    const legacyDomEvents = domCustomEvents().filter((name) => /^gitpulse[-:]/.test(name));
+    expect(legacyDomEvents).toEqual([]);
   });
 
   for (const event of emitted.filter((name) => !(name in PROCESS_LOCAL))) {
@@ -87,7 +119,7 @@ describe("cross-language event contract", () => {
     // A constant defined and never emitted is a listener contract with no
     // producer — the mirror of the case above.
     for (const m of rustSource.matchAll(
-      /const ([A-Z_]*EVENT[A-Z_]*): &str = "([a-z][a-z0-9-]*)"/g,
+      /const ([A-Z_]*EVENT[A-Z_]*): &str = "([a-z][a-z0-9:-]*)"/g,
     )) {
       const [, constName, value] = m;
       const usedByName = new RegExp(`\\b${constName}\\b`, "g");

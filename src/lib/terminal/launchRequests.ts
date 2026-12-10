@@ -8,6 +8,7 @@ import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { formatError } from "../ui/formatError";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
+import { TAURI_EVENTS } from "../events";
 
 export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy">;
 
@@ -391,7 +392,7 @@ export function claimedReference(
   return { text: request.reference, checkout: request.referenceCheckout ?? "" };
 }
 
-export const AGENT_KICKOFF_EVENT = "gitpulse-agent-kickoff";
+export const AGENT_KICKOFF_EVENT = TAURI_EVENTS.AGENT_KICKOFF;
 const MAX_QUEUED_KICKOFF = 8;
 const KICKOFF_WAIT_MS = 10_000;
 

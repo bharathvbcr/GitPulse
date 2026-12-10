@@ -17,7 +17,7 @@ const read = (...path: string[]) => readFileSync(join(root, ...path), "utf8");
  *  - A clicked session banner has no durable claim. For an activity banner the
  *    backend writes the activation to the store, so the lazy NativeNotification
  *    bridge reads it on mount (harness/onboarding.html proves that). A session
- *    banner skips the store and only emits `gitpulse-session-notification-open`
+ *    banner skips the store and only emits `waylode:session-notification-open`
  *    (`Some(key) => opening.emit(...)` in src-tauri/src/workbench/notifications.rs),
  *    so an event that arrives before a lazily mounted listener exists is gone and
  *    the click does nothing.
@@ -43,7 +43,8 @@ describe("SessionNotificationBridge placement", () => {
 
   it("depends on an event the backend does not persist for session banners", () => {
     const backend = read("src-tauri", "src", "workbench", "notifications.rs");
-    expect(backend).toContain('Some(key) => opening.emit("gitpulse-session-notification-open", key.clone())');
+    expect(backend).toContain('pub const SESSION_NOTIFICATION_OPEN_EVENT: &str = "waylode:session-notification-open";');
+    expect(backend).toContain("Some(key) => opening.emit(SESSION_NOTIFICATION_OPEN_EVENT, key.clone())");
     expect(backend).toMatch(/if session\.is_none\(\) \{\s*if let Err\(error\) = activate\(&host, &native\)/);
   });
 });

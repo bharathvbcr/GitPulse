@@ -11,6 +11,7 @@ import {
   type NativeEvent,
 } from "./nativeActions";
 import { createListenerTracker } from "../dom/listenerTracker";
+import { TAURI_EVENTS } from "../events";
 
 export async function takePendingOpen(): Promise<string | null> {
   if (!isTauri()) return null;
@@ -38,17 +39,17 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
   const listeners = createListenerTracker();
   try {
     listeners.track(
-      await listen<NativeEvent>("gitpulse-menu", (event) => {
+      await listen<NativeEvent>(TAURI_EVENTS.MENU, (event) => {
         dispatchNativeMenu(event.payload, handlers);
       }),
     );
     listeners.track(
-      await listen<NativeEvent>("gitpulse-open-repo", (event) => {
+      await listen<NativeEvent>(TAURI_EVENTS.OPEN_REPO, (event) => {
         if (event.payload.path) handlers.openRepo(event.payload.path);
       }),
     );
     listeners.track(
-      await listen<string>("gitpulse-open-error", (event) => {
+      await listen<string>(TAURI_EVENTS.OPEN_ERROR, (event) => {
         handlers.openError(event.payload);
       }),
     );

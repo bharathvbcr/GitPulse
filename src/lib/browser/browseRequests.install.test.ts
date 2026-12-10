@@ -48,8 +48,8 @@ vi.mock("../terminal/launchRequests", () => ({
 const { installBrowseRequests } = await import("./browseRequests");
 
 function emit(payload: unknown): void {
-  const handler = h.handlers.get("gitpulse-browse");
-  if (!handler) throw new Error("installBrowseRequests did not listen on gitpulse-browse");
+  const handler = h.handlers.get("waylode:browse");
+  if (!handler) throw new Error("installBrowseRequests did not listen on waylode:browse");
   handler({ payload });
 }
 
@@ -62,9 +62,9 @@ beforeEach(() => {
 });
 
 describe("installing agents' browser requests at boot", () => {
-  it("listens on gitpulse-browse and returns that listener's unlisten", async () => {
+  it("listens on waylode:browse and returns that listener's unlisten", async () => {
     const unlisten = await installBrowseRequests();
-    expect(h.handlers.has("gitpulse-browse")).toBe(true);
+    expect(h.handlers.has("waylode:browse")).toBe(true);
     expect(unlisten).toBe(h.unlisten);
   });
 

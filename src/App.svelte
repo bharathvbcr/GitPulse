@@ -5,6 +5,7 @@
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { invoke } from "./lib/ipc/invoke";
   import { listen } from "@tauri-apps/api/event";
+  import { DOM_EVENTS, TAURI_EVENTS } from "./lib/events";
   import { currentRepoPath, repoStore, pathsTrustedForBackground } from "./lib/stores/repoStore";
   import { repoMetrics } from "./lib/metrics/repoMetrics";
   import { liveIndex } from "./lib/codeintel/liveIndex";
@@ -772,7 +773,7 @@
 
     // Arm the native side only after its listener exists. This prevents a
     // startup failure from trapping an exit request with nobody to answer it.
-    const exitListenReady = listen<void>("gitpulse-exit-requested", () => {
+    const exitListenReady = listen<void>(TAURI_EVENTS.EXIT_REQUESTED, () => {
       // Before any await: this is what tells the native side the page lives.
       void invoke("cmd_exit_request_answer", { answer: "seen" }).catch((error) =>
         diagnostics.warn("desktop:exit-seen", error),
@@ -793,8 +794,8 @@
     const openDiagnostics = () => {
       isDiagnosticsOpen = true;
     };
-    window.addEventListener("gitpulse:diagnostics", openDiagnostics);
-    track(() => window.removeEventListener("gitpulse:diagnostics", openDiagnostics));
+    window.addEventListener(DOM_EVENTS.DIAGNOSTICS, openDiagnostics);
+    track(() => window.removeEventListener(DOM_EVENTS.DIAGNOSTICS, openDiagnostics));
 
     // Every feature assumes a git it can drive. Say so once, plainly, rather
     // than letting the first command fail with "no such program" or an
@@ -813,22 +814,22 @@
     const openShortcuts = () => {
       isShortcutsOpen = true;
     };
-    window.addEventListener("gitpulse:shortcuts", openShortcuts);
-    track(() => window.removeEventListener("gitpulse:shortcuts", openShortcuts));
+    window.addEventListener(DOM_EVENTS.SHORTCUTS, openShortcuts);
+    track(() => window.removeEventListener(DOM_EVENTS.SHORTCUTS, openShortcuts));
 
     // The status bar can request the palette before its lazy chunk exists.
     // After the first mount, the palette handles this event itself.
     const openDeferredPalette = () => {
       if (!paletteMounted) openCommandPalette();
     };
-    window.addEventListener("gitpulse:palette", openDeferredPalette);
-    track(() => window.removeEventListener("gitpulse:palette", openDeferredPalette));
+    window.addEventListener(DOM_EVENTS.PALETTE, openDeferredPalette);
+    track(() => window.removeEventListener(DOM_EVENTS.PALETTE, openDeferredPalette));
 
     const openSettings = () => {
       isSettingsModalOpen = true;
     };
-    window.addEventListener("gitpulse:settings", openSettings);
-    track(() => window.removeEventListener("gitpulse:settings", openSettings));
+    window.addEventListener(DOM_EVENTS.SETTINGS, openSettings);
+    track(() => window.removeEventListener(DOM_EVENTS.SETTINGS, openSettings));
 
     const openSettingsWithSection = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
@@ -841,17 +842,17 @@
     };
     window.addEventListener("waylode:open-settings", openSettingsWithSection);
     track(() => window.removeEventListener("waylode:open-settings", openSettingsWithSection));
-    window.addEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog);
-    track(() => window.removeEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog));
+    window.addEventListener(DOM_EVENTS.BRANCH_CLEANUP, openBranchCleanupDialog);
+    track(() => window.removeEventListener(DOM_EVENTS.BRANCH_CLEANUP, openBranchCleanupDialog));
     // The view bar's search runs the palette inline, outside this component:
     // its Clone and Rebase commands reach these dialogs by event.
-    window.addEventListener("gitpulse:clone", openCloneDialog);
-    track(() => window.removeEventListener("gitpulse:clone", openCloneDialog));
-    window.addEventListener("gitpulse:rebase", openRebaseDialog);
-    track(() => window.removeEventListener("gitpulse:rebase", openRebaseDialog));
+    window.addEventListener(DOM_EVENTS.CLONE, openCloneDialog);
+    track(() => window.removeEventListener(DOM_EVENTS.CLONE, openCloneDialog));
+    window.addEventListener(DOM_EVENTS.REBASE, openRebaseDialog);
+    track(() => window.removeEventListener(DOM_EVENTS.REBASE, openRebaseDialog));
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
-    window.addEventListener("gitpulse:setup-tools", openToolsSetup);
-    track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
+    window.addEventListener(DOM_EVENTS.SETUP_TOOLS, openToolsSetup);
+    track(() => window.removeEventListener(DOM_EVENTS.SETUP_TOOLS, openToolsSetup));
     void refreshToolsStatus();
     void refreshToolConfig();
 
@@ -872,8 +873,8 @@
         document.getElementById(VIEW_PANE_ID);
       target?.focus();
     };
-    window.addEventListener("gitpulse:escape-browser", escapeBrowserFocus);
-    track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
+    window.addEventListener(DOM_EVENTS.ESCAPE_BROWSER, escapeBrowserFocus);
+    track(() => window.removeEventListener(DOM_EVENTS.ESCAPE_BROWSER, escapeBrowserFocus));
 
     const jumpMaviWaiting = (delta: 1 | -1) => {
       const target = nextNeedsYouThread(
@@ -1268,7 +1269,7 @@
           get(nativeMenuState).agentRequests.find((req) => req.id === id)?.repoPath ?? null;
         requestInboxFocus(threadKey, targetRepo);
         interfaceStore.setAgentsOpen(true);
-        window.dispatchEvent(new CustomEvent("gitpulse:inbox-changed"));
+        window.dispatchEvent(new CustomEvent(DOM_EVENTS.INBOX_CHANGED));
         return;
       }
       interfaceStore.setAgentsOpen(true);

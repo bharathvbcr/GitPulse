@@ -301,7 +301,7 @@ describe("menuStateStore", () => {
     }
   });
 
-  it("refreshes immediately on gitpulse:inbox-changed bypassing the 5s debounce and clears answered asks", async () => {
+  it("refreshes immediately on waylode:inbox-changed bypassing the 5s debounce and clears answered asks", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-11-19T12:00:00Z"));
 
@@ -345,8 +345,8 @@ describe("menuStateStore", () => {
       expect(mocks.invokeMock).toHaveBeenCalledTimes(1);
       expect(latest.agentsWaiting).toBe(1);
 
-      // Dispatch gitpulse:inbox-changed within the same 5s window -> forces immediate refresh.
-      windowTarget.dispatchEvent(new Event("gitpulse:inbox-changed"));
+      // Dispatch waylode:inbox-changed within the same 5s window -> forces immediate refresh.
+      windowTarget.dispatchEvent(new Event("waylode:inbox-changed"));
       await flushAsync();
       expect(mocks.invokeMock).toHaveBeenCalledTimes(2);
       expect(latest.agentsWaiting).toBe(0);

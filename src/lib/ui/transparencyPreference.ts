@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import { isTauri } from "../platform";
+import { TAURI_EVENTS } from "../events";
 
 /**
  * The system's Reduce Transparency setting, stamped on `<html>`.
@@ -22,7 +23,7 @@ export const TRANSPARENCY_ATTRIBUTE = "data-transparency";
 export const REDUCED = "reduced";
 export const UNKNOWN = "unknown";
 
-export const ACCESSIBILITY_EVENT = "gitpulse-accessibility-display";
+export const ACCESSIBILITY_EVENT = TAURI_EVENTS.ACCESSIBILITY_DISPLAY;
 export const ACCESSIBILITY_COMMAND = "cmd_get_accessibility_display";
 
 export type Transparency = "reduced" | "standard" | "unknown";

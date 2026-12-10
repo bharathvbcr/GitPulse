@@ -391,7 +391,8 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
 
     expect(appSource).toContain('if (id.startsWith("inbox:"))');
     expect(appSource).toContain("requestInboxFocus(");
-    expect(source).not.toContain("gitpulse:inbox-changed");
+    expect(source).not.toContain("waylode:inbox-changed");
+    expect(source).not.toContain("DOM_EVENTS.INBOX_CHANGED");
     expect(source).toContain("inboxFocus");
     expect(source).toContain('activeView = "inbox"');
     expect(inboxSource).toContain("focusThreadKey");

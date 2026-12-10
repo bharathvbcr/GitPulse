@@ -122,7 +122,7 @@ describe("reportEditorFailure", () => {
   it("offers a way to the setting when the editor is not installed", () => {
     const opened = vi.fn();
     const target = new EventTarget();
-    target.addEventListener("gitpulse:settings", opened);
+    target.addEventListener("waylode:settings", opened);
     vi.stubGlobal("window", target);
     reportEditorFailure(new IpcError("editor_not_found", "Zed is not installed: choose another editor in Settings."));
     const [toast] = get(toastStore);

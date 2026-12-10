@@ -11,6 +11,7 @@ import { interfaceStore } from "../stores/interfaceStore";
 import { toastStore } from "../stores/toastStore";
 import { describeError } from "../ui/copy/describeFailure";
 import { openInEditor, type EditorPosition } from "./openInShell";
+import { DOM_EVENTS } from "../events";
 
 /** Opens `relative` in the editor chosen in Settings, at `position` when given. */
 export async function openInPreferredEditor(
@@ -32,7 +33,7 @@ export function reportEditorFailure(error: unknown): void {
     toastStore.error(message, {
       label: "Choose editor",
       onClick: () => {
-        window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+        window.dispatchEvent(new CustomEvent(DOM_EVENTS.SETTINGS));
       },
     });
     return;

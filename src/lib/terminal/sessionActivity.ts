@@ -11,7 +11,7 @@
  *    it to say what they are working on; shown verbatim, bounded, never
  *    interpreted.
  *  - **Attention**: what the agent last asked for, announced by the native
- *    notifier (`gitpulse-session-attention`, see `alerts::Attention`) whether
+ *    notifier (`waylode:session-attention`, see `alerts::Attention`) whether
  *    or not it raised a banner. It stands until it is answered: the user types
  *    into that session, the agent's hooks report it working again (a prompt
  *    submitted from anywhere, the approved tool running), or the process ends
@@ -30,9 +30,10 @@
 import { writable, type Readable } from "svelte/store";
 import hiddenCodepoints from "../../../scripts/fixtures/hidden-codepoints.json";
 import { MAX_TERMINAL_SESSIONS } from "./sessionLimit";
+import { TAURI_EVENTS } from "../events";
 
 /** The renderer event the native notifier announces attention on. */
-export const ATTENTION_EVENT = "gitpulse-session-attention";
+export const ATTENTION_EVENT = TAURI_EVENTS.SESSION_ATTENTION;
 
 /**
  * The hook events the notifier names (`alerts::bridge::EVENTS`), and what

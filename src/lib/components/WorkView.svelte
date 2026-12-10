@@ -44,6 +44,7 @@
   import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { openExternal } from "../desktop/openExternal";
+  import { DOM_EVENTS } from "../events";
   import {
     AlertTriangle,
     ArrowDown,
@@ -385,7 +386,7 @@
   });
 
   function openMcpSettings() {
-    window.dispatchEvent(new CustomEvent("gitpulse:settings"));
+    window.dispatchEvent(new CustomEvent(DOM_EVENTS.SETTINGS));
   }
 
   /**

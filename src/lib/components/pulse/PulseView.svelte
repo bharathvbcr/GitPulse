@@ -23,6 +23,7 @@
   import { computeCommitWindow, computeHygiene } from "../../pulse/metrics";
   import { coverageMetric, locMetric, totalCodeLines } from "../../metrics/repoMetrics";
   import type { MetricSnapshot } from "../../metrics/freshness";
+  import { DOM_EVENTS } from "../../events";
   import {
     AlertCircle,
     Download,
@@ -415,7 +416,7 @@
             </button>
             <button
               type="button"
-              onclick={() => window.dispatchEvent(new CustomEvent("gitpulse:diagnostics"))}
+              onclick={() => window.dispatchEvent(new CustomEvent(DOM_EVENTS.DIAGNOSTICS))}
               class="gp-btn"
               data-variant="secondary"
               data-size="sm"

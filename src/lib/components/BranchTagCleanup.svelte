@@ -21,6 +21,7 @@
     type TagCleanupPlan,
   } from "../ops/model";
   import { manviSectionId } from "../ui/manviFocus";
+  import { DOM_EVENTS } from "../events";
 
   /**
    * Branch and tag cleanup, as a disclosure on Work → Overview.
@@ -256,7 +257,7 @@
 
   /** The existing stale-branch dialog, reached by the event every other entry point uses. */
   function openStaleBranches() {
-    window.dispatchEvent(new CustomEvent("gitpulse:branch-cleanup"));
+    window.dispatchEvent(new CustomEvent(DOM_EVENTS.BRANCH_CLEANUP));
   }
 
   // A plan describes one repository. Keyed on the repository alone: repoStore

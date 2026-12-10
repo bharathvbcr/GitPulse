@@ -47,6 +47,7 @@
   import { interfaceStore } from "../stores/interfaceStore";
   import { displayName } from "../repos/paths";
   import { createResizeObservation } from "../dom/observeResize";
+  import { DOM_EVENTS } from "../events";
 
   let input: HTMLInputElement | undefined = $state();
   let pill: HTMLDivElement | undefined = $state();
@@ -234,7 +235,7 @@
       onclose: closeCard,
       onactive: (id) => (activeOption = id),
     }}
-    onClone={() => window.dispatchEvent(new CustomEvent("gitpulse:clone"))}
-    onRebase={() => window.dispatchEvent(new CustomEvent("gitpulse:rebase"))}
+    onClone={() => window.dispatchEvent(new CustomEvent(DOM_EVENTS.CLONE))}
+    onRebase={() => window.dispatchEvent(new CustomEvent(DOM_EVENTS.REBASE))}
   />
 {/if}

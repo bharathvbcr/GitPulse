@@ -16,6 +16,7 @@
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
   import { LAYERS } from "../ui/layers";
+  import { DOM_EVENTS } from "../events";
   import {
     Settings,
     ShieldCheck,
@@ -239,7 +240,7 @@
    */
   function runToolsSetup() {
     onClose?.();
-    window.dispatchEvent(new CustomEvent("gitpulse:setup-tools"));
+    window.dispatchEvent(new CustomEvent(DOM_EVENTS.SETUP_TOOLS));
   }
 
   /** Tells the reader the click did something; cleared when Settings closes. */

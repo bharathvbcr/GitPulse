@@ -235,7 +235,7 @@ try {
   }
 
   if (scenario === "all" || scenario === "session-missed") {
-    await emit("gitpulse-session-notification-open", "missing-session-e2e");
+    await emit("waylode:session-notification-open", "missing-session-e2e");
     await until(
       () => Boolean(sessionHost.querySelector(".session-activation")),
       "session activation notice did not render",

@@ -311,6 +311,7 @@
   import { linesToClearOverlay, overlayRowsFor } from "../terminal/findClearance";
   import { onMount, tick, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
+  import { TAURI_EVENTS } from "../events";
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
   import { invoke } from "../ipc/invoke";
@@ -3252,7 +3253,7 @@
     lifecycle = createLifecycle();
     let unlistenPeerInbox: (() => void) | null = null;
     if (isTauri()) {
-      void listen("gitpulse-peer-inbox", (event) => {
+      void listen(TAURI_EVENTS.PEER_INBOX, (event) => {
         if (disposed || !launcher) return;
         const wake = parsePeerWake(event.payload);
         if (!wake) return;

@@ -1,4 +1,5 @@
 import type { ViewTab } from "../repos/persist";
+import { DOM_EVENTS } from "../events";
 
 /**
  * Who owns ⌘F, and where "Search Commits" lands.
@@ -21,14 +22,14 @@ export const COMMIT_FILTER_VIEW: ViewTab = "history";
 export const COMMIT_FILTER_SECTION = "graph";
 
 /** Window event the view bar's search field listens for to take focus. */
-export const FOCUS_PAGE_SEARCH_EVENT = "gitpulse:focus-page-search";
+export const FOCUS_PAGE_SEARCH_EVENT = DOM_EVENTS.FOCUS_PAGE_SEARCH;
 
 /**
  * Window event the Suspects list's question bar listens for. On Graph's
  * Suspects list the commit filter does not apply (a ranking is one answer,
  * not a list text narrows), so ⌘F focuses the symptom instead of the field.
  */
-export const FOCUS_SUSPECTS_SYMPTOM_EVENT = "gitpulse:focus-suspects-symptom";
+export const FOCUS_SUSPECTS_SYMPTOM_EVENT = DOM_EVENTS.FOCUS_SUSPECTS_SYMPTOM;
 
 /** Where ⌘F lands: the view bar's field, or the Suspects list's symptom. */
 export function findChordTarget(state: {

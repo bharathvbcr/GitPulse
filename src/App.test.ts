@@ -191,8 +191,8 @@ describe("App overlay code splitting", () => {
     expect([palette?.defaultMac, palette?.defaultOther]).toEqual(["⌘K", "Ctrl+K"]);
     expect(script).toContain("function openCommandPalette()");
     expect(script).toContain("paletteOpenSignal += 1");
-    expect(script).toContain('window.addEventListener("gitpulse:palette", openDeferredPalette)');
-    expect(script).toContain('window.removeEventListener("gitpulse:palette", openDeferredPalette)');
+    expect(script).toContain("window.addEventListener(DOM_EVENTS.PALETTE, openDeferredPalette)");
+    expect(script).toContain("window.removeEventListener(DOM_EVENTS.PALETTE, openDeferredPalette)");
     expect(script).toContain("if (!paletteMounted) openCommandPalette()");
     expect(template).toContain("openSignal: paletteOpenSignal");
     expect(template).toContain("onClone: openCloneDialog");
@@ -255,8 +255,8 @@ describe("App overlay wiring", () => {
   it("opens Clone and Rebase for the palette the view bar runs inline", () => {
     // The field's palette is mounted outside App, so its Clone and Rebase
     // commands cannot call App's openers directly.
-    expect(source).toContain('window.addEventListener("gitpulse:clone", openCloneDialog)');
-    expect(source).toContain('window.addEventListener("gitpulse:rebase", openRebaseDialog)');
+    expect(source).toContain("window.addEventListener(DOM_EVENTS.CLONE, openCloneDialog)");
+    expect(source).toContain("window.addEventListener(DOM_EVENTS.REBASE, openRebaseDialog)");
   });
 
   it("keeps PromptModal and DiagnosticsModal in separate crash boundaries", () => {
@@ -273,7 +273,7 @@ describe("App overlay wiring", () => {
   });
 
   it("guards browser unload and native quit while editor drafts are dirty", () => {
-    expect(source).toContain('listen<void>("gitpulse-exit-requested"');
+    expect(source).toContain("listen<void>(TAURI_EVENTS.EXIT_REQUESTED");
     expect(source).toContain('invoke("cmd_set_exit_guard_ready")');
     // The quit's choice for sessions the terminal host keeps reaches the
     // backend with the exit itself (`quitChoice.ts`).
@@ -323,7 +323,7 @@ describe("App overlay wiring", () => {
     expect(body).toContain("cancelNativeExitRequest();\n      diagnostics.error(\"desktop:exit\"");
 
     // The acknowledgement goes out before the confirmation can await anything.
-    const listener = source.slice(source.indexOf('listen<void>("gitpulse-exit-requested"'));
+    const listener = source.slice(source.indexOf("listen<void>(TAURI_EVENTS.EXIT_REQUESTED"));
     expect(listener.indexOf('answer: "seen"')).toBeGreaterThan(-1);
     expect(listener.indexOf('answer: "seen"')).toBeLessThan(listener.indexOf("answerNativeExitRequest()"));
   });
