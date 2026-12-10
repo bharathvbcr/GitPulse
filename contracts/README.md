@@ -24,9 +24,10 @@ cited DevCouncil path to a file that exists.
 |---|---|---|
 | Policy verdict | **DevCouncil** — `backend/go_orchestrator/policy/decision.go`, `backend/go_orchestrator/gate/gate.go`; Manvi serves it (`manvi serve`) | `verdict.schema.json`, `verdict.cases.json` |
 | Ledger event | **GitPulse** — `GitPulse/src-tauri/src/ledger/mod.rs`; it owns the resident watcher and the UI | `event.schema.json` |
-| Task + lease store | **DevCouncil** — `rust/dc-store/src/schema.rs` owns the DDL; Manvi builds it through a symlink | `lease.schema.md` |
-| Code graph | **DevCouncil** — `rust/devmap-store/src/schema.rs` | *(crate API; the store's compatibility rule is `MIN_READER_SCHEMA_VERSION` there)* |
-| Verification gates | **DevCouncil** — `rust/dc-verify/src/lib.rs`; Manvi runs it | *(binary CLI, no wire contract)* |
+| Task + lease store | **DevCouncil** — `rust/dc-store/src/schema.rs` owns the DDL; `rust/dc-store/src/bin/dcstore.rs` owns the stdio wire contract; Manvi builds it through a symlink | `lease.schema.md`, `dcstore.stdio.v1.schema.json` |
+| Code graph | **DevCouncil** — `rust/devmap-store/src/schema.rs` (`MIN_READER_SCHEMA_VERSION`), `rust/devmap-cli/src/stdio_schema_tests.rs` | `devmap.stdio.v1.schema.json` |
+| Verification gates | **DevCouncil** — `rust/dc-verify/src/lib.rs`, `rust/dc-verify/src/bin/dcverify.rs`; Manvi runs it | `dcverify.stdio.v1.schema.json` |
+| Code search | **DevCouncil** — `rust/dc-grep/src/lib.rs`, `rust/dc-grep/src/bin/dcgrep.rs` | `dcgrep.stdio.v1.schema.json` |
 
 Owning an artifact means: the owner's source is authoritative, the owner's
 change lands first, and every consumer's copy is checked against it by a test
@@ -93,10 +94,20 @@ contracts/
   verdict.cases.json               generated parity fixture, 65 cases
   event.schema.json                the ledger event
   lease.schema.md                  state.sqlite tables, as implemented
+  dcgrep.stdio.v1.schema.json      Draft 2020-12 stdio wire contract for dcgrep
+  dcstore.stdio.v1.schema.json     Draft 2020-12 stdio wire contract for dcstore (incl. serve framing mismatch)
+  dcverify.stdio.v1.schema.json    Draft 2020-12 stdio wire contract for dcverify
+  devmap.stdio.v1.schema.json      Draft 2020-12 stdio wire contract for devmap --json
   CHECKSUMS                        sha256 of each contract file
   tools/
     generate_verdict_cases.py      regenerates verdict.cases.json
 ```
+
+The four `*.stdio.v1.schema.json` files are generated directly from the Rust
+wire types (via `schemars`) and mirrored byte-for-byte under
+`protocols/<component>/stdio.v1.schema.json`. Regenerate them with
+`DC_UPDATE_SCHEMA=1 cargo test` in `rust/` whenever a v1 wire type grows an
+additive optional field.
 
 ## Vendoring
 

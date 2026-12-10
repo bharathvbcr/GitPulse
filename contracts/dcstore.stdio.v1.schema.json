@@ -1,0 +1,1382 @@
+{
+  "$comment": "Generated from Rust wire types in rust/dc-store by stdio_schema_matches_rust_types; regenerate with DC_UPDATE_SCHEMA=1. Additive-only within v1.",
+  "$defs": {
+    "AcquireConflictResponse": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "holder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "code",
+        "task_id",
+        "error"
+      ],
+      "type": "object"
+    },
+    "AcquireResponse": {
+      "properties": {
+        "lease": {
+          "$ref": "#/$defs/LeaseDto"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "retired_unreadable_lease": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetiredUnreadableLeaseDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ok",
+        "lease"
+      ],
+      "type": "object"
+    },
+    "ActiveResponse": {
+      "properties": {
+        "lease": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "DiagnoseResponse": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "suggested_action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "suggested_tool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ok",
+        "code"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelope": {
+      "properties": {
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "error"
+      ],
+      "type": "object"
+    },
+    "EvidenceAppendResponse": {
+      "properties": {
+        "id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "id"
+      ],
+      "type": "object"
+    },
+    "EvidenceItemDto": {
+      "properties": {
+        "acceptance_criterion_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "data_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "data_json": true,
+        "id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "requirement_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "data_json"
+      ],
+      "type": "object"
+    },
+    "EvidenceListResponse": {
+      "properties": {
+        "evidence": {
+          "items": {
+            "$ref": "#/$defs/EvidenceItemDto"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "evidence",
+        "truncated",
+        "shown"
+      ],
+      "type": "object"
+    },
+    "FramingVersionMismatchEnvelope": {
+      "properties": {
+        "client_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "server_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "code",
+        "error",
+        "client_version",
+        "server_version"
+      ],
+      "type": "object"
+    },
+    "GapHistoryItemDto": {
+      "properties": {
+        "first_seen_run": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "gap_id": {
+          "type": "string"
+        },
+        "gap_type": {
+          "type": "string"
+        },
+        "last_seen_run": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "occurrences": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "resurfaces": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "gap_id",
+        "gap_type",
+        "first_seen_run",
+        "last_seen_run",
+        "occurrences",
+        "resurfaces"
+      ],
+      "type": "object"
+    },
+    "GapHistoryResponse": {
+      "properties": {
+        "history": {
+          "items": {
+            "$ref": "#/$defs/GapHistoryItemDto"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "history",
+        "truncated",
+        "shown"
+      ],
+      "type": "object"
+    },
+    "GapItemDto": {
+      "properties": {
+        "acceptance_criterion_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "blocking": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": "string"
+        },
+        "evidence_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "evidence_json": true,
+        "expected_verification_method": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "gap_type": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "line": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "recommended_fix": {
+          "type": "string"
+        },
+        "requirement_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "type": "string"
+        },
+        "stderr_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stdout_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "suggested_command": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "task_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "severity",
+        "gap_type",
+        "description",
+        "recommended_fix",
+        "blocking",
+        "evidence_json"
+      ],
+      "type": "object"
+    },
+    "GapUpsertResponse": {
+      "properties": {
+        "gap_id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "gap_id"
+      ],
+      "type": "object"
+    },
+    "GapsCountResponse": {
+      "properties": {
+        "count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "task_id",
+        "count"
+      ],
+      "type": "object"
+    },
+    "GapsResponse": {
+      "properties": {
+        "gaps": {
+          "items": {
+            "$ref": "#/$defs/GapItemDto"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "gaps",
+        "truncated",
+        "shown"
+      ],
+      "type": "object"
+    },
+    "HandoffDto": {
+      "properties": {
+        "created_at": {
+          "type": "string"
+        },
+        "from_agent": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "manifest_path": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "to_agent": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "task_id",
+        "from_agent",
+        "to_agent",
+        "run_id",
+        "manifest_path",
+        "status",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "HandoffGetResponse": {
+      "properties": {
+        "found": {
+          "type": "boolean"
+        },
+        "handoff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HandoffDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "found"
+      ],
+      "type": "object"
+    },
+    "HealthResponse": {
+      "properties": {
+        "active_leases": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "component": {
+          "type": "string"
+        },
+        "degraded": {
+          "type": "boolean"
+        },
+        "exclusion_index": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "schema_version": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "store": {
+          "type": "string"
+        },
+        "unreadable_leases": {
+          "items": {
+            "$ref": "#/$defs/UnreadableLeaseDto"
+          },
+          "type": "array"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "degraded",
+        "unreadable_leases",
+        "id",
+        "component",
+        "store",
+        "version",
+        "schema_version",
+        "exclusion_index",
+        "active_leases"
+      ],
+      "type": "object"
+    },
+    "LeaseDto": {
+      "properties": {
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "client_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "released_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "token": {
+          "type": "string"
+        },
+        "worktree_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "task_id",
+        "owner",
+        "token",
+        "status",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "ListResponse": {
+      "properties": {
+        "leases": {
+          "items": {
+            "$ref": "#/$defs/LeaseDto"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "unreadable_leases": {
+          "items": {
+            "$ref": "#/$defs/UnreadableLeaseDto"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok",
+        "leases",
+        "unreadable_leases"
+      ],
+      "type": "object"
+    },
+    "LocalRepositoryResponse": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "repository_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "repository_id"
+      ],
+      "type": "object"
+    },
+    "ReadyDetailDto": {
+      "properties": {
+        "blocking_gap_count": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ready_to_checkout": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "ready_to_checkout",
+        "blocking_gap_count"
+      ],
+      "type": "object"
+    },
+    "ReadyResponse": {
+      "properties": {
+        "mode": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "ready": {
+          "items": {
+            "$ref": "#/$defs/ReadyDetailDto"
+          },
+          "type": "array"
+        },
+        "tasks": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "unreadable_leases": {
+          "items": {
+            "$ref": "#/$defs/UnreadableLeaseDto"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "ok",
+        "mode",
+        "tasks",
+        "ready",
+        "unreadable_leases"
+      ],
+      "type": "object"
+    },
+    "RecordIdResponse": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "id"
+      ],
+      "type": "object"
+    },
+    "ReleaseResponse": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "released": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "released"
+      ],
+      "type": "object"
+    },
+    "RenewResponse": {
+      "properties": {
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lease": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeaseDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "suggested_action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "RequirementItemDto": {
+      "properties": {
+        "acceptance_criteria_json": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "description",
+        "priority",
+        "source",
+        "acceptance_criteria_json"
+      ],
+      "type": "object"
+    },
+    "RequirementsResponse": {
+      "properties": {
+        "missing": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "requirements": {
+          "items": {
+            "$ref": "#/$defs/RequirementItemDto"
+          },
+          "type": "array"
+        },
+        "task_found": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "task_found",
+        "requirements",
+        "missing",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "RetiredUnreadableLeaseDto": {
+      "properties": {
+        "expires_at": {
+          "type": "string"
+        },
+        "lease_id": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "lease_id",
+        "owner",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "ReviewAppendResponse": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "review_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "review_id"
+      ],
+      "type": "object"
+    },
+    "ReviewItemDto": {
+      "properties": {
+        "acceptance_criterion_id": {
+          "type": "string"
+        },
+        "id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "record": true,
+        "record_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recorded_at": {
+          "type": "string"
+        },
+        "subject_hash": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "task_id",
+        "acceptance_criterion_id",
+        "subject_hash",
+        "record",
+        "recorded_at"
+      ],
+      "type": "object"
+    },
+    "ReviewsResponse": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "reviews": {
+          "items": {
+            "$ref": "#/$defs/ReviewItemDto"
+          },
+          "type": "array"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "reviews",
+        "truncated",
+        "shown"
+      ],
+      "type": "object"
+    },
+    "RunDto": {
+      "properties": {
+        "commands_json": {
+          "type": "string"
+        },
+        "environment_json": {
+          "type": "string"
+        },
+        "finished_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "sandbox": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "task_id",
+        "sandbox",
+        "environment_json",
+        "commands_json",
+        "status",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "RunGetResponse": {
+      "properties": {
+        "found": {
+          "type": "boolean"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ok",
+        "found"
+      ],
+      "type": "object"
+    },
+    "RunsResponse": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "runs": {
+          "items": {
+            "$ref": "#/$defs/RunDto"
+          },
+          "type": "array"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "runs",
+        "shown",
+        "truncated"
+      ],
+      "type": "object"
+    },
+    "ScopeAppendResponse": {
+      "properties": {
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current_appended": true,
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "suggested_action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "suggested_tool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "written": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "written"
+      ],
+      "type": "object"
+    },
+    "TaskDto": {
+      "properties": {
+        "acceptance_criterion_ids": true,
+        "agent_appended_planned_files": true,
+        "allowed_commands": true,
+        "blocking_gap_count": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "difficulty": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_tests": true,
+        "forbidden_changes": true,
+        "id": {
+          "type": "string"
+        },
+        "planned_files": true,
+        "requirement_ids": true,
+        "status": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "status",
+        "planned_files",
+        "agent_appended_planned_files",
+        "allowed_commands",
+        "expected_tests",
+        "forbidden_changes",
+        "requirement_ids",
+        "acceptance_criterion_ids",
+        "blocking_gap_count"
+      ],
+      "type": "object"
+    },
+    "TaskResponse": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        },
+        "task": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskDto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "UnreadableLeaseDto": {
+      "properties": {
+        "expires_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "lease_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "task_id",
+        "lease_id"
+      ],
+      "type": "object"
+    },
+    "VersionResponse": {
+      "properties": {
+        "component": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "string"
+        },
+        "workbench_schema": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ok",
+        "id",
+        "component",
+        "version",
+        "workbench_schema"
+      ],
+      "type": "object"
+    },
+    "WorkErrorResponse": {
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "code",
+        "error"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://devcouncil.local/protocols/dcstore/stdio.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Canonical Draft 2020-12 schema root covering every `dcstore` stdio\ncommand response envelope and framing error envelope.",
+  "properties": {
+    "acquire": {
+      "$ref": "#/$defs/AcquireResponse"
+    },
+    "acquire_conflict": {
+      "$ref": "#/$defs/AcquireConflictResponse"
+    },
+    "active": {
+      "$ref": "#/$defs/ActiveResponse"
+    },
+    "diagnose": {
+      "$ref": "#/$defs/DiagnoseResponse"
+    },
+    "error_envelope": {
+      "$ref": "#/$defs/ErrorEnvelope"
+    },
+    "evidence_append": {
+      "$ref": "#/$defs/EvidenceAppendResponse"
+    },
+    "evidence_list": {
+      "$ref": "#/$defs/EvidenceListResponse"
+    },
+    "framing_version_mismatch": {
+      "$ref": "#/$defs/FramingVersionMismatchEnvelope"
+    },
+    "gap_history": {
+      "$ref": "#/$defs/GapHistoryResponse"
+    },
+    "gap_upsert": {
+      "$ref": "#/$defs/GapUpsertResponse"
+    },
+    "gaps": {
+      "$ref": "#/$defs/GapsResponse"
+    },
+    "gaps_clear": {
+      "$ref": "#/$defs/GapsCountResponse"
+    },
+    "gaps_replace": {
+      "$ref": "#/$defs/GapsCountResponse"
+    },
+    "handoff": {
+      "$ref": "#/$defs/RecordIdResponse"
+    },
+    "handoff_get": {
+      "$ref": "#/$defs/HandoffGetResponse"
+    },
+    "health": {
+      "$ref": "#/$defs/HealthResponse"
+    },
+    "list": {
+      "$ref": "#/$defs/ListResponse"
+    },
+    "local_repository": {
+      "$ref": "#/$defs/LocalRepositoryResponse"
+    },
+    "ready": {
+      "$ref": "#/$defs/ReadyResponse"
+    },
+    "release": {
+      "$ref": "#/$defs/ReleaseResponse"
+    },
+    "renew": {
+      "$ref": "#/$defs/RenewResponse"
+    },
+    "requirements": {
+      "$ref": "#/$defs/RequirementsResponse"
+    },
+    "review_append": {
+      "$ref": "#/$defs/ReviewAppendResponse"
+    },
+    "reviews": {
+      "$ref": "#/$defs/ReviewsResponse"
+    },
+    "run_get": {
+      "$ref": "#/$defs/RunGetResponse"
+    },
+    "run_record": {
+      "$ref": "#/$defs/RecordIdResponse"
+    },
+    "runs": {
+      "$ref": "#/$defs/RunsResponse"
+    },
+    "scope_append": {
+      "$ref": "#/$defs/ScopeAppendResponse"
+    },
+    "task": {
+      "$ref": "#/$defs/TaskResponse"
+    },
+    "version": {
+      "$ref": "#/$defs/VersionResponse"
+    },
+    "work_error": {
+      "$ref": "#/$defs/WorkErrorResponse"
+    }
+  },
+  "required": [
+    "version",
+    "health",
+    "acquire",
+    "acquire_conflict",
+    "diagnose",
+    "release",
+    "renew",
+    "scope_append",
+    "active",
+    "task",
+    "ready",
+    "local_repository",
+    "list",
+    "evidence_append",
+    "evidence_list",
+    "review_append",
+    "reviews",
+    "requirements",
+    "gaps",
+    "gap_history",
+    "gaps_clear",
+    "gaps_replace",
+    "gap_upsert",
+    "run_record",
+    "handoff",
+    "runs",
+    "run_get",
+    "handoff_get",
+    "work_error",
+    "framing_version_mismatch",
+    "error_envelope"
+  ],
+  "title": "DevCouncil dcstore stdio v1 contract",
+  "type": "object"
+}

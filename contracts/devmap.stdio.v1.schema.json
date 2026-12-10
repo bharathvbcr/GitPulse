@@ -1,0 +1,2099 @@
+{
+  "$defs": {
+    "AffectedResponseDto": {
+      "properties": {
+        "blast_radius": true,
+        "repository": true,
+        "targets": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tests": true
+      },
+      "required": [
+        "repository",
+        "targets",
+        "blast_radius",
+        "tests"
+      ],
+      "type": "object"
+    },
+    "AgentsInstallResponseDto": {
+      "properties": {
+        "check": {
+          "type": "boolean"
+        },
+        "check_ok": {
+          "type": "boolean"
+        },
+        "differing": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "managed": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "receipt": {
+          "type": "string"
+        },
+        "written": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "written",
+        "differing",
+        "managed",
+        "receipt",
+        "check_ok",
+        "dry_run",
+        "check"
+      ],
+      "type": "object"
+    },
+    "ApiImpactResponseDto": {
+      "properties": {
+        "consumers": {
+          "items": true,
+          "type": "array"
+        },
+        "found": {
+          "type": "boolean"
+        },
+        "repository": true,
+        "risk": {
+          "type": "string"
+        },
+        "risk_reason": {
+          "type": "string"
+        },
+        "route": {
+          "type": "string"
+        },
+        "scan": true,
+        "shape_mismatches": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "repository",
+        "route",
+        "found",
+        "risk",
+        "risk_reason",
+        "consumers",
+        "shape_mismatches",
+        "scan"
+      ],
+      "type": "object"
+    },
+    "AskResponseDto": {
+      "properties": {
+        "files": {
+          "items": true,
+          "type": "array"
+        },
+        "hidden": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "related_tests": true,
+        "repository": true,
+        "resolution": {
+          "type": "string"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_freshness": true,
+        "tokens_used": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repository",
+        "files",
+        "related_tests",
+        "shown",
+        "total",
+        "hidden",
+        "truncated",
+        "tokens_used",
+        "resolution",
+        "source_freshness"
+      ],
+      "type": "object"
+    },
+    "BlastResponseDto": {
+      "properties": {
+        "change": {
+          "type": "string"
+        },
+        "changed_files": {
+          "items": true,
+          "type": "array"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "files": {
+          "items": true,
+          "type": "array"
+        },
+        "impacted": {
+          "items": true,
+          "type": "array"
+        },
+        "modules": {
+          "items": true,
+          "type": "array"
+        },
+        "owners": {
+          "items": true,
+          "type": "array"
+        },
+        "repository": true,
+        "seeds": {
+          "items": true,
+          "type": "array"
+        },
+        "tests": {
+          "items": true,
+          "type": "array"
+        },
+        "unattributed": {
+          "items": true,
+          "type": "array"
+        },
+        "unavailable": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "repository",
+        "change",
+        "complete",
+        "changed_files",
+        "files",
+        "impacted",
+        "modules",
+        "owners",
+        "seeds",
+        "tests",
+        "unattributed",
+        "unavailable"
+      ],
+      "type": "object"
+    },
+    "BuildResponseDto": {
+      "properties": {
+        "communities": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "dead_candidates": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "discovery_refusals": {
+          "$ref": "#/$defs/DiscoveryRefusalsDto"
+        },
+        "discovery_refused_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "edges": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "file_progress": true,
+        "files_indexed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files_resolved": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation_id": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lsp": true,
+        "manifest": true,
+        "over_limit_files": {
+          "items": true,
+          "type": "array"
+        },
+        "parse_budget": true,
+        "parse_failed_files": {
+          "items": true,
+          "type": "array"
+        },
+        "progress_output": true,
+        "resolution_budget": {
+          "items": true,
+          "type": "array"
+        },
+        "resolution_rate": true,
+        "symbols": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "timings": true,
+        "unresolved_builtin": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_calls": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_external": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_host_global": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_local_binding": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_member": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_module_path": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_no_namesake": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_unattributed": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unresolved_uninferred_receiver": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "generation_id",
+        "files_indexed",
+        "files_resolved",
+        "symbols",
+        "edges",
+        "communities",
+        "dead_candidates",
+        "discovery_refused_files",
+        "discovery_refusals",
+        "over_limit_files",
+        "parse_budget",
+        "parse_failed_files",
+        "resolution_budget",
+        "resolution_rate",
+        "file_progress",
+        "timings",
+        "progress_output",
+        "unresolved_builtin",
+        "unresolved_calls",
+        "unresolved_external",
+        "unresolved_host_global",
+        "unresolved_local_binding",
+        "unresolved_member",
+        "unresolved_module_path",
+        "unresolved_no_namesake",
+        "unresolved_unattributed",
+        "unresolved_uninferred_receiver"
+      ],
+      "type": "object"
+    },
+    "CarriedResolutionCap": {
+      "description": "Typed DTO for one resolution cap carried forward on an unchanged build.",
+      "properties": {
+        "carried_from_generation": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "limit",
+        "reason",
+        "carried_from_generation"
+      ],
+      "type": "object"
+    },
+    "ClonesResponseDto": {
+      "properties": {
+        "groups": true,
+        "repository": true,
+        "signed_symbols": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unsigned_symbols": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "repository",
+        "groups",
+        "signed_symbols",
+        "unsigned_symbols"
+      ],
+      "type": "object"
+    },
+    "CypherResponseDto": {
+      "properties": {
+        "code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit_applied": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "limit_capped": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "limit_requested": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "query": {
+          "type": "string"
+        },
+        "repository": true,
+        "rows": {
+          "items": true,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "repository",
+        "ok",
+        "query"
+      ],
+      "type": "object"
+    },
+    "DeadResponseDto": {
+      "properties": {
+        "dead_clusters": {
+          "items": true,
+          "type": "array"
+        },
+        "excluded": true,
+        "hidden": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "items": {
+          "items": true,
+          "type": "array"
+        },
+        "repository": true,
+        "resolution": {
+          "type": "string"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_freshness": true,
+        "tokens_used": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repository",
+        "items",
+        "dead_clusters",
+        "excluded",
+        "shown",
+        "total",
+        "hidden",
+        "truncated",
+        "tokens_used",
+        "resolution",
+        "source_freshness"
+      ],
+      "type": "object"
+    },
+    "DepsResponseDto": {
+      "properties": {
+        "hidden": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "items": {
+          "items": true,
+          "type": "array"
+        },
+        "repository": true,
+        "resolution": {
+          "type": "string"
+        },
+        "rungs": true,
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_freshness": true,
+        "tokens_used": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repository",
+        "items",
+        "rungs",
+        "shown",
+        "total",
+        "hidden",
+        "truncated",
+        "tokens_used",
+        "resolution",
+        "source_freshness"
+      ],
+      "type": "object"
+    },
+    "DevmapCommandsSchema": {
+      "properties": {
+        "affected": {
+          "$ref": "#/$defs/AffectedResponseDto"
+        },
+        "agents_install": {
+          "$ref": "#/$defs/AgentsInstallResponseDto"
+        },
+        "api_impact": {
+          "$ref": "#/$defs/ApiImpactResponseDto"
+        },
+        "ask": {
+          "$ref": "#/$defs/AskResponseDto"
+        },
+        "blast": {
+          "$ref": "#/$defs/BlastResponseDto"
+        },
+        "build": {
+          "$ref": "#/$defs/BuildResponseDto"
+        },
+        "build_unchanged": {
+          "$ref": "#/$defs/UnchangedBuildResponse"
+        },
+        "clones": {
+          "$ref": "#/$defs/ClonesResponseDto"
+        },
+        "cypher": {
+          "$ref": "#/$defs/CypherResponseDto"
+        },
+        "dead": {
+          "$ref": "#/$defs/DeadResponseDto"
+        },
+        "deps": {
+          "$ref": "#/$defs/DepsResponseDto"
+        },
+        "doc_drift": {
+          "$ref": "#/$defs/DocDriftResponseDto"
+        },
+        "doctor": {
+          "$ref": "#/$defs/DoctorResponseDto"
+        },
+        "error_envelope": {
+          "$ref": "#/$defs/ErrorEnvelopeDto"
+        },
+        "explore": {
+          "$ref": "#/$defs/ExploreResponseDto"
+        },
+        "impact": {
+          "$ref": "#/$defs/ImpactResponseDto"
+        },
+        "integrate": {
+          "$ref": "#/$defs/IntegrateReportDto"
+        },
+        "integrate_remove": {
+          "$ref": "#/$defs/RemoveReportDto"
+        },
+        "literals": {
+          "$ref": "#/$defs/LiteralsResponseDto"
+        },
+        "manifest": {
+          "$ref": "#/$defs/ManifestResponseDto"
+        },
+        "neighbors": {
+          "$ref": "#/$defs/NeighborsResponseDto"
+        },
+        "paths": {
+          "$ref": "#/$defs/PathsResponseDto"
+        },
+        "preview": {
+          "$ref": "#/$defs/PreviewResponseDto"
+        },
+        "routes": {
+          "$ref": "#/$defs/RoutesResponseDto"
+        },
+        "search": {
+          "$ref": "#/$defs/SearchResponseDto"
+        },
+        "seed": {
+          "$ref": "#/$defs/SeedResponseDto"
+        },
+        "skeleton": {
+          "$ref": "#/$defs/SkeletonResponseDto"
+        },
+        "status": {
+          "$ref": "#/$defs/StatusResponseDto"
+        },
+        "suspects": {
+          "$ref": "#/$defs/SuspectsResponseDto"
+        },
+        "trace": {
+          "$ref": "#/$defs/TraceResponseDto"
+        },
+        "version": {
+          "$ref": "#/$defs/VersionResponseDto"
+        }
+      },
+      "required": [
+        "build",
+        "build_unchanged",
+        "status",
+        "search",
+        "dead",
+        "deps",
+        "neighbors",
+        "manifest",
+        "explore",
+        "impact",
+        "trace",
+        "affected",
+        "ask",
+        "blast",
+        "integrate",
+        "integrate_remove",
+        "agents_install",
+        "suspects",
+        "skeleton",
+        "literals",
+        "doc_drift",
+        "routes",
+        "api_impact",
+        "cypher",
+        "preview",
+        "seed",
+        "doctor",
+        "paths",
+        "clones",
+        "version",
+        "error_envelope"
+      ],
+      "type": "object"
+    },
+    "DiscoveryRefusalsDto": {
+      "properties": {
+        "items": {
+          "items": true,
+          "type": "array"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total",
+        "shown",
+        "items"
+      ],
+      "type": "object"
+    },
+    "DocDriftResponseDto": {
+      "properties": {
+        "available": {
+          "type": "boolean"
+        },
+        "checked": true,
+        "default_excludes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "docs_excluded_by_default": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "docs_scanned": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "docs_total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "findings": {
+          "items": true,
+          "type": "array"
+        },
+        "hidden": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "references": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repository": true,
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skipped": true,
+        "tokens_used": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repository",
+        "available",
+        "checked",
+        "skipped",
+        "default_excludes",
+        "docs_excluded_by_default",
+        "docs_scanned",
+        "docs_total",
+        "references",
+        "findings",
+        "shown",
+        "total",
+        "hidden",
+        "truncated",
+        "tokens_used"
+      ],
+      "type": "object"
+    },
+    "DoctorResponseDto": {
+      "properties": {
+        "agent_tool_gaps": {
+          "items": true,
+          "type": "array"
+        },
+        "agent_tools_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "binaries": {
+          "items": true,
+          "type": "array"
+        },
+        "binary_skew_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build": true,
+        "code_graph_schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "duplicate_mcp_registration_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "edge_confidence_mismatches": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "edge_confidence_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "git": true,
+        "hooks_marker_dir_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host_command_defect_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "linked_grammar_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mcp_registrations": true,
+        "missing_binary_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin_cleanup_note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "post_tool_use_matcher_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_hooks_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session_log_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skills_receipt_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "stale_server_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "store_path": {
+          "type": "string"
+        },
+        "stray_state_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "store_path",
+        "expected_schema_version",
+        "code_graph_schema_version",
+        "linked_grammar_count",
+        "edge_confidence_mismatches",
+        "build",
+        "git",
+        "binaries",
+        "mcp_registrations",
+        "agent_tool_gaps"
+      ],
+      "type": "object"
+    },
+    "ErrorEnvelopeDto": {
+      "properties": {
+        "diagnostic_context": true,
+        "error": {
+          "type": "string"
+        },
+        "progress_output": true,
+        "timings": true
+      },
+      "required": [
+        "error",
+        "diagnostic_context",
+        "progress_output"
+      ],
+      "type": "object"
+    },
+    "ExploreResponseDto": {
+      "properties": {
+        "blast_radius": true,
+        "budget": true,
+        "definitions": true,
+        "limit": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "query": {
+          "type": "string"
+        },
+        "repository": true
+      },
+      "required": [
+        "repository",
+        "query",
+        "limit",
+        "definitions",
+        "blast_radius",
+        "budget"
+      ],
+      "type": "object"
+    },
+    "ImpactResponseDto": {
+      "properties": {
+        "hidden": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "items": {
+          "items": true,
+          "type": "array"
+        },
+        "repository": true,
+        "resolution": {
+          "type": "string"
+        },
+        "rungs": true,
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_freshness": true,
+        "tokens_used": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "unresolved_namesakes": true
+      },
+      "required": [
+        "repository",
+        "items",
+        "rungs",
+        "unresolved_namesakes",
+        "shown",
+        "total",
+        "hidden",
+        "truncated",
+        "tokens_used",
+        "resolution",
+        "source_freshness"
+      ],
+      "type": "object"
+    },
+    "IntegrateReportDto": {
+      "properties": {
+        "check": {
+          "type": "boolean"
+        },
+        "check_ok": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "global_mcp": {
+          "items": true,
+          "type": "array"
+        },
+        "guides": {
+          "items": true,
+          "type": "array"
+        },
+        "hooks": {
+          "items": true,
+          "type": "array"
+        },
+        "host": {
+          "type": "string"
+        },
+        "kept_foreign": {
+          "items": true,
+          "type": "array"
+        },
+        "notes": {
+          "items": true,
+          "type": "array"
+        },
+        "project_mcp": {
+          "items": true,
+          "type": "array"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "servers": {
+          "items": true,
+          "type": "array"
+        },
+        "servers_only": {
+          "type": "boolean"
+        },
+        "skills_differing": {
+          "items": true,
+          "type": "array"
+        },
+        "skills_withheld": true,
+        "skills_written": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "host",
+        "scope",
+        "guides",
+        "skills_written",
+        "skills_differing",
+        "global_mcp",
+        "project_mcp",
+        "hooks",
+        "servers",
+        "kept_foreign",
+        "notes",
+        "dry_run",
+        "check",
+        "check_ok",
+        "servers_only"
+      ],
+      "type": "object"
+    },
+    "LiteralsResponseDto": {
+      "properties": {
+        "exact": {
+          "type": "boolean"
+        },
+        "hidden": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "items": {
+          "items": true,
+          "type": "array"
+        },
+        "query": {
+          "type": "string"
+        },
+        "repository": true,
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tokens_used": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repository",
+        "query",
+        "exact",
+        "items",
+        "shown",
+        "total",
+        "hidden",
+        "truncated",
+        "tokens_used"
+      ],
+      "type": "object"
+    },
+    "ManifestResponseDto": {
+      "properties": {
+        "artifacts_unchanged": {
+          "type": "boolean"
+        },
+        "compact_graph_output": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "freshness_source": {
+          "type": "string"
+        },
+        "freshness_unavailable_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "generation_id": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "graph_output": {
+          "type": "string"
+        },
+        "guides": {
+          "items": true,
+          "type": "array"
+        },
+        "output": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "generation_id",
+        "output",
+        "graph_output",
+        "artifacts_unchanged",
+        "freshness_source",
+        "guides"
+      ],
+      "type": "object"
+    },
+    "NeighborsResponseDto": {
+      "properties": {
+        "neighbors": {
+          "items": true,
+          "type": "array"
+        },
+        "repository": true
+      },
+      "required": [
+        "repository",
+        "neighbors"
+      ],
+      "type": "object"
+    },
+    "PathsResponseDto": {
+      "properties": {
+        "agent_tool_gaps": {
+          "items": true,
+          "type": "array"
+        },
+        "agent_tools_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "binaries": {
+          "items": true,
+          "type": "array"
+        },
+        "binary_skew_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "build": true,
+        "code_graph": {
+          "type": "string"
+        },
+        "db_path": {
+          "type": "string"
+        },
+        "duplicate_mcp_registration_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "missing_binary_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin_cleanup_note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin_dir": {
+          "type": "string"
+        },
+        "plugin_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo_map": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "sqlite_store_exists": {
+          "type": "boolean"
+        },
+        "stack_lease_path": {
+          "type": "string"
+        },
+        "stacked_exists": {
+          "type": "boolean"
+        },
+        "stale_server_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state_dir": {
+          "type": "string"
+        },
+        "state_dir_exists": {
+          "type": "boolean"
+        },
+        "store_exists": {
+          "type": "boolean"
+        },
+        "stray_state_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        },
+        "workspace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "root",
+        "workspace",
+        "state_dir",
+        "state_dir_exists",
+        "db_path",
+        "store_exists",
+        "sqlite_store_exists",
+        "stacked_exists",
+        "stack_lease_path",
+        "repo_map",
+        "code_graph",
+        "plugin_dir",
+        "build",
+        "binaries",
+        "agent_tool_gaps"
+      ],
+      "type": "object"
+    },
+    "PreviewResponseDto": {
+      "properties": {
+        "ambiguous_callers": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "bodies_not_compared": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "broken_callers": true,
+        "compared_against": {
+          "type": "string"
+        },
+        "delta_available": {
+          "type": "boolean"
+        },
+        "file_is_indexed": {
+          "type": "boolean"
+        },
+        "file_path": {
+          "type": "string"
+        },
+        "parse_status": {
+          "type": "string"
+        },
+        "repository": true,
+        "symbols": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "repository",
+        "file_path",
+        "file_is_indexed",
+        "parse_status",
+        "delta_available",
+        "compared_against",
+        "ambiguous_callers",
+        "bodies_not_compared",
+        "broken_callers",
+        "symbols"
+      ],
+      "type": "object"
+    },
+    "RemoveReportDto": {
+      "properties": {
+        "check": {
+          "type": "boolean"
+        },
+        "check_ok": {
+          "type": "boolean"
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "host": {
+          "type": "string"
+        },
+        "notes": {
+          "items": true,
+          "type": "array"
+        },
+        "removed": {
+          "items": true,
+          "type": "array"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "servers_only": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "host",
+        "scope",
+        "removed",
+        "notes",
+        "dry_run",
+        "check",
+        "check_ok",
+        "servers_only"
+      ],
+      "type": "object"
+    },
+    "RoutesResponseDto": {
+      "properties": {
+        "capabilities": true,
+        "count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repository": true,
+        "routes": {
+          "items": true,
+          "type": "array"
+        },
+        "scan": true
+      },
+      "required": [
+        "repository",
+        "count",
+        "routes",
+        "capabilities",
+        "scan"
+      ],
+      "type": "object"
+    },
+    "SearchResponseDto": {
+      "properties": {
+        "hidden": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "items": {
+          "items": true,
+          "type": "array"
+        },
+        "repository": true,
+        "resolution": {
+          "type": "string"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_freshness": true,
+        "tokens_used": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repository",
+        "items",
+        "shown",
+        "total",
+        "hidden",
+        "truncated",
+        "tokens_used",
+        "resolution",
+        "source_freshness"
+      ],
+      "type": "object"
+    },
+    "SeedGcBasesDto": {
+      "properties": {
+        "removed_generations": {
+          "items": true,
+          "type": "array"
+        },
+        "retained_generations": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "removed_generations",
+        "retained_generations"
+      ],
+      "type": "object"
+    },
+    "SeedResponseDto": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SeedSyncDeltaDto"
+        },
+        {
+          "$ref": "#/$defs/SeedRetiredLeaseDto"
+        },
+        {
+          "$ref": "#/$defs/SeedStackedDto"
+        },
+        {
+          "$ref": "#/$defs/SeedGcBasesDto"
+        }
+      ]
+    },
+    "SeedRetiredLeaseDto": {
+      "properties": {
+        "retired_stale_lease": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "retired_stale_lease"
+      ],
+      "type": "object"
+    },
+    "SeedStackedDto": {
+      "properties": {
+        "base_dir": {
+          "type": "string"
+        },
+        "base_sqlite_path": {
+          "type": "string"
+        },
+        "deleted_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "elapsed_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation_id": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mode": {
+          "type": "string"
+        },
+        "rebased_to_standalone": true,
+        "root": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "synced_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mode",
+        "root",
+        "source",
+        "generation_id",
+        "base_dir",
+        "base_sqlite_path",
+        "synced_files",
+        "deleted_files",
+        "elapsed_ms"
+      ],
+      "type": "object"
+    },
+    "SeedSyncDeltaDto": {
+      "properties": {
+        "cleaned_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deleted_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rebased_to_standalone": true,
+        "synced_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "synced_files",
+        "deleted_files",
+        "cleaned_files"
+      ],
+      "type": "object"
+    },
+    "SkeletonResponseDto": {
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "items": {
+          "items": true,
+          "type": "array"
+        },
+        "presence": {
+          "type": "string"
+        },
+        "repository": true,
+        "resolution": {
+          "type": "string"
+        },
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_freshness": true,
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repository",
+        "file",
+        "presence",
+        "items",
+        "shown",
+        "total",
+        "truncated",
+        "resolution",
+        "source_freshness"
+      ],
+      "type": "object"
+    },
+    "StatusResponseDto": {
+      "properties": {
+        "analyzer_freshness": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "artifacts": true,
+        "binary_version": {
+          "type": "string"
+        },
+        "budget_refused": true,
+        "capabilities": true,
+        "coverage_gaps": true,
+        "db_path": {
+          "type": "string"
+        },
+        "degraded_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "delta": true,
+        "edge_confidence_mismatches": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "edge_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "edge_resolution_source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation_id": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "head_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "host_contract_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "is_fresh": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "node_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pending_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "policy_rule_set": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy_stamp_current": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "quarantined_count": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "quarantined_paths": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "query_ready": {
+          "type": "boolean"
+        },
+        "reader_ready": {
+          "type": "boolean"
+        },
+        "rebuild_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rebuild_required": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "resolution_rate": true,
+        "schema_outdated": {
+          "type": "boolean"
+        },
+        "schema_relation": {
+          "type": "string"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "search_index_damaged": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "session_log_warning": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source_freshness": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "host_contract_version",
+        "binary_version",
+        "schema_relation",
+        "reader_ready",
+        "query_ready",
+        "schema_outdated",
+        "expected_schema_version",
+        "db_path"
+      ],
+      "type": "object"
+    },
+    "SuspectsResponseDto": {
+      "properties": {
+        "blamed_symbols": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "complete": {
+          "type": "boolean"
+        },
+        "cone_size": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repository": true,
+        "suspects": {
+          "items": true,
+          "type": "array"
+        },
+        "symptom": {
+          "type": "string"
+        },
+        "unavailable": {
+          "items": true,
+          "type": "array"
+        }
+      },
+      "required": [
+        "repository",
+        "symptom",
+        "complete",
+        "cone_size",
+        "blamed_symbols",
+        "suspects",
+        "unavailable"
+      ],
+      "type": "object"
+    },
+    "TraceResponseDto": {
+      "properties": {
+        "hidden": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "items": {
+          "items": true,
+          "type": "array"
+        },
+        "repository": true,
+        "resolution": {
+          "type": "string"
+        },
+        "rungs": true,
+        "shown": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_freshness": true,
+        "tokens_used": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "truncated": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "repository",
+        "items",
+        "rungs",
+        "shown",
+        "total",
+        "hidden",
+        "truncated",
+        "tokens_used",
+        "resolution",
+        "source_freshness"
+      ],
+      "type": "object"
+    },
+    "UnchangedBuildResponse": {
+      "description": "Typed DTO for `devmap --json build` when no source files changed.",
+      "properties": {
+        "discovery_refusals": true,
+        "discovery_refused_files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "file_progress": {
+          "$ref": "#/$defs/UnchangedFileProgress"
+        },
+        "files": {
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "generation": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "manifest": true,
+        "over_limit_files": {
+          "items": true,
+          "type": "array"
+        },
+        "progress_output": true,
+        "reclaim": {
+          "type": "string"
+        },
+        "resolution_budget": {
+          "items": {
+            "$ref": "#/$defs/CarriedResolutionCap"
+          },
+          "type": "array"
+        },
+        "timings": true,
+        "unchanged": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "unchanged",
+        "file_progress",
+        "files",
+        "discovery_refused_files",
+        "discovery_refusals",
+        "over_limit_files",
+        "resolution_budget",
+        "generation",
+        "reclaim",
+        "timings",
+        "progress_output"
+      ],
+      "type": "object"
+    },
+    "UnchangedFileProgress": {
+      "description": "Typed DTO for the `file_progress` sub-object on an unchanged build.",
+      "properties": {
+        "delta": true,
+        "extraction": true,
+        "scan": true
+      },
+      "required": [
+        "scan",
+        "delta"
+      ],
+      "type": "object"
+    },
+    "VersionResponseDto": {
+      "properties": {
+        "build": {
+          "type": "string"
+        },
+        "code_graph_schema": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "component": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "store_schema": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ok",
+        "id",
+        "component",
+        "version",
+        "store_schema",
+        "code_graph_schema",
+        "build"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://devcouncil.vbcr.dev/schemas/devmap.stdio.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Generated from devmap-cli Rust wire types. Additive-only within v1.",
+  "properties": {
+    "commands": {
+      "$ref": "#/$defs/DevmapCommandsSchema"
+    }
+  },
+  "required": [
+    "commands"
+  ],
+  "title": "DevCouncil devmap stdio v1 contract",
+  "type": "object"
+}
