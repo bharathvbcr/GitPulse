@@ -1,18 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
+  belongsHere as belongsHereHelper,
   buildRestoredStrip,
   buildTabStrip,
+  collectUnhydratedSplitPlacements,
   composeWorkspaceWithStrip,
   mergeRestoredTabs,
   parsePersistedTabStrip,
+  reseatIntoSavedSplitGroup,
   restoreStep,
   planReloadRestore,
   stripWorthWaitingFor,
   type AdoptedFact,
   type PersistedTabStrip,
 } from "./reloadRestore";
-import { parsePersistedSplitWorkspace, serializeSplitWorkspace, leaf, splitPane } from "./splitTree";
-import { createTab, type TerminalTab } from "./tabs";
+import { leafPaneIds, parsePersistedSplitWorkspace, serializeSplitWorkspace, leaf, splitPane, type SplitBranch, type SplitGroup } from "./splitTree";
+import { createTab, openBrowserTab, openFileTab, openSnippetTab, type TerminalTab } from "./tabs";
 
 const REPO = "/work/repo";
 const belongsHere = (fact: AdoptedFact, meta: { checkout?: string }) =>
@@ -201,13 +204,25 @@ describe("strip persistence", () => {
     return createTab(launcher);
   }
 
-  it("saves terminal tabs with a live backend id, in order, and skips ended, id-less and browser tabs", () => {
-    const [a, b, c, d, e] = [tab("shell"), tab("claude"), tab("shell"), tab("browser"), tab("shell")];
-    const ids: Record<string, string> = { [a.id]: "sa", [b.id]: "sb", [c.id]: "sc", [d.id]: "sd" };
-    const saved = buildTabStrip([a, b, c, d, e], b.id, (t) => ids[t.id], (t) => t.id === c.id);
-    expect(saved?.order).toEqual([a.id, b.id]);
-    expect(saved?.activeId).toBe(b.id);
+  it("saves live session tabs alongside standalone file, snippet, and browser tabs in order, and skips ended or id-less session tabs", () => {
+    const [a, b, c, e] = [tab("shell"), tab("claude"), tab("shell"), tab("shell")];
+    const fileTab = openFileTab({ tabs: [], activeId: null }, { filePath: "src/main.ts", checkout: "/work/wt", line: 12 }).state.tabs[0];
+    const snippetTab = openSnippetTab({ tabs: [], activeId: null }, { title: "Build log", content: "ok" }).state.tabs[0];
+    const browserTab = openBrowserTab({ tabs: [], activeId: null }, "http://localhost:3000").state.tabs[0];
+    const ids: Record<string, string> = { [a.id]: "sa", [b.id]: "sb", [c.id]: "sc" };
+    const saved = buildTabStrip(
+      [a, fileTab, b, snippetTab, c, browserTab, e],
+      fileTab.id,
+      (t) => ids[t.id],
+      (t) => t.id === c.id,
+    );
+    expect(saved?.order).toEqual([a.id, fileTab.id, b.id, snippetTab.id, browserTab.id]);
+    expect(saved?.activeId).toBe(fileTab.id);
     expect(saved?.leaves[b.id].backendSessionId).toBe("sb");
+    expect(saved?.leaves[fileTab.id]).toMatchObject({ launcher: "file", filePath: "src/main.ts", checkout: "/work/wt", revealLine: 12 });
+    expect(saved?.leaves[snippetTab.id]).toMatchObject({ launcher: "file", snippet: { title: "Build log", content: "ok" } });
+    expect(saved?.leaves[browserTab.id]).toMatchObject({ launcher: "browser", url: "http://localhost:3000" });
+    expect(saved?.leaves[browserTab.id].backendSessionId).toBeUndefined();
   });
 
   it("saves nothing, not an empty strip, when no tab has a session", () => {
@@ -253,9 +268,204 @@ describe("strip persistence", () => {
     expect(parsed.activeId).toBeNull();
   });
 
-  it("only holds the dock open for a strip that names a session", () => {
+  it("only holds the dock open for a strip that names a session, not file/browser-only strips", () => {
     expect(stripWorthWaitingFor(null)).toBe(false);
     expect(stripWorthWaitingFor(strip([{ id: "tab-1", session: "a" }]))).toBe(true);
+    const fileTab = openFileTab({ tabs: [], activeId: null }, { filePath: "README.md" }).state.tabs[0];
+    const browserTab = openBrowserTab({ tabs: [], activeId: null }, "http://localhost:5173").state.tabs[0];
+    const nonSessionOnly = buildTabStrip([fileTab, browserTab], fileTab.id, () => null, () => false);
+    expect(nonSessionOnly).not.toBeNull();
+    expect(stripWorthWaitingFor(nonSessionOnly)).toBe(false);
+  });
+});
+
+describe("belongsHere shared ownership predicate", () => {
+  it("accepts sessions in repoPath or recorded meta.checkout and rejects other repos", () => {
+    expect(belongsHereHelper({ repoPath: "/work/repo" }, {}, "/work/repo")).toBe(true);
+    expect(belongsHereHelper({ repoPath: "/work/wt-1" }, { checkout: "/work/wt-1" }, "/work/repo")).toBe(true);
+    expect(belongsHereHelper({ repoPath: "/work/other" }, { checkout: "/work/wt-1" }, "/work/repo")).toBe(false);
+    expect(belongsHereHelper({ repoPath: "/work/other" }, {}, "/work/repo")).toBe(false);
+    expect(belongsHereHelper({ repoPath: "/work/repo" }, {}, null)).toBe(false);
+    expect(
+      belongsHereHelper({ repoPath: "/Work/WT-1" }, { checkout: "/work/wt-1" }, "/work/repo", { caseInsensitive: true }),
+    ).toBe(true);
+  });
+});
+
+describe("unified strip restore for non-session tabs and repeated worktree reloads", () => {
+  it("restores standalone file, snippet, and browser tabs in order (gating browser by platform support)", () => {
+    const shell = createTab("shell");
+    const fileTab = openFileTab({ tabs: [], activeId: null }, { filePath: "src/app.ts", checkout: "/work/wt", line: 7, column: 3 }).state.tabs[0];
+    const snippetTab = openSnippetTab({ tabs: [], activeId: null }, { title: "Test output", content: "all green" }).state.tabs[0];
+    const browserTab = openBrowserTab({ tabs: [], activeId: null }, "http://localhost:4173").state.tabs[0];
+    const saved = buildTabStrip(
+      [shell, fileTab, snippetTab, browserTab],
+      snippetTab.id,
+      (t) => (t.id === shell.id ? "s1" : null),
+      () => false,
+    )!;
+
+    const withBrowser = planReloadRestore({
+      strip: saved,
+      available: [fact("s1")],
+      belongsHere: (f, m) => belongsHereHelper(f, m, REPO),
+      splitLeafIds: new Set(),
+      maxTabs: 32,
+      browserSessions: true,
+    });
+    expect(withBrowser.tabs.map((t) => t.launcher)).toEqual(["shell", "file", "file", "browser"]);
+    expect(withBrowser.activeOldId).toBe(snippetTab.id);
+    const built = buildRestoredStrip(withBrowser);
+    expect(built.state.tabs.map((t) => t.launcher)).toEqual(["shell", "file", "file", "browser"]);
+    expect(built.state.tabs[1]).toMatchObject({ filePath: "src/app.ts", checkout: "/work/wt", revealLine: 7, revealColumn: 3 });
+    expect(built.state.tabs[2]).toMatchObject({ snippet: { title: "Test output", content: "all green" } });
+    expect(built.state.tabs[3]).toMatchObject({ url: "http://localhost:4173" });
+    expect(built.state.activeId).toBe(built.idMap.get(snippetTab.id));
+    // Non-session tabs are never deferred.
+    expect([...built.deferred]).toEqual([built.idMap.get(shell.id)]);
+
+    const withoutBrowser = planReloadRestore({
+      strip: saved,
+      available: [fact("s1")],
+      belongsHere: (f, m) => belongsHereHelper(f, m, REPO),
+      splitLeafIds: new Set(),
+      maxTabs: 32,
+      browserSessions: false,
+    });
+    expect(withoutBrowser.tabs.map((t) => t.launcher)).toEqual(["shell", "file", "file"]);
+    expect(withoutBrowser.dropped).toEqual([browserTab.id]);
+  });
+
+  it("preserves worktree checkout across two consecutive reloads", () => {
+    const mainTab = createTab("shell");
+    const wtTab = { ...createTab("claude"), checkout: "/work/wt-feature" };
+    const ids: Record<string, string> = { [mainTab.id]: "s-main", [wtTab.id]: "s-wt" };
+    const available = [
+      fact("s-main", { repoPath: REPO }),
+      fact("s-wt", { repoPath: "/work/wt-feature", launcher: "claude" }),
+    ];
+
+    // Reload 1
+    const saved1 = buildTabStrip([mainTab, wtTab], wtTab.id, (t) => ids[t.id], () => false)!;
+    const raw1 = composeWorkspaceWithStrip(null, saved1)!;
+    const plan1 = planReloadRestore({
+      strip: parsePersistedTabStrip(raw1),
+      available,
+      belongsHere: (f, m) => belongsHereHelper(f, m, REPO),
+      splitLeafIds: new Set(),
+      maxTabs: 32,
+    });
+    const built1 = buildRestoredStrip(plan1);
+    expect(built1.state.tabs.map((t) => [t.attachSessionId, t.checkout])).toEqual([
+      ["s-main", undefined],
+      ["s-wt", "/work/wt-feature"],
+    ]);
+
+    // Reload 2 (persisting directly from built1 without losing checkout)
+    const saved2 = buildTabStrip(
+      built1.state.tabs,
+      built1.state.activeId,
+      (t) => t.attachSessionId,
+      () => false,
+    )!;
+    expect(saved2.leaves[built1.state.tabs[1].id].checkout).toBe("/work/wt-feature");
+    const raw2 = composeWorkspaceWithStrip(null, saved2)!;
+    const plan2 = planReloadRestore({
+      strip: parsePersistedTabStrip(raw2),
+      available,
+      belongsHere: (f, m) => belongsHereHelper(f, m, REPO),
+      splitLeafIds: new Set(),
+      maxTabs: 32,
+    });
+    const built2 = buildRestoredStrip(plan2);
+    expect(built2.state.tabs.map((t) => [t.attachSessionId, t.checkout])).toEqual([
+      ["s-main", undefined],
+      ["s-wt", "/work/wt-feature"],
+    ]);
+  });
+});
+
+describe("unhydrated split placements and manual Go to re-seating", () => {
+  it("re-seats a detached worktree session back into its surviving 3-pane split group", () => {
+    const t1 = splitPane(leaf("old-1"), "old-1", "old-2", "row", "after", 0.5) as SplitBranch;
+    const t2 = splitPane(t1, "old-2", "old-3", "col", "after", 0.5) as SplitBranch;
+    const savedGroups: SplitGroup[] = [{ id: "pair-1", name: "Agents", tree: t2 }];
+    const leaves = {
+      "old-1": { launcher: "shell" as const, slotIndex: 0, backendSessionId: "s1" },
+      "old-2": { launcher: "claude" as const, slotIndex: 1, backendSessionId: "s2" },
+      "old-3": { launcher: "claude" as const, slotIndex: 2, backendSessionId: "s3", checkout: "/work/wt" },
+    };
+    const paneIdMap = new Map([
+      ["old-1", "new-1"],
+      ["old-2", "new-2"],
+    ]);
+    const placements = collectUnhydratedSplitPlacements(savedGroups, leaves, paneIdMap);
+    const placement = placements.get("s3")!;
+    expect(placement).toBeDefined();
+    expect(placement.groupId).toBe("pair-1");
+    expect(placement.peerPaneIds).toContain("new-2");
+    expect(placement.meta.checkout).toBe("/work/wt");
+
+    const liveGroup: SplitGroup = {
+      id: "pair-1",
+      name: "Agents",
+      tree: splitPane(leaf("new-1"), "new-1", "new-2", "row", "after", 0.5) as SplitBranch,
+    };
+    const reseated = reseatIntoSavedSplitGroup(
+      [liveGroup],
+      [{ id: "new-1" }, { id: "new-2" }, { id: "new-3" }],
+      "new-3",
+      placement,
+    );
+    expect(reseated.seated).toBe(true);
+    expect(reseated.groups).toHaveLength(1);
+    expect(leafPaneIds(reseated.groups[0].tree)).toEqual(["new-1", "new-2", "new-3"]);
+  });
+
+  it("recreates a collapsed 2-pane split group when its surviving peer is still open", () => {
+    const savedGroups: SplitGroup[] = [
+      { id: "pair-wt", name: "Worktree", tree: splitPane(leaf("old-1"), "old-1", "old-2", "row", "after", 0.6) as SplitBranch },
+    ];
+    const leaves = {
+      "old-1": { launcher: "shell" as const, slotIndex: 0, backendSessionId: "s1" },
+      "old-2": { launcher: "claude" as const, slotIndex: 1, backendSessionId: "s2", checkout: "/work/wt" },
+    };
+    const paneIdMap = new Map([["old-1", "new-1"]]);
+    const placements = collectUnhydratedSplitPlacements(savedGroups, leaves, paneIdMap);
+    const placement = placements.get("s2")!;
+    expect(placement.peerPaneIds).toEqual(["new-1"]);
+
+    // 2-pane group collapsed on reload so splitGroups is currently empty
+    const reseated = reseatIntoSavedSplitGroup(
+      [],
+      [{ id: "new-1" }, { id: "new-2" }],
+      "new-2",
+      placement,
+    );
+    expect(reseated.seated).toBe(true);
+    expect(reseated.groups).toHaveLength(1);
+    expect(reseated.groups[0].id).toBe("pair-wt");
+    expect(reseated.groups[0].name).toBe("Worktree");
+    expect(leafPaneIds(reseated.groups[0].tree)).toEqual(["new-1", "new-2"]);
+  });
+
+  it("leaves the tab flat when neither the saved group nor any peer still exists", () => {
+    const savedGroups: SplitGroup[] = [
+      { id: "pair-gone", tree: splitPane(leaf("old-1"), "old-1", "old-2", "row", "after", 0.5) as SplitBranch },
+    ];
+    const leaves = {
+      "old-1": { launcher: "shell" as const, slotIndex: 0, backendSessionId: "s1" },
+      "old-2": { launcher: "claude" as const, slotIndex: 1, backendSessionId: "s2", checkout: "/work/wt" },
+    };
+    const placements = collectUnhydratedSplitPlacements(savedGroups, leaves, new Map([["old-1", "new-1"]]));
+    const reseated = reseatIntoSavedSplitGroup(
+      [],
+      [{ id: "new-2" }], // new-1 was closed
+      "new-2",
+      placements.get("s2")!,
+    );
+    expect(reseated.seated).toBe(false);
+    expect(reseated.groups).toEqual([]);
   });
 });
 

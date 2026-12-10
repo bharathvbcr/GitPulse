@@ -4,7 +4,7 @@ import { get } from "svelte/store";
 vi.mock("./ptyBus.tauri", () => ({ ptyBus: { subscribe: () => () => {} } }));
 vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 
-const { adoptDetachedSessions, handOverDetachedRun, keepDetached, parseListing, stopQuestion, DETACHED_STATUS, ENDING_STATUS } = await import("./detachedSessions");
+const { adoptDetachedSessions, handOverDetachedRun, keepDetached, parseListing, reclaimAdoptedSession, stopQuestion, DETACHED_STATUS, ENDING_STATUS } = await import("./detachedSessions");
 const { createSessionRegistry } = await import("./sessionRegistry");
 const { createHostedClaudeStore } = await import("./hostedClaude");
 const { taskTerminalRequests, consumeTaskTerminalRequest } = await import("./taskLaunches");
@@ -385,6 +385,52 @@ describe("protection a reload would otherwise forget", () => {
     expect([...get(protectedSessions)]).toEqual(["term-1-a"]);
     await setup([row()]).adopt();
     expect(get(protectedSessions).size).toBe(0);
+  });
+});
+
+describe("guarded reclaimAdoptedSession", () => {
+  it("leaves the registry slot and PTY exit listener untouched when accept returns false", async () => {
+    const { registry, handlers, adopt } = setup([row({ id: "term-wt-1", repo: "/repos/app/.gitpulse/worktrees/wt-1" })]);
+    expect(await adopt()).toBe(1);
+    expect(handlers.has("term-wt-1")).toBe(true);
+
+    const rejected = reclaimAdoptedSession(
+      "term-wt-1",
+      (fact) => fact.repoPath === "/repos/other",
+      registry,
+    );
+    expect(rejected).toBeNull();
+    expect(get(registry)).toHaveLength(1);
+    expect(get(registry)[0].sessionId).toBe("term-wt-1");
+    expect(handlers.has("term-wt-1")).toBe(true);
+
+    // Exit watcher is still active after a rejected claim.
+    handlers.get("term-wt-1")?.onExit({ id: "term-wt-1", exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false } as never);
+    expect(get(registry)).toEqual([]);
+  });
+
+  it("drops the registry slot and exit listener only when accept returns true", async () => {
+    const { registry, handlers, adopt } = setup([row({ id: "term-wt-2", repo: "/repos/app/.gitpulse/worktrees/wt-2", title: "Worktree agent" })]);
+    expect(await adopt()).toBe(1);
+    expect(handlers.has("term-wt-2")).toBe(true);
+
+    const rejected = reclaimAdoptedSession("term-wt-2", () => false, registry);
+    expect(rejected).toBeNull();
+    expect(get(registry)).toHaveLength(1);
+
+    const claimed = reclaimAdoptedSession(
+      "term-wt-2",
+      (fact) => fact.repoPath === "/repos/app/.gitpulse/worktrees/wt-2",
+      registry,
+    );
+    expect(claimed).toEqual({
+      sessionId: "term-wt-2",
+      repoPath: "/repos/app/.gitpulse/worktrees/wt-2",
+      launcher: "claude",
+      title: "Worktree agent",
+    });
+    expect(get(registry)).toEqual([]);
+    expect(handlers.has("term-wt-2")).toBe(false);
   });
 });
 

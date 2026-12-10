@@ -840,6 +840,33 @@ describe("TerminalPanel reload restore wiring", () => {
     // The first-show path and the warm-up share one takeover.
     expect(source).toContain("untrack(() => takeOverDeferred(due));");
   });
+  it("shares belongsHere across strip restore and guarded split reclaim, restores checkout, removes launcher fallback, and re-seats manual Go to attaches", () => {
+    const applyMeta = source.slice(
+      source.indexOf("function applyPersistedLeafMeta("),
+      source.indexOf("let hydratedSplitForRepo"),
+    );
+    expect(applyMeta).toContain("if (meta.checkout && !latest?.checkout)");
+
+    expect(source).toContain("belongsHere: (fact, meta) => belongsHere(fact, meta, repoPath, pathOpts)");
+    expect(source).toContain("browserSessions: $hostPlatform.browser_sessions");
+    expect(source).toContain("restoreNonSessionStrip()");
+
+    const hydrate = source.slice(
+      source.indexOf("stripRestorePending || hydratedSplitForRepo === key"),
+      source.indexOf("let lastPersistedSplitKey"),
+    );
+    expect(hydrate).toContain("(fact) => belongsHere(fact, meta, repoPath, pathOpts)");
+    expect(hydrate).toContain("checkout: meta.checkout,");
+    expect(hydrate).not.toContain("tab.launcher === meta.launcher");
+    expect(hydrate).toContain("collectUnhydratedSplitPlacements(");
+
+    const requestOpener = source.slice(
+      source.indexOf("const next = openTab(tabState, request.provider, launchFor(request, here, pathOpts));"),
+      source.indexOf("function requestOfTab("),
+    );
+    expect(requestOpener).toContain("unhydratedSplitPlacements.get(attachId)");
+    expect(requestOpener).toContain("reseatIntoSavedSplitGroup(");
+  });
 });
 
 describe("TerminalPanel names the route of every close", () => {

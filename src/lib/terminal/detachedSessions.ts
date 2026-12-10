@@ -65,15 +65,25 @@ export const detachedAdoptionFailed: Readable<boolean> = {
   subscribe: adoptionFailedStore.subscribe,
 };
 
+export interface ReclaimedSession {
+  readonly sessionId: string;
+  readonly repoPath: string;
+  readonly launcher: LauncherKind;
+  readonly title?: string;
+}
+
 /**
  * Claims an adopted detached session directly into a split tab (releasing the
  * `detached:` placeholder slot and its exit watcher without queueing a second
- * task-terminal launch). Returns the adopted record's metadata when claimed.
+ * task-terminal launch). When `accept` is supplied, the adopted record is
+ * dropped and returned only if `accept` returns true; a rejected check leaves
+ * the registry slot and exit listener untouched.
  */
 export function reclaimAdoptedSession(
   sessionId: string,
+  accept?: (fact: ReclaimedSession) => boolean,
   registry: ReturnType<typeof createSessionRegistry> = terminalSessions,
-): { sessionId: string; repoPath: string; launcher: LauncherKind; title?: string } | null {
+): ReclaimedSession | null {
   const adopted = get(registry).find(
     (record) =>
       isAdoptedSession(record) &&
@@ -82,15 +92,17 @@ export function reclaimAdoptedSession(
       !record.taskRunId,
   );
   if (!adopted || !adopted.sessionId) return null;
-  const drop = adoptedDrops.get(adopted.sessionId);
-  drop?.();
   const launcher = LAUNCHERS.find((l) => l.kind === adopted.launcher)?.kind ?? "shell";
-  return {
+  const fact: ReclaimedSession = {
     sessionId: adopted.sessionId,
     repoPath: adopted.repoPath,
     launcher,
     ...(adopted.title ? { title: adopted.title } : {}),
   };
+  if (accept && !accept(fact)) return null;
+  const drop = adoptedDrops.get(adopted.sessionId);
+  drop?.();
+  return fact;
 }
 
 /**

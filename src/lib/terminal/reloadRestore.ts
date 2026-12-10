@@ -20,8 +20,34 @@
  * dock was showing are in no strip of this dock, so they stay in Sessions.
  */
 
-import { LAUNCHERS, openAttachedChildTab, setTabTitle, type LauncherKind, type TabState, type TerminalTab } from "./tabs";
-import { MAX_PERSISTED_SNIPPET_CHARS, parsePersistedLeaves, type PersistedSplitLeafMeta } from "./splitTree";
+import {
+  LAUNCHERS,
+  openAttachedChildTab,
+  openBrowserTab,
+  openFileTab,
+  openSnippetTab,
+  setTabTitle,
+  type LauncherKind,
+  type TabKind,
+  type TabState,
+  type TerminalTab,
+} from "./tabs";
+import {
+  findGroupForPane,
+  hasPane,
+  leaf,
+  leafPaneIds,
+  MAX_PERSISTED_SNIPPET_CHARS,
+  MAX_SPLIT_PANES,
+  parsePersistedLeaves,
+  splitPane,
+  upsertSplitGroup,
+  type PersistedSplitLeafMeta,
+  type SplitDirection,
+  type SplitGroup,
+  type SplitNode,
+} from "./splitTree";
+import { sameRepo, type PathIdentityOptions } from "../repos/paths";
 
 /** The tab strip as saved: order, the focused tab, and each tab's own record. */
 export interface PersistedTabStrip {
@@ -43,6 +69,22 @@ const MAX_ID_LENGTH = 128;
 
 function isSessionLauncher(launcher: string): launcher is LauncherKind {
   return LAUNCHERS.some((entry) => entry.kind === launcher);
+}
+
+/**
+ * Whether an adopted session belongs to this repository dock: either it runs
+ * in the dock's own `repoPath`, or in the sibling worktree `meta.checkout`
+ * that the saved tab recorded it was hosted in.
+ */
+export function belongsHere(
+  fact: Pick<AdoptedFact, "repoPath">,
+  meta: Pick<PersistedSplitLeafMeta, "checkout">,
+  repoPath: string | null | undefined,
+  pathOpts: PathIdentityOptions = { caseInsensitive: false },
+): boolean {
+  if (!repoPath) return false;
+  if (sameRepo(fact.repoPath, repoPath, pathOpts)) return true;
+  return Boolean(meta.checkout && sameRepo(fact.repoPath, meta.checkout, pathOpts));
 }
 
 /** What a tab saves about itself, for a split leaf or a strip entry alike. */
@@ -69,9 +111,10 @@ export function leafMetaForTab(tab: TerminalTab, slotIndex: number, backendId: s
 }
 
 /**
- * The strip to save: terminal tabs that have a backend session and have not
- * ended, in strip order. Null when there are none, so the saved value does not
- * claim a strip that nothing could restore.
+ * The strip to save: live terminal tabs (with a backend session and not ended)
+ * alongside standalone `file`, snippet, and `browser` tabs, in strip order.
+ * Null when there are none, so the saved value does not claim a strip that
+ * nothing could restore.
  */
 export function buildTabStrip(
   tabs: readonly TerminalTab[],
@@ -81,12 +124,21 @@ export function buildTabStrip(
 ): PersistedTabStrip | null {
   const order: string[] = [];
   const leaves: Record<string, PersistedSplitLeafMeta> = {};
-  const seen = new Set<string>();
+  const seenSessions = new Set<string>();
+  const seenIds = new Set<string>();
   tabs.forEach((tab, slotIndex) => {
+    if (order.length >= MAX_STRIP_ENTRIES || seenIds.has(tab.id)) return;
+    if (tab.launcher === "file" || tab.launcher === "browser") {
+      seenIds.add(tab.id);
+      order.push(tab.id);
+      leaves[tab.id] = leafMetaForTab(tab, slotIndex, null);
+      return;
+    }
     if (!isSessionLauncher(tab.launcher) || hasEnded(tab)) return;
     const backendId = backendIdOf(tab);
-    if (!backendId || seen.has(backendId) || order.length >= MAX_STRIP_ENTRIES) return;
-    seen.add(backendId);
+    if (!backendId || seenSessions.has(backendId)) return;
+    seenSessions.add(backendId);
+    seenIds.add(tab.id);
     order.push(tab.id);
     leaves[tab.id] = leafMetaForTab(tab, slotIndex, backendId);
   });
@@ -144,8 +196,8 @@ export function parsePersistedTabStrip(raw: string | null | undefined): Persiste
 /** One tab to bring back. `eager` tabs attach now; the rest when first shown. */
 export interface RestoreTab {
   readonly oldId: string;
-  readonly sessionId: string;
-  readonly launcher: LauncherKind;
+  readonly sessionId?: string;
+  readonly launcher: TabKind;
   readonly meta: PersistedSplitLeafMeta;
   readonly title: string | undefined;
   readonly eager: boolean;
@@ -167,7 +219,8 @@ export interface RestorePlan {
  * terminal to show). `belongsHere` says whether an adopted session is this
  * dock's: its repository, or the checkout the tab recorded it was hosted in.
  * `splitLeafIds` are saved split leaves, which are visible at once and so are
- * attached eagerly, together with the active tab.
+ * attached eagerly, together with the active tab. Standalone `file`, snippet,
+ * and `browser` tabs (gated by `browserSessions`) are always eager.
  */
 export function planReloadRestore(input: {
   strip: PersistedTabStrip | null;
@@ -175,31 +228,53 @@ export function planReloadRestore(input: {
   belongsHere: (fact: AdoptedFact, meta: PersistedSplitLeafMeta) => boolean;
   splitLeafIds: ReadonlySet<string>;
   maxTabs: number;
+  browserSessions?: boolean;
 }): RestorePlan {
-  const { strip, available, belongsHere, splitLeafIds, maxTabs } = input;
+  const { strip, available, belongsHere: owns, splitLeafIds, maxTabs, browserSessions = false } = input;
   if (!strip) return { tabs: [], activeOldId: null, dropped: [] };
   const bySession = new Map<string, AdoptedFact>();
   for (const fact of available) if (!bySession.has(fact.sessionId)) bySession.set(fact.sessionId, fact);
 
-  const kept: Array<{ oldId: string; fact: AdoptedFact; meta: PersistedSplitLeafMeta }> = [];
+  type KeptEntry =
+    | { kind: "session"; oldId: string; fact: AdoptedFact; meta: PersistedSplitLeafMeta }
+    | { kind: "non-session"; oldId: string; launcher: "file" | "browser"; meta: PersistedSplitLeafMeta };
+  const kept: KeptEntry[] = [];
   const dropped: string[] = [];
   const usedSessions = new Set<string>();
   const usedOldIds = new Set<string>();
   for (const oldId of strip.order) {
     const meta = strip.leaves[oldId];
-    const sessionId = meta?.backendSessionId;
-    if (!meta || !sessionId || usedOldIds.has(oldId) || usedSessions.has(sessionId) || !isSessionLauncher(meta.launcher)) {
+    if (!meta || usedOldIds.has(oldId) || kept.length >= maxTabs) {
+      dropped.push(oldId);
+      continue;
+    }
+    if (meta.launcher === "file") {
+      usedOldIds.add(oldId);
+      kept.push({ kind: "non-session", oldId, launcher: "file", meta });
+      continue;
+    }
+    if (meta.launcher === "browser") {
+      if (!browserSessions) {
+        dropped.push(oldId);
+        continue;
+      }
+      usedOldIds.add(oldId);
+      kept.push({ kind: "non-session", oldId, launcher: "browser", meta });
+      continue;
+    }
+    const sessionId = meta.backendSessionId;
+    if (!sessionId || usedSessions.has(sessionId) || !isSessionLauncher(meta.launcher)) {
       dropped.push(oldId);
       continue;
     }
     const fact = bySession.get(sessionId);
-    if (!fact || !belongsHere(fact, meta) || kept.length >= maxTabs) {
+    if (!fact || !owns(fact, meta)) {
       dropped.push(oldId);
       continue;
     }
     usedOldIds.add(oldId);
     usedSessions.add(sessionId);
-    kept.push({ oldId, fact, meta });
+    kept.push({ kind: "session", oldId, fact, meta });
   }
   if (kept.length === 0) return { tabs: [], activeOldId: null, dropped };
 
@@ -208,14 +283,24 @@ export function planReloadRestore(input: {
   return {
     activeOldId,
     dropped,
-    tabs: kept.map(({ oldId, fact, meta }) => ({
-      oldId,
-      sessionId: fact.sessionId,
-      launcher: fact.launcher,
-      meta,
-      title: fact.title,
-      eager: oldId === activeOldId || splitLeafIds.has(oldId),
-    })),
+    tabs: kept.map((entry) =>
+      entry.kind === "session"
+        ? {
+            oldId: entry.oldId,
+            sessionId: entry.fact.sessionId,
+            launcher: entry.fact.launcher,
+            meta: entry.meta,
+            title: entry.fact.title,
+            eager: entry.oldId === activeOldId || splitLeafIds.has(entry.oldId),
+          }
+        : {
+            oldId: entry.oldId,
+            launcher: entry.launcher,
+            meta: entry.meta,
+            title: entry.meta.title,
+            eager: true,
+          },
+    ),
   };
 }
 
@@ -228,21 +313,51 @@ export interface RestoredStrip {
 }
 
 /**
- * Builds the tab state for a plan through `openAttachedChildTab`, so a restored
- * tab is the same kind of tab a reload's split leaves and agent children
- * already are: it carries `attachSessionId` and takes its session over.
+ * Builds the tab state for a plan: session tabs through `openAttachedChildTab`
+ * (forwarding `checkout`), and standalone `file`, snippet, and `browser` tabs
+ * through their respective openers, preserving saved strip order and focus.
  */
 export function buildRestoredStrip(plan: RestorePlan): RestoredStrip {
   let state: TabState = { tabs: [], activeId: null };
   const idMap = new Map<string, string>();
   const deferred = new Set<string>();
   for (const entry of plan.tabs) {
+    if (entry.launcher === "file") {
+      const opened = entry.meta.snippet
+        ? openSnippetTab(state, {
+            title: entry.meta.snippet.title,
+            content: entry.meta.snippet.content,
+            reuseExisting: false,
+            focus: false,
+          })
+        : openFileTab(state, {
+            filePath: entry.meta.filePath,
+            checkout: entry.meta.checkout,
+            line: entry.meta.revealLine ?? null,
+            column: entry.meta.revealColumn ?? null,
+            reuseExisting: false,
+            focus: false,
+          });
+      if (!opened.id) continue;
+      state = opened.state;
+      idMap.set(entry.oldId, opened.id);
+      continue;
+    }
+    if (entry.launcher === "browser") {
+      const opened = openBrowserTab(state, entry.meta.url);
+      if (!opened.id) continue;
+      state = opened.state;
+      idMap.set(entry.oldId, opened.id);
+      continue;
+    }
+    if (!entry.sessionId) continue;
     const parentSessionId = entry.meta.parentSessionId;
     const opened = openAttachedChildTab(state, {
       sessionId: entry.sessionId,
       parentSessionId,
       launcher: entry.launcher,
       title: parentSessionId ? (entry.title ?? null) : null,
+      checkout: entry.meta.checkout,
       focus: false,
     });
     if (!opened.id) continue;
@@ -253,6 +368,167 @@ export function buildRestoredStrip(plan: RestorePlan): RestoredStrip {
   }
   const activeId = plan.activeOldId ? (idMap.get(plan.activeOldId) ?? null) : null;
   return { state: { ...state, activeId: activeId ?? state.activeId }, idMap, deferred };
+}
+
+/** Saved split-group placement for a session leaf that was not hydrated on startup. */
+export interface UnhydratedSplitPlacement {
+  readonly groupId: string;
+  readonly groupName?: string;
+  readonly oldLeafId: string;
+  readonly peerPaneIds: readonly string[];
+  readonly direction: SplitDirection;
+  readonly position: "before" | "after";
+  readonly ratio: number;
+  readonly meta: PersistedSplitLeafMeta;
+}
+
+function findParentSplitContext(
+  node: SplitNode,
+  targetLeafId: string,
+): { direction: SplitDirection; position: "before" | "after"; ratio: number; siblingLeafIds: string[] } | null {
+  if (node.kind === "leaf") return null;
+  if (node.a.kind === "leaf" && node.a.paneId === targetLeafId) {
+    return { direction: node.direction, position: "before", ratio: node.ratio, siblingLeafIds: leafPaneIds(node.b) };
+  }
+  if (node.b.kind === "leaf" && node.b.paneId === targetLeafId) {
+    return { direction: node.direction, position: "after", ratio: node.ratio, siblingLeafIds: leafPaneIds(node.a) };
+  }
+  return findParentSplitContext(node.a, targetLeafId) ?? findParentSplitContext(node.b, targetLeafId);
+}
+
+/**
+ * Records saved split-group placement context for any persisted split leaf
+ * with a `backendSessionId` that could not be hydrated during startup, so a
+ * subsequent manual "Go to" attach can re-seat the tab back into its group.
+ */
+export function collectUnhydratedSplitPlacements(
+  groups: readonly SplitGroup[],
+  leaves: Readonly<Record<string, PersistedSplitLeafMeta>>,
+  paneIdMap: ReadonlyMap<string, string>,
+): Map<string, UnhydratedSplitPlacement> {
+  const placements = new Map<string, UnhydratedSplitPlacement>();
+  for (const group of groups) {
+    const groupLeaves = leafPaneIds(group.tree);
+    for (const oldLeafId of groupLeaves) {
+      if (paneIdMap.has(oldLeafId)) continue;
+      const meta = leaves[oldLeafId];
+      if (!meta?.backendSessionId || placements.has(meta.backendSessionId)) continue;
+      const ctx = findParentSplitContext(group.tree, oldLeafId);
+      const preferredOldPeers = [
+        ...(ctx?.siblingLeafIds ?? []),
+        ...groupLeaves.filter((id) => id !== oldLeafId),
+      ];
+      const peerPaneIds: string[] = [];
+      for (const oldPeerId of preferredOldPeers) {
+        const mapped = paneIdMap.get(oldPeerId);
+        if (mapped && !peerPaneIds.includes(mapped)) peerPaneIds.push(mapped);
+      }
+      placements.set(meta.backendSessionId, {
+        groupId: group.id,
+        ...(group.name ? { groupName: group.name } : {}),
+        oldLeafId,
+        peerPaneIds,
+        direction: ctx?.direction ?? "row",
+        position: ctx?.position ?? "after",
+        ratio: ctx?.ratio ?? 0.5,
+        meta,
+      });
+    }
+  }
+  return placements;
+}
+
+/**
+ * Re-seats a manually reattached tab into its saved split group when that
+ * group (or a surviving peer from a collapsed 2-pane group) is still present
+ * and has room below `MAX_SPLIT_PANES`. Otherwise returns `seated: false` so
+ * the caller keeps it as a flat tab.
+ */
+export function reseatIntoSavedSplitGroup(
+  groups: readonly SplitGroup[],
+  tabs: readonly { id: string }[],
+  tabId: string,
+  placement: UnhydratedSplitPlacement,
+): { groups: SplitGroup[]; seated: boolean } {
+  if (findGroupForPane(groups, tabId)) return { groups: [...groups], seated: false };
+  const liveTabIds = new Set(tabs.map((tab) => tab.id));
+  if (!liveTabIds.has(tabId)) return { groups: [...groups], seated: false };
+
+  const existingGroup = groups.find((group) => group.id === placement.groupId);
+  if (existingGroup && leafPaneIds(existingGroup.tree).length < MAX_SPLIT_PANES) {
+    const anchor =
+      placement.peerPaneIds.find((id) => id !== tabId && hasPane(existingGroup.tree, id)) ??
+      leafPaneIds(existingGroup.tree).find((id) => id !== tabId);
+    if (anchor) {
+      const nextTree = splitPane(
+        existingGroup.tree,
+        anchor,
+        tabId,
+        placement.direction,
+        placement.position,
+        placement.ratio,
+      );
+      if (nextTree && nextTree.kind === "branch") {
+        return {
+          groups: upsertSplitGroup(groups, nextTree, {
+            groupId: existingGroup.id,
+            name: existingGroup.name,
+            activePaneId: tabId,
+          }),
+          seated: true,
+        };
+      }
+    }
+  }
+
+  const peerId = placement.peerPaneIds.find((id) => id !== tabId && liveTabIds.has(id));
+  if (!peerId) return { groups: [...groups], seated: false };
+
+  const peerGroup = findGroupForPane(groups, peerId);
+  if (peerGroup) {
+    if (leafPaneIds(peerGroup.tree).length >= MAX_SPLIT_PANES) {
+      return { groups: [...groups], seated: false };
+    }
+    const nextTree = splitPane(
+      peerGroup.tree,
+      peerId,
+      tabId,
+      placement.direction,
+      placement.position,
+      placement.ratio,
+    );
+    if (nextTree && nextTree.kind === "branch") {
+      return {
+        groups: upsertSplitGroup(groups, nextTree, {
+          groupId: peerGroup.id,
+          name: peerGroup.name,
+          activePaneId: tabId,
+        }),
+        seated: true,
+      };
+    }
+    return { groups: [...groups], seated: false };
+  }
+
+  const nextTree = splitPane(
+    leaf(peerId),
+    peerId,
+    tabId,
+    placement.direction,
+    placement.position,
+    placement.ratio,
+  );
+  if (nextTree && nextTree.kind === "branch") {
+    return {
+      groups: upsertSplitGroup(groups, nextTree, {
+        groupId: placement.groupId,
+        name: placement.groupName,
+        activePaneId: tabId,
+      }),
+      seated: true,
+    };
+  }
+  return { groups: [...groups], seated: false };
 }
 
 export type RestoreStep = "wait" | "open-fallback-shell" | "restore";

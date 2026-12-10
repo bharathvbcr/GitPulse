@@ -104,13 +104,14 @@ describe("terminal tab model", () => {
     expect(next.tabs.at(-1)).toMatchObject({ taskRunId: "fresh" });
   });
 
-  it("carries the checkout a hosted launch runs in, and never onto a reattached session", () => {
+  it("carries the checkout a hosted launch or reattached session runs in", () => {
     const hosted = openTab(initialState(), "claude", { runId: "r", title: "T", checkout: "/repo/.gitpulse/worktrees/a", startDir: "pkg" });
     expect(hosted.tabs.at(-1)).toMatchObject({ checkout: "/repo/.gitpulse/worktrees/a", startDir: "pkg" });
     const own = openTab(initialState(), "claude", { runId: "r", title: "T" });
     expect(own.tabs.at(-1)).not.toHaveProperty("checkout");
-    const attached = openTab(initialState(), "shell", { runId: "x", title: "T", attach: { sessionId: "s-1" }, checkout: "/elsewhere" });
-    expect(attached.tabs.at(-1)).not.toHaveProperty("checkout");
+    const attached = openTab(initialState(), "shell", { runId: "x", title: "T", attach: { sessionId: "s-1" }, checkout: "/elsewhere", startDir: "pkg" });
+    expect(attached.tabs.at(-1)).toMatchObject({ checkout: "/elsewhere" });
+    expect(attached.tabs.at(-1)).not.toHaveProperty("startDir");
   });
 
   it("stops at the user's limit, read when asked", () => {
@@ -346,6 +347,18 @@ describe("a tab taking over a session a reload left running", () => {
     const again = openTab(openTab(state, "shell"), "claude", attach);
     expect(again.activeId).toBe(state.activeId);
     expect(tabFor(again, attach)?.attachSessionId).toBe("term-1-a");
+  });
+
+  it("preserves worktree checkout on task.attach while ignoring startDir", () => {
+    const state = openTab(initialState(), "claude", {
+      ...attach,
+      checkout: "/repos/app/.gitpulse/worktrees/lane-a",
+      startDir: "packages/web",
+    });
+    const tab = state.tabs.find((item) => item.id === state.activeId)!;
+    expect(tab.attachSessionId).toBe("term-1-a");
+    expect(tab.checkout).toBe("/repos/app/.gitpulse/worktrees/lane-a");
+    expect(tab.startDir).toBeUndefined();
   });
 
   it("refuses a launch that would both resume and attach", () => {

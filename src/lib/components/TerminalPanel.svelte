@@ -139,16 +139,20 @@
   } from "../terminal/splitChildGrid";
   import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
+    belongsHere,
     buildRestoredStrip,
     buildTabStrip,
+    collectUnhydratedSplitPlacements,
     composeWorkspaceWithStrip,
     leafMetaForTab,
     mergeRestoredTabs,
     restoreStep,
     parsePersistedTabStrip,
     planReloadRestore,
+    reseatIntoSavedSplitGroup,
     stripWorthWaitingFor,
     type AdoptedFact,
+    type UnhydratedSplitPlacement,
   } from "../terminal/reloadRestore";
   import { isTauri } from "../platform";
   import {
@@ -586,7 +590,7 @@
     // a fresh shell would hide them in Sessions; start empty and let the
     // restore below decide once the host's sessions have been listed.
     if (stripRestorePending) return { tabs: [], activeId: null };
-    return initialState();
+    return restoreNonSessionStrip() ?? initialState();
   }
   /** The tab strip a reload left saved for this repository, if the host can still hold its sessions. */
   function savedStripToRestore() {
@@ -603,6 +607,8 @@
   let stripRestorePending = $state(untrack(() => savedStripToRestore() !== null));
   /** Saved tab id to this page's tab id for the restored strip; the split hydration remaps its leaves through it. */
   let restoredIdMap: ReadonlyMap<string, string> | null = null;
+  /** Saved split-group placements for session leaves that were not hydrated on startup, keyed by backend session id. */
+  let unhydratedSplitPlacements = new Map<string, UnhydratedSplitPlacement>();
   /** The shell opened when the host was slow to list its sessions, so the dock was not left empty. */
   let fallbackShellId: string | null = null;
   /** Restored background tabs whose session is taken over only when first shown. */
@@ -1169,6 +1175,12 @@
         tabs: next.tabs.map((tab) => (tab.id === tabId && tab.launcher === "file" ? { ...tab, kept: true } : tab)),
       };
     }
+    if (meta.checkout && !latest?.checkout) {
+      next = {
+        ...next,
+        tabs: next.tabs.map((tab) => (tab.id === tabId ? { ...tab, checkout: tab.checkout ?? meta.checkout } : tab)),
+      };
+    }
     return next;
   }
 
@@ -1232,12 +1244,10 @@
         const plan = planReloadRestore({
           strip,
           available,
-          belongsHere: (fact, meta) =>
-            Boolean(repoPath) &&
-            (sameRepo(fact.repoPath, repoPath as string, pathOpts) ||
-              (meta.checkout !== undefined && sameRepo(fact.repoPath, meta.checkout, pathOpts))),
+          belongsHere: (fact, meta) => belongsHere(fact, meta, repoPath, pathOpts),
           splitLeafIds: new Set(split ? split.groups.flatMap((group) => leafPaneIds(group.tree)) : []),
           maxTabs: MAX_STRIP_TABS,
+          browserSessions: $hostPlatform.browser_sessions,
         });
         if (plan.tabs.length > 0) {
           const built = buildRestoredStrip(plan);
@@ -1259,6 +1269,41 @@
       if (!restored && tabState.tabs.length === 0 && !requestWillOpenFirstTab()) tabState = initialState();
     });
   });
+
+  /**
+   * Restores a saved strip that contains only non-session (`file`/snippet/`browser`)
+   * tabs synchronously at startup without waiting for `adoptDetachedSessions`.
+   */
+  function restoreNonSessionStrip(): TabState | null {
+    const key = splitStorageKey(repoPath);
+    if (!key) return null;
+    try {
+      const raw = globalThis.localStorage?.getItem(key);
+      const strip = parsePersistedTabStrip(raw);
+      if (!strip || stripWorthWaitingFor(strip)) return null;
+      const split = parsePersistedSplitWorkspace(raw);
+      const input = {
+        strip,
+        available: [] as AdoptedFact[],
+        belongsHere: (fact: AdoptedFact, meta: PersistedSplitLeafMeta) => belongsHere(fact, meta, repoPath, pathOpts),
+        splitLeafIds: new Set(split ? split.groups.flatMap((group) => leafPaneIds(group.tree)) : []),
+        maxTabs: MAX_STRIP_TABS,
+        browserSessions: get(hostPlatform).browser_sessions,
+      };
+      const plan = planReloadRestore(input);
+      if (plan.tabs.length === 0) return null;
+      const built = buildRestoredStrip(plan);
+      let next = built.state;
+      for (const entry of plan.tabs) {
+        const id = built.idMap.get(entry.oldId);
+        if (id) next = applyPersistedLeafMeta(next, id, entry.meta);
+      }
+      restoredIdMap = built.idMap;
+      return next.tabs.length > 0 ? next : null;
+    } catch {
+      return null;
+    }
+  }
 
   /**
    * A restored background tab takes its session over when it is first shown,
@@ -1418,13 +1463,29 @@
             continue;
           }
           if (meta.backendSessionId) {
-            const reclaimed = reclaimAdoptedSession(meta.backendSessionId);
-            if (reclaimed && repoPath && sameRepo(reclaimed.repoPath, repoPath, pathOpts)) {
+            const existingBySession = nextState.tabs.find(
+              (tab) =>
+                !usedCurrentTabs.has(tab.id) &&
+                (backendSessionIdByTabId[tab.id] === meta.backendSessionId ||
+                  tab.attachSessionId === meta.backendSessionId),
+            );
+            if (existingBySession) {
+              nextState = applyPersistedLeafMeta(nextState, existingBySession.id, meta);
+              paneIdMap.set(leafId, existingBySession.id);
+              usedCurrentTabs.add(existingBySession.id);
+              continue;
+            }
+            const reclaimed = reclaimAdoptedSession(
+              meta.backendSessionId,
+              (fact) => belongsHere(fact, meta, repoPath, pathOpts),
+            );
+            if (reclaimed) {
               const attached = openAttachedChildTab(nextState, {
                 sessionId: reclaimed.sessionId,
                 parentSessionId: meta.parentSessionId,
                 launcher: reclaimed.launcher,
                 title: meta.parentSessionId ? (reclaimed.title ?? null) : null,
+                checkout: meta.checkout,
                 focus: false,
               });
               if (attached.id) {
@@ -1439,18 +1500,12 @@
               }
             }
           }
-          // After a restore a session leaf whose session is gone has no tab; pairing
-          // it with any other tab of its launcher would split the wrong session.
-          if (restoredIdMap && meta.backendSessionId) continue;
-          const fallbackExisting = nextState.tabs.find(
-            (tab) => !usedCurrentTabs.has(tab.id) && tab.launcher === meta.launcher,
-          );
-          if (fallbackExisting) {
-            nextState = applyPersistedLeafMeta(nextState, fallbackExisting.id, meta);
-            paneIdMap.set(leafId, fallbackExisting.id);
-            usedCurrentTabs.add(fallbackExisting.id);
-          }
         }
+        unhydratedSplitPlacements = collectUnhydratedSplitPlacements(
+          parsed.groups,
+          parsed.leaves,
+          paneIdMap,
+        );
         const restoredGroups = remapSplitGroups(parsed.groups, paneIdMap);
         if (restoredGroups.length > 0) {
           const targetGroup =
@@ -2763,7 +2818,26 @@
         const opened = next.tabs.find((candidate) => !tabState.tabs.includes(candidate));
         if (!opened) break;
         if (!holdTaskTerminal(request, holder)) continue;
-        tabState = next;
+        let nextTabState = next;
+        const attachId = request.attach?.sessionId;
+        const savedPlacement = attachId ? unhydratedSplitPlacements.get(attachId) : undefined;
+        if (attachId && savedPlacement) {
+          unhydratedSplitPlacements.delete(attachId);
+          nextTabState = applyPersistedLeafMeta(nextTabState, opened.id, savedPlacement.meta);
+          const reseated = reseatIntoSavedSplitGroup(
+            splitGroups,
+            nextTabState.tabs,
+            opened.id,
+            savedPlacement,
+          );
+          if (reseated.seated) {
+            applyGroupsAndCoLocate(reseated.groups, nextTabState);
+          } else {
+            tabState = nextTabState;
+          }
+        } else {
+          tabState = nextTabState;
+        }
         showShell();
         admitting.add(opened.id);
         room -= 1;

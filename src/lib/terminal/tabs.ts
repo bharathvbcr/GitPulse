@@ -608,10 +608,12 @@ export function openTab(state: TabState, launcher: TabKind, launch?: string | Ta
       tab.launchName = launchLabel;
     }
   }
-  // A taken-over session is already running wherever it runs.
+  // A taken-over session is already running wherever it runs (so `startDir`
+  // is ignored), but it still records its worktree `checkout` metadata.
   const startDir = task && !task.attach ? relativeStartDir(task.startDir) : null;
   if (startDir) tab.startDir = startDir;
-  if (task && !task.attach && task.checkout) tab.checkout = task.checkout;
+  const checkout = task?.checkout?.trim();
+  if (checkout) tab.checkout = checkout;
   return { tabs: [...state.tabs, tab], activeId: tab.id };
 }
 
