@@ -5,10 +5,13 @@
 //! [`UNSUPPORTED`](super::UNSUPPORTED).
 
 use super::{
-    policy, sanitize_inspect_option, validate_id, validate_inspect_point, Bounds,
-    BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, MAX_URL_CHARS,
+    policy, sanitize_inspect_option, validate_edit_batch, validate_id, validate_inspect_point,
+    write_worktree_edit_manifest, Bounds, BrowserDomEdit, BrowserEditBatchResult,
+    BrowserEditManifest, BrowserEditRejection, BrowserElementPick, BrowserSnapshotPreview,
+    InspectPointOptions, MAX_URL_CHARS,
 };
 use serde::Deserialize;
+use std::path::PathBuf;
 use tauri::AppHandle;
 
 /// A history step for [`cmd_browser_go`].
@@ -164,6 +167,70 @@ pub async fn cmd_browser_inspect_point(
     imp::inspect_point(app, id, norm_x, norm_y, options).await
 }
 
+/// Applies a bounded batch of staged DOM edits inside `WKContentWorld.defaultClientWorld`
+/// on macOS panes and returns a refreshed viewport snapshot PNG.
+#[tauri::command]
+pub async fn cmd_browser_apply_edit_batch(
+    app: AppHandle,
+    id: String,
+    edits: Vec<BrowserDomEdit>,
+    repo_path: Option<String>,
+) -> Result<BrowserEditBatchResult, String> {
+    validate_id(&id)?;
+    let (valid_edits, static_rejected) = validate_edit_batch(&edits)?;
+    let repo_dir = resolve_optional_repo(repo_path).await?;
+    imp::apply_edit_batch(app, id, valid_edits, static_rejected, repo_dir).await
+}
+
+/// Restores all staged DOM edits inside `WKContentWorld.defaultClientWorld` on
+/// macOS panes back to their original baselines and returns a refreshed snapshot PNG.
+#[tauri::command]
+pub async fn cmd_browser_reset_edits(
+    app: AppHandle,
+    id: String,
+    repo_path: Option<String>,
+) -> Result<BrowserSnapshotPreview, String> {
+    validate_id(&id)?;
+    let repo_dir = resolve_optional_repo(repo_path).await?;
+    imp::reset_edits(app, id, repo_dir).await
+}
+
+/// Persists a worktree-scoped JSON edit manifest under `<repo>/.gitpulse/browser-edits/`
+/// so a local coding agent can apply the exact staged visual edits to source files.
+#[tauri::command(async)]
+pub async fn cmd_browser_save_edit_manifest(
+    repo_path: String,
+    id: String,
+    manifest: BrowserEditManifest,
+) -> Result<String, String> {
+    validate_id(&id)?;
+    crate::commands::off_thread(move || {
+        let repo_dir = crate::engine::git_cli::validate_repo(repo_path.trim())?;
+        let path = write_worktree_edit_manifest(&repo_dir, &id, &manifest)
+            .map_err(crate::ipc_error::CommandError::plain)?;
+        Ok::<_, crate::ipc_error::CommandError>(path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| e.message)
+}
+
+async fn resolve_optional_repo(repo_path: Option<String>) -> Result<Option<PathBuf>, String> {
+    let trimmed = repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let Some(raw) = trimmed else {
+        return Ok(None);
+    };
+    crate::commands::off_thread(move || {
+        let dir = crate::engine::git_cli::validate_repo(&raw)?;
+        Ok::<_, crate::ipc_error::CommandError>(Some(dir))
+    })
+    .await
+    .map_err(|e| e.message)
+}
+
 /// Discovers loopback local servers (`portless` + bounded `lsof`) and any
 /// repository-local `gitpulse-run.sh` `# gitpulse-preview:` URL.
 #[tauri::command(async)]
@@ -305,9 +372,10 @@ mod imp {
         .map_err(|e| e.message)
     }
 
-    pub async fn snapshot_preview(
+    pub async fn snapshot_preview_in(
         app: AppHandle,
         id: String,
+        repo_dir: Option<std::path::PathBuf>,
     ) -> Result<browser::BrowserSnapshotPreview, String> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
         let pane_id = id.clone();
@@ -327,7 +395,8 @@ mod imp {
             let bytes = receiver
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .map_err(|e| format!("browser snapshot timed out: {e}"))??;
-            let path = crate::terminal::scratch_media::write_scratch_png("browser", &id, &bytes)?;
+            let path =
+                browser::write_browser_snapshot_png(repo_dir.as_deref(), "browser", &id, &bytes)?;
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             Ok(browser::BrowserSnapshotPreview {
                 path: path.to_string_lossy().into_owned(),
@@ -336,6 +405,82 @@ mod imp {
         })
         .await
         .map_err(|e| e.message)
+    }
+
+    pub async fn snapshot_preview(
+        app: AppHandle,
+        id: String,
+    ) -> Result<browser::BrowserSnapshotPreview, String> {
+        snapshot_preview_in(app, id, None).await
+    }
+
+    pub async fn apply_edit_batch(
+        app: AppHandle,
+        id: String,
+        edits: Vec<browser::BrowserDomEdit>,
+        mut rejected: Vec<browser::BrowserEditRejection>,
+        repo_dir: Option<std::path::PathBuf>,
+    ) -> Result<browser::BrowserEditBatchResult, String> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+        let pane_id = id.clone();
+        on_main_thread(app.clone(), move |_| {
+            browser::apply_edit_batch(
+                &pane_id,
+                &edits,
+                Box::new(move |outcome| {
+                    let _ = sender.send(outcome);
+                }),
+            )
+            .map_err(text)
+        })
+        .await?;
+
+        let (applied_count, runtime_rejected) = crate::commands::off_thread(move || {
+            let raw = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| format!("browser edit batch timed out: {e}"))??;
+            Ok(browser::parse_edit_batch_eval_result(&raw)?)
+        })
+        .await
+        .map_err(|e| e.message)?;
+
+        rejected.extend(runtime_rejected);
+        let snapshot = snapshot_preview_in(app, id, repo_dir).await?;
+        Ok(browser::BrowserEditBatchResult {
+            applied_count,
+            rejected,
+            snapshot,
+        })
+    }
+
+    pub async fn reset_edits(
+        app: AppHandle,
+        id: String,
+        repo_dir: Option<std::path::PathBuf>,
+    ) -> Result<browser::BrowserSnapshotPreview, String> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+        let pane_id = id.clone();
+        on_main_thread(app.clone(), move |_| {
+            browser::reset_edits(
+                &pane_id,
+                Box::new(move |outcome| {
+                    let _ = sender.send(outcome);
+                }),
+            )
+            .map_err(text)
+        })
+        .await?;
+
+        crate::commands::off_thread(move || {
+            let _ = receiver
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .map_err(|e| format!("browser edit reset timed out: {e}"))??;
+            Ok::<_, crate::ipc_error::CommandError>(())
+        })
+        .await
+        .map_err(|e| e.message)?;
+
+        snapshot_preview_in(app, id, repo_dir).await
     }
 
     pub async fn inspect_point(
@@ -374,10 +519,11 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::super::{
-        Bounds, BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, PaneEvent,
-        UNSUPPORTED,
+        Bounds, BrowserDomEdit, BrowserEditBatchResult, BrowserEditRejection, BrowserElementPick,
+        BrowserSnapshotPreview, InspectPointOptions, PaneEvent, UNSUPPORTED,
     };
     use super::BrowserGo;
+    use std::path::PathBuf;
     use tauri::AppHandle;
 
     pub async fn open(
@@ -425,6 +571,22 @@ mod imp {
         _: f64,
         _: InspectPointOptions,
     ) -> Result<BrowserElementPick, String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub async fn apply_edit_batch(
+        _: AppHandle,
+        _: String,
+        _: Vec<BrowserDomEdit>,
+        _: Vec<BrowserEditRejection>,
+        _: Option<PathBuf>,
+    ) -> Result<BrowserEditBatchResult, String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub async fn reset_edits(
+        _: AppHandle,
+        _: String,
+        _: Option<PathBuf>,
+    ) -> Result<BrowserSnapshotPreview, String> {
         Err(UNSUPPORTED.into())
     }
 }

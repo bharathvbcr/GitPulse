@@ -27,6 +27,55 @@ export interface BrowserSnapshotPreview {
   data_url: string;
 }
 
+/** Kind of bounded DOM mutation supported by the macOS live-preview element editor. */
+export type BrowserDomEditKind = "text" | "classes" | "style" | "attribute";
+
+/** A single staged DOM edit targeting an inspected element. */
+export interface BrowserDomEdit {
+  id: string;
+  selector: string;
+  frame_url?: string | null;
+  shadow_host?: string | null;
+  kind: BrowserDomEditKind;
+  property?: string | null;
+  value: string;
+  original_value?: string | null;
+}
+
+/** Reason a staged edit was rejected during static validation or runtime evaluation. */
+export interface BrowserEditRejection {
+  id: string;
+  reason: string;
+}
+
+/** Outcome of applying a staged edit batch plus the refreshed viewport snapshot PNG. */
+export interface BrowserEditBatchResult {
+  applied_count: number;
+  rejected: BrowserEditRejection[];
+  snapshot: BrowserSnapshotPreview;
+}
+
+/** Target element metadata persisted inside a worktree-scoped edit manifest. */
+export interface BrowserEditManifestTarget {
+  selector: string;
+  short_selector?: string | null;
+  tag: string;
+  test_id?: string | null;
+  role?: string | null;
+  frame_url?: string | null;
+  shadow_host?: string | null;
+}
+
+/** Worktree-scoped JSON edit manifest handed off to a coding agent via `@<path>`. */
+export interface BrowserEditManifest {
+  version: number;
+  page_url: string;
+  note?: string | null;
+  snapshot_path?: string | null;
+  targets: BrowserEditManifestTarget[];
+  edits: BrowserDomEdit[];
+}
+
 /** Bounding box of a picked DOM element in the child webview's CSS viewport coordinates. */
 export interface BrowserElementRect {
   x: number;
@@ -202,6 +251,23 @@ export const browserIpc = {
       ...(options?.query !== undefined ? { query: options.query } : {}),
       ...(options?.frameUrl !== undefined ? { frameUrl: options.frameUrl } : {}),
       ...(options?.shadowHost !== undefined ? { shadowHost: options.shadowHost } : {}),
+    }),
+  applyEditBatch: (id: string, edits: BrowserDomEdit[], repoPath?: string | null) =>
+    invoke<BrowserEditBatchResult>("cmd_browser_apply_edit_batch", {
+      id,
+      edits,
+      repoPath: repoPath ?? null,
+    }),
+  resetEdits: (id: string, repoPath?: string | null) =>
+    invoke<BrowserSnapshotPreview>("cmd_browser_reset_edits", {
+      id,
+      repoPath: repoPath ?? null,
+    }),
+  saveEditManifest: (repoPath: string, id: string, manifest: BrowserEditManifest) =>
+    invoke<string>("cmd_browser_save_edit_manifest", {
+      repoPath,
+      id,
+      manifest,
     }),
   discoverLocalServers: (repoPath?: string | null) =>
     invoke<LocalServerDiscovery>("cmd_browser_discover_local_servers", {

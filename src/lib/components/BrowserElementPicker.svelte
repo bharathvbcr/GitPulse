@@ -18,17 +18,22 @@
     Minimize2,
     Plus,
     RefreshCw,
+    RotateCcw,
     Search,
     Send,
+    Undo2,
     X,
   } from "@lucide/svelte";
   import type {
+    BrowserDomEdit,
+    BrowserEditBatchResult,
     BrowserElementNode,
     BrowserElementPick,
     BrowserElementRect,
     BrowserSnapshotPreview,
   } from "../browser/browserSession";
   import {
+    ALLOWED_EDIT_ATTRIBUTES,
     computeBoxModelOverlays,
     computeContentBoxSize,
     computeDistanceGuides,
@@ -36,9 +41,16 @@
     computeHudDockSide,
     cropSnapshotToElementBlob,
     formatComputedStylesCss,
+    formatStagedEditLabel,
+    isAllowedEditAttribute,
+    isSafeEditAttributeValue,
+    isSafeStyleValue,
     isSameElementNode,
+    isSensitivePickInput,
     pickDisplayLabel,
     rectToOverlayPercent,
+    removeStagedEdit,
+    upsertStagedEdit,
     type PickerCaptureMode,
   } from "../browser/elementPicker";
   import { copyImageBlob, createCopyFlash } from "../desktop/clipboard";
@@ -72,6 +84,8 @@
     busy = false,
     snapshotVersion = 0,
     onInspectPoint,
+    onApplyEdits,
+    onResetEdits,
     onConfirmSend,
     onRefreshSnapshot,
     onCancel,
@@ -93,11 +107,14 @@
         shadowHost?: string;
       },
     ) => Promise<BrowserElementPick>;
+    onApplyEdits?: (edits: BrowserDomEdit[]) => Promise<BrowserEditBatchResult | undefined | void>;
+    onResetEdits?: () => Promise<BrowserSnapshotPreview | undefined | void>;
     onConfirmSend?: (payload: {
       picks: BrowserElementPick[];
       captureMode: PickerCaptureMode;
       note: string;
       includeStyles: boolean;
+      stagedEdits: BrowserDomEdit[];
     }) => Promise<void> | void;
     onRefreshSnapshot?: () => Promise<void> | void;
     onCancel: () => void;
@@ -137,6 +154,16 @@
   let lastViewport = $state<{ width: number; height: number } | null>(null);
 
   let picks = $state.raw<BrowserElementPick[]>([]);
+  let stagedEdits = $state.raw<BrowserDomEdit[]>([]);
+  let applyingEdits = $state(false);
+  let editFeedback = $state<string | null>(null);
+  let draftText = $state("");
+  let draftClasses = $state("");
+  let draftAttrValues = $state<Record<string, string>>({});
+  let newAttrName = $state<string>("aria-label");
+  let newAttrValue = $state("");
+  let draftStyles = $state<Record<string, string>>({});
+  let draftBox = $state<Record<string, string>>({});
   let refreshing = $state(false);
   let sending = $state(false);
   let inspectError = $state<string | null>(null);
@@ -170,9 +197,14 @@
     return picks.findIndex((p) => isSameElementNode(p, lockedPick));
   });
 
+  const isSensitiveLocked = $derived(isSensitivePickInput(lockedPick));
+  const canEdit = $derived(Boolean(onApplyEdits) && Boolean(lockedPick) && !isSensitiveLocked);
+
   const statusText = $derived.by(() => {
     if (sending || busy) return "Sending…";
+    if (applyingEdits) return "Applying…";
     if (refreshing) return "Refreshing…";
+    if (stagedEdits.length > 0) return `${stagedEdits.length} staged`;
     if (picks.length > 0) return `${picks.length} selected`;
     if (lockedPick) return "Locked";
     return "Inspecting";
@@ -821,6 +853,264 @@
     picks = picks.filter((_, i) => i !== index);
   }
 
+  const EDITABLE_STYLE_FIELDS: readonly { cssProp: string; label: string; styleKey: keyof NonNullable<BrowserElementPick["styles"]> }[] = [
+    { cssProp: "font-size", label: "Size", styleKey: "font_size" },
+    { cssProp: "font-weight", label: "Weight", styleKey: "font_weight" },
+    { cssProp: "line-height", label: "Line height", styleKey: "line_height" },
+    { cssProp: "font-family", label: "Font", styleKey: "font_family" },
+    { cssProp: "display", label: "Display", styleKey: "display" },
+    { cssProp: "gap", label: "Gap", styleKey: "gap" },
+    { cssProp: "border-radius", label: "Radius", styleKey: "border_radius" },
+    { cssProp: "border", label: "Border", styleKey: "border" },
+    { cssProp: "opacity", label: "Opacity", styleKey: "opacity" },
+    { cssProp: "z-index", label: "Z-index", styleKey: "z_index" },
+    { cssProp: "overflow", label: "Overflow", styleKey: "overflow" },
+  ];
+
+  function syncDraftsFromPick(pick: BrowserElementPick | null) {
+    if (!pick) {
+      draftText = "";
+      draftClasses = "";
+      draftAttrValues = {};
+      draftStyles = {};
+      draftBox = {};
+      return;
+    }
+    draftText = pick.text ?? "";
+    draftClasses = (pick.classes ?? []).join(" ");
+    const attrs: Record<string, string> = {};
+    for (const attr of pick.attributes ?? []) {
+      if (isAllowedEditAttribute(attr.name)) {
+        attrs[attr.name.toLowerCase()] = attr.value;
+      }
+    }
+    draftAttrValues = attrs;
+    const s = pick.styles;
+    draftStyles = {
+      color: s?.color ?? "",
+      "background-color": s?.background_color ?? "",
+      "font-size": s?.font_size ?? "",
+      "font-weight": s?.font_weight ?? "",
+      "line-height": s?.line_height ?? "",
+      "font-family": s?.font_family ?? "",
+      display: s?.display ?? "",
+      gap: s?.gap ?? "",
+      "border-radius": s?.border_radius ?? "",
+      border: s?.border ?? "",
+      opacity: s?.opacity ?? "",
+      "z-index": s?.z_index ?? "",
+      overflow: s?.overflow ?? "",
+    };
+    const bm = pick.box_model;
+    draftBox = {
+      "margin-top": fmtSide(bm?.margin.top ?? 0),
+      "margin-right": fmtSide(bm?.margin.right ?? 0),
+      "margin-bottom": fmtSide(bm?.margin.bottom ?? 0),
+      "margin-left": fmtSide(bm?.margin.left ?? 0),
+      "padding-top": fmtSide(bm?.padding.top ?? 0),
+      "padding-right": fmtSide(bm?.padding.right ?? 0),
+      "padding-bottom": fmtSide(bm?.padding.bottom ?? 0),
+      "padding-left": fmtSide(bm?.padding.left ?? 0),
+    };
+  }
+
+  $effect(() => {
+    syncDraftsFromPick(lockedPick);
+  });
+
+  async function applyEditList(nextEdits: BrowserDomEdit[]) {
+    if (!onApplyEdits || applyingEdits || sending || busy) return;
+    const versionBefore = snapshotVersion;
+    applyingEdits = true;
+    editFeedback = null;
+    try {
+      const outcome = await onApplyEdits(nextEdits);
+      if (disposed) return;
+      if (outcome && outcome.rejected.length > 0) {
+        const rejectedIds = new Set(outcome.rejected.map((r) => r.id));
+        stagedEdits = nextEdits.filter((e) => !rejectedIds.has(e.id));
+        editFeedback = outcome.rejected.map((r) => r.reason).join("; ");
+      } else {
+        stagedEdits = nextEdits;
+      }
+      if (lockedPick && snapshotVersion === versionBefore) {
+        await resyncLockedPick();
+      }
+    } catch {
+      if (!disposed) {
+        editFeedback = "Couldn't apply the staged edit.";
+      }
+    } finally {
+      if (!disposed) applyingEdits = false;
+    }
+  }
+
+  async function stageAndApply(incoming: Omit<BrowserDomEdit, "id">) {
+    if (!lockedPick || !onApplyEdits) return;
+    if (isSensitivePickInput(lockedPick)) {
+      editFeedback = "Editing password or sensitive inputs is not allowed.";
+      return;
+    }
+    if (incoming.kind === "style" && !isSafeStyleValue(incoming.value)) {
+      editFeedback = "CSS value contains disallowed tokens or URL schemes.";
+      return;
+    }
+    if (incoming.kind === "attribute") {
+      const attrName = (incoming.property ?? "").trim().toLowerCase();
+      if (!isAllowedEditAttribute(attrName)) {
+        editFeedback = `Attribute "${attrName || "(empty)"}" is not allowlisted for editing.`;
+        return;
+      }
+      if (!isSafeEditAttributeValue(incoming.value)) {
+        editFeedback = "javascript:/vbscript:/HTML data URLs are not allowed.";
+        return;
+      }
+    }
+    const nextEdits = upsertStagedEdit(stagedEdits, incoming);
+    if (
+      nextEdits.length === stagedEdits.length &&
+      nextEdits.every((e, i) => e === stagedEdits[i])
+    ) {
+      return;
+    }
+    if (nextEdits.length === 0 && onResetEdits) {
+      await resetAllEdits();
+      return;
+    }
+    await applyEditList(nextEdits);
+  }
+
+  function editBase(pick: BrowserElementPick) {
+    return {
+      selector: pick.selector,
+      frame_url: pick.frame_url || null,
+      shadow_host: pick.shadow_host || null,
+    };
+  }
+
+  function commitTextEdit() {
+    if (!lockedPick) return;
+    void stageAndApply({
+      ...editBase(lockedPick),
+      kind: "text",
+      property: null,
+      value: draftText,
+      original_value: lockedPick.text ?? "",
+    });
+  }
+
+  function commitClassesEdit(nextValue = draftClasses) {
+    if (!lockedPick) return;
+    const normalized = nextValue.trim().replace(/\s+/g, " ");
+    draftClasses = normalized;
+    void stageAndApply({
+      ...editBase(lockedPick),
+      kind: "classes",
+      property: null,
+      value: normalized,
+      original_value: (lockedPick.classes ?? []).join(" "),
+    });
+  }
+
+  function removeClassToken(token: string) {
+    const remaining = draftClasses
+      .split(/\s+/)
+      .filter((c) => c && c !== token)
+      .join(" ");
+    commitClassesEdit(remaining);
+  }
+
+  function commitStyleEdit(cssProp: string, value: string, originalValue: string) {
+    if (!lockedPick) return;
+    void stageAndApply({
+      ...editBase(lockedPick),
+      kind: "style",
+      property: cssProp,
+      value: value.trim(),
+      original_value: originalValue,
+    });
+  }
+
+  function normalizeBoxCssValue(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return "";
+    if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) return `${trimmed}px`;
+    return trimmed;
+  }
+
+  function commitBoxEdit(cssProp: string, raw: string, originalPx: number) {
+    if (!lockedPick) return;
+    const normalized = normalizeBoxCssValue(raw);
+    const origStr = `${fmtSide(originalPx)}px`;
+    void stageAndApply({
+      ...editBase(lockedPick),
+      kind: "style",
+      property: cssProp,
+      value: normalized,
+      original_value: origStr,
+    });
+  }
+
+  function commitAttributeEdit(attrName: string, value: string, originalValue: string) {
+    if (!lockedPick) return;
+    void stageAndApply({
+      ...editBase(lockedPick),
+      kind: "attribute",
+      property: attrName.toLowerCase(),
+      value: value.trim(),
+      original_value: originalValue,
+    });
+  }
+
+  function commitNewAttribute() {
+    if (!lockedPick || !newAttrName.trim()) return;
+    const attrName = newAttrName.trim().toLowerCase();
+    const existing = lockedPick.attributes?.find((a) => a.name.toLowerCase() === attrName)?.value ?? "";
+    const val = newAttrValue.trim();
+    if (!val && !existing) return;
+    newAttrValue = "";
+    commitAttributeEdit(attrName, val, existing);
+  }
+
+  async function undoStagedEdit(id: string) {
+    if (applyingEdits || sending || busy) return;
+    const nextEdits = removeStagedEdit(stagedEdits, id);
+    if (nextEdits.length === 0 && onResetEdits) {
+      await resetAllEdits();
+      return;
+    }
+    await applyEditList(nextEdits);
+  }
+
+  async function resetAllEdits() {
+    if (!onResetEdits || applyingEdits || sending || busy) return;
+    const versionBefore = snapshotVersion;
+    applyingEdits = true;
+    editFeedback = null;
+    try {
+      await onResetEdits();
+      if (disposed) return;
+      stagedEdits = [];
+      if (lockedPick && snapshotVersion === versionBefore) {
+        await resyncLockedPick();
+      }
+    } catch {
+      if (!disposed) {
+        editFeedback = "Couldn't reset staged edits.";
+      }
+    } finally {
+      if (!disposed) applyingEdits = false;
+    }
+  }
+
+  function onEditKeydown(event: KeyboardEvent, commit: () => void) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      commit();
+    }
+  }
+
   async function sendPicks(targets: BrowserElementPick[]) {
     if (!onConfirmSend || targets.length === 0 || sending || busy) return;
     sending = true;
@@ -831,6 +1121,7 @@
         captureMode,
         note,
         includeStyles,
+        stagedEdits,
       });
     } finally {
       if (!disposed) sending = false;
@@ -845,11 +1136,14 @@
     if (!lockedPick || disposed) return;
     const target = lockedPick;
     const pt = lockedPoint ?? surfacePointForNode(toElementNode(target));
-    const picked = await inspectForLock(pt, lockedStackIndex, lockedAncestorDepth, {
+    let picked = await inspectForLock(pt, lockedStackIndex, lockedAncestorDepth, {
       selector: target.selector,
       frameUrl: target.frame_url || undefined,
       shadowHost: target.shadow_host || undefined,
     });
+    if (!picked && !disposed) {
+      picked = await inspectForLock(pt, lockedStackIndex, lockedAncestorDepth);
+    }
     if (picked && !disposed) {
       lockedPick = picked;
       lockedPoint = surfacePointForNode(toElementNode(picked));
@@ -975,6 +1269,7 @@
     }
 
     if (event.key === "Enter") {
+      if (target?.hasAttribute("data-browser-edit-input")) return;
       if (!inInput && target?.tagName === "BUTTON") return;
       if ((lockedPick || picks.length > 0) && onConfirmSend) {
         event.preventDefault();
@@ -1470,7 +1765,7 @@
   <!-- Click-to-Lock Inspector HUD -->
   {#if lockedPick}
     <div
-      class="absolute {hudDock === 'top' ? (searchOpen ? 'top-24' : 'top-12') : 'bottom-2.5'} left-1/2 -translate-x-1/2 w-[min(760px,calc(100%-20px))] max-h-[60%] flex flex-col gap-2 gp-card p-2.5 shadow-float cursor-default overflow-hidden"
+      class="absolute {hudDock === 'top' ? (searchOpen ? 'top-24' : 'top-12') : 'bottom-2.5'} left-1/2 -translate-x-1/2 w-[min(760px,calc(100%-20px))] max-h-[78%] flex flex-col gap-2 gp-card p-2.5 shadow-float cursor-default overflow-hidden"
       data-testid="browser-pick-hud"
       data-dock={hudDock}
       onpointerenter={() => {
@@ -1769,7 +2064,7 @@
       </div>
 
       <!-- Tab content drawer -->
-      <div class="min-h-0 max-h-36 overflow-y-auto rounded-lg border border-border/35 bg-background/80 p-2 text-meta">
+      <div class="flex-1 min-h-24 max-h-52 overflow-y-auto rounded-lg border border-border/35 bg-background/80 p-2 text-meta">
         {#if activeTab === "info"}
           <div class="space-y-1.5" data-testid="browser-pick-panel-info">
             <div class="flex items-start gap-2">
@@ -1792,7 +2087,130 @@
                 </span>
               </div>
             {/if}
-            {#if lockedPick.text}
+            {#if isSensitiveLocked}
+              <div class="text-micro text-warn" data-testid="browser-edit-sensitive-notice">
+                Editing is disabled for password or sensitive input fields.
+              </div>
+            {:else if canEdit}
+              <div class="flex items-center gap-2">
+                <label class="w-24 shrink-0 text-textMuted" for="browser-edit-text">Text</label>
+                <input
+                  id="browser-edit-text"
+                  type="text"
+                  bind:value={draftText}
+                  data-browser-edit-input
+                  data-testid="browser-edit-text"
+                  placeholder="Edit element text…"
+                  class="gp-field flex-1 min-w-0 font-mono text-micro!"
+                  data-size="sm"
+                  disabled={applyingEdits}
+                  onchange={commitTextEdit}
+                  onkeydown={(e) => onEditKeydown(e, commitTextEdit)}
+                />
+              </div>
+              <div class="flex items-start gap-2">
+                <label class="w-24 shrink-0 text-textMuted pt-1" for="browser-edit-classes">Classes</label>
+                <div class="flex-1 min-w-0 space-y-1">
+                  {#if draftClasses.trim()}
+                    <div class="flex flex-wrap gap-1">
+                      {#each draftClasses.trim().split(/\s+/) as cls, idx (`${cls}:${idx}`)}
+                        <span class="gp-chip font-mono" data-size="inline" data-kind="removable" data-tone="neutral">
+                          <span>.{cls}</span>
+                          <button
+                            type="button"
+                            class="gp-icon-btn"
+                            data-size="sm"
+                            aria-label="Remove class {cls}"
+                            disabled={applyingEdits}
+                            onclick={() => removeClassToken(cls)}
+                          >
+                            ×
+                          </button>
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                  <input
+                    id="browser-edit-classes"
+                    type="text"
+                    bind:value={draftClasses}
+                    data-browser-edit-input
+                    data-testid="browser-edit-classes"
+                    placeholder="Space-separated CSS classes…"
+                    class="gp-field w-full font-mono text-micro!"
+                    data-size="sm"
+                    disabled={applyingEdits}
+                    onchange={() => commitClassesEdit()}
+                    onkeydown={(e) => onEditKeydown(e, () => commitClassesEdit())}
+                  />
+                </div>
+              </div>
+              <div class="flex items-start gap-2">
+                <span class="w-24 shrink-0 text-textMuted pt-1">Attributes</span>
+                <div class="flex-1 min-w-0 space-y-1">
+                  {#each (lockedPick.attributes ?? []).filter((a) => isAllowedEditAttribute(a.name)) as attr, i (`${attr.name}:${i}`)}
+                    {@const attrKey = attr.name.toLowerCase()}
+                    <div class="flex items-center gap-1.5">
+                      <span class="font-mono text-micro text-textMuted w-24 shrink-0 truncate" title={attr.name}>{attr.name}</span>
+                      <input
+                        type="text"
+                        value={draftAttrValues[attrKey] ?? attr.value}
+                        data-browser-edit-input
+                        data-testid="browser-edit-attr-{attrKey}"
+                        aria-label="Edit attribute {attr.name}"
+                        class="gp-field flex-1 min-w-0 font-mono text-micro!"
+                        data-size="sm"
+                        disabled={applyingEdits}
+                        oninput={(e) => {
+                          draftAttrValues = { ...draftAttrValues, [attrKey]: (e.currentTarget as HTMLInputElement).value };
+                        }}
+                        onchange={(e) => commitAttributeEdit(attrKey, (e.currentTarget as HTMLInputElement).value, attr.value)}
+                        onkeydown={(e) =>
+                          onEditKeydown(e, () =>
+                            commitAttributeEdit(attrKey, (e.currentTarget as HTMLInputElement).value, attr.value),
+                          )}
+                      />
+                    </div>
+                  {/each}
+                  <div class="flex items-center gap-1.5">
+                    <select
+                      bind:value={newAttrName}
+                      aria-label="Allowlisted attribute to add"
+                      data-testid="browser-edit-attr-add-name"
+                      class="gp-select w-24 shrink-0 font-mono text-micro!"
+                      data-size="sm"
+                      disabled={applyingEdits}
+                    >
+                      {#each ALLOWED_EDIT_ATTRIBUTES as attrName (attrName)}
+                        <option value={attrName}>{attrName}</option>
+                      {/each}
+                    </select>
+                    <input
+                      type="text"
+                      bind:value={newAttrValue}
+                      data-browser-edit-input
+                      data-testid="browser-edit-attr-add-value"
+                      aria-label="New attribute value"
+                      placeholder="Set attribute value…"
+                      class="gp-field flex-1 min-w-0 font-mono text-micro!"
+                      data-size="sm"
+                      disabled={applyingEdits}
+                      onkeydown={(e) => onEditKeydown(e, commitNewAttribute)}
+                    />
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0"
+                      data-size="sm"
+                      data-testid="browser-edit-attr-add-btn"
+                      disabled={applyingEdits || !newAttrValue.trim()}
+                      onclick={commitNewAttribute}
+                    >
+                      Set
+                    </button>
+                  </div>
+                </div>
+              </div>
+            {:else if lockedPick.text}
               <div class="flex items-start gap-2">
                 <span class="w-24 shrink-0 text-textMuted">Text</span>
                 <span class="text-textPrimary break-words select-text">{lockedPick.text}</span>
@@ -1816,7 +2234,7 @@
                 <span class="font-mono text-warn break-all select-text">{lockedPick.shadow_host || "open shadow root"}</span>
               </div>
             {/if}
-            {#if (lockedPick.attributes?.length ?? 0) > 0}
+            {#if !canEdit && (lockedPick.attributes?.length ?? 0) > 0}
               <div class="flex items-start gap-2">
                 <span class="w-24 shrink-0 text-textMuted">Attributes</span>
                 <div class="flex flex-wrap gap-1 min-w-0">
@@ -1832,37 +2250,130 @@
         {:else if activeTab === "styles"}
           <div class="space-y-1.5" data-testid="browser-pick-panel-styles">
             {#if lockedPick.styles}
-              <div class="flex flex-wrap items-center gap-3 pb-1">
-                {#if lockedPick.styles.color}
-                  <span class="inline-flex items-center gap-1.5 font-mono text-micro text-textPrimary">
+              {#if canEdit}
+                <div class="grid grid-cols-2 gap-x-3 gap-y-1.5 pb-1">
+                  <div class="flex items-center gap-1.5 min-w-0">
                     <span
-                      class="inline-block h-3 w-3 rounded-sm border border-edge"
-                      style="background-color:{lockedPick.styles.color}"
+                      class="inline-block h-3.5 w-3.5 shrink-0 rounded-sm border border-edge"
+                      style="background-color:{draftStyles.color || lockedPick.styles.color}"
                     ></span>
-                    <span>Color: {lockedPick.styles.color}</span>
-                  </span>
-                {/if}
-                {#if lockedPick.styles.background_color}
-                  <span class="inline-flex items-center gap-1.5 font-mono text-micro text-textPrimary">
+                    <label class="text-micro text-textMuted shrink-0" for="browser-edit-style-color">Color</label>
+                    <input
+                      id="browser-edit-style-color"
+                      type="text"
+                      value={draftStyles.color ?? ""}
+                      data-browser-edit-input
+                      data-testid="browser-edit-style-color"
+                      class="gp-field flex-1 min-w-0 font-mono text-micro!"
+                      data-size="sm"
+                      disabled={applyingEdits}
+                      oninput={(e) => {
+                        draftStyles = { ...draftStyles, color: (e.currentTarget as HTMLInputElement).value };
+                      }}
+                      onchange={(e) =>
+                        commitStyleEdit("color", (e.currentTarget as HTMLInputElement).value, lockedPick?.styles?.color ?? "")}
+                      onkeydown={(e) =>
+                        onEditKeydown(e, () =>
+                          commitStyleEdit("color", (e.currentTarget as HTMLInputElement).value, lockedPick?.styles?.color ?? ""),
+                        )}
+                    />
+                  </div>
+                  <div class="flex items-center gap-1.5 min-w-0">
                     <span
-                      class="inline-block h-3 w-3 rounded-sm border border-edge"
-                      style="background-color:{lockedPick.styles.background_color}"
+                      class="inline-block h-3.5 w-3.5 shrink-0 rounded-sm border border-edge"
+                      style="background-color:{draftStyles['background-color'] || lockedPick.styles.background_color}"
                     ></span>
-                    <span>Background: {lockedPick.styles.background_color}</span>
-                  </span>
-                {/if}
-              </div>
-              {#if styleRows.length > 0}
-                <div class="grid grid-cols-2 gap-x-4 gap-y-1">
-                  {#each styleRows as row (row.label)}
-                    <div class="flex items-center justify-between gap-2 min-w-0">
-                      <span class="text-textMuted shrink-0">{row.label}</span>
-                      <span class="font-mono text-micro text-textPrimary truncate">{row.value}</span>
+                    <label class="text-micro text-textMuted shrink-0" for="browser-edit-style-bg">Bg</label>
+                    <input
+                      id="browser-edit-style-bg"
+                      type="text"
+                      value={draftStyles["background-color"] ?? ""}
+                      data-browser-edit-input
+                      data-testid="browser-edit-style-background-color"
+                      class="gp-field flex-1 min-w-0 font-mono text-micro!"
+                      data-size="sm"
+                      disabled={applyingEdits}
+                      oninput={(e) => {
+                        draftStyles = { ...draftStyles, "background-color": (e.currentTarget as HTMLInputElement).value };
+                      }}
+                      onchange={(e) =>
+                        commitStyleEdit(
+                          "background-color",
+                          (e.currentTarget as HTMLInputElement).value,
+                          lockedPick?.styles?.background_color ?? "",
+                        )}
+                      onkeydown={(e) =>
+                        onEditKeydown(e, () =>
+                          commitStyleEdit(
+                            "background-color",
+                            (e.currentTarget as HTMLInputElement).value,
+                            lockedPick?.styles?.background_color ?? "",
+                          ),
+                        )}
+                    />
+                  </div>
+                </div>
+                <div class="grid grid-cols-2 gap-x-3 gap-y-1">
+                  {#each EDITABLE_STYLE_FIELDS as field (field.cssProp)}
+                    {@const origVal = lockedPick.styles[field.styleKey] ?? ""}
+                    <div class="flex items-center gap-1.5 min-w-0">
+                      <label class="text-micro text-textMuted w-16 shrink-0 truncate" for="browser-edit-style-{field.cssProp}">
+                        {field.label}
+                      </label>
+                      <input
+                        id="browser-edit-style-{field.cssProp}"
+                        type="text"
+                        value={draftStyles[field.cssProp] ?? origVal}
+                        data-browser-edit-input
+                        data-testid="browser-edit-style-{field.cssProp}"
+                        class="gp-field flex-1 min-w-0 font-mono text-micro!"
+                        data-size="sm"
+                        disabled={applyingEdits}
+                        oninput={(e) => {
+                          draftStyles = { ...draftStyles, [field.cssProp]: (e.currentTarget as HTMLInputElement).value };
+                        }}
+                        onchange={(e) => commitStyleEdit(field.cssProp, (e.currentTarget as HTMLInputElement).value, origVal)}
+                        onkeydown={(e) =>
+                          onEditKeydown(e, () =>
+                            commitStyleEdit(field.cssProp, (e.currentTarget as HTMLInputElement).value, origVal),
+                          )}
+                      />
                     </div>
                   {/each}
                 </div>
               {:else}
-                <div class="text-textMuted">No non-default computed styles reported.</div>
+                <div class="flex flex-wrap items-center gap-3 pb-1">
+                  {#if lockedPick.styles.color}
+                    <span class="inline-flex items-center gap-1.5 font-mono text-micro text-textPrimary">
+                      <span
+                        class="inline-block h-3 w-3 rounded-sm border border-edge"
+                        style="background-color:{lockedPick.styles.color}"
+                      ></span>
+                      <span>Color: {lockedPick.styles.color}</span>
+                    </span>
+                  {/if}
+                  {#if lockedPick.styles.background_color}
+                    <span class="inline-flex items-center gap-1.5 font-mono text-micro text-textPrimary">
+                      <span
+                        class="inline-block h-3 w-3 rounded-sm border border-edge"
+                        style="background-color:{lockedPick.styles.background_color}"
+                      ></span>
+                      <span>Background: {lockedPick.styles.background_color}</span>
+                    </span>
+                  {/if}
+                </div>
+                {#if styleRows.length > 0}
+                  <div class="grid grid-cols-2 gap-x-4 gap-y-1">
+                    {#each styleRows as row (row.label)}
+                      <div class="flex items-center justify-between gap-2 min-w-0">
+                        <span class="text-textMuted shrink-0">{row.label}</span>
+                        <span class="font-mono text-micro text-textPrimary truncate">{row.value}</span>
+                      </div>
+                    {/each}
+                  </div>
+                {:else}
+                  <div class="text-textMuted">No non-default computed styles reported.</div>
+                {/if}
               {/if}
             {:else}
               <div class="text-textMuted">Computed styles unavailable for this selection.</div>
@@ -1873,11 +2384,41 @@
             <div class="w-full max-w-sm rounded border border-warn/65 bg-warn/15 p-1.5 text-center font-mono text-micro">
               <div class="flex items-center justify-between text-warn px-1">
                 <span>margin</span>
-                <span class="tabular-nums">{fmtSide(boxModelSides.margin.top)}</span>
+                {#if canEdit}
+                  <input
+                    type="text"
+                    aria-label="Margin top"
+                    data-browser-edit-input
+                    data-testid="browser-edit-box-margin-top"
+                    value={draftBox["margin-top"] ?? fmtSide(boxModelSides.margin.top)}
+                    class="w-12 rounded border border-warn/35 bg-background/80 px-1 text-center font-mono text-micro text-textPrimary tabular-nums"
+                    disabled={applyingEdits}
+                    oninput={(e) => { draftBox = { ...draftBox, "margin-top": (e.currentTarget as HTMLInputElement).value }; }}
+                    onchange={(e) => commitBoxEdit("margin-top", (e.currentTarget as HTMLInputElement).value, boxModelSides.margin.top)}
+                    onkeydown={(e) => onEditKeydown(e, () => commitBoxEdit("margin-top", (e.currentTarget as HTMLInputElement).value, boxModelSides.margin.top))}
+                  />
+                {:else}
+                  <span class="tabular-nums">{fmtSide(boxModelSides.margin.top)}</span>
+                {/if}
                 <span></span>
               </div>
               <div class="flex items-center gap-1.5 mt-1">
-                <span class="w-7 text-warn tabular-nums shrink-0">{fmtSide(boxModelSides.margin.left)}</span>
+                {#if canEdit}
+                  <input
+                    type="text"
+                    aria-label="Margin left"
+                    data-browser-edit-input
+                    data-testid="browser-edit-box-margin-left"
+                    value={draftBox["margin-left"] ?? fmtSide(boxModelSides.margin.left)}
+                    class="w-10 shrink-0 rounded border border-warn/35 bg-background/80 px-0.5 text-center font-mono text-micro text-textPrimary tabular-nums"
+                    disabled={applyingEdits}
+                    oninput={(e) => { draftBox = { ...draftBox, "margin-left": (e.currentTarget as HTMLInputElement).value }; }}
+                    onchange={(e) => commitBoxEdit("margin-left", (e.currentTarget as HTMLInputElement).value, boxModelSides.margin.left)}
+                    onkeydown={(e) => onEditKeydown(e, () => commitBoxEdit("margin-left", (e.currentTarget as HTMLInputElement).value, boxModelSides.margin.left))}
+                  />
+                {:else}
+                  <span class="w-7 text-warn tabular-nums shrink-0">{fmtSide(boxModelSides.margin.left)}</span>
+                {/if}
                 <div class="flex-1 rounded border border-border/65 bg-surface p-1.5">
                   <div class="flex items-center justify-between text-textMuted px-1">
                     <span>border</span>
@@ -1889,34 +2430,205 @@
                     <div class="flex-1 rounded border border-ok/65 bg-ok/15 p-1.5">
                       <div class="flex items-center justify-between text-ok px-1">
                         <span>padding</span>
-                        <span class="tabular-nums">{fmtSide(boxModelSides.padding.top)}</span>
+                        {#if canEdit}
+                          <input
+                            type="text"
+                            aria-label="Padding top"
+                            data-browser-edit-input
+                            data-testid="browser-edit-box-padding-top"
+                            value={draftBox["padding-top"] ?? fmtSide(boxModelSides.padding.top)}
+                            class="w-12 rounded border border-ok/35 bg-background/80 px-1 text-center font-mono text-micro text-textPrimary tabular-nums"
+                            disabled={applyingEdits}
+                            oninput={(e) => { draftBox = { ...draftBox, "padding-top": (e.currentTarget as HTMLInputElement).value }; }}
+                            onchange={(e) => commitBoxEdit("padding-top", (e.currentTarget as HTMLInputElement).value, boxModelSides.padding.top)}
+                            onkeydown={(e) => onEditKeydown(e, () => commitBoxEdit("padding-top", (e.currentTarget as HTMLInputElement).value, boxModelSides.padding.top))}
+                          />
+                        {:else}
+                          <span class="tabular-nums">{fmtSide(boxModelSides.padding.top)}</span>
+                        {/if}
                         <span></span>
                       </div>
                       <div class="flex items-center gap-1.5 mt-1">
-                        <span class="w-6 text-ok tabular-nums shrink-0">{fmtSide(boxModelSides.padding.left)}</span>
+                        {#if canEdit}
+                          <input
+                            type="text"
+                            aria-label="Padding left"
+                            data-browser-edit-input
+                            data-testid="browser-edit-box-padding-left"
+                            value={draftBox["padding-left"] ?? fmtSide(boxModelSides.padding.left)}
+                            class="w-10 shrink-0 rounded border border-ok/35 bg-background/80 px-0.5 text-center font-mono text-micro text-textPrimary tabular-nums"
+                            disabled={applyingEdits}
+                            oninput={(e) => { draftBox = { ...draftBox, "padding-left": (e.currentTarget as HTMLInputElement).value }; }}
+                            onchange={(e) => commitBoxEdit("padding-left", (e.currentTarget as HTMLInputElement).value, boxModelSides.padding.left)}
+                            onkeydown={(e) => onEditKeydown(e, () => commitBoxEdit("padding-left", (e.currentTarget as HTMLInputElement).value, boxModelSides.padding.left))}
+                          />
+                        {:else}
+                          <span class="w-6 text-ok tabular-nums shrink-0">{fmtSide(boxModelSides.padding.left)}</span>
+                        {/if}
                         <div class="flex-1 rounded border border-accent bg-accent/15 px-2 py-1 text-accent font-medium tabular-nums">
                           {contentBoxSize.width} × {contentBoxSize.height}
                         </div>
-                        <span class="w-6 text-ok tabular-nums shrink-0">{fmtSide(boxModelSides.padding.right)}</span>
+                        {#if canEdit}
+                          <input
+                            type="text"
+                            aria-label="Padding right"
+                            data-browser-edit-input
+                            data-testid="browser-edit-box-padding-right"
+                            value={draftBox["padding-right"] ?? fmtSide(boxModelSides.padding.right)}
+                            class="w-10 shrink-0 rounded border border-ok/35 bg-background/80 px-0.5 text-center font-mono text-micro text-textPrimary tabular-nums"
+                            disabled={applyingEdits}
+                            oninput={(e) => { draftBox = { ...draftBox, "padding-right": (e.currentTarget as HTMLInputElement).value }; }}
+                            onchange={(e) => commitBoxEdit("padding-right", (e.currentTarget as HTMLInputElement).value, boxModelSides.padding.right)}
+                            onkeydown={(e) => onEditKeydown(e, () => commitBoxEdit("padding-right", (e.currentTarget as HTMLInputElement).value, boxModelSides.padding.right))}
+                          />
+                        {:else}
+                          <span class="w-6 text-ok tabular-nums shrink-0">{fmtSide(boxModelSides.padding.right)}</span>
+                        {/if}
                       </div>
-                      <div class="text-ok tabular-nums mt-0.5">{fmtSide(boxModelSides.padding.bottom)}</div>
+                      <div class="text-ok tabular-nums mt-0.5">
+                        {#if canEdit}
+                          <input
+                            type="text"
+                            aria-label="Padding bottom"
+                            data-browser-edit-input
+                            data-testid="browser-edit-box-padding-bottom"
+                            value={draftBox["padding-bottom"] ?? fmtSide(boxModelSides.padding.bottom)}
+                            class="w-12 rounded border border-ok/35 bg-background/80 px-1 text-center font-mono text-micro text-textPrimary tabular-nums"
+                            disabled={applyingEdits}
+                            oninput={(e) => { draftBox = { ...draftBox, "padding-bottom": (e.currentTarget as HTMLInputElement).value }; }}
+                            onchange={(e) => commitBoxEdit("padding-bottom", (e.currentTarget as HTMLInputElement).value, boxModelSides.padding.bottom)}
+                            onkeydown={(e) => onEditKeydown(e, () => commitBoxEdit("padding-bottom", (e.currentTarget as HTMLInputElement).value, boxModelSides.padding.bottom))}
+                          />
+                        {:else}
+                          {fmtSide(boxModelSides.padding.bottom)}
+                        {/if}
+                      </div>
                     </div>
                     <span class="w-6 text-textMuted tabular-nums shrink-0">{fmtSide(boxModelSides.border.right)}</span>
                   </div>
                   <div class="text-textMuted tabular-nums mt-0.5">{fmtSide(boxModelSides.border.bottom)}</div>
                 </div>
-                <span class="w-7 text-warn tabular-nums shrink-0">{fmtSide(boxModelSides.margin.right)}</span>
+                {#if canEdit}
+                  <input
+                    type="text"
+                    aria-label="Margin right"
+                    data-browser-edit-input
+                    data-testid="browser-edit-box-margin-right"
+                    value={draftBox["margin-right"] ?? fmtSide(boxModelSides.margin.right)}
+                    class="w-10 shrink-0 rounded border border-warn/35 bg-background/80 px-0.5 text-center font-mono text-micro text-textPrimary tabular-nums"
+                    disabled={applyingEdits}
+                    oninput={(e) => { draftBox = { ...draftBox, "margin-right": (e.currentTarget as HTMLInputElement).value }; }}
+                    onchange={(e) => commitBoxEdit("margin-right", (e.currentTarget as HTMLInputElement).value, boxModelSides.margin.right)}
+                    onkeydown={(e) => onEditKeydown(e, () => commitBoxEdit("margin-right", (e.currentTarget as HTMLInputElement).value, boxModelSides.margin.right))}
+                  />
+                {:else}
+                  <span class="w-7 text-warn tabular-nums shrink-0">{fmtSide(boxModelSides.margin.right)}</span>
+                {/if}
               </div>
-              <div class="text-warn tabular-nums mt-0.5">{fmtSide(boxModelSides.margin.bottom)}</div>
+              <div class="text-warn tabular-nums mt-0.5">
+                {#if canEdit}
+                  <input
+                    type="text"
+                    aria-label="Margin bottom"
+                    data-browser-edit-input
+                    data-testid="browser-edit-box-margin-bottom"
+                    value={draftBox["margin-bottom"] ?? fmtSide(boxModelSides.margin.bottom)}
+                    class="w-12 rounded border border-warn/35 bg-background/80 px-1 text-center font-mono text-micro text-textPrimary tabular-nums"
+                    disabled={applyingEdits}
+                    oninput={(e) => { draftBox = { ...draftBox, "margin-bottom": (e.currentTarget as HTMLInputElement).value }; }}
+                    onchange={(e) => commitBoxEdit("margin-bottom", (e.currentTarget as HTMLInputElement).value, boxModelSides.margin.bottom)}
+                    onkeydown={(e) => onEditKeydown(e, () => commitBoxEdit("margin-bottom", (e.currentTarget as HTMLInputElement).value, boxModelSides.margin.bottom))}
+                  />
+                {:else}
+                  {fmtSide(boxModelSides.margin.bottom)}
+                {/if}
+              </div>
             </div>
           </div>
         {:else if activeTab === "html"}
-          <pre
-            class="font-mono text-micro text-textPrimary whitespace-pre-wrap break-all select-text"
-            data-testid="browser-pick-panel-html"
-          >{lockedPick.html_snippet || `<${lockedPick.tag}>`}</pre>
+          <div class="space-y-2" data-testid="browser-pick-panel-html">
+            <pre class="font-mono text-micro text-textPrimary whitespace-pre-wrap break-all select-text">{lockedPick.html_snippet || `<${lockedPick.tag}>`}</pre>
+            {#if canEdit}
+              <div class="grid grid-cols-2 gap-1.5 pt-1.5">
+                <input
+                  type="text"
+                  bind:value={draftText}
+                  data-browser-edit-input
+                  data-testid="browser-edit-html-text"
+                  aria-label="Quick edit text content"
+                  placeholder="Edit inner text…"
+                  class="gp-field font-mono text-micro!"
+                  data-size="sm"
+                  disabled={applyingEdits}
+                  onchange={commitTextEdit}
+                  onkeydown={(e) => onEditKeydown(e, commitTextEdit)}
+                />
+                <input
+                  type="text"
+                  bind:value={draftClasses}
+                  data-browser-edit-input
+                  data-testid="browser-edit-html-classes"
+                  aria-label="Quick edit classes"
+                  placeholder="Edit class list…"
+                  class="gp-field font-mono text-micro!"
+                  data-size="sm"
+                  disabled={applyingEdits}
+                  onchange={() => commitClassesEdit()}
+                  onkeydown={(e) => onEditKeydown(e, () => commitClassesEdit())}
+                />
+              </div>
+            {/if}
+          </div>
         {/if}
       </div>
+
+      {#if stagedEdits.length > 0}
+        <div
+          class="flex flex-wrap items-center gap-1 rounded-lg border border-accent/35 bg-accent/10 px-2 py-1"
+          data-testid="browser-edit-staged-strip"
+        >
+          <span class="text-micro font-medium text-accent shrink-0 tabular-nums">
+            {stagedEdits.length} staged {stagedEdits.length === 1 ? "edit" : "edits"}
+          </span>
+          <div class="flex flex-1 min-w-0 flex-wrap items-center gap-1">
+            {#each stagedEdits as edit (edit.id)}
+              <span class="gp-chip font-mono" data-size="inline" data-kind="removable" data-tone="accent" data-testid="browser-edit-pill">
+                <span class="truncate max-w-52">{formatStagedEditLabel(edit)}</span>
+                <button
+                  type="button"
+                  class="gp-icon-btn"
+                  data-size="sm"
+                  aria-label="Undo edit {formatStagedEditLabel(edit)}"
+                  title="Undo this edit"
+                  data-testid="browser-edit-undo"
+                  disabled={applyingEdits || sending || busy}
+                  onclick={() => void undoStagedEdit(edit.id)}
+                >
+                  <Undo2 size={10} />
+                </button>
+              </span>
+            {/each}
+          </div>
+          {#if onResetEdits}
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              title="Reset all staged DOM edits"
+              data-testid="browser-edit-reset"
+              disabled={applyingEdits || sending || busy}
+              onclick={() => void resetAllEdits()}
+            >
+              <RotateCcw size={11} />
+              <span>Reset</span>
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if editFeedback}
+        <div class="text-micro text-warn" role="status" data-testid="browser-edit-feedback">{editFeedback}</div>
+      {/if}
 
       {#if inspectError}
         <div class="text-micro text-danger" role="status">{inspectError}</div>
@@ -1995,7 +2707,15 @@
             {:else}
               <Send size={11} />
             {/if}
-            <span>{effectivePicks.length > 1 ? `Send ${effectivePicks.length} elements` : "Send to agent"}</span>
+            <span>
+              {#if stagedEdits.length > 0}
+                Send Edits to Agent
+              {:else if effectivePicks.length > 1}
+                Send {effectivePicks.length} elements
+              {:else}
+                Send to agent
+              {/if}
+            </span>
           </button>
         </div>
       {/if}
