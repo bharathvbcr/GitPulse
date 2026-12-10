@@ -19,13 +19,7 @@ fn mailbox() -> (tempfile::TempDir, Mailbox) {
 }
 
 fn waiters_on(mailbox: &Mailbox, session: &str) -> usize {
-    std::fs::read_dir(mailbox_dir(mailbox, session))
-        .map(|d| {
-            d.flatten()
-                .filter(|e| e.file_name().to_string_lossy().starts_with("w-"))
-                .count()
-        })
-        .unwrap_or(0)
+    mailbox.waiter_count(session, SystemTime::now())
 }
 
 fn mailbox_dir(mailbox: &Mailbox, session: &str) -> std::path::PathBuf {

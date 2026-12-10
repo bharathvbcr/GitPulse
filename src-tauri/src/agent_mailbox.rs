@@ -5,16 +5,18 @@
 //! ```text
 //! <GitPulse config dir>/agent-mailbox/            0700
 //!   .lock                                         0600, advisory flock for root dir mutations
+//!   .waiters.lock                                 0600, advisory flock for waiter registry mutations
 //!   .locks/<session uuid>.lock                    0600, advisory flock per session
 //!   .hw/<session uuid>                            0600, highest envelope stamp issued (stamps only climb)
 //!   .meta/<session uuid>/<request id>.json        0600, EnvelopeProvenance sidecar
 //!   .epochs/<session uuid>                        0600, monotonic turn_epoch counter
 //!   .continuations/<session uuid>                 0600, per-turn continuation counter
+//!   .waiters/                                     0700, centralized active waiter registry
+//!     <session uuid>@w-<ms>-wh-<pid>-<nonce>      0600, hosted hook waiting on session
+//!     <session uuid>@w-<ms>-we-<pid>-<nonce>      0600, external hook waiting on session
 //!   <session uuid>/                               0700, one per session
 //!     p-<ms>-<request id>.msg                     0600, pending
 //!     c-<ms>-<request id>.msg                     0600, claimed (kept briefly)
-//!     w-<ms>-wh-<pid>-<nonce>                     0600, hosted hook waiting here
-//!     w-<ms>-we-<pid>-<nonce>                     0600, external hook waiting here
 //!     .tmp-<pid>-<nonce>                          0600, a write in progress
 //! ```
 //!
@@ -38,6 +40,7 @@
 //!   files 0600 with `O_NOFOLLOW`; symlinks, non-regular files, foreign owners,
 //!   or group/other permissions are refused.
 
+use notify::{Config as NotifyConfig, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -45,7 +48,7 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The longest message stored directly in a mailbox file, in bytes of UTF-8.
@@ -68,11 +71,14 @@ pub(crate) const CLAIMED_TTL: Duration = Duration::from_secs(10 * 60);
 /// How long an unfinished write is left alone.
 const TEMP_TTL: Duration = Duration::from_secs(60);
 /// A waiter whose file has not been touched for this long is gone.
-pub(crate) const WAITER_STALE: Duration = Duration::from_secs(10);
+pub(crate) const WAITER_STALE: Duration = Duration::from_secs(30);
 /// How often a waiter shows it is alive.
-pub(crate) const HEARTBEAT: Duration = Duration::from_secs(2);
-/// How often a waiter looks for a message. A directory read, not a busy loop.
-pub(crate) const POLL: Duration = Duration::from_millis(250);
+pub(crate) const HEARTBEAT: Duration = Duration::from_secs(10);
+/// Initial poll interval when OS filesystem watching is unavailable and
+/// [`Mailbox::wait_with_cap`] falls back to lock-free adaptive backoff.
+const FALLBACK_POLL_INITIAL: Duration = Duration::from_millis(50);
+/// Maximum poll interval during lock-free adaptive backoff fallback.
+const FALLBACK_POLL_MAX: Duration = Duration::from_millis(500);
 /// Why a wait that ended with only refused envelopes pending says it was declined.
 const PAUSED_AT_HOP_LIMIT: &str =
     "pending peer message paused at hop limit; leaving unclaimed for manual review";
@@ -730,6 +736,21 @@ fn is_waiter_name(name: &str) -> bool {
     parse_waiter_pool(name).is_some()
 }
 
+/// Parses a centralized waiter registry entry `<session_uuid>@<waiter_name>`.
+/// `@` is rejected by [`is_valid_session_key`] and absent from waiter names,
+/// so the split is unambiguous across Unix and Windows.
+fn parse_waiter_registry_name(filename: &str) -> Option<(&str, &str)> {
+    let (session, waiter_name) = filename.split_once('@')?;
+    if !is_valid_session_key(session) || !is_waiter_name(waiter_name) {
+        return None;
+    }
+    Some((session, waiter_name))
+}
+
+fn waiter_registry_filename(session_uuid: &str, waiter_name: &str) -> String {
+    format!("{session_uuid}@{waiter_name}")
+}
+
 /// Cross-process exclusive lock on a private lock file: `flock` on Unix,
 /// `LockFileEx` on Windows, both through [`File::lock`]. The lock is held by
 /// this open handle, so a second handle (another thread, another process)
@@ -997,6 +1018,20 @@ impl Mailbox {
         AdvisoryLock::acquire(&self.root.join(".lock"))
     }
 
+    fn waiters_dir(&self) -> PathBuf {
+        self.root.join(".waiters")
+    }
+
+    fn lock_waiters(&self) -> Result<AdvisoryLock, MailboxError> {
+        self.ensure_root()?;
+        AdvisoryLock::acquire(&self.root.join(".waiters.lock"))
+    }
+
+    fn try_lock_waiters(&self) -> Result<Option<AdvisoryLock>, MailboxError> {
+        self.ensure_root()?;
+        AdvisoryLock::try_acquire(&self.root.join(".waiters.lock"))
+    }
+
     fn lock_session(&self, session_uuid: &str) -> Result<AdvisoryLock, MailboxError> {
         self.ensure_root()?;
         let locks_dir = self.root.join(".locks");
@@ -1149,10 +1184,24 @@ impl Mailbox {
         }
     }
 
+    /// Removes stale waiter registration files from `.waiters/`.
+    fn prune_stale_waiters_unlocked(&self, now: SystemTime) {
+        let dir = self.waiters_dir();
+        for (filename, modified) in regular_files(&dir) {
+            if parse_waiter_registry_name(&filename).is_some() && age(now, modified) > WAITER_STALE
+            {
+                let _ = std::fs::remove_file(dir.join(&filename));
+            }
+        }
+    }
+
     /// Removes expired files from every session and empty sessions that have
     /// sat unused. Best effort: a stale file costs bytes, not correctness.
     fn prune_sessions(&self, now: SystemTime) {
         self.remove_stale_counter_temps(now);
+        if let Ok(Some(_waiters_lock)) = self.try_lock_waiters() {
+            self.prune_stale_waiters_unlocked(now);
+        }
         for name in self.session_names() {
             let dir = self.root.join(&name);
             // Under the session's lock, like every other path that removes a message and its
@@ -1626,6 +1675,27 @@ impl Mailbox {
                 .to_str()
                 .is_some_and(|name| name.starts_with("p-") && parse_message_name(name).is_some())
         }))
+    }
+
+    /// Lock-free snapshot of pending `p-*` filenames in `session`, sorted.
+    /// Used by [`Self::wait_with_cap`] after [`Self::has_unclaimed`] returns
+    /// `true` so an unchanged refused envelope does not trigger repeated
+    /// session lock acquisitions or busy-looping.
+    fn unclaimed_message_names(&self, session_key: &str) -> Result<Vec<String>, MailboxError> {
+        let dir = self.root.join(session_key);
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(io("could not look at the session's mailbox", &e)),
+        };
+        let mut names: Vec<String> = entries
+            .take(SCAN_LIMIT)
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with("p-") && parse_message_name(name).is_some())
+            .collect();
+        names.sort();
+        Ok(names)
     }
 
     /// Non-blocking batch claim of up to `max_items` oldest pending envelopes
@@ -2151,23 +2221,44 @@ impl Mailbox {
     }
 
     /// Whether a hook is waiting on this session right now, by the beats its
-    /// waiters leave.
+    /// waiters leave in `.waiters/`.
     pub(crate) fn listening(&self, session: &str, now: SystemTime) -> bool {
-        self.session_path(session).is_ok_and(|dir| {
-            regular_files(&dir)
-                .iter()
-                .any(|(n, modified)| is_waiter_name(n) && age(now, *modified) <= WAITER_STALE)
-        })
+        let Ok(key) = session_key(session) else {
+            return false;
+        };
+        regular_files(&self.waiters_dir())
+            .iter()
+            .any(|(filename, modified)| {
+                parse_waiter_registry_name(filename).is_some_and(|(sess, _)| sess == key)
+                    && age(now, *modified) <= WAITER_STALE
+            })
     }
 
-    /// Live waiters as `(session, file name)`, oldest first.
+    /// Number of non-stale waiters registered for `session` in `.waiters/`.
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self, session: &str, now: SystemTime) -> usize {
+        let Ok(key) = session_key(session) else {
+            return 0;
+        };
+        regular_files(&self.waiters_dir())
+            .iter()
+            .filter(|(filename, modified)| {
+                parse_waiter_registry_name(filename).is_some_and(|(sess, _)| sess == key)
+                    && age(now, *modified) <= WAITER_STALE
+            })
+            .count()
+    }
+
+    /// Live waiters as `(session, file name)`, oldest first, read directly
+    /// from `.waiters/` without scanning session directories.
     fn live_waiters(&self, now: SystemTime) -> Vec<(String, String)> {
         let mut found = Vec::new();
-        for session in self.session_names() {
-            for (name, modified) in regular_files(&self.root.join(&session)) {
-                if is_waiter_name(&name) && age(now, modified) <= WAITER_STALE {
-                    found.push((session.clone(), name));
-                }
+        for (filename, modified) in regular_files(&self.waiters_dir()) {
+            if age(now, modified) > WAITER_STALE {
+                continue;
+            }
+            if let Some((session, waiter_name)) = parse_waiter_registry_name(&filename) {
+                found.push((session.to_owned(), waiter_name.to_owned()));
             }
         }
         found.sort_by(|a, b| a.1.cmp(&b.1));
@@ -2247,6 +2338,21 @@ impl Mailbox {
     where
         F: Fn(&EnvelopeProvenance) -> bool,
     {
+        self.wait_with_cap_mode(session, limit, pool, pool_cap, accept, true)
+    }
+
+    fn wait_with_cap_mode<F>(
+        &self,
+        session: &str,
+        limit: Duration,
+        pool: WaitPool,
+        pool_cap: usize,
+        accept: F,
+        use_os_watcher: bool,
+    ) -> Result<EnvelopeWait, MailboxError>
+    where
+        F: Fn(&EnvelopeProvenance) -> bool,
+    {
         let started = Instant::now();
         let key = session_key(session)?;
         let dir = self.ensure_session(&key, SystemTime::now())?;
@@ -2255,34 +2361,114 @@ impl Mailbox {
             Err(MailboxError::Full(why)) => return Ok(EnvelopeWait::Declined(why)),
             Err(other) => return Err(other),
         };
+        let epochs_dir = self.root.join(".epochs");
+        private_dir(&epochs_dir)?;
+        let waiters_dir = self.waiters_dir();
+        private_dir(&waiters_dir)?;
+
+        let watcher = if use_os_watcher {
+            MailboxWatcher::new(&dir, &epochs_dir, &waiters_dir, &key, &waiter.registry_name)
+        } else {
+            None
+        };
+
         let mut last_beat = Instant::now();
+        let mut last_refused = false;
+        let mut last_refused_names: Vec<String> = Vec::new();
+        let mut check_session = true;
+        let mut check_displacement = true;
+        let mut fallback_backoff = FALLBACK_POLL_INITIAL;
+        let mut last_epochs_mtime = dir_modified(&epochs_dir);
+        let mut last_waiters_mtime = dir_modified(&waiters_dir);
+
         loop {
-            if let Some(reason) = waiter.displaced_reason()? {
-                return Ok(EnvelopeWait::Declined(reason));
+            if check_displacement {
+                if let Some(reason) = waiter.displaced_reason()? {
+                    return Ok(EnvelopeWait::Declined(reason));
+                }
+                check_displacement = false;
             }
-            // One lock acquisition both claims the first acceptable envelope (skipping any
-            // `accept` refuses, such as a peer message at its hop limit) and notes whether a
-            // refused one is pending, so the two cannot disagree.
-            let (mut claimed, refused) =
-                self.claim_batch_reporting_refused(&key, 1, SystemTime::now(), &accept)?;
-            if let Some(envelope) = claimed.pop() {
-                return Ok(EnvelopeWait::Message(envelope));
+            if check_session {
+                if self.has_unclaimed(&key)? {
+                    let pending_names = self.unclaimed_message_names(&key)?;
+                    if pending_names.is_empty() {
+                        last_refused = false;
+                        last_refused_names.clear();
+                    } else if !(last_refused && pending_names == last_refused_names) {
+                        // One lock acquisition both claims the first acceptable envelope
+                        // (skipping any `accept` refuses, such as a peer message at its
+                        // hop limit) and notes whether a refused one is pending, so the
+                        // two cannot disagree.
+                        let (mut claimed, refused) = self.claim_batch_reporting_refused(
+                            &key,
+                            1,
+                            SystemTime::now(),
+                            &accept,
+                        )?;
+                        if let Some(envelope) = claimed.pop() {
+                            return Ok(EnvelopeWait::Message(envelope));
+                        }
+                        if refused {
+                            last_refused = true;
+                            last_refused_names = pending_names;
+                        } else {
+                            last_refused = false;
+                            last_refused_names.clear();
+                        }
+                        fallback_backoff = FALLBACK_POLL_INITIAL;
+                    }
+                } else {
+                    last_refused = false;
+                    last_refused_names.clear();
+                }
+                check_session = false;
             }
+
             let spent = started.elapsed();
             if spent >= limit {
                 // Refused envelopes do not end the wait early (an acceptable one may still
                 // arrive), but one still pending at the limit is reported as paused.
-                return Ok(if refused {
+                return Ok(if last_refused {
                     EnvelopeWait::Declined(PAUSED_AT_HOP_LIMIT.into())
                 } else {
                     EnvelopeWait::TimedOut
                 });
             }
+
+            let remaining = limit.saturating_sub(spent);
+            let until_beat = HEARTBEAT.saturating_sub(last_beat.elapsed());
+            let sleep_budget = remaining.min(until_beat);
+
+            if let Some(ref w) = watcher {
+                let events = w.wait_timeout(sleep_budget);
+                if events.session_changed {
+                    check_session = true;
+                }
+                if events.displacement_changed {
+                    check_displacement = true;
+                }
+            } else {
+                std::thread::sleep(fallback_backoff.min(sleep_budget));
+                fallback_backoff = (fallback_backoff * 2).min(FALLBACK_POLL_MAX);
+                check_session = true;
+                let epochs_mtime = dir_modified(&epochs_dir);
+                let waiters_mtime = dir_modified(&waiters_dir);
+                if epochs_mtime != last_epochs_mtime || waiters_mtime != last_waiters_mtime {
+                    last_epochs_mtime = epochs_mtime;
+                    last_waiters_mtime = waiters_mtime;
+                    check_displacement = true;
+                    fallback_backoff = FALLBACK_POLL_INITIAL;
+                }
+            }
+
             if last_beat.elapsed() >= HEARTBEAT {
                 waiter.beat();
                 last_beat = Instant::now();
+                check_displacement = true;
+                if watcher.is_none() {
+                    last_waiters_mtime = dir_modified(&waiters_dir);
+                }
             }
-            std::thread::sleep(POLL.min(limit - spent));
         }
     }
 }
@@ -2434,14 +2620,184 @@ fn nonce(now: SystemTime) -> u32 {
     nanos ^ counter.rotate_left(16) ^ std::process::id()
 }
 
-/// A hook waiting on a session. Its file is its registration; dropping it
-/// leaves.
+/// Coalesced filesystem wake flags delivered from [`MailboxWatcher`].
+#[derive(Debug, Default, Clone, Copy)]
+struct WakeEvents {
+    session_changed: bool,
+    displacement_changed: bool,
+}
+
+impl WakeEvents {
+    fn any(self) -> bool {
+        self.session_changed || self.displacement_changed
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.session_changed |= other.session_changed;
+        self.displacement_changed |= other.displacement_changed;
+    }
+}
+
+fn dir_modified(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).ok().and_then(|m| m.modified().ok())
+}
+
+fn classify_notify_event(
+    event: &notify::Event,
+    session_dir: &Path,
+    epochs_dir: &Path,
+    waiters_dir: &Path,
+    session_key: &str,
+    own_waiter_file: &str,
+) -> WakeEvents {
+    if matches!(event.kind, EventKind::Access(_)) {
+        return WakeEvents::default();
+    }
+    if !matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Modify(_) | EventKind::Any | EventKind::Other
+    ) {
+        return WakeEvents::default();
+    }
+    if event.paths.is_empty() {
+        return WakeEvents {
+            session_changed: true,
+            displacement_changed: true,
+        };
+    }
+    let mut wake = WakeEvents::default();
+    for path in &event.paths {
+        if path == session_dir || path.parent() == Some(session_dir) {
+            wake.session_changed = true;
+        } else if path == epochs_dir {
+            wake.displacement_changed = true;
+        } else if path.parent() == Some(epochs_dir) {
+            if path.file_name().and_then(|n| n.to_str()) == Some(session_key) {
+                wake.displacement_changed = true;
+            }
+        } else if path == waiters_dir {
+            wake.displacement_changed = true;
+        } else if path.parent() == Some(waiters_dir) {
+            if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                if fname != own_waiter_file
+                    && parse_waiter_registry_name(fname)
+                        .is_some_and(|(sess, _)| sess == session_key)
+                {
+                    wake.displacement_changed = true;
+                }
+            }
+        }
+    }
+    wake
+}
+
+/// OS filesystem watcher for one waiting hook, backed by a coalescing
+/// `Mutex<WakeEvents> + Condvar` so concurrent notifications are never dropped.
+struct MailboxWatcher {
+    _watcher: RecommendedWatcher,
+    signal: Arc<(Mutex<WakeEvents>, Condvar)>,
+}
+
+impl MailboxWatcher {
+    fn new(
+        session_dir: &Path,
+        epochs_dir: &Path,
+        waiters_dir: &Path,
+        session_key: &str,
+        own_waiter_file: &str,
+    ) -> Option<Self> {
+        let session_watch = session_dir
+            .canonicalize()
+            .unwrap_or_else(|_| session_dir.to_path_buf());
+        let epochs_watch = epochs_dir
+            .canonicalize()
+            .unwrap_or_else(|_| epochs_dir.to_path_buf());
+        let waiters_watch = waiters_dir
+            .canonicalize()
+            .unwrap_or_else(|_| waiters_dir.to_path_buf());
+
+        let signal = Arc::new((Mutex::new(WakeEvents::default()), Condvar::new()));
+        let cb_signal = Arc::clone(&signal);
+        let cb_session_dir = session_watch.clone();
+        let cb_epochs_dir = epochs_watch.clone();
+        let cb_waiters_dir = waiters_watch.clone();
+        let cb_session_key = session_key.to_owned();
+        let cb_own_waiter = own_waiter_file.to_owned();
+
+        let mut watcher = match RecommendedWatcher::new(
+            move |res: Result<notify::Event, notify::Error>| {
+                let wake = match res {
+                    Ok(event) => classify_notify_event(
+                        &event,
+                        &cb_session_dir,
+                        &cb_epochs_dir,
+                        &cb_waiters_dir,
+                        &cb_session_key,
+                        &cb_own_waiter,
+                    ),
+                    Err(_) => WakeEvents {
+                        session_changed: true,
+                        displacement_changed: true,
+                    },
+                };
+                if wake.any() {
+                    let (lock, cvar) = &*cb_signal;
+                    let mut state = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state.merge(wake);
+                    cvar.notify_one();
+                }
+            },
+            NotifyConfig::default(),
+        ) {
+            Ok(w) => w,
+            Err(error) => {
+                log::warn!(
+                    target: "mailbox",
+                    "OS mailbox watcher unavailable; falling back to adaptive polling: {error}"
+                );
+                return None;
+            }
+        };
+
+        for watch_path in [&session_watch, &epochs_watch, &waiters_watch] {
+            if let Err(error) = watcher.watch(watch_path, RecursiveMode::NonRecursive) {
+                log::warn!(
+                    target: "mailbox",
+                    "OS mailbox watch failed on {}; falling back to adaptive polling: {error}",
+                    watch_path.display()
+                );
+                return None;
+            }
+        }
+
+        Some(Self {
+            _watcher: watcher,
+            signal,
+        })
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> WakeEvents {
+        let (lock, cvar) = &*self.signal;
+        let guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mut guard, _) = cvar
+            .wait_timeout_while(guard, timeout, |ev| !ev.any())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    }
+}
+
+/// A hook waiting on a session. Its file in `.waiters/` is its registration;
+/// dropping it leaves.
 struct Waiter {
     mailbox: Mailbox,
     session_uuid: String,
     registered_epoch: u64,
     path: PathBuf,
-    dir: PathBuf,
+    registry_name: String,
     name: String,
     file: File,
 }
@@ -2479,14 +2835,17 @@ impl Waiter {
 
     fn register_in_pool_with_cap(
         mailbox: &Mailbox,
-        dir: &Path,
+        _dir: &Path,
         session_uuid: &str,
         pool: WaitPool,
         pool_cap: usize,
     ) -> Result<Self, MailboxError> {
-        let _root_lock = mailbox.lock_root()?;
+        let _waiters_lock = mailbox.lock_waiters()?;
+        let waiters_dir = mailbox.waiters_dir();
+        private_dir(&waiters_dir)?;
         let registered_epoch = mailbox.read_u64_counter(".epochs", session_uuid)?;
         let now = SystemTime::now();
+        mailbox.prune_stale_waiters_unlocked(now);
         let name = format!(
             "w-{:013}-{}-{}-{:08x}",
             millis(now),
@@ -2494,19 +2853,23 @@ impl Waiter {
             std::process::id(),
             nonce(now)
         );
-        let path = dir.join(&name);
+        let registry_name = waiter_registry_filename(session_uuid, &name);
+        let path = waiters_dir.join(&registry_name);
         let file = create_private(&path)?;
         let waiter = Self {
             mailbox: mailbox.clone(),
             session_uuid: session_uuid.to_owned(),
             registered_epoch,
             path,
-            dir: dir.to_path_buf(),
+            registry_name,
             name: name.clone(),
             file,
         };
         let live = mailbox.live_waiters(now);
-        if !live.iter().any(|(_, n)| *n == name) {
+        if !live
+            .iter()
+            .any(|(sess, n)| sess == session_uuid && *n == name)
+        {
             return Err(MailboxError::Io(
                 "could not register as a waiter in the mailbox".into(),
             ));
@@ -2576,18 +2939,26 @@ impl Waiter {
             }
         }
         let now = SystemTime::now();
+        let waiters_dir = self.mailbox.waiters_dir();
         let (mut newer, mut present) = (0, false);
-        for (name, modified) in regular_files(&self.dir) {
-            if !is_waiter_name(&name) || age(now, modified) > WAITER_STALE {
+        for (filename, modified) in regular_files(&waiters_dir) {
+            if age(now, modified) > WAITER_STALE {
+                continue;
+            }
+            let Some((sess, name)) = parse_waiter_registry_name(&filename) else {
+                continue;
+            };
+            if sess != self.session_uuid {
                 continue;
             }
             if name == self.name {
                 present = true;
-            } else if name > self.name {
+            } else if name > self.name.as_str() {
                 newer += 1;
             }
         }
         if !present {
+            private_dir(&waiters_dir)?;
             match std::fs::symlink_metadata(&self.path) {
                 Ok(_) => {
                     let _ = self.file.set_modified(now);

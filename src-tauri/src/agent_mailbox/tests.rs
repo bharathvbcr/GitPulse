@@ -2210,3 +2210,381 @@ fn teammate_peer_agent_never_promotes_to_human_and_respects_peer_overflow_and_ma
         .iter()
         .any(|c| c.claim.text.contains("waylode_agent_inbox")));
 }
+
+#[cfg(unix)]
+#[test]
+fn idle_wait_acquires_zero_session_locks() {
+    let (_dir, mailbox) = mailbox();
+    mailbox.ensure_session(SESSION, SystemTime::now()).unwrap();
+    let _session_lock = mailbox.lock_session(SESSION).unwrap();
+    let started = Instant::now();
+    let outcome = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                mailbox
+                    .wait_in_pool(SESSION, Duration::from_millis(300), WaitPool::Hosted)
+                    .unwrap()
+            })
+            .join()
+            .unwrap()
+    });
+    let elapsed = started.elapsed();
+    assert_eq!(outcome, EnvelopeWait::TimedOut);
+    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+    assert!(
+        elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+        "idle wait unexpectedly blocked on session lock: {elapsed:?}"
+    );
+}
+
+#[test]
+fn deposit_with_provenance_wakes_idle_waiter_under_50ms() {
+    let (_dir, mailbox) = mailbox();
+    let (outcome, wake_latency) = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            mailbox
+                .wait_in_pool(SESSION, Duration::from_secs(30), WaitPool::Hosted)
+                .unwrap()
+        });
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(5), || {
+                mailbox.listening(SESSION, SystemTime::now())
+            }),
+            "waiter never registered"
+        );
+        // Allow the waiter to finish its initial check and enter the OS watcher wait.
+        std::thread::sleep(Duration::from_millis(40));
+        let deposited_at = Instant::now();
+        mailbox
+            .deposit_with_provenance(
+                SESSION,
+                "fast-wake",
+                "immediate delivery",
+                EnvelopeProvenance::HumanConfirmed,
+                SystemTime::now(),
+            )
+            .unwrap();
+        let outcome = handle.join().unwrap();
+        (outcome, deposited_at.elapsed())
+    });
+    match outcome {
+        EnvelopeWait::Message(env) => {
+            assert_eq!(env.claim.request_id, "fast-wake");
+            assert_eq!(env.claim.text, "immediate delivery");
+        }
+        other => panic!("expected immediate message delivery, got {other:?}"),
+    }
+    assert!(
+        wake_latency < crate::test_support::coverage_relaxed(Duration::from_millis(50)),
+        "expected <50ms wakeup latency, took {wake_latency:?}"
+    );
+}
+
+#[test]
+fn turn_epoch_bump_and_newer_waiters_displace_promptly() {
+    let (_dir, mailbox) = mailbox();
+    let (outcome, elapsed) = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            mailbox
+                .wait_in_pool(SESSION, Duration::from_secs(30), WaitPool::Hosted)
+                .unwrap()
+        });
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(5), || {
+                mailbox.listening(SESSION, SystemTime::now())
+            }),
+            "waiter never registered"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        let bumped_at = Instant::now();
+        mailbox.bump_turn_epoch(SESSION).unwrap();
+        (handle.join().unwrap(), bumped_at.elapsed())
+    });
+    assert!(matches!(outcome, EnvelopeWait::Declined(_)), "{outcome:?}");
+    assert!(
+        elapsed < crate::test_support::coverage_relaxed(Duration::from_millis(500)),
+        "epoch displacement took too long: {elapsed:?}"
+    );
+
+    let (_dir2, mailbox2) = self::mailbox();
+    let dir2 = mailbox2.ensure_session(SESSION, SystemTime::now()).unwrap();
+    let (outcome2, elapsed2) = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            mailbox2
+                .wait_in_pool(SESSION, Duration::from_secs(30), WaitPool::Hosted)
+                .unwrap()
+        });
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(5), || {
+                mailbox2.listening(SESSION, SystemTime::now())
+            }),
+            "waiter never registered"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        let displaced_at = Instant::now();
+        let _newer: Vec<Waiter> = (0..MAX_WAITERS_PER_SESSION)
+            .map(|_| register_next(&mailbox2, &dir2))
+            .collect();
+        (handle.join().unwrap(), displaced_at.elapsed())
+    });
+    assert!(
+        matches!(outcome2, EnvelopeWait::Declined(_)),
+        "{outcome2:?}"
+    );
+    assert!(
+        elapsed2 < crate::test_support::coverage_relaxed(Duration::from_millis(500)),
+        "newer-waiter displacement took too long: {elapsed2:?}"
+    );
+}
+
+#[test]
+fn waiter_registration_does_not_block_on_root_lock_and_reads_only_waiters_dir() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    let dir = mailbox.ensure_session(SESSION, now).unwrap();
+
+    // A stray legacy waiter file inside the session directory is ignored by
+    // live_waiters and listening because they read `.waiters/` directly.
+    let stray_in_session = dir.join(format!("w-{:013}-wh-1-00000001", millis(now)));
+    create_private(&stray_in_session).unwrap();
+    assert!(!mailbox.listening(SESSION, now));
+    assert!(mailbox.live_waiters(now).is_empty());
+
+    // Holding lock_root() must not block Waiter::register_in_pool_with_cap.
+    let _root_lock = mailbox.lock_root().unwrap();
+    let started = Instant::now();
+    let registered_name = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let waiter = Waiter::register_in_pool_with_cap(
+                    &mailbox,
+                    &dir,
+                    SESSION,
+                    WaitPool::Hosted,
+                    MAX_WAITERS_HOSTED,
+                )
+                .unwrap();
+                assert!(waiter.path.starts_with(mailbox.waiters_dir()));
+                assert!(mailbox.listening(SESSION, SystemTime::now()));
+                let live = mailbox.live_waiters(SystemTime::now());
+                assert_eq!(live.len(), 1);
+                assert_eq!(live[0].0, SESSION);
+                assert_eq!(live[0].1, waiter.name);
+                waiter.name.clone()
+            })
+            .join()
+            .unwrap()
+    });
+    assert!(!registered_name.is_empty());
+    assert!(
+        started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+        "waiter registration stalled while root lock was held"
+    );
+}
+
+#[test]
+fn refused_envelope_does_not_busy_loop_and_reports_paused_at_hop_limit() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "at-hop-limit",
+            "paused peer message",
+            peer_provenance("at-hop-limit", 6, 6),
+            now,
+        )
+        .unwrap();
+
+    let accept_calls = std::sync::atomic::AtomicUsize::new(0);
+    let outcome = mailbox
+        .wait_in_pool_filtered(
+            SESSION,
+            Duration::from_millis(450),
+            WaitPool::Hosted,
+            |prov| {
+                accept_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hop_filter(prov)
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        EnvelopeWait::Declined(PAUSED_AT_HOP_LIMIT.into()),
+        "refused envelope should report PAUSED_AT_HOP_LIMIT at timeout"
+    );
+    assert_eq!(
+        accept_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "waiter must not busy-loop on an unchanged refused envelope"
+    );
+    assert_eq!(mailbox.status(SESSION, "at-hop-limit"), Delivery::Pending);
+
+    // While the refused envelope remains pending, an acceptable message still wakes immediately.
+    let wake_outcome = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            mailbox
+                .wait_in_pool_filtered(
+                    SESSION,
+                    Duration::from_secs(10),
+                    WaitPool::Hosted,
+                    hop_filter,
+                )
+                .unwrap()
+        });
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(5), || {
+                mailbox.listening(SESSION, SystemTime::now())
+            }),
+            "waiter never registered"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+        mailbox
+            .deposit_with_provenance(
+                SESSION,
+                "acceptable-after-refused",
+                "human instruction",
+                EnvelopeProvenance::HumanConfirmed,
+                SystemTime::now(),
+            )
+            .unwrap();
+        handle.join().unwrap()
+    });
+    match wake_outcome {
+        EnvelopeWait::Message(env) => {
+            assert_eq!(env.claim.request_id, "acceptable-after-refused");
+        }
+        other => panic!("expected acceptable message to wake waiter, got {other:?}"),
+    }
+    assert_eq!(mailbox.status(SESSION, "at-hop-limit"), Delivery::Pending);
+}
+
+#[test]
+fn watcher_fallback_adaptive_polling_delivers_displaces_and_handles_refused() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    mailbox.ensure_session(SESSION, now).unwrap();
+
+    // 1. Idle fallback wait acquires zero session locks.
+    #[cfg(unix)]
+    {
+        let _session_lock = mailbox.lock_session(SESSION).unwrap();
+        let outcome = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    mailbox
+                        .wait_with_cap_mode(
+                            SESSION,
+                            Duration::from_millis(250),
+                            WaitPool::Hosted,
+                            MAX_WAITERS_HOSTED,
+                            |_| true,
+                            false,
+                        )
+                        .unwrap()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!(outcome, EnvelopeWait::TimedOut);
+    }
+
+    // 2. Deposit wakes fallback waiter and delivers message.
+    let delivered = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            mailbox
+                .wait_with_cap_mode(
+                    SESSION,
+                    Duration::from_secs(10),
+                    WaitPool::Hosted,
+                    MAX_WAITERS_HOSTED,
+                    |_| true,
+                    false,
+                )
+                .unwrap()
+        });
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(5), || {
+                mailbox.listening(SESSION, SystemTime::now())
+            }),
+            "fallback waiter never registered"
+        );
+        mailbox
+            .deposit_with_provenance(
+                SESSION,
+                "fallback-msg",
+                "delivered via fallback",
+                EnvelopeProvenance::HumanConfirmed,
+                SystemTime::now(),
+            )
+            .unwrap();
+        handle.join().unwrap()
+    });
+    match delivered {
+        EnvelopeWait::Message(env) => assert_eq!(env.claim.request_id, "fallback-msg"),
+        other => panic!("expected fallback delivery, got {other:?}"),
+    }
+
+    // 3. Epoch bump displaces fallback waiter promptly.
+    let displaced = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            mailbox
+                .wait_with_cap_mode(
+                    SESSION,
+                    Duration::from_secs(15),
+                    WaitPool::Hosted,
+                    MAX_WAITERS_HOSTED,
+                    |_| true,
+                    false,
+                )
+                .unwrap()
+        });
+        assert!(
+            crate::test_support::env::wait_until(Duration::from_secs(5), || {
+                mailbox.listening(SESSION, SystemTime::now())
+            }),
+            "fallback waiter never registered"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        mailbox.bump_turn_epoch(SESSION).unwrap();
+        handle.join().unwrap()
+    });
+    assert!(
+        matches!(displaced, EnvelopeWait::Declined(_)),
+        "{displaced:?}"
+    );
+
+    // 4. Refused envelope in fallback mode does not busy-loop and reports PAUSED_AT_HOP_LIMIT.
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "fallback-refused",
+            "at hop limit",
+            peer_provenance("fallback-refused", 6, 6),
+            SystemTime::now(),
+        )
+        .unwrap();
+    let accept_calls = std::sync::atomic::AtomicUsize::new(0);
+    let refused_outcome = mailbox
+        .wait_with_cap_mode(
+            SESSION,
+            Duration::from_millis(350),
+            WaitPool::Hosted,
+            MAX_WAITERS_HOSTED,
+            |prov| {
+                accept_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                hop_filter(prov)
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        refused_outcome,
+        EnvelopeWait::Declined(PAUSED_AT_HOP_LIMIT.into())
+    );
+    assert_eq!(
+        accept_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "fallback mode must not busy-loop on an unchanged refused envelope"
+    );
+}
