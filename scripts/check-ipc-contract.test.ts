@@ -463,9 +463,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 570 with #1197's desktop wayloded supervisor commands (cmd_wayloded_supervise,
     // cmd_wayloded_status).
     // 571 with #1216's cmd_manvi_cancel_action (OS-level cancellation for Manvi actions).
+    // 572 with #1154's cmd_github_list_repos (GitHub repository picker in the clone modal).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(571);
+    expect(found.size).toBe(572);
     expect(found.has("cmd_manvi_cancel_action")).toBe(true);
+    expect(found.has("cmd_github_list_repos")).toBe(true);
     for (const waylodedCmd of ["cmd_wayloded_supervise", "cmd_wayloded_status"]) {
       expect(found.has(waylodedCmd)).toBe(true);
     }

@@ -226,6 +226,7 @@
     "allow-cmd-github-dependabot-alerts-page",
     "allow-cmd-github-author-avatars",
     "allow-cmd-github-issues-page",
+    "allow-cmd-github-list-repos",
     "allow-cmd-github-open-pr-worktree",
     "allow-cmd-github-pr-action",
     "allow-cmd-forge-pr-action",

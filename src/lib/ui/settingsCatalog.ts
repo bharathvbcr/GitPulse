@@ -106,6 +106,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "diagnostics-bundle", section: "system-privacy", label: "Redacted diagnostics support bundle", keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting" },
   { id: "audit-export", section: "system-privacy", label: "Audit log export & direct SIEM sinks", keywords: "audit export json csv ledger redacted sha256 siem soc2 webhook syslog s3 offline" },
   { id: "crash-reports", section: "system-privacy", label: "Offer to report crashes", keywords: "crash report quit unexpectedly panic privacy diagnostics github issue send" },
+  {
+    id: "default-clone-dir",
+    section: "git-code",
+    label: "Default clone directory",
+    keywords: "clone default directory folder path repository git destination",
+  },
   { id: "hygiene-defaults", section: "git-code", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
   { id: "global-cleaner", section: "git-code", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
   {

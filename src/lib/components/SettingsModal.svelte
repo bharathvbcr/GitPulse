@@ -36,7 +36,9 @@
     Cpu,
     Zap,
     Smartphone,
+    FolderOpen,
   } from "@lucide/svelte";
+  import { invoke } from "../ipc/invoke";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
   const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
@@ -226,6 +228,23 @@
         if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
         revealCard(target);
       }
+    }
+  }
+
+  let defaultCloneDirDraft = $state($interfaceStore.defaultCloneDir);
+  let defaultCloneDirError = $state<string | null>(null);
+
+  $effect(() => {
+    defaultCloneDirDraft = $interfaceStore.defaultCloneDir;
+  });
+
+  async function pickDefaultCloneDir() {
+    defaultCloneDirError = null;
+    try {
+      const folder = await invoke<string | null>("cmd_pick_folder");
+      if (folder) interfaceStore.setDefaultCloneDir(folder);
+    } catch (err) {
+      defaultCloneDirError = formatError(err);
     }
   }
 
@@ -1798,6 +1817,49 @@
                       </div>
                     </div>
                   </section>
+                  <div class="gp-card p-4" data-setting="default-clone-dir" hidden={!shown("default-clone-dir")}>
+                    <div class="flex flex-col gap-2">
+                      <div>
+                        <h3 class="gp-label">Default clone directory</h3>
+                        <p class="text-meta text-textMuted mt-0.5">
+                          Prefills the destination folder when cloning a repository. Cloned repositories are placed inside this folder.
+                        </p>
+                      </div>
+                      <div class="flex items-center gap-2">
+                        <input
+                          type="text"
+                          aria-label="Default clone directory"
+                          bind:value={defaultCloneDirDraft}
+                          onchange={() => interfaceStore.setDefaultCloneDir(defaultCloneDirDraft)}
+                          onblur={() => interfaceStore.setDefaultCloneDir(defaultCloneDirDraft)}
+                          placeholder="/path/to/repositories"
+                          class="gp-field flex-1 min-w-0 font-mono"
+                        />
+                        <button
+                          type="button"
+                          onclick={pickDefaultCloneDir}
+                          title="Choose default clone directory"
+                          class="gp-btn px-2.5! shrink-0"
+                        >
+                          <FolderOpen size={14} />
+                          <span>Choose…</span>
+                        </button>
+                        {#if $interfaceStore.defaultCloneDir}
+                          <button
+                            type="button"
+                            onclick={() => interfaceStore.setDefaultCloneDir("")}
+                            title="Clear default clone directory"
+                            class="gp-btn shrink-0"
+                          >
+                            Clear
+                          </button>
+                        {/if}
+                      </div>
+                      {#if defaultCloneDirError}
+                        <p class="text-micro text-danger">{defaultCloneDirError}</p>
+                      {/if}
+                    </div>
+                  </div>
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
                     {#if isOpen && activeSection === "git-code"}<HygieneDefaultsPanel />{/if}
                   </div>

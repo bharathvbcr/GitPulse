@@ -1141,6 +1141,7 @@ pub fn run() {
             cmd_submodule_change,
             cmd_discard_changes,
             cmd_remote_context,
+            cmd_github_list_repos,
             cmd_github_runs,
             cmd_github_prs_page,
             cmd_github_issues_page,
