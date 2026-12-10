@@ -52,10 +52,14 @@ describe("Settings panels load once (SO-1)", () => {
 describe("Settings and Shortcuts Escape handling (SO-8)", () => {
   const settings = read("SettingsModal.svelte");
   const shortcuts = read("ShortcutsModal.svelte");
+  const dialog = read("Dialog.svelte");
 
   it("both dialogs ignore an IME Escape", () => {
-    expect(settings).toContain("isDialogEscape(e) && onClose?.()");
-    expect(shortcuts).toContain("isDialogEscape(e) && close()");
+    expect(settings).toContain("<Dialog");
+    expect(settings).toContain("onclose={onClose}");
+    expect(shortcuts).toContain("<Dialog");
+    expect(shortcuts).toContain("onclose={close}");
+    expect(dialog).toContain("isDialogEscape(event)");
     expect(settings).not.toContain('e.key === "Escape" && onClose');
     expect(shortcuts).not.toContain('e.key === "Escape" && close');
   });
@@ -164,7 +168,8 @@ describe("Run setup from Settings (SO-3)", () => {
   });
 
   it("stacks the wizard on the PROMPT layer, above the MODAL layer Settings uses", () => {
-    expect(wizard).toContain("style=\"z-index: {LAYERS.PROMPT}\"");
+    expect(wizard).toContain("layer={LAYERS.PROMPT}");
+    expect(read("Dialog.svelte")).toContain('style="z-index: {layer};"');
     expect(wizard).not.toMatch(/\bz-50\b/);
   });
 });

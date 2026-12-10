@@ -38,8 +38,8 @@ describe("translator", () => {
   });
 
   it("prefers a locale's translation and falls back per key", () => {
-    const de = createTranslator({ "setup.close": "Schließen" });
-    expect(de("setup.close")).toBe("Schließen");
+    const de = createTranslator({ "setup.step.done": "Fertig" });
+    expect(de("setup.step.done")).toBe("Fertig");
     expect(de("setup.title")).toBe(EN["setup.title"]);
   });
 

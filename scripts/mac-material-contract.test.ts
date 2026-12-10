@@ -70,8 +70,12 @@ describe("macOS material", () => {
 
   it("finds the dialog scrims it is meant to be checking", () => {
     // A discovery test that discovers nothing passes every other assertion
-    // below vacuously. Eight dialogs carry a scrim today.
-    expect(scrims.length).toBeGreaterThanOrEqual(8);
+    // below vacuously. Standard dialogs route their scrim through Dialog.svelte,
+    // leaving Dialog.svelte and CommandPalette.svelte carrying .gp-scrim.
+    expect(scrims.length).toBeGreaterThanOrEqual(2);
+    expect(scrims.map((s) => s.file)).toEqual(
+      expect.arrayContaining(["Dialog.svelte", "CommandPalette.svelte"]),
+    );
   });
 
   it("routes every full-screen scrim through .gp-scrim", () => {
