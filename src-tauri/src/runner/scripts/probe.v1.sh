@@ -28,6 +28,8 @@ main() {
   # The PATH is printed on its own marked line and that line is selected, so a
   # banner or profile output before it (even one with no trailing newline), or
   # output from a logout file after it, is never taken for the PATH.
+  # $PATH must expand inside the child login shell, not the outer shell.
+  # shellcheck disable=SC2016
   login_path=$("$login_shell" -lc 'printf "\n__WL_PATH__%s\n" "$PATH"' 2>/dev/null </dev/null | tr -d '\r' | sed -n 's/^__WL_PATH__//p' | tail -n 1)
   [ -n "$login_path" ] || login_path="$PATH"
   emit login_path "$login_path"
@@ -35,6 +37,8 @@ main() {
   # still find the helpers it runs (cat, sleep, rm).
   helpers_missing=''
   for helper in cat sleep rm; do
+    # Subshell intentionally scopes PATH to verify login_path alone.
+    # shellcheck disable=SC2030
     (PATH="$login_path"; command -v "$helper" >/dev/null 2>&1) || helpers_missing="$helpers_missing${helpers_missing:+,}$helper"
   done
   if [ -z "$helpers_missing" ]; then
@@ -42,6 +46,8 @@ main() {
   else
     emit login_path_helpers "missing:$helpers_missing"
   fi
+  # Outer PATH is intentionally preserved after the subshell check above.
+  # shellcheck disable=SC2031
   PATH="$login_path:$PATH"
   export PATH
 

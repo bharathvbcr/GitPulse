@@ -91,6 +91,10 @@ jobs:
         if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
         run: ./actionlint -color
 
+      - name: Shell Script Lint
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
+        run: bun run check:shell
+
       # Every check below is independent: each needs only the checkout and the
       # toolchain, never the step before it. Without `!cancelled()` the first
       # failure hides all of them, so a red build reports one problem per push

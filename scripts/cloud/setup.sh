@@ -120,7 +120,7 @@ REV=""; PIN_SRC=""
 resolve_rev() {
   local here ci
   if [ -n "${DEVMAP_REV:-}" ]; then REV="$DEVMAP_REV"; PIN_SRC="env DEVMAP_REV"; return; fi
-  here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
+  here="$(if cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null; then pwd; fi || true)"
   ci="$here/../../.github/workflows/ci.yml"
   if [ -n "$here" ] && [ -f "$ci" ]; then
     REV="$(sed -n 's/^  DEVMAP_REV: \([0-9a-f]\{40\}\)[[:space:]]*$/\1/p' "$ci" | head -n 1)"

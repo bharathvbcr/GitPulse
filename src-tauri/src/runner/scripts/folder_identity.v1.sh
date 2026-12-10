@@ -14,6 +14,8 @@ main() {
   fi
   cd -- "$target" || exit 3
   printf 'path=%s\n' "$(pwd -P)"
+  # Intentional word splitting of "ls -di ." to extract the leading inode in $1.
+  # shellcheck disable=SC2046
   set -- $(ls -di .)
   printf 'inode=%s\n' "$1"
   birth=$(stat -c %W . 2>/dev/null || stat -f %B . 2>/dev/null || true)
