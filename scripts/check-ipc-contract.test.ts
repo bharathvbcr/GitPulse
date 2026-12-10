@@ -460,8 +460,12 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_agent_connect_resolve_conflict (#168's Agent Connect duplicate conflict
     // fix) is already part of the counts above; #168's own bump recorded it as 474
     // against 473.
+    // 582 recounted with the scanner over the combined integration crate after
+    // #172's follow-up (its cmd_mavi_harnesses, which its own bump recorded as
+    // 474 against 473, was already counted above); several merged PRs added
+    // commands without recording a bump, so this is a recount, not a sum.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(565);
+    expect(found.size).toBe(582);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [
