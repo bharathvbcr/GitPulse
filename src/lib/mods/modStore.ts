@@ -2,6 +2,7 @@ import { get, writable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { featureStore } from "../features/featureStore";
 import { slotRegistry, isSlotId, type SlotContribution, type SlotContributionNode } from "../ui/slotRegistry";
+import { formatError } from "../ui/formatError";
 import type { ModsSnapshot, ModsState } from "./types";
 import type { ModPaletteCommandInput } from "../palette/actionRegistry";
 
@@ -12,6 +13,8 @@ const EMPTY_SNAPSHOT: ModsState = {
   safeModeReason: null,
   modsDir: "",
   mods: [],
+  loading: false,
+  initialized: false,
 };
 
 /**
@@ -20,8 +23,13 @@ const EMPTY_SNAPSHOT: ModsState = {
  * Mods pane. A check that could not run must never look like one that passed.
  */
 export function failClosedSnapshot(error: unknown): ModsState {
-  const message = error instanceof Error ? error.message : String(error);
-  return { ...EMPTY_SNAPSHOT, error: message || "Mods couldn't be read." };
+  const message = formatError(error, "mods");
+  return {
+    ...EMPTY_SNAPSHOT,
+    error: message || "Mods couldn't be read.",
+    loading: false,
+    initialized: true,
+  };
 }
 
 /**
@@ -102,11 +110,16 @@ function createModStore() {
   let current: ModsState = EMPTY_SNAPSHOT;
 
   function adopt(snapshot: ModsState) {
-    current = snapshot;
-    set(snapshot);
-    applyInjectedCss(snapshot);
-    slotRegistry.replaceAll(projectSlots(snapshot));
-    return snapshot;
+    const next: ModsState = {
+      ...snapshot,
+      loading: false,
+      initialized: true,
+    };
+    current = next;
+    set(next);
+    applyInjectedCss(next);
+    slotRegistry.replaceAll(projectSlots(next));
+    return next;
   }
 
   function disabled(): string[] {
@@ -116,14 +129,24 @@ function createModStore() {
   /** Runs `call` and adopts its answer unless a newer call has started since. */
   async function latest(call: () => Promise<ModsSnapshot>): Promise<ModsState> {
     const token = generation.next();
-    const snapshot = await call();
-    return generation.isCurrent(token) ? adopt(snapshot) : current;
+    try {
+      const snapshot = await call();
+      return generation.isCurrent(token) ? adopt(snapshot) : current;
+    } catch (error) {
+      if (generation.isCurrent(token) && current.loading) {
+        current = { ...current, loading: false };
+        set(current);
+      }
+      throw error;
+    }
   }
 
   return {
     subscribe,
     async refresh(): Promise<ModsState> {
       const token = generation.next();
+      current = { ...current, loading: true };
+      set(current);
       try {
         const snap = await invoke<ModsSnapshot>("cmd_mods_list", {
           disabledFeatures: disabled(),

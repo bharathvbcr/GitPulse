@@ -57,4 +57,8 @@ export interface ModsSnapshot {
 export interface ModsState extends ModsSnapshot {
   /** Set when the mods could not be read; nothing is active then. */
   readonly error?: string | null;
+  /** True while `cmd_mods_list` is in flight. */
+  readonly loading?: boolean;
+  /** True once at least one mods snapshot (or failure) has been adopted. */
+  readonly initialized?: boolean;
 }

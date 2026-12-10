@@ -9,6 +9,7 @@
     validateProfileImport,
   } from "../../settings/profiles";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
+  import { formatError } from "../../ui/formatError";
 
   /**
    * Which card to draw. Settings stamps each card as its own catalog row (one
@@ -19,6 +20,7 @@
   let profileName = $state("My Workspace");
   let exportedJson = $state("");
   let importJson = $state("");
+  let busy = $state(false);
   let statusMsg = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
 
@@ -28,18 +30,26 @@
   }
 
   async function applyPreset(id: string) {
+    if (busy) return;
     const preset = WORKSPACE_PRESETS.find((p) => p.id === id);
     if (!preset) return;
+    busy = true;
     statusMsg = null;
     errorMsg = null;
-    // What is turned off is Rust's to store, so it goes first: when it is
-    // refused nothing of the preset is applied, and the person is told.
-    if (!(await featureStore.save(preset.disabledFeatures))) {
-      errorMsg = `"${preset.name}" was not applied: ${featureFailure()}`;
-      return;
+    try {
+      // What is turned off is Rust's to store, so it goes first: when it is
+      // refused nothing of the preset is applied, and the person is told.
+      if (!(await featureStore.save(preset.disabledFeatures))) {
+        errorMsg = `"${preset.name}" was not applied: ${featureFailure()}`;
+        return;
+      }
+      interfaceStore.applySettingsPatch(preset.prefsPatch);
+      statusMsg = `Applied "${preset.name}" preset.`;
+    } catch (e) {
+      errorMsg = formatError(e, "profiles");
+    } finally {
+      busy = false;
     }
-    interfaceStore.applySettingsPatch(preset.prefsPatch);
-    statusMsg = `Applied "${preset.name}" preset.`;
   }
 
   function exportProfile() {
@@ -50,6 +60,8 @@
   }
 
   async function importProfile() {
+    if (busy) return;
+    busy = true;
     errorMsg = null;
     statusMsg = null;
     try {
@@ -72,37 +84,49 @@
           ? `Imported "${res.name}" (skipped ${res.skippedFields.join(", ")}).`
           : `Imported "${res.name}".`;
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e, "profiles");
+    } finally {
+      busy = false;
     }
   }
 
   async function handleExportTools() {
+    if (busy) return;
+    busy = true;
     errorMsg = null;
+    statusMsg = null;
     try {
       const doc = await exportToolsConfig();
       exportedJson = JSON.stringify(doc, null, 2);
       statusMsg =
         "Exported portable tools.json settings. Secrets and protection modes are not included.";
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e, "profiles");
+    } finally {
+      busy = false;
     }
   }
 
   async function handleImportTools() {
+    if (busy) return;
+    busy = true;
     errorMsg = null;
+    statusMsg = null;
     try {
       const parsed = JSON.parse(importJson) as Record<string, unknown>;
       await importToolsConfig(parsed);
       statusMsg = "Imported portable tools.json settings. Protection modes are never imported.";
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e, "profiles");
+    } finally {
+      busy = false;
     }
   }
 </script>
 
 {#snippet feedback()}
-  {#if statusMsg}<div class="text-micro text-ok">{statusMsg}</div>{/if}
-  {#if errorMsg}<div class="text-micro text-danger">{errorMsg}</div>{/if}
+  {#if statusMsg}<div class="text-micro text-ok" role="status">{statusMsg}</div>{/if}
+  {#if errorMsg}<div class="text-micro text-danger" role="alert">{errorMsg}</div>{/if}
 {/snippet}
 
 {#if part === "presets"}
@@ -113,9 +137,10 @@
         {@const active = $interfaceStore.activeProfileId === preset.id}
         <button
           type="button"
-          class="text-left p-3 rounded-xl border transition-colors cursor-pointer {active
+          class="text-left p-3 rounded-xl border transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed {active
             ? 'border-accent bg-accent/10'
             : 'border-edge bg-background/40 hover:border-border'}"
+          disabled={busy}
           onclick={() => void applyPreset(preset.id)}
         >
           <div class="flex items-center justify-between gap-1 text-xs font-semibold text-textPrimary">
@@ -139,11 +164,11 @@
         class="gp-field text-xs w-44"
         data-size="sm"
       />
-      <button type="button" class="gp-btn" data-size="sm" onclick={exportProfile}>
+      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={exportProfile}>
         <Download size={12} />
         <span>Export UI Profile</span>
       </button>
-      <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleExportTools()}>
+      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleExportTools()}>
         <Download size={12} />
         <span>Export tools.json</span>
       </button>
@@ -169,7 +194,7 @@
         type="button"
         class="gp-btn"
         data-size="sm"
-        disabled={!importJson.trim()}
+        disabled={busy || !importJson.trim()}
         onclick={() => void importProfile()}
       >
         <Upload size={12} />
@@ -179,7 +204,7 @@
         type="button"
         class="gp-btn"
         data-size="sm"
-        disabled={!importJson.trim()}
+        disabled={busy || !importJson.trim()}
         onclick={() => void handleImportTools()}
       >
         <Upload size={12} />
