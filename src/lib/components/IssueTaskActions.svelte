@@ -10,7 +10,9 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { askConfirm } from "../stores/modalStore";
   import { toastStore } from "../stores/toastStore";
-  import { verdictLabel } from "../stores/harnessStore";
+  import { harnessStore, verdictLabel } from "../stores/harnessStore";
+  import { activeForgeStore, createForgeIssue, forgeKindLabel } from "../forge/client";
+  import { describeIssueAction } from "../github/prActions";
   import type { IssueInfo } from "../ops/model";
   import { registerRepository, subscribeWorkbenchChanges, type TaskCard } from "../workbench/client";
   import { createLiveLoader, createLiveReturn, liveOnScreen } from "../workbench/liveLoader";
@@ -87,14 +89,52 @@
     repoStore.setViewSection("work", "tasks");
   }
 
+  const activeForge = $derived(
+    $activeForgeStore && $activeForgeStore.repoPath === $repoStore.currentPath
+      ? $activeForgeStore.forge
+      : null,
+  );
+  const activeForgeLabel = $derived(forgeKindLabel(activeForge?.kind ?? "git_hub"));
+
   async function reportIssue() {
     const title = issueTitle.trim();
     if (!title || working) return;
     const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const labels = issueLabels.split(",").map((label) => label.trim()).filter(Boolean);
+    const nonGitHubForge = activeForge && activeForge.kind !== "git_hub" ? activeForge : null;
+    if (nonGitHubForge) {
+      const confirmed = await askConfirm(
+        describeIssueAction({
+          forgeKind: nonGitHubForge.kind,
+          slug: nonGitHubForge.full_path,
+          title,
+          labels,
+          headSha: $repoStore.branches.find((b) => b.is_current)?.tip_commit_id ?? null,
+        }),
+      );
+      if (!confirmed || $repoStore.currentPath !== repo) return;
+    }
     reporting = true;
     notice = null;
     try {
-      const labels = issueLabels.split(",").map((label) => label.trim()).filter(Boolean);
+      if (nonGitHubForge) {
+        const result = await createForgeIssue(repo, nonGitHubForge, title, issueBody, labels);
+        harnessStore.recordVerdict(result.policy, repo);
+        say(`Issue reported${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}.`);
+        issueTitle = "";
+        issueBody = "";
+        reportOpen = false;
+        try {
+          if (result.output && /^https?:\/\//.test(result.output.trim())) {
+            await openExternal(result.output.trim());
+          }
+        } catch {
+          // The issue exists even if opening it fails.
+        }
+        if ($repoStore.currentPath === repo) onReported();
+        return;
+      }
       const outcome = await repoStore.reportIssue(title, issueBody, labels);
       if (!outcome.ok) {
         say(outcome.error ?? "Couldn't report the issue.", { tone: "danger" });
@@ -201,7 +241,7 @@
     const count = pending.length;
     const confirmed = await askConfirm({
       title: "Add all issues to tasks?",
-      message: `Create ${count} task${count === 1 ? "" : "s"} from open GitHub issues for coding agents to work on?`,
+      message: `Create ${count} task${count === 1 ? "" : "s"} from open ${activeForgeLabel} issues for coding agents to work on?`,
       confirmLabel: "Add tasks",
     });
     if (!confirmed || $repoStore.currentPath !== repoPath) return;
@@ -214,7 +254,7 @@
         repoTasks = [...result.created, ...(repoTasks ?? [])];
         if (result.created.length > 0) {
           toastStore.success(
-            `Created ${result.created.length} task${result.created.length === 1 ? "" : "s"} from GitHub issues`,
+            `Created ${result.created.length} task${result.created.length === 1 ? "" : "s"} from ${activeForgeLabel} issues`,
           );
           say(`Added ${result.created.length} task${result.created.length === 1 ? "" : "s"} to Tasks board for agent handoff.`, { tasks: true });
         }

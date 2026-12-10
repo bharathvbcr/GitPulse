@@ -146,6 +146,10 @@ export const COMMAND_DEADLINES_MS: Readonly<Record<string, number>> = {
   cmd_github_context: 60_000,
   cmd_github_runs: 30_000,
   cmd_github_workflows: 30_000,
+  cmd_forge_load_context: 60_000,
+  cmd_forge_runs: 30_000,
+  cmd_forge_pr_view: 30_000,
+  cmd_forge_pr_diff: 30_000,
   cmd_devmap_status: 30_000,
 };
 

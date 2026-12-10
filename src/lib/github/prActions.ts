@@ -5,6 +5,16 @@ import { invalidateGitHubContext } from "../ipc/githubContext";
 import { askConfirm } from "../stores/modalStore";
 import { harnessStore, verdictLabel, type Guarded, type PolicyVerdict } from "../stores/harnessStore";
 import { worktreeSetupNotices, type WorktreeCreated } from "../branches/types";
+import {
+  checkoutForgePullRequest,
+  forgeKindLabel,
+  forgePrNoun,
+  forgePrPrefix,
+  openForgePullRequestWorktree,
+  runForgePrAction,
+  type ForgeKind,
+  type ForgeRepoRef,
+} from "../forge/client";
 
 /** A pull request checked out in its own worktree. Mirrors `github::pr_worktree::PrWorktreeOpened`. */
 export interface PrWorktreeOpened {
@@ -50,35 +60,43 @@ function withVerdict(message: string, policy: PolicyVerdict | null | undefined):
 }
 
 /**
- * Opens the pull request in a new worktree. Records the gate verdict once.
+ * Opens the pull/merge request in a new worktree. Records the gate verdict once.
  * Callers must not record it again.
  */
 export async function openPullRequestWorktree(
   repoPath: string,
   number: number,
+  forge?: ForgeRepoRef | null,
 ): Promise<Guarded<PrWorktreeOpened>> {
-  const result = await invoke<Guarded<PrWorktreeOpened>>("cmd_github_open_pr_worktree", {
-    repoPath,
-    number,
-    cowCaches: true,
-    runHooks: false,
-  });
+  const result =
+    forge && forge.kind !== "git_hub"
+      ? await openForgePullRequestWorktree(repoPath, forge, number, true, false)
+      : await invoke<Guarded<PrWorktreeOpened>>("cmd_github_open_pr_worktree", {
+          repoPath,
+          number,
+          cowCaches: true,
+          runHooks: false,
+        });
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;
 }
 
 /**
- * Checks the pull request out in the open checkout. Records the gate verdict
+ * Checks the pull/merge request out in the open checkout. Records the gate verdict
  * once. Callers must not record it again.
  */
 export async function checkoutPullRequestInPlace(
   repoPath: string,
   number: number,
+  forge?: ForgeRepoRef | null,
 ): Promise<Guarded<string>> {
-  const result = await invoke<Guarded<string>>("cmd_github_checkout_pr", {
-    repoPath,
-    number,
-  });
+  const result =
+    forge && forge.kind !== "git_hub"
+      ? await checkoutForgePullRequest(repoPath, forge, number)
+      : await invoke<Guarded<string>>("cmd_github_checkout_pr", {
+          repoPath,
+          number,
+        });
   harnessStore.recordVerdict(result.policy, repoPath);
   return result;
 }
@@ -86,22 +104,38 @@ export async function checkoutPullRequestInPlace(
 export { withVerdict };
 
 /**
- * Confirms, sends and journals one pull-request action — the only way the
+ * Confirms, sends and journals one pull/merge-request action — the only way the
  * panel sends one. Resolves `null` when the person cancels; a refusal or a
- * gh failure rejects with gh's own message.
+ * provider failure rejects with its own message.
  */
 export async function confirmAndRunPrAction(
   repoPath: string,
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: {
+    pr?: PullRequestDetail | null;
+    headBranch?: string | null;
+    headSha?: string | null;
+    forge?: ForgeRepoRef | null;
+  },
 ): Promise<Guarded<string> | null> {
-  const confirmation = describePrAction(action, slug, context);
+  const forge = context.forge ?? null;
+  const forgeKind: ForgeKind = forge?.kind ?? "git_hub";
+  const confirmation = describePrAction(action, slug, {
+    pr: context.pr,
+    headBranch: context.headBranch,
+    headSha: context.headSha,
+    forgeKind,
+  });
   const confirmed = await askConfirm(confirmation);
   if (!confirmed) return null;
-  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  const prefix = forgePrPrefix(forgeKind);
+  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} ${prefix}${action.number}`;
   try {
-    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    const result =
+      forge && forge.kind !== "git_hub"
+        ? await runForgePrAction(repoPath, forge, action)
+        : await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
     harnessStore.recordVerdict(result.policy, repoPath);
     harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
     return result;
@@ -136,42 +170,65 @@ const METHOD_LABEL = {
 } as const;
 
 /**
- * The confirmation every pull-request action shows before it is sent.
+ * The confirmation every pull/merge-request action shows before it is sent.
  *
- * Each of these is published on GitHub under the person's account and is
- * visible to everyone with access to the repository, which every message
+ * Each of these is published on the target forge under the person's account and
+ * is visible to everyone with access to the repository, which every message
  * says. `slug` names where it lands; `pr` is the detail the reader looked at
- * (for review and merge), so the message can name the exact head commit a
- * merge is pinned to.
+ * (for review and merge), so the message can name the exact head commit SHA.
  */
 export function describePrAction(
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: {
+    pr?: PullRequestDetail | null;
+    headBranch?: string | null;
+    headSha?: string | null;
+    forgeKind?: ForgeKind;
+  },
 ): PrActionConfirmation {
-  const published = `This is published on GitHub (${slug}) under your account.`;
+  const forgeKind: ForgeKind = context.forgeKind ?? "git_hub";
+  const forgeName = forgeKindLabel(forgeKind);
+  const noun = forgePrNoun(forgeKind);
+  const nounLower = noun.toLowerCase();
+  const prefix = forgePrPrefix(forgeKind);
+  const headSha = context.pr?.head_oid || context.headSha || null;
+  const published = `This is published on ${forgeName} (${slug}) under your account.`;
   switch (action.kind) {
-    case "create":
+    case "create": {
+      const lines = [
+        `Open ${action.draft ? "a draft" : "a"} ${nounLower} from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
+        `Title: ${action.title.trim()}`,
+      ];
+      if (headSha) {
+        lines.push(`Head commit: ${shortHash(headSha)}`);
+      }
+      lines.push(
+        forgeKind === "git_hub"
+          ? "Waylode does not push: the branch must already be on GitHub, or gh refuses."
+          : `Waylode does not push: the branch must already be on ${forgeName}, or the API refuses.`,
+      );
+      lines.push(published);
       return {
-        title: "Open Pull Request",
-        message: [
-          `Open ${action.draft ? "a draft" : "a"} pull request from ${context.headBranch ?? "the current branch"} into ${action.base}?`,
-          `Title: ${action.title.trim()}`,
-          "Waylode does not push: the branch must already be on GitHub, or gh refuses.",
-          published,
-        ].join("\n\n"),
-        confirmLabel: "Open Pull Request",
+        title: `Open ${noun}`,
+        message: lines.join("\n\n"),
+        confirmLabel: `Open ${noun}`,
         destructive: false,
       };
+    }
     case "review": {
-      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const subject = context.pr ? `${prefix}${action.number} ${context.pr.title}` : `${prefix}${action.number}`;
+      const lines = [
+        `${VERDICT_LABEL[action.verdict]} ${subject}?`,
+        action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
+      ];
+      if (forgeKind !== "git_hub" && headSha) {
+        lines.push(`Head commit: ${shortHash(headSha)}`);
+      }
+      lines.push(published);
       return {
-        title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Review",
-        message: [
-          `${VERDICT_LABEL[action.verdict]} ${subject}?`,
-          action.body.trim() ? `Review text:\n${action.body.trim()}` : "No review text.",
-          published,
-        ].join("\n\n"),
+        title: action.verdict === "approve" ? `Approve ${noun}` : "Submit Review",
+        message: lines.join("\n\n"),
         confirmLabel: action.verdict === "approve" ? "Approve" : "Submit Review",
         destructive: false,
       };
@@ -179,21 +236,112 @@ export function describePrAction(
     case "merge": {
       const pr = context.pr;
       const lines = [
-        `Merge #${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
-        `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`,
+        `Merge ${prefix}${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
+        forgeKind === "git_hub"
+          ? `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`
+          : `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes ${forgeName} refuse rather than merge commits not shown here.`,
       ];
       if (action.delete_branch) {
         lines.push(
-          `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`,
+          forgeKind === "git_hub"
+            ? `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`
+            : `The source branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on ${forgeName} after merge.`,
         );
       }
       lines.push(`${published} A merge cannot be undone from here.`);
       return {
-        title: "Merge Pull Request",
+        title: `Merge ${noun}`,
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,
       };
     }
   }
+}
+
+/** Confirmation dialog for outbound issue creation on non-GitHub forges. */
+export function describeIssueAction(target: {
+  forgeKind: ForgeKind;
+  slug: string;
+  title: string;
+  labels: string[];
+  headSha?: string | null;
+}): PrActionConfirmation {
+  const forgeName = forgeKindLabel(target.forgeKind);
+  const lines = [
+    `Create an issue on ${forgeName} (${target.slug})?`,
+    `Title: ${target.title.trim()}`,
+  ];
+  if (target.labels.length > 0) {
+    lines.push(`Labels: ${target.labels.join(", ")}`);
+  }
+  if (target.headSha) {
+    lines.push(`Local HEAD commit: ${shortHash(target.headSha)}`);
+  }
+  lines.push(`This is published on ${forgeName} (${target.slug}) under your account.`);
+  return {
+    title: `Create ${forgeName} Issue`,
+    message: lines.join("\n\n"),
+    confirmLabel: "Create Issue",
+    destructive: false,
+  };
+}
+
+/** Confirmation dialog for outbound pipeline trigger, rerun, or cancel actions. */
+export function describePipelineAction(
+  kind: "trigger" | "rerun" | "cancel",
+  target: {
+    forgeKind: ForgeKind;
+    slug: string;
+    gitRef?: string;
+    runId?: number;
+    runLabel?: string;
+    headSha?: string | null;
+  },
+): PrActionConfirmation {
+  const forgeName = forgeKindLabel(target.forgeKind);
+  const published = `Target: ${forgeName} (${target.slug}).`;
+  const shaLine = target.headSha ? `Head commit: ${shortHash(target.headSha)}` : null;
+
+  if (kind === "trigger") {
+    const lines = [
+      `Trigger a new ${forgeName} pipeline on ref ${target.gitRef ?? "HEAD"}?`,
+      ...(shaLine ? [shaLine] : []),
+      published,
+    ];
+    return {
+      title: `Trigger ${forgeName} Pipeline`,
+      message: lines.join("\n\n"),
+      confirmLabel: "Trigger Pipeline",
+      destructive: false,
+    };
+  }
+
+  if (kind === "rerun") {
+    const name = target.runLabel || `#${target.runId ?? ""}`;
+    const lines = [
+      `Re-run ${forgeName} pipeline ${name}?`,
+      ...(shaLine ? [shaLine] : []),
+      published,
+    ];
+    return {
+      title: `Re-run ${forgeName} Pipeline`,
+      message: lines.join("\n\n"),
+      confirmLabel: "Re-run Pipeline",
+      destructive: false,
+    };
+  }
+
+  const name = target.runLabel || `#${target.runId ?? ""}`;
+  const lines = [
+    `Cancel ${forgeName} pipeline ${name}?`,
+    ...(shaLine ? [shaLine] : []),
+    published,
+  ];
+  return {
+    title: `Cancel ${forgeName} Pipeline`,
+    message: lines.join("\n\n"),
+    confirmLabel: "Cancel Pipeline",
+    destructive: true,
+  };
 }

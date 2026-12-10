@@ -1,11 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
+  describeIssueAction,
+  describePipelineAction,
   describePrAction,
   describePrWorktree,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
+import type { ForgeRepoRef } from "../forge/client";
 import type { PullRequestDetail } from "./types";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -159,5 +162,104 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+
+  it("routes non-GitHub checkout and worktree opening through cmd_forge_* commands", async () => {
+    const gitlabForge: ForgeRepoRef = {
+      kind: "git_lab",
+      host: "gitlab.com",
+      owner: "acme/core",
+      name: "app",
+      full_path: "acme/core/app",
+    };
+
+    invoke.mockResolvedValueOnce({ policy: null, output: opened });
+    await openPullRequestWorktree("/repo", 42, gitlabForge);
+    expect(invoke).toHaveBeenCalledWith("cmd_forge_open_pr_worktree", {
+      repoPath: "/repo",
+      repo: gitlabForge,
+      number: 42,
+      cowCaches: true,
+      runHooks: false,
+    });
+
+    invoke.mockResolvedValueOnce({ policy: null, output: "Switched" });
+    await checkoutPullRequestInPlace("/repo", 42, gitlabForge);
+    expect(invoke).toHaveBeenCalledWith("cmd_forge_checkout_pr", {
+      repoPath: "/repo",
+      repo: gitlabForge,
+      number: 42,
+    });
+  });
+});
+
+describe("multi-forge confirmation dialogs", () => {
+  it("uses Merge Request, ! prefix, forge name, slug, and head SHA on GitLab", () => {
+    const create = describePrAction(
+      { kind: "create", title: "Ship auth", body: "", base: "main", draft: true },
+      "acme/core/app",
+      { headBranch: "feat/auth", headSha: "deadbeef1234567890", forgeKind: "git_lab" },
+    );
+    expect(create.title).toBe("Open Merge Request");
+    expect(create.message).toContain("Open a draft merge request");
+    expect(create.message).toContain("deadbee");
+    expect(create.message).toContain("published on GitLab (acme/core/app)");
+
+    const review = describePrAction(
+      { kind: "review", number: 12, verdict: "approve", body: "Looks good" },
+      "acme/core/app",
+      { pr: { ...pr, number: 12 }, forgeKind: "git_lab" },
+    );
+    expect(review.title).toBe("Approve Merge Request");
+    expect(review.message).toContain("Approve !12 Add search?");
+    expect(review.message).toContain("Head commit: ccccccc");
+    expect(review.message).toContain("published on GitLab (acme/core/app)");
+
+    const merge = describePrAction(
+      { kind: "merge", number: 12, method: "squash", delete_branch: true, head_oid: pr.head_oid },
+      "acme/core/app",
+      { pr: { ...pr, number: 12 }, forgeKind: "git_lab" },
+    );
+    expect(merge.title).toBe("Merge Merge Request");
+    expect(merge.destructive).toBe(true);
+    expect(merge.message).toContain("Merge !12 Add search");
+    expect(merge.message).toContain("Only if its head is still ccccccc");
+    expect(merge.message).toContain("deleted on GitLab after merge");
+  });
+
+  it("describes issue creation and pipeline actions with forge, slug, and head SHA", () => {
+    const issue = describeIssueAction({
+      forgeKind: "bitbucket",
+      slug: "acme/app",
+      title: "Fix pipeline",
+      labels: ["bug"],
+      headSha: "1234567890abcdef",
+    });
+    expect(issue.title).toBe("Create Bitbucket Issue");
+    expect(issue.message).toContain("Bitbucket (acme/app)");
+    expect(issue.message).toContain("1234567");
+
+    const trigger = describePipelineAction("trigger", {
+      forgeKind: "git_lab",
+      slug: "acme/app",
+      gitRef: "main",
+      headSha: "abcdef1234567890",
+    });
+    expect(trigger.title).toBe("Trigger GitLab Pipeline");
+    expect(trigger.destructive).toBe(false);
+    expect(trigger.message).toContain("GitLab (acme/app)");
+    expect(trigger.message).toContain("abcdef1");
+
+    const cancel = describePipelineAction("cancel", {
+      forgeKind: "bitbucket",
+      slug: "acme/app",
+      runId: 88,
+      runLabel: "Build #88",
+      headSha: "abcdef1234567890",
+    });
+    expect(cancel.title).toBe("Cancel Bitbucket Pipeline");
+    expect(cancel.destructive).toBe(true);
+    expect(cancel.message).toContain("Bitbucket (acme/app)");
+    expect(cancel.message).toContain("abcdef1");
   });
 });

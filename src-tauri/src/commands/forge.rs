@@ -296,6 +296,325 @@ pub async fn cmd_github_cancel_run(
     .await
 }
 
+/// Returns the capability matrix for a given forge (`git_hub`, `git_lab`, `bitbucket`).
+#[tauri::command]
+pub fn cmd_forge_capabilities(
+    kind: crate::github::forge::ForgeKind,
+) -> crate::github::forge::ForgeCapabilities {
+    kind.capabilities()
+}
+
+/// Unified pipeline / workflow-run listing for live polling across GitHub, GitLab, and Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_runs(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+) -> crate::github::GitHubRunsReport {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::forge::load_forge_runs_report(
+            &repo_path, &repo,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| crate::github::GitHubRunsReport {
+        available: false,
+        checked: false,
+        cli_present: true,
+        owner: String::new(),
+        repo: String::new(),
+        runs: Vec::new(),
+        truncated: false,
+        error: Some(e),
+        went_red: Vec::new(),
+    })
+}
+
+/// Unified pull/merge request detail view across GitHub, GitLab, and Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_view(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    number: u64,
+) -> Result<crate::github::PullRequestDetail, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for(repo.kind, Some(&repo_path));
+        provider.view_pull_request(&repo, number)
+    })
+    .await
+}
+
+/// Unified pull/merge request diff fetch across GitHub, GitLab, and Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_diff(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    number: u64,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for(repo.kind, Some(&repo_path));
+        provider.fetch_pull_request_diff(&repo, number)
+    })
+    .await
+}
+
+/// Unified pull/merge request write action (create, review, merge), gated through the write policy.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_action(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    action: crate::github::PrAction,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let slug = repo.slug();
+        let forge_name = repo.kind.label().to_ascii_lowercase();
+        let argv_owned: Vec<String> = match &action {
+            crate::github::PrAction::Create { base, .. } => vec![
+                forge_name,
+                "pr".into(),
+                "create".into(),
+                "--repo".into(),
+                slug,
+                "--base".into(),
+                base.clone(),
+            ],
+            crate::github::PrAction::Review {
+                number, verdict, ..
+            } => vec![
+                forge_name,
+                "pr".into(),
+                "review".into(),
+                number.to_string(),
+                format!("{verdict:?}").to_ascii_lowercase(),
+                "--repo".into(),
+                slug,
+            ],
+            crate::github::PrAction::Merge {
+                number,
+                method,
+                head_oid,
+                ..
+            } => vec![
+                forge_name,
+                "pr".into(),
+                "merge".into(),
+                number.to_string(),
+                format!("{method:?}").to_ascii_lowercase(),
+                "--head".into(),
+                head_oid.clone(),
+                "--repo".into(),
+                slug,
+            ],
+        };
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let provider = crate::github::forge::provider_for(repo.kind, Some(&repo_path));
+        let output = match action {
+            crate::github::PrAction::Create {
+                title,
+                body,
+                base,
+                draft,
+            } => {
+                let head = GitReader::current_branch(&repo_path)?.ok_or_else(|| {
+                    CommandError::plain("HEAD is detached; check out a branch first")
+                })?;
+                provider.create_pull_request(&repo, &title, &body, &head, &base, draft)?
+            }
+            crate::github::PrAction::Review {
+                number,
+                verdict,
+                body,
+            } => provider.review_pull_request(&repo, number, verdict, &body)?,
+            crate::github::PrAction::Merge {
+                number,
+                method,
+                delete_branch,
+                head_oid,
+            } => provider.merge_pull_request(&repo, number, method, delete_branch, &head_oid)?,
+        };
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Unified in-place checkout for a PR/MR across GitHub, GitLab, and Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_checkout_pr(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    number: u64,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        if repo.kind == crate::github::forge::ForgeKind::GitHub {
+            let remote = discover_github_remote(&repo_path)?
+                .ok_or_else(|| "No GitHub remote configured".to_string())?;
+            let argv_owned = pr_checkout_argv(&remote, number)?;
+            let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+            let policy = guard(&repo_path, &refs)?;
+            let output = checkout_pull_request(&repo_path, &remote, number)?;
+            return Ok(Guarded { policy, output });
+        }
+        let fold = VerdictFold::default();
+        let gate = |r: &str, argv: &[&str]| -> Result<(), String> {
+            let verdict = guard(r, argv)?;
+            fold.record(verdict);
+            Ok(())
+        };
+        let output =
+            crate::github::forge::git_ops::checkout_forge_pr(&repo_path, &repo, number, &gate)?;
+        let policy = fold
+            .finish()
+            .ok_or_else(|| CommandError::plain("Checking out the PR/MR judged no command."))?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Unified linked worktree opener for a PR/MR across GitHub, GitLab, and Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_open_pr_worktree(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    number: u64,
+    cow_caches: bool,
+    run_hooks: bool,
+) -> Result<Guarded<crate::github::pr_worktree::PrWorktreeOpened>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let gate = |r: &str, argv: &[&str]| -> Result<(), String> {
+            let verdict = guard(r, argv)?;
+            fold.record(verdict);
+            Ok(())
+        };
+        let opened = if repo.kind == crate::github::forge::ForgeKind::GitHub {
+            crate::github::pr_worktree::open_pull_request_worktree(
+                &repo_path, number, cow_caches, run_hooks, &gate,
+            )
+            .map_err(CommandError::from)?
+        } else {
+            crate::github::forge::git_ops::open_forge_pr_worktree(
+                &repo_path, &repo, number, cow_caches, run_hooks, &gate,
+            )?
+        };
+        let policy = fold
+            .finish()
+            .ok_or_else(|| CommandError::plain("Opening the PR/MR worktree judged no command."))?;
+        Ok(Guarded {
+            policy,
+            output: opened,
+        })
+    })
+    .await
+}
+
+/// Unified issue creation across GitHub, GitLab, and Bitbucket, gated through the write policy.
+#[tauri::command(async)]
+pub async fn cmd_forge_create_issue(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    title: String,
+    body: String,
+    labels: Vec<String>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        validate_issue_payload(&title, &body, &labels)?;
+        let argv_owned = vec![
+            repo.kind.label().to_ascii_lowercase(),
+            "issue".into(),
+            "create".into(),
+            "--repo".into(),
+            repo.slug(),
+            "--title".into(),
+            title.trim().to_string(),
+        ];
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let provider = crate::github::forge::provider_for(repo.kind, Some(&repo_path));
+        let output = provider.create_issue(&repo, &title, &body, &labels)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Unified pipeline trigger across GitHub, GitLab, and Bitbucket, gated through the write policy.
+#[tauri::command(async)]
+pub async fn cmd_forge_trigger_pipeline(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    git_ref: String,
+    workflow: Option<String>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv_owned = vec![
+            repo.kind.label().to_ascii_lowercase(),
+            "pipeline".into(),
+            "trigger".into(),
+            "--repo".into(),
+            repo.slug(),
+            "--ref".into(),
+            git_ref.trim().to_string(),
+        ];
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let provider = crate::github::forge::provider_for(repo.kind, Some(&repo_path));
+        let output = provider.trigger_pipeline(&repo, &git_ref, workflow.as_deref())?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Unified pipeline rerun across GitHub, GitLab, and Bitbucket, gated through the write policy.
+#[tauri::command(async)]
+pub async fn cmd_forge_rerun_pipeline(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    run_id: u64,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv_owned = vec![
+            repo.kind.label().to_ascii_lowercase(),
+            "pipeline".into(),
+            "rerun".into(),
+            run_id.to_string(),
+            "--repo".into(),
+            repo.slug(),
+        ];
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let provider = crate::github::forge::provider_for(repo.kind, Some(&repo_path));
+        let output = provider.rerun_pipeline(&repo, run_id)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Unified pipeline cancel across GitHub, GitLab, and Bitbucket, gated through the write policy.
+#[tauri::command(async)]
+pub async fn cmd_forge_cancel_pipeline(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    run_id: u64,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv_owned = vec![
+            repo.kind.label().to_ascii_lowercase(),
+            "pipeline".into(),
+            "cancel".into(),
+            run_id.to_string(),
+            "--repo".into(),
+            repo.slug(),
+        ];
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let provider = crate::github::forge::provider_for(repo.kind, Some(&repo_path));
+        let output = provider.cancel_pipeline(&repo, run_id)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// What the working tree says about this repository's Firebase setup.
 ///
 /// Reads `.firebaserc` and `firebase.json` plus a bounded `firebase --version`

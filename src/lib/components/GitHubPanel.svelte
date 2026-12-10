@@ -82,10 +82,12 @@
   import { pullRequestCreateUrl } from "../github/compareUrl";
   import {
     checkoutPullRequestInPlace,
+    describePipelineAction,
     describePrWorktree,
     openPullRequestWorktree,
     withVerdict,
   } from "../github/prActions";
+  import { askConfirm } from "../stores/modalStore";
   import {
     filterIssues,
     filterPullRequests,
@@ -113,12 +115,60 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    activeForgeStore,
+    cancelForgePipeline,
+    defaultForgeCapabilities,
+    discoverForgeRemote,
+    forgeKindLabel,
+    forgePipelineNoun,
+    forgePrNoun,
+    forgePrNounPlural,
+    forgePrPrefix,
+    getForgeCapabilities,
+    loadForgeContext,
+    loadForgeRuns,
+    rerunForgePipeline,
+    triggerForgePipeline,
+    type ForgeCapabilities,
+    type ForgeRepoRef,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let discoveredForgeRepo = $state<string | null>(null);
+  let forgeCapabilities = $state<ForgeCapabilities | null>(null);
+
+  const forgeKind = $derived(discoveredForge?.kind ?? "git_hub");
+  const isNonGitHub = $derived(!!discoveredForge && discoveredForge.kind !== "git_hub");
+  const forgeCaps = $derived(forgeCapabilities ?? defaultForgeCapabilities(forgeKind));
+  const forgeLabel = $derived(forgeKindLabel(forgeKind));
+  const prPrefix = $derived(forgePrPrefix(forgeKind));
+  const prNounLower = $derived(forgePrNoun(forgeKind).toLowerCase());
+  const prNounPlural = $derived(forgePrNounPlural(forgeKind));
+  const pipelineHeading = $derived(forgePipelineNoun(forgeKind));
+
+  async function resolveForgeFor(repo: string): Promise<ForgeRepoRef | null> {
+    if (discoveredForgeRepo === repo) return discoveredForge;
+    try {
+      const ref = await discoverForgeRemote(repo);
+      if ($repoStore.currentPath !== repo) return ref;
+      discoveredForge = ref;
+      discoveredForgeRepo = repo;
+      const kind = ref?.kind ?? "git_hub";
+      const caps = await getForgeCapabilities(kind).catch(() => defaultForgeCapabilities(kind));
+      if ($repoStore.currentPath === repo) {
+        forgeCapabilities = caps;
+        activeForgeStore.set({ repoPath: repo, forge: ref, capabilities: caps });
+      }
+      return ref;
+    } catch {
+      return null;
+    }
+  }
+
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
@@ -126,14 +176,12 @@
     const repo = $currentRepoPath;
     if (!repo) {
       discoveredForge = null;
+      discoveredForgeRepo = null;
+      forgeCapabilities = null;
+      activeForgeStore.set(null);
       return;
     }
-    void discoverForgeRemote(repo).then(
-      (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
-      },
-      () => {},
-    );
+    void resolveForgeFor(repo);
   });
 
   const BACKGROUND_REFRESH_MS = 60_000;
@@ -207,7 +255,9 @@
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
   let creatingPr = $state(false);
-  const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
+  const currentBranchInfo = $derived($repoStore.branches.find((b) => b.is_current) ?? null);
+  const currentBranch = $derived(currentBranchInfo?.name ?? null);
+  const currentHeadSha = $derived(currentBranchInfo?.tip_commit_id ?? null);
   let actionError = $state<string | null>(null);
 
   /* --- narrowing ----------------------------------------------------------
@@ -339,7 +389,11 @@
    */
   async function pollRunsOnce(repo: string): Promise<boolean> {
     try {
-      const report = await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
+      const activeForge = discoveredForgeRepo === repo ? discoveredForge : null;
+      const report =
+        activeForge && activeForge.kind !== "git_hub"
+          ? await loadForgeRuns(repo, activeForge)
+          : await invoke<GitHubRunsReport>("cmd_github_runs", { repoPath: repo });
       if ($repoStore.currentPath !== repo) return false;
       liveRuns = report;
       if (report.checked) {
@@ -461,7 +515,12 @@
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const activeForge = await resolveForgeFor(repo);
+      if (!guard.isLive()) return;
+      const next =
+        activeForge && activeForge.kind !== "git_hub"
+          ? await loadForgeContext(activeForge)
+          : await readGitHubContext<GitHubContext>(repo, { force });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -511,13 +570,20 @@
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force: false });
+      const activeForge = discoveredForgeRepo === repo ? discoveredForge : null;
+      const next =
+        activeForge && activeForge.kind !== "git_hub"
+          ? await loadForgeContext(activeForge)
+          : await readGitHubContext<GitHubContext>(repo, { force: false });
       // The glance's pull-request read is per repository, so it is recorded
       // even when the screen has moved on; a failed read is not recorded.
       notePullRequests(repo, next);
       if ($repoStore.currentPath !== repo || loading) return;
       if (next.error) {
-        backgroundError = `Couldn't refresh GitHub in the background. ${next.error}`;
+        backgroundError =
+          activeForge && activeForge.kind !== "git_hub"
+            ? `Couldn't refresh ${forgeKindLabel(activeForge.kind)} in the background. ${next.error}`
+            : `Couldn't refresh GitHub in the background. ${next.error}`;
         return;
       }
       backgroundError = null;
@@ -552,6 +618,12 @@
     workflowsInflight = guard;
     workflowsLoading = true;
     try {
+      const activeForge = await resolveForgeFor(repo);
+      if (!guard.isLive()) return;
+      if (activeForge && activeForge.kind !== "git_hub") {
+        workflows = null;
+        return;
+      }
       const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
       if (!guard.isLive()) return;
       workflows = next;
@@ -753,13 +825,13 @@
     actionError = null;
     actionNotice = null;
     try {
-      const result = await openPullRequestWorktree(repo, number);
+      const result = await openPullRequestWorktree(repo, number, discoveredForge);
       // No repoStore refresh: the checkout this panel shows did not change, and
       // a refresh reloads its commit graph (the github-panel harness pins that).
       if ($repoStore.currentPath !== repo) return;
       actionNotice = withVerdict(describePrWorktree(result.output), result.policy);
     } catch (err: unknown) {
-      if ($repoStore.currentPath === repo) actionError = failure("open", "the pull request in a worktree", err);
+      if ($repoStore.currentPath === repo) actionError = failure("open", `the ${prNounLower} in a worktree`, err);
     } finally {
       openingWorktree.delete(number);
     }
@@ -772,7 +844,7 @@
     // spinner state; while any is running every button is disabled.
     checkingOut.add(number);
     try {
-      const result = await checkoutPullRequestInPlace(repo, number);
+      const result = await checkoutPullRequestInPlace(repo, number, discoveredForge);
       if ($repoStore.currentPath !== repo) return;
       await repoStore.refresh(repo);
       if ($repoStore.currentPath !== repo) return;
@@ -781,10 +853,10 @@
       // still showed the selection. The backend applies every query term,
       // so the reload answers exactly what the scheduler keys on.
       await graphStore.loadGraph(repo, $filterStore.searchQuery, $filterStore.selectedBranch);
-      actionNotice = withVerdict(result.output || `Checked out pull request #${number} in place.`, result.policy);
+      actionNotice = withVerdict(result.output || `Checked out ${prNounLower} ${prPrefix}${number} in place.`, result.policy);
     } catch (err: unknown) {
       if ($repoStore.currentPath === repo) {
-        repoStore.setError(failure("check out", `pull request #${number}`, err));
+        repoStore.setError(failure("check out", `${prNounLower} ${prPrefix}${number}`, err));
       }
     } finally {
       // Clear only this id unconditionally: this component remounts per repo
@@ -855,22 +927,71 @@
     }
   }
 
+  async function triggerForgeRun() {
+    const repo = $repoStore.currentPath;
+    const activeForge = discoveredForge;
+    if (!repo || !activeForge || activeForge.kind === "git_hub" || triggering || busyRunAction) return;
+    const refName = dispatchRef.trim();
+    if (!refName) {
+      actionError = "Enter a branch or tag to run a pipeline against.";
+      return;
+    }
+    const confirmed = await askConfirm(
+      describePipelineAction("trigger", {
+        forgeKind: activeForge.kind,
+        slug: activeForge.full_path,
+        gitRef: refName,
+        headSha: currentHeadSha,
+      }),
+    );
+    if (!confirmed || $repoStore.currentPath !== repo) return;
+    triggering = true;
+    actionError = null;
+    actionNotice = null;
+    try {
+      const result = await triggerForgePipeline(repo, activeForge, refName, null);
+      fileVerdict(result, repo);
+      actionNotice = actionMessage(result, `Triggered ${forgeKindLabel(activeForge.kind)} pipeline on ${refName}.`);
+      await loadFor(repo);
+    } catch (err: unknown) {
+      actionError = failure("trigger", "the pipeline", err);
+    } finally {
+      triggering = false;
+    }
+  }
+
   async function rerunRun(run: WorkflowRunInfo) {
     const repo = $repoStore.currentPath;
     if (!repo || busyRunAction || triggering) return;
+    const activeForge = discoveredForge;
+    if (activeForge && activeForge.kind !== "git_hub") {
+      const confirmed = await askConfirm(
+        describePipelineAction("rerun", {
+          forgeKind: activeForge.kind,
+          slug: activeForge.full_path,
+          runId: run.id,
+          runLabel: run.title || run.name,
+          headSha: currentHeadSha,
+        }),
+      );
+      if (!confirmed || $repoStore.currentPath !== repo) return;
+    }
     busyRunAction = `rerun:${run.id}`;
     actionError = null;
     actionNotice = null;
     try {
-      const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
-        repoPath: repo,
-        runId: run.id,
-      });
+      const result =
+        activeForge && activeForge.kind !== "git_hub"
+          ? await rerunForgePipeline(repo, activeForge, run.id)
+          : await invoke<Guarded<string>>("cmd_github_rerun_run", {
+              repoPath: repo,
+              runId: run.id,
+            });
       fileVerdict(result, repo);
       actionNotice = actionMessage(result, `Re-running “${run.title || run.name}”.`);
       await loadFor(repo);
     } catch (err: unknown) {
-      actionError = failure("re-run", "the workflow run", err);
+      actionError = failure("re-run", isNonGitHub ? "the pipeline" : "the workflow run", err);
     } finally {
       busyRunAction = null;
     }
@@ -879,14 +1000,30 @@
   async function cancelRun(run: WorkflowRunInfo) {
     const repo = $repoStore.currentPath;
     if (!repo || busyRunAction || triggering) return;
+    const activeForge = discoveredForge;
+    if (activeForge && activeForge.kind !== "git_hub") {
+      const confirmed = await askConfirm(
+        describePipelineAction("cancel", {
+          forgeKind: activeForge.kind,
+          slug: activeForge.full_path,
+          runId: run.id,
+          runLabel: run.title || run.name,
+          headSha: currentHeadSha,
+        }),
+      );
+      if (!confirmed || $repoStore.currentPath !== repo) return;
+    }
     busyRunAction = `cancel:${run.id}`;
     actionError = null;
     actionNotice = null;
     try {
-      const result = await invoke<Guarded<string>>("cmd_github_cancel_run", {
-        repoPath: repo,
-        runId: run.id,
-      });
+      const result =
+        activeForge && activeForge.kind !== "git_hub"
+          ? await cancelForgePipeline(repo, activeForge, run.id)
+          : await invoke<Guarded<string>>("cmd_github_cancel_run", {
+              repoPath: repo,
+              runId: run.id,
+            });
       fileVerdict(result, repo);
       actionNotice = actionMessage(
         result,
@@ -894,7 +1031,7 @@
       );
       await loadFor(repo);
     } catch (err: unknown) {
-      actionError = failure("cancel", "the workflow run", err);
+      actionError = failure("cancel", isNonGitHub ? "the pipeline" : "the workflow run", err);
     } finally {
       busyRunAction = null;
     }
@@ -934,7 +1071,7 @@
             type="button"
             class="text-meta text-textMuted font-mono truncate hover:text-accent"
             onclick={() => ctx && openExternal(ctx.html_url)}
-            title="Open {ctx.owner}/{ctx.repo} on GitHub"
+            title="Open {ctx.owner}/{ctx.repo} on {forgeLabel}"
           >
             {ctx.owner}/{ctx.repo}
           </button>
@@ -952,7 +1089,7 @@
       {/if}
     {/snippet}
     {#snippet actions()}
-      {#if prCreateUrl}
+      {#if prCreateUrl && !isNonGitHub}
         <button
           type="button"
           class="gp-btn"
@@ -966,8 +1103,21 @@
         </button>
       {/if}
       {#if ctx?.html_url}
-        <button type="button" class="gp-btn" onclick={() => ctx && openExternal(`${ctx.html_url}/actions`)}>
-          Actions
+        <button
+          type="button"
+          class="gp-btn"
+          onclick={() => {
+            if (!ctx) return;
+            const ciUrl =
+              forgeKind === "git_lab"
+                ? `${ctx.html_url}/-/pipelines`
+                : forgeKind === "bitbucket"
+                  ? `${ctx.html_url}/pipelines`
+                  : `${ctx.html_url}/actions`;
+            void openExternal(ciUrl);
+          }}
+        >
+          {isNonGitHub ? "Pipelines" : "Actions"}
         </button>
       {/if}
       <button type="button" class="gp-btn" onclick={runCiLocally} disabled={ciRunning}>
@@ -1000,21 +1150,6 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
-    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
-      <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
-      </span>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => (forgeModalOpen = true)}
-      >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
-      </button>
-    </div>
-  {/if}
   <!-- The local pipeline's own result. It used to be a full-width banner at
        the top of the page that pushed every listing down and could not be put
        away; it is a card the reader folds up or dismisses when done with it. -->
@@ -1171,20 +1306,22 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">Open {prNounPlural}</h3>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
                   {visiblePrs.length} of {ctx.pull_requests.length}
                 </span>
               {/if}
-              <button
-                type="button"
-                class="gp-btn flex items-center gap-1"
-                data-size="sm"
-                aria-expanded={creatingPr}
-                onclick={() => (creatingPr = !creatingPr)}
-              ><Plus size={12} /> New pull request</button>
+              {#if forgeCaps.can_create_pr}
+                <button
+                  type="button"
+                  class="gp-btn flex items-center gap-1"
+                  data-size="sm"
+                  aria-expanded={creatingPr}
+                  onclick={() => (creatingPr = !creatingPr)}
+                ><Plus size={12} /> New {prNounLower}</button>
+              {/if}
             </div>
           </div>
           {#if creatingPr && $repoStore.currentPath}
@@ -1192,7 +1329,10 @@
               repoPath={$repoStore.currentPath}
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
+              headSha={currentHeadSha}
               defaultBase={$repoStore.defaultBranch ?? "main"}
+              forge={discoveredForge}
+              capabilities={forgeCaps}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}
             />
@@ -1282,7 +1422,7 @@
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
-                        <span class="truncate">#{pr.number} {pr.title}</span>
+                        <span class="truncate">{prPrefix}{pr.number} {pr.title}</span>
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
@@ -1338,8 +1478,8 @@
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on {forgeLabel}"
+                        aria-label={`Open ${prNounLower} ${prPrefix}${pr.number} on ${forgeLabel}`}
                       >
                         <ExternalLink size={14} />
                       </button>
@@ -1350,6 +1490,8 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      forge={discoveredForge}
+                      capabilities={forgeCaps}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
@@ -1426,8 +1568,8 @@
                       type="button"
                       onclick={() => openExternal(issue.url)}
                       class="gp-icon-btn shrink-0"
-                      title="Open on GitHub"
-                      aria-label={`Open issue #${issue.number} on GitHub`}
+                      title="Open on {forgeLabel}"
+                      aria-label={`Open issue #${issue.number} on ${forgeLabel}`}
                     >
                       <ExternalLink size={14} />
                     </button>
@@ -1447,6 +1589,7 @@
       <!-- The CI rail: what can be dispatched, what it produced, and what was
            shipped. Workflows and their runs used to sit a grid row apart. -->
       <div class="space-y-5 min-w-0">
+        {#if forgeCaps.supports_workflows_list}
         <section>
           <h3 class="gp-label mb-2">Workflows</h3>
           {#if workflows?.error}
@@ -1518,6 +1661,28 @@
             {/if}
           {/if}
         </section>
+        {:else if forgeCaps.can_trigger_pipeline}
+        <section>
+          <h3 class="gp-label mb-2">Trigger pipeline</h3>
+          <div class="flex items-center gap-2">
+            <input
+              class="gp-field flex-1 min-w-0"
+              placeholder="branch or tag"
+              bind:value={dispatchRef}
+              aria-label="Pipeline ref"
+            />
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              disabled={!dispatchRef.trim() || triggering || busyRunAction !== null}
+              onclick={() => void triggerForgeRun()}
+            >
+              <Play size={12} /> Run pipeline…
+            </button>
+          </div>
+        </section>
+        {/if}
 
         <!-- Deploys sit in the CI rail beside the workflows and releases that
              produce them, rather than in a section of their own: a Firebase
@@ -1536,7 +1701,7 @@
 
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
-            <h3 class="gp-label">Workflow runs</h3>
+            <h3 class="gp-label">{pipelineHeading}</h3>
             {#if $repoStore.currentBranch && runs.length > 0}
               <button
                 type="button"
@@ -1634,7 +1799,7 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0">
-                    {#if canCancelRun(run)}
+                    {#if forgeCaps.can_cancel_pipeline && canCancelRun(run)}
                       <button
                         type="button"
                         onclick={() => void cancelRun(run)}
@@ -1645,14 +1810,14 @@
                       >
                         <Square size={13} />
                       </button>
-                    {:else if canRerunRun(run)}
+                    {:else if forgeCaps.can_rerun_pipeline && canRerunRun(run)}
                       <button
                         type="button"
                         onclick={() => void rerunRun(run)}
                         disabled={busyRunAction !== null || triggering}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : "Re-run workflow"}
-                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run workflow ${run.title || run.name}`}
+                        title={busyRunAction === `rerun:${run.id}` ? "Re-running…" : isNonGitHub ? "Re-run pipeline" : "Re-run workflow"}
+                        aria-label={busyRunAction === `rerun:${run.id}` ? `Re-running run ${run.title || run.name}` : `Re-run ${isNonGitHub ? "pipeline" : "workflow"} ${run.title || run.name}`}
                       >
                         <RotateCcw size={13} />
                       </button>
@@ -1686,6 +1851,7 @@
           {/if}
         </section>
 
+        {#if forgeCaps.supports_releases}
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
             <div class="flex items-center gap-2">
@@ -1774,6 +1940,7 @@
             onPublished={(message) => void reloadThenNotice(message)}
           />
         </section>
+        {/if}
       </div>
     </div>
   {/if}
@@ -1784,7 +1951,7 @@
       name="Forge & Trackers"
       props={{
         isOpen: forgeModalOpen,
-        initialTab: "forge",
+        initialTab: "trackers",
         onClose: () => (forgeModalOpen = false),
       }}
     />

@@ -27,7 +27,7 @@
 
   let {
     isOpen = false,
-    initialTab = "forge",
+    initialTab = "trackers",
     repositoryId = null,
     onClose,
     onImported,
@@ -241,20 +241,20 @@
             <button
               type="button"
               class="gp-seg-btn"
-              aria-pressed={activeTab === "forge"}
-              data-active={activeTab === "forge"}
-              onclick={() => (tabOverride = "forge")}
-            >
-              GitLab / Bitbucket
-            </button>
-            <button
-              type="button"
-              class="gp-seg-btn"
               aria-pressed={activeTab === "trackers"}
               data-active={activeTab === "trackers"}
               onclick={() => (tabOverride = "trackers")}
             >
               Linear / Jira
+            </button>
+            <button
+              type="button"
+              class="gp-seg-btn"
+              aria-pressed={activeTab === "forge"}
+              data-active={activeTab === "forge"}
+              onclick={() => (tabOverride = "forge")}
+            >
+              Manual Forge Host
             </button>
           </div>
           <button type="button" class="gp-icon-btn" aria-label="Close" onclick={onClose}>

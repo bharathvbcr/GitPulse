@@ -5,13 +5,17 @@
 //! zero corporate proxy hooks, zero relay dependency, and zero sign-in gating.
 
 pub mod bitbucket;
+pub mod git_ops;
+pub mod github;
 pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, GitHubContext, GitHubRunsReport, IssueInfo, PrMergeMethod,
+    PrReviewVerdict, PullRequestDetail, PullRequestDiff, PullRequestInfo, WorkflowRunInfo,
+    PR_BODY_DISPLAY_BYTES,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -53,6 +57,99 @@ impl ForgeKind {
             Self::GitHub | Self::Bitbucket => "Pull Request",
         }
     }
+
+    pub fn pr_prefix(self) -> &'static str {
+        match self {
+            Self::GitLab => "!",
+            Self::GitHub | Self::Bitbucket => "#",
+        }
+    }
+
+    pub fn capabilities(self) -> ForgeCapabilities {
+        match self {
+            Self::GitHub => ForgeCapabilities {
+                can_create_pr: true,
+                can_view_pr_diff: true,
+                can_approve_pr: true,
+                can_comment_pr: true,
+                can_request_changes: true,
+                can_merge_pr: true,
+                supports_squash_merge: true,
+                supports_rebase_merge: true,
+                supports_delete_branch_on_merge: true,
+                supports_draft_pr: true,
+                can_create_issue: true,
+                can_trigger_pipeline: true,
+                can_rerun_pipeline: true,
+                can_cancel_pipeline: true,
+                supports_workflows_list: true,
+                supports_releases: true,
+                supports_security_alerts: true,
+            },
+            Self::GitLab => ForgeCapabilities {
+                can_create_pr: true,
+                can_view_pr_diff: true,
+                can_approve_pr: true,
+                can_comment_pr: true,
+                can_request_changes: false,
+                can_merge_pr: true,
+                supports_squash_merge: true,
+                supports_rebase_merge: false,
+                supports_delete_branch_on_merge: true,
+                supports_draft_pr: true,
+                can_create_issue: true,
+                can_trigger_pipeline: true,
+                can_rerun_pipeline: true,
+                can_cancel_pipeline: true,
+                supports_workflows_list: false,
+                supports_releases: false,
+                supports_security_alerts: false,
+            },
+            Self::Bitbucket => ForgeCapabilities {
+                can_create_pr: true,
+                can_view_pr_diff: true,
+                can_approve_pr: true,
+                can_comment_pr: true,
+                can_request_changes: true,
+                can_merge_pr: true,
+                supports_squash_merge: true,
+                supports_rebase_merge: false,
+                supports_delete_branch_on_merge: true,
+                supports_draft_pr: true,
+                can_create_issue: true,
+                can_trigger_pipeline: true,
+                can_rerun_pipeline: true,
+                can_cancel_pipeline: true,
+                supports_workflows_list: false,
+                supports_releases: false,
+                supports_security_alerts: false,
+            },
+        }
+    }
+}
+
+/// Capability matrix advertised by each [`ForgeProvider`] so the Remote view
+/// can gate unsupported actions (e.g. GitLab request-changes or GitHub-only
+/// security alerts) cleanly without hardcoding forge checks in every widget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCapabilities {
+    pub can_create_pr: bool,
+    pub can_view_pr_diff: bool,
+    pub can_approve_pr: bool,
+    pub can_comment_pr: bool,
+    pub can_request_changes: bool,
+    pub can_merge_pr: bool,
+    pub supports_squash_merge: bool,
+    pub supports_rebase_merge: bool,
+    pub supports_delete_branch_on_merge: bool,
+    pub supports_draft_pr: bool,
+    pub can_create_issue: bool,
+    pub can_trigger_pipeline: bool,
+    pub can_rerun_pipeline: bool,
+    pub can_cancel_pipeline: bool,
+    pub supports_workflows_list: bool,
+    pub supports_releases: bool,
+    pub supports_security_alerts: bool,
 }
 
 /// Parsed repository identity across GitHub, GitLab (including nested subgroups), and Bitbucket.
@@ -191,9 +288,14 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
-/// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
+/// Common capability-aware provider interface implemented by GitHub, GitLab, and Bitbucket.
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
+
+    fn capabilities(&self) -> ForgeCapabilities {
+        self.kind().capabilities()
+    }
+
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
@@ -206,6 +308,87 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+
+    fn view_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+
+    fn fetch_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+    ) -> Result<PullRequestDiff, CommandError>;
+
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        title: &str,
+        body: &str,
+        head_branch: &str,
+        base_branch: &str,
+        draft: bool,
+    ) -> Result<String, CommandError>;
+
+    fn review_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        verdict: PrReviewVerdict,
+        body: &str,
+    ) -> Result<String, CommandError>;
+
+    fn merge_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        head_oid: &str,
+    ) -> Result<String, CommandError>;
+
+    fn create_issue(
+        &self,
+        repo: &ForgeRepoRef,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<String, CommandError>;
+
+    fn trigger_pipeline(
+        &self,
+        repo: &ForgeRepoRef,
+        git_ref: &str,
+        workflow: Option<&str>,
+    ) -> Result<String, CommandError>;
+
+    fn rerun_pipeline(&self, repo: &ForgeRepoRef, run_id: u64) -> Result<String, CommandError>;
+
+    fn cancel_pipeline(&self, repo: &ForgeRepoRef, run_id: u64) -> Result<String, CommandError>;
+}
+
+/// Instantiates the concrete [`ForgeProvider`] for `kind`.
+pub fn provider_for(kind: ForgeKind, repo_path: Option<&str>) -> Box<dyn ForgeProvider> {
+    match kind {
+        ForgeKind::GitHub => Box::new(github::GitHubProvider::new(
+            repo_path.unwrap_or_default().to_string(),
+        )),
+        ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
+        ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
+    }
+}
+
+/// Truncates a PR/MR body on a UTF-8 boundary at [`PR_BODY_DISPLAY_BYTES`].
+pub(crate) fn truncate_pr_body(raw: &str) -> (String, bool) {
+    if raw.len() <= PR_BODY_DISPLAY_BYTES {
+        return (raw.to_string(), false);
+    }
+    let mut cut = PR_BODY_DISPLAY_BYTES;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (raw[..cut].to_string(), true)
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -374,10 +557,52 @@ pub fn configured_self_hosted_gitlab_hosts() -> Vec<String> {
 
 /// Discovers the repository's configured Git forge remote (GitHub, GitLab, or Bitbucket).
 pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, CommandError> {
+    Ok(discover_named_forge_remote(repo_path)?.map(|named| named.repo))
+}
+
+/// Discovers both the local git remote name and classified [`ForgeRepoRef`].
+pub fn discover_named_forge_remote(
+    repo_path: &str,
+) -> Result<Option<NamedForgeRemote>, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stdout = git_text(&repo, &["remote", "-v"])?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
-    Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+    Ok(pick_forge_remote(&stdout, &extra_hosts))
+}
+
+/// Loads recent pipeline runs for live polling across GitHub, GitLab, and Bitbucket.
+pub fn load_forge_runs_report(repo_path: &str, repo: &ForgeRepoRef) -> GitHubRunsReport {
+    if repo.kind == ForgeKind::GitHub {
+        return crate::github::load_workflow_runs_report(repo_path);
+    }
+    let requested_at = std::time::Instant::now();
+    let provider = provider_for(repo.kind, Some(repo_path));
+    let mut report = match provider.list_pipelines(repo) {
+        Ok(runs) => GitHubRunsReport {
+            available: true,
+            checked: true,
+            cli_present: true,
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            runs: runs.into_iter().map(WorkflowRunInfo::from).collect(),
+            truncated: false,
+            error: None,
+            went_red: Vec::new(),
+        },
+        Err(err) => GitHubRunsReport {
+            available: false,
+            checked: false,
+            cli_present: true,
+            owner: repo.owner.clone(),
+            repo: repo.name.clone(),
+            runs: Vec::new(),
+            truncated: false,
+            error: Some(err.into_message()),
+            went_red: Vec::new(),
+        },
+    };
+    report.went_red = outcome::went_red(&report, requested_at);
+    report
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -610,11 +835,19 @@ pub(crate) fn forge_http_request(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
+    forge_http_request_with_accept(method, url, headers, json_body, "application/json")
+}
+
+pub(crate) fn forge_http_request_with_accept(
+    method: Method,
+    url: Url,
+    headers: &[(&str, &str, bool)],
+    json_body: Option<&serde_json::Value>,
+    accept: &str,
+) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let mut req = client.request(method, url).header(header::ACCEPT, accept);
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;
