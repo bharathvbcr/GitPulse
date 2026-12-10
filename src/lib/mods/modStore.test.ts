@@ -54,6 +54,7 @@ import {
   failClosedSnapshot,
   featureChangeDetector,
   modStore,
+  wrapModCssInLayer,
 } from "./modStore";
 
 beforeEach(() => {
@@ -79,6 +80,10 @@ describe("the pure parts", () => {
     expect(snap.error).toBe("boom");
     expect(activeModPaletteCommands(snap)).toEqual([]);
     expect(failClosedSnapshot("plain").error).toBe("plain");
+  });
+  it("wraps injected mod CSS in a low-precedence @layer waylode-mod block", () => {
+    const wrapped = wrapModCssInLayer("/* mod:m */\n.a { color: red }");
+    expect(wrapped).toBe("@layer waylode-mod {\n/* mod:m */\n.a { color: red }\n}");
   });
 });
 

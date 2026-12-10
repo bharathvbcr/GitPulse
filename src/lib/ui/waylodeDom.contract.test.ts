@@ -199,4 +199,77 @@ describe("the protected rule resets every inheritable property a mod may set", (
     expect(rule).not.toMatch(/:\s*initial\b/);
     expect(rule).toMatch(/background-color: rgb\(var\(--c-surface\)\)/);
   });
+
+  it("preserves opaque semantic tones and button variants on [data-waylode-protected]", () => {
+    const css = read("src/app.css");
+    for (const pattern of [
+      /\[data-waylode-protected="true"\]:is\(\[data-tone="warn"\], \.text-warn\)/,
+      /\[data-waylode-protected="true"\]:is\(\[data-tone="danger"\], \.text-danger\)/,
+      /\[data-waylode-protected="true"\]:is\(\[data-tone="ok"\], \.text-ok\)/,
+      /\[data-waylode-protected="true"\]\[data-variant="primary"\]/,
+      /\[data-waylode-protected="true"\]\[data-variant="danger"\]/,
+    ]) {
+      expect(css, String(pattern)).toMatch(pattern);
+    }
+  });
+});
+
+describe("agent supervision controls are protected from mod CSS", () => {
+  function tagAround(source: string, anchor: string): string {
+    const scriptEnd = source.lastIndexOf("</script>");
+    const markup = scriptEnd === -1 ? source : source.slice(scriptEnd);
+    const at = markup.indexOf(anchor);
+    expect(at, "anchor not found: " + anchor).toBeGreaterThan(-1);
+    const start = markup.lastIndexOf("<", at);
+    const end = markup.indexOf(">", at);
+    return markup.slice(start, end + 1);
+  }
+
+  it("marks every supervision surface with data-waylode-protected='true'", () => {
+    const checks: ReadonlyArray<readonly [string, string]> = [
+      ["src/lib/components/mavi/MaviApproval.svelte", 'class="mavi-approval gp-card overflow-hidden"'],
+      ["src/lib/components/mavi/MaviQuestion.svelte", 'class="mavi-question gp-card"'],
+      ["src/lib/components/HarnessBadge.svelte", "data-manvi-chip"],
+      ["src/lib/components/HarnessBadge.svelte", "title={verdictTitle}"],
+      ["src/lib/components/HostLoadSegment.svelte", "data-host-load-trigger"],
+      ["src/lib/components/TerminalSession.svelte", "data-terminal-acknowledge"],
+      ["src/lib/components/AgentDecisions.svelte", 'class="agent-decisions gp-card"'],
+      ["src/lib/components/StatusBar.svelte", "title={describeWatch(watchState)}"],
+      ["src/lib/components/StatusBar.svelte", 'data-testid="status-unavailable"'],
+      ["src/lib/components/StatusBar.svelte", "onclick={openConflicts}"],
+    ];
+    for (const [file, anchor] of checks) {
+      const tag = tagAround(read(file), anchor);
+      expect(tag, `${file} (${anchor})`).toMatch(/data-waylode-protected=(\{"true"\}|"true"|\{inline \? "true" : undefined\})/);
+    }
+  });
+
+  it("keeps PROTECTED_SELECTOR_TOKENS in css_sanitizer.rs aligned with supervision component hooks", () => {
+    const rust = read("src-tauri/src/mods/css_sanitizer.rs");
+    const blockStart = rust.indexOf("const PROTECTED_SELECTOR_TOKENS");
+    expect(blockStart).toBeGreaterThan(-1);
+    const blockEnd = rust.indexOf("];", blockStart);
+    const tokens = new Set(
+      [...rust.slice(blockStart, blockEnd).matchAll(/"([^"]+)"/g)].map((m) => m[1]),
+    );
+
+    const supervisionHooks: ReadonlyArray<readonly [string, string]> = [
+      ["manvi", "src/lib/components/HarnessBadge.svelte"],
+      ["host-load", "src/lib/components/HostLoadSegment.svelte"],
+      ["mavi-approval", "src/lib/components/mavi/MaviApproval.svelte"],
+      ["mavi-question", "src/lib/components/mavi/MaviQuestion.svelte"],
+      ["agent-decisions", "src/lib/components/AgentDecisions.svelte"],
+      ["terminal-acknowledge", "src/lib/components/TerminalSession.svelte"],
+      ["bypass-acknowledge", "src/lib/components/TerminalSession.svelte"],
+      ["bypass-decline", "src/lib/components/TerminalSession.svelte"],
+      ["status-unavailable", "src/lib/components/StatusBar.svelte"],
+      ["data-tone", "src/lib/components/HarnessBadge.svelte"],
+      ["data-variant", "src/lib/components/mavi/MaviApproval.svelte"],
+    ];
+
+    for (const [token, file] of supervisionHooks) {
+      expect(tokens.has(token), `missing PROTECTED_SELECTOR_TOKENS entry: ${token}`).toBe(true);
+      expect(read(file), `${file} should still define hook '${token}'`).toContain(token);
+    }
+  });
 });

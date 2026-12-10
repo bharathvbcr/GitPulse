@@ -202,6 +202,8 @@
          the overwhelmingly common case. -->
     {#if watchLabel}
       <span
+        data-waylode-protected="true"
+        data-tone="warn"
         class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-warn/65 bg-warn/10 px-1.5 py-0.2 font-medium text-warn"
         role="status"
         title={describeWatch(watchState)}
@@ -215,6 +217,8 @@
          below are the last ones read, not current ones. Absent while it answers. -->
     {#if statusUnavailableSince !== null}
       <span
+        data-waylode-protected="true"
+        data-tone="warn"
         class="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-warn/65 bg-warn/10 px-1.5 py-0.2 font-medium text-warn"
         title="git status has not answered since {statusUnavailableSince
           ? new Date(statusUnavailableSince).toLocaleTimeString()
@@ -231,6 +235,8 @@
     {#if operationMarker}
       <button
         type="button"
+        data-waylode-protected="true"
+        data-tone={operationState.probeFailed ? "warn" : "accent"}
         onclick={openConflicts}
         class="inline-flex items-center gap-1 px-1.5 py-0.2 rounded border font-medium transition-colors {operationState.probeFailed
           ? 'border-warn/65 bg-warn/10 text-warn hover:bg-warn/20'
