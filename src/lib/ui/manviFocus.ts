@@ -24,7 +24,12 @@ export type ManviFocusId = (typeof MANVI_FOCUS_IDS)[number];
  * components; `takeManviFocusFor` is how each consumer takes only its own.
  */
 export type ManviFocusDestination =
-  | { readonly kind: "settings"; readonly section: "agents"; readonly label: "Settings → Agents" }
+  | {
+      readonly kind: "settings";
+      readonly section: "agents";
+      readonly subTab: "models";
+      readonly label: "Settings → Agents";
+    }
   | {
       readonly kind: "view";
       readonly tab: "work";
@@ -37,6 +42,7 @@ export type ManviFocusKind = ManviFocusDestination["kind"];
 const SETTINGS_AGENTS: ManviFocusDestination = {
   kind: "settings",
   section: "agents",
+  subTab: "models",
   label: "Settings → Agents",
 };
 const WORK_OVERVIEW: ManviFocusDestination = {

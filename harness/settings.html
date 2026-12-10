@@ -504,6 +504,15 @@
         }, 45000);
         const panel = (id) => document.getElementById(`settings-panel-${id}`);
         const tab = (id) => document.getElementById(`settings-tab-${id}`);
+        const subtab = (section, id) => document.getElementById(`settings-subtab-${section}-${id}`);
+        const disclosureBtn = (id) => document.querySelector(`[data-disclosure="${id}"] > button`);
+        const ensureDisclosureOpen = async (id) => {
+          const btn = disclosureBtn(id);
+          if (btn && btn.getAttribute("aria-expanded") !== "true") {
+            btn.click();
+            await wait(80);
+          }
+        };
         const row = (id) => document.querySelector(`[data-setting="${id}"]`);
         const shownRow = (id) => {
           const el = row(id);
@@ -544,17 +553,21 @@
           const { SETTINGS_SECTION_IDS } = await import("../src/lib/ui/settingsSections");
           const railIds = [...document.querySelectorAll('[id^="settings-tab-"]')].map((el) => el.id.slice("settings-tab-".length));
           check("the rail lists every category in catalog order", railIds.join(",") === SETTINGS_SECTION_IDS.join(","));
-          check("Privacy & Permissions tab and panel exist", Boolean(tab("permissions")) && Boolean(panel("permissions")));
+          check("System & Privacy tab and panel exist", Boolean(tab("system")) && Boolean(panel("system")));
           check("Appearance is the panel shown first", !panel("appearance").hidden && panel("agents").hidden);
 
-          tab("permissions").click();
+          tab("system").click();
           await wait(60);
-          check("selecting Privacy & Permissions shows its panel and all four cards", !panel("permissions").hidden
+          subtab("system", "permissions").click();
+          await wait(60);
+          check("selecting Privacy & Permissions shows its sub-panel and all four cards", !panel("system").hidden
             && ["permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
 
           tab("agents").click();
           await wait(60);
           check("selecting Agents shows its panel and hides Appearance", !panel("agents").hidden && panel("appearance").hidden);
+          subtab("agents", "models").click();
+          await wait(80);
           const agents = panel("agents");
           check("Agents carries a Manvi policy card", heading(agents, "Manvi policy"));
           check("Agents carries a Manvi system steward card", heading(agents, "Manvi system steward"));
@@ -566,29 +579,15 @@
           check("the policy card lists the operations the gate covers", ["commit", "push", "merge"].every((op) => agents.textContent.includes(op)));
           check("the scoped runner reads as guarded while connected", agents.textContent.includes("Scoped action runner") && agents.textContent.includes("Guarded"));
           check("the interactive shell is marked user only", agents.textContent.includes("Interactive shell") && agents.textContent.includes("User only"));
-          // Choosing a resource profile saves it and then rereads the status, which is
-          // what restarts the profile reread's backoff (`refreshAfterChange`).
-          const profileSelect = agents.querySelector('[data-testid="host-load-profile"]');
-          check("Agents carries the resource profile choice", !!profileSelect);
-          if (profileSelect) {
-            window.__gpHostLoadCalls.length = 0;
-            profileSelect.value = "compact";
-            profileSelect.dispatchEvent(new Event("change", { bubbles: true }));
-            await until(() => window.__gpHostLoadCalls.includes("save:compact") && window.__gpHostLoadCalls.at(-1) === "status");
-            const calls = window.__gpHostLoadCalls;
-            check("choosing a profile saves it, then rereads the status", calls.indexOf("save:compact") >= 0 && calls.lastIndexOf("status") > calls.indexOf("save:compact"));
-            check("the profile save carries the rest of the settings unchanged", window.__gpHost.attempts.length === 1
-              && window.__gpHost.attempts[0].settings.profile === "compact" && window.__gpHost.attempts[0].settings.hook_mode === "enforce");
-            // The host-load card's checks below count saves from their own start.
-            window.__gpHost.attempts.length = 0;
-          }
-          const externalHeadings =[...agents.querySelectorAll("h4")].filter((h) => h.textContent.trim() === "External CLIs");
+          const externalHeadings = [...agents.querySelectorAll("h4")].filter((h) => h.textContent.trim() === "External CLIs");
           check("External CLIs renders exactly once", externalHeadings.length === 1);
           check("the model card lists the resolved local endpoint", document.getElementById("manvi-section-model").textContent.includes("llama3.2:3b"));
           check("the Manvi card anchors are focusable and distinct", document.getElementById("manvi-section-harness")?.tabIndex === -1 && document.getElementById("manvi-section-model")?.tabIndex === -1 && document.getElementById("manvi-section-steward")?.tabIndex === -1);
 
-
-          // Connect your agent: rendered and clicked, through the app's own confirm dialog.
+          // Connect your agent: lives in Agents → Integrations & Launchers → Advanced drawer.
+          subtab("agents", "integrations").click();
+          await wait(80);
+          await ensureDisclosureOpen("agents-advanced");
           const connect = () => document.querySelector('[data-testid="agent-connect"]');
           const connectText = () => (connect()?.textContent ?? "").replace(/\s+/g, " ");
           const btn = (scope, label) => [...scope.querySelectorAll("button")].find((b) => b.textContent.trim() === label);
@@ -635,7 +634,9 @@
           }));
           check("copying the prompt confirms in the panel", await until(() => connectText().includes("Copied. Paste it into Claude Code, Codex, Cursor, or Antigravity.")));
 
-          // Scan and pick.
+          // Scan and pick (back on Agents → Models & Manvi).
+          subtab("agents", "models").click();
+          await wait(80);
           const scanButton = [...document.querySelectorAll("#manvi-section-model button")].find((b) => b.textContent.includes("Scan local servers"));
           scanButton.click();
           check("a sweep lists the server it found with its runtime", await until(() => document.getElementById("manvi-section-model").textContent.includes("qwen3:8b") && document.getElementById("manvi-section-model").textContent.includes("ollama")));
@@ -656,12 +657,16 @@
           const modelText = () => (claudeCard()?.textContent ?? "").replace(/\s+/g, " ");
           const keyInput = () => claudeCard()?.querySelector('input[type="password"]') ?? null;
           check("with no registry the card offers to save a key", await until(() => keyInput() && !modelText().includes("~/.anthropic-accounts exists")));
-          const remountWith = async (status) => {
+          const remountWith = async (status, destSection = "agents", destSubTab = "models") => {
             window.__gpClaudeStatus = status;
             await open(false);
             await open(true);
-            tab("agents").click();
-            await wait(120);
+            tab(destSection).click();
+            await wait(80);
+            if (destSubTab && subtab(destSection, destSubTab)) {
+              subtab(destSection, destSubTab).click();
+              await wait(80);
+            }
           };
           await remountWith({
             key_saved: true,
@@ -679,10 +684,27 @@
           check("a failed read claims neither a missing key nor a missing registry", !modelText().includes("No Claude API key saved") && !keyInput());
           await remountWith({ key_saved: false, account: null, account_error: null });
 
-          // ---- Host load: the inputs and the command gate ---------------------
-          // Driven through the DOM against a backend that keeps what it is sent.
-          // `attempts` is every save that reached the seam, so "no save call" is
-          // a count that did not move, not an absence of evidence.
+          // ---- Host load: System & Privacy → Host Resources ---------------------
+          tab("system").click();
+          await wait(60);
+          subtab("system", "resources").click();
+          await wait(100);
+          const systemPanel = panel("system");
+          const profileSelect = systemPanel.querySelector('[data-testid="host-load-profile"]');
+          check("System → Host Resources carries the resource profile choice", !!profileSelect);
+          if (profileSelect) {
+            window.__gpHostLoadCalls.length = 0;
+            profileSelect.value = "compact";
+            profileSelect.dispatchEvent(new Event("change", { bubbles: true }));
+            await until(() => window.__gpHostLoadCalls.includes("save:compact") && window.__gpHostLoadCalls.at(-1) === "status");
+            const calls = window.__gpHostLoadCalls;
+            check("choosing a profile saves it, then rereads the status", calls.indexOf("save:compact") >= 0 && calls.lastIndexOf("status") > calls.indexOf("save:compact"));
+            check("the profile save carries the rest of the settings unchanged", window.__gpHost.attempts.length === 1
+              && window.__gpHost.attempts[0].settings.profile === "compact" && window.__gpHost.attempts[0].settings.hook_mode === "enforce");
+            window.__gpHost.attempts.length = 0;
+          }
+          check("Host load advanced thresholds drawer starts collapsed", disclosureBtn("host-load-advanced")?.getAttribute("aria-expanded") === "false");
+          await ensureDisclosureOpen("host-load-advanced");
           const H = window.__gpHost;
           const hostCard = () => document.querySelector('[data-testid="host-load-settings"]');
           const input = (id) => document.querySelector(`[data-testid="host-load-input-${id}"]`);
@@ -711,7 +733,7 @@
             await wait(100);
           };
 
-          check("Host load is a card on the Agents panel", await until(() => hostCard() && input("swap") && input("disk")));
+          check("Host load is a card on the System → Host Resources panel", await until(() => hostCard() && input("swap") && input("disk")));
           // Every input, at its starting value, with the unit and wording a reader sees.
           const EXPECT = [
             ["swap", "Swap used", "refuse", "0.5", "0.75", "x memory", "Slow background work at", "Refuse launches at"],
@@ -830,7 +852,8 @@
           await pickGate("Off");
           check("choosing Off saves hook_mode off", lastSave().hook_mode === "off" && gateShown() === "Off");
           const readsBefore = H.reads;
-          await remountWith({ key_saved: false, account: null, account_error: null });
+          await remountWith({ key_saved: false, account: null, account_error: null }, "system", "resources");
+          await ensureDisclosureOpen("host-load-advanced");
           check("after a remount the card was read again", await until(() => H.reads > readsBefore));
           check("after a remount the command gate shows the saved Off", await until(() => gateShown() === "Off"));
           check("after a remount the inputs show their saved values", await until(() => modeSelect("swap")?.value === "shed" && thresholdField("swap", "elevated_at")?.value === "0.4" && thresholdField("disk", "severe_at")?.value === "5" && modeSelect("battery")?.value === "shed"));
@@ -850,10 +873,14 @@
           document.body.appendChild(frame);
           check("the narrow frame boots the settings page", await until(() => frame.contentDocument?.title === "gp-settings ready", 15000));
           const inner = frame.contentDocument;
-          inner.getElementById("settings-tab-agents").click();
+          inner.getElementById("settings-tab-system").click();
+          await wait(60);
+          inner.getElementById("settings-subtab-system-resources").click();
+          await wait(60);
+          inner.querySelector('[data-disclosure="host-load-advanced"] > button')?.click();
           await until(() => inner.querySelector('[data-testid="host-load-input-disk"]'), 8000);
           await wait(300);
-          const hostSection = inner.querySelector('[data-testid="host-load-settings"]').closest("section");
+          const hostSection = inner.querySelector('[data-testid="host-load-input-disk"]').closest("section");
           const pokesOut = () => {
             const box = hostSection.getBoundingClientRect();
             return [...hostSection.querySelectorAll("*")].filter((el) => {
@@ -877,7 +904,12 @@
           check("at a 375 px card the longest threshold, 1048576, is shown whole", longest.value === "1048576" && longest.scrollWidth <= longest.clientWidth + 1);
           frame.remove();
 
-          // Search finds the new rows by the words a reader would use.
+          // Search finds rows across domains, auto-selects sub-tabs, and auto-expands disclosures.
+          await typeSearch("compressor");
+          check("searching a hidden power setting switches to System → Host Resources and expands its disclosure", !panel("system").hidden
+            && subtab("system", "resources")?.getAttribute("aria-selected") === "true"
+            && disclosureBtn("host-load-advanced")?.getAttribute("aria-expanded") === "true"
+            && shownRow("host-load-compressor"));
           await typeSearch("model servers");
           check("searching 'model servers' keeps the model card", shownRow("local-model-servers"));
           await typeSearch("anthropic");
@@ -893,6 +925,10 @@
           await typeSearch("");
 
           // Manvi system steward toggle + Run check round-trip and "steward" deep link.
+          tab("agents").click();
+          await wait(60);
+          subtab("agents", "models").click();
+          await wait(80);
           const stewardCard = document.getElementById("manvi-section-steward");
           const stewardRunBtn = stewardCard.querySelector('[data-testid="manvi-steward-run-now"]');
           await until(() => !stewardRunBtn.disabled);
@@ -935,79 +971,44 @@
           check("a request arriving while open lands on the policy card", !panel("agents").hidden && document.activeElement === harnessCard && inView(harnessCard));
           check("only one card flashes at a time", document.querySelectorAll(".gp-focus-flash").length === 1);
 
-          // Group pills: what a page holds, before any scrolling.
-          tab("agents").click();
+          // Horizontal underline sub-tab bar and legacy event routing.
+          tab("system").click();
           await wait(60);
-          const pillBar = () => document.querySelector("[data-settings-groups]");
-          const currentPill = () => pills().find((b) => b.getAttribute("aria-current") === "true");
+          const subTabBar = () => document.querySelector("[data-settings-subtabs]");
+          const subTabs = () => [...(subTabBar()?.querySelectorAll('[role="tab"]') ?? [])];
           const body = () => document.querySelector("[data-dialog-body]");
-          const pills = () => [...(pillBar()?.querySelectorAll("button") ?? [])];
-          const pill = (label) => pills().find((b) => b.textContent.includes(label));
-          check("a long page puts a bar of group pills above its scroller", pills().length >= 5
-            && pillBar().dataset.settingsGroups === "agents" && !body().contains(pillBar()));
-          // The scroller keeps its offset across pages, and earlier checks left Agents scrolled.
-          // The current pill follows a scroll on the next frame, so each of the
-          // scroll checks below waits for the pill it expects rather than for a
-          // fixed time, and says which pill was current when it gave up.
-          const pillState = () => `current pill: ${currentPill()?.textContent.trim() ?? "none"}; scrollTop ${Math.round(body().scrollTop)} of ${body().scrollHeight - body().clientHeight}`;
-          body().dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
-          body().scrollTop = 0;
-          check("at the top of the page the first pill is current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
-          check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("DevMap and Manvi"));
-          check("a pill's hover text lists the settings in its group", pill("Host load")?.title.includes("• Host load: swap used"));
-          check("a rail tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
-          body().scrollTop = 0;
-          pill("Host load").click();
-          await wait(400);
-          const hostRow = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "host-load");
-          const hostGroupCard = hostRow?.closest(".gp-card");
-          check("a pill lands on its group's card, not on the dialog", Boolean(hostGroupCard) && panel("agents").contains(hostGroupCard));
-          check("a pill scrolls its group's card into view and focuses it", inView(hostGroupCard) && document.activeElement === hostGroupCard);
-          check("a pill flashes the card it lands on, and only that one", hostGroupCard.classList.contains("gp-focus-flash") && document.querySelectorAll(".gp-focus-flash").length === 1);
-          check("a pill's focus target is not a tab stop", hostGroupCard.tabIndex === -1);
-          check("the pill you picked is the current one", currentPill() === pill("Host load"));
-          check("the bar stays in view after the jump", inView(pillBar()));
-          body().dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
-          body().scrollTop = 0;
-          check("scrolling back to the top by hand makes the first pill current", await until(() => currentPill()?.textContent.includes("Agent defaults")), pillState());
-          const sessions = pill("Sessions and limits");
-          const sessionsCard = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "agent-live-runs")?.closest(".gp-card");
-          body().dispatchEvent(new WheelEvent("wheel", { deltaY: 1 }));
-          body().scrollTop += sessionsCard.getBoundingClientRect().top - body().getBoundingClientRect().top;
-          check("scrolling a group's card to the top by hand makes its pill current", await until(() => currentPill() === sessions), pillState());
-          body().dispatchEvent(new WheelEvent("wheel", { deltaY: 1 }));
-          body().scrollTop = body().scrollHeight;
-          check("at the end of the page the last pill is current", await until(() => currentPill()?.textContent.includes("DevMap and Manvi")), pillState());
-          await wait(1700);
-          pill("Manvi").click();
-          await wait(400);
-          const manviRow = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "manvi-policy");
-          const manviTarget = document.activeElement;
-          check("the Manvi pill focuses its first card, inside the Agents panel", panel("agents").contains(manviTarget)
-            && (manviTarget.contains(manviRow) || manviRow.contains(manviTarget)));
-          check("the Manvi pill's target is in view and flashing", inView(manviTarget) && manviTarget.classList.contains("gp-focus-flash"));
-          await typeSearch("swap");
-          check("a search that leaves one group on a page drops its bar", !panel("agents").hidden && pillBar() === null);
-          await typeSearch("");
-          check("clearing the search brings the bar back", pills().length >= 5);
-          tab("updates").click();
-          await wait(60);
-          check("a page that is one group has no bar", !pillBar());
+          check("multi-surface domains render a horizontal underline sub-tab bar above the scroller", subTabs().length === 5
+            && subTabBar().dataset.settingsSubtabs === "system" && !body().contains(subTabBar()));
+          check("a rail tab's hover text lists the domain's groups and settings", tab("code").title.includes("Authors: Author avatars, GitHub profile pictures"));
+
+          // Legacy waylode:open-settings events resolve to the exact (section, subTab, disclosure).
+          window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "mods" } }));
+          await wait(80);
+          check("legacy 'mods' event opens Workspace → Views & Features and expands Mods drawer", !panel("workspace").hidden
+            && subtab("workspace", "views")?.getAttribute("aria-selected") === "true"
+            && disclosureBtn("mods")?.getAttribute("aria-expanded") === "true");
+          window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "updates" } }));
+          await wait(80);
+          check("legacy 'updates' event opens System & Privacy → Updates", !panel("system").hidden
+            && subtab("system", "updates")?.getAttribute("aria-selected") === "true");
+
           tab("terminal").click();
           await wait(400);
-          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering");
+          check("single-sub-tab Terminal domain has no sub-tab bar", !subTabBar());
           check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input"].every((id) =>
             [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
           await typeSearch("voiceover");
           check("a search for one Terminal card shows only that card", !panel("terminal").hidden
             && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).join() === "terminal-input");
           await typeSearch("");
-          tab("profiles").click();
+          tab("workspace").click();
+          await wait(60);
+          subtab("workspace", "profiles").click();
           await wait(400);
-          check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import");
+          check("Profiles sub-tab loads both cards", await until(() => ["profiles-presets", "profiles-portable"].every((id) =>
+            [...panel("workspace").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
           tab("agents").click();
           await wait(60);
-          await wait(1500);
 
           // A request made before the dialog is open waits for it.
           await open(false);

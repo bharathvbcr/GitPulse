@@ -71,13 +71,28 @@ describe("matchSettings", () => {
     expect(two.settings).toContain("diff-whitespace");
   });
 
-  it("keeps a whole category when the category's own name matches", () => {
-    // Searching "graph" should hand back the Graph panel intact, not just the
-    // rows that happen to repeat the word.
-    const graph = SETTINGS_CATALOG.filter((entry) => entry.section === "graph");
-    expect(matchSettings("graph").settings).toEqual(
+  it("keeps a whole sub-tab when the sub-tab's own name matches", () => {
+    // Searching "graph" should hand back the Commit Graph sub-tab intact, not
+    // just the rows that happen to repeat the word.
+    const graph = SETTINGS_CATALOG.filter(
+      (entry) => entry.section === "code" && entry.subTab === "graph",
+    );
+    expect(graph.length).toBeGreaterThan(0);
+    const result = matchSettings("graph");
+    expect(result.settings).toEqual(
       expect.arrayContaining(graph.map((entry) => entry.id)),
     );
+    expect(result.subTabsBySection.get("code")).toContain("graph");
+  });
+
+  it("auto-expands parent disclosures when search matches a hidden power setting", () => {
+    expect(matchSettings("").expandedDisclosures.size).toBe(0);
+    expect(matchSettings("compressor").expandedDisclosures.has("host-load-advanced")).toBe(true);
+    expect(matchSettings("watch scope").expandedDisclosures.has("host-load-advanced")).toBe(true);
+    expect(matchSettings("safe mode").expandedDisclosures.has("mods")).toBe(true);
+    expect(matchSettings("custom launchers").expandedDisclosures.has("agents-advanced")).toBe(true);
+    expect(matchSettings("hotspot").expandedDisclosures.has("awake-network-rules")).toBe(true);
+    expect(matchSettings("mute audio").expandedDisclosures.has("awake-lid-rules")).toBe(true);
   });
 
   it("returns nothing, and no sections, when nothing matches", () => {
@@ -238,7 +253,8 @@ describe("search on a host missing a capability", () => {
       }),
     );
     expect(result.settings).toContain("hide-dock");
-    expect(result.sections).toContain("layout");
+    expect(result.sections).toContain("workspace");
+    expect(result.subTabsBySection.get("workspace")).toContain("layout");
   });
 
   it("keeps a whole-section match free of unsupported controls", () => {
