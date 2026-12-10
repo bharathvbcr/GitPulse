@@ -152,4 +152,54 @@ describe("FindField", () => {
     expect(unsupportedBody).toContain('data-find-mode="find"');
     expect(unsupportedBody).not.toContain("data-goto-line-input");
   });
+
+  it("renders whole-word toggle and inline replace controls, honoring replaceDisabledReason", () => {
+    const { body: activeBody } = render(FindField, {
+      props: {
+        open: true,
+        mode: "find",
+        query: "foo",
+        showWholeWord: true,
+        wholeWord: true,
+        replaceOpen: true,
+        replaceQuery: "bar",
+        label: "Find in file",
+        placeholder: "Find in file…",
+        shortcut: "⌘F",
+        replaceShortcut: "⌥⌘F",
+        status: "1 of 2",
+        hasMatches: true,
+        onstep: () => {},
+        onreplace: () => {},
+        onreplaceall: () => {},
+      },
+    });
+    expect(activeBody).toContain("data-find-whole-word");
+    expect(activeBody).toContain('aria-pressed="true"');
+    expect(activeBody).toContain("data-find-replace-toggle");
+    expect(activeBody).toContain("data-replace-bar");
+    expect(activeBody).toContain("data-replace-input");
+    expect(activeBody).toContain("data-replace-one");
+    expect(activeBody).toContain("data-replace-all");
+
+    const { body: blockedBody } = render(FindField, {
+      props: {
+        open: true,
+        mode: "find",
+        query: "foo",
+        replaceOpen: true,
+        replaceDisabledReason: "This file mixes line endings.",
+        label: "Find in file",
+        placeholder: "Find in file…",
+        shortcut: "⌘F",
+        status: "1 of 2",
+        hasMatches: true,
+        onstep: () => {},
+        onreplace: () => {},
+        onreplaceall: () => {},
+      },
+    });
+    expect(blockedBody).toMatch(/data-replace-one[^>]*disabled|disabled[^>]*data-replace-one/);
+    expect(blockedBody).toMatch(/data-replace-all[^>]*disabled|disabled[^>]*data-replace-all/);
+  });
 });

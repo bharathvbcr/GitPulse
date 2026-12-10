@@ -1,5 +1,42 @@
-import type { ContentMatch, ContentSearchReport, SearchTruncation } from "./types";
+import type { ContentMatch, ContentReplaceFileSpec, ContentSearchReport, SearchTruncation } from "./types";
 import { plural, shortHash } from "../format";
+
+export const DEFAULT_MAX_MATCHES = 500;
+export const MAX_MATCHES_CEILING = 5_000;
+
+/** Splits a comma- or newline-delimited glob input into trimmed non-empty patterns. */
+export function parseGlobList(raw: string): string[] {
+  return raw
+    .split(/[,\n]/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+/** Stable key for per-match opt-out selection in staged repository replace. */
+export function matchSelectionKey(path: string, line: number): string {
+  return `${path}\u0000${line}`;
+}
+
+/**
+ * Builds the `cmd_replace_content` target list from a search report's matches,
+ * omitting any `(path, line)` keys present in `excluded`.
+ */
+export function buildReplaceTargets(
+  matches: readonly ContentMatch[],
+  excluded: ReadonlySet<string>,
+): ContentReplaceFileSpec[] {
+  const byFile = new Map<string, number[]>();
+  for (const match of matches) {
+    if (excluded.has(matchSelectionKey(match.path, match.line))) continue;
+    let lines = byFile.get(match.path);
+    if (!lines) {
+      lines = [];
+      byFile.set(match.path, lines);
+    }
+    if (!lines.includes(match.line)) lines.push(match.line);
+  }
+  return [...byFile].map(([path, lines]) => ({ path, lines }));
+}
 
 /** Matches grouped by file, in the order the search engine reported the files. */
 export function groupByFile(matches: readonly ContentMatch[]): { path: string; matches: ContentMatch[] }[] {

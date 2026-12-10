@@ -7,7 +7,9 @@
 export interface FileSearchController {
   openFind(seed?: string): void;
   openLine(): void;
+  openReplace?(seed?: string): void;
   readonly canGoToLine: boolean;
+  readonly canReplace?: boolean;
 }
 
 export const MAX_SELECTION_SEED = 200;
@@ -80,7 +82,7 @@ export function fileSearchControl(
  */
 export function triggerFileSearch(
   scopeRoot: ParentNode | null | undefined,
-  kind: "find" | "line",
+  kind: "find" | "line" | "replace",
   seed?: string,
 ): boolean {
   if (!scopeRoot) return false;
@@ -90,7 +92,9 @@ export function triggerFileSearch(
     const controller = controllers.get(el);
     if (!controller) continue;
     if (kind === "line" && !controller.canGoToLine) continue;
+    if (kind === "replace" && (!controller.openReplace || !controller.canReplace)) continue;
     if (kind === "line") controller.openLine();
+    else if (kind === "replace") controller.openReplace?.(seed);
     else controller.openFind(seed);
     return true;
   }

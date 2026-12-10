@@ -355,6 +355,7 @@
     "allow-cmd-scan-deps-health",
     "allow-cmd-scan-secrets",
     "allow-cmd-search-content",
+    "allow-cmd-replace-content",
     "allow-cmd-session-alerts",
     "allow-cmd-session-alerts-save",
     "allow-cmd-session-alerts-visible",

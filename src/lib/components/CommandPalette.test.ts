@@ -93,4 +93,31 @@ describe("CommandPalette", () => {
     expect(source).toContain("data-palette-notice");
     expect(source).toContain("data-palette-badge");
   });
+
+  it("reveals target lines and switches to Edit lens for symbol and workspace hits", () => {
+    const selectFn = source.slice(
+      source.indexOf("function selectFile("),
+      source.indexOf("async function openWorkspaceHit("),
+    );
+    expect(selectFn).toContain("requestReveal(path, line)");
+    expect(selectFn).toContain('setEditorLens("edit")');
+    expect(selectFn.indexOf("requestReveal(path, line)")).toBeLessThan(
+      selectFn.indexOf("repoStore.selectFilePath(path)"),
+    );
+    expect(source).toContain("selectFile(hit.file_path, hit.span_start_line)");
+    expect(source).toContain("openWorkspaceHit(root, hit.file_path, hit.span_start_line)");
+  });
+
+  it("opens Files (/) on Cmd/Ctrl+P and Symbols (:) on Cmd/Ctrl+Shift+O with shell/modal guards", () => {
+    const handler = source.slice(
+      source.indexOf("function handleKeyDown("),
+      source.indexOf("if (!isOpen) return;"),
+    );
+    expect(handler).toContain('key === "p"');
+    expect(handler).toContain('requestOpen("/")');
+    expect(handler).toContain('key === "o"');
+    expect(handler).toContain('requestOpen(":")');
+    expect(handler).toContain("if (shellOwnsKey(event)) return;");
+    expect(handler).toContain("if (modalOccupied()) return;");
+  });
 });

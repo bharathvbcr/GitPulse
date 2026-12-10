@@ -66,6 +66,15 @@ pub struct ContentSearchOptions {
     pub fixed_strings: bool,
     #[serde(default)]
     pub ignore_case: bool,
+    /// Match whole words only (`git grep -w`).
+    #[serde(default)]
+    pub word_regexp: bool,
+    /// Path globs to include (translated to `:(glob)` git pathspecs).
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    /// Path globs to exclude (translated to `:(exclude,glob)` git pathspecs).
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
     /// Search this revision's tree instead of the working tree.
     #[serde(default)]
     pub revision: Option<String>,
@@ -73,6 +82,65 @@ pub struct ContentSearchOptions {
     /// clamped to [`MAX_MATCHES_CEILING`].
     #[serde(default)]
     pub max_matches: Option<usize>,
+}
+
+impl ContentSearchOptions {
+    /// Returns true when the active search options require `git grep` because
+    /// the current `dcgrep` v1 protocol does not support them.
+    pub(crate) fn requires_git_grep(&self) -> bool {
+        self.word_regexp
+            || self.include_globs.iter().any(|g| !g.trim().is_empty())
+            || self.exclude_globs.iter().any(|g| !g.trim().is_empty())
+    }
+}
+
+/// Maximum number of include or exclude globs accepted in one search.
+const MAX_GLOB_COUNT: usize = 64;
+/// Maximum byte length of a single user glob.
+const MAX_GLOB_BYTES: usize = 256;
+/// Maximum file size eligible for repository-wide find-and-replace (16 MiB).
+const MAX_REPLACE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Compiled regex size ceiling for repository-wide find-and-replace.
+const REPLACE_REGEX_SIZE_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Options for repository-wide find-and-replace.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContentReplaceOptions {
+    #[serde(default)]
+    pub fixed_strings: bool,
+    #[serde(default)]
+    pub ignore_case: bool,
+    #[serde(default)]
+    pub word_regexp: bool,
+    /// When true, computes exact counts and skipped files without writing to disk.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One file targeted by repository-wide find-and-replace, optionally restricted
+/// to a specific set of 1-based line numbers (for per-match opt-out).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContentReplaceFileSpec {
+    pub path: String,
+    #[serde(default)]
+    pub lines: Option<Vec<u64>>,
+}
+
+/// A target file skipped during find-and-replace, with the reason why.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContentReplaceSkipped {
+    pub path: String,
+    pub reason: String,
+}
+
+/// Summary of a dry-run or applied repository-wide find-and-replace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContentReplaceReport {
+    pub dry_run: bool,
+    pub files_matched: usize,
+    pub files_modified: usize,
+    pub replacements: usize,
+    pub skipped: Vec<ContentReplaceSkipped>,
 }
 
 /// Counts complete records as they stream and stops git one past the limit,
@@ -125,9 +193,60 @@ fn validate_pattern(pattern: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+fn normalize_user_glob(raw: &str) -> Result<Option<String>, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_GLOB_BYTES {
+        return Err(format!("Path filter exceeds {MAX_GLOB_BYTES} bytes").into());
+    }
+    if trimmed.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+        return Err("Path filters must be single-line".into());
+    }
+    if trimmed.starts_with(':') {
+        return Err("Path filters cannot start with ':'".into());
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let stripped = normalized.trim_start_matches("./").trim_start_matches('/');
+    if stripped.is_empty() {
+        return Ok(None);
+    }
+    if stripped.split('/').any(|seg| seg == "..") {
+        return Err("Path filters cannot contain '..'".into());
+    }
+    let expanded = if stripped.ends_with('/') {
+        format!("{stripped}**")
+    } else if !stripped.contains('/') && !stripped.starts_with("**/") {
+        format!("**/{stripped}")
+    } else {
+        stripped.to_string()
+    };
+    Ok(Some(expanded))
+}
+
+fn build_user_pathspecs(options: &ContentSearchOptions) -> Result<Vec<String>, CommandError> {
+    if options.include_globs.len() > MAX_GLOB_COUNT || options.exclude_globs.len() > MAX_GLOB_COUNT
+    {
+        return Err(format!("At most {MAX_GLOB_COUNT} path filters are supported").into());
+    }
+    let mut specs = Vec::new();
+    for raw in &options.include_globs {
+        if let Some(glob) = normalize_user_glob(raw)? {
+            specs.push(format!(":(glob){glob}"));
+        }
+    }
+    for raw in &options.exclude_globs {
+        if let Some(glob) = normalize_user_glob(raw)? {
+            specs.push(format!(":(exclude,glob){glob}"));
+        }
+    }
+    Ok(specs)
+}
+
 /// The `git grep` argv after `git`. `-e` always introduces the pattern, so a
 /// pattern beginning with `-` is a pattern, never an option; `--` closes the
-/// options before the (absent) pathspec.
+/// options before the pathspecs.
 fn grep_args<'a>(
     pattern: &'a str,
     options: &ContentSearchOptions,
@@ -147,6 +266,9 @@ fn grep_args<'a>(
     args.push(if options.fixed_strings { "-F" } else { "-E" });
     if options.ignore_case {
         args.push("-i");
+    }
+    if options.word_regexp {
+        args.push("-w");
     }
     if revision.is_none() {
         args.push("--untracked");
@@ -261,6 +383,9 @@ fn grep_tracked_args<'a>(pattern: &'a str, options: &ContentSearchOptions) -> Ve
     if options.ignore_case {
         args.push("-i");
     }
+    if options.word_regexp {
+        args.push("-w");
+    }
     args.extend(["-e", pattern, "--"]);
     args
 }
@@ -313,23 +438,29 @@ fn has_devcouncil_dcgrep_segment(path: &str) -> bool {
 
 fn list_tracked_ignored_paths(
     repo: &Path,
+    user_pathspecs: &[String],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Result<Vec<String>, ContentSearchReport>, CommandError> {
     let mut observer = CancelOnlyObserver {
         user_cancel: cancelled,
         user_cancelled: false,
     };
+    let mut ls_args = vec![
+        "-c",
+        "core.quotepath=off",
+        "ls-files",
+        "-c",
+        "-i",
+        "--exclude-standard",
+        "-z",
+    ];
+    if !user_pathspecs.is_empty() {
+        ls_args.push("--");
+        ls_args.extend(user_pathspecs.iter().map(String::as_str));
+    }
     let run = match git_cli::git_observed(
         repo,
-        &[
-            "-c",
-            "core.quotepath=off",
-            "ls-files",
-            "-c",
-            "-i",
-            "--exclude-standard",
-            "-z",
-        ],
+        &ls_args,
         SEARCH_TIMEOUT,
         MAX_SEARCH_OUTPUT_BYTES,
         &mut observer,
@@ -418,6 +549,7 @@ pub fn search(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ContentSearchReport, CommandError> {
     validate_pattern(pattern)?;
+    let user_pathspecs = build_user_pathspecs(options)?;
     let repo = validate_repo(repo_path)?;
     let limit = options
         .max_matches
@@ -432,7 +564,7 @@ pub fn search(
         Some(revision) => Some(peel_commit(&repo, revision)?),
         None => None,
     };
-    if revision.is_none() {
+    if revision.is_none() && !options.requires_git_grep() {
         if let Some(report) =
             crate::engine::dcgrep::search_working_tree(&repo, pattern, options, limit, cancelled)?
         {
@@ -452,6 +584,7 @@ pub fn search(
     if revision.is_none() {
         args.extend_from_slice(EXCLUDED_DCGREP_PATHSPECS);
     }
+    args.extend(user_pathspecs.iter().map(String::as_str));
     let mut report = run_git_grep(&repo, &args, limit, revision.clone(), cancelled)?;
     if revision.is_some()
         || cancelled()
@@ -466,7 +599,7 @@ pub fn search(
     // ignored paths via `git ls-files -c -i --exclude-standard -z` and search
     // them through the tracked index view so File Explorer and Content Search
     // cover the exact same working-tree files.
-    let tracked_ignored = match list_tracked_ignored_paths(&repo, cancelled)? {
+    let tracked_ignored = match list_tracked_ignored_paths(&repo, &user_pathspecs, cancelled)? {
         Ok(paths) => paths,
         Err(early_report) => {
             if early_report.truncated_reason.as_deref() == Some("cancelled") || cancelled() {
@@ -514,6 +647,7 @@ pub fn search(
     } else {
         let mut tracked_args = grep_tracked_args(pattern, options);
         tracked_args.extend_from_slice(EXCLUDED_DCGREP_PATHSPECS);
+        tracked_args.extend(user_pathspecs.iter().map(String::as_str));
         let extra = run_git_grep(&repo, &tracked_args, limit, None, cancelled)?;
         if extra.truncated_reason.as_deref() == Some("cancelled") || cancelled() {
             return Ok(cancelled_report(None));
@@ -662,6 +796,247 @@ fn report_from_run(
         truncated: truncated_reason.is_some(),
         truncated_reason: truncated_reason.map(String::from),
         revision,
+    })
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn match_has_word_boundaries(line: &str, start: usize, end: usize) -> bool {
+    let before_ok = line[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !is_word_char(ch));
+    let after_ok = line[end..]
+        .chars()
+        .next()
+        .is_none_or(|ch| !is_word_char(ch));
+    before_ok && after_ok
+}
+
+fn replace_in_line(
+    line: &str,
+    regex: &regex::Regex,
+    replacement: &str,
+    fixed_strings: bool,
+    word_regexp: bool,
+) -> (String, usize) {
+    let mut out = String::with_capacity(line.len());
+    let mut last_end = 0usize;
+    let mut count = 0usize;
+    for caps in regex.captures_iter(line) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        if m.start() == m.end() {
+            continue;
+        }
+        if word_regexp && !match_has_word_boundaries(line, m.start(), m.end()) {
+            continue;
+        }
+        out.push_str(&line[last_end..m.start()]);
+        if fixed_strings {
+            out.push_str(replacement);
+        } else {
+            caps.expand(replacement, &mut out);
+        }
+        last_end = m.end();
+        count += 1;
+    }
+    if count == 0 {
+        return (line.to_string(), 0);
+    }
+    out.push_str(&line[last_end..]);
+    (out, count)
+}
+
+/// Replaces matches across selected working-tree files (and optional 1-based
+/// line subsets) with UTF-8 / mixed-EOL safety checks and atomic file writes.
+///
+/// When `options.dry_run` is true, no files are written and the report returns
+/// exact affected-file, replacement, and skipped-file counts.
+pub fn replace_content(
+    repo_path: &str,
+    pattern: &str,
+    replacement: &str,
+    options: &ContentReplaceOptions,
+    targets: &[ContentReplaceFileSpec],
+    mut check_policy: impl FnMut(&str) -> Result<(), String>,
+) -> Result<ContentReplaceReport, CommandError> {
+    validate_pattern(pattern)?;
+    let repo = validate_repo(repo_path)?;
+    if targets.is_empty() {
+        return Ok(ContentReplaceReport {
+            dry_run: options.dry_run,
+            files_matched: 0,
+            files_modified: 0,
+            replacements: 0,
+            skipped: Vec::new(),
+        });
+    }
+
+    let regex_source = if options.fixed_strings {
+        regex::escape(pattern)
+    } else {
+        pattern.to_string()
+    };
+    let compiled = regex::RegexBuilder::new(&regex_source)
+        .case_insensitive(options.ignore_case)
+        .size_limit(REPLACE_REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|err| CommandError::from(format!("Invalid search pattern: {err}")))?;
+
+    let mut files_matched = 0usize;
+    let mut files_modified = 0usize;
+    let mut replacements = 0usize;
+    let mut skipped = Vec::new();
+    let mut seen_paths = std::collections::HashSet::new();
+
+    for target in targets {
+        if !seen_paths.insert(target.path.as_str()) {
+            continue;
+        }
+        let abs_path = match git_cli::sandbox_join_write(&repo, &target.path) {
+            Ok(path) => path,
+            Err(err) => {
+                skipped.push(ContentReplaceSkipped {
+                    path: target.path.clone(),
+                    reason: err.into_message(),
+                });
+                continue;
+            }
+        };
+        let meta = match std::fs::metadata(&abs_path) {
+            Ok(meta) => meta,
+            Err(err) => {
+                skipped.push(ContentReplaceSkipped {
+                    path: target.path.clone(),
+                    reason: format!("Could not read file: {err}"),
+                });
+                continue;
+            }
+        };
+        if !meta.is_file() {
+            skipped.push(ContentReplaceSkipped {
+                path: target.path.clone(),
+                reason: "Not a regular file".into(),
+            });
+            continue;
+        }
+        if meta.len() > MAX_REPLACE_FILE_BYTES {
+            skipped.push(ContentReplaceSkipped {
+                path: target.path.clone(),
+                reason: "File exceeds the 16 MiB replace size limit".into(),
+            });
+            continue;
+        }
+        let bytes = match std::fs::read(&abs_path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                skipped.push(ContentReplaceSkipped {
+                    path: target.path.clone(),
+                    reason: format!("Could not read file: {err}"),
+                });
+                continue;
+            }
+        };
+
+        let invalid_utf8 = crate::engine::text_shape::invalid_utf8_bytes(&bytes);
+        if invalid_utf8 > 0 {
+            skipped.push(ContentReplaceSkipped {
+                path: target.path.clone(),
+                reason: format!(
+                    "Skipped: {invalid_utf8} byte(s) are not valid UTF-8 and cannot be edited safely"
+                ),
+            });
+            continue;
+        }
+        if crate::engine::text_shape::line_ending(&bytes)
+            == crate::engine::text_shape::LineEnding::Mixed
+        {
+            skipped.push(ContentReplaceSkipped {
+                path: target.path.clone(),
+                reason: "Skipped: file mixes line endings and cannot be rewritten safely".into(),
+            });
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            skipped.push(ContentReplaceSkipped {
+                path: target.path.clone(),
+                reason: "Skipped: file is not valid UTF-8".into(),
+            });
+            continue;
+        };
+
+        let lf_text = text.replace("\r\n", "\n");
+        let allowed_lines: Option<std::collections::HashSet<u64>> = target
+            .lines
+            .as_ref()
+            .map(|lines| lines.iter().copied().collect());
+        let mut file_replacements = 0usize;
+        let mut updated_lines = Vec::new();
+        for (idx, line) in lf_text.split('\n').enumerate() {
+            let line_num = (idx + 1) as u64;
+            if let Some(ref allowed) = allowed_lines {
+                if !allowed.contains(&line_num) {
+                    updated_lines.push(line.to_string());
+                    continue;
+                }
+            }
+            let (replaced_line, count) = replace_in_line(
+                line,
+                &compiled,
+                replacement,
+                options.fixed_strings,
+                options.word_regexp,
+            );
+            file_replacements += count;
+            updated_lines.push(replaced_line);
+        }
+
+        if file_replacements == 0 {
+            continue;
+        }
+        files_matched += 1;
+        replacements += file_replacements;
+
+        if options.dry_run {
+            continue;
+        }
+        if let Err(reason) = check_policy(&target.path) {
+            skipped.push(ContentReplaceSkipped {
+                path: target.path.clone(),
+                reason,
+            });
+            continue;
+        }
+        let updated_lf = updated_lines.join("\n");
+        let expected_base = crate::diff::content_token(Some(&bytes));
+        match git_cli::sandbox_save_edited_text(
+            repo_path,
+            &target.path,
+            &updated_lf,
+            Some(&expected_base),
+        ) {
+            Ok(_) => {
+                files_modified += 1;
+            }
+            Err(err) => {
+                skipped.push(ContentReplaceSkipped {
+                    path: target.path.clone(),
+                    reason: err.to_string(),
+                });
+            }
+        }
+    }
+
+    Ok(ContentReplaceReport {
+        dry_run: options.dry_run,
+        files_matched,
+        files_modified,
+        replacements,
+        skipped,
     })
 }
 
@@ -862,7 +1237,7 @@ mod tests {
         git(&["add", "-f", "ign", "sub/.devcouncil/dcgrep/idx.txt"]);
         git(&["commit", "-q", "-m", "init"]);
 
-        let tracked = list_tracked_ignored_paths(root, &|| false)
+        let tracked = list_tracked_ignored_paths(root, &[], &|| false)
             .unwrap()
             .expect("tracked paths ok");
         assert_eq!(tracked.len(), 215);
@@ -894,5 +1269,216 @@ mod tests {
             .iter()
             .any(|m| m.path == "sub/.devcouncil/config.yaml"));
         assert!(!report.matches.iter().any(|m| m.path.contains("dcgrep")));
+    }
+
+    #[test]
+    fn grep_args_includes_word_regexp_and_pathspecs_validate_globs() {
+        let opts = ContentSearchOptions {
+            fixed_strings: true,
+            ignore_case: false,
+            word_regexp: true,
+            include_globs: vec!["src/**".into(), "*.ts".into()],
+            exclude_globs: vec!["**/*.test.ts".into()],
+            ..Default::default()
+        };
+        assert!(opts.requires_git_grep());
+        let args = grep_args("needle", &opts, None);
+        assert!(args.contains(&"-w"));
+        let tracked = grep_tracked_args("needle", &opts);
+        assert!(tracked.contains(&"-w"));
+
+        let specs = build_user_pathspecs(&opts).unwrap();
+        assert_eq!(
+            specs,
+            vec![
+                ":(glob)src/**",
+                ":(glob)**/*.ts",
+                ":(exclude,glob)**/*.test.ts",
+            ]
+        );
+
+        let bad_magic = ContentSearchOptions {
+            include_globs: vec![":(top)src/**".into()],
+            ..Default::default()
+        };
+        assert!(build_user_pathspecs(&bad_magic).is_err());
+
+        let bad_traversal = ContentSearchOptions {
+            exclude_globs: vec!["../secret/**".into()],
+            ..Default::default()
+        };
+        assert!(build_user_pathspecs(&bad_traversal).is_err());
+    }
+
+    #[test]
+    fn search_applies_include_exclude_globs_and_word_regexp() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let cmd = crate::engine::process::build_capture_command(
+                "git",
+                args,
+                Some(root),
+                &[],
+                None,
+                None,
+            );
+            let run = crate::engine::process::run_bounded_capped(
+                cmd,
+                "git test helper",
+                std::time::Duration::from_secs(10),
+                None,
+                1024 * 1024,
+            )
+            .expect("run git");
+            assert!(run.success, "git {:?} failed", args);
+            if args.first() == Some(&"init") {
+                crate::test_support::trust_repo(root);
+            }
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            "const foo = 1;\nconst foobar = 2;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/app.test.ts"), "const foo = 1;\n").unwrap();
+        std::fs::write(root.join("outside.ts"), "const foo = 1;\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let opts = ContentSearchOptions {
+            fixed_strings: true,
+            ignore_case: false,
+            word_regexp: true,
+            include_globs: vec!["src/**".into()],
+            exclude_globs: vec!["**/*.test.ts".into()],
+            ..Default::default()
+        };
+        let report = search(root.to_str().unwrap(), "foo", &opts, &|| false).unwrap();
+        assert_eq!(report.matches.len(), 1);
+        assert_eq!(report.matches[0].path, "src/app.ts");
+        assert_eq!(report.matches[0].line, 1);
+    }
+
+    #[test]
+    fn replace_content_respects_dry_run_line_selection_crlf_and_skips_unsafe_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let cmd = crate::engine::process::build_capture_command(
+                "git",
+                args,
+                Some(root),
+                &[],
+                None,
+                None,
+            );
+            let run = crate::engine::process::run_bounded_capped(
+                cmd,
+                "git test helper",
+                std::time::Duration::from_secs(10),
+                None,
+                1024 * 1024,
+            )
+            .expect("run git");
+            assert!(run.success, "git {:?} failed", args);
+            if args.first() == Some(&"init") {
+                crate::test_support::trust_repo(root);
+            }
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::write(root.join("lf.txt"), "foo bar\nfoo baz\nfoobar\n").unwrap();
+        std::fs::write(root.join("crlf.txt"), b"foo one\r\nfoo two\r\n").unwrap();
+        std::fs::write(root.join("mixed.txt"), b"foo one\r\nfoo two\n").unwrap();
+        std::fs::write(root.join("bad_utf8.txt"), b"foo \xe9\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let targets = vec![
+            ContentReplaceFileSpec {
+                path: "lf.txt".into(),
+                lines: Some(vec![1]),
+            },
+            ContentReplaceFileSpec {
+                path: "crlf.txt".into(),
+                lines: None,
+            },
+            ContentReplaceFileSpec {
+                path: "mixed.txt".into(),
+                lines: None,
+            },
+            ContentReplaceFileSpec {
+                path: "bad_utf8.txt".into(),
+                lines: None,
+            },
+        ];
+
+        // Dry run counts matches and skips unsafe files without writing.
+        let dry = replace_content(
+            root.to_str().unwrap(),
+            "foo",
+            "qux",
+            &ContentReplaceOptions {
+                fixed_strings: true,
+                ignore_case: false,
+                word_regexp: true,
+                dry_run: true,
+            },
+            &targets,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.files_matched, 2);
+        assert_eq!(dry.files_modified, 0);
+        assert_eq!(dry.replacements, 3);
+        assert_eq!(dry.skipped.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(root.join("lf.txt")).unwrap(),
+            "foo bar\nfoo baz\nfoobar\n"
+        );
+
+        // Real run updates only selected lines, preserves CRLF, and leaves unsafe files untouched.
+        let applied = replace_content(
+            root.to_str().unwrap(),
+            "foo",
+            "qux",
+            &ContentReplaceOptions {
+                fixed_strings: true,
+                ignore_case: false,
+                word_regexp: true,
+                dry_run: false,
+            },
+            &targets,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(!applied.dry_run);
+        assert_eq!(applied.files_matched, 2);
+        assert_eq!(applied.files_modified, 2);
+        assert_eq!(applied.replacements, 3);
+        assert_eq!(applied.skipped.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(root.join("lf.txt")).unwrap(),
+            "qux bar\nfoo baz\nfoobar\n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("crlf.txt")).unwrap(),
+            b"qux one\r\nqux two\r\n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("mixed.txt")).unwrap(),
+            b"foo one\r\nfoo two\n"
+        );
+        assert_eq!(
+            std::fs::read(root.join("bad_utf8.txt")).unwrap(),
+            b"foo \xe9\n"
+        );
     }
 }
