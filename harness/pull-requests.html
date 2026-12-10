@@ -30,7 +30,7 @@
         head_ref: "feat/search", base_ref: "main", head_oid: HEAD,
         body: number === 8 ? LONG_BODY : number === 9 ? "" : "Adds repository search.", body_truncated: number === 8,
         additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN",
-        review_decision: number === 7 ? "" : "APPROVED", ci_status: number === 7 ? "failure" : "success",
+        review_decision: number === 7 ? "" : "APPROVED", ci_status: number === 7 ? "failure" : "success", commits: [],
         checks: number === 7 ? [
           {
             name: "rust-tests", workflow_name: "CI", status: "failure", conclusion: "FAILURE",

@@ -20,7 +20,8 @@
 
 /** Where a rail's entries came from. `none` renders no rail at all. */
 import { hasUnstagedChanges, statusForSide } from "../files/fileStatus";
-export type RailSource = "commit" | "compare" | "worktree" | "none";
+import type { UnifiedFileStatus, UnifiedPatchFile } from "./unifiedPatch";
+export type RailSource = "commit" | "compare" | "worktree" | "pr" | "none";
 
 export interface RailEntry {
   path: string;
@@ -146,6 +147,60 @@ export function buildFileRail(input: RailInput): FileRail {
   }
 
   return EMPTY_RAIL;
+}
+
+function unifiedStatusCode(status: UnifiedFileStatus): string {
+  switch (status) {
+    case "added":
+      return "A";
+    case "deleted":
+      return "D";
+    case "renamed":
+      return "R";
+    case "binary":
+      return "B";
+    case "modified":
+    default:
+      return "M";
+  }
+}
+
+export interface UnifiedPatchRailOptions {
+  /** Whether the entries belong to an entire PR or a single commit within it. */
+  source?: Exclude<RailSource, "none" | "worktree">;
+  /** True when the underlying patch payload was truncated at MAX_PR_DIFF_BYTES. */
+  truncated?: boolean;
+  /** True file count reported by the PR metadata when known and larger than `files.length`. */
+  totalCount?: number;
+}
+
+/**
+ * Pure adapter that maps parsed unified-patch files (`splitUnifiedPatch`) into
+ * a `FileRail` consumable by `DiffFileRail`.
+ */
+export function buildUnifiedPatchRail(
+  files: readonly UnifiedPatchFile[],
+  options: UnifiedPatchRailOptions = {},
+): FileRail {
+  if (files.length === 0) return EMPTY_RAIL;
+  const truncated = Boolean(options.truncated);
+  const totalCount =
+    truncated && (options.totalCount ?? 0) > files.length
+      ? (options.totalCount ?? 0)
+      : 0;
+  return {
+    source: options.source ?? "pr",
+    entries: files.map((file) => ({
+      path: file.path,
+      oldPath: file.oldPath ?? undefined,
+      statusCode: unifiedStatusCode(file.status),
+      additions: file.additions,
+      deletions: file.deletions,
+      isStaged: false,
+    })),
+    truncated,
+    totalCount,
+  };
 }
 
 /**

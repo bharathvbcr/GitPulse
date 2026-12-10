@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   EMPTY_RAIL,
   buildFileRail,
+  buildUnifiedPatchRail,
   churnLabel,
   entryKey,
   isCurrent,
@@ -228,4 +229,86 @@ it("a native mixed status exposes both sides with separate churn", () => {
   })] }));
   expect(rail.entries.map(e => [e.isStaged, e.additions, e.deletions])).toEqual([[true, 1, 1], [false, 2, 1]]);
   expect(new Set(rail.entries.map(entryKey)).size).toBe(2);
+});
+
+describe("buildUnifiedPatchRail", () => {
+  it("returns EMPTY_RAIL when no unified patch files are present", () => {
+    expect(buildUnifiedPatchRail([])).toEqual(EMPTY_RAIL);
+  });
+
+  it("maps UnifiedPatchFile entries into FileRail entries with status codes, churn, and rename metadata", () => {
+    const rail = buildUnifiedPatchRail(
+      [
+        {
+          path: "src/new.ts",
+          oldPath: null,
+          status: "added",
+          additions: 12,
+          deletions: 0,
+          binary: false,
+          hunks: [],
+        },
+        {
+          path: "src/renamed.ts",
+          oldPath: "src/old.ts",
+          status: "renamed",
+          additions: 3,
+          deletions: 1,
+          binary: false,
+          hunks: [],
+        },
+        {
+          path: "src/gone.ts",
+          oldPath: null,
+          status: "deleted",
+          additions: 0,
+          deletions: 8,
+          binary: false,
+          hunks: [],
+        },
+        {
+          path: "assets/logo.png",
+          oldPath: null,
+          status: "binary",
+          additions: 0,
+          deletions: 0,
+          binary: true,
+          hunks: [],
+        },
+      ],
+      { source: "pr", truncated: true, totalCount: 15 },
+    );
+
+    expect(rail.source).toBe("pr");
+    expect(rail.truncated).toBe(true);
+    expect(rail.totalCount).toBe(15);
+    expect(rail.entries).toEqual([
+      { path: "src/new.ts", oldPath: undefined, statusCode: "A", additions: 12, deletions: 0, isStaged: false },
+      { path: "src/renamed.ts", oldPath: "src/old.ts", statusCode: "R", additions: 3, deletions: 1, isStaged: false },
+      { path: "src/gone.ts", oldPath: undefined, statusCode: "D", additions: 0, deletions: 8, isStaged: false },
+      { path: "assets/logo.png", oldPath: undefined, statusCode: "B", additions: 0, deletions: 0, isStaged: false },
+    ]);
+  });
+
+  it("supports commit source and suppresses totalCount when not truncated", () => {
+    const rail = buildUnifiedPatchRail(
+      [
+        {
+          path: "src/app.ts",
+          oldPath: null,
+          status: "modified",
+          additions: 2,
+          deletions: 1,
+          binary: false,
+          hunks: [],
+        },
+      ],
+      { source: "commit", truncated: false, totalCount: 10 },
+    );
+
+    expect(rail.source).toBe("commit");
+    expect(rail.truncated).toBe(false);
+    expect(rail.totalCount).toBe(0);
+    expect(rail.entries[0]?.statusCode).toBe("M");
+  });
 });

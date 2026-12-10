@@ -49,12 +49,14 @@
     X,
     ChevronDown,
     KeyRound,
+    FileDiff,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
   import ForgeAccountsDrawer from "./forge/ForgeAccountsDrawer.svelte";
   import RunLogModal from "./github/RunLogModal.svelte";
+  import PullRequestReviewDrawer from "./github/PullRequestReviewDrawer.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -271,6 +273,8 @@
       }
     });
   });
+  /** The pull request currently open in the full-height review drawer, if any. */
+  let reviewingPr = $state<{ number: number; title: string } | null>(null);
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
@@ -1665,6 +1669,18 @@
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
+                      {#if activeForgeKind === "git_hub"}
+                      <button
+                        type="button"
+                        onclick={() => (reviewingPr = { number: pr.number, title: pr.title })}
+                        class="gp-icon-btn hover:text-accent"
+                        title="Open PR review drawer"
+                        aria-label={`Open review drawer for pull request #${pr.number}`}
+                        data-testid="pr-open-review-drawer"
+                      >
+                        <FileDiff size={14} />
+                      </button>
+                      {/if}
                       <button
                         type="button"
                         onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
@@ -1723,6 +1739,9 @@
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
                       onWorktreeOpened={(message) => openedInWorktree(message)}
                       onBusyChange={(busy) => (detailBusy = busy)}
+                      onOpenReviewDrawer={activeForgeKind === "git_hub"
+                        ? () => (reviewingPr = { number: pr.number, title: pr.title })
+                        : undefined}
                     />
                   {/if}
                   </div>
@@ -1761,6 +1780,17 @@
             {/if}
           {/if}
         </section>
+
+        {#if reviewingPr && $repoStore.currentPath && activeForgeKind === "git_hub"}
+          <PullRequestReviewDrawer
+            repoPath={$repoStore.currentPath}
+            number={reviewingPr.number}
+            slug="{ctx.owner}/{ctx.repo}"
+            remoteName={selectedRemote}
+            initialTitle={reviewingPr.title}
+            onClose={() => (reviewingPr = null)}
+          />
+        {/if}
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">

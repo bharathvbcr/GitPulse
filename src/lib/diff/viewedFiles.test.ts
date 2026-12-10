@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { stepUnviewedFile, viewedFilesStore } from "./viewedFiles";
+import { prViewedScopeKey, stepUnviewedFile, viewedFilesStore } from "./viewedFiles";
 import { buildFileRail } from "./fileRail";
 
 function createMemoryStorage() {
@@ -50,6 +50,25 @@ describe("viewedFilesStore", () => {
 
     viewedFilesStore.setViewed(scopeA, "src/a.ts", false);
     expect([...viewedFilesStore.getSet(scopeA)]).toEqual(["src/b.ts"]);
+  });
+
+  it("scopes PR viewed paths by repoPath, number, head_oid, and selectedCommit", () => {
+    const allKey = prViewedScopeKey("/repo", 42, "head111", "");
+    const commitKey = prViewedScopeKey("/repo", 42, "head111", "abc1234");
+    const newHeadKey = prViewedScopeKey("/repo", 42, "head222", "");
+
+    expect(allKey).toBe("pr:/repo:42:head111:all");
+    expect(commitKey).toBe("pr:/repo:42:head111:abc1234");
+    expect(newHeadKey).toBe("pr:/repo:42:head222:all");
+
+    viewedFilesStore.setViewed(allKey, "src/a.ts", true);
+    viewedFilesStore.setViewed(commitKey, "src/b.ts", true);
+
+    expect(viewedFilesStore.getSet(allKey).has("src/a.ts")).toBe(true);
+    expect(viewedFilesStore.getSet(allKey).has("src/b.ts")).toBe(false);
+    expect(viewedFilesStore.getSet(commitKey).has("src/b.ts")).toBe(true);
+    // A new head_oid starts a fresh viewed scope so updated files are not missed.
+    expect(viewedFilesStore.getSet(newHeadKey).size).toBe(0);
   });
 });
 

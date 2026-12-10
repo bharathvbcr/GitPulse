@@ -72,7 +72,7 @@
     type AddReviewCommentInput,
     type ReviewComment,
   } from "../../diff/reviewComments";
-  import { viewedFilesStore } from "../../diff/viewedFiles";
+  import { prViewedScopeKey, viewedFilesStore } from "../../diff/viewedFiles";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
@@ -113,6 +113,7 @@
     onCheckedOut,
     onWorktreeOpened,
     onBusyChange,
+    onOpenReviewDrawer,
   }: {
     repoPath: string;
     number: number;
@@ -135,6 +136,8 @@
     onWorktreeOpened?: (message: string) => void;
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
+    /** Launches the dedicated full-height PR review drawer for this pull request. */
+    onOpenReviewDrawer?: () => void;
   } = $props();
 
   const resolvedKind = $derived<ForgeKind>(forgeKind ?? "git_hub");
@@ -475,8 +478,9 @@
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   // Viewed state is scoped per commit so ticking a file in one commit's diff
   // does not hide it in the whole-PR view.
+  // Same key the full-height review drawer uses, so both views share ticks.
   const viewedScopeKey = $derived(
-    `pr:${repoPath}:${number}:${detail?.head_oid ?? ""}:${selectedCommitSha || "all"}`,
+    prViewedScopeKey(repoPath, number, detail?.head_oid ?? "", selectedCommitSha),
   );
   const viewedPaths = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
 
@@ -1051,7 +1055,8 @@
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
-    <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
+    <div class="my-2 flex flex-wrap items-center justify-between gap-2">
+    <div class="gp-segmented inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
       <button
         type="button"
         role="tab"
@@ -1090,6 +1095,18 @@
           <span>Files ({detail.changed_files})</span>
         </button>
       {/if}
+    </div>
+    {#if onOpenReviewDrawer}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="pr-detail-open-review-drawer"
+        onclick={onOpenReviewDrawer}
+      >
+        Open review drawer
+      </button>
+    {/if}
     </div>
     {#if activeTab === "files"}
       {#if resolvedKind === "git_hub" && (detail.commits?.length ?? 0) > 0}
