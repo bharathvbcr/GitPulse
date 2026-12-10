@@ -21,7 +21,7 @@ import { promptState, completePrompt } from "../src/lib/stores/modalStore";
 const REPO = "/fixture/GitPulse";
 
 export async function runCoverageChecks(ctx) {
-  const { wait, until, button, byText, region, card, runs, aiCalls, ipcLog, knobs, setMode, setRunDelay, scans, check } = ctx;
+  const { wait, until, button, byText, region, card, runs, aiCalls, ipcLog, knobs, launch, spawned, emitExit, setMode, setRunDelay, scans, check } = ctx;
 
   // `check` from the page takes a boolean evaluated at the call site, so a
   // throwing probe would be attributed to nothing. This evaluates here and
@@ -689,6 +689,117 @@ export async function runCoverageChecks(ctx) {
     await settle();
     setRunDelay(0);
     ok("and it is available again once the run settles", () => !issueButton().disabled);
+
+    // ---- Agent verification loop & failed runner diagnostics in prompt ------
+    // 1. Unsuccessful local scripts (failed + no_data) flow into the agent
+    //    prompt preview and launched argv with coverageFailureHint.
+    const jsDiag = family("javascript", "JavaScript", { suggested_commands: ["npx --no-install vitest run --coverage"] });
+    const goDiag = family("go", "Go", { suggested_commands: ["go test ./... -coverprofile=coverage.out"] });
+    await enter([jsDiag, goDiag]);
+    knobs.runHandler = scripted({
+      "npx --no-install vitest run --coverage": {
+        exit: 1,
+        err: "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
+      },
+      "go test ./... -coverprofile=coverage.out": {
+        exit: 0,
+        out: "ok  \tno test files",
+      },
+    });
+    byText("Run with Manvi").click();
+    await settle();
+    const diagPrompt = promptText();
+    ok("unsuccessful local scripts appear in the agent prompt with hints and statuses",
+      () => diagPrompt.includes("UNSUCCESSFUL COVERAGE COMMANDS (2)")
+        && diagPrompt.includes("npx --no-install vitest run --coverage")
+        && diagPrompt.includes("Status: failed")
+        && diagPrompt.includes("@vitest/coverage-v8")
+        && diagPrompt.includes("go test ./... -coverprofile=coverage.out")
+        && diagPrompt.includes("Status: exited 0 but produced no coverage data"),
+      () => diagPrompt.slice(-800));
+
+    // 2. Agent session exit triggers one automatic forced rescan and displays
+    //    overall + focused-file delta inline when selectedScope is active.
+    resetKnobs();
+    const beforeReport = {
+      ...empty([family("javascript", "JavaScript", { found: true })]),
+      files: [
+        { path: "src/example.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 10, lines_hit: 7, percentage: 70 },
+        { path: "lib/rust.rs", language: "Rust", color_hex: "#d76", lines_found: 6, lines_hit: 3, percentage: 50 },
+      ],
+      artifacts: [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 16, lines_hit: 10, percentage: 62.5 } }],
+      overall: { lines_found: 16, lines_hit: 10, percentage: 62.5 },
+    };
+    const afterReport = {
+      ...empty([family("javascript", "JavaScript", { found: true })]),
+      files: [
+        { path: "src/example.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 10, lines_hit: 9, percentage: 90 },
+        { path: "lib/rust.rs", language: "Rust", color_hex: "#d76", lines_found: 6, lines_hit: 3, percentage: 50 },
+      ],
+      artifacts: [{ path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 16, lines_hit: 12, percentage: 75 } }],
+      overall: { lines_found: 16, lines_hit: 12, percentage: 75 },
+    };
+    let activeFixtureReport = beforeReport;
+    knobs.customReport = () => activeFixtureReport;
+    setMode("custom");
+    await switchTo("Other");
+    await switchTo("GitPulse");
+    await until(() => header().includes("62.5%") && idle());
+    button("src/example.ts, 70.0%, 3 missed lines").click();
+    await until(() => !!button("Improve this file’s coverage"));
+    button("Improve this file’s coverage").click();
+    await tick();
+
+    const spawnedBeforeVerify = spawned.length;
+    await launch("claude");
+    await until(() => spawned.length > spawnedBeforeVerify);
+    const verifySession = spawned.at(-1);
+    await until(() => flat(document.querySelector("[data-coverage-agent-session]")).includes("session: running"));
+
+    activeFixtureReport = afterReport;
+    knobs.scanDelay = 250;
+    const scansBeforeExit = scans();
+    await emitExit(verifySession.id, { exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false });
+    await until(() => !!document.querySelector('[data-coverage-verification="verifying"]'));
+    ok("exiting agent transitions session row to verifying state",
+      () => flat(document.querySelector('[data-coverage-verification="verifying"]')).includes("Verifying coverage"));
+    knobs.scanDelay = 0;
+    await until(() => !!document.querySelector('[data-coverage-verification="verified"]') && idle());
+    const verifiedBanner = flat(document.querySelector('[data-coverage-verification="verified"]'));
+    ok("post-exit rescan triggers automatically once and displays overall and focused-file deltas",
+      () => scans() === scansBeforeExit + 1
+        && verifiedBanner.includes("+12.5% (+2 lines)")
+        && verifiedBanner.includes("62.5% → 75.0%")
+        && verifiedBanner.includes("src/example.ts: +20.0% (+2 lines)"),
+      () => ({ scansDelta: scans() - scansBeforeExit, verifiedBanner }));
+
+    // 3. Unchanged first post-exit rescan schedules one delayed 2s recheck to
+    //    catch late artifact flushes, and stops after that single retry.
+    const spawnedBeforeUnchanged = spawned.length;
+    await launch("codex");
+    await until(() => spawned.length > spawnedBeforeUnchanged);
+    const lateFlushSession = spawned.at(-1);
+    await until(() => flat(document.querySelector("[data-coverage-agent-session]")).includes("Codex session: running"));
+
+    const scansBeforeLate = scans();
+    await emitExit(lateFlushSession.id, { exit_code: 0, signal: "", error: null, reaped: true, ended_by_gitpulse: false });
+    await until(() => !!document.querySelector('[data-coverage-verification="rechecking"]'));
+    ok("unchanged first post-exit rescan schedules a 2s delayed recheck",
+      () => scans() === scansBeforeLate + 1
+        && flat(document.querySelector('[data-coverage-verification="rechecking"]')).includes("rechecking in 2s"),
+      () => ({ scansDelta: scans() - scansBeforeLate, text: flat(document.querySelector("[data-coverage-agent-session]")) }));
+    await until(() => !!document.querySelector('[data-coverage-verification="unchanged"]') && idle());
+    ok("delayed recheck fires once and settles on an unchanged notice",
+      () => scans() === scansBeforeLate + 2
+        && flat(document.querySelector('[data-coverage-verification="unchanged"]')).includes("No coverage change"),
+      () => ({ scansDelta: scans() - scansBeforeLate, text: flat(document.querySelector("[data-coverage-agent-session]")) }));
+
+    // 4. Switching repositories clears the pre-launch baseline immediately.
+    await switchTo("Other");
+    await switchTo("GitPulse");
+    await until(() => header().includes("75.0%") && idle());
+    ok("switching repositories clears the previous verification delta",
+      () => !document.querySelector("[data-coverage-verification]"));
   } finally {
     // Leaves the page for the checks that follow in coverage.html.
   }

@@ -1101,3 +1101,55 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+describe("formatCoverageAgentPrompt — unsuccessful coverage commands", () => {
+  it("appends failed and no_data runner diagnostics with coverageFailureHint", () => {
+    const scripts: FailedCoverageScript[] = [
+      {
+        label: "npx --no-install vitest run --coverage",
+        status: "failed",
+        detail: "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
+      },
+      {
+        label: "go test ./... -coverprofile=coverage.out",
+        status: "no_data",
+        detail: "ok  \tno test files",
+      },
+    ];
+    const prompt = formatCoverageAgentPrompt(representativeReport(), "/repo", [], false, undefined, scripts);
+    expect(prompt).toContain("UNSUCCESSFUL COVERAGE COMMANDS (2)");
+    expect(prompt).toContain("- Command: npx --no-install vitest run --coverage");
+    expect(prompt).toContain("Status: failed");
+    expect(prompt).toContain("Hint: Vitest ran without a coverage provider. Add @vitest/coverage-v8");
+    expect(prompt).toContain("- Command: go test ./... -coverprofile=coverage.out");
+    expect(prompt).toContain("Status: exited 0 but produced no coverage data");
+    expect(prompt).toContain("no test files");
+  });
+
+  it("includes pytest collection abort hints and keeps output clipped within 16000 bytes", () => {
+    const hugeOutput =
+      'INTERNALERROR>   File "/repo/scripts/stress_test.py", line 12, in <module>\nINTERNALERROR> SystemExit: 1\n' +
+      "x".repeat(25_000);
+    const scripts: FailedCoverageScript[] = [
+      { label: "pytest --cov=. --cov-report=xml", status: "failed", detail: hugeOutput },
+      { label: "cargo llvm-cov", status: "failed", detail: "y".repeat(25_000) },
+    ];
+    const prompt = formatCoverageAgentPrompt(representativeReport(), "/repo", [], false, undefined, scripts);
+    expect(new TextEncoder().encode(prompt).length).toBeLessThanOrEqual(16000);
+    expect(prompt).toContain("UNSUCCESSFUL COVERAGE COMMANDS (2)");
+    expect(prompt).toContain("pytest never ran a test");
+    expect(prompt).toContain("[output clipped]");
+    expect(prompt).toContain("- Command: cargo llvm-cov");
+  });
+
+  it("sanitizes control characters in failed command labels and output", () => {
+    const scripts: FailedCoverageScript[] = [
+      { label: "npm run cov\nINJECT", status: "failed", detail: "bad\u001b[31mred\u0007" },
+    ];
+    const prompt = formatCoverageAgentPrompt(null, "/repo", [], false, undefined, scripts);
+    expect(prompt).toContain("- Command: npm run cov\\nINJECT");
+    expect(prompt).toContain("bad\\u{001b}[31mred\\u{0007}");
+    expect(prompt).not.toContain("\nINJECT");
+  });
+});
+

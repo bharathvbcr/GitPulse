@@ -94,6 +94,10 @@
   import ScrollCue from "./ScrollCue.svelte";
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
+  import {
+    computeCoverageVerificationDelta,
+    type CoverageVerificationDelta,
+  } from "../coverage/verification";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
   import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -125,6 +129,8 @@
   let sourceScrollTop = $state(0);
   let activeMissed = $state<number | null>(null);
   let selectedScope = $state(false);
+  let agentBaseline = $state<{ repo: string; report: CoverageReport | null } | null>(null);
+  let agentVerificationDelta = $state<CoverageVerificationDelta | null>(null);
   let coverageRoot = $state<HTMLDivElement>();
   let languageStrip = $state<HTMLDivElement>();
   /** The report files list in the aside opens on LIST_PREVIEW_ROWS and resets per repository. */
@@ -178,6 +184,13 @@
   let reportCopied = $state(false);
   const reportFlash = createCopyFlash((value) => (reportCopied = value));
 
+  function snapshotAgentBaseline() {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    agentBaseline = { repo, report };
+    agentVerificationDelta = null;
+  }
+
   function beginScan(): AsyncGuard {
     scanInflight?.cancel();
     const guard = createAsyncGuard();
@@ -222,6 +235,9 @@
       prev && selectedPath ? prev.files.find((f) => f.path === selectedPath) : undefined;
     if (newMeasurement || !prevEntry || !nextEntry || !sameCoverageSummary(prevEntry, nextEntry)) {
       reportVersion += 1;
+    }
+    if (agentBaseline && agentBaseline.repo === repo) {
+      agentVerificationDelta = computeCoverageVerificationDelta(agentBaseline.report, next, selectedPath);
     }
   }
 
@@ -1281,6 +1297,8 @@
       clearFileFilters();
       fileSort = "missed";
       selectedScope = false;
+      agentBaseline = null;
+      agentVerificationDelta = null;
       lastScanAt = null;
       if (!repo) {
         scanInflight?.cancel();
@@ -1836,7 +1854,10 @@
        measurement down the page. -->
   {#key $repoStore.currentPath}
     <CoverageAgentPrompt repoPath={$repoStore.currentPath} {report} exclusions={coverageExclusions} scanFailed={scanError !== null}
+      {unsuccessfulScripts}
       onRescan={rescan} scanning={isScanning} bind:selectedScope
+      onAgentLaunch={snapshotAgentBaseline}
+      verificationDelta={agentVerificationDelta}
       focus={selectedFile ? { file: selectedFile, blocks: missedBlocks, detailAvailable: !isLoadingFile && fileLoaded && !fileError, partial: linesTruncated || scanTruncated || report?.truncated === true } : undefined} />
   {/key}
 

@@ -10,4 +10,11 @@ describe("CoverageAgentPrompt", () => {
     expect(source).toContain("sameRepo(session.repoPath, repoPath, pathOptions)");
     expect(source).not.toMatch(/session\.repoPath === repoPath/);
   });
+
+  it("deduplicates post-exit rescans by session id and cleans up delayed recheck timers", () => {
+    expect(source).toContain("verifiedSessionIds.has(id)");
+    expect(source).toContain("verifiedSessionIds.add(id)");
+    expect(source).toContain("DELAYED_RECHECK_MS = 2000");
+    expect(source).toContain("clearDelayedCheck()");
+  });
 });
