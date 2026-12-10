@@ -122,7 +122,7 @@
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
   let expandedToolGroups = $state<Record<string, boolean>>({});
-  let openToolCalls = $state<Record<string, string | null>>({});
+  let openToolCalls = $state<Record<string, Record<string, boolean>>>({});
   let findOpen = $state(false);
   let findQuery = $state("");
   let activeMatchIdx = $state(-1);
@@ -579,6 +579,7 @@
           <div class="mavi-row">
             <MaviToolGroup
               tools={row.tools}
+              childrenByParent={row.childrenByParent}
               summary={row.summary}
               failed={row.failed}
               running={row.running}
@@ -588,8 +589,8 @@
               defaultExpanded={expandTools}
               expanded={expandedToolGroups[row.key] ?? expandTools}
               onToggleExpanded={(next) => (expandedToolGroups[row.key] = next)}
-              openCall={openToolCalls[row.key] ?? null}
-              onToggleCall={(callId) => (openToolCalls[row.key] = callId)}
+              openCalls={openToolCalls[row.key] ?? {}}
+              onToggleCall={(callId, open) => (openToolCalls[row.key] = { ...(openToolCalls[row.key] ?? {}), [callId]: open })}
               {onOpenFile}
             />
           </div>
