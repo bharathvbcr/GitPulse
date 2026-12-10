@@ -6977,8 +6977,10 @@ dependencies = [
  "url",
  "vt100",
  "waylode-protocol",
+ "waylode-vault",
  "windows-sys 0.61.2",
  "wry",
+ "zbus",
  "zeroize",
 ]
 
@@ -6996,6 +6998,23 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "snow",
+ "thiserror 2.0.20",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "waylode-vault"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chacha20poly1305",
+ "ed25519-dalek",
+ "getrandom 0.4.3",
+ "hkdf",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
  "thiserror 2.0.20",
  "x25519-dalek",
  "zeroize",

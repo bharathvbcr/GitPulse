@@ -100,13 +100,17 @@ pub trait TrustAnchorProvider: Send + Sync {
 ///   scoped to `access_group` via Security.framework `SecItemCopyMatching`,
 ///   after a non-blocking `<1ms` lock check (`probe_keychain_status`). Never
 ///   reads keys from an agent-writable `0600` file and never prompts.
-/// - On Linux / other platforms: fails closed with `trust_anchor_unavailable`
-///   unless backed by an OS Secret Service integration.
+/// - On Linux / Windows: queries the native OS keychain (`org.freedesktop.secrets`
+///   via D-Bus or Windows Credential Manager) through [`crate::secitem::SecItems`]
+///   after a non-blocking `probe_keychain_status` check. Fails closed if locked
+///   or unavailable.
 #[derive(Debug, Clone)]
 pub struct PlatformTrustAnchor {
     access_group: String,
-    /// Read only by the macOS Keychain lookup; elsewhere the anchor fails closed.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+        allow(dead_code)
+    )]
     service: String,
 }
 
@@ -136,7 +140,16 @@ impl PlatformTrustAnchor {
         {
             macos_data_protection::read_item_32(&self.access_group, &self.service, account)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            read_fixed_32_from(
+                &crate::secitem::SecItems,
+                &self.access_group,
+                &self.service,
+                account,
+            )
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
         {
             let _ = account;
             Err(TrustAnchorError::Unavailable(
@@ -144,6 +157,40 @@ impl PlatformTrustAnchor {
             ))
         }
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+fn read_fixed_32_from(
+    store: &dyn crate::secitem::GenericPasswords,
+    access_group: &str,
+    service: &str,
+    account: &str,
+) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+    use zeroize::Zeroize as _;
+    let scoped_service = format!("{service}.{access_group}");
+    let raw = store.read(&scoped_service, account).map_err(|err| {
+        if err.contains("keychain_locked") {
+            TrustAnchorError::KeychainLocked(err)
+        } else {
+            TrustAnchorError::Unavailable(err)
+        }
+    })?;
+    let Some(mut bytes) = raw else {
+        return Err(TrustAnchorError::Unavailable(format!(
+            "trust anchor item '{account}' not provisioned in OS keychain"
+        )));
+    };
+    if bytes.len() != 32 {
+        let len = bytes.len();
+        bytes.zeroize();
+        return Err(TrustAnchorError::InvalidKeyMaterial(format!(
+            "trust anchor item '{account}' must be 32 bytes, got {len}"
+        )));
+    }
+    let mut arr = Zeroizing::new([0u8; 32]);
+    arr.copy_from_slice(&bytes);
+    bytes.zeroize();
+    Ok(arr)
 }
 
 impl TrustAnchorProvider for PlatformTrustAnchor {
@@ -550,5 +597,73 @@ impl RevocationCache {
     ) -> Result<(), ProtocolError> {
         let policy = self.enforced_policy(now_secs)?;
         verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)
+    }
+}
+
+#[cfg(test)]
+mod secitem_trust_anchor_tests {
+    use super::*;
+    use crate::secitem::MemGenericPasswords;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn read_fixed_32_from_roundtrip_and_fail_closed_states() {
+        let store = MemGenericPasswords::default();
+        let scoped = format!("{TRUST_ANCHOR_SERVICE}.com.gitpulse.desktop.shared");
+
+        // Missing item fails closed with Unavailable.
+        let err = read_fixed_32_from(
+            &store,
+            "com.gitpulse.desktop.shared",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TrustAnchorError::Unavailable(_)));
+
+        // Wrong byte length fails closed with InvalidKeyMaterial.
+        store.put_bytes(&scoped, IDENTITY_PUB_ACCOUNT, &[7u8; 16]);
+        let err = read_fixed_32_from(
+            &store,
+            "com.gitpulse.desktop.shared",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TrustAnchorError::InvalidKeyMaterial(_)));
+
+        // Valid 32-byte key succeeds.
+        store.put_bytes(&scoped, IDENTITY_PUB_ACCOUNT, &[0xABu8; 32]);
+        let key = read_fixed_32_from(
+            &store,
+            "com.gitpulse.desktop.shared",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+        )
+        .unwrap();
+        assert_eq!(*key, [0xABu8; 32]);
+
+        // Locked keychain fails closed with KeychainLocked.
+        store.locked.store(true, Ordering::SeqCst);
+        let err = read_fixed_32_from(
+            &store,
+            "com.gitpulse.desktop.shared",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TrustAnchorError::KeychainLocked(_)));
+
+        // Unavailable keychain fails closed with Unavailable.
+        store.locked.store(false, Ordering::SeqCst);
+        store.unavailable.store(true, Ordering::SeqCst);
+        let err = read_fixed_32_from(
+            &store,
+            "com.gitpulse.desktop.shared",
+            TRUST_ANCHOR_SERVICE,
+            IDENTITY_PUB_ACCOUNT,
+        )
+        .unwrap_err();
+        assert!(matches!(err, TrustAnchorError::Unavailable(_)));
     }
 }
