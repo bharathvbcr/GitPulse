@@ -1046,6 +1046,7 @@ mod tests {
                 "waylode_worktree_switch",
                 "waylode_worktree_isolate",
                 "waylode_worktree_prune",
+                "waylode_worktree_cache_prune",
                 "waylode_worktree_merge",
                 "waylode_worktree_claim",
                 "waylode_worktree_release",
