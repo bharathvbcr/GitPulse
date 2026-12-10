@@ -65,6 +65,10 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
     { reason: "internally tagged enum, not a struct; parseAutoFetchOutcome in src/lib/repos/autoFetch.ts refuses any shape but the two variants, pinned by autoFetch.test.ts and the Rust auto_fetch test" },
   ],
   [
+    "BatchResolveItem",
+    { reason: "its error field is Option<IpcError> in Rust (src-tauri/src/commands/repo.rs), mirrored in src/lib/repos/storeTypes.ts as BatchResolveError because the TS name IpcError is the Error subclass in src/lib/ipc/invoke.ts; the struct checker compares type names, so a CONTRACTS row would report the rename as drift" },
+  ],
+  [
     "ClaudeCredentialStatus",
     { reason: "the TS interface is the camelCase result of claudeCredentialStatus in src/lib/workbench/claudeKey.ts, not the wire shape: it reads each snake_case key (key_saved, account, account_error) and throws on a malformed answer, pinned by claudeKey.test.ts. A CONTRACTS row would report the renaming as drift." },
   ],
