@@ -25,7 +25,7 @@
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { get } from "svelte/store";
-  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, Paintbrush, RefreshCw, RotateCw, Server } from "@lucide/svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { openExternal } from "../desktop/openExternal";
@@ -41,6 +41,7 @@
     isOccluded,
     lastAddress,
     normalizeAddress,
+    onFrameEvents,
     onPageEvents,
     overlapsRect,
     paneShown,
@@ -51,9 +52,14 @@
     unreachableMessage,
     pageEventsReady,
     type BrowserElementPick,
+    type BrowserFrameEvent,
     type BrowserSnapshotPreview,
+    type ChromiumStatus,
+    type DomMutation,
+    type ElementStyleInspection,
     type HistoryStep,
     type LocalServerDiscovery,
+    type MutationJournalState,
     type PageEvent,
     type PaneBounds,
   } from "../browser/browserSession";
@@ -63,6 +69,7 @@
     type PickerCaptureMode,
   } from "../browser/elementPicker";
   import BrowserElementPicker from "./BrowserElementPicker.svelte";
+  import DesignStudioDrawer from "./DesignStudioDrawer.svelte";
 
   let {
     tabId,
@@ -229,6 +236,288 @@
   let discoveryError = $state<string | null>(null);
   let discoverySeq = 0;
 
+  // Design Studio (Chromium CDP sidecar) state
+  let studioStatus = $state<ChromiumStatus | null>(null);
+  let latestFrame = $state.raw<BrowserFrameEvent | null>(null);
+  let studioMode = $state(false);
+  let studioDrawerOpen = $state(false);
+  let studioBusy = $state(false);
+  let studioError = $state<string | null>(null);
+  let studioInspection = $state.raw<ElementStyleInspection | null>(null);
+  let studioJournal = $state.raw<MutationJournalState | null>(null);
+  let studioAppliedFiles = $state<string[]>([]);
+  let canvasSurface = $state<HTMLDivElement | null>(null);
+  let pendingHoverCoords: { x: number; y: number; vw: number; vh: number } | null = null;
+  let hoverFrameId = 0;
+
+  function canvasCoords(event: MouseEvent | PointerEvent | WheelEvent): { x: number; y: number; vw: number; vh: number } | null {
+    const el = canvasSurface;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return null;
+    const vw = latestFrame?.width && latestFrame.width > 0 ? latestFrame.width : rect.width;
+    const vh = latestFrame?.height && latestFrame.height > 0 ? latestFrame.height : rect.height;
+    const x = Math.max(0, Math.min(vw, ((event.clientX - rect.left) / rect.width) * vw));
+    const y = Math.max(0, Math.min(vh, ((event.clientY - rect.top) / rect.height) * vh));
+    return { x, y, vw, vh };
+  }
+
+  function cdpModifiers(event: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
+    return (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
+  }
+
+  function cdpButton(button: number): string {
+    if (button === 1) return "middle";
+    if (button === 2) return "right";
+    return "left";
+  }
+
+  function onCanvasPointerMove(event: PointerEvent) {
+    if (!opened) return;
+    const coords = canvasCoords(event);
+    if (!coords) return;
+    if (studioMode) {
+      pendingHoverCoords = coords;
+      if (!hoverFrameId && typeof requestAnimationFrame !== "undefined") {
+        hoverFrameId = requestAnimationFrame(() => {
+          hoverFrameId = 0;
+          const next = pendingHoverCoords;
+          pendingHoverCoords = null;
+          if (next && opened && studioMode) {
+            void browserIpc.highlight(tabId, next.x, next.y, next.vw, next.vh, false).catch(() => {});
+          }
+        });
+      }
+      return;
+    }
+    void browserIpc
+      .dispatchInput(tabId, {
+        kind: "mouse_move",
+        x: coords.x,
+        y: coords.y,
+        buttons: event.buttons,
+        modifiers: cdpModifiers(event),
+      })
+      .catch(() => {});
+  }
+
+  function onCanvasPointerLeave() {
+    if (opened && studioMode) {
+      void browserIpc.highlight(tabId, 0, 0, 1, 1, true).catch(() => {});
+    }
+  }
+
+  async function onCanvasPointerDown(event: PointerEvent) {
+    if (!opened) return;
+    canvasSurface?.focus();
+    const coords = canvasCoords(event);
+    if (!coords) return;
+    if (studioMode) {
+      event.preventDefault();
+      studioBusy = true;
+      studioError = null;
+      studioAppliedFiles = [];
+      try {
+        const pick = await browserIpc.inspectPoint(tabId, coords.x, coords.y, coords.vw, coords.vh);
+        const [inspection, journal] = await Promise.all([
+          browserIpc.inspectStyles(tabId, pick.selector, $currentRepoPath),
+          browserIpc.journalState(tabId, $currentRepoPath),
+        ]);
+        if (!disposed) {
+          studioInspection = inspection;
+          studioJournal = journal;
+          studioDrawerOpen = true;
+        }
+      } catch (cause) {
+        if (!disposed) {
+          studioError = describeError(cause, "browser");
+          studioDrawerOpen = true;
+        }
+      } finally {
+        if (!disposed) studioBusy = false;
+      }
+      return;
+    }
+    void browserIpc
+      .dispatchInput(tabId, {
+        kind: "mouse_down",
+        x: coords.x,
+        y: coords.y,
+        button: cdpButton(event.button),
+        click_count: Math.max(1, event.detail || 1),
+        modifiers: cdpModifiers(event),
+      })
+      .catch(() => {});
+  }
+
+  function onCanvasPointerUp(event: PointerEvent) {
+    if (!opened || studioMode) return;
+    const coords = canvasCoords(event);
+    if (!coords) return;
+    void browserIpc
+      .dispatchInput(tabId, {
+        kind: "mouse_up",
+        x: coords.x,
+        y: coords.y,
+        button: cdpButton(event.button),
+        click_count: Math.max(1, event.detail || 1),
+        modifiers: cdpModifiers(event),
+      })
+      .catch(() => {});
+  }
+
+  function onCanvasWheel(event: WheelEvent) {
+    if (!opened) return;
+    event.preventDefault();
+    const coords = canvasCoords(event);
+    if (!coords) return;
+    void browserIpc
+      .dispatchInput(tabId, {
+        kind: "wheel",
+        x: coords.x,
+        y: coords.y,
+        delta_x: event.deltaX,
+        delta_y: event.deltaY,
+        modifiers: cdpModifiers(event),
+      })
+      .catch(() => {});
+  }
+
+  function onCanvasKeyDown(event: KeyboardEvent) {
+    if (!opened) return;
+    if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key === "Escape") {
+      return;
+    }
+    if (studioMode && event.key === "Escape") {
+      event.preventDefault();
+      toggleStudioMode(false);
+      return;
+    }
+    if (studioMode) return;
+    event.preventDefault();
+    const text = event.key.length === 1 && !event.ctrlKey && !event.metaKey ? event.key : null;
+    void browserIpc
+      .dispatchInput(tabId, {
+        kind: "key_down",
+        key: event.key,
+        code: event.code,
+        text,
+        key_code: event.keyCode || 0,
+        modifiers: cdpModifiers(event),
+      })
+      .catch(() => {});
+  }
+
+  function onCanvasKeyUp(event: KeyboardEvent) {
+    if (!opened || studioMode) return;
+    event.preventDefault();
+    void browserIpc
+      .dispatchInput(tabId, {
+        kind: "key_up",
+        key: event.key,
+        code: event.code,
+        key_code: event.keyCode || 0,
+        modifiers: cdpModifiers(event),
+      })
+      .catch(() => {});
+  }
+
+  function toggleStudioMode(next?: boolean) {
+    const target = next ?? !studioMode;
+    studioMode = target;
+    if (target) {
+      studioDrawerOpen = true;
+      void browserIpc
+        .journalState(tabId, $currentRepoPath)
+        .then((j) => {
+          if (!disposed) studioJournal = j;
+        })
+        .catch(() => {});
+    } else if (opened) {
+      void browserIpc.highlight(tabId, 0, 0, 1, 1, true).catch(() => {});
+    }
+  }
+
+  async function refreshSelectedInspection() {
+    if (!opened || !studioInspection) return;
+    try {
+      const fresh = await browserIpc.inspectStyles(tabId, studioInspection.selector, $currentRepoPath);
+      if (!disposed) studioInspection = fresh;
+    } catch {
+      // Element may have been removed or replaced by the mutation.
+    }
+  }
+
+  async function handleStudioMutate(mutation: DomMutation) {
+    if (!opened) return;
+    studioBusy = true;
+    studioError = null;
+    studioAppliedFiles = [];
+    try {
+      const nextJournal = await browserIpc.mutate(tabId, mutation, $currentRepoPath);
+      if (!disposed) {
+        studioJournal = nextJournal;
+        await refreshSelectedInspection();
+      }
+    } catch (cause) {
+      if (!disposed) studioError = describeError(cause, "browser");
+    } finally {
+      if (!disposed) studioBusy = false;
+    }
+  }
+
+  async function handleStudioUndo() {
+    if (!opened) return;
+    studioBusy = true;
+    studioError = null;
+    try {
+      const nextJournal = await browserIpc.undo(tabId, $currentRepoPath);
+      if (!disposed) {
+        studioJournal = nextJournal;
+        await refreshSelectedInspection();
+      }
+    } catch (cause) {
+      if (!disposed) studioError = describeError(cause, "browser");
+    } finally {
+      if (!disposed) studioBusy = false;
+    }
+  }
+
+  async function handleStudioRedo() {
+    if (!opened) return;
+    studioBusy = true;
+    studioError = null;
+    try {
+      const nextJournal = await browserIpc.redo(tabId, $currentRepoPath);
+      if (!disposed) {
+        studioJournal = nextJournal;
+        await refreshSelectedInspection();
+      }
+    } catch (cause) {
+      if (!disposed) studioError = describeError(cause, "browser");
+    } finally {
+      if (!disposed) studioBusy = false;
+    }
+  }
+
+  async function handleStudioApplySourceDiff(confirmed: boolean) {
+    const repo = $currentRepoPath;
+    if (!repo || !confirmed) return;
+    studioBusy = true;
+    studioError = null;
+    try {
+      const written = await browserIpc.applySourceDiff(tabId, repo, confirmed);
+      if (!disposed) {
+        studioAppliedFiles = written;
+        studioJournal = await browserIpc.journalState(tabId, repo);
+      }
+    } catch (cause) {
+      if (!disposed) studioError = describeError(cause, "browser");
+    } finally {
+      if (!disposed) studioBusy = false;
+    }
+  }
+
   async function refreshLocalServers(repoPath = $currentRepoPath) {
     const seq = ++discoverySeq;
     discoveringServers = true;
@@ -317,13 +606,25 @@
   }
 
   onMount(() => {
-    const stop = onPageEvents(tabId, onPage);
+    const stopPage = onPageEvents(tabId, onPage);
+    const stopFrames = onFrameEvents(tabId, (nextFrame) => {
+      if (!disposed) latestFrame = nextFrame;
+    });
+    void browserIpc
+      .studioStatus()
+      .then((status) => {
+        if (!disposed) studioStatus = status;
+      })
+      .catch(() => {});
     if (initialUrl) {
       address = initialUrl;
       // Once laid out, so the page opens where the tab is.
       void tick().then(() => submit());
     }
-    return stop;
+    return () => {
+      stopPage();
+      stopFrames();
+    };
   });
 
   async function submit(event?: Event) {
@@ -407,6 +708,7 @@
   onDestroy(() => {
     disposed = true;
     if (frame) cancelAnimationFrame(frame);
+    if (hoverFrameId) cancelAnimationFrame(hoverFrameId);
     // Behind anything still queued, so an open in flight is closed after it
     // lands; a page already closed (the tab's ×) is not closed twice.
     void queue.then(() => (opened ? browserIpc.close(tabId) : undefined)).catch(() => {});
@@ -622,6 +924,19 @@
     {#if opened}
       <button
         type="button"
+        class="gp-icon-btn {studioMode || studioDrawerOpen ? 'text-accent bg-accent/15' : ''}"
+        aria-label="Design Studio Inspector"
+        aria-pressed={studioMode}
+        title={studioMode
+          ? "Exit Design Studio inspect mode (Esc)"
+          : "Design Studio: live CSS/HTML inspector & Source Diff"}
+        data-testid="browser-studio-toggle"
+        onclick={() => toggleStudioMode()}
+      >
+        <Paintbrush size={13} />
+      </button>
+      <button
+        type="button"
         class="gp-icon-btn {picking ? 'text-accent bg-accent/15' : ''}"
         aria-label="Pick element for agent"
         aria-pressed={picking}
@@ -694,7 +1009,12 @@
         {:else}
           <Globe size={18} />
           <span>Open a local development server, like <code>localhost:3000</code> or just <code>5173</code>.</span>
-          <span class="text-micro max-w-sm">The page runs in its own browser with no access to Waylode and its own storage. Only localhost addresses open; sessions close when the window reloads.</span>
+          <span class="text-micro max-w-sm">The page runs in a local Chromium CDP sidecar on 127.0.0.1 with an isolated profile and no access to Waylode. Only localhost addresses open.</span>
+          {#if studioStatus && !studioStatus.available && studioStatus.setup_guidance}
+            <div class="gp-notice max-w-md text-micro text-left" data-tone="danger" role="alert" data-testid="studio-missing-chromium">
+              {studioStatus.setup_guidance}
+            </div>
+          {/if}
         {/if}
 
         {#if (serverDiscovery?.servers.length ?? 0) > 0 || serverDiscovery?.run_script}
@@ -783,10 +1103,59 @@
         onRefreshSnapshot={refreshPickSnapshot}
         onCancel={cancelPickElement}
       />
-    {:else if onscreen && occluded}
-      <div class="h-full flex items-center justify-center text-meta text-textMuted" data-testid="browser-session-covered">
-        The page is hidden while a menu or dialog is open.
+    {:else}
+      <!-- Live CDP screencast canvas rendered inside Svelte's DOM so menus,
+           dialogs, and the Design Studio drawer never clip behind a native overlay. -->
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+      <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+      <div
+        bind:this={canvasSurface}
+        role="application"
+        tabindex="0"
+        aria-label="Design Studio live viewport"
+        data-testid="design-studio-canvas"
+        class="h-full w-full relative overflow-hidden bg-background select-none outline-none {studioMode ? 'cursor-crosshair' : 'cursor-default'}"
+        onpointermove={onCanvasPointerMove}
+        onpointerleave={onCanvasPointerLeave}
+        onpointerdown={onCanvasPointerDown}
+        onpointerup={onCanvasPointerUp}
+        onwheel={onCanvasWheel}
+        onkeydown={onCanvasKeyDown}
+        onkeyup={onCanvasKeyUp}
+      >
+        {#if latestFrame}
+          <img
+            src={latestFrame.data_url}
+            alt="Live local dev server viewport"
+            draggable="false"
+            class="w-full h-full object-fill pointer-events-none select-none"
+            data-testid="design-studio-frame"
+          />
+        {:else}
+          <div class="h-full w-full flex items-center justify-center gap-2 text-meta text-textMuted" data-testid="design-studio-connecting">
+            <LoaderCircle size={14} class="animate-spin" />
+            <span>Connecting to local Chromium CDP sidecar…</span>
+          </div>
+        {/if}
       </div>
     {/if}
   </div>
+  {#if opened && studioDrawerOpen}
+    <DesignStudioDrawer
+      inspection={studioInspection}
+      journal={studioJournal}
+      repoPath={$currentRepoPath}
+      busy={studioBusy}
+      error={studioError}
+      appliedFiles={studioAppliedFiles}
+      onMutate={handleStudioMutate}
+      onUndo={handleStudioUndo}
+      onRedo={handleStudioRedo}
+      onApplySourceDiff={handleStudioApplySourceDiff}
+      onClose={() => {
+        studioDrawerOpen = false;
+        toggleStudioMode(false);
+      }}
+    />
+  {/if}
 </div>

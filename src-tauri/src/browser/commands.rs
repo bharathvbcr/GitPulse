@@ -187,19 +187,186 @@ pub async fn cmd_browser_discover_local_servers(
     .map_err(|e| e.message)
 }
 
-#[cfg(target_os = "macos")]
-mod imp {
-    use super::super::{self as browser, Bounds, BrowserError, EventSink, PaneEvent, EVENT};
-    use super::BrowserGo;
-    use crate::desktop::on_main_thread;
-    use std::sync::Arc;
-    use tauri::{AppHandle, Emitter, Manager};
+/// Returns local Chromium / Chrome / Edge binary detection status and setup guidance.
+#[tauri::command(async)]
+pub async fn cmd_browser_studio_status() -> Result<super::chromium::ChromiumStatus, String> {
+    crate::commands::off_thread(|| {
+        Ok::<_, crate::ipc_error::CommandError>(super::chromium::detect_status())
+    })
+    .await
+    .map_err(|e| e.message)
+}
 
-    fn sink(app: &AppHandle) -> EventSink {
+/// Forwards pointer, scroll, or keyboard input from the Svelte canvas to CDP `Input`.
+#[tauri::command]
+pub async fn cmd_browser_dispatch_input(
+    id: String,
+    input: super::session::BrowserInputEvent,
+) -> Result<(), String> {
+    validate_id(&id)?;
+    imp::dispatch_input(id, input).await
+}
+
+/// Highlights the live DOM element at `(x, y)` via CDP `Overlay.highlightNode`,
+/// or clears the overlay when `clear` is true.
+#[tauri::command]
+pub async fn cmd_browser_highlight(
+    id: String,
+    x: f64,
+    y: f64,
+    viewport_width: f64,
+    viewport_height: f64,
+    clear: bool,
+) -> Result<(), String> {
+    validate_id(&id)?;
+    let (norm_x, norm_y) = if clear {
+        (0.0, 0.0)
+    } else {
+        validate_inspect_point(x, y, viewport_width, viewport_height)?
+    };
+    imp::highlight(id, norm_x, norm_y, clear).await
+}
+
+/// Inspects a DOM element's attributes, inline styles, matched CSS rules, and
+/// worktree-scoped source map locations via CDP `DOM` and `CSS`.
+#[tauri::command]
+pub async fn cmd_browser_inspect_styles(
+    id: String,
+    selector: String,
+    repo_path: Option<String>,
+) -> Result<super::session::ElementStyleInspection, String> {
+    validate_id(&id)?;
+    let selector = sanitize_inspect_option(Some(selector), 512)
+        .ok_or_else(|| "a CSS selector is required".to_owned())?;
+    let worktree = resolve_optional_worktree(repo_path).await?;
+    imp::inspect_styles(id, selector, worktree).await
+}
+
+/// Applies a policy-checked live DOM/CSS mutation over CDP and records it in
+/// the worktree-scoped mutation journal.
+#[tauri::command]
+pub async fn cmd_browser_mutate(
+    id: String,
+    repo_path: Option<String>,
+    mutation: super::journal::DomMutation,
+) -> Result<super::journal::MutationJournalState, String> {
+    validate_id(&id)?;
+    let worktree = resolve_optional_worktree(repo_path).await?;
+    imp::mutate(id, worktree, mutation).await
+}
+
+/// Undoes the most recent Design Studio mutation in session `id`.
+#[tauri::command]
+pub async fn cmd_browser_undo(
+    id: String,
+    repo_path: Option<String>,
+) -> Result<super::journal::MutationJournalState, String> {
+    validate_id(&id)?;
+    let worktree = resolve_optional_worktree(repo_path).await?;
+    imp::undo(id, worktree).await
+}
+
+/// Redoes the most recently undone Design Studio mutation in session `id`.
+#[tauri::command]
+pub async fn cmd_browser_redo(
+    id: String,
+    repo_path: Option<String>,
+) -> Result<super::journal::MutationJournalState, String> {
+    validate_id(&id)?;
+    let worktree = resolve_optional_worktree(repo_path).await?;
+    imp::redo(id, worktree).await
+}
+
+/// Returns the current worktree-scoped mutation journal and live Source Diff preview.
+#[tauri::command]
+pub async fn cmd_browser_journal_state(
+    id: String,
+    repo_path: Option<String>,
+) -> Result<super::journal::MutationJournalState, String> {
+    validate_id(&id)?;
+    let worktree = resolve_optional_worktree(repo_path).await?;
+    Ok(super::journal::with_journal(&id, worktree.clone(), |j| {
+        j.state(worktree.as_deref())
+    }))
+}
+
+/// Writes pending Design Studio source diffs into the authorized worktree.
+/// Requires explicit `confirmed: true` and repository trust.
+#[tauri::command]
+pub async fn cmd_browser_apply_source_diff(
+    id: String,
+    repo_path: String,
+    confirmed: bool,
+) -> Result<Vec<String>, String> {
+    validate_id(&id)?;
+    if !confirmed {
+        return Err(
+            "Applying Design Studio diffs to source files requires explicit user confirmation"
+                .into(),
+        );
+    }
+    let worktree = resolve_optional_worktree(Some(repo_path))
+        .await?
+        .ok_or_else(|| "a valid repository worktree path is required".to_owned())?;
+    let entries = super::journal::with_journal(&id, Some(worktree.clone()), |j| {
+        j.entries().to_vec()
+    });
+    crate::commands::off_thread(move || {
+        super::sourcemap::apply_source_diffs(&worktree, &entries, confirmed)
+            .map_err(crate::ipc_error::CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+}
+
+async fn resolve_optional_worktree(
+    repo_path: Option<String>,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let trimmed = repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let Some(path) = trimmed else {
+        return Ok(None);
+    };
+    crate::commands::off_thread(move || {
+        let dir = crate::engine::git_cli::validate_repo(&path)?;
+        Ok::<_, crate::ipc_error::CommandError>(Some(dir))
+    })
+    .await
+    .map_err(|e| e.message)
+}
+
+mod imp {
+    use super::super::{
+        journal::{DomMutation, MutationActor, MutationJournalState},
+        session::{
+            self, BrowserFrameEvent, BrowserInputEvent, ElementStyleInspection, FrameEventSink,
+            PageEventSink,
+        },
+        Bounds, BrowserElementPick, BrowserError, BrowserSnapshotPreview, InspectPointOptions,
+        PaneEvent, EVENT, FRAME_EVENT,
+    };
+    use super::BrowserGo;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tauri::{AppHandle, Emitter};
+
+    fn page_sink(app: &AppHandle) -> PageEventSink {
         let app = app.clone();
         Arc::new(move |event: PaneEvent| {
             if let Err(error) = app.emit(EVENT, event) {
                 log::warn!(target: "browser", "a browser page event was not delivered: {error}");
+            }
+        })
+    }
+
+    fn frame_sink(app: &AppHandle) -> FrameEventSink {
+        let app = app.clone();
+        Arc::new(move |frame: BrowserFrameEvent| {
+            if let Err(error) = app.emit(FRAME_EVENT, frame) {
+                log::debug!(target: "browser", "a browser frame event was not delivered: {error}");
             }
         })
     }
@@ -212,7 +379,7 @@ mod imp {
     /// (`browser::unreachable_event`, asked by the command).
     fn report(app: &AppHandle, unreachable: Option<PaneEvent>) {
         if let Some(event) = unreachable {
-            sink(app)(event);
+            page_sink(app)(event);
         }
     }
 
@@ -224,24 +391,25 @@ mod imp {
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
         report(&app, unreachable);
-        on_main_thread(app, move |app| {
-            let window = app
-                .get_webview_window("main")
-                .ok_or("the main window is not open")?;
-            browser::open(&window, &id, &url, bounds, Some(sink(app))).map_err(text)
-        })
+        session::open_session(
+            id,
+            url,
+            bounds,
+            Some(page_sink(&app)),
+            Some(frame_sink(&app)),
+        )
         .await
+        .map_err(text)
     }
 
-    pub async fn set_bounds(app: AppHandle, id: String, bounds: Bounds) -> Result<(), String> {
-        on_main_thread(app, move |_| browser::set_bounds(&id, bounds).map_err(text)).await
+    pub async fn set_bounds(_app: AppHandle, id: String, bounds: Bounds) -> Result<(), String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.set_bounds(bounds).await.map_err(text)
     }
 
-    pub async fn set_visible(app: AppHandle, id: String, visible: bool) -> Result<(), String> {
-        on_main_thread(app, move |_| {
-            browser::set_visible(&id, visible).map_err(text)
-        })
-        .await
+    pub async fn set_visible(_app: AppHandle, id: String, visible: bool) -> Result<(), String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.set_visible(visible).await.map_err(text)
     }
 
     pub async fn navigate(
@@ -251,53 +419,27 @@ mod imp {
         unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
         report(&app, unreachable);
-        on_main_thread(app, move |_| {
-            browser::with_webview(&id, |webview| webview.load_url(&url))
-                .map_err(text)?
-                .map_err(|e| format!("the page could not be loaded: {e}"))
-        })
-        .await
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.navigate(&url).await.map_err(text)
     }
 
-    pub async fn go(app: AppHandle, id: String, to: BrowserGo) -> Result<(), String> {
-        on_main_thread(app, move |_| {
-            browser::with_webview(&id, |webview| match to {
-                BrowserGo::Back => webview.go_back(),
-                BrowserGo::Forward => webview.go_forward(),
-                BrowserGo::Reload => webview.reload(),
-            })
-            .map_err(text)?
-            .map_err(|e| format!("the page could not do that: {e}"))
-        })
-        .await
+    pub async fn go(_app: AppHandle, id: String, to: BrowserGo) -> Result<(), String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        match to {
+            BrowserGo::Back => sess.go_back().await.map_err(text),
+            BrowserGo::Forward => sess.go_forward().await.map_err(text),
+            BrowserGo::Reload => sess.reload().await.map_err(text),
+        }
     }
 
-    pub async fn close(app: AppHandle, id: String) -> Result<(), String> {
-        on_main_thread(app, move |_| match browser::close(&id) {
-            Ok(()) | Err(BrowserError::NotOpen) => Ok(()),
-            Err(error) => Err(text(error)),
-        })
-        .await
+    pub async fn close(_app: AppHandle, id: String) -> Result<(), String> {
+        session::close_session(&id).await.map_err(text)
     }
 
-    pub async fn snapshot(app: AppHandle, id: String) -> Result<String, String> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
-        let pane_id = id.clone();
-        on_main_thread(app, move |_| {
-            browser::snapshot_png(
-                &pane_id,
-                Box::new(move |outcome| {
-                    let _ = sender.send(outcome);
-                }),
-            )
-            .map_err(text)
-        })
-        .await?;
-
+    pub async fn snapshot(_app: AppHandle, id: String) -> Result<String, String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        let bytes = sess.snapshot_png().await.map_err(text)?;
         crate::commands::off_thread(move || {
-            let bytes = receiver
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .map_err(|e| format!("browser snapshot timed out: {e}"))??;
             let path = crate::terminal::scratch_media::write_scratch_png("browser", &id, &bytes)?;
             Ok(path.to_string_lossy().into_owned())
         })
@@ -306,30 +448,16 @@ mod imp {
     }
 
     pub async fn snapshot_preview(
-        app: AppHandle,
+        _app: AppHandle,
         id: String,
-    ) -> Result<browser::BrowserSnapshotPreview, String> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(1);
-        let pane_id = id.clone();
-        on_main_thread(app, move |_| {
-            browser::snapshot_png(
-                &pane_id,
-                Box::new(move |outcome| {
-                    let _ = sender.send(outcome);
-                }),
-            )
-            .map_err(text)
-        })
-        .await?;
-
+    ) -> Result<BrowserSnapshotPreview, String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        let bytes = sess.snapshot_png().await.map_err(text)?;
         crate::commands::off_thread(move || {
             use base64::Engine as _;
-            let bytes = receiver
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .map_err(|e| format!("browser snapshot timed out: {e}"))??;
             let path = crate::terminal::scratch_media::write_scratch_png("browser", &id, &bytes)?;
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            Ok(browser::BrowserSnapshotPreview {
+            Ok(BrowserSnapshotPreview {
                 path: path.to_string_lossy().into_owned(),
                 data_url: format!("data:image/png;base64,{encoded}"),
             })
@@ -339,93 +467,71 @@ mod imp {
     }
 
     pub async fn inspect_point(
-        app: AppHandle,
+        _app: AppHandle,
         id: String,
         norm_x: f64,
         norm_y: f64,
-        options: browser::InspectPointOptions,
-    ) -> Result<browser::BrowserElementPick, String> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
-        on_main_thread(app, move |_| {
-            browser::inspect_point(
-                &id,
-                norm_x,
-                norm_y,
-                &options,
-                Box::new(move |outcome| {
-                    let _ = sender.send(outcome);
-                }),
-            )
-            .map_err(text)
-        })
-        .await?;
-
-        crate::commands::off_thread(move || {
-            let raw = receiver
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .map_err(|e| format!("browser element inspection timed out: {e}"))??;
-            Ok(browser::parse_evaluated_element_pick(&raw)?)
-        })
-        .await
-        .map_err(|e| e.message)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use super::super::{
-        Bounds, BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, PaneEvent,
-        UNSUPPORTED,
-    };
-    use super::BrowserGo;
-    use tauri::AppHandle;
-
-    pub async fn open(
-        _: AppHandle,
-        _: String,
-        _: String,
-        _: Bounds,
-        _: Option<PaneEvent>,
-    ) -> Result<(), String> {
-        Err(UNSUPPORTED.into())
-    }
-    pub async fn set_bounds(_: AppHandle, _: String, _: Bounds) -> Result<(), String> {
-        Err(UNSUPPORTED.into())
-    }
-    pub async fn set_visible(_: AppHandle, _: String, _: bool) -> Result<(), String> {
-        Err(UNSUPPORTED.into())
-    }
-    pub async fn navigate(
-        _: AppHandle,
-        _: String,
-        _: String,
-        _: Option<PaneEvent>,
-    ) -> Result<(), String> {
-        Err(UNSUPPORTED.into())
-    }
-    pub async fn go(_: AppHandle, _: String, _: BrowserGo) -> Result<(), String> {
-        Err(UNSUPPORTED.into())
-    }
-    pub async fn close(_: AppHandle, _: String) -> Result<(), String> {
-        Ok(())
-    }
-    pub async fn snapshot(_: AppHandle, _: String) -> Result<String, String> {
-        Err(UNSUPPORTED.into())
-    }
-    pub async fn snapshot_preview(
-        _: AppHandle,
-        _: String,
-    ) -> Result<BrowserSnapshotPreview, String> {
-        Err(UNSUPPORTED.into())
-    }
-    pub async fn inspect_point(
-        _: AppHandle,
-        _: String,
-        _: f64,
-        _: f64,
-        _: InspectPointOptions,
+        options: InspectPointOptions,
     ) -> Result<BrowserElementPick, String> {
-        Err(UNSUPPORTED.into())
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.inspect_point(norm_x, norm_y, &options)
+            .await
+            .map_err(text)
+    }
+
+    pub async fn dispatch_input(id: String, input: BrowserInputEvent) -> Result<(), String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.dispatch_input(input).await.map_err(text)
+    }
+
+    pub async fn highlight(
+        id: String,
+        norm_x: f64,
+        norm_y: f64,
+        clear: bool,
+    ) -> Result<(), String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.highlight_point(norm_x, norm_y, clear)
+            .await
+            .map_err(text)
+    }
+
+    pub async fn inspect_styles(
+        id: String,
+        selector: String,
+        worktree: Option<PathBuf>,
+    ) -> Result<ElementStyleInspection, String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.inspect_styles(&selector, worktree.as_deref())
+            .await
+            .map_err(text)
+    }
+
+    pub async fn mutate(
+        id: String,
+        worktree: Option<PathBuf>,
+        mutation: DomMutation,
+    ) -> Result<MutationJournalState, String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.apply_mutation(MutationActor::User, worktree, mutation)
+            .await
+            .map_err(text)
+    }
+
+    pub async fn undo(
+        id: String,
+        worktree: Option<PathBuf>,
+    ) -> Result<MutationJournalState, String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.undo(worktree).await.map_err(text)
+    }
+
+    pub async fn redo(
+        id: String,
+        worktree: Option<PathBuf>,
+    ) -> Result<MutationJournalState, String> {
+        let sess = session::get_session(&id).await.map_err(text)?;
+        sess.redo(worktree).await.map_err(text)
     }
 }
 
@@ -465,12 +571,15 @@ mod tests {
             );
             assert!(body.contains(call), "{command} does not hand its answer on");
         }
-        for name in ["open", "navigate"] {
+        for (name, load_call) in [
+            ("open", "session::open_session("),
+            ("navigate", "session::get_session("),
+        ] {
             let body = body_of("mod imp {", &format!("pub async fn {name}("), "    ");
             let report = body
                 .find("report(&app, unreachable);")
                 .unwrap_or_else(|| panic!("imp::{name} does not say the page is unreachable"));
-            let load = body.find("on_main_thread(").expect("the load");
+            let load = body.find(load_call).expect("the load");
             assert!(report < load, "imp::{name} says it only after the load");
         }
     }

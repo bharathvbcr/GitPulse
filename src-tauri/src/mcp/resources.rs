@@ -1045,6 +1045,7 @@ mod tests {
                 "waylode_worktree_release",
                 "waylode_worktree_send_message",
                 "waylode_browser_open",
+                "waylode_browser_mutate",
                 "waylode_terminal_spawn",
                 "waylode_terminal_exec",
                 "waylode_terminal_open_file",

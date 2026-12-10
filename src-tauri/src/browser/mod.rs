@@ -53,10 +53,15 @@
 //! macOS only for now: elsewhere the commands answer [`UNSUPPORTED`] and the
 //! session type is not offered.
 
+pub mod cdp;
+pub mod chromium;
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod journal;
 pub mod local_servers;
 pub mod policy;
+pub mod session;
+pub mod sourcemap;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 mod pane;
@@ -69,15 +74,18 @@ pub use pane::{
 
 use serde::{Deserialize, Serialize};
 
-/// Whether browser sessions are built for this target; reported to the
-/// frontend as `HostPlatform::browser_sessions`.
-pub const SUPPORTED: bool = cfg!(target_os = "macos");
+/// Whether browser sessions (Design Studio CDP sidecar) are built for this
+/// target; reported to the frontend as `HostPlatform::browser_sessions`.
+pub const SUPPORTED: bool = true;
 
 /// The most panes open at once, across every repository's dock.
 pub const MAX_PANES: usize = 8;
 
 /// The event every pane's page activity is emitted as.
 pub const EVENT: &str = "browser-pane";
+
+/// The event every CDP session's live screencast frames are emitted as.
+pub const FRAME_EVENT: &str = "browser-frame";
 
 /// The event an agent's request for a browser session reaches the window as
 /// (`gitpulse_browser_open` → `desktop::instance::Request::Browse`).

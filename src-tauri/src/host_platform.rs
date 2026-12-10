@@ -92,14 +92,15 @@ mod tests {
         );
     }
 
-    /// Browser sessions are advertised exactly where their native hosting is
-    /// compiled (`browser::pane` is macOS-only).
+    /// Browser sessions are supported cross-platform via the local Chromium CDP
+    /// sidecar (`browser::SUPPORTED`).
     #[test]
-    fn browser_sessions_track_the_macos_hosting_path() {
+    fn browser_sessions_track_the_browser_supported_flag() {
         assert_eq!(
             HostPlatform::detect().browser_sessions,
-            cfg!(target_os = "macos")
+            crate::browser::SUPPORTED
         );
+        assert!(HostPlatform::detect().browser_sessions);
     }
 
     /// The material settings are offered exactly where the translucent window

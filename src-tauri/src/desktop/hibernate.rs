@@ -882,6 +882,13 @@ pub fn finalize_hibernate_destroy<R: Runtime>(
             );
         }
     }
+    let cdp_closed = crate::browser::session::close_all_sessions();
+    if cdp_closed > 0 {
+        log::info!(
+            target: "browser",
+            "main window hibernating; {cdp_closed} Chromium CDP session(s) closed"
+        );
+    }
     #[cfg(target_os = "macos")]
     match crate::browser::close_all() {
         Ok(0) => {}

@@ -338,6 +338,12 @@ pub fn handle_page_load<R: Runtime>(
     // page knows them, so left open they would sit over it with no tab, no
     // address bar and no way to close them. Scheduled rather than run here so
     // it lands on the main thread wherever this callback is called from.
+    // Close all Chromium CDP sidecar sessions across all platforms when the
+    // main window reloads so no headless browser outlives the UI tab.
+    let cdp_closed = crate::browser::session::close_all_sessions();
+    if cdp_closed > 0 {
+        log::info!(target: "browser", "page reloaded; {cdp_closed} Chromium CDP session(s) closed");
+    }
     #[cfg(target_os = "macos")]
     if let Err(error) = webview.app_handle().run_on_main_thread(|| {
         match crate::browser::close_all() {

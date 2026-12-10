@@ -166,6 +166,127 @@ export type PageEvent =
 
 export type HistoryStep = "back" | "forward" | "reload";
 
+/** Local Chromium / Chrome / Edge binary availability and setup guidance. */
+export interface ChromiumStatus {
+  available: boolean;
+  binary_path: string | null;
+  flavor: string | null;
+  setup_guidance: string | null;
+}
+
+/** Live CDP screencast frame streamed to the Svelte canvas. */
+export interface BrowserFrameEvent {
+  id: string;
+  data_url: string;
+  width: number;
+  height: number;
+  device_scale_factor: number;
+}
+
+/** Pointer, scroll, or keyboard input forwarded from the Svelte canvas to CDP `Input`. */
+export type BrowserInputEvent =
+  | { kind: "mouse_move"; x: number; y: number; buttons?: number; modifiers?: number }
+  | { kind: "mouse_down"; x: number; y: number; button: string; click_count?: number; modifiers?: number }
+  | { kind: "mouse_up"; x: number; y: number; button: string; click_count?: number; modifiers?: number }
+  | { kind: "wheel"; x: number; y: number; delta_x: number; delta_y: number; modifiers?: number }
+  | { kind: "key_down"; key: string; code: string; text?: string | null; key_code?: number; modifiers?: number }
+  | { kind: "key_up"; key: string; code: string; key_code?: number; modifiers?: number };
+
+/** A single CSS declaration inside an inline style or matched rule. */
+export interface CssPropertyEntry {
+  name: string;
+  value: string;
+  important: boolean;
+  disabled: boolean;
+}
+
+/** Source range inside a CDP stylesheet. */
+export interface CssSourceRange {
+  startLine: number;
+  startColumn: number;
+  endLine: number;
+  endColumn: number;
+}
+
+/** Worktree-relative source location resolved via Source Map v3 or component source attribute. */
+export interface SourceLocation {
+  file: string;
+  line: number;
+  column: number;
+  source_url: string;
+}
+
+/** A matched CSS rule returned by `CSS.getMatchedStylesForNode`. */
+export interface MatchedCssRule {
+  style_sheet_id: string;
+  selector_text: string;
+  origin: string;
+  properties: CssPropertyEntry[];
+  range: CssSourceRange | null;
+  source_url: string;
+  source_location: SourceLocation | null;
+}
+
+/** Full live inspection payload for the Design Studio bottom split drawer. */
+export interface ElementStyleInspection {
+  node_id: number;
+  selector: string;
+  tag: string;
+  text: string;
+  outer_html: string;
+  attributes: BrowserElementAttr[];
+  inline_styles: CssPropertyEntry[];
+  matched_rules: MatchedCssRule[];
+  component_source: SourceLocation | null;
+  is_sensitive_input: boolean;
+}
+
+/** A live DOM or CSS mutation applied through CDP. */
+export type DomMutation =
+  | { kind: "set_text"; selector: string; text: string }
+  | { kind: "set_attribute"; selector: string; name: string; value: string | null }
+  | { kind: "set_inline_style"; selector: string; property: string; value: string }
+  | {
+      kind: "set_css_rule_property";
+      style_sheet_id: string;
+      selector_text: string;
+      property: string;
+      value: string;
+      source_file?: string | null;
+      source_line?: number | null;
+    };
+
+/** One recorded reversible mutation in a worktree-scoped journal. */
+export interface JournalEntry {
+  id: number;
+  timestamp_ms: number;
+  session_id: string;
+  actor: "user" | "agent";
+  mutation: DomMutation;
+  before_value: string | null;
+  after_value: string | null;
+  source_file: string | null;
+  source_line: number | null;
+  undone: boolean;
+}
+
+/** Preview of a pending source-file change derived from the mutation journal. */
+export interface SourceFileDiff {
+  file: string;
+  mutation_count: number;
+  unified_diff: string;
+  appliable: boolean;
+}
+
+/** Snapshot of a session's mutation journal and live source diff preview. */
+export interface MutationJournalState {
+  entries: JournalEntry[];
+  active_count: number;
+  can_undo: boolean;
+  can_redo: boolean;
+  source_diffs: SourceFileDiff[];
+}
+
 export const browserIpc = {
   open: (id: string, url: string, bounds: PaneBounds) => invoke<void>("cmd_browser_open", { id, url, bounds }),
   setBounds: (id: string, bounds: PaneBounds) => invoke<void>("cmd_browser_set_bounds", { id, bounds }),
@@ -175,6 +296,58 @@ export const browserIpc = {
   close: (id: string) => invoke<void>("cmd_browser_close", { id }),
   snapshot: (id: string) => invoke<string>("cmd_browser_snapshot", { id }),
   snapshotPreview: (id: string) => invoke<BrowserSnapshotPreview>("cmd_browser_snapshot_preview", { id }),
+  studioStatus: () => invoke<ChromiumStatus>("cmd_browser_studio_status"),
+  dispatchInput: (id: string, input: BrowserInputEvent) =>
+    invoke<void>("cmd_browser_dispatch_input", { id, input }),
+  highlight: (
+    id: string,
+    x: number,
+    y: number,
+    viewportWidth: number,
+    viewportHeight: number,
+    clear = false,
+  ) =>
+    invoke<void>("cmd_browser_highlight", {
+      id,
+      x,
+      y,
+      viewportWidth,
+      viewportHeight,
+      clear,
+    }),
+  inspectStyles: (id: string, selector: string, repoPath?: string | null) =>
+    invoke<ElementStyleInspection>("cmd_browser_inspect_styles", {
+      id,
+      selector,
+      repoPath: repoPath ?? null,
+    }),
+  mutate: (id: string, mutation: DomMutation, repoPath?: string | null) =>
+    invoke<MutationJournalState>("cmd_browser_mutate", {
+      id,
+      repoPath: repoPath ?? null,
+      mutation,
+    }),
+  undo: (id: string, repoPath?: string | null) =>
+    invoke<MutationJournalState>("cmd_browser_undo", {
+      id,
+      repoPath: repoPath ?? null,
+    }),
+  redo: (id: string, repoPath?: string | null) =>
+    invoke<MutationJournalState>("cmd_browser_redo", {
+      id,
+      repoPath: repoPath ?? null,
+    }),
+  journalState: (id: string, repoPath?: string | null) =>
+    invoke<MutationJournalState>("cmd_browser_journal_state", {
+      id,
+      repoPath: repoPath ?? null,
+    }),
+  applySourceDiff: (id: string, repoPath: string, confirmed: boolean) =>
+    invoke<string[]>("cmd_browser_apply_source_diff", {
+      id,
+      repoPath,
+      confirmed,
+    }),
   inspectPoint: (
     id: string,
     x: number,
@@ -283,6 +456,43 @@ export function onPageEvents(id: string, handler: (event: PageEvent) => void): (
   });
   return () => {
     if (handlers.get(id) === handler) handlers.delete(id);
+  };
+}
+
+/** A `browser-frame` screencast payload, or null if malformed. */
+export function parseFrameEvent(payload: unknown): BrowserFrameEvent | null {
+  if (!payload || typeof payload !== "object") return null;
+  const raw = payload as Record<string, unknown>;
+  const id = text(raw.id);
+  const dataUrl = typeof raw.data_url === "string" ? raw.data_url : null;
+  const width = typeof raw.width === "number" && Number.isFinite(raw.width) ? raw.width : 0;
+  const height = typeof raw.height === "number" && Number.isFinite(raw.height) ? raw.height : 0;
+  const deviceScaleFactor =
+    typeof raw.device_scale_factor === "number" && Number.isFinite(raw.device_scale_factor)
+      ? raw.device_scale_factor
+      : 1;
+  if (!id || !dataUrl || !dataUrl.startsWith("data:image/")) return null;
+  return { id, data_url: dataUrl, width, height, device_scale_factor: deviceScaleFactor };
+}
+
+const frameHandlers = new Map<string, (frame: BrowserFrameEvent) => void>();
+let frameListening: Promise<UnlistenFn> | null = null;
+
+/**
+ * Subscribes to live CDP screencast frames for session `id` until the returned
+ * cleanup function is called.
+ */
+export function onFrameEvents(id: string, handler: (frame: BrowserFrameEvent) => void): () => void {
+  frameHandlers.set(id, handler);
+  frameListening ??= listen("browser-frame", (event) => {
+    const parsed = parseFrameEvent(event.payload);
+    if (parsed) frameHandlers.get(parsed.id)?.(parsed);
+  }).catch((error: unknown) => {
+    frameListening = null;
+    throw error;
+  });
+  return () => {
+    if (frameHandlers.get(id) === handler) frameHandlers.delete(id);
   };
 }
 
