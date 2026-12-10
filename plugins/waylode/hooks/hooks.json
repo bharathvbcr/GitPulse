@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(Edit|MultiEdit|NotebookEdit|Write)$",
+        "matcher": "^(Edit|MultiEdit|NotebookEdit|Write|apply_patch|edit_file|write_file)$",
         "hooks": [
           {
             "type": "command",
@@ -12,7 +12,7 @@
         ]
       },
       {
-        "matcher": "^Bash$",
+        "matcher": "^(Bash|shell|shell_command|exec_command|local_shell)$",
         "hooks": [
           {
             "type": "command",

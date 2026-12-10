@@ -191,13 +191,13 @@ pub(crate) fn decide(binary: Result<PathBuf, String>) -> HookInjection {
     }
 }
 
-/// What `provider`'s launch does about the hook. Only Claude Code takes
-/// hooks.
+/// What `provider`'s launch does about the hook. Claude Code and Codex take
+/// launch-time hooks.
 ///
 /// A missing binary is logged here, once per launch, because nothing else
 /// will say so: the launch proceeds and the agent runs ungated.
 pub(crate) fn for_launch(provider: &str) -> HookInjection {
-    if provider != "claude" {
+    if !matches!(provider, "claude" | "codex") {
         return HookInjection::NotApplicable;
     }
     let explicit = crate::env_compat::var_os_compat("WAYLODE_HOOK_PATH", "GITPULSE_HOOK_PATH")
@@ -208,7 +208,7 @@ pub(crate) fn for_launch(provider: &str) -> HookInjection {
     if let HookInjection::BinaryMissing(reason) = &decision {
         log::warn!(
             target: "workbench",
-            "claude launches without the Waylode command gate: {reason}"
+            "{provider} launches without the Waylode command gate: {reason}"
         );
     }
     decision
@@ -412,6 +412,95 @@ pub(crate) fn settings_hooks_for(binary: &Path, windows: bool) -> Result<Value, 
         out.insert(event.to_owned(), groups);
     }
     Ok(Value::Object(out))
+}
+
+fn toml_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Codex CLI `-c` TOML override flags that enable Codex's hook engine and
+/// wire `PreToolUse` (`collision-guard` and `command-gate`) from the canonical
+/// plugin manifest even when the standalone Codex plugin is not enabled.
+pub(crate) fn codex_hook_flags(binary: &Path) -> Result<Vec<String>, String> {
+    let manifest: Value = serde_json::from_str(PLUGIN_HOOKS)
+        .map_err(|e| format!("the plugin hook manifest is not JSON: {e}"))?;
+    let groups = manifest
+        .get("hooks")
+        .and_then(|h| h.get("PreToolUse"))
+        .and_then(Value::as_array)
+        .ok_or("the plugin hook manifest has no PreToolUse hooks")?;
+
+    let binary_str = binary.to_string_lossy();
+    let quoted = if cfg!(windows) {
+        format!("\"{}\"", binary_str.replace('"', r#"\""#))
+    } else {
+        shell_quote(&binary_str)
+    };
+    let prefix = format!("{HOOK_NAME} ");
+
+    let mut rendered_groups = Vec::with_capacity(groups.len());
+    let mut rewritten = 0usize;
+    for group in groups {
+        let matcher = group
+            .get("matcher")
+            .and_then(Value::as_str)
+            .ok_or("PreToolUse group in plugin manifest is missing matcher")?;
+        let hook_list = group
+            .get("hooks")
+            .and_then(Value::as_array)
+            .ok_or("PreToolUse group in plugin manifest is missing hooks array")?;
+        let mut rendered_hooks = Vec::with_capacity(hook_list.len());
+        for hook in hook_list {
+            let hook_type = hook
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("command");
+            let command = hook.get("command").and_then(Value::as_str).unwrap_or("");
+            let Some(rest) = command.strip_prefix(&prefix) else {
+                continue;
+            };
+            let timeout = hook.get("timeout").and_then(Value::as_u64).unwrap_or(10);
+            let full_cmd = format!("{quoted} {rest}");
+            rendered_hooks.push(format!(
+                "{{type={},command={},timeout={timeout}}}",
+                toml_string(hook_type),
+                toml_string(&full_cmd),
+            ));
+            rewritten += 1;
+        }
+        if !rendered_hooks.is_empty() {
+            rendered_groups.push(format!(
+                "{{matcher={},hooks=[{}]}}",
+                toml_string(matcher),
+                rendered_hooks.join(","),
+            ));
+        }
+    }
+    if rewritten == 0 {
+        return Err(format!(
+            "no PreToolUse hook in the plugin manifest runs {HOOK_NAME}"
+        ));
+    }
+
+    Ok(vec![
+        "-c".to_owned(),
+        "features.codex_hooks=true".to_owned(),
+        "-c".to_owned(),
+        format!("hooks.PreToolUse=[{}]", rendered_groups.join(",")),
+    ])
 }
 
 /// Lays `addition` (a `hooks` object) over `existing` event by event: a hook
@@ -845,8 +934,37 @@ mod tests {
 
     #[test]
     fn other_providers_are_never_injected() {
-        assert_eq!(for_launch("codex"), HookInjection::NotApplicable);
+        assert_eq!(for_launch("grok"), HookInjection::NotApplicable);
         assert_eq!(for_launch("agy"), HookInjection::NotApplicable);
+    }
+
+    #[test]
+    fn codex_for_launch_resolves_hook_binary_and_emits_toml_pre_tool_use_flags() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = temp("codex-for-launch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("waylode-hook");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_HOOK_PATH", &fake)
+            .remove("GITPULSE_HOOK_PATH");
+
+        assert_eq!(for_launch("codex"), HookInjection::Inject(fake.clone()));
+        let flags = codex_hook_flags(&fake).expect("codex flags");
+        assert_eq!(flags[0], "-c");
+        assert_eq!(flags[1], "features.codex_hooks=true");
+        assert_eq!(flags[2], "-c");
+        assert!(flags[3].starts_with("hooks.PreToolUse=["), "{}", flags[3]);
+        assert!(flags[3].contains("collision-guard"), "{}", flags[3]);
+        assert!(flags[3].contains("command-gate"), "{}", flags[3]);
+        assert!(flags[3].contains("apply_patch"), "{}", flags[3]);
+        assert!(flags[3].contains("exec_command"), "{}", flags[3]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

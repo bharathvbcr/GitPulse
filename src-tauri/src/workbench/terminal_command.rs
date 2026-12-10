@@ -603,8 +603,8 @@ pub struct LaunchOptions<'a> {
     pub setting_sources: Option<&'a str>,
     /// The user's model choice for this launcher, if they made one.
     pub model: Option<&'a ModelChoice>,
-    /// The `gitpulse-hook` binary to run as this launch's PreToolUse hook,
-    /// when the launch is to carry it (see [`claude_hook`]). Claude Code only.
+    /// The `waylode-hook` binary to run as this launch's PreToolUse hook,
+    /// when the launch is to carry it (see [`claude_hook`]). Claude Code and Codex.
     pub hook: Option<&'a Path>,
 }
 
@@ -633,9 +633,17 @@ pub(crate) fn launch_flags(
         flags.extend(model);
         merge_claude_settings(&mut flags, settings)?;
     }
-    if let (Some(binary), "claude") = (options.hook, provider) {
-        let hooks = claude_hook::settings_hooks(binary)?;
-        merge_claude_settings(&mut flags, vec![("hooks", hooks)])?;
+    if let Some(binary) = options.hook {
+        match provider {
+            "claude" => {
+                let hooks = claude_hook::settings_hooks(binary)?;
+                merge_claude_settings(&mut flags, vec![("hooks", hooks)])?;
+            }
+            "codex" => {
+                flags.extend(claude_hook::codex_hook_flags(binary)?);
+            }
+            _ => {}
+        }
     }
     Ok(flags)
 }
@@ -4022,14 +4030,29 @@ mod hook_launch_tests {
     }
 
     #[test]
-    fn only_claude_takes_the_hook() {
-        for provider in ["codex", "grok", "agy"] {
+    fn only_claude_takes_settings_and_codex_takes_config_hook_flags() {
+        for provider in ["grok", "agy"] {
             let flags = launch_flags(provider, &with_hook(false)).unwrap();
-            assert!(
-                !flags.iter().any(|f| f == "--settings"),
-                "{provider}: {flags:?}"
-            );
+            assert!(flags.is_empty(), "{provider}: {flags:?}");
         }
+        let codex_flags = launch_flags("codex", &with_hook(false)).unwrap();
+        assert!(
+            !codex_flags.iter().any(|f| f == "--settings"),
+            "codex must not receive --settings: {codex_flags:?}"
+        );
+        assert!(
+            codex_flags
+                .windows(2)
+                .any(|w| w == ["-c", "features.codex_hooks=true"]),
+            "codex must enable hooks feature: {codex_flags:?}"
+        );
+        assert!(
+            codex_flags.windows(2).any(|w| w[0] == "-c"
+                && w[1].starts_with("hooks.PreToolUse=[")
+                && w[1].contains("command-gate")
+                && w[1].contains("collision-guard")),
+            "codex must receive PreToolUse hooks: {codex_flags:?}"
+        );
     }
 
     #[test]

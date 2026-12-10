@@ -76,7 +76,7 @@ describe("Codex peer-inbox push delivery", () => {
   // and `Stop` can add context. This package's shared hooks file already speaks
   // that format, so the manifest names it rather than relying on the default.
   const hooksFile = path.join(PLUGIN, "hooks", "hooks.json");
-  type Entry = { hooks: Array<{ command: string }> };
+  type Entry = { matcher?: string; hooks: Array<{ command: string; timeout?: number }> };
   const events = () => (readJson(hooksFile).hooks as Record<string, Entry[]>);
   const commands = (event: string) => events()[event].flatMap((entry) => entry.hooks.map((hook) => hook.command));
 
@@ -91,6 +91,30 @@ describe("Codex peer-inbox push delivery", () => {
       expect(commands(event), event).toContain("waylode-hook peer-inbox");
     }
     expect(commands("Stop")).toContain("waylode-hook deliver");
+  });
+
+  it("gates Codex file-edit and shell tools on PreToolUse alongside Claude Code", () => {
+    const preToolUse = events().PreToolUse;
+    const collisionEntry = preToolUse.find((entry) =>
+      entry.hooks.some((hook) => hook.command === "waylode-hook collision-guard"),
+    );
+    const commandEntry = preToolUse.find((entry) =>
+      entry.hooks.some((hook) => hook.command === "waylode-hook command-gate"),
+    );
+    expect(collisionEntry?.matcher).toBeTruthy();
+    expect(commandEntry?.matcher).toBeTruthy();
+
+    const editRe = new RegExp(String(collisionEntry?.matcher));
+    for (const tool of ["Edit", "MultiEdit", "NotebookEdit", "Write", "apply_patch", "edit_file", "write_file"]) {
+      expect(editRe.test(tool), `collision-guard should match ${tool}`).toBe(true);
+    }
+    expect(editRe.test("Bash")).toBe(false);
+
+    const shellRe = new RegExp(String(commandEntry?.matcher));
+    for (const tool of ["Bash", "shell", "shell_command", "exec_command", "local_shell"]) {
+      expect(shellRe.test(tool), `command-gate should match ${tool}`).toBe(true);
+    }
+    expect(shellRe.test("Edit")).toBe(false);
   });
 });
 
