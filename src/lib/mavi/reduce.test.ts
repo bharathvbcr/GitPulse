@@ -237,6 +237,152 @@ describe("rows", () => {
     const tool = { name: "mcp__github__create_issue", input: {} } as unknown as ToolItem;
     expect(summarize([tool])).toBe("Used create_issue");
   });
+
+  it("groups nested subagent calls under their parent and aggregates descendant failures and edits", () => {
+    const state = emptyThread();
+    const call = (id: string, name: string, input: Record<string, unknown>, parent: string | null = null, ok = true) => {
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "assistant",
+          ...(parent ? { parent_tool_use_id: parent } : {}),
+          message: { id: `m${id}`, content: [{ type: "tool_use", id, name, input }] },
+        }),
+      );
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "user",
+          ...(parent ? { parent_tool_use_id: parent } : {}),
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: ok ? "ok" : "boom", is_error: !ok }] },
+        }),
+      );
+    };
+    call("task1", "Task", { description: "Fix tests" });
+    call("sub1", "Read", { file_path: "/repo/src/a.ts" }, "task1");
+    call("sub2", "Edit", { file_path: "/repo/src/b.ts", old_string: "x", new_string: "y" }, "task1");
+    call("sub3", "Bash", { command: "npm test" }, "task1", false);
+
+    const rows = toRows(state.items, "/repo");
+    expect(rows).toHaveLength(1);
+    const group = rows[0]!;
+    expect(group.kind).toBe("tools");
+    if (group.kind !== "tools") return;
+    expect(group.tools.map((t) => t.id)).toEqual(["task1"]);
+    expect(group.childrenByParent["task1"]?.map((t) => t.id)).toEqual(["sub1", "sub2", "sub3"]);
+    expect(group.summary).toBe("Ran 1 subagent");
+    expect(group.failed).toBe(1);
+    expect(group.editedFiles).toEqual(["src/b.ts"]);
+  });
+
+  it("supports multi-level nested subagents and aggregates across all levels", () => {
+    const state = emptyThread();
+    const call = (id: string, name: string, input: Record<string, unknown>, parent: string | null = null, ok = true) => {
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "assistant",
+          ...(parent ? { parent_tool_use_id: parent } : {}),
+          message: { id: `m${id}`, content: [{ type: "tool_use", id, name, input }] },
+        }),
+      );
+      applyLine(
+        state,
+        JSON.stringify({
+          type: "user",
+          ...(parent ? { parent_tool_use_id: parent } : {}),
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: ok ? "ok" : "err", is_error: !ok }] },
+        }),
+      );
+    };
+    call("task1", "Task", { description: "Outer" });
+    call("agent1", "Agent", { description: "Inner" }, "task1");
+    call("leaf1", "Edit", { file_path: "/repo/src/deep.ts", old_string: "1", new_string: "2" }, "agent1");
+    call("leaf2", "Bash", { command: "false" }, "agent1", false);
+
+    const rows = toRows(state.items, "/repo");
+    expect(rows).toHaveLength(1);
+    const group = rows[0]!;
+    expect(group.kind).toBe("tools");
+    if (group.kind !== "tools") return;
+    expect(group.tools.map((t) => t.id)).toEqual(["task1"]);
+    expect(group.childrenByParent["task1"]?.map((t) => t.id)).toEqual(["agent1"]);
+    expect(group.childrenByParent["agent1"]?.map((t) => t.id)).toEqual(["leaf1", "leaf2"]);
+    expect(group.failed).toBe(1);
+    expect(group.editedFiles).toEqual(["src/deep.ts"]);
+  });
+
+  it("keeps open subagent approvals in the main flow and nests them once answered", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "go", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: { id: "m1", content: [{ type: "tool_use", id: "task1", name: "Task", input: { description: "Run check" } }] },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "task1",
+        message: { id: "m2", content: [{ type: "tool_use", id: "sub1", name: "Bash", input: { command: "rm -rf /tmp/x" } }] },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "req-sub",
+        request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "sub1", input: { command: "rm -rf /tmp/x" } },
+      }),
+    );
+
+    const openRows = toRows(state.items, "/repo");
+    expect(openRows.map((r) => r.kind)).toEqual(["item", "tools", "approval"]);
+    const openGroup = openRows[1]!;
+    if (openGroup.kind === "tools") {
+      expect(openGroup.childrenByParent["task1"]).toBeUndefined();
+    }
+
+    applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "req-sub", decision: "allow" }));
+    const afterRows = toRows(state.items, "/repo");
+    expect(afterRows.map((r) => r.kind)).toEqual(["item", "tools"]);
+    const afterGroup = afterRows[1]!;
+    if (afterGroup.kind === "tools") {
+      expect(afterGroup.tools.map((t) => t.id)).toEqual(["task1"]);
+      expect(afterGroup.childrenByParent["task1"]?.map((t) => t.id)).toEqual(["sub1"]);
+    }
+  });
+
+  it("falls back to placing orphaned child calls in the active tool group after truncation", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "truncated-parent",
+        message: { id: "m1", content: [{ type: "tool_use", id: "orphan1", name: "Agent", input: { description: "Surviving subagent" } }] },
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        parent_tool_use_id: "orphan1",
+        message: { id: "m2", content: [{ type: "tool_use", id: "grand1", name: "Read", input: { file_path: "/repo/a.ts" } }] },
+      }),
+    );
+
+    const rows = toRows(state.items, "/repo");
+    expect(rows).toHaveLength(1);
+    const group = rows[0]!;
+    expect(group.kind).toBe("tools");
+    if (group.kind !== "tools") return;
+    expect(group.tools.map((t) => t.id)).toEqual(["orphan1"]);
+    expect(group.childrenByParent["orphan1"]?.map((t) => t.id)).toEqual(["grand1"]);
+  });
 });
 
 describe("changes helpers", () => {
