@@ -3524,6 +3524,79 @@ impl RunnerService {
         Ok(views)
     }
 
+    /// Returns `(runner_id, alias, is_provisioned)` for every registered runner
+    /// without invoking SSH, so `wayloded` can schedule parallel liveness
+    /// refreshes and keep its `MachineSupervisorRegistry` in sync.
+    pub(crate) fn runner_descriptors(&self) -> Result<Vec<(String, String, bool)>, RunnerRefusal> {
+        let file = self.load()?;
+        Ok(file
+            .runners
+            .iter()
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    r.alias.clone(),
+                    r.origin == Origin::Provisioned,
+                )
+            })
+            .collect())
+    }
+
+    /// Runs one liveness refresh for `runner_id` against its remote tmux server.
+    pub(crate) fn refresh_liveness_for_runner(
+        &self,
+        runner_id: &str,
+    ) -> Result<Option<BTreeSet<String>>, RunnerRefusal> {
+        if !self.ssh_usable() {
+            return Ok(None);
+        }
+        self.refresh_liveness(runner_id)
+    }
+
+    /// Builds tracked session views using a pre-fetched liveness map from
+    /// `wayloded`, avoiding serial 30-second SSH calls on the desktop IPC path.
+    pub(crate) fn sessions_from_cached_liveness(
+        &self,
+        repo_path: Option<&str>,
+        cached: &std::collections::HashMap<String, Option<BTreeSet<String>>>,
+    ) -> Result<Vec<RunnerSession>, RunnerError> {
+        self.gate_features(false)?;
+        let filter: Option<PathBuf> = match repo_path {
+            Some(path) => Some(validate_repo(path)?),
+            None => None,
+        };
+        let file = self.load()?;
+        let mut views = Vec::new();
+        for runner in &file.runners {
+            let listed = cached.get(&runner.id).and_then(|entry| entry.as_ref());
+            for session in &runner.sessions {
+                if let Some(wanted) = &filter {
+                    if Path::new(&session.repo_path) != wanted.as_path() {
+                        continue;
+                    }
+                }
+                let liveness = match listed {
+                    Some(live) if live.contains(&session.id) => "live",
+                    Some(_) if session.state == SessionState::Ended => "ended",
+                    Some(_) => "unknown",
+                    None if session.state == SessionState::Ended => "ended",
+                    None => "unknown",
+                };
+                views.push(Self::session_view(runner, session, liveness));
+            }
+            for record in &runner.unsupported {
+                let view = Self::unsupported_view(runner, record);
+                if let Some(wanted) = &filter {
+                    if Path::new(&view.repo_path) != wanted.as_path() {
+                        continue;
+                    }
+                }
+                views.push(view);
+            }
+        }
+        Ok(views)
+    }
+
     /// Attaches a new terminal tab to a session that is still running.
     pub fn reconnect(
         &self,
