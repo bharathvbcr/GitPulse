@@ -29,8 +29,11 @@ describe("the agent handoff has one implementation", () => {
     // rather than launching.
     expect(form).toContain("HOST_PRESSURE_REFUSAL");
     expect(form).toContain("refusedByPressure");
+    expect(form).toContain(">Queue until clear</button>");
     expect(form).toContain(">Try again</button>");
     expect(form).toContain(">Admit anyway</button>");
+    expect(form).toContain('data-testid="handoff-auto-queue"');
+    expect(form).toContain("enqueueLaunch(");
     expect(form).toMatch(/await admitAnyway\(\);\s*\} catch \(cause\) \{\s*error = explainError\(cause\);\s*return;/);
   });
 

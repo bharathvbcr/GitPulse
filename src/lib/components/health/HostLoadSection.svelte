@@ -22,8 +22,11 @@
   import HealthTable from "./HealthTable.svelte";
   import HostLoadLeases from "./HostLoadLeases.svelte";
   import {
+    admitAndLaunchQueued,
     admitAnyway,
+    cancelQueuedLaunch,
     hostLoadStatus,
+    launchQueue,
     refreshHostLoad,
     terminateOrphan,
     type Orphan,
@@ -204,6 +207,36 @@
 
   let admitting = $state(false);
   let admitOutcome = $state("");
+  let queueClock = $state(Date.now());
+  let admittingQueuedId = $state<string | null>(null);
+  let queueOutcome = $state("");
+
+  $effect(() => {
+    if ($launchQueue.length === 0) return;
+    queueClock = Date.now();
+    return createAdaptiveTimer(() => {
+      queueClock = Date.now();
+    }, 1_000);
+  });
+
+  function formatQueueWait(enqueuedAt: number, now: number): string {
+    const totalSeconds = Math.max(0, Math.floor((now - enqueuedAt) / 1_000));
+    const minutes = Math.floor(totalSeconds / 60);
+    const seconds = totalSeconds % 60;
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  async function admitQueued(id: string) {
+    admittingQueuedId = id;
+    queueOutcome = "";
+    try {
+      queueOutcome = await admitAndLaunchQueued(id);
+    } catch (cause) {
+      queueOutcome = failureText({ verb: "admit", object: "that queued launch" }, cause);
+    } finally {
+      admittingQueuedId = null;
+    }
+  }
 
   /** A person's "Admit anyway": the backend asks in a native dialog, then admits for two minutes. */
   async function admit() {
@@ -319,6 +352,51 @@
         <p class="text-textMuted" data-testid="host-load-admit-outcome">{admitOutcome}</p>
       {/if}
     </div>
+
+    {#if $launchQueue.length > 0}
+      <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card space-y-2" data-testid="host-load-queued-launches">
+        <div class="space-y-0.5">
+          <p class="text-textPrimary font-medium">Queued launches ({$launchQueue.length})</p>
+          <p class="text-textMuted text-micro">Watching host-load pulse · starts 5s apart when clear</p>
+        </div>
+        <ul class="divide-y divide-edge/60">
+          {#each $launchQueue as item (item.id)}
+            <li class="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2" data-testid="host-load-queued-item">
+              <div class="min-w-0 flex items-center gap-1.5 truncate">
+                <span class="text-textPrimary truncate">{item.taskTitle}</span>
+                <span class="text-textMuted">·</span>
+                <span class="font-mono text-textMuted shrink-0">{item.repositoryLabel}</span>
+                <span class="text-textMuted">·</span>
+                <span class="font-mono text-warn tabular-nums shrink-0">
+                  {item.status === "launching" ? "starting…" : `waiting ${formatQueueWait(item.enqueuedAt, queueClock)}`}
+                </span>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={admittingQueuedId === item.id}
+                  onclick={() => cancelQueuedLaunch(item.id)}
+                  data-testid="host-load-queue-cancel"
+                >Cancel</button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={item.status === "launching" || admittingQueuedId !== null}
+                  onclick={() => void admitQueued(item.id)}
+                  data-testid="host-load-queue-admit"
+                >Admit anyway</button>
+              </div>
+            </li>
+          {/each}
+        </ul>
+        {#if queueOutcome}
+          <p class="text-textMuted" data-testid="host-load-queue-outcome">{queueOutcome}</p>
+        {/if}
+      </div>
+    {/if}
 
     {#if host && snap}
       <dl class="grid grid-cols-2 @2xl:grid-cols-4 gap-2" data-testid="host-load-readings">

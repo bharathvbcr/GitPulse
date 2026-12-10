@@ -6,6 +6,19 @@ import { refusalNotice } from "../health/hostLoad";
 import { toastStore } from "./toastStore";
 import { diagnostics } from "../diagnostics/diagnostics";
 import type { ResourceBudgets } from "../resourceBudgets";
+import {
+  explainError,
+  prepareTaskRun,
+  WorkbenchError,
+  type RunPreparation,
+  type TaskRun,
+} from "../workbench/client";
+import {
+  holdPendingPreparation,
+  releasePendingPreparation,
+  type HandoffSettings,
+} from "../workbench/taskHandoff";
+import { bounded, WORKTREE_PREPARE_TIMEOUT_MS } from "../workbench/taskActions";
 
 /**
  * Host load as the app's sampler publishes it (`src-tauri/src/sysload`,
@@ -905,6 +918,7 @@ export function startHostLoad(): void {
     appendHistory(pulse);
     announceRefusal(pulse);
     rereadProfileIfUnsettled();
+    processLaunchQueueOnPulse(pulse);
   }).catch((error) => {
     if (listening === attempt) listening = null;
     diagnostics.warn("hostLoad", `couldn't listen for the host-load pulse; will retry: ${String(error)}`);
@@ -1214,6 +1228,271 @@ export const hostPressure: Readable<PressureInput> = derived(
   (pulse) => pulse?.pressure ?? "unavailable",
 );
 
+/** Maximum number of task handoffs that may wait in the frontend launch queue. */
+export const MAX_LAUNCH_QUEUE = 10;
+/** Minimum stagger between automatic queued launches once host load clears. */
+export const LAUNCH_QUEUE_STAGGER_MS = 5_000;
+/** Maximum time a queued launch waits before expiring automatically. */
+export const LAUNCH_QUEUE_EXPIRY_MS = 30 * 60 * 1_000;
+
+const AUTO_QUEUE_STORAGE_KEY = "waylode:host-load-auto-queue";
+
+export type QueuedLaunchStatus = "waiting" | "launching";
+
+export interface QueuedLaunch {
+  /** Same as `preparation.id`: preserves preparation identity across retries. */
+  id: string;
+  taskId: string;
+  taskTitle: string;
+  repositoryLabel: string;
+  preparation: RunPreparation;
+  remember: HandoffSettings;
+  enqueuedAt: number;
+  status: QueuedLaunchStatus;
+  onPrepared?: (run: TaskRun) => void;
+  onLaunched?: (run: TaskRun) => void;
+}
+
+export interface EnqueueLaunchInput {
+  taskTitle: string;
+  repositoryLabel: string;
+  preparation: RunPreparation;
+  remember: HandoffSettings;
+  onPrepared?: (run: TaskRun) => void;
+  onLaunched?: (run: TaskRun) => void;
+}
+
+export type EnqueueLaunchResult =
+  | { ok: true; position: number; deduplicated: boolean }
+  | { ok: false; reason: "full" };
+
+function readAutoQueuePref(): boolean {
+  try {
+    if (typeof globalThis.localStorage === "undefined" || typeof globalThis.localStorage.getItem !== "function") {
+      return false;
+    }
+    return globalThis.localStorage.getItem(AUTO_QUEUE_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeAutoQueuePref(enabled: boolean): void {
+  try {
+    if (typeof globalThis.localStorage === "undefined" || typeof globalThis.localStorage.setItem !== "function") {
+      return;
+    }
+    globalThis.localStorage.setItem(AUTO_QUEUE_STORAGE_KEY, enabled ? "1" : "0");
+  } catch {
+    // Ignore storage failures in restricted webview contexts.
+  }
+}
+
+const autoQueueStore = writable<boolean>(readAutoQueuePref());
+/** Frontend preference: automatically queue refused task handoffs under severe host load. */
+export const autoQueueLaunches: Readable<boolean> = { subscribe: autoQueueStore.subscribe };
+
+export function setAutoQueueLaunches(enabled: boolean): void {
+  autoQueueStore.set(enabled);
+  writeAutoQueuePref(enabled);
+}
+
+const launchQueueStore = writable<readonly QueuedLaunch[]>([]);
+/** Reactive FIFO queue of task handoffs waiting for host load to clear. */
+export const launchQueue: Readable<readonly QueuedLaunch[]> = { subscribe: launchQueueStore.subscribe };
+
+let launchInFlight = false;
+let lastQueueLaunchAt = 0;
+const canceledQueuedIds = new Set<string>();
+
+type LaunchQueueExecutor = (item: QueuedLaunch) => Promise<{ ok: boolean; run: TaskRun }>;
+
+async function defaultLaunchQueueExecutor(item: QueuedLaunch): Promise<{ ok: boolean; run: TaskRun }> {
+  const preparation = structuredClone(item.preparation);
+  holdPendingPreparation(preparation);
+  let run: TaskRun;
+  try {
+    run = await bounded(
+      prepareTaskRun(preparation),
+      preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined,
+    );
+  } catch (cause) {
+    const settled =
+      cause instanceof WorkbenchError &&
+      !["transport_error", "worker_error", "store_error"].includes(cause.code);
+    if (settled) releasePendingPreparation(preparation.task_id, preparation.id);
+    throw cause;
+  }
+  releasePendingPreparation(preparation.task_id, preparation.id);
+  item.onPrepared?.(run);
+  const { startPreparedAttempt } = await import("../workbench/taskTerminal");
+  return startPreparedAttempt(run, { remember: item.remember });
+}
+
+let launchQueueExecutor: LaunchQueueExecutor = defaultLaunchQueueExecutor;
+
+/**
+ * Adds a refused task handoff to the FIFO launch queue so it launches
+ * automatically once `HOST_LOAD_PULSE_EVENT` reports `governor.admit === true`.
+ *
+ * Reuses the caller's `RunPreparation` identity (`id` and `request_id`) so
+ * retries never create duplicate task runs.
+ */
+export function enqueueLaunch(input: EnqueueLaunchInput): EnqueueLaunchResult {
+  const existing = get(launchQueueStore);
+  const existingIndex = existing.findIndex((item) => item.id === input.preparation.id);
+  if (existingIndex >= 0) {
+    return { ok: true, position: existingIndex + 1, deduplicated: true };
+  }
+  if (existing.length >= MAX_LAUNCH_QUEUE) {
+    toastStore.add({
+      kind: "warning",
+      message: `Launch queue is full (${MAX_LAUNCH_QUEUE} waiting). Cancel a queued launch or wait for one to start.`,
+    });
+    return { ok: false, reason: "full" };
+  }
+  const title = input.taskTitle.trim() || input.preparation.task_id;
+  const entry: QueuedLaunch = {
+    id: input.preparation.id,
+    taskId: input.preparation.task_id,
+    taskTitle: title,
+    repositoryLabel: input.repositoryLabel,
+    preparation: structuredClone(input.preparation),
+    remember: { ...input.remember },
+    enqueuedAt: Date.now(),
+    status: "waiting",
+    onPrepared: input.onPrepared,
+    onLaunched: input.onLaunched,
+  };
+  canceledQueuedIds.delete(entry.id);
+  const next = [...existing, entry];
+  launchQueueStore.set(next);
+  startHostLoad();
+  const position = next.length;
+  toastStore.add({
+    kind: "info",
+    message: `Queued "${entry.taskTitle}" (#${position} in queue). Starts automatically when host load clears.`,
+  });
+  return { ok: true, position, deduplicated: false };
+}
+
+/** Removes a queued launch immediately and stops any future retry. */
+export function cancelQueuedLaunch(id: string): boolean {
+  const current = get(launchQueueStore);
+  const target = current.find((item) => item.id === id);
+  if (!target) return false;
+  canceledQueuedIds.add(id);
+  launchQueueStore.set(current.filter((item) => item.id !== id));
+  toastStore.add({
+    kind: "info",
+    message: `Canceled queued launch for "${target.taskTitle}".`,
+  });
+  return true;
+}
+
+/**
+ * Human-confirmed override for a queued launch: asks in the native OS dialog
+ * via `admitAnyway` (`cmd_host_load_admit_anyway`), and only if confirmed,
+ * launches that queued item immediately. Never called automatically.
+ */
+export async function admitAndLaunchQueued(id: string): Promise<string> {
+  const target = get(launchQueueStore).find((item) => item.id === id);
+  if (!target) throw new Error("That queued launch is no longer waiting.");
+  const message = await admitAnyway();
+  const stillQueued = get(launchQueueStore).find((item) => item.id === id && item.status === "waiting");
+  if (stillQueued && !launchInFlight) {
+    void dispatchQueuedLaunch(stillQueued);
+  }
+  return message;
+}
+
+function expireStaleQueuedLaunches(now: number): void {
+  const current = get(launchQueueStore);
+  if (current.length === 0) return;
+  const expired: QueuedLaunch[] = [];
+  const remaining: QueuedLaunch[] = [];
+  for (const item of current) {
+    if (item.status === "waiting" && now - item.enqueuedAt >= LAUNCH_QUEUE_EXPIRY_MS) {
+      expired.push(item);
+    } else {
+      remaining.push(item);
+    }
+  }
+  if (expired.length === 0) return;
+  launchQueueStore.set(remaining);
+  for (const item of expired) {
+    toastStore.add({
+      kind: "warning",
+      message: `Queued launch for "${item.taskTitle}" expired after 30 minutes.`,
+    });
+  }
+}
+
+async function dispatchQueuedLaunch(item: QueuedLaunch): Promise<void> {
+  launchInFlight = true;
+  lastQueueLaunchAt = Date.now();
+  launchQueueStore.update((items) =>
+    items.map((candidate) => (candidate.id === item.id ? { ...candidate, status: "launching" } : candidate)),
+  );
+  toastStore.add({
+    kind: "info",
+    message: `Starting queued launch for "${item.taskTitle}" (${item.repositoryLabel}).`,
+  });
+  try {
+    const result = await launchQueueExecutor(item);
+    launchQueueStore.update((items) => items.filter((candidate) => candidate.id !== item.id));
+    canceledQueuedIds.delete(item.id);
+    if (result.ok) {
+      item.onLaunched?.(result.run);
+    }
+  } catch (cause) {
+    const isPressure = cause instanceof WorkbenchError && cause.code === HOST_PRESSURE_REFUSAL;
+    if (isPressure) {
+      lastQueueLaunchAt = Date.now();
+      if (!canceledQueuedIds.has(item.id)) {
+        launchQueueStore.update((items) => {
+          const without = items.filter((candidate) => candidate.id !== item.id);
+          return [{ ...item, status: "waiting" }, ...without];
+        });
+      } else {
+        canceledQueuedIds.delete(item.id);
+      }
+    } else {
+      launchQueueStore.update((items) => items.filter((candidate) => candidate.id !== item.id));
+      canceledQueuedIds.delete(item.id);
+      toastStore.add({
+        kind: "error",
+        message: `Queued launch for "${item.taskTitle}" failed: ${explainError(cause)}`,
+      });
+    }
+  } finally {
+    launchInFlight = false;
+  }
+}
+
+/**
+ * Evaluates the FIFO launch queue on each host-load pulse: expires items older
+ * than 30 minutes, and when `pulse.governor.admit` is true launches the oldest
+ * waiting item with at least `LAUNCH_QUEUE_STAGGER_MS` (5 s) between launches.
+ *
+ * Never invokes `admitAnyway`: human confirmation remains mandatory for overrides.
+ */
+function processLaunchQueueOnPulse(pulse: HostLoadPulse): void {
+  const now = Date.now();
+  expireStaleQueuedLaunches(now);
+  if (!pulse.governor.admit) return;
+  if (launchInFlight) return;
+  if (lastQueueLaunchAt > 0 && now - lastQueueLaunchAt < LAUNCH_QUEUE_STAGGER_MS) return;
+  const next = get(launchQueueStore).find((item) => item.status === "waiting");
+  if (!next) return;
+  void dispatchQueuedLaunch(next);
+}
+
+/** Test seam: replaces the queued launch executor for deterministic unit tests. */
+export function setLaunchQueueExecutorForTests(executor: LaunchQueueExecutor | null): void {
+  launchQueueExecutor = executor ?? defaultLaunchQueueExecutor;
+}
+
 /**
  * Test seam: publishes `pulse` as if the sampler had just ticked, for a page
  * with no backend (the browser harness) to drive what reads the pulse.
@@ -1221,7 +1500,10 @@ export const hostPressure: Readable<PressureInput> = derived(
 export function publishHostLoadPulseForTests(pulse: HostLoadPulse | null): void {
   const sanitized = pulse === null ? null : sanitizePulse({ ...pulse });
   pulseStore.set(sanitized);
-  if (sanitized !== null) appendHistory(sanitized);
+  if (sanitized !== null) {
+    appendHistory(sanitized);
+    processLaunchQueueOnPulse(sanitized);
+  }
 }
 
 /** Test seam: resets the module state between tests. */
@@ -1232,8 +1514,14 @@ export function resetHostLoadForTests(): void {
   lastReaderSeq = null;
   profileRetries = 0;
   profileRetryNotBefore = 0;
+  launchInFlight = false;
+  lastQueueLaunchAt = 0;
+  canceledQueuedIds.clear();
+  launchQueueExecutor = defaultLaunchQueueExecutor;
   pulseStore.set(null);
   statusStore.set(null);
   historyStore.set([]);
   settingsStore.set(null);
+  launchQueueStore.set([]);
+  autoQueueStore.set(false);
 }

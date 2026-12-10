@@ -6,6 +6,7 @@ import {
   type HostLoadSettings,
   resetHostLoadForTests,
   saveHostLoadSettings,
+  setAutoQueueLaunches,
 } from "../stores/hostLoadStore";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
@@ -55,5 +56,16 @@ describe("the memory supervisor setting", () => {
     const block = supervisorBlock(render(HostLoadSetting).body);
     expect(block).not.toContain("no memory supervisor to switch");
     expect(block).toMatch(/aria-pressed="true"[^>]*data-active="true"[^>]*title="Only say what it would pause"/);
+  });
+
+  it("offers an optional auto-queue launches toggle that is off by default", () => {
+    const offBody = render(HostLoadSetting).body;
+    expect(offBody).toContain("Automatically queue launches when host load is severe");
+    setAutoQueueLaunches(true);
+    const onBody = render(HostLoadSetting).body;
+    const toggleIndex = onBody.indexOf("Automatically queue launches when host load is severe");
+    expect(toggleIndex).toBeGreaterThan(-1);
+    const toggleSlice = onBody.slice(Math.max(0, toggleIndex - 200), toggleIndex + 600);
+    expect(toggleSlice).toContain('aria-checked="true"');
   });
 });

@@ -124,6 +124,7 @@
         bind:this={form}
         bind:settings
         taskId={card.id}
+        taskTitle={card.title}
         revision={card.revision}
         repositoryIds={card.repository_ids}
         primaryRepositoryId={card.primary_repository_id}
