@@ -142,6 +142,10 @@ function makeMockBinding(
     async verifyApprovalDecision() {
       return "deny";
     },
+    // Test-only SRL verifier (required since #1034): echoes the pushed version.
+    async verifyRevocationList(params) {
+      return (JSON.parse(params.revocations_json) as { version: number }).version;
+    },
     async authenticateBiometricStepUp() {
       return { ok: true, attested_at_ms: Date.now() };
     },

@@ -145,7 +145,7 @@ describe("Spend formatting, circuit-breaker badges, and stop availability", () =
   it("marks observe-only and legacy sessions without supports_remote_stop as unsupported", () => {
     const legacySession = makeSession({
       capabilities: {
-        harness: "antigravity",
+        harness: "agy",
         approval_channel: "native_only",
         supports_remote_approval: false,
         supports_active_steering: true,
