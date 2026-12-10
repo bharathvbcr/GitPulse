@@ -248,6 +248,7 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
 }
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+#[allow(deprecated)]
 pub fn run() {
     // First: tauri builds its default async runtime on the first use of any
     // `async_runtime` function, after which this cannot replace it.
@@ -1091,6 +1092,11 @@ pub fn run() {
             cmd_forge_post_note,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,
+            cmd_task_source_config_load,
+            cmd_task_source_config_save,
+            cmd_task_source_save_token,
+            cmd_task_source_status,
+            cmd_task_source_sync,
             cmd_runner_status,
             cmd_runner_list,
             cmd_runner_add,

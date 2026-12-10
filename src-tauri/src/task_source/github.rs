@@ -11,12 +11,65 @@ use crate::github::{
     discover_github_remote, gh_unavailable_reason, probe_gh_cli, GitHubRepoRef, IssueInfo,
 };
 use crate::ipc_error::CommandError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
 const GH_LIST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Persisted non-secret filter preferences for GitHub Issues inbound sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubSourceConfig {
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub assignee: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub configured: bool,
+    #[serde(default)]
+    pub consent_at: Option<i64>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for GitHubSourceConfig {
+    fn default() -> Self {
+        Self {
+            state: Some("open".into()),
+            labels: Vec::new(),
+            assignee: None,
+            enabled: true,
+            configured: true,
+            consent_at: None,
+        }
+    }
+}
+
+impl GitHubSourceConfig {
+    pub fn validate(&self) -> Result<(), TaskSourceError> {
+        if let Some(ref state) = self.state {
+            let s = state.trim().to_ascii_lowercase();
+            if !s.is_empty() && !matches!(s.as_str(), "open" | "closed" | "all") {
+                return Err(TaskSourceError::InvalidConfig(
+                    "GitHub state filter must be 'open', 'closed', or 'all'.".into(),
+                ));
+            }
+        }
+        if self.labels.len() > 20 {
+            return Err(TaskSourceError::InvalidConfig(
+                "GitHub label filter supports at most 20 labels.".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IssueListFilter {

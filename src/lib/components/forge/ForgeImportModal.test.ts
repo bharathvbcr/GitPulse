@@ -20,13 +20,22 @@ describe("ForgeImportModal", () => {
     expect(body).toContain("Bitbucket");
   });
 
-  it("renders Linear/Jira tracker controls when open on trackers tab", () => {
+  it("renders all four issue tracker providers without hardcoded acme.atlassian.net or outbox_seed text", () => {
     const { body } = render(ForgeImportModal, {
       props: { isOpen: true, initialTab: "trackers", repositoryId: "repo-1" },
     });
     expect(body).toContain('data-testid="tracker-fetch-btn"');
     expect(body).toContain('data-testid="linear-team-input"');
-    expect(body).toContain("Linear");
+    expect(body).toContain('data-testid="linear-token-input"');
+    expect(body).toContain('data-testid="tracker-provider-github"');
+    expect(body).toContain('data-testid="tracker-provider-jira"');
+    expect(body).toContain('data-testid="tracker-provider-linear"');
+    expect(body).toContain('data-testid="tracker-provider-trello"');
+    expect(body).toContain("GitHub");
     expect(body).toContain("Jira");
+    expect(body).toContain("Linear");
+    expect(body).toContain("Trello");
+    expect(body).not.toContain("acme.atlassian.net");
+    expect(body).not.toContain("outbox:");
   });
 });

@@ -594,6 +594,7 @@ pub async fn cmd_forge_post_note(
 }
 
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
+#[deprecated(note = "Use cmd_task_source_sync with TaskSourceKind::Linear instead")]
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(
     team_key: Option<String>,
@@ -606,6 +607,7 @@ pub async fn cmd_tracker_import_linear(
 }
 
 /// Import issues from Jira REST v3 using local keychain or `JIRA_API_TOKEN`.
+#[deprecated(note = "Use cmd_task_source_sync with TaskSourceKind::Jira instead")]
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_jira(
     site_base_url: String,
@@ -620,6 +622,95 @@ pub async fn cmd_tracker_import_jira(
             email.as_deref(),
             limit,
         )
+    })
+    .await
+}
+
+/// Loads persisted non-secret external tracker settings and cursors from `external-sources.json`.
+#[tauri::command(async)]
+pub async fn cmd_task_source_config_load(
+) -> Result<crate::task_source::ExternalSourcesConfigFile, IpcError> {
+    off_thread(move || {
+        let dir = crate::tool_config::default_config_dir();
+        crate::task_source::load_external_sources_config_or_default(dir.as_deref())
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Validates and persists non-secret external tracker settings to `external-sources.json`.
+/// Preserves existing stored sync cursors when the caller omits them.
+#[tauri::command(async)]
+pub async fn cmd_task_source_config_save(
+    config: crate::task_source::ExternalSourcesConfigFile,
+) -> Result<crate::task_source::ExternalSourcesConfigFile, IpcError> {
+    off_thread(move || {
+        let dir = crate::tool_config::default_config_dir().ok_or_else(|| {
+            CommandError::plain("Could not resolve Waylode configuration directory.")
+        })?;
+        let mut merged = config;
+        if merged.cursors.is_empty() {
+            if let Ok(existing) =
+                crate::task_source::load_external_sources_config_or_default(Some(&dir))
+            {
+                merged.cursors = existing.cursors;
+            }
+        }
+        crate::task_source::save_external_sources_config(&dir, &merged)
+            .map_err(CommandError::from)?;
+        Ok(merged)
+    })
+    .await
+}
+
+/// Saves a BYOK API token for Jira, Linear, or Trello to the OS Keychain
+/// (never written to `external-sources.json`).
+#[tauri::command(async)]
+pub async fn cmd_task_source_save_token(
+    source_kind: crate::task_source::TaskSourceKind,
+    account: String,
+    token: String,
+) -> Result<(), IpcError> {
+    off_thread(move || {
+        crate::task_source::save_task_source_token(source_kind, &account, &token)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Checks provider availability, credential presence, and stored sync cursors
+/// for GitHub, Jira, Linear, and Trello.
+#[tauri::command(async)]
+pub async fn cmd_task_source_status() -> Result<Vec<crate::task_source::TaskSourceStatus>, IpcError>
+{
+    off_thread(move || {
+        let dir = crate::tool_config::default_config_dir();
+        crate::task_source::list_task_source_statuses(dir.as_deref()).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Runs an inbound sync for GitHub, Jira, Linear, or Trello using persisted settings
+/// and optional incremental `SourceCursor` tracking.
+#[tauri::command(async)]
+pub async fn cmd_task_source_sync(
+    source_kind: crate::task_source::TaskSourceKind,
+    repo_path: Option<String>,
+    filter: Option<crate::task_source::TaskFilter>,
+    incremental: Option<bool>,
+) -> Result<crate::task_source::SourceSyncReport, IpcError> {
+    off_thread(move || {
+        let dir = crate::tool_config::default_config_dir();
+        let effective_filter = filter.unwrap_or_default();
+        let use_incremental = incremental.unwrap_or(true);
+        crate::task_source::sync_task_source(
+            source_kind,
+            repo_path.as_deref().unwrap_or(""),
+            &effective_filter,
+            use_incremental,
+            dir.as_deref(),
+        )
+        .map_err(CommandError::from)
     })
     .await
 }

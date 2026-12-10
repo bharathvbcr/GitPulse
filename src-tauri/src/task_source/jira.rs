@@ -86,6 +86,68 @@ pub trait JiraTransport {
 
 pub struct LiveJiraTransport;
 
+/// Converts an ISO-8601 cursor timestamp (e.g. `2026-11-19T08:00:00Z`) into
+/// Jira JQL's `YYYY-MM-DD HH:MM` format, returning `None` if malformed.
+pub(crate) fn format_jira_jql_timestamp(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 16 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    // Expect YYYY-MM-DD[T| ]HH:MM
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b' ')
+        || bytes[13] != b':'
+    {
+        return None;
+    }
+    let date_part = &trimmed[0..10];
+    let time_part = &trimmed[11..16];
+    if !date_part
+        .bytes()
+        .enumerate()
+        .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return None;
+    }
+    if !time_part
+        .bytes()
+        .enumerate()
+        .all(|(i, b)| i == 2 || b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(format!("{date_part} {time_part}"))
+}
+
+/// Builds a safe Jira JQL query from validated config and optional status / `since_cursor` filters.
+pub(crate) fn build_jira_jql(config: &JiraSourceConfig, filter: &TaskFilter) -> String {
+    let mut clauses = vec![format!("project = {}", config.project_key.trim())];
+    if let Some(state) = filter
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let safe_state: String = state
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '_')
+            .collect();
+        if !safe_state.is_empty() {
+            clauses.push(format!("status = \"{safe_state}\""));
+        }
+    }
+    if let Some(since_jql) = filter
+        .since_cursor
+        .as_ref()
+        .and_then(|c| format_jira_jql_timestamp(&c.cursor))
+    {
+        clauses.push(format!("updated >= \"{since_jql}\""));
+    }
+    format!("{} ORDER BY updated DESC", clauses.join(" AND "))
+}
+
 impl JiraTransport for LiveJiraTransport {
     fn search_issues(
         &self,
@@ -93,28 +155,7 @@ impl JiraTransport for LiveJiraTransport {
         filter: &TaskFilter,
     ) -> Result<Vec<RawJiraIssue>, TaskSourceError> {
         let base = config.validate()?;
-        let mut jql = format!(
-            "project = {} ORDER BY updated DESC",
-            config.project_key.trim()
-        );
-        if let Some(state) = filter
-            .state
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let safe_state: String = state
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '_')
-                .collect();
-            if !safe_state.is_empty() {
-                jql = format!(
-                    "project = {} AND status = \"{}\" ORDER BY updated DESC",
-                    config.project_key.trim(),
-                    safe_state
-                );
-            }
-        }
+        let jql = build_jira_jql(config, filter);
         let limit = filter.limit.unwrap_or(25).clamp(1, 50);
         let tasks = crate::github::forge::trackers::fetch_jira_issues(
             base.trim_end_matches('/'),
@@ -290,15 +331,21 @@ impl<'a> TaskSource for JiraAdapter<'a> {
             )
         })?;
         let raw_issues = transport.search_issues(&cfg, filter)?;
-        let mut max_updated = filter
+        let since = filter
             .since_cursor
             .as_ref()
             .map(|c| c.cursor.trim().to_string())
             .filter(|s| !s.is_empty());
+        let mut max_updated = since.clone();
 
         let mut tasks = Vec::with_capacity(raw_issues.len());
         for raw in &raw_issues {
             let task = normalize_jira_issue(&cfg, raw)?;
+            if let Some(ref since_ts) = since {
+                if !task.updated_at.is_empty() && task.updated_at.as_str() <= since_ts.as_str() {
+                    continue;
+                }
+            }
             if !task.updated_at.is_empty()
                 && max_updated
                     .as_deref()
@@ -419,5 +466,39 @@ mod tests {
             report.next_cursor.as_ref().unwrap().cursor,
             "2026-11-19T08:00:00Z"
         );
+
+        // Incremental sync with since_cursor skips unchanged issues.
+        let incremental = adapter
+            .fetch_tasks(
+                "/tmp/repo",
+                &TaskFilter {
+                    since_cursor: report.next_cursor.clone(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(incremental.fetched, 0);
+    }
+
+    #[test]
+    fn build_jira_jql_applies_status_and_since_cursor() {
+        let cfg = valid_jira_config();
+        let filter = TaskFilter {
+            state: Some("In Progress".into()),
+            since_cursor: Some(SourceCursor {
+                source_kind: "jira".into(),
+                account_id: "jira-acct-1".into(),
+                cursor: "2026-11-19T08:45:12Z".into(),
+                updated_at: 1_700_000_000,
+            }),
+            ..Default::default()
+        };
+        let jql = build_jira_jql(&cfg, &filter);
+        assert_eq!(
+            jql,
+            r#"project = GP AND status = "In Progress" AND updated >= "2026-11-19 08:45" ORDER BY updated DESC"#
+        );
+        assert!(format_jira_jql_timestamp("not-a-date").is_none());
     }
 }

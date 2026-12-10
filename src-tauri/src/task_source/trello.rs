@@ -76,6 +76,8 @@ pub struct RawTrelloCard {
     pub date_last_activity: String,
 }
 
+pub const TRELLO_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.trello";
+
 pub trait TrelloTransport {
     fn list_board_cards(
         &self,
@@ -84,10 +86,168 @@ pub trait TrelloTransport {
     ) -> Result<Vec<RawTrelloCard>, TaskSourceError>;
 }
 
-#[derive(Default)]
+/// Splits a combined `api_key:api_token` credential string, or pairs a standalone
+/// token with an explicit `api_key` fallback.
+pub(crate) fn split_trello_credentials(
+    raw_token: &str,
+    fallback_api_key: Option<&str>,
+) -> Result<(String, String), TaskSourceError> {
+    let trimmed = raw_token.trim();
+    if let Some((key, tok)) = trimmed.split_once(':') {
+        let key = key.trim();
+        let tok = tok.trim();
+        if !key.is_empty() && !tok.is_empty() {
+            return Ok((key.to_string(), tok.to_string()));
+        }
+    }
+    if let Some(key) = fallback_api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        if !trimmed.is_empty() {
+            return Ok((key.to_string(), trimmed.to_string()));
+        }
+    }
+    Err(TaskSourceError::NeedsSetup(
+        "Trello requires `api_key:token` in Keychain or both TRELLO_API_KEY and TRELLO_API_TOKEN environment variables.".into(),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct TrelloLabelRaw {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TrelloCardRaw {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    desc: String,
+    #[serde(default)]
+    closed: bool,
+    #[serde(default)]
+    labels: Vec<TrelloLabelRaw>,
+    #[serde(rename = "shortUrl", default)]
+    short_url: Option<String>,
+    #[serde(rename = "dateLastActivity", default)]
+    date_last_activity: String,
+    #[serde(rename = "idList", default)]
+    id_list: String,
+}
+
+/// Parses a Trello REST v1 board cards JSON array into [`RawTrelloCard`] items.
+pub fn parse_trello_cards_response(
+    bytes: &[u8],
+    list_filter: Option<&str>,
+) -> Result<Vec<RawTrelloCard>, TaskSourceError> {
+    let parsed: Vec<TrelloCardRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| TaskSourceError::Transport(format!("Invalid Trello cards JSON: {e}")))?;
+    let wanted_list = list_filter.map(str::trim).filter(|s| !s.is_empty());
+    Ok(parsed
+        .into_iter()
+        .filter(|card| wanted_list.is_none_or(|wanted| card.id_list == wanted))
+        .map(|card| RawTrelloCard {
+            id: card.id,
+            name: card.name,
+            desc_excerpt: card.desc,
+            closed: card.closed,
+            labels: card
+                .labels
+                .into_iter()
+                .map(|l| l.name)
+                .filter(|n| !n.trim().is_empty())
+                .collect(),
+            short_url: card.short_url,
+            date_last_activity: card.date_last_activity,
+        })
+        .collect())
+}
+
+pub struct LiveTrelloTransport;
+
+impl TrelloTransport for LiveTrelloTransport {
+    fn list_board_cards(
+        &self,
+        config: &TrelloSourceConfig,
+        filter: &TaskFilter,
+    ) -> Result<Vec<RawTrelloCard>, TaskSourceError> {
+        let base_str = config.validate()?;
+        let base_url = crate::github::forge::validate_https_api_base(&base_str)
+            .map_err(|e| TaskSourceError::InvalidConfig(e.into_message()))?;
+
+        let raw_token = crate::github::forge::lookup_forge_token(
+            TRELLO_KEYCHAIN_SERVICE,
+            "trello",
+            &["TRELLO_API_TOKEN", "TRELLO_TOKEN"],
+        )
+        .ok_or_else(|| {
+            TaskSourceError::NeedsSetup(
+                "Trello requires `api_key:token` in Keychain or TRELLO_API_KEY + TRELLO_API_TOKEN environment variables.".into(),
+            )
+        })?;
+        let env_api_key = std::env::var("TRELLO_API_KEY").ok();
+        let (api_key, api_token) =
+            split_trello_credentials(raw_token.as_str(), env_api_key.as_deref())?;
+
+        let mut url = base_url;
+        url.set_path(&format!("/1/boards/{}/cards", config.board_id.trim()));
+        let card_filter = match filter.state.as_deref().map(str::trim) {
+            Some("all") => "all",
+            Some("closed") => "closed",
+            _ => "open",
+        };
+        url.query_pairs_mut()
+            .append_pair(
+                "fields",
+                "id,name,desc,closed,labels,shortUrl,dateLastActivity,idList",
+            )
+            .append_pair("filter", card_filter);
+
+        // Pass credentials via OAuth Authorization header so secrets never appear in URLs.
+        let auth_header = format!(
+            "OAuth oauth_consumer_key=\"{}\", oauth_token=\"{}\"",
+            api_key.replace('"', ""),
+            api_token.replace('"', "")
+        );
+        let headers = [("Authorization", auth_header.as_str(), true)];
+        let resp = crate::github::forge::forge_http_request(http::Method::GET, url, &headers, None)
+            .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(TaskSourceError::Transport(format!(
+                "Trello REST API returned HTTP {}",
+                resp.status
+            )));
+        }
+
+        let mut cards = parse_trello_cards_response(&resp.body, config.list_filter.as_deref())?;
+        if let Some(since) = filter
+            .since_cursor
+            .as_ref()
+            .map(|c| c.cursor.trim())
+            .filter(|s| !s.is_empty())
+        {
+            cards.retain(|c| {
+                c.date_last_activity.is_empty() || c.date_last_activity.as_str() > since
+            });
+        }
+        let limit = filter.limit.unwrap_or(25).clamp(1, 50);
+        cards.truncate(limit);
+        Ok(cards)
+    }
+}
+
 pub struct TrelloAdapter<'a> {
     config: Option<TrelloSourceConfig>,
     transport: Option<&'a dyn TrelloTransport>,
+}
+
+impl Default for TrelloAdapter<'static> {
+    fn default() -> Self {
+        Self {
+            config: None,
+            transport: Some(&LiveTrelloTransport),
+        }
+    }
 }
 
 impl<'a> TrelloAdapter<'a> {
@@ -223,15 +383,21 @@ impl<'a> TaskSource for TrelloAdapter<'a> {
             )
         })?;
         let cards = transport.list_board_cards(&cfg, filter)?;
-        let mut max_updated = filter
+        let since = filter
             .since_cursor
             .as_ref()
             .map(|c| c.cursor.trim().to_string())
             .filter(|s| !s.is_empty());
+        let mut max_updated = since.clone();
 
         let mut tasks = Vec::with_capacity(cards.len());
         for card in &cards {
             let task = normalize_trello_card(&cfg, card)?;
+            if let Some(ref since_ts) = since {
+                if !task.updated_at.is_empty() && task.updated_at.as_str() <= since_ts.as_str() {
+                    continue;
+                }
+            }
             if !task.updated_at.is_empty()
                 && max_updated
                     .as_deref()
@@ -349,5 +515,60 @@ mod tests {
             report.next_cursor.as_ref().unwrap().cursor,
             "2026-11-19T09:30:00Z"
         );
+
+        // Incremental sync with since_cursor skips unchanged cards.
+        let incremental = adapter
+            .fetch_tasks(
+                "/tmp/repo",
+                &TaskFilter {
+                    since_cursor: report.next_cursor.clone(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(incremental.fetched, 0);
+    }
+
+    #[test]
+    fn trello_parser_and_credential_splitter_work() {
+        let json = br#"[
+            {
+                "id": "card-1",
+                "name": "Ship live Trello transport",
+                "desc": "Wire REST API",
+                "closed": false,
+                "labels": [{"name": "backend"}],
+                "shortUrl": "https://trello.com/c/card1",
+                "dateLastActivity": "2026-11-21T10:00:00Z",
+                "idList": "list-ready"
+            },
+            {
+                "id": "card-2",
+                "name": "Other list card",
+                "desc": "",
+                "closed": false,
+                "labels": [],
+                "shortUrl": "https://trello.com/c/card2",
+                "dateLastActivity": "2026-11-21T11:00:00Z",
+                "idList": "list-other"
+            }
+        ]"#;
+        let all = parse_trello_cards_response(json, None).unwrap();
+        assert_eq!(all.len(), 2);
+        let filtered = parse_trello_cards_response(json, Some("list-ready")).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "card-1");
+        assert_eq!(filtered[0].labels, vec!["backend"]);
+
+        assert_eq!(
+            split_trello_credentials("mykey:mytok", None).unwrap(),
+            ("mykey".into(), "mytok".into())
+        );
+        assert_eq!(
+            split_trello_credentials("mytok", Some("mykey")).unwrap(),
+            ("mykey".into(), "mytok".into())
+        );
+        assert!(split_trello_credentials("onlytoken", None).is_err());
     }
 }

@@ -5,7 +5,7 @@ use super::{
     sanitize_title, unix_now_secs, NormalizedExternalTask, SourceAvailability, SourceCursor,
     SourceSyncReport, TaskFilter, TaskSource, TaskSourceError, TaskSourceKind,
 };
-use crate::github::forge::trackers::{fetch_linear_issues, TrackerIssue};
+use crate::github::forge::trackers::{fetch_linear_issues_since, TrackerIssue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
@@ -67,7 +67,12 @@ impl LinearTransport for LiveLinearTransport {
         filter: &TaskFilter,
     ) -> Result<Vec<TrackerIssue>, TaskSourceError> {
         let limit = filter.limit.unwrap_or(25).clamp(1, 50);
-        let tasks = fetch_linear_issues(config.team_key.as_deref(), limit)
+        let since = filter
+            .since_cursor
+            .as_ref()
+            .map(|c| c.cursor.trim())
+            .filter(|s| !s.is_empty());
+        let tasks = fetch_linear_issues_since(config.team_key.as_deref(), since, limit)
             .map_err(|e| TaskSourceError::Transport(e.into_message()))?;
         Ok(tasks
             .into_iter()
@@ -239,15 +244,21 @@ impl<'a> TaskSource for LinearAdapter<'a> {
             )
         })?;
         let issues = transport.list_issues(&cfg, filter)?;
-        let mut max_updated = filter
+        let since = filter
             .since_cursor
             .as_ref()
             .map(|c| c.cursor.trim().to_string())
             .filter(|s| !s.is_empty());
+        let mut max_updated = since.clone();
 
         let mut tasks = Vec::with_capacity(issues.len());
         for raw in &issues {
             let task = normalize_linear_issue(&cfg, raw)?;
+            if let Some(ref since_ts) = since {
+                if !task.updated_at.is_empty() && task.updated_at.as_str() <= since_ts.as_str() {
+                    continue;
+                }
+            }
             if !task.updated_at.is_empty()
                 && max_updated
                     .as_deref()
@@ -341,6 +352,23 @@ mod tests {
         assert!(!report.tasks[0].title_clean.contains(fake_sk));
         assert_eq!(
             report.next_cursor.as_ref().unwrap().cursor,
+            "2026-11-20T14:00:00Z"
+        );
+
+        // Incremental sync with since_cursor skips unchanged issues.
+        let incremental = adapter
+            .fetch_tasks(
+                "/tmp/repo",
+                &TaskFilter {
+                    since_cursor: report.next_cursor.clone(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(incremental.fetched, 0);
+        assert_eq!(
+            incremental.next_cursor.as_ref().unwrap().cursor,
             "2026-11-20T14:00:00Z"
         );
     }

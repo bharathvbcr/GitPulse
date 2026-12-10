@@ -182,10 +182,67 @@ pub fn map_tracker_priority(raw: &str) -> &'static str {
 // Linear GraphQL Client & Parser
 // ---------------------------------------------------------------------------
 
+/// Builds the Linear GraphQL query and variables for fetching issues, optionally
+/// filtered by `team_key` and incremental `updated_after` ISO-8601 cursor.
+pub(crate) fn build_linear_issues_query(
+    team_key: Option<&str>,
+    updated_after: Option<&str>,
+    limit: usize,
+) -> (String, serde_json::Value) {
+    let cap = limit.clamp(1, 50);
+    let team = team_key.map(str::trim).filter(|t| !t.is_empty());
+    let since = updated_after
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control));
+
+    let mut var_defs = vec!["$first: Int!"];
+    let mut filter_parts = Vec::new();
+    let mut vars = serde_json::Map::new();
+    vars.insert("first".into(), serde_json::json!(cap));
+
+    if let Some(team) = team {
+        var_defs.push("$team: String!");
+        filter_parts.push("team: { key: { eq: $team } }");
+        vars.insert("team".into(), serde_json::json!(team));
+    }
+    if let Some(since) = since {
+        var_defs.push("$updatedAfter: DateTimeOrDuration!");
+        filter_parts.push("updatedAt: { gt: $updatedAfter }");
+        vars.insert("updatedAfter".into(), serde_json::json!(since));
+    }
+
+    let filter_clause = if filter_parts.is_empty() {
+        String::new()
+    } else {
+        format!(", filter: {{ {} }}", filter_parts.join(", "))
+    };
+    let query = format!(
+        "query WaylodeLinearIssues({}) {{ \
+           issues(first: $first{}) {{ \
+             nodes {{ id identifier title description priorityLabel url updatedAt \
+               state {{ name type }} assignee {{ name }} labels {{ nodes {{ name }} }} }} \
+           }} \
+         }}",
+        var_defs.join(", "),
+        filter_clause
+    );
+    (query, serde_json::Value::Object(vars))
+}
+
 /// Fetches issues from Linear's GraphQL API (`https://api.linear.app/graphql`) filtered by
 /// optional team key (e.g. `ENG`).
 pub fn fetch_linear_issues(
     team_key: Option<&str>,
+    limit: usize,
+) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
+    fetch_linear_issues_since(team_key, None, limit)
+}
+
+/// Fetches issues from Linear's GraphQL API filtered by optional `team_key` and
+/// incremental `updated_after` ISO-8601 cursor.
+pub fn fetch_linear_issues_since(
+    team_key: Option<&str>,
+    updated_after: Option<&str>,
     limit: usize,
 ) -> Result<Vec<WorkbenchImportedTask>, CommandError> {
     let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
@@ -195,29 +252,7 @@ pub fn fetch_linear_issues(
             )
         })?;
     let url = validate_https_api_base(LINEAR_API_URL)?;
-    let cap = limit.clamp(1, 50);
-
-    let (query, variables) = if let Some(team) = team_key.map(str::trim).filter(|t| !t.is_empty()) {
-        (
-            "query WaylodeLinearIssues($team: String!, $first: Int!) { \
-               issues(first: $first, filter: { team: { key: { eq: $team } } }) { \
-                 nodes { id identifier title description priorityLabel url updatedAt \
-                   state { name type } assignee { name } labels { nodes { name } } } \
-               } \
-             }",
-            serde_json::json!({ "team": team, "first": cap }),
-        )
-    } else {
-        (
-            "query WaylodeLinearIssues($first: Int!) { \
-               issues(first: $first) { \
-                 nodes { id identifier title description priorityLabel url updatedAt \
-                   state { name type } assignee { name } labels { nodes { name } } } \
-               } \
-             }",
-            serde_json::json!({ "first": cap }),
-        )
-    };
+    let (query, variables) = build_linear_issues_query(team_key, updated_after, limit);
 
     let payload = serde_json::json!({ "query": query, "variables": variables });
     let headers = [("Authorization", token.as_str(), true)];
@@ -615,5 +650,22 @@ mod tests {
         assert_eq!(task.status, "done");
         assert_eq!(task.priority, "urgent");
         assert_eq!(task.outbox_seed.canonical_payload["state"], "closed");
+    }
+
+    #[test]
+    fn builds_linear_query_with_team_and_updated_after_cursor() {
+        let (query, vars) =
+            build_linear_issues_query(Some("ENG"), Some("2026-11-20T14:00:00Z"), 20);
+        assert!(query.contains("$team: String!"));
+        assert!(query.contains("$updatedAfter: DateTimeOrDuration!"));
+        assert!(query.contains("updatedAt: { gt: $updatedAfter }"));
+        assert_eq!(vars["team"], "ENG");
+        assert_eq!(vars["updatedAfter"], "2026-11-20T14:00:00Z");
+        assert_eq!(vars["first"], 20);
+
+        let (query_no_filter, vars_no_filter) = build_linear_issues_query(None, None, 10);
+        assert!(!query_no_filter.contains("$updatedAfter"));
+        assert!(!query_no_filter.contains("filter:"));
+        assert_eq!(vars_no_filter["first"], 10);
     }
 }
