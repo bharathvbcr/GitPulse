@@ -88,10 +88,17 @@
 //! and both say so in the log rather than being assumed: [`containment`]
 //! counts the children that could not be put in a job.
 //!
-//! Not held by a job: PTY children. `portable-pty` builds its own process
-//! attributes, so a terminal's tree relies on pseudoconsole teardown (the
-//! owner's ConPTY handles close with it, and console-attached clients end). A
-//! descendant that detached from that console survives a crash of the owner.
+//! PTY children are also held in a per-session kill-on-close Job Object via
+//! [`PtyJob::contain_pid`], assigned immediately after `portable_pty`'s
+//! `spawn_command` returns. The PTY job omits `JOB_OBJECT_LIMIT_BREAKAWAY_OK`
+//! so detached descendants cannot escape containment and die on owner crash or
+//! session teardown. Because `portable_pty` builds its own ConPTY process
+//! attributes and does not expose `CREATE_SUSPENDED`, there is a narrow
+//! post-spawn window between `spawn_command` and `AssignProcessToJobObject` in
+//! which a descendant spawned immediately could miss assignment; this is an
+//! accepted limit of keeping `portable_pty`. If an outer job forbids nesting,
+//! the failure is recorded in [`containment`] and logged, and the terminal
+//! session still runs uncontained.
 //!
 //! Both seams, [`spawn`] and [`LockedSpawn`], also start a console child of a
 //! process that has no console (the release app) with `CREATE_NO_WINDOW`, so
@@ -2020,6 +2027,42 @@ impl ContainmentLedger {
     }
 }
 
+/// A kill-on-close Windows Job Object holding a PTY session's shell and its
+/// descendants.
+///
+/// Unlike [`spawn`]'s job (which allows `JOB_OBJECT_LIMIT_BREAKAWAY_OK` for
+/// helpers that deliberately detach), a PTY job omits breakaway so background
+/// servers and detached grandchildren cannot escape session containment.
+/// Dropping the last handle closes the job and terminates every remaining
+/// process in it.
+#[cfg(windows)]
+pub struct PtyJob(sys::Job);
+
+#[cfg(windows)]
+impl PtyJob {
+    /// Creates a strict kill-on-close Job Object (without breakaway) and
+    /// assigns the existing process `pid` to it.
+    ///
+    /// Outcomes are recorded in [`containment`]'s ledger. If the process has
+    /// already exited, or if an outer job forbids nesting, this logs the
+    /// reason and returns `None` so the terminal session can still run
+    /// uncontained.
+    pub fn contain_pid(pid: u32, label: &str) -> Option<Self> {
+        sys::contain_pty_pid(pid, label).map(Self)
+    }
+
+    /// Returns the number of currently active processes in this Job Object.
+    pub fn active_processes(&self) -> io::Result<u32> {
+        self.0.active_processes()
+    }
+
+    /// Terminates every process still active in this Job Object with
+    /// `exit_code`.
+    pub fn terminate(&self, exit_code: u32) -> io::Result<()> {
+        self.0.terminate(exit_code)
+    }
+}
+
 /// Whether owned children can be held in Job Objects here, and how the spawns
 /// so far have gone.
 ///
@@ -2561,18 +2604,23 @@ mod sys {
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use std::sync::{Condvar, Mutex, PoisonError};
     use std::time::Duration;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, HANDLE, STILL_ACTIVE,
+    };
     use windows_sys::Win32::System::Console::{GetConsoleProcessList, SetConsoleCtrlHandler};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+        JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+        QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetExitCodeProcess, ResumeThread, CREATE_BREAKAWAY_FROM_JOB,
-        CREATE_SUSPENDED,
+        GetCurrentProcess, GetExitCodeProcess, OpenProcess, ResumeThread,
+        CREATE_BREAKAWAY_FROM_JOB, CREATE_SUSPENDED, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_QUOTA, PROCESS_TERMINATE,
     };
 
     /// `taskkill` without `/F` sends WM_CLOSE, which a console `git` never
@@ -2585,7 +2633,7 @@ mod sys {
 
     /// A Job Object that kills its members when its last handle closes, made
     /// for one child. Dropping it closes the handle, which is the kill.
-    struct Job(HANDLE);
+    pub(super) struct Job(HANDLE);
 
     // SAFETY: the handle names a kernel object, not memory of this process; the
     // job calls made on it are safe from any thread, and it is closed exactly
@@ -2595,11 +2643,7 @@ mod sys {
     unsafe impl Sync for Job {}
 
     impl Job {
-        /// An unnamed job nobody inherits, that kills on close and lets a
-        /// member that asks for `CREATE_BREAKAWAY_FROM_JOB` leave: the
-        /// analogue of `setsid` on Unix. Never `SILENT_BREAKAWAY_OK`, which
-        /// would hold the direct child and nothing it starts.
-        fn new() -> io::Result<Job> {
+        fn create(flags: u32) -> io::Result<Job> {
             // SAFETY: null attributes and name ask for an unnamed job with
             // default security and a handle children do not inherit.
             let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
@@ -2611,8 +2655,58 @@ mod sys {
                 ));
             }
             let job = Job(handle);
-            job.set_limits(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+            job.set_limits(flags)?;
             Ok(job)
+        }
+
+        /// An unnamed job nobody inherits, that kills on close and lets a
+        /// member that asks for `CREATE_BREAKAWAY_FROM_JOB` leave: the
+        /// analogue of `setsid` on Unix. Never `SILENT_BREAKAWAY_OK`, which
+        /// would hold the direct child and nothing it starts.
+        fn new() -> io::Result<Job> {
+            Self::create(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)
+        }
+
+        /// An unnamed job nobody inherits that kills on close and forbids
+        /// breakaway: used for PTY sessions so detached descendants cannot
+        /// escape containment.
+        fn new_strict() -> io::Result<Job> {
+            Self::create(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        }
+
+        pub(super) fn active_processes(&self) -> io::Result<u32> {
+            // SAFETY: all-zero is a valid value of this plain-data struct.
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: `self.0` is a live job handle and `info` is live with its size passed.
+            let read = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    std::ptr::addr_of_mut!(info).cast(),
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if read == 0 {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("QueryInformationJobObject: {error}"),
+                ));
+            }
+            Ok(info.ActiveProcesses)
+        }
+
+        pub(super) fn terminate(&self, exit_code: u32) -> io::Result<()> {
+            // SAFETY: `self.0` is a live job handle owned by `self`.
+            if unsafe { TerminateJobObject(self.0, exit_code) } == 0 {
+                let error = io::Error::last_os_error();
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("TerminateJobObject: {error}"),
+                ));
+            }
+            Ok(())
         }
 
         fn set_limits(&self, flags: u32) -> io::Result<()> {
@@ -2802,6 +2896,73 @@ mod sys {
         /// It had already ended when the assign was refused: nothing to hold.
         ChildGone(String),
         Failed(String),
+    }
+
+    /// RAII guard for a process handle opened via `OpenProcess`.
+    struct ProcessHandle(HANDLE);
+
+    impl Drop for ProcessHandle {
+        fn drop(&mut self) {
+            // SAFETY: the handle was opened by `OpenProcess` and is closed nowhere else.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// Makes a strict kill-on-close job (no breakaway) and assigns an existing
+    /// process by `pid`.
+    fn contain_pid_strict(pid: u32) -> Result<Job, NotContained> {
+        let job = Job::new_strict().map_err(|error| NotContained::Failed(error.to_string()))?;
+        let access = PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+        // SAFETY: `OpenProcess` takes numeric flags and a pid; non-null handle
+        // is owned by `ProcessHandle`.
+        let handle = unsafe { OpenProcess(access, 0, pid) };
+        if handle.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Err(NotContained::ChildGone(format!(
+                    "OpenProcess({pid}): {error} (the child had already exited)"
+                )));
+            }
+            return Err(NotContained::Failed(format!("OpenProcess({pid}): {error}")));
+        }
+        let process = ProcessHandle(handle);
+        // SAFETY: both handles are live: the job was just made and `process`
+        // holds the handle opened above.
+        if unsafe { AssignProcessToJobObject(job.0, process.0) } != 0 {
+            return Ok(job);
+        }
+        let error = io::Error::last_os_error();
+        let mut code = 0u32;
+        // SAFETY: `process.0` is live and `code` is a live out-parameter.
+        let read = unsafe { GetExitCodeProcess(process.0, &mut code) } != 0;
+        if read && code != STILL_ACTIVE as u32 {
+            return Err(NotContained::ChildGone(format!(
+                "AssignProcessToJobObject: {error} (the child had already exited with {code})"
+            )));
+        }
+        Err(NotContained::Failed(format!(
+            "AssignProcessToJobObject: {error} (this process is probably inside a job that \
+             does not allow nesting)"
+        )))
+    }
+
+    /// Assigns an existing PTY shell `pid` to a strict kill-on-close Job Object
+    /// and records the containment outcome in `LEDGER`.
+    pub(super) fn contain_pty_pid(pid: u32, label: &str) -> Option<Job> {
+        match contain_pid_strict(pid) {
+            Ok(job) => {
+                LEDGER.note_contained(label);
+                Some(job)
+            }
+            Err(NotContained::ChildGone(why)) => {
+                log::debug!(target: "procguard", "{label} is in no job: {why}");
+                None
+            }
+            Err(NotContained::Failed(why)) => {
+                LEDGER.note_uncontained(label, &why);
+                None
+            }
+        }
     }
 
     /// Makes a job and puts the (suspended) child in it.

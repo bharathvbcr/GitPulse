@@ -26,6 +26,9 @@ mod input;
 mod ipc;
 #[cfg(unix)]
 mod jobs;
+#[cfg(windows)]
+#[path = "jobs_windows.rs"]
+mod jobs;
 pub mod lifecycle;
 pub mod orchestrate;
 pub mod port_probe;
@@ -600,6 +603,23 @@ pub fn new_shared_telemetry() -> SharedSessionTelemetry {
 /// is always `Some`.
 type SharedMaster = Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>;
 
+/// Windows Job Object containing a PTY session's shell and all of its
+/// descendants. `None` when containment failed (for example, an outer job
+/// forbade nesting). Zero-sized on non-Windows platforms.
+#[derive(Clone, Default)]
+struct SharedJob(#[cfg(windows)] Option<Arc<crate::procguard::PtyJob>>);
+
+#[cfg(windows)]
+impl SharedJob {
+    fn new(job: Option<crate::procguard::PtyJob>) -> Self {
+        Self(job.map(Arc::new))
+    }
+
+    fn as_deref(&self) -> Option<&crate::procguard::PtyJob> {
+        self.0.as_deref()
+    }
+}
+
 /// What a resize or size read of a closed terminal answers.
 const MASTER_CLOSED: &str = "the terminal has closed";
 
@@ -607,6 +627,8 @@ struct SessionEntry {
     master: SharedMaster,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    job: SharedJob,
     dead: Arc<AtomicBool>,
     flow: Arc<OutputFlow>,
     /// Times the reader returned from waiting for this session to do
@@ -5529,6 +5551,21 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             return Err(reason);
         }
     };
+    // The program's name, not its path or the session's id (see
+    // `log_sites_do_not_interpolate_session_identifiers`).
+    let program_for_log = std::path::Path::new(&resolved).file_name().map_or_else(
+        || "shell".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    // Assign the newly spawned Windows PTY shell to a strict kill-on-close Job
+    // Object immediately after `spawn_command` returns so detached descendants
+    // cannot outlive the session or a crashed owner.
+    #[cfg(windows)]
+    let job = SharedJob::new(child.process_id().and_then(|pid| {
+        crate::procguard::PtyJob::contain_pid(pid, &format!("terminal ({program_for_log})"))
+    }));
+    #[cfg(not(windows))]
+    let job = SharedJob::default();
     // Read now, while the child cannot have been reaped: what a task run
     // records its start with, here or, through the host's reply, in the app.
     let identity = process_identity(child.process_id());
@@ -5575,14 +5612,22 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     #[cfg(windows)]
     {
         let (writer, wait) = (writer_arc.clone(), console_wait.clone());
-        close_console_when_the_shell_exits(&session_id, &child, &master, move || {
-            answer_before_close(&wait, &writer);
-        });
+        close_console_when_the_shell_exits(
+            &session_id,
+            &child,
+            &master,
+            &closing,
+            &job,
+            move || {
+                answer_before_close(&wait, &writer);
+            },
+        );
     }
     let entry = SessionEntry {
         master: master.clone(),
         writer: writer_arc,
         child: child.clone(),
+        job: job.clone(),
         dead: dead.clone(),
         flow: output_flow.clone(),
         wakeups: wakeups.clone(),
@@ -5627,7 +5672,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         if guard.contains_key(&session_id) {
             drop(guard);
             dead.store(true, Ordering::SeqCst);
-            if let Err(error) = terminate_pty_child(&child, &master, &closing) {
+            if let Err(error) = terminate_pty_child(&child, &master, &closing, &job) {
                 log::error!(target: "terminal", "could not stop a duplicate session: {error}");
             }
             if let Some(ref lane) = container_lane {
@@ -5651,22 +5696,17 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let dead_flag = dead.clone();
     let sessions_map = engine.sessions.clone();
     let output_stall_ms = engine.output_stall_ms.clone();
-    // The program's name, not its path or the session's id (see
-    // `log_sites_do_not_interpolate_session_identifiers`).
-    let program_for_log = std::path::Path::new(&resolved).file_name().map_or_else(
-        || "shell".to_string(),
-        |name| name.to_string_lossy().into_owned(),
-    );
     let thread_child = child.clone();
     let thread_master = master.clone();
     let thread_closing = closing.clone();
+    let thread_job = job.clone();
     let thread_observer = observer.clone();
     let exit_program = shell.clone();
     let exit_cwd = start.to_string_lossy().into_owned();
     if start_error.is_some() {
         dead.store(true, Ordering::SeqCst);
         output_flow.stop();
-        if let Err(error) = terminate_pty_child(&child, &master, &closing) {
+        if let Err(error) = terminate_pty_child(&child, &master, &closing, &job) {
             log::error!(target: "terminal", "could not stop a task session after bookkeeping failure: {error}");
         }
     }
@@ -5825,9 +5865,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     } else if !dead_flag.swap(true, Ordering::SeqCst) {
                         *failure = Some(error);
                         output_flow.stop();
-                        if let Err(error) =
-                            terminate_pty_child(&thread_child, &thread_master, &thread_closing)
-                        {
+                        if let Err(error) = terminate_pty_child(
+                            &thread_child,
+                            &thread_master,
+                            &thread_closing,
+                            &thread_job,
+                        ) {
                             log::warn!(target: "terminal", "could not signal failed terminal: {error}");
                         }
                     }
@@ -6116,6 +6159,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                     &thread_child,
                                     &thread_master,
                                     &thread_closing,
+                                    &thread_job,
                                 ) {
                                     log::warn!(target: "terminal", "could not signal failed terminal: {error}");
                                 }
@@ -6136,9 +6180,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if !dead_flag.swap(true, Ordering::SeqCst) {
                             failure = Some(format!("Terminal output could not be read: {e}"));
                             output_flow.stop();
-                            if let Err(error) =
-                                terminate_pty_child(&thread_child, &thread_master, &thread_closing)
-                            {
+                            if let Err(error) = terminate_pty_child(
+                                &thread_child,
+                                &thread_master,
+                                &thread_closing,
+                                &thread_job,
+                            ) {
                                 log::warn!(target: "terminal", "could not signal failed terminal: {error}");
                             }
                         }
@@ -6164,7 +6211,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 dead_flag.store(true, Ordering::SeqCst);
                 output_flow.stop();
                 if let Err(error) =
-                    terminate_pty_child(&thread_child, &thread_master, &thread_closing)
+                    terminate_pty_child(&thread_child, &thread_master, &thread_closing, &thread_job)
                 {
                     log::warn!(target: "terminal", "could not signal a terminal whose reader panicked: {error}");
                 }
@@ -6269,7 +6316,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             }
         }
         dead.store(true, Ordering::SeqCst);
-        terminate_pty_child(&child, &master, &closing)?;
+        terminate_pty_child(&child, &master, &closing, &job)?;
         let exit = child
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6977,17 +7024,18 @@ pub(in crate::terminal) fn engine_kill_session(
                 s.flow.clone(),
                 s.dead.clone(),
                 s.closing.clone(),
+                s.job.clone(),
             )
         })
     };
-    if let Some((child, master, flow, dead, closing)) = handles {
+    if let Some((child, master, flow, dead, closing, job)) = handles {
         log::info!(target: "terminal", "terminal close requested");
         // Marked before the first signal, not after: the reader that sees the
         // child die reads this flag to tell a close GitPulse asked for from an
         // external death, and a reader finishing between the signal and the
         // store would count our own hangup as someone else's kill.
         dead.store(true, Ordering::SeqCst);
-        terminate_pty_child(&child, &master, &closing)?;
+        terminate_pty_child(&child, &master, &closing, &job)?;
         flow.stop();
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -7247,11 +7295,15 @@ fn close_console_when_the_shell_exits(
     session_id: &str,
     child: &Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: &SharedMaster,
+    closing: &Arc<AtomicUsize>,
+    job: &SharedJob,
     before_close: impl FnOnce() + Send + 'static,
 ) {
     let mut before_close = Some(before_close);
     let child = Arc::clone(child);
     let master = Arc::downgrade(master);
+    let closing = Arc::clone(closing);
+    let job = job.clone();
     let session = session_id.to_owned();
     let spawned = crate::supervisor::spawn_one_of_many(
         format!("terminal-console-{session_id}"),
@@ -7284,7 +7336,7 @@ fn close_console_when_the_shell_exits(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .take();
-                    let closing = Instant::now();
+                    let closing_at = Instant::now();
                     // Outside the lock: closing waits for the reader to drain
                     // what the console still holds.
                     let had_console = console.is_some();
@@ -7292,9 +7344,17 @@ fn close_console_when_the_shell_exits(
                     log::info!(
                         target: "terminal",
                         "terminal console closed in {} ms (it was {}): session={session}",
-                        closing.elapsed().as_millis(),
+                        closing_at.elapsed().as_millis(),
                         if had_console { "open" } else { "already closed" },
                     );
+                    // On a normal shell exit (no active `terminate_pty_child_within`
+                    // holding `closing` open for its grace window), terminate any
+                    // detached descendants still alive in the session Job Object.
+                    if closing.load(Ordering::SeqCst) == 0 {
+                        if let Some(job) = job.as_deref() {
+                            jobs::kill_stragglers(job);
+                        }
+                    }
                     return;
                 }
                 Err(error) => {
@@ -7313,14 +7373,16 @@ fn terminate_pty_child(
     child: &Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: &SharedMaster,
     closing: &Arc<AtomicUsize>,
+    job: &SharedJob,
 ) -> Result<(), String> {
-    terminate_pty_child_within(child, master, closing, HANGUP_GRACE)
+    terminate_pty_child_within(child, master, closing, job, HANGUP_GRACE)
 }
 
 fn terminate_pty_child_within(
     child: &Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     master: &SharedMaster,
     closing: &Arc<AtomicUsize>,
+    job: &SharedJob,
     grace: Duration,
 ) -> Result<(), String> {
     // Before the first look at the shell and until this returns: nothing else
@@ -7335,11 +7397,13 @@ fn terminate_pty_child_within(
     };
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut shell = lock();
-    if shell.try_wait().map_err(|e| e.to_string())?.is_some() {
-        return Ok(());
-    }
+    let shell_already_exited = shell.try_wait().map_err(|e| e.to_string())?.is_some();
     #[cfg(unix)]
     {
+        let _ = job;
+        if shell_already_exited {
+            return Ok(());
+        }
         // The shell is a session leader only when it still owns the tty; a
         // reused pid or an unrelated session is never signalled.
         let session = shell
@@ -7359,21 +7423,40 @@ fn terminate_pty_child_within(
                 }
             }
         }
-    }
-    let _ = master;
-    #[cfg(not(unix))]
-    let _ = grace;
-    // The shell may have gone with its jobs; there is nothing left to signal.
-    if shell.try_wait().map_err(|e| e.to_string())?.is_some() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
+        let _ = master;
+        // The shell may have gone with its jobs; there is nothing left to signal.
+        if shell.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Ok(());
+        }
         stop_leader(&mut shell)
     }
-    // The shell itself: `kill` hangs it up before it kills it.
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
+        let _ = master;
+        let kill_result = if shell_already_exited {
+            Ok(())
+        } else {
+            shell.kill().map_err(|e| {
+                log::warn!(target: "terminal", "could not signal terminal child: {e}");
+                format!("Could not stop terminal process: {e}")
+            })
+        };
+        // Release the `child` mutex before waiting out `grace` so concurrent
+        // readers or status probes are never blocked behind stubborn jobs.
+        drop(shell);
+        if let Some(job) = job.as_deref() {
+            if !jobs::wait_for_exit(job, grace) {
+                jobs::kill_stragglers(job);
+            }
+        }
+        kill_result
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (master, job, grace);
+        if shell_already_exited {
+            return Ok(());
+        }
         shell.kill().map_err(|e| {
             log::warn!(target: "terminal", "could not signal terminal child: {e}");
             format!("Could not stop terminal process: {e}")
@@ -10133,7 +10216,7 @@ mod tests {
         closing: &Arc<AtomicUsize>,
         grace: Duration,
     ) -> Result<(), String> {
-        terminate_pty_child_within(child, master, closing, grace)
+        terminate_pty_child_within(child, master, closing, &SharedJob::default(), grace)
     }
 
     /// The signal target set. A process that left the terminal's session
