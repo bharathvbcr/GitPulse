@@ -31,6 +31,19 @@ it.each(["AGENTS.md", "CLAUDE.md"])("%s is DevMap-pivotal, Waylode-branded, and 
   expect(guide).toContain("components and modules");
   expect(guide).toContain("Manvi wraps them");
   expect(guide).toContain("Waylode uses");
+  expect(guide).toContain("bun run ci:local");
+  expect(guide).toContain("bun --cwd packages/waylode-core typecheck");
+  expect(guide).toContain("bun --cwd packages/waylode-core test");
+  expect(guide).toContain("bun --cwd apps/mobile typecheck");
+  expect(guide).toContain("bun --cwd apps/mobile test");
+  expect(guide).toContain("bun x vitest run --config vitest.e2e.config.ts");
+  expect(guide).toContain("cargo fmt --manifest-path src-tauri/Cargo.toml");
+});
+
+it("keeps AGENTS.md and CLAUDE.md byte-for-byte identical", () => {
+  const agents = readFileSync(new URL("../AGENTS.md", import.meta.url));
+  const claude = readFileSync(new URL("../CLAUDE.md", import.meta.url));
+  expect(claude.equals(agents)).toBe(true);
 });
 
 it("keeps the bundled DevMap skills and plugin marketplace available to Git", () => {

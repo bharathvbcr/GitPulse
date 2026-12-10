@@ -100,6 +100,30 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Local verification
+
+Run `bun run ci:local` before pushing to execute the full local verification suite without stopping at the first failure (inspect the exact gate list with `node scripts/ci-local.mjs --list`).
+
+Direct commands for individual suites mirrored from hosted CI:
+
+- Core package (`packages/waylode-core`):
+  - `bun --cwd packages/waylode-core typecheck`
+  - `bun --cwd packages/waylode-core test`
+- Mobile app (`apps/mobile`):
+  - `bun --cwd apps/mobile typecheck`
+  - `bun --cwd apps/mobile test`
+- Portable E2E suites (tier2–tier5; excludes `tests/e2e/tier1-feature-coverage.test.ts`, which requires Cargo and sibling checkouts):
+  - `bun x vitest run --config vitest.e2e.config.ts tests/e2e/tier2-boundary-corner.test.ts tests/e2e/tier3-cross-feature.test.ts tests/e2e/tier4-application-scenarios.test.ts tests/e2e/tier5-adversarial-hardening.test.ts`
+- Rust workspace (`src-tauri/Cargo.toml`):
+  - `cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check`
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings`
+  - `cargo llvm-cov nextest --manifest-path src-tauri/Cargo.toml --workspace --locked --no-fail-fast --lcov --output-path lcov.info`
+  - `cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1`
+- Standalone Rust crates (`crates/waylode-worktree/Cargo.toml`, `crates/waylode-gate-proxy/Cargo.toml`, `src-tauri/crates/waylode-vt/Cargo.toml`):
+  - `cargo fmt --manifest-path <manifest> -- --check`
+  - `cargo clippy --manifest-path <manifest> --locked --all-targets -- -D warnings`
+  - `cargo test --manifest-path <manifest> --locked --no-fail-fast -- --test-threads=1`
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.
