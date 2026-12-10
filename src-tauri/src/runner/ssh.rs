@@ -232,6 +232,27 @@ pub fn batch_argv(env: &SshEnv, alias: &str, remote: &str) -> Result<Vec<String>
     Ok(args)
 }
 
+/// A non-interactive background probe/reconnect call that explicitly forces
+/// `ControlMaster=no` and `BatchMode=yes` so stale control sockets cannot hang
+/// background polls (`transport::supervisor` invariant).
+pub fn batch_argv_no_master(
+    env: &SshEnv,
+    alias: &str,
+    remote: &str,
+) -> Result<Vec<String>, RunnerRefusal> {
+    let mut args = common_options(env, false)?;
+    args.extend([
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-T".into(),
+    ]);
+    args.extend(keepalive_args());
+    args.extend(["--".into(), alias.into(), remote.into()]);
+    Ok(args)
+}
+
 /// `ssh -G`: what the alias resolves to, without connecting.
 pub fn config_argv(env: &SshEnv, alias: &str) -> Result<Vec<String>, RunnerRefusal> {
     let mut args = common_options(env, true)?;
@@ -388,6 +409,16 @@ impl Run {
             )),
         }
     }
+}
+
+/// Classifies an SSH failure's stderr and exit code into a unified
+/// [`transport::supervisor::DisconnectCause`] so runner and Mavi SSH paths
+/// share identical anti-fail2ban and host-key refusal rules.
+pub fn classify_disconnect_cause(
+    stderr: &str,
+    exit_code: Option<i32>,
+) -> transport::supervisor::DisconnectCause {
+    transport::supervisor::classify_disconnect(stderr, exit_code)
 }
 
 /// Which code an ssh-level failure (exit 255) is, from OpenSSH's own words. The

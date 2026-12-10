@@ -20,6 +20,13 @@ use super::registry::{
     self, Origin, ProvisionerRecord, Runner, RunnersFile, Session, SessionState, SshRef, Tools,
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
+use super::transport::auth_sock::{
+    AuthSockBroker, AuthSockCandidate, AuthSockOutcome, AuthSockPolicy,
+};
+use super::transport::supervisor::{
+    MachineConnectionState, MachineStatusSnapshot, MachineSupervisorRegistry, ReconnectDecision,
+};
+use super::transport::RemotePosture;
 use super::types::{
     ApprovalList, ApprovalView, CloudVmView, EndedApproval, ProvisionBudgetView, RunnerProbe,
     RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
@@ -46,6 +53,8 @@ const CONFIG_TIMEOUT: Duration = Duration::from_secs(20);
 const LIST_IDENTITY_TIMEOUT: Duration = Duration::from_secs(4);
 /// How many hosts the list reads at once.
 const LIST_IDENTITY_FANOUT: usize = 4;
+/// How many runners `sessions()` polls in parallel.
+const SESSIONS_POLL_FANOUT: usize = 4;
 
 /// Where "use my Mac's sign-in" stands for a host. Three states, so a host that
 /// could not be checked is not folded into either of the others.
@@ -165,6 +174,12 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// Per-machine reconnect supervisor registry tracking connection state,
+    /// heartbeat watchdog, anti-fail2ban backoff timers, and remote posture.
+    supervisors: Mutex<MachineSupervisorRegistry>,
+    /// Per-machine opt-in `SSH_AUTH_SOCK` brokers (default disabled; refused
+    /// on untrusted repositories; `ForwardAgent=no` remains the default).
+    auth_sock_brokers: Mutex<BTreeMap<String, AuthSockBroker>>,
     /// A test's stand-in for an OS that does not run remote runners, so the
     /// refusal is exercised on the platforms that do. Shared by every clone of
     /// the service, so a command run off the test's thread sees it too.
@@ -499,6 +514,8 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                supervisors: Mutex::new(MachineSupervisorRegistry::new()),
+                auth_sock_brokers: Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -541,6 +558,165 @@ impl RunnerService {
             .tick_problem
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = problem;
+    }
+
+    fn supervisor_now_ms(&self) -> u64 {
+        u64::try_from(self.now_ms()).unwrap_or(0)
+    }
+
+    /// Marks `runner_id` as connected in [`MachineSupervisorRegistry`] and
+    /// feeds inbound byte count to its silent-line [`HeartbeatWatchdog`].
+    fn record_ssh_connected(&self, runner_id: &str, rx_bytes: u64) {
+        let now = self.supervisor_now_ms();
+        let mut reg = self
+            .shared
+            .supervisors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sup = reg.ensure_machine(runner_id, RemotePosture::Ungated, now);
+        sup.on_connected(now);
+        sup.observe_rx_bytes(rx_bytes, now);
+    }
+
+    /// Classifies an SSH failure's stderr + exit code and advances
+    /// `runner_id`'s [`MachineSupervisor`] state and backoff ladder.
+    pub(crate) fn record_ssh_disconnect(
+        &self,
+        runner_id: &str,
+        stderr: &str,
+        exit_code: Option<i32>,
+    ) -> ReconnectDecision {
+        let now = self.supervisor_now_ms();
+        let cause = ssh::classify_disconnect_cause(stderr, exit_code);
+        let mut reg = self
+            .shared
+            .supervisors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let sup = reg.ensure_machine(runner_id, RemotePosture::Ungated, now);
+        sup.on_disconnect(cause, now)
+    }
+
+    /// Whether background liveness polling may contact `runner_id` right now.
+    ///
+    /// Returns `true` for unseen, `Connecting`, or `Connected` machines (also
+    /// polling the silent-line watchdog on `Connected` machines), and delegates
+    /// to [`MachineSupervisor::retry_due`] when the machine is in backoff
+    /// (`Unreachable`, `NeedsLogin`, `NeedsUpdate`).
+    fn can_poll_runner(&self, runner_id: &str) -> bool {
+        let now = self.supervisor_now_ms();
+        let mut reg = self
+            .shared
+            .supervisors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(sup) = reg.get_mut(runner_id) else {
+            return true;
+        };
+        match sup.state() {
+            MachineConnectionState::Connecting => true,
+            MachineConnectionState::Connected => {
+                let (_, decision) = sup.poll_heartbeat(now);
+                match decision {
+                    None => true,
+                    Some(_) => sup.retry_due(now),
+                }
+            }
+            MachineConnectionState::Unreachable
+            | MachineConnectionState::NeedsLogin
+            | MachineConnectionState::NeedsUpdate => sup.retry_due(now),
+        }
+    }
+
+    /// Returns [`MachineStatusSnapshot`] entries for all tracked runners so the
+    /// UI can display accurate connection states, backoff timers, and posture badges.
+    pub fn machine_snapshots(&self) -> Vec<MachineStatusSnapshot> {
+        let now = self.supervisor_now_ms();
+        let mut reg = self
+            .shared
+            .supervisors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Ok(file) = self.load() {
+            for runner in &file.runners {
+                reg.ensure_machine(&runner.id, RemotePosture::Ungated, now);
+            }
+        }
+        reg.all_snapshots(now)
+    }
+
+    /// Returns the [`MachineStatusSnapshot`] for a single runner, if tracked.
+    pub fn machine_snapshot(&self, runner_id: &str) -> Option<MachineStatusSnapshot> {
+        let now = self.supervisor_now_ms();
+        self.shared
+            .supervisors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot(runner_id, now)
+    }
+
+    /// Resolves opt-in `SSH_AUTH_SOCK` indirection for `runner_id` via
+    /// [`AuthSockBroker`].
+    ///
+    /// Default-OFF (`opt_in == false`) returns [`AuthSockOutcome::Disabled`]
+    /// without probing or symlinking, keeping `ForwardAgent=no` as the default.
+    /// When `opt_in == true`, repository trust is verified via
+    /// `repository_trust::require` and untrusted repositories fail closed.
+    pub fn resolve_auth_sock(
+        &self,
+        runner_id: &str,
+        repo_path: &Path,
+        opt_in: bool,
+        candidates: &[AuthSockCandidate],
+        inherited_sock: Option<&Path>,
+        link_dir: &Path,
+    ) -> Result<AuthSockOutcome, RunnerRefusal> {
+        let policy = if opt_in {
+            let repo_trusted = crate::repository_trust::require(repo_path).is_ok();
+            AuthSockPolicy::opt_in(repo_trusted)
+        } else {
+            AuthSockPolicy::disabled()
+        };
+        let mut brokers = self
+            .shared
+            .auth_sock_brokers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let broker = brokers.entry(runner_id.to_string()).or_default();
+        broker.select_and_swap(policy, candidates, inherited_sock, link_dir)
+    }
+
+    /// Marks `failed_lease_id` unhealthy for `runner_id` and fails over to the
+    /// next healthy agent socket lease (or live inherited agent).
+    pub fn failover_auth_sock(
+        &self,
+        runner_id: &str,
+        repo_path: &Path,
+        opt_in: bool,
+        failed_lease_id: &str,
+        candidates: &[AuthSockCandidate],
+        inherited_sock: Option<&Path>,
+        link_dir: &Path,
+    ) -> Result<AuthSockOutcome, RunnerRefusal> {
+        let policy = if opt_in {
+            let repo_trusted = crate::repository_trust::require(repo_path).is_ok();
+            AuthSockPolicy::opt_in(repo_trusted)
+        } else {
+            AuthSockPolicy::disabled()
+        };
+        let mut brokers = self
+            .shared
+            .auth_sock_brokers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let broker = brokers.entry(runner_id.to_string()).or_default();
+        broker.failover(
+            failed_lease_id,
+            policy,
+            candidates,
+            inherited_sock,
+            link_dir,
+        )
     }
 
     fn tick_problem(&self) -> Option<String> {
@@ -770,8 +946,12 @@ impl RunnerService {
     }
 
     /// The tmux session names (`gp-<sid>` without the prefix) the runner holds.
+    ///
+    /// Uses `ControlMaster=no` + `BatchMode=yes` so stale control sockets cannot
+    /// hang background polls, and feeds SSH outcomes into [`MachineSupervisorRegistry`].
     fn list_tmux(
         &self,
+        runner_id: &str,
         env: &SshEnv,
         alias: &str,
         tools: &Tools,
@@ -781,17 +961,35 @@ impl RunnerService {
             sh_quote(&tools.tmux)?,
             wire::TMUX_SOCKET
         );
-        let argv = ssh::batch_argv(env, alias, &remote)?;
-        let run = ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?;
+        let argv = ssh::batch_argv_no_master(env, alias, &remote)?;
+        let run = match ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
+            Ok(run) => run,
+            Err(err) => {
+                self.record_ssh_disconnect(runner_id, &err.message, None);
+                return Err(err);
+            }
+        };
         match run.status {
-            0 => Ok(String::from_utf8_lossy(&run.stdout)
-                .lines()
-                .filter_map(|line| line.split(':').next())
-                .filter_map(wire::sid_of_tmux_session)
-                .filter(|sid| is_session_id(sid))
-                .map(str::to_string)
-                .collect()),
-            1 if no_tmux_server(&run.stderr) => Ok(BTreeSet::new()),
+            0 => {
+                self.record_ssh_connected(runner_id, run.stdout.len() as u64);
+                Ok(String::from_utf8_lossy(&run.stdout)
+                    .lines()
+                    .filter_map(|line| line.split(':').next())
+                    .filter_map(wire::sid_of_tmux_session)
+                    .filter(|sid| is_session_id(sid))
+                    .map(str::to_string)
+                    .collect())
+            }
+            1 if no_tmux_server(&run.stderr) => {
+                self.record_ssh_connected(runner_id, run.stderr.len() as u64);
+                Ok(BTreeSet::new())
+            }
+            255 => {
+                self.record_ssh_disconnect(runner_id, &run.stderr, Some(255));
+                Err(run.check("Listing tmux sessions").err().unwrap_or_else(|| {
+                    refuse(Code::RunnerUnreachable, "Listing tmux sessions failed.")
+                }))
+            }
             _ => Err(run
                 .check("Listing tmux sessions")
                 .err()
@@ -1974,7 +2172,7 @@ impl RunnerService {
         if !open {
             return Ok(Some(BTreeSet::new()));
         }
-        let live = match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
+        let live = match self.list_tmux(&runner.id, &self.env_for(&runner), &runner.alias, &tools) {
             Ok(live) => live,
             Err(_) => return Ok(None),
         };
@@ -3483,13 +3681,39 @@ impl RunnerService {
         };
         let mut views = Vec::new();
         let ids: Vec<String> = self.load()?.runners.iter().map(|r| r.id.clone()).collect();
+        let ssh_usable = self.ssh_usable();
+        let listed_by_id: BTreeMap<String, Option<BTreeSet<String>>> = if ids.is_empty() {
+            BTreeMap::new()
+        } else {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let worker_count = ids.len().min(SESSIONS_POLL_FANOUT);
+            let results: Mutex<BTreeMap<String, Option<BTreeSet<String>>>> =
+                Mutex::new(BTreeMap::new());
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(id) = ids.get(idx) else {
+                            break;
+                        };
+                        let listed = if ssh_usable && self.can_poll_runner(id) {
+                            self.refresh_liveness(id).unwrap_or(None)
+                        } else {
+                            None
+                        };
+                        results
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(id.clone(), listed);
+                    });
+                }
+            });
+            results.into_inner().unwrap_or_else(PoisonError::into_inner)
+        };
+
+        let file = self.load()?;
         for id in ids {
-            let listed = if self.ssh_usable() {
-                self.refresh_liveness(&id).unwrap_or(None)
-            } else {
-                None
-            };
-            let file = self.load()?;
+            let listed = listed_by_id.get(&id).and_then(Clone::clone);
             let Ok(runner) = Self::runner_in(&file, &id) else {
                 continue;
             };
@@ -3565,7 +3789,7 @@ impl RunnerService {
         // answer is "unknown", never "go ahead": a tab that attached to nothing
         // would be an error there, but the person is told here, in words.
         let live = self
-            .list_tmux(&self.env_for(&runner), &runner.alias, &tools)
+            .list_tmux(&runner.id, &self.env_for(&runner), &runner.alias, &tools)
             .map_err(|error| {
                 refuse(
                     Code::RunnerUnreachable,
@@ -3966,7 +4190,7 @@ impl RunnerService {
             .into());
         }
         // Cannot tell whether it runs: refuse rather than delete under it.
-        let live = self.list_tmux(&env, &runner.alias, &tools)?;
+        let live = self.list_tmux(&runner.id, &env, &runner.alias, &tools)?;
         if live.contains(&session.id) {
             return Err(refuse(
                 Code::SessionRunning,

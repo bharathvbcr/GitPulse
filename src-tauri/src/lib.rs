@@ -589,6 +589,9 @@ pub fn run() {
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }
+            if let Err(error) = runner::start_tick() {
+                log::error!(target: "runner", "runner kill-switch tick failed to start: {error}");
+            }
             if let Err(e) = desktop::install_menu(app.handle()) {
                 log::error!(target: "setup", "menu installation failed: {e}");
                 return Err(e.into());
@@ -1105,6 +1108,7 @@ pub fn run() {
             cmd_runner_start,
             cmd_runner_reconnect,
             cmd_runner_sessions,
+            cmd_runner_machine_statuses,
             cmd_runner_stop,
             cmd_runner_bring_back,
             cmd_runner_cleanup,

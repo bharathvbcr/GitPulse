@@ -476,6 +476,7 @@
     "allow-cmd-runner-start",
     "allow-cmd-runner-reconnect",
     "allow-cmd-runner-sessions",
+    "allow-cmd-runner-machine-statuses",
     "allow-cmd-runner-stop",
     "allow-cmd-runner-bring-back",
     "allow-cmd-runner-cleanup",

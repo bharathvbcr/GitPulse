@@ -69,22 +69,48 @@ pub(crate) const SSH_RECONNECT_DELAYS: [Duration; 4] = [
     Duration::from_secs(10),
 ];
 
+/// Classifies a Mavi SSH process exit using the shared
+/// [`crate::runner::transport::supervisor::classify_disconnect`] classifier.
+///
+/// Only OpenSSH transport exit code `255` represents an SSH-level disconnect;
+/// other exit codes belong to the remote agent process.
+pub(crate) fn classify_mavi_ssh_disconnect(
+    exit_code: Option<i32>,
+    stderr_tail: &[String],
+) -> Option<crate::runner::transport::supervisor::DisconnectCause> {
+    if exit_code != Some(255) {
+        return None;
+    }
+    let combined = stderr_tail.join("\n");
+    Some(crate::runner::transport::supervisor::classify_disconnect(
+        &combined, exit_code,
+    ))
+}
+
+/// Feeds a Mavi SSH disconnect into [`crate::runner::transport::supervisor::MachineSupervisor::on_disconnect`]
+/// so Mavi SSH sessions enforce the same anti-fail2ban auth backoff (`2m -> 5m -> 10m`)
+/// and host-key refusal rules as remote runners.
+pub(crate) fn evaluate_mavi_ssh_disconnect(
+    supervisor: &mut crate::runner::transport::supervisor::MachineSupervisor,
+    exit_code: Option<i32>,
+    stderr_tail: &[String],
+    now_ms: u64,
+) -> Option<crate::runner::transport::supervisor::ReconnectDecision> {
+    let cause = classify_mavi_ssh_disconnect(exit_code, stderr_tail)?;
+    Some(supervisor.on_disconnect(cause, now_ms))
+}
+
 /// Returns `true` when an SSH process exit looks like a transient transport,
 /// network, or VPN drop rather than a remote agent exit or permanent auth/host-key
 /// refusal.
 pub(crate) fn is_transient_ssh_disconnect(exit_code: Option<i32>, stderr_tail: &[String]) -> bool {
-    if exit_code != Some(255) {
-        return false;
-    }
-    let combined = stderr_tail.join("\n").to_ascii_lowercase();
-    let permanent = [
-        "host key verification failed",
-        "remote host identification has changed",
-        "permission denied",
-        "too many authentication failures",
-        "authentication failed",
-    ];
-    !permanent.iter().any(|needle| combined.contains(needle))
+    matches!(
+        classify_mavi_ssh_disconnect(exit_code, stderr_tail),
+        Some(
+            crate::runner::transport::supervisor::DisconnectCause::NetworkDrop
+                | crate::runner::transport::supervisor::DisconnectCause::SilentLineTimeout
+        )
+    )
 }
 
 /// A non-interactive ssh command does not read the person's login profile,
@@ -870,6 +896,57 @@ mod tests {
         assert!(!is_transient_ssh_disconnect(Some(1), &[]));
         assert!(!is_transient_ssh_disconnect(Some(0), &[]));
         assert!(!is_transient_ssh_disconnect(None, &[]));
+    }
+
+    #[test]
+    fn mavi_ssh_disconnect_delegates_to_machine_supervisor_auth_backoff_and_host_key_refusal() {
+        use crate::runner::transport::supervisor::{
+            DisconnectCause, MachineConnectionState, MachineSupervisor, AUTH_BACKOFF_LADDER,
+        };
+        use crate::runner::transport::RemotePosture;
+
+        let mut sup = MachineSupervisor::new("mavi-host", RemotePosture::Ungated, 1_000);
+        sup.on_connected(1_000);
+
+        // Auth failure -> NeedsLogin with anti-fail2ban 2m -> 5m -> 10m ladder (no fast retry).
+        let d1 = evaluate_mavi_ssh_disconnect(
+            &mut sup,
+            Some(255),
+            &["Permission denied (publickey).".into()],
+            2_000,
+        )
+        .expect("exit 255 classified");
+        assert_eq!(d1.state, MachineConnectionState::NeedsLogin);
+        assert_eq!(d1.cause, DisconnectCause::AuthDenied);
+        assert_eq!(d1.next_retry_in, Some(AUTH_BACKOFF_LADDER[0]));
+        assert!(!d1.fast_retry);
+        assert!(d1.suggest_interactive_signin);
+
+        let d2 = evaluate_mavi_ssh_disconnect(
+            &mut sup,
+            Some(255),
+            &["Too many authentication failures".into()],
+            3_000,
+        )
+        .expect("exit 255 classified");
+        assert_eq!(d2.state, MachineConnectionState::NeedsLogin);
+        assert_eq!(d2.cause, DisconnectCause::TooManyAuthFailures);
+        assert_eq!(d2.next_retry_in, Some(AUTH_BACKOFF_LADDER[1]));
+
+        // Host key rejection -> Unreachable with no automatic retry.
+        let d3 = evaluate_mavi_ssh_disconnect(
+            &mut sup,
+            Some(255),
+            &["REMOTE HOST IDENTIFICATION HAS CHANGED!".into()],
+            4_000,
+        )
+        .expect("exit 255 classified");
+        assert_eq!(d3.state, MachineConnectionState::Unreachable);
+        assert_eq!(d3.cause, DisconnectCause::HostKeyRejected);
+        assert_eq!(d3.next_retry_in, None);
+
+        // Non-255 agent exit is not classified as an SSH transport disconnect.
+        assert!(evaluate_mavi_ssh_disconnect(&mut sup, Some(1), &[], 5_000).is_none());
     }
 
     #[test]

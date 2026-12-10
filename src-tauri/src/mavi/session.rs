@@ -567,6 +567,12 @@ impl Session {
         reconnect: Option<ReconnectPolicy>,
     ) {
         let mut attempts = 0usize;
+        let mut ssh_supervisor = crate::runner::transport::supervisor::MachineSupervisor::new(
+            "mavi-ssh",
+            crate::runner::transport::RemotePosture::Ungated,
+            0,
+        );
+        ssh_supervisor.on_connected(0);
         loop {
             let reaped = reap(&self.child, &current_reg);
             let deadline = std::time::Instant::now() + READER_DRAIN;
@@ -605,7 +611,20 @@ impl Session {
                             .iter()
                             .cloned()
                             .collect();
-                        super::ssh::is_transient_ssh_disconnect(exit_code, &tail)
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        super::ssh::evaluate_mavi_ssh_disconnect(
+                            &mut ssh_supervisor,
+                            exit_code,
+                            &tail,
+                            now_ms,
+                        )
+                        .is_some_and(|decision| {
+                            decision.state
+                                == crate::runner::transport::supervisor::MachineConnectionState::Unreachable
+                                && decision.next_retry_in.is_some()
+                        })
                     }
             });
 
