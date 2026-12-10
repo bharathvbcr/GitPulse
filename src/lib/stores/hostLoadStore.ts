@@ -1058,7 +1058,8 @@ export async function cancelQueuedLaunch(ticketId: string): Promise<boolean> {
 /** `sysload::lease::Priority`: terminals first, then task runs, then sessions only observed. */
 export type Priority = "terminal" | "run" | "observed";
 
-export type LeasePool = "build" | "launch";
+/** `sysload::lease::Pool`: the build slots or the cross-process agent-launch slots. */
+export type Pool = "build" | "launch";
 
 export interface LeaseRecord {
   pid: number;
@@ -1074,7 +1075,7 @@ export interface LeaseRecord {
   tier_at_grant: Tier | null;
   verdict_unavailable_reason: string | null;
   overflow: boolean;
-  pool?: LeasePool;
+  pool?: Pool;
   source?: string | null;
 }
 
