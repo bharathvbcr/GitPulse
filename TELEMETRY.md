@@ -6,11 +6,17 @@ This notice explains both what Waylode **never transmits** off your machine and 
 
 ---
 
-## 1. No Analytics Dependency (Network Audit Pending)
+## 1. Three-Tier Trust Boundary & No Analytics Dependency (Network Audit Pending)
+
+Waylode separates operational data across three strict trust boundaries:
+
+1. **Primary Local & BYOK (Default):** Zero sign-in, zero product telemetry, zero analytics SDKs, and zero Waylode servers. Spend counters and circuit breakers stay on-device.
+2. **Opt-In Waylode Labs E2EE Relay:** Signed-in relay features (device sync, Spaces, collision radar, mobile steering) send only E2EE ciphertext or keyed digests; zero product analytics.
+3. **Opt-In Metered Labs Compute (Labs Cohort Preview):** Off by default and gated fail-closed on sign-in plus explicit opt-in consent for the active disclosure version. When enabled in Waylode Labs, metered **AWS Bedrock** inference and **hosted sandboxed agent VMs** record **token counts**, **VM runtime seconds / egress quota counters**, and **credit / bounty ledger entries** (retained for 90 days after cohort grant close or account deletion, unless required longer for accounting/abuse resolution) solely to enforce Manvi-locked credit grants and hard spend caps. Metered Bedrock prompts and hosted VM execution are **not** end-to-end encrypted.
 
 - **No analytics or phone-home SDKs:** no PostHog, Sentry, Google Analytics, Mixpanel, OpenTelemetry collector, or ad/tracking SDK is declared in `src-tauri/Cargo.toml`, `package.json` or `apps/mobile/package.json`, which cover Waylode Desktop, its CLI helpers (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`) and Mobile. The full network audit that would confirm no other path sends data is still pending.
 - **No hidden CDN requests:** The desktop webview Content Security Policy (`default-src 'self'`; `script-src 'self'`) prohibits remote scripts and third-party trackers.
-- **No Waylode collection server:** Waylode operates no server that receives hardware IDs, MAC addresses, repository names, file paths, or code metrics. Git remotes, GitHub and the providers you configure receive what those tools send, under their own policies.
+- **No Waylode collection server in Primary:** Waylode Primary operates no server that receives hardware IDs, MAC addresses, repository names, file paths, or code metrics. Git remotes, GitHub and the providers you configure receive what those tools send, under their own policies.
 
 ---
 

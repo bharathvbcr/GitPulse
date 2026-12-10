@@ -14,7 +14,7 @@
   "properties": {
     "schema_version": {
       "type": "integer",
-      "const": 1
+      "const": 2
     },
     "primary_edition": {
       "type": "object",
@@ -111,7 +111,10 @@
         "zero_local_paywalls",
         "zero_telemetry_in_primary",
         "relay_auth_required_for_labs",
-        "e2ee_audit_required_before_customer_payloads"
+        "e2ee_audit_required_before_customer_payloads",
+        "metered_compute_explicit_consent_required",
+        "metered_compute_hard_spend_cap_required",
+        "primary_byok_never_proxied"
       ],
       "properties": {
         "zero_local_paywalls": {
@@ -129,13 +132,25 @@
         "e2ee_audit_required_before_customer_payloads": {
           "type": "boolean",
           "const": true
+        },
+        "metered_compute_explicit_consent_required": {
+          "type": "boolean",
+          "const": true
+        },
+        "metered_compute_hard_spend_cap_required": {
+          "type": "boolean",
+          "const": true
+        },
+        "primary_byok_never_proxied": {
+          "type": "boolean",
+          "const": true
         }
       }
     }
   },
   "examples": [
     {
-      "schema_version": 1,
+      "schema_version": 2,
       "primary_edition": {
         "name": "Waylode Primary",
         "license": "MIT OR Apache-2.0",
@@ -165,7 +180,10 @@
             "task_sharing_5",
             "r2_devmap_cache",
             "mobile_steering",
-            "private_pr_gates"
+            "private_pr_gates",
+            "metered_bedrock_inference",
+            "hosted_sandboxed_vms",
+            "labs_credit_bounty_ledger"
           ]
         },
         {
@@ -200,7 +218,10 @@
         "zero_local_paywalls": true,
         "zero_telemetry_in_primary": true,
         "relay_auth_required_for_labs": true,
-        "e2ee_audit_required_before_customer_payloads": true
+        "e2ee_audit_required_before_customer_payloads": true,
+        "metered_compute_explicit_consent_required": true,
+        "metered_compute_hard_spend_cap_required": true,
+        "primary_byok_never_proxied": true
       }
     }
   ]
