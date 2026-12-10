@@ -17,7 +17,6 @@
   import { describeTool, isEditTool } from "../../mavi/rows";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
-  import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import MaviHunks from "./MaviHunks.svelte";
 
@@ -102,31 +101,24 @@
     }
   }
 
-  /** The keymap's `mavi.approve` / `mavi.deny` actions, answered as the buttons would. */
-  function onKeymapAction(rawEvent: Event) {
-    if (busy || rawEvent.defaultPrevented) return;
-    const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+  /** The keymap's `mavi.approve` / `mavi.deny` actions, delegated by the focused pane. */
+  export function handleKeymapAction(action: "mavi.approve" | "mavi.deny"): boolean {
+    if (busy) return false;
     if (action === "mavi.approve") {
-      rawEvent.preventDefault();
       void answer(denying ? "deny" : "allow");
-    } else if (action === "mavi.deny") {
-      rawEvent.preventDefault();
+      return true;
+    }
+    if (action === "mavi.deny") {
       if (!denying) {
         denying = true;
         void tick().then(() => denyNoteEl?.focus());
       } else {
         void answer("deny");
       }
+      return true;
     }
+    return false;
   }
-
-  // Only registers the listener: the handler runs on events, outside this
-  // effect, so the state it reads and writes is never tracked here.
-  $effect(() => {
-    if (typeof window === "undefined") return;
-    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
-    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
-  });
 </script>
 
 <!-- Justified: Cmd/Ctrl+Enter, Cmd/Ctrl+Backspace and Escape on the card are
@@ -137,6 +129,7 @@
   class="mavi-approval gp-card overflow-hidden"
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}
+  data-pending-prompt={tool.approval?.requestId}
   tabindex="-1"
   onkeydown={handleKeydown}
 >

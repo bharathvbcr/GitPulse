@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import MaviApproval from "./MaviApproval.svelte";
 import MaviChanges from "./MaviChanges.svelte";
+import MaviQuestion from "./MaviQuestion.svelte";
 import MaviRail from "./MaviRail.svelte";
 import type { ThreadState, ToolItem } from "../../mavi/types";
 import { fallbackHostPlatform, type HostOS } from "../../platform";
@@ -59,6 +60,107 @@ describe("MaviApproval keyboard triage", () => {
     expect(source).toContain("if (!mod || event.altKey || event.shiftKey) return;");
     expect(source).toContain('void answer(denying ? "deny" : "allow");');
     expect(source).toContain('event.key === "Backspace" || event.key === "Delete"');
+    expect(source).toContain("export function handleKeymapAction(");
+    expect(source).not.toContain("window.addEventListener(KEYMAP_ACTION_EVENT");
+  });
+
+  it("marks MaviApproval with data-pending-prompt for unified off-screen prompt tracking", () => {
+    const { body } = render(MaviApproval, {
+      props: {
+        tool: sampleTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    });
+    expect(body).toContain('data-pending-prompt="req-1"');
+  });
+});
+
+describe("MaviQuestion pending-prompt contract and centralized pane keymap dispatch", () => {
+  const baseQuestionTool: ToolItem = {
+    kind: "tool",
+    id: "tool-q1",
+    turn: 2,
+    name: "AskUserQuestion",
+    input: {
+      questions: [
+        {
+          question: "Which retry strategy?",
+          header: "Retry",
+          options: [
+            { label: "Exponential", description: "Back off exponentially" },
+            { label: "Linear", description: "Fixed delay" },
+          ],
+          multiSelect: false,
+        },
+      ],
+    },
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: {
+      requestId: "req-q1",
+      state: "open",
+      reason: null,
+    },
+    background: false,
+    startedAt: null,
+  };
+
+  it("sets data-pending-prompt on open MaviQuestion cards and omits it on answered or declined cards", () => {
+    const openHtml = render(MaviQuestion, {
+      props: {
+        tool: baseQuestionTool,
+        onSubmit: async () => {},
+        onDecline: async () => {},
+      },
+    }).body;
+    expect(openHtml).toContain('data-state="open"');
+    expect(openHtml).toContain('data-pending-prompt="req-q1"');
+
+    const answeredHtml = render(MaviQuestion, {
+      props: {
+        tool: {
+          ...baseQuestionTool,
+          status: "ok",
+          approval: { requestId: "req-q1", state: "allowed", reason: null },
+        },
+      },
+    }).body;
+    expect(answeredHtml).toContain('data-state="answered"');
+    expect(answeredHtml).not.toContain("data-pending-prompt=");
+
+    const declinedHtml = render(MaviQuestion, {
+      props: {
+        tool: {
+          ...baseQuestionTool,
+          status: "denied",
+          approval: { requestId: "req-q1", state: "denied", reason: null },
+        },
+      },
+    }).body;
+    expect(declinedHtml).toContain('data-state="declined"');
+    expect(declinedHtml).not.toContain("data-pending-prompt=");
+  });
+
+  it("centralizes approval keymap dispatch in MaviView and tracks [data-pending-prompt] in MaviPane", () => {
+    const viewSource = readFileSync(new URL("./MaviView.svelte", import.meta.url), "utf8");
+    expect(viewSource).toContain("window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction)");
+    expect(viewSource).toContain('document.visibilityState !== "visible" || covered() || endDialogOpen');
+    expect(viewSource).toContain("paneRefs[maviStore.focusedPaneId]?.handleApprovalKeymapAction(action, rawEvent)");
+
+    const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
+    expect(paneSource).toContain("export function handleApprovalKeymapAction(");
+    expect(paneSource).toContain("if (handled) event?.preventDefault();");
+    expect(paneSource).toContain('querySelectorAll<HTMLElement>("[data-pending-prompt]")');
+    expect(paneSource).toContain("dataset.pendingPrompt");
+    expect(paneSource).not.toContain(".mavi-approval[data-request]");
+
+    const timelineSource = readFileSync(new URL("./MaviTimeline.svelte", import.meta.url), "utf8");
+    expect(timelineSource).toContain("export function handleApprovalKeymapAction(");
+    expect(timelineSource).toContain("bind:this={approvalRefs[row.key]}");
   });
 });
 

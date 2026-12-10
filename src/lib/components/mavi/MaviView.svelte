@@ -16,6 +16,7 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
@@ -176,7 +177,16 @@
     const pane = viewEl?.closest(".gp-view");
     const watch = typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(visible);
     if (pane) watch?.observe(pane, { attributes: true, attributeFilter: ["inert"] });
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action !== "mavi.approve" && action !== "mavi.deny") return;
+      if (document.visibilityState !== "visible" || covered() || endDialogOpen) return;
+      paneRefs[maviStore.focusedPaneId]?.handleApprovalKeymapAction(action, rawEvent);
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
     return () => {
+      window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
       document.removeEventListener("visibilitychange", visible);
       watch?.disconnect();
       maviStore.setViewing(false);

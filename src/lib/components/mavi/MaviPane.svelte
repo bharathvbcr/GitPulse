@@ -119,6 +119,7 @@
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
+  let timelineRef: ReturnType<typeof MaviTimeline> | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
   let composerRef: ReturnType<typeof MaviComposer> | undefined = $state();
   let osDropActive = $state(false);
@@ -178,6 +179,17 @@
     pendingHandoff = null;
     resumeAck = false;
     resumeError = null;
+  }
+
+  /** Forwards a `mavi.approve` / `mavi.deny` keymap event to the active approval card in this pane. */
+  export function handleApprovalKeymapAction(
+    action: "mavi.approve" | "mavi.deny",
+    event?: Event,
+  ): boolean {
+    if (showNew || !timelineRef) return false;
+    const handled = timelineRef.handleApprovalKeymapAction(action);
+    if (handled) event?.preventDefault();
+    return handled;
   }
 
   // A different thread in this pane (the rail, a toast's "Open") starts clean.
@@ -483,13 +495,13 @@
       if (cancelled || !paneEl) return;
       observer = new IntersectionObserver((entries) => {
         for (const entry of entries) {
-          const id = (entry.target as HTMLElement).dataset.request ?? "";
+          const id = (entry.target as HTMLElement).dataset.pendingPrompt ?? "";
           if (entry.isIntersecting) seen.add(id);
           else seen.delete(id);
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of paneEl.querySelectorAll<HTMLElement>("[data-pending-prompt]")) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -530,8 +542,9 @@
   function reviewApproval() {
     if (!paneEl) return;
     const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+      [...paneEl.querySelectorAll<HTMLElement>("[data-pending-prompt]")].find(
+        (el) => !onScreen.has(el.dataset.pendingPrompt ?? ""),
+      ) ?? paneEl.querySelector<HTMLElement>("[data-pending-prompt]");
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
   }
@@ -742,6 +755,7 @@
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
+          bind:this={timelineRef}
           {thread}
           {root}
           {working}

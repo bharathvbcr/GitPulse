@@ -73,6 +73,7 @@
   class="mavi-question gp-card"
   aria-label="Question from the agent"
   data-request={tool.approval?.requestId}
+  data-pending-prompt={open ? tool.approval?.requestId : undefined}
   data-state={open ? "open" : declined ? "declined" : "answered"}
   tabindex="-1"
 >
