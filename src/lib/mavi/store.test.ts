@@ -19,6 +19,7 @@ const host = vi.hoisted(() => {
     status: null as null | ((summary: unknown) => void),
     live: [] as unknown[],
     replays: new Map<string, { entries: { seq: number; line: string }[] }>(),
+    eventsError: null as Error | null,
     nextId: 0,
     started: [] as unknown[],
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
@@ -50,10 +51,13 @@ vi.mock("./client", () => ({
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
       return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
     }),
-    events: vi.fn(async (id: string) => ({
-      entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
-    })),
+    events: vi.fn(async (id: string) => {
+      if (host.eventsError) throw host.eventsError;
+      return {
+        entries: host.replays.get(id)?.entries ?? [],
+        summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+      };
+    }),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
       host.sent.push(attachments?.length ? { id, text, attachments } : { id, text });
@@ -134,6 +138,7 @@ beforeEach(() => {
   host.status = null;
   host.live = [];
   host.replays.clear();
+  host.eventsError = null;
   host.nextId = 0;
   host.started = [];
   host.sent = [];
@@ -874,5 +879,99 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("leaves timeline unset on initial replay failure and recovers on reload", async () => {
+    const store = await freshStore();
+    const { maviRecovery, replayRecoveryId } = await import("./recovery.svelte");
+    maviRecovery.reset();
+
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "initial" });
+    // Simulate a reopened run where the timeline has not been loaded yet
+    delete store.timelines[key];
+    host.replays.set("s1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "initial", turn: 1 }) }] });
+    host.eventsError = new Error("Replay socket timeout");
+
+    await store.open(key);
+    expect(store.timelines[key]).toBeUndefined();
+    expect(maviRecovery.get(replayRecoveryId(key))?.message).toBe("Replay socket timeout");
+
+    // Recover via reload()
+    host.eventsError = null;
+    await store.reload(key);
+    expect(store.timelines[key]).toBeDefined();
+    expect(store.timelines[key]!.items).toHaveLength(1);
+    expect(maviRecovery.has(replayRecoveryId(key))).toBe(false);
+    expect(store.errors[key]).toBeUndefined();
+    maviRecovery.reset();
+  });
+
+  it("clears send error on successful send without affecting other active issues", async () => {
+    const store = await freshStore();
+    const { maviRecovery, sendRecoveryId, diffRecoveryId } = await import("./recovery.svelte");
+    maviRecovery.reset();
+
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "hello" });
+    maviRecovery.report({
+      id: diffRecoveryId("s1", "src/other.ts"),
+      scope: "diff",
+      label: "src/other.ts",
+      message: "Diff failed",
+      threadKey: key,
+      sessionId: "s1",
+    });
+
+    host.sendError = new Error("Transient send error");
+    await expect(store.send(key, "retry me")).rejects.toThrow("Transient send error");
+    expect(maviRecovery.has(sendRecoveryId(key))).toBe(true);
+    expect(maviRecovery.get(sendRecoveryId(key))?.nextRetryAt).toBeNull();
+
+    host.sendError = null;
+    await store.send(key, "retry me");
+    expect(maviRecovery.has(sendRecoveryId(key))).toBe(false);
+    expect(store.errors[key]).toBeUndefined();
+    // Unrelated diff issue stays intact
+    expect(maviRecovery.has(diffRecoveryId("s1", "src/other.ts"))).toBe(true);
+    maviRecovery.reset();
+  });
+
+  it("exposes flushQueue for recovery and clears thread issues and timers on forget", async () => {
+    vi.useFakeTimers();
+    const store = await freshStore();
+    const { maviRecovery, queueRecoveryId, replayRecoveryId, diffRecoveryId } = await import("./recovery.svelte");
+    maviRecovery.reset();
+
+    const key = await store.create({ target: local, mode: "ask", firstMessage: "go" });
+    host.status!(summary("s1", { phase: "working" }));
+    await store.send(key, "queued msg");
+
+    host.sendError = new Error("Busy");
+    await store.flushQueue(key);
+    expect(maviRecovery.has(queueRecoveryId(key))).toBe(true);
+
+    host.sendError = null;
+    await store.flushQueue(key);
+    expect(maviRecovery.has(queueRecoveryId(key))).toBe(false);
+
+    // Report replay + diff issues and verify forget() cleans up everything and cancels timers
+    delete store.timelines[key];
+    host.eventsError = new Error("Socket dropped");
+    await store.open(key);
+    maviRecovery.report({
+      id: diffRecoveryId("s1", "src/a.ts"),
+      scope: "diff",
+      label: "src/a.ts",
+      message: "Diff error",
+      threadKey: key,
+      sessionId: "s1",
+    });
+    expect(maviRecovery.has(replayRecoveryId(key))).toBe(true);
+    expect(maviRecovery.has(diffRecoveryId("s1", "src/a.ts"))).toBe(true);
+
+    store.forget(key);
+    expect(maviRecovery.count).toBe(0);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(maviRecovery.count).toBe(0);
+    maviRecovery.reset();
   });
 });
