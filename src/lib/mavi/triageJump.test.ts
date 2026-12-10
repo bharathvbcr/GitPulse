@@ -41,6 +41,14 @@ describe("nextNeedsYouThread", () => {
   it("returns null when no threads need attention", () => {
     expect(nextNeedsYouThread(records, () => "working", null, 1)).toBeNull();
   });
+
+  it("reaches threads whose status is needs_you due to waiting child tabs", () => {
+    const waitingChildren: Record<string, number> = { b: 1 };
+    const statusOf = (r: ThreadRecord): ThreadStatus => (waitingChildren[r.key] ? "needs_you" : "working");
+    expect(nextNeedsYouThread(records, statusOf, null, 1)?.key).toBe("b");
+    expect(nextNeedsYouThread(records, statusOf, "a", 1)?.key).toBe("b");
+    expect(nextNeedsYouThread(records, statusOf, "d", -1)?.key).toBe("b");
+  });
 });
 
 describe("stepRailThreadKey", () => {

@@ -21,6 +21,7 @@ import type {
   BackgroundTask,
   MaviAttachmentInfo,
   MaviAttachmentKind,
+  MaviContextTelemetry,
   MaviHunk,
   ThinkingItem,
   ThreadState,
@@ -45,6 +46,7 @@ export function emptyThread(): ThreadState {
     agentVersion: null,
     activity: null,
     costUsd: 0,
+    contextTelemetry: null,
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
@@ -248,6 +250,22 @@ function unfinished<K extends "assistant" | "thinking">(
   return found;
 }
 
+function sumClaudeContextTokens(usage: Json | null): number | null {
+  if (!usage) return null;
+  const input = num(usage.input_tokens) ?? 0;
+  const cacheCreate = num(usage.cache_creation_input_tokens) ?? 0;
+  const cacheRead = num(usage.cache_read_input_tokens) ?? 0;
+  const total = input + cacheCreate + cacheRead;
+  return total > 0 ? total : null;
+}
+
+function mergeTelemetry(state: ThreadState, patch: Partial<MaviContextTelemetry>): void {
+  state.contextTelemetry = {
+    ...(state.contextTelemetry ?? {}),
+    ...patch,
+  };
+}
+
 function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
   const event = obj(line.event);
   if (!event) return;
@@ -257,6 +275,13 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
     case "message_start": {
       stream.messageId = str(obj(event.message)?.id) ?? `m${uid(state)}`;
       stream.blocks.clear();
+      const used = sumClaudeContextTokens(obj(obj(event.message)?.usage));
+      if (used !== null) mergeTelemetry(state, { used_tokens: used });
+      break;
+    }
+    case "message_delta": {
+      const used = sumClaudeContextTokens(obj(event.usage));
+      if (used !== null) mergeTelemetry(state, { used_tokens: used });
       break;
     }
     case "content_block_start": {
@@ -312,6 +337,8 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
 function onAssistant(state: ThreadState, line: Json): void {
   const message = obj(line.message);
   if (!message) return;
+  const used = sumClaudeContextTokens(obj(message.usage));
+  if (used !== null) mergeTelemetry(state, { used_tokens: used });
   const messageId = str(message.id) ?? `m${uid(state)}`;
   const parent = str(line.parent_tool_use_id);
   for (const raw of arr(message.content)) {
@@ -424,6 +451,37 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     state.costUsd = total;
     s.costBefore = total;
   }
+  const modelUsage = obj(line.modelUsage);
+  if (modelUsage) {
+    for (const entry of Object.values(modelUsage)) {
+      const cw = num(obj(entry)?.contextWindow);
+      if (cw !== null && cw > 0) {
+        if (!state.contextTelemetry?.context_window) {
+          mergeTelemetry(state, { context_window: cw });
+        }
+        break;
+      }
+    }
+  }
+  const usage = obj(line.usage);
+  let turnInputTokens: number | null = null;
+  let turnOutputTokens: number | null = null;
+  if (usage) {
+    const iterations = arr(usage.iterations);
+    const lastIter = iterations.length > 0 ? obj(iterations[iterations.length - 1]) : null;
+    const iterUsed = sumClaudeContextTokens(lastIter);
+    turnInputTokens = sumClaudeContextTokens(usage);
+    turnOutputTokens = num(usage.output_tokens);
+    const patch: Record<string, unknown> = {};
+    if (iterUsed !== null || turnInputTokens !== null) {
+      patch.used_tokens = iterUsed ?? turnInputTokens;
+    }
+    if (turnInputTokens !== null) patch.last_turn_input_tokens = turnInputTokens;
+    if (turnOutputTokens !== null) patch.last_turn_output_tokens = turnOutputTokens;
+    if (Object.keys(patch).length > 0) {
+      mergeTelemetry(state, patch as Partial<MaviContextTelemetry>);
+    }
+  }
   const interrupted = subtype === "error_during_execution";
   for (const item of state.items) {
     if (item.turn !== state.turn) continue;
@@ -443,6 +501,8 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     interrupted,
     durationMs: num(line.duration_ms),
     costUsd: cost,
+    ...(turnInputTokens !== null ? { inputTokens: turnInputTokens } : {}),
+    ...(turnOutputTokens !== null ? { outputTokens: turnOutputTokens } : {}),
     summary: s.summary,
     history: line.mavi_history === true,
   };
@@ -652,6 +712,46 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_truncated":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: `A ${num(line.bytes) ?? "very large"}-byte line from the agent was too long to show.` });
       break;
+    case "mavi_codex_usage": {
+      const cost = num(line.cost_usd);
+      if (cost !== null) state.costUsd = cost;
+      const usage = obj(line.token_usage);
+      if (usage) {
+        const patch: Record<string, unknown> = {};
+        const cw =
+          num(usage.modelContextWindow) ??
+          num(usage.model_context_window) ??
+          num(usage.contextWindow) ??
+          num(usage.context_window);
+        if (cw !== null && cw > 0) patch.context_window = cw;
+        const bucket =
+          obj(usage.last) ??
+          obj(usage.last_token_usage) ??
+          obj(usage.lastTokenUsage) ??
+          obj(usage.total) ??
+          obj(usage.total_token_usage) ??
+          obj(usage.totalTokenUsage) ??
+          usage;
+        const input = num(bucket.inputTokens) ?? num(bucket.input_tokens) ?? 0;
+        const cached = num(bucket.cachedInputTokens) ?? num(bucket.cached_input_tokens) ?? 0;
+        const output = num(bucket.outputTokens) ?? num(bucket.output_tokens);
+        const totalTok =
+          num(bucket.totalTokens) ??
+          num(bucket.total_tokens) ??
+          num(bucket.usedTokens) ??
+          num(bucket.used_tokens);
+        const used = input > 0 || cached > 0 ? input + cached : totalTok;
+        if (used !== null && used > 0) {
+          patch.used_tokens = used;
+          patch.last_turn_input_tokens = used;
+        }
+        if (output !== null) patch.last_turn_output_tokens = output;
+        if (Object.keys(patch).length > 0) {
+          mergeTelemetry(state, patch as Partial<MaviContextTelemetry>);
+        }
+      }
+      break;
+    }
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
@@ -700,10 +800,52 @@ export function applyLine(state: ThreadState, line: string, seq = 0, at: number 
       return onResult(state, json, s);
     case "system":
       return onSystem(state, json, s);
+    case "autocompact_state": {
+      const val = obj(json.value);
+      if (val) {
+        const patch: Record<string, unknown> = {};
+        const window = num(val.effective_window);
+        const threshold = num(val.threshold);
+        if (window !== null && window > 0) patch.context_window = window;
+        if (threshold !== null && threshold > 0) patch.autocompact_threshold = threshold;
+        if (typeof val.enabled === "boolean") patch.autocompact_enabled = val.enabled;
+        if (Object.keys(patch).length > 0) {
+          mergeTelemetry(state, patch as Partial<MaviContextTelemetry>);
+        }
+      }
+      return;
+    }
     case "rate_limit_event": {
-      const status = str(obj(json.rate_limit_info)?.status);
-      if (status && status !== "allowed" && status !== "allowed_warning") {
-        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "warn", text: "The agent hit a usage limit." });
+      const info = obj(json.rate_limit_info);
+      const status = str(info?.status);
+      const prevStatus = state.contextTelemetry?.rate_limit_status ?? null;
+      if (info) {
+        const patch: Record<string, unknown> = {};
+        if (status) patch.rate_limit_status = status;
+        const util = num(info.utilization);
+        if (util !== null) patch.rate_limit_utilization = util;
+        const resets = num(info.resetsAt) ?? num(info.resets_at);
+        if (resets !== null) patch.rate_limit_resets_at = resets;
+        if (Object.keys(patch).length > 0) {
+          mergeTelemetry(state, patch as Partial<MaviContextTelemetry>);
+        }
+      }
+      if (status === "allowed_warning" && prevStatus !== "allowed_warning") {
+        push(state, {
+          kind: "notice",
+          id: `n${uid(state)}`,
+          turn: state.turn,
+          tone: "warn",
+          text: "Approaching usage rate limit.",
+        });
+      } else if (status && status !== "allowed" && status !== "allowed_warning") {
+        push(state, {
+          kind: "notice",
+          id: `n${uid(state)}`,
+          turn: state.turn,
+          tone: "warn",
+          text: "The agent hit a usage limit.",
+        });
       }
       return;
     }

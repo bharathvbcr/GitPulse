@@ -759,6 +759,26 @@ pub async fn cmd_mavi_interrupt(
     off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
 }
 
+/// Atomically interrupts an active turn (if one is running), waits for the
+/// session to transition out of `working`/`approval` within a bounded timeout,
+/// and dispatches a priority prompt with optional attachments.
+#[tauri::command(async)]
+pub async fn cmd_mavi_steer(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    text: String,
+    attachments: Option<Vec<MaviAttachmentInput>>,
+) -> Result<u64, IpcError> {
+    let state = state.inner().clone();
+    let attachments = attachments.unwrap_or_default();
+    off_thread(move || {
+        Ok(state
+            .get(&id)?
+            .steer_with_attachments(&text, &attachments)?)
+    })
+    .await
+}
+
 /// Changes a running thread's permission mode live over the control stream.
 #[tauri::command(async)]
 pub async fn cmd_mavi_set_mode(

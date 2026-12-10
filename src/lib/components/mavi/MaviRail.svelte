@@ -12,7 +12,17 @@
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import { isHighContext, isRateLimited, railTelemetryBadge } from "../../mavi/telemetry";
+  import {
+    STATUS_LABEL,
+    STATUS_PRIORITY,
+    canonicalLocalRoot,
+    disambiguatedTargetLabels,
+    statusTone,
+    targetGroupKey,
+    type ThreadRecord,
+  } from "../../mavi/threads";
+  import type { MaviContextTelemetry } from "../../mavi/types";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -26,20 +36,63 @@
   let now = $state(Date.now());
   $effect(() => createAdaptiveTimer(() => (now = Date.now()), 30_000));
 
+  type RailFilter = "all" | "needs_you" | "working" | "failed" | "high_context";
+
+  const FILTER_CHIPS: readonly { id: RailFilter; label: string }[] = [
+    { id: "all", label: "All" },
+    { id: "needs_you", label: "Needs you" },
+    { id: "working", label: "Working" },
+    { id: "failed", label: "Failed" },
+    { id: "high_context", label: "High context" },
+  ];
+
   let query = $state("");
+  let statusFilter = $state<RailFilter>("all");
+
+  function telemetryFor(record: ThreadRecord): MaviContextTelemetry | null {
+    return maviStore.summaryOf(record)?.context_telemetry ?? maviStore.timelines[record.key]?.contextTelemetry ?? null;
+  }
+
+  let filterCounts = $derived.by(() => {
+    const counts: Record<RailFilter, number> = {
+      all: maviStore.records.length,
+      needs_you: 0,
+      working: 0,
+      failed: 0,
+      high_context: 0,
+    };
+    for (const record of maviStore.records) {
+      const st = maviStore.status(record);
+      if (st === "needs_you") counts.needs_you += 1;
+      else if (st === "working") counts.working += 1;
+      else if (st === "failed") counts.failed += 1;
+      const t = telemetryFor(record);
+      if (isHighContext(t) || isRateLimited(t)) counts.high_context += 1;
+    }
+    return counts;
+  });
 
   let groups = $derived.by(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
+    const disambiguated = disambiguatedTargetLabels(maviStore.records.map((r) => r.target));
+    const byTarget = new Map<string, { key: string; label: string; fullPath: string; ssh: boolean; records: ThreadRecord[] }>();
     for (const record of maviStore.records) {
-      const label = targetLabel(record.target);
+      const st = maviStore.status(record);
+      const telemetry = telemetryFor(record);
+      if (statusFilter === "needs_you" && st !== "needs_you") continue;
+      if (statusFilter === "working" && st !== "working") continue;
+      if (statusFilter === "failed" && st !== "failed") continue;
+      if (statusFilter === "high_context" && !isHighContext(telemetry) && !isRateLimited(telemetry)) continue;
+
+      const key = targetGroupKey(record.target);
+      const label = disambiguated.get(key) ?? (record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : canonicalLocalRoot(record.target.root));
+      const fullPath = record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : canonicalLocalRoot(record.target.root);
       if (tokens.length > 0) {
-        const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const statusText = STATUS_LABEL[st].toLowerCase();
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${fullPath.toLowerCase()} ${statusText}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
-      const key = `${record.target.kind}:${label}`;
-      const group = byTarget.get(key) ?? { label, ssh: record.target.kind === "ssh", records: [] };
+      const group = byTarget.get(key) ?? { key, label, fullPath, ssh: record.target.kind === "ssh", records: [] };
       group.records.push(record);
       byTarget.set(key, group);
     }
@@ -153,35 +206,49 @@
       <Plus size={12} aria-hidden="true" /> New
     </button>
   </div>
-  {#if maviStore.records.length >= 6}
-    <div class="mavi-rail-search">
-      <div class="relative flex items-center">
-        <Search size={12} class="mavi-search-icon text-faint pointer-events-none" aria-hidden="true" />
-        <input
-          type="text"
-          bind:value={query}
-          class="gp-field w-full pl-7 {query.length > 0 ? 'pr-7' : ''}"
-          data-size="sm"
-          placeholder="Filter threads…"
-          aria-label="Filter threads"
-        />
-        {#if query.length > 0}
-          <span class="mavi-search-clear">
-            <button
-              type="button"
-              class="gp-icon-btn"
-              data-size="sm"
-              aria-label="Clear thread filter"
-              title="Clear filter"
-              onclick={() => (query = "")}
-            >
-              <X size={11} aria-hidden="true" />
-            </button>
-          </span>
-        {/if}
-      </div>
+  <div class="mavi-rail-search">
+    <div class="relative flex items-center">
+      <Search size={12} class="mavi-search-icon text-faint pointer-events-none" aria-hidden="true" />
+      <input
+        type="text"
+        bind:value={query}
+        class="gp-field w-full pl-7 {query.length > 0 ? 'pr-7' : ''}"
+        data-size="sm"
+        placeholder="Filter threads…"
+        aria-label="Filter threads"
+      />
+      {#if query.length > 0}
+        <span class="mavi-search-clear">
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Clear thread filter"
+            title="Clear filter"
+            onclick={() => (query = "")}
+          >
+            <X size={11} aria-hidden="true" />
+          </button>
+        </span>
+      {/if}
     </div>
-  {/if}
+    <div class="mavi-rail-filters flex flex-wrap items-center gap-1 mt-1.5" role="group" aria-label="Filter threads by status" data-testid="mavi-rail-filters">
+      {#each FILTER_CHIPS as chip (chip.id)}
+        {@const active = statusFilter === chip.id}
+        {@const count = filterCounts[chip.id]}
+        <button
+          type="button"
+          class="gp-chip mavi-filter-chip"
+          data-tone={active ? "accent" : "neutral"}
+          data-active={active ? "true" : "false"}
+          aria-pressed={active}
+          onclick={() => (statusFilter = chip.id)}
+        >
+          {chip.label}{#if chip.id !== "all" && count > 0}&nbsp;{count}{/if}
+        </button>
+      {/each}
+    </div>
+  </div>
   <div class="flex-1 min-h-0 overflow-y-auto py-1">
     {#if maviStore.records.length === 0}
       <div class="flex flex-col items-center text-center px-4 py-8 gap-2">
@@ -193,19 +260,29 @@
       </div>
     {:else if groups.length === 0}
       <div class="px-3 py-4 text-meta text-textMuted">
-        <p>No threads match “{query.trim()}”.</p>
-        <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => (query = "")}>Clear filter</button>
+        <p>No threads match the current filter.</p>
+        <button
+          class="gp-btn mt-1.5"
+          data-variant="ghost"
+          onclick={() => {
+            query = "";
+            statusFilter = "all";
+          }}
+        >
+          Clear filters
+        </button>
       </div>
     {/if}
-    {#each groups as group (group.label + group.ssh)}
-      <div class="mavi-group-label flex items-center gap-1.5 gp-label">
+    {#each groups as group (group.key)}
+      <div class="mavi-group-label flex items-center gap-1.5 gp-label" data-group-key={group.key}>
         {#if group.ssh}<Server size={11} aria-hidden="true" />{:else}<Laptop size={11} aria-hidden="true" />{/if}
-        <span class="truncate" title={group.label}>{group.label}</span>
+        <span class="truncate" title={group.fullPath}>{group.label}</span>
       </div>
       <ul>
         {#each group.records as record (record.key)}
           {@const status = maviStore.status(record)}
           {@const tone = statusTone(status)}
+          {@const telemetryBadge = railTelemetryBadge(telemetryFor(record))}
           <li
             class="mavi-thread"
             class:mavi-thread-open={maviStore.openKey === record.key}
@@ -249,8 +326,20 @@
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
                   <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                  <span class="flex items-center gap-1.5 text-micro min-w-0">
+                    <span class="truncate" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
+                      {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    </span>
+                    {#if telemetryBadge}
+                      <span
+                        class="gp-chip shrink-0 mavi-telemetry-chip"
+                        data-tone={telemetryBadge.tone}
+                        data-testid="mavi-rail-telemetry-badge"
+                        title={telemetryBadge.title}
+                      >
+                        {telemetryBadge.label}
+                      </span>
+                    {/if}
                   </span>
                 </span>
               </button>
@@ -309,7 +398,23 @@
     border: 1px solid var(--gp-edge-soft);
   }
   .mavi-rail-search {
-    padding: 8px 10px 4px;
+    padding: 8px 10px 6px;
+    border-bottom: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-filter-chip {
+    cursor: pointer;
+    border: 1px solid transparent;
+    font-size: 10px;
+    line-height: 1.2;
+    padding: 2px 6px;
+  }
+  .mavi-filter-chip[data-active="true"] {
+    border-color: rgb(var(--c-accent) / 0.45);
+  }
+  .mavi-telemetry-chip {
+    font-size: 10px;
+    line-height: 1.1;
+    padding: 1px 5px;
   }
   .mavi-rail-search :global(.mavi-search-icon) {
     position: absolute;
