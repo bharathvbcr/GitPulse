@@ -38,6 +38,7 @@
   import {
     browserIpc,
     cropSnapshotToElementBase64,
+    isLoopbackUrl,
     isOccluded,
     lastAddress,
     normalizeAddress,
@@ -430,10 +431,17 @@
     await submit();
   }
 
-  /** The address bar's address in the system browser, for what this session cannot do. */
+  /** The address bar's address in the system browser, restricted to loopback URLs. */
   async function openOutside() {
     const url = normalizeAddress(address);
     if (!url) return;
+    if (!isLoopbackUrl(url)) {
+      unreachable = false;
+      terminated = false;
+      error = `Blocked ${url.slice(0, 200)}: browser sessions open local development servers only.`;
+      return;
+    }
+    error = null;
     try {
       await openExternal(url);
     } catch (cause) {

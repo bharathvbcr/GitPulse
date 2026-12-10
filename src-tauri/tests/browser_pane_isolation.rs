@@ -41,6 +41,12 @@
 //! 11. **An agent's request.** A `Request::Browse`, handed to the app's own
 //!     `desktop::answer_forwarded` as the single-instance mailbox does, reaches
 //!     the page as the `gitpulse-browse` event the frontend listens for.
+//! 12. **Subresource isolation.** A compiled `WKContentRuleList` attached to
+//!     each pane's `WKUserContentController` blocks external `fetch`,
+//!     `XMLHttpRequest`, `WebSocket`, `<img>`, `<script>`, and stylesheet
+//!     loads while allowing loopback `http`/`ws` subresources on `127.0.0.1`,
+//!     `localhost`, and `[::1]`; rule compilation failure fails closed with
+//!     `BrowserError::Native` without opening an unfiltered pane.
 //!
 //! The test builds without the `custom-protocol` feature, so Tauri runs in
 //! its dev mode (`tauri::is_dev()`), the mode in which `devUrl` is Local. The
@@ -124,6 +130,165 @@ mod mac {
         format!("<!doctype html><html data-who={who}><meta charset=utf-8><title>{who}</title>{PROBE}</html>")
     }
 
+    /// Valid 1x1 transparent PNG used to verify loopback `<img>` loads.
+    const TINY_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    /// Minimal RFC 3174 SHA-1 for the RFC 6455 `Sec-WebSocket-Accept` handshake.
+    fn sha1_digest(data: &[u8]) -> [u8; 20] {
+        let mut h: [u32; 5] = [
+            0x6745_2301,
+            0xEFCD_AB89,
+            0x98BA_DCFE,
+            0x1032_5476,
+            0xC3D2_E1F0,
+        ];
+        let bit_len = (data.len() as u64) * 8;
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for (i, word) in chunk.chunks_exact(4).enumerate() {
+                w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC_u32),
+                    _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn subresource_probe_page(port: u16, v6_port: u16) -> String {
+        format!(
+            r#"<!doctype html><html data-who=subresources><meta charset=utf-8><title>subresources</title><body><script>
+(async () => {{
+  const port = {port};
+  const v6Port = {v6_port};
+  const withTimeout = (promise, ms) => Promise.race([
+    promise,
+    new Promise((resolve) => setTimeout(() => resolve('timeout'), ms)),
+  ]);
+  const probeFetch = async (url) => withTimeout(
+    fetch(url).then((res) => res.ok ? 'ok' : 'status:' + res.status, (e) => 'blocked:' + String(e)),
+    4000
+  );
+  const probeXhr = (url) => withTimeout(new Promise((resolve) => {{
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url, true);
+    xhr.onload = () => resolve(xhr.status === 200 ? 'ok' : 'status:' + xhr.status);
+    xhr.onerror = () => resolve('blocked:onerror');
+    try {{ xhr.send(); }} catch (e) {{ resolve('blocked:' + String(e)); }}
+  }}), 4000);
+  const probeWs = (url) => withTimeout(new Promise((resolve) => {{
+    try {{
+      const ws = new WebSocket(url);
+      let settled = false;
+      ws.onopen = () => {{ if (!settled) {{ settled = true; ws.close(); resolve('ok'); }} }};
+      ws.onerror = () => {{ if (!settled) {{ settled = true; resolve('blocked:onerror'); }} }};
+      ws.onclose = () => {{ if (!settled) {{ settled = true; resolve('blocked:onclose'); }} }};
+    }} catch (e) {{ resolve('blocked:' + String(e)); }}
+  }}), 4000);
+  const probeImg = (url) => withTimeout(new Promise((resolve) => {{
+    const img = new Image();
+    img.onload = () => resolve(img.naturalWidth === 1 ? 'ok' : 'bad-size:' + img.naturalWidth);
+    img.onerror = () => resolve('blocked:onerror');
+    img.src = url;
+  }}), 4000);
+  const probeScript = (url) => withTimeout(new Promise((resolve) => {{
+    const s = document.createElement('script');
+    s.onload = () => resolve('ok');
+    s.onerror = () => resolve('blocked:onerror');
+    s.src = url;
+    document.head.appendChild(s);
+  }}), 4000);
+  const probeCss = (url) => withTimeout(new Promise((resolve) => {{
+    const l = document.createElement('link');
+    l.rel = 'stylesheet';
+    l.onload = () => resolve('ok');
+    l.onerror = () => resolve('blocked:onerror');
+    l.href = url;
+    document.head.appendChild(l);
+  }}), 4000);
+
+  const r = {{ who: 'subresources' }};
+  r.extFetch = await probeFetch('https://example.com/blocked.json');
+  r.extIpFetch = await probeFetch('http://192.0.2.1/blocked.json');
+  r.extXhr = await probeXhr('https://example.com/blocked.json');
+  r.extWs = await probeWs('wss://example.com/blocked');
+  r.extImg = await probeImg('https://example.com/blocked.png');
+  r.extScript = await probeScript('https://example.com/blocked.js');
+  r.extCss = await probeCss('https://example.com/blocked.css');
+
+  r.localFetch127 = await probeFetch('http://127.0.0.1:' + port + '/asset.json');
+  r.localFetchLocalhost = await probeFetch('http://localhost:' + port + '/asset.json');
+  r.localXhr = await probeXhr('http://127.0.0.1:' + port + '/asset.json');
+  r.localWs127 = await probeWs('ws://127.0.0.1:' + port + '/ws');
+  r.localWsLocalhost = await probeWs('ws://localhost:' + port + '/ws');
+  r.localImg = await probeImg('http://127.0.0.1:' + port + '/asset.png');
+  r.localScript = await probeScript('http://127.0.0.1:' + port + '/asset.js');
+  r.localScriptRan = window.__localScriptLoaded === true;
+  r.localCss = await probeCss('http://127.0.0.1:' + port + '/asset.css');
+  if (v6Port > 0) {{
+    r.localFetchV6 = await probeFetch('http://[::1]:' + v6Port + '/asset.json');
+    r.localWsV6 = await probeWs('ws://[::1]:' + v6Port + '/ws');
+  }}
+  await fetch('/report', {{ method: 'POST', body: JSON.stringify(r) }});
+}})();
+</script></body></html>"#
+        )
+    }
+
+    fn serve_v6() -> Option<u16> {
+        let listener = TcpListener::bind("[::1]:0").ok()?;
+        let port = listener.local_addr().ok()?.port();
+        let (sent, _received) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let sent = sent.clone();
+                std::thread::spawn(move || answer(stream, sent));
+            }
+        });
+        Some(port)
+    }
+
     /// A loopback HTTP server: `/main` and `/child` serve the probe, a POST to
     /// `/report` hands its body to the receiver.
     fn serve() -> (u16, Receiver<String>) {
@@ -177,21 +342,78 @@ mod mac {
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
             }
         }
-        let (status, content) = match (method, path) {
-            ("GET", "/main") => ("200 OK", page("main")),
-            ("GET", "/child") => ("200 OK", page("child")),
+        let (route, query) = path.split_once('?').unwrap_or((path, ""));
+        if method == "GET" && route == "/ws" {
+            if let Some(key) = head.lines().find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_owned())
+            }) {
+                use base64::Engine as _;
+                let magic = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                let accept =
+                    base64::engine::general_purpose::STANDARD.encode(sha1_digest(magic.as_bytes()));
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+                     Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = stream.flush();
+                let mut drain = [0u8; 64];
+                let _ = stream.read(&mut drain);
+                return;
+            }
+        }
+        let (status, content_type, body_bytes): (&str, &str, Vec<u8>) = match (method, route) {
+            ("GET", "/main") => (
+                "200 OK",
+                "text/html; charset=utf-8",
+                page("main").into_bytes(),
+            ),
+            ("GET", "/child") => (
+                "200 OK",
+                "text/html; charset=utf-8",
+                page("child").into_bytes(),
+            ),
+            ("GET", "/subresource-probe") => {
+                let mut probe_port = 0u16;
+                let mut v6_port = 0u16;
+                for pair in query.split('&') {
+                    if let Some((k, v)) = pair.split_once('=') {
+                        if k == "port" {
+                            probe_port = v.parse().unwrap_or(0);
+                        } else if k == "v6" {
+                            v6_port = v.parse().unwrap_or(0);
+                        }
+                    }
+                }
+                (
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    subresource_probe_page(probe_port, v6_port).into_bytes(),
+                )
+            }
+            ("GET", "/asset.json") => ("200 OK", "application/json", br#"{"ok":true}"#.to_vec()),
+            ("GET", "/asset.png") => ("200 OK", "image/png", TINY_PNG.to_vec()),
+            ("GET", "/asset.js") => (
+                "200 OK",
+                "application/javascript",
+                b"window.__localScriptLoaded = true;".to_vec(),
+            ),
+            ("GET", "/asset.css") => ("200 OK", "text/css", b"body { --local-css: 1; }".to_vec()),
             ("POST", "/report") => {
                 let _ = reports.send(String::from_utf8_lossy(&body).into_owned());
-                ("204 No Content", String::new())
+                ("204 No Content", "text/plain", Vec::new())
             }
-            _ => ("404 Not Found", String::new()),
+            _ => ("404 Not Found", "text/plain", Vec::new()),
         };
         let _ = write!(
             stream,
-            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{content}",
-            content.len()
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nAccess-Control-Allow-Origin: *\r\n\
+             Cache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body_bytes.len()
         );
+        let _ = stream.write_all(&body_bytes);
     }
 
     fn report(from: &Receiver<String>, who: &str) -> Result<Value, String> {
@@ -949,6 +1171,155 @@ mod mac {
                 format!("browse: the page did not start listening: {e}"),
             ),
         }
+
+        // 12. Subresource isolation via WKContentRuleList and fail-closed rule
+        //     compilation.
+        let bad_rules = on_main(app, |app| {
+            let main = app.get_webview_window("main").expect("main window");
+            let before_views = subview_count(content_view(&main));
+            let res = browser::open_with_content_rules(
+                &main,
+                "bad-rules",
+                "about:blank",
+                SMALL,
+                "com.gitpulse.tests.browser-pane.bad-rules",
+                "not-valid-content-rule-json",
+            );
+            let after_views = subview_count(content_view(&main));
+            let is_native_err = matches!(res, Err(browser::BrowserError::Native(_)));
+            let remained_closed = !browser::is_open("bad-rules");
+            (
+                is_native_err,
+                remained_closed,
+                before_views == after_views,
+                format!("{res:?}"),
+            )
+        });
+        check.that(
+            bad_rules.0 && bad_rules.1 && bad_rules.2,
+            format!(
+                "subresources: rule compilation failure fails closed with BrowserError::Native and opens no pane (result {}, closed {}, views unchanged {})",
+                bad_rules.3, bad_rules.1, bad_rules.2
+            ),
+        );
+
+        let v6_port = serve_v6().unwrap_or(0);
+        let probe_url = format!(
+            "http://127.0.0.1:{other_port}/subresource-probe?port={other_port}&v6={v6_port}"
+        );
+        let opened_probe = on_main(app, move |app| {
+            let main = app.get_webview_window("main").expect("main window");
+            browser::open(&main, A, &probe_url, SMALL, None).map_err(|e| e.to_string())
+        });
+        match opened_probe.and_then(|()| report(other_reports, "subresources")) {
+            Ok(r) => {
+                check.fact(format!("subresource probe: {r}"));
+                let blocked =
+                    |key: &str| r[key].as_str().is_some_and(|s| s.starts_with("blocked:"));
+                check.that(
+                    blocked("extFetch"),
+                    format!(
+                        "subresources: external fetch is blocked (got {})",
+                        r["extFetch"]
+                    ),
+                );
+                check.that(
+                    blocked("extIpFetch"),
+                    format!(
+                        "subresources: external IP fetch is blocked immediately by content rules (got {})",
+                        r["extIpFetch"]
+                    ),
+                );
+                check.that(
+                    blocked("extXhr"),
+                    format!(
+                        "subresources: external XMLHttpRequest is blocked (got {})",
+                        r["extXhr"]
+                    ),
+                );
+                check.that(
+                    blocked("extWs"),
+                    format!(
+                        "subresources: external WebSocket is blocked (got {})",
+                        r["extWs"]
+                    ),
+                );
+                check.that(
+                    blocked("extImg"),
+                    format!(
+                        "subresources: external <img> is blocked (got {})",
+                        r["extImg"]
+                    ),
+                );
+                check.that(
+                    blocked("extScript"),
+                    format!(
+                        "subresources: external <script> is blocked (got {})",
+                        r["extScript"]
+                    ),
+                );
+                check.that(
+                    blocked("extCss"),
+                    format!(
+                        "subresources: external stylesheet is blocked (got {})",
+                        r["extCss"]
+                    ),
+                );
+                check.that(
+                    r["localFetch127"] == "ok" && r["localFetchLocalhost"] == "ok",
+                    format!(
+                        "subresources: loopback fetch on 127.0.0.1 and localhost succeeds (got {}, {})",
+                        r["localFetch127"], r["localFetchLocalhost"]
+                    ),
+                );
+                check.that(
+                    r["localXhr"] == "ok",
+                    format!(
+                        "subresources: loopback XMLHttpRequest succeeds (got {})",
+                        r["localXhr"]
+                    ),
+                );
+                check.that(
+                    r["localWs127"] == "ok" && r["localWsLocalhost"] == "ok",
+                    format!(
+                        "subresources: loopback WebSocket on 127.0.0.1 and localhost succeeds (got {}, {})",
+                        r["localWs127"], r["localWsLocalhost"]
+                    ),
+                );
+                check.that(
+                    r["localImg"] == "ok",
+                    format!(
+                        "subresources: loopback <img> succeeds (got {})",
+                        r["localImg"]
+                    ),
+                );
+                check.that(
+                    r["localScript"] == "ok" && r["localScriptRan"] == true,
+                    format!(
+                        "subresources: loopback <script> succeeds (got {}, ran {})",
+                        r["localScript"], r["localScriptRan"]
+                    ),
+                );
+                check.that(
+                    r["localCss"] == "ok",
+                    format!(
+                        "subresources: loopback stylesheet succeeds (got {})",
+                        r["localCss"]
+                    ),
+                );
+                if v6_port > 0 {
+                    check.that(
+                        r["localFetchV6"] == "ok" && r["localWsV6"] == "ok",
+                        format!(
+                            "subresources: loopback [::1] fetch and WebSocket succeed (got {}, {})",
+                            r["localFetchV6"], r["localWsV6"]
+                        ),
+                    );
+                }
+            }
+            Err(e) => check.that(false, format!("subresources: {e}")),
+        }
+        let _ = on_main(app, |_| browser::close(A));
         check
     }
 

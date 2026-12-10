@@ -39,8 +39,12 @@
 //! - Loopback only: `http`/`https` to `localhost`, `127.0.0.0/8` or `::1`, and
 //!   `about:blank`. wry asks the navigation handler for every frame's
 //!   navigations, so a remote iframe is refused too, and the refusal is
-//!   reported to the session. Subresources (`fetch`, images) are not
-//!   navigations and are not filtered here.
+//!   reported to the session. Subresources (`fetch`, `XMLHttpRequest`,
+//!   `WebSocket`, scripts, stylesheets, images) are filtered natively by a
+//!   compiled `WKContentRuleList` attached to each pane's
+//!   `WKUserContentController` before the initial URL loads, blocking all
+//!   external hosts and allowing only loopback `http`/`https`/`ws`/`wss`
+//!   origins (`policy::content_rule_list_json`).
 //! - No new windows, no downloads.
 //! - A non-persistent data store per pane, so a page on the app's own dev
 //!   origin does not share GitPulse's localStorage or cookies.
@@ -63,8 +67,8 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
-    snapshot_png, with_webview, EventSink,
+    close, close_all, inspect_point, is_open, open, open_count, open_with_content_rules,
+    set_bounds, set_visible, snapshot_png, with_webview, EventSink,
 };
 
 use serde::{Deserialize, Serialize};
