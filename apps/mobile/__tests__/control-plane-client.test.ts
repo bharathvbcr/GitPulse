@@ -202,16 +202,29 @@ describe("ControlPlaneClient state machine", () => {
       probe_gaps: [],
     });
 
-    const preview = await client.previewSteering({
+    const previewPromise = client.previewSteering({
       request_id: "req-agy-1",
       session_key: "agy:repo:1",
       text: "Check failing test",
     });
+    expect(client.getState().pendingMutations["preview:req-agy-1"]?.status).toBe("pending_host");
+    client.applyEvent({
+      type: "steering_preview_resp",
+      payload: {
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+        expect_route: "queued_next_turn",
+        delivery_mode: "queued_next_turn",
+        queued_ttl_sec: 7200,
+      },
+    });
+    const preview = await previewPromise;
     expect(preview.expect_route).toBe("queued_next_turn");
     expect(preview.delivery_mode).toBe("queued_next_turn");
     expect(preview.queued_ttl_sec).toBe(7200);
+    expect(client.getState().pendingMutations["preview:req-agy-1"]?.status).toBe("host_confirmed");
 
-    const confirm = await client.confirmSteering({
+    const confirmPromise = client.confirmSteering({
       request_id: preview.request_id,
       session_key: preview.session_key,
       expect_route: preview.expect_route,
@@ -229,7 +242,21 @@ describe("ControlPlaneClient state machine", () => {
         sig_p256_der_b64: "MEUCIQDagy==",
       },
     });
+    expect(client.getState().pendingMutations["confirm:req-agy-1"]?.status).toBe("pending_host");
+    client.applyEvent({
+      type: "steering_confirm_resp",
+      payload: {
+        request_id: "req-agy-1",
+        session_key: "agy:repo:1",
+        status: "queued",
+        route_used: "queued_next_turn",
+        expires_at: 1_700_007_200,
+        reason: "Queued (next turn) — 2h TTL.",
+      },
+    });
+    const confirm = await confirmPromise;
     expect(confirm.status).toBe("queued");
+    expect(client.getState().pendingMutations["confirm:req-agy-1"]?.status).toBe("host_confirmed");
     expect(sent).toContainEqual(
       expect.objectContaining({
         type: "steering_confirm_req",

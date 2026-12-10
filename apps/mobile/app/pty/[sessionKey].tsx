@@ -72,9 +72,11 @@ export default function PtyDrawerScreen() {
   const [biometricAttestedAtMs, setBiometricAttestedAtMs] = useState<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [stepUpError, setStepUpError] = useState<string | null>(null);
+  const [inputError, setInputError] = useState<string | null>(null);
 
   const grant = state.ptyGrants[decodedKey];
   const deviceId = deviceKeys?.device_id ?? "mobile-pending";
+  const isConnected = state.connectionState === "connected";
 
   const inputUnlocked = isPtyInputUnlocked({
     grant,
@@ -83,6 +85,7 @@ export default function PtyDrawerScreen() {
     biometricAttestedAtMs,
     nowMs,
   });
+  const canSendInput = inputUnlocked && isConnected;
 
   // Periodic tick to auto-relock immediately when time-boxed Desktop consent expires
   useEffect(() => {
@@ -126,19 +129,23 @@ export default function PtyDrawerScreen() {
       {/* Opus P0-7 Read-Only / Consent Status Banner */}
       <View style={[styles.banner, inputUnlocked ? styles.bannerUnlocked : styles.bannerLocked]}>
         <Text style={styles.bannerTitle}>
-          {inputUnlocked
-            ? `PTY INPUT UNLOCKED (${remainingSec}s left) • AUDITED`
-            : "READ-ONLY PTY STREAM (Opus P0-7)"}
+          {!isConnected
+            ? `TUNNEL ${state.connectionState.toUpperCase()} • PTY INPUT DISABLED`
+            : inputUnlocked
+              ? `PTY INPUT UNLOCKED (${remainingSec}s left) • AUDITED`
+              : "READ-ONLY PTY STREAM (Opus P0-7)"}
         </Text>
         <Text style={styles.bannerBody}>
-          {!grant || remainingSec <= 0
-            ? "Desktop has not granted active time-boxed `pty.input` consent for this session. Grant consent from Waylode Desktop first."
-            : inputUnlocked
-              ? `Audit ID: ${grant.audit_id}. Input auto-relocks on expiry or drawer close.`
-              : `Desktop consent granted (${remainingSec}s remaining). Complete biometric step-up to unlock input.`}
+          {!isConnected
+            ? "Control plane tunnel is disconnected. PTY input is disabled fail-closed until reconnected."
+            : !grant || remainingSec <= 0
+              ? "Desktop has not granted active time-boxed `pty.input` consent for this session. Grant consent from Waylode Desktop first."
+              : inputUnlocked
+                ? `Audit ID: ${grant.audit_id}. Input auto-relocks on expiry or drawer close.`
+                : `Desktop consent granted (${remainingSec}s remaining). Complete biometric step-up to unlock input.`}
         </Text>
 
-        {grant && remainingSec > 0 && !inputUnlocked && (
+        {isConnected && grant && remainingSec > 0 && !inputUnlocked && (
           <Pressable style={styles.unlockBtn} onPress={handleBiometricUnlock}>
             <Text style={styles.unlockBtnText}>Biometric Step-Up to Unlock Input</Text>
           </Pressable>
@@ -152,6 +159,11 @@ export default function PtyDrawerScreen() {
           </Pressable>
         )}
         {stepUpError && <Text style={styles.error}>{stepUpError}</Text>}
+        {inputError && (
+          <View style={styles.inputErrorBanner}>
+            <Text style={styles.error}>{inputError}</Text>
+          </View>
+        )}
       </View>
 
       {/* Quarantined WebView (CSP-locked, zero external scripts) */}
@@ -165,11 +177,16 @@ export default function PtyDrawerScreen() {
         allowUniversalAccessFromFileURLs={false}
       />
 
-      {/* Native Accessory Bar — strictly disabled when read-only */}
+      {/* Native Accessory Bar — strictly disabled when read-only or disconnected */}
       <PtyAccessoryBar
-        enabled={inputUnlocked}
+        enabled={canSendInput}
         onSendSequence={(seq) => {
-          sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+          try {
+            sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
+            setInputError(null);
+          } catch (err) {
+            setInputError(err instanceof Error ? err.message : String(err));
+          }
         }}
       />
     </View>
@@ -202,5 +219,14 @@ const styles = StyleSheet.create({
   },
   unlockBtnText: { color: colors.bg, fontWeight: "800", fontSize: 13 },
   error: { color: colors.danger, fontSize: 12, marginTop: spacing.xs },
+  inputErrorBanner: {
+    marginTop: spacing.sm,
+    backgroundColor: colors.dangerBg,
+    borderWidth: 1,
+    borderColor: colors.danger,
+    borderRadius: radii.sm,
+    paddingHorizontal: spacing.sm,
+    paddingBottom: spacing.xs,
+  },
   webview: { flex: 1, backgroundColor: "#020617" },
 });

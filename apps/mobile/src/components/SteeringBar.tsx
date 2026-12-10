@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import type {
   SessionSnapshot,
   SteeringConfirmResp,
@@ -14,16 +14,23 @@ function makeRequestId(): string {
 
 /**
  * Two-step `preview` -> `confirm` steering bar (Opus Section 4).
- * Carries `expect_route` and idempotent `request_id`, and displays honest
- * `Queued (next turn)` + 2h TTL alerts for idle Antigravity sessions.
+ * Carries `expect_route` and idempotent `request_id`, shows a pending host confirmation
+ * state after biometric signing, and never clears the draft until the host confirms
+ * `delivered` or `queued` via `steering_confirm_resp`.
  */
 export function SteeringBar({ session }: { session: SessionSnapshot }) {
-  const { previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
+  const { state, previewSteering, launchNativeSteeringConfirmSheet } = useControlPlane();
   const [draft, setDraft] = useState("");
   const [preview, setPreview] = useState<SteeringPreviewResp | null>(null);
   const [receipt, setReceipt] = useState<SteeringConfirmResp | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  const isConnected = state.connectionState === "connected";
+  const activeConfirmMutation = preview
+    ? state.pendingMutations[`confirm:${preview.request_id}`]
+    : undefined;
+  const awaitingHostConfirmation = activeConfirmMutation?.status === "pending_host";
 
   const handlePreview = async () => {
     const trimmed = draft.trim();
@@ -49,6 +56,7 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
     if (!preview) return;
     setBusy(true);
     setError(null);
+    setReceipt(null);
     try {
       const { sheet, receipt: confirmReceipt } = await launchNativeSteeringConfirmSheet(
         session,
@@ -66,6 +74,11 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
         if (confirmReceipt.status === "delivered" || confirmReceipt.status === "queued") {
           setDraft("");
           setPreview(null);
+        } else {
+          setError(
+            confirmReceipt.reason ??
+              `Host did not deliver steering (${confirmReceipt.status}). Draft preserved for retry.`,
+          );
         }
       }
     } catch (e) {
@@ -78,6 +91,14 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
   return (
     <View style={styles.container}>
       <Text style={styles.label}>2-Step Confirmed Steering</Text>
+      {!isConnected && (
+        <View style={styles.offlineBanner}>
+          <Text style={styles.offlineText}>
+            Tunnel is {state.connectionState.toUpperCase()}. Steering requires a connected host
+            tunnel and cannot be sent offline.
+          </Text>
+        </View>
+      )}
       <TextInput
         style={styles.input}
         value={draft}
@@ -87,17 +108,18 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
         }}
         placeholder={`Steer ${session.harness} session...`}
         placeholderTextColor={colors.textDim}
+        editable={!awaitingHostConfirmation}
         multiline
       />
 
       {!preview ? (
         <Pressable
-          style={[styles.primaryBtn, (!draft.trim() || busy) && styles.disabled]}
+          style={[styles.primaryBtn, (!draft.trim() || busy || !isConnected) && styles.disabled]}
           onPress={handlePreview}
-          disabled={!draft.trim() || busy}
+          disabled={!draft.trim() || busy || !isConnected}
         >
           <Text style={styles.btnText}>
-            {busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
+            {busy ? "Requesting Live Route Preview..." : "Step 1: Preview Delivery Route"}
           </Text>
         </Pressable>
       ) : (
@@ -115,27 +137,58 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           {preview.warning && <Text style={styles.warning}>{preview.warning}</Text>}
           <Text style={styles.reqId}>Idempotent ID: {preview.request_id}</Text>
 
-          <View style={styles.confirmRow}>
-            <Pressable style={styles.cancelBtn} onPress={() => setPreview(null)} disabled={busy}>
-              <Text style={styles.btnText}>Edit</Text>
-            </Pressable>
-            <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
-              <Text style={styles.btnText}>
-                {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
+          {awaitingHostConfirmation ? (
+            <View style={styles.pendingCard}>
+              <View style={styles.pendingHeader}>
+                <ActivityIndicator size="small" color={colors.warning} />
+                <Text style={styles.pendingTitle}>Awaiting Host Confirmation</Text>
+              </View>
+              <Text style={styles.pendingBody}>
+                Signed with hardware P-256 and sent over Noise IK tunnel. Draft will clear only
+                after the host confirms delivery or queueing.
               </Text>
-            </Pressable>
-          </View>
+            </View>
+          ) : (
+            <View style={styles.confirmRow}>
+              <Pressable style={styles.cancelBtn} onPress={() => setPreview(null)} disabled={busy}>
+                <Text style={styles.btnText}>Edit</Text>
+              </Pressable>
+              <Pressable
+                style={[styles.confirmBtn, (!isConnected || busy) && styles.disabled]}
+                onPress={handleConfirm}
+                disabled={busy || !isConnected}
+              >
+                <Text style={styles.btnText}>
+                  {busy
+                    ? "Signing & Awaiting Host..."
+                    : error
+                      ? "Retry Sign & Send"
+                      : "Step 2: Biometric Sign & Send"}
+                </Text>
+              </Pressable>
+            </View>
+          )}
         </View>
       )}
 
-      {receipt && (
+      {receipt && (receipt.status === "delivered" || receipt.status === "queued") && (
         <View style={styles.receipt}>
           <Text style={styles.receiptText}>
-            [{receipt.status.toUpperCase()}] {receipt.reason ?? `Route: ${receipt.route_used ?? "n/a"}`}
+            [HOST CONFIRMED: {receipt.status.toUpperCase()}]{" "}
+            {receipt.reason ?? `Route: ${receipt.route_used ?? "n/a"}`}
           </Text>
         </View>
       )}
-      {error && <Text style={styles.error}>{error}</Text>}
+      {error && (
+        <View style={styles.errorBox}>
+          <Text style={styles.error}>{error}</Text>
+          {preview && !busy && isConnected && (
+            <Pressable style={styles.retryBtn} onPress={handleConfirm}>
+              <Text style={styles.retryText}>Retry</Text>
+            </Pressable>
+          )}
+        </View>
+      )}
     </View>
   );
 }
@@ -155,6 +208,19 @@ const styles = StyleSheet.create({
     color: colors.textMuted,
     textTransform: "uppercase",
     marginBottom: spacing.sm,
+  },
+  offlineBanner: {
+    backgroundColor: colors.warningBg,
+    borderWidth: 1,
+    borderColor: colors.warning,
+    borderRadius: radii.sm,
+    padding: spacing.sm,
+    marginBottom: spacing.sm,
+  },
+  offlineText: {
+    color: colors.warning,
+    fontSize: 12,
+    fontWeight: "600",
   },
   input: {
     backgroundColor: colors.bg,
@@ -205,6 +271,31 @@ const styles = StyleSheet.create({
     fontSize: 11,
     color: colors.textDim,
   },
+  pendingCard: {
+    marginTop: spacing.sm,
+    backgroundColor: colors.warningBg,
+    borderWidth: 1,
+    borderColor: colors.warning,
+    borderLeftWidth: 4,
+    borderRadius: radii.sm,
+    padding: spacing.sm,
+  },
+  pendingHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  pendingTitle: {
+    color: colors.text,
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  pendingBody: {
+    color: colors.textMuted,
+    fontSize: 12,
+    marginTop: spacing.xs,
+    lineHeight: 17,
+  },
   confirmRow: {
     flexDirection: "row",
     gap: spacing.sm,
@@ -228,16 +319,40 @@ const styles = StyleSheet.create({
     marginTop: spacing.sm,
     padding: spacing.sm,
     borderRadius: radii.sm,
-    backgroundColor: colors.infoBg,
+    backgroundColor: colors.successBg,
+    borderWidth: 1,
+    borderColor: colors.success,
   },
   receiptText: {
-    color: colors.info,
+    color: colors.success,
     fontSize: 12,
     fontWeight: "600",
   },
+  errorBox: {
+    marginTop: spacing.sm,
+    padding: spacing.sm,
+    borderRadius: radii.sm,
+    backgroundColor: colors.dangerBg,
+    borderWidth: 1,
+    borderColor: colors.danger,
+  },
   error: {
-    marginTop: spacing.xs,
     color: colors.danger,
     fontSize: 12,
+  },
+  retryBtn: {
+    marginTop: spacing.xs,
+    alignSelf: "flex-start",
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.sm,
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  retryText: {
+    color: colors.text,
+    fontSize: 12,
+    fontWeight: "700",
   },
 });

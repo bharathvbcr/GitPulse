@@ -16,6 +16,8 @@ import {
 } from "../client/noiseRelayTransport";
 import {
   type ApprovalTicket,
+  type PairingEnrollmentRequest,
+  type PairingEnrollmentResult,
   type SessionSnapshot,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
@@ -53,8 +55,33 @@ export interface ControlPlaneContextValue {
     biometricAttestedAtMs: number | null,
   ) => void;
   readonly revokeDevice: (deviceId: string) => Promise<void>;
+  readonly submitPairingEnrollment: (
+    req: PairingEnrollmentRequest,
+  ) => Promise<PairingEnrollmentResult>;
   readonly dismissBanner: (bannerId: string) => void;
   readonly resyncNow: () => void;
+}
+
+/**
+ * Resolves the authoritative `host_id` for steering signatures from the session snapshot
+ * or the verified paired host certificate metadata. Fails closed if neither is available;
+ * never falls back to a hardcoded placeholder host identifier.
+ */
+export function resolveVerifiedHostId(
+  session: Pick<SessionSnapshot, "host_id">,
+  pairedHost: Pick<PairedRelayHost, "hostId"> | null,
+): string {
+  const sessionHost = session.host_id?.trim();
+  if (sessionHost) {
+    return sessionHost;
+  }
+  const pairedHostId = pairedHost?.hostId?.trim();
+  if (pairedHostId) {
+    return pairedHostId;
+  }
+  throw new Error(
+    "Fail-closed: Cannot sign steering payload without a verified host_id from the session or paired host.",
+  );
 }
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
@@ -172,9 +199,13 @@ export function ControlPlaneProvider({
           input_sha256: inputSha256,
           decision,
           expires_at: expiresAt,
-        }).then((signed) => {
-          client.submitApprovalDecision(signed);
-        });
+        })
+          .then((signed) => {
+            client.submitApprovalDecision(signed);
+          })
+          .catch(() => {
+            // Fail-closed: offline or rejected notification deny is not reported as applied.
+          });
       });
       subRemove = () => subscription?.remove();
     } catch {
@@ -216,8 +247,9 @@ export function ControlPlaneProvider({
         preview: SteeringPreviewResp,
         text: string,
       ) {
+        const verifiedHostId = resolveVerifiedHostId(session, pairedHostRef.current);
         const sheet = await WaylodeCrypto.presentSteeringConfirmSheet({
-          host_id: session.host_id ?? "local-host",
+          host_id: verifiedHostId,
           session_key: preview.session_key,
           request_id: preview.request_id,
           expect_route: preview.expect_route,
@@ -245,6 +277,7 @@ export function ControlPlaneProvider({
       sendPtyInput: (sessionKey, dataB64, biometricAttestedAtMs) =>
         client.sendPtyInput(sessionKey, dataB64, biometricAttestedAtMs),
       revokeDevice: (deviceId) => client.revokeDevice(deviceId),
+      submitPairingEnrollment: (req) => client.submitPairingEnrollment(req),
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),
     }),

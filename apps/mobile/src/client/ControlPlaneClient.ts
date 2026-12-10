@@ -7,10 +7,17 @@ import {
 import {
   assertValidSignedApprovalDecision,
   assertValidSignedSteeringConfirm,
+  derivePairingSafetyCode,
+  type ApprovalResolvedEvent,
   type ApprovalTicket,
   type BannerAlert,
   type ControlPlaneEvent,
   type PairedDeviceInfo,
+  type PairingEnrollmentRequest,
+  type PairingEnrollmentResult,
+  type PendingMutation,
+  type PendingMutationKind,
+  type PendingMutationStatus,
   type ProbeGap,
   type PtyConsentGrant,
   type SessionSnapshot,
@@ -24,6 +31,8 @@ import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
+export const DEFAULT_MUTATION_TIMEOUT_MS = 15_000;
+export const MAX_RESOLVED_TICKETS = 100;
 
 export type ConnectionState =
   | "disconnected"
@@ -32,6 +41,36 @@ export type ConnectionState =
   | "connected"
   | "revoked";
 
+export class ControlPlaneDisconnectedError extends Error {
+  public readonly code = "DISCONNECTED" as const;
+  public readonly connectionState: ConnectionState;
+
+  constructor(connectionState: ConnectionState, message?: string) {
+    super(
+      message ??
+        `Control plane tunnel is not connected (state: ${connectionState}). Action aborted fail-closed.`,
+    );
+    this.name = "ControlPlaneDisconnectedError";
+    this.connectionState = connectionState;
+  }
+}
+
+export class ControlPlaneMutationTimeoutError extends Error {
+  public readonly code = "TIMEOUT" as const;
+  public readonly mutationId: string;
+  public readonly timeoutMs: number;
+
+  constructor(mutationId: string, timeoutMs: number, message?: string) {
+    super(
+      message ??
+        `Timed out after ${Math.round(timeoutMs / 1000)}s waiting for host confirmation (${mutationId}).`,
+    );
+    this.name = "ControlPlaneMutationTimeoutError";
+    this.mutationId = mutationId;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export interface ControlPlaneState {
   readonly connectionState: ConnectionState;
   readonly hostEpoch: number;
@@ -39,6 +78,8 @@ export interface ControlPlaneState {
   readonly resyncing: boolean;
   readonly sessions: readonly SessionSnapshot[];
   readonly openTickets: readonly ApprovalTicket[];
+  readonly resolvedTickets: Readonly<Record<string, ApprovalResolvedEvent>>;
+  readonly pendingMutations: Readonly<Record<string, PendingMutation>>;
   readonly probeGaps: readonly ProbeGap[];
   readonly ptyGrants: Readonly<Record<string, PtyConsentGrant>>;
   readonly pairedDevices: readonly PairedDeviceInfo[];
@@ -66,12 +107,14 @@ export interface ControlPlaneTransport {
   previewSteering?(req: SteeringPreviewReq): Promise<SteeringPreviewResp>;
   confirmSteering?(req: SteeringConfirmReq): Promise<SteeringConfirmResp>;
   revokeDevice?(deviceId: string): Promise<void>;
+  submitPairingEnrollment?(req: PairingEnrollmentRequest): Promise<PairingEnrollmentResult>;
 }
 
 export interface ControlPlaneClientOptions {
   readonly relayWsBaseUrl: string;
   readonly deviceId: string;
   readonly transport: ControlPlaneTransport;
+  readonly mutationTimeoutMs?: number;
   readonly now?: () => number;
   readonly random?: () => number;
   readonly scheduleTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -113,17 +156,25 @@ export function isPtyInputUnlocked(params: {
   return true;
 }
 
+interface PendingRequestWaiter<T> {
+  readonly mutationId: string;
+  readonly resolve: (value: T) => void;
+  readonly reject: (err: Error) => void;
+}
+
 /**
  * Mobile Control-Plane State Machine & WebSocket Client.
  * Aligned 100% with `src-tauri/crates/waylode-protocol/src/wire.rs` (board #18).
  *
  * Implements:
+ * - Fail-closed outbound framing (`ControlPlaneDisconnectedError` when tunnel is not `connected`)
+ * - Unified host-confirmed `PendingMutation` state machine with bounded timeouts
  * - Cursor tracking (`after_epoch`, `after_seq`) + bounded jittered reconnect (`250ms..15s`)
  * - Authoritative `cursor_gap` -> `snapshot_resync_req` -> `inbox_snapshot` full resync (Opus R6)
- * - Late-decision `not_applied` banners from `approval_resolved` (Opus P0-1)
+ * - Bounded `resolvedTickets` tracking + late-decision `not_applied` banners (Opus P0-1)
  * - Honest Antigravity `steering_expired` alerts (2h TTL)
  * - Immediate eviction & zero-reconnect on relay close `4003` or `revocation_list_update`
- * - Two-step `preview` -> `confirm` steering with `expect_route` & idempotent `request_id`
+ * - Host-correlated two-step `preview` -> `confirm` steering with `expect_route` & idempotent `request_id`
  * - Strict Opus P0-4 validation on outgoing `approval_decide` messages
  */
 export class ControlPlaneClient {
@@ -134,6 +185,8 @@ export class ControlPlaneClient {
     resyncing: false,
     sessions: [],
     openTickets: [],
+    resolvedTickets: {},
+    pendingMutations: {},
     probeGaps: [],
     ptyGrants: {},
     pairedDevices: [],
@@ -147,7 +200,14 @@ export class ControlPlaneClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private resolvedTicketOrder: string[] = [];
 
+  private mutationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private pendingSteeringPreviews = new Map<string, PendingRequestWaiter<SteeringPreviewResp>>();
+  private pendingSteeringConfirms = new Map<string, PendingRequestWaiter<SteeringConfirmResp>>();
+  private disconnectRejectors = new Map<string, (err: ControlPlaneDisconnectedError) => void>();
+
+  private readonly mutationTimeoutMs: number;
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly scheduleTimer: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
@@ -164,10 +224,15 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION: ControlPlaneClient requires a fail-closed Noise IK E2EE transport (noise_ik_gptf_v1). Plaintext WebSocket transports are forbidden.",
       );
     }
+    this.mutationTimeoutMs = options.mutationTimeoutMs ?? DEFAULT_MUTATION_TIMEOUT_MS;
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((id) => clearTimeout(id));
+  }
+
+  getDeviceId(): string {
+    return this.options.deviceId;
   }
 
   getState(): ControlPlaneState {
@@ -220,12 +285,20 @@ export class ControlPlaneClient {
     socket.onclose = (event) => {
       this.tunnel = null;
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
+        this.failInFlightMutationsOnDisconnect(
+          "revoked",
+          event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
+        );
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
         );
         return;
       }
       this.setState({ connectionState: "disconnected", resyncing: false });
+      this.failInFlightMutationsOnDisconnect(
+        "disconnected",
+        event.reason || "Tunnel closed before host confirmation arrived.",
+      );
       if (!this.closedByUser) {
         this.scheduleReconnect();
       }
@@ -244,10 +317,17 @@ export class ControlPlaneClient {
     if (this.state.connectionState !== "revoked") {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
+    this.failInFlightMutationsOnDisconnect(
+      this.state.connectionState,
+      "Tunnel disconnected before host confirmation arrived.",
+    );
   }
 
   requestInboxSnapshot(): void {
     this.setState({ resyncing: true });
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      return;
+    }
     this.sendControlFrame({
       type: "snapshot_resync_req",
       after_epoch: this.state.hostEpoch,
@@ -258,6 +338,7 @@ export class ControlPlaneClient {
   /**
    * Sends a hardware-signed P-256 `approval_decide` event over the tunnel.
    * Enforces Opus P0-4 before serialization (rejects `updatedInput`/`updatedPermissions`).
+   * Fails closed if the tunnel is not connected and tracks `pending_host` until `approval_resolved`.
    */
   submitApprovalDecision(signedDecision: SignedApprovalDecision): void {
     assertValidSignedApprovalDecision(signedDecision);
@@ -265,57 +346,83 @@ export class ControlPlaneClient {
       type: "approval_decide",
       decision: signedDecision,
     });
+
+    const mutationId = `approval:${signedDecision.ticket_id}`;
+    this.upsertMutation({
+      id: mutationId,
+      kind: "approval_decide",
+      status: "pending_host",
+      ticketId: signedDecision.ticket_id,
+      decision: signedDecision.decision,
+      hostId: signedDecision.host_id,
+    });
+    this.armMutationTimeout(mutationId, () => {
+      const current = this.state.pendingMutations[mutationId];
+      if (!current || current.status !== "pending_host") {
+        return;
+      }
+      this.updateMutationStatus(
+        mutationId,
+        "failed_timeout",
+        `Timed out after ${Math.round(this.mutationTimeoutMs / 1000)}s waiting for host ${signedDecision.host_id} to confirm ${signedDecision.decision}.`,
+      );
+      if (this.tunnel && this.state.connectionState === "connected") {
+        this.requestInboxSnapshot();
+      }
+    });
   }
 
   async previewSteering(req: SteeringPreviewReq): Promise<SteeringPreviewResp> {
+    if (!req.request_id || req.request_id.trim().length === 0) {
+      throw new Error("Steering preview requires a non-empty request_id.");
+    }
+    this.assertConnected();
+
+    const mutationId = `preview:${req.request_id}`;
+    this.upsertMutation({
+      id: mutationId,
+      kind: "steering_preview",
+      status: "pending_host",
+      sessionKey: req.session_key,
+    });
+
     if (this.options.transport.previewSteering) {
-      return this.options.transport.previewSteering(req);
+      return this.awaitTransportMutation(
+        mutationId,
+        () => this.options.transport.previewSteering!(req),
+        () => ({ status: "host_confirmed" }),
+      );
     }
-    const session = this.state.sessions.find((s) => s.session_key === req.session_key);
-    if (!session) {
-      throw new Error(`Session not found: ${req.session_key}`);
-    }
-    if (session.harness === "antigravity" && session.fully_idle) {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "queued_next_turn",
-        delivery_mode: "queued_next_turn",
-        queued_ttl_sec: session.capabilities.queued_steering_ttl_sec ?? 7200,
-        warning:
-          "Antigravity has no native idle wake. This message will wait in the mailbox up to 2 hours and alert if it expires.",
-      };
-    }
-    if (session.capabilities.approval_channel === "codex_app_server") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "codex_turn_start",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.harness === "manvi") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "manvi_continue",
-        delivery_mode: session.fully_idle ? "wake_resume" : "immediate",
-      };
-    }
-    if (session.fully_idle && session.harness === "claude") {
-      return {
-        request_id: req.request_id,
-        session_key: req.session_key,
-        expect_route: "async_rewake",
-        delivery_mode: "wake_resume",
-      };
-    }
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      expect_route: "peer_inbox",
-      delivery_mode: "immediate",
-    };
+
+    return new Promise<SteeringPreviewResp>((resolve, reject) => {
+      this.pendingSteeringPreviews.set(req.request_id, { mutationId, resolve, reject });
+      this.armMutationTimeout(mutationId, () => {
+        const waiter = this.pendingSteeringPreviews.get(req.request_id);
+        if (!waiter) return;
+        this.pendingSteeringPreviews.delete(req.request_id);
+        const err = new ControlPlaneMutationTimeoutError(mutationId, this.mutationTimeoutMs);
+        this.updateMutationStatus(mutationId, "failed_timeout", err.message);
+        waiter.reject(err);
+      });
+
+      try {
+        this.sendControlFrame({
+          type: "steering_preview_req",
+          req,
+          ...req,
+        });
+      } catch (err) {
+        this.clearMutationTimer(mutationId);
+        this.pendingSteeringPreviews.delete(req.request_id);
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.updateMutationStatus(
+          mutationId,
+          error instanceof ControlPlaneDisconnectedError ? "failed_disconnected" : "rejected",
+          error.message,
+        );
+        reject(error);
+      }
+    });
   }
 
   async confirmSteering(req: SteeringConfirmReq): Promise<SteeringConfirmResp> {
@@ -334,35 +441,70 @@ export class ControlPlaneClient {
         "SECURITY VIOLATION (Opus #23 P1): SteeringConfirmReq fields do not match SignedSteeringConfirm envelope.",
       );
     }
-    if (this.options.transport.confirmSteering) {
-      return this.options.transport.confirmSteering(req);
-    }
-    this.sendControlFrame({
-      type: "steering_confirm_req",
-      ...req,
+    this.assertConnected();
+
+    const mutationId = `confirm:${req.request_id}`;
+    this.upsertMutation({
+      id: mutationId,
+      kind: "steering_confirm",
+      status: "pending_host",
+      sessionKey: req.session_key,
+      hostId: req.signed.host_id,
     });
-    const isQueued = req.expect_route === "queued_next_turn";
-    return {
-      request_id: req.request_id,
-      session_key: req.session_key,
-      status: isQueued ? "queued" : "delivered",
-      route_used: req.expect_route,
-      expires_at: isQueued ? Math.floor(this.now() / 1000) + 7200 : undefined,
-      reason: isQueued
-        ? "Queued (next turn) — 2h TTL. You will be notified if it expires."
-        : `Delivered via ${req.expect_route} (hardware P-256 signed).`,
-    };
+
+    if (this.options.transport.confirmSteering) {
+      return this.awaitTransportMutation(
+        mutationId,
+        () => this.options.transport.confirmSteering!(req),
+        (resp) => this.classifySteeringConfirmResponse(resp),
+      );
+    }
+
+    return new Promise<SteeringConfirmResp>((resolve, reject) => {
+      this.pendingSteeringConfirms.set(req.request_id, { mutationId, resolve, reject });
+      this.armMutationTimeout(mutationId, () => {
+        const waiter = this.pendingSteeringConfirms.get(req.request_id);
+        if (!waiter) return;
+        this.pendingSteeringConfirms.delete(req.request_id);
+        const err = new ControlPlaneMutationTimeoutError(mutationId, this.mutationTimeoutMs);
+        this.updateMutationStatus(mutationId, "failed_timeout", err.message);
+        if (this.tunnel && this.state.connectionState === "connected") {
+          this.requestInboxSnapshot();
+        }
+        waiter.reject(err);
+      });
+
+      try {
+        this.sendControlFrame({
+          type: "steering_confirm_req",
+          req,
+          ...req,
+        });
+      } catch (err) {
+        this.clearMutationTimer(mutationId);
+        this.pendingSteeringConfirms.delete(req.request_id);
+        const error = err instanceof Error ? err : new Error(String(err));
+        this.updateMutationStatus(
+          mutationId,
+          error instanceof ControlPlaneDisconnectedError ? "failed_disconnected" : "rejected",
+          error.message,
+        );
+        reject(error);
+      }
+    });
   }
 
   /**
-   * Sends PTY input ONLY when Opus P0-7 Desktop time-boxed consent + local biometric step-up
-   * are both valid. Fails closed otherwise.
+   * Sends PTY input ONLY when the Noise IK tunnel is connected AND Opus P0-7 Desktop
+   * time-boxed consent + local biometric step-up are both valid. Fails closed otherwise.
+   * Field names match `src-tauri/crates/waylode-protocol/src/wire.rs` `PtyInput`.
    */
   sendPtyInput(
     sessionKey: string,
     dataB64: string,
     biometricAttestedAtMs: number | null,
   ): void {
+    this.assertConnected();
     const grant = this.state.ptyGrants[sessionKey];
     const unlocked = isPtyInputUnlocked({
       grant,
@@ -387,25 +529,124 @@ export class ControlPlaneClient {
     this.sendControlFrame({
       type: "pty_input",
       session_key: sessionKey,
-      audit_id: grant.audit_id,
+      consent_grant_id: grant.audit_id,
       data_b64: dataB64,
     });
   }
 
+  /**
+   * Revokes a paired device via signed relay REST (`DELETE /v1/devices/{id}`).
+   * Never writes optimistic `revoked: true` locally; waits for relay confirmation and
+   * authoritative `revocation_list_update` / `inbox_snapshot`.
+   */
   async revokeDevice(deviceId: string): Promise<void> {
-    if (this.options.transport.revokeDevice) {
-      await this.options.transport.revokeDevice(deviceId);
-    } else {
-      this.sendControlFrame({
-        type: "device_revoke_req",
-        device_id: deviceId,
-      });
+    const trimmed = deviceId.trim();
+    if (!trimmed) {
+      throw new Error("Device revocation requires a non-empty deviceId.");
     }
-    this.setState({
-      pairedDevices: this.state.pairedDevices.map((d) =>
-        d.device_id === deviceId ? { ...d, revoked: true } : d,
-      ),
+    this.assertConnected();
+
+    const mutationId = `revoke:${trimmed}`;
+    this.upsertMutation({
+      id: mutationId,
+      kind: "device_revoke",
+      status: "pending_host",
+      deviceId: trimmed,
     });
+
+    const invokeRevoke = async (): Promise<void> => {
+      if (this.options.transport.revokeDevice) {
+        await this.options.transport.revokeDevice(trimmed);
+        return;
+      }
+      if (this.options.transport.fetchJson) {
+        await this.options.transport.fetchJson<unknown>(
+          "DELETE",
+          `/v1/devices/${encodeURIComponent(trimmed)}`,
+        );
+        return;
+      }
+      throw new Error(
+        "Relay REST transport is unavailable for device revocation. Refusing unconfirmed local revocation.",
+      );
+    };
+
+    try {
+      await invokeRevoke();
+      this.updateMutationStatus(
+        mutationId,
+        "host_confirmed",
+        "Relay confirmed device revocation; awaiting SignedRevocationList update.",
+      );
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.updateMutationStatus(
+        mutationId,
+        error instanceof ControlPlaneDisconnectedError ? "failed_disconnected" : "rejected",
+        error.message,
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * Submits a fail-closed host pairing enrollment to the relay after verifying the
+   * locally derived safety code against `(host_x25519_pub_b64, device_x25519_pub_b64)`.
+   */
+  async submitPairingEnrollment(req: PairingEnrollmentRequest): Promise<PairingEnrollmentResult> {
+    const expectedSafetyCode = derivePairingSafetyCode(
+      req.host_x25519_pub_b64,
+      req.device_x25519_pub_b64,
+    );
+    if (req.derived_safety_code !== expectedSafetyCode) {
+      throw new Error(
+        "SECURITY VIOLATION: Pairing safety code does not match locally derived host/device key fingerprint.",
+      );
+    }
+
+    const mutationId = `enroll:${req.host_id}`;
+    this.upsertMutation({
+      id: mutationId,
+      kind: "device_enroll",
+      status: "pending_host",
+      hostId: req.host_id,
+    });
+
+    if (!this.options.transport.submitPairingEnrollment) {
+      const err = new Error(
+        "Relay enrollment transport is unavailable. Pairing cannot complete without relay DeviceCertificate v2 confirmation.",
+      );
+      this.updateMutationStatus(mutationId, "rejected", err.message);
+      throw err;
+    }
+
+    try {
+      const result = await this.options.transport.submitPairingEnrollment(req);
+      if (result.status === "approved" && (result.certificate || result.certificate_b64)) {
+        this.updateMutationStatus(
+          mutationId,
+          "host_confirmed",
+          result.reason ?? "Relay confirmed DeviceCertificate v2 issuance.",
+        );
+      } else if (result.status === "pending") {
+        this.updateMutationStatus(
+          mutationId,
+          "pending_host",
+          result.reason ?? "Enrollment submitted to relay; awaiting Desktop host approval.",
+        );
+      } else {
+        this.updateMutationStatus(
+          mutationId,
+          "rejected",
+          result.reason ?? "Relay rejected pairing enrollment.",
+        );
+      }
+      return result;
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.updateMutationStatus(mutationId, "rejected", error.message);
+      throw error;
+    }
   }
 
   dismissBanner(bannerId: string): void {
@@ -466,30 +707,100 @@ export class ControlPlaneClient {
       }
 
       case "approval_resolved": {
-        const remaining = this.state.openTickets.filter((t) => t.ticket_id !== event.ticket_id);
+        const resolved = this.extractApprovalResolved(event);
+        if (!resolved) {
+          break;
+        }
+        const remaining = this.state.openTickets.filter((t) => t.ticket_id !== resolved.ticket_id);
+        const nextResolvedTickets = this.recordResolvedTicket(resolved);
+        const mutationId = `approval:${resolved.ticket_id}`;
+        this.clearMutationTimer(mutationId);
+
+        const existingMutation = this.state.pendingMutations[mutationId];
+        let nextMutations = this.state.pendingMutations;
+        if (existingMutation) {
+          const { status, reason } = this.classifyApprovalResolution(resolved);
+          nextMutations = {
+            ...this.state.pendingMutations,
+            [mutationId]: {
+              ...existingMutation,
+              status,
+              reason,
+              updatedAtMs: this.now(),
+            },
+          };
+        }
+
         this.setState({
           hostEpoch: event.host_epoch ?? this.state.hostEpoch,
-          lastSeq: event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
+          lastSeq:
+            event.seq !== undefined ? Math.max(this.state.lastSeq, event.seq) : this.state.lastSeq,
           openTickets: remaining,
+          resolvedTickets: nextResolvedTickets,
+          pendingMutations: nextMutations,
         });
-        if (event.outcome === "not_applied") {
+        if (resolved.outcome === "not_applied") {
           this.pushBanner({
             severity: "warning",
             kind: "not_applied",
             title: "Decision Not Applied",
             message:
-              event.reason ??
-              `Ticket ${event.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
-            ticket_id: event.ticket_id,
+              resolved.reason ??
+              `Ticket ${resolved.ticket_id} was already cancelled or handled locally on desktop (user returned or pressed Esc/Ctrl-C).`,
+            ticket_id: resolved.ticket_id,
           });
         }
         break;
       }
 
+      case "steering_preview_resp": {
+        const resp = event.payload ?? event.resp;
+        if (!resp) break;
+        const waiter = this.pendingSteeringPreviews.get(resp.request_id);
+        if (waiter) {
+          this.pendingSteeringPreviews.delete(resp.request_id);
+          this.clearMutationTimer(waiter.mutationId);
+          this.updateMutationStatus(waiter.mutationId, "host_confirmed");
+          waiter.resolve(resp);
+        }
+        break;
+      }
+
+      case "steering_confirm_resp": {
+        const resp = event.payload ?? event.resp;
+        if (!resp) break;
+        const waiter = this.pendingSteeringConfirms.get(resp.request_id);
+        const mutationId = waiter?.mutationId ?? `confirm:${resp.request_id}`;
+        const classification = this.classifySteeringConfirmResponse(resp);
+        if (waiter) {
+          this.pendingSteeringConfirms.delete(resp.request_id);
+          this.clearMutationTimer(mutationId);
+          this.updateMutationStatus(mutationId, classification.status, classification.reason);
+          waiter.resolve(resp);
+        } else if (this.state.pendingMutations[mutationId]) {
+          this.clearMutationTimer(mutationId);
+          this.updateMutationStatus(mutationId, classification.status, classification.reason);
+        }
+        break;
+      }
+
       case "steering_expired": {
+        const mutationId = `confirm:${event.request_id}`;
+        const existingMutation = this.state.pendingMutations[mutationId];
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: Math.max(this.state.lastSeq, event.seq),
+          pendingMutations: existingMutation
+            ? {
+                ...this.state.pendingMutations,
+                [mutationId]: {
+                  ...existingMutation,
+                  status: "expired",
+                  reason: event.message,
+                  updatedAtMs: this.now(),
+                },
+              }
+            : this.state.pendingMutations,
         });
         this.pushBanner({
           severity: "warning",
@@ -561,22 +872,300 @@ export class ControlPlaneClient {
             `This device was revoked (SignedRevocationList v${event.revocation_list.version}).`,
           );
         } else {
+          let nextMutations = this.state.pendingMutations;
+          for (const revokedId of revokedSet) {
+            const mutationId = `revoke:${revokedId}`;
+            const existing = nextMutations[mutationId];
+            if (existing) {
+              nextMutations = {
+                ...nextMutations,
+                [mutationId]: {
+                  ...existing,
+                  status: "host_confirmed",
+                  reason: `Revoked in SignedRevocationList v${event.revocation_list.version}.`,
+                  updatedAtMs: this.now(),
+                },
+              };
+            }
+          }
           this.setState({
             pairedDevices: this.state.pairedDevices.map((d) =>
               revokedSet.has(d.device_id) ? { ...d, revoked: true } : d,
             ),
+            pendingMutations: nextMutations,
           });
         }
         break;
       }
 
       case "approval_decide":
-      case "steering_preview_resp":
-      case "steering_confirm_resp":
       case "snapshot_resync_req":
       case "ping":
       case "pong":
         break;
+    }
+  }
+
+  /**
+   * Sends an encrypted control-plane frame over the active Noise IK tunnel.
+   * Fails closed with `ControlPlaneDisconnectedError` whenever the tunnel is not `connected`.
+   */
+  sendControlFrame(payload: Record<string, unknown>): void {
+    this.assertConnected();
+    this.tunnel!.sendEncryptedEvent(payload);
+  }
+
+  private assertConnected(): void {
+    if (!this.tunnel || this.state.connectionState !== "connected") {
+      throw new ControlPlaneDisconnectedError(this.state.connectionState);
+    }
+  }
+
+  private async awaitTransportMutation<T>(
+    mutationId: string,
+    fn: () => Promise<T>,
+    classify: (result: T) => { status: PendingMutationStatus; reason?: string },
+  ): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const finish = (cb: () => void) => {
+        if (settled) return;
+        settled = true;
+        this.clearMutationTimer(mutationId);
+        this.disconnectRejectors.delete(mutationId);
+        cb();
+      };
+
+      this.disconnectRejectors.set(mutationId, (err) => {
+        finish(() => {
+          this.updateMutationStatus(mutationId, "failed_disconnected", err.message);
+          reject(err);
+        });
+      });
+
+      this.armMutationTimeout(mutationId, () => {
+        finish(() => {
+          const err = new ControlPlaneMutationTimeoutError(mutationId, this.mutationTimeoutMs);
+          this.updateMutationStatus(mutationId, "failed_timeout", err.message);
+          if (this.tunnel && this.state.connectionState === "connected") {
+            this.requestInboxSnapshot();
+          }
+          reject(err);
+        });
+      });
+
+      void fn().then(
+        (result) => {
+          finish(() => {
+            const { status, reason } = classify(result);
+            this.updateMutationStatus(mutationId, status, reason);
+            resolve(result);
+          });
+        },
+        (err) => {
+          finish(() => {
+            const error = err instanceof Error ? err : new Error(String(err));
+            const status: PendingMutationStatus =
+              error instanceof ControlPlaneDisconnectedError
+                ? "failed_disconnected"
+                : error instanceof ControlPlaneMutationTimeoutError
+                  ? "failed_timeout"
+                  : "rejected";
+            this.updateMutationStatus(mutationId, status, error.message);
+            reject(error);
+          });
+        },
+      );
+    });
+  }
+
+  private classifySteeringConfirmResponse(resp: SteeringConfirmResp): {
+    status: PendingMutationStatus;
+    reason?: string;
+  } {
+    if (resp.status === "delivered" || resp.status === "queued") {
+      return { status: "host_confirmed", reason: resp.reason };
+    }
+    if (resp.status === "expired") {
+      return { status: "expired", reason: resp.reason ?? "Steering request expired." };
+    }
+    return { status: "rejected", reason: resp.reason ?? "Steering request rejected by host." };
+  }
+
+  private classifyApprovalResolution(resolved: ApprovalResolvedEvent): {
+    status: PendingMutationStatus;
+    reason?: string;
+  } {
+    if (resolved.outcome === "applied" && resolved.resolved_by === this.options.deviceId) {
+      return {
+        status: "host_confirmed",
+        reason: resolved.reason ?? `Host confirmed ${resolved.applied_decision ?? "decision"}.`,
+      };
+    }
+    if (resolved.outcome === "expired") {
+      return { status: "expired", reason: resolved.reason ?? "Approval ticket expired." };
+    }
+    if (resolved.outcome === "applied") {
+      return {
+        status: "rejected",
+        reason:
+          resolved.reason ??
+          `Resolved on ${resolved.resolved_by ?? "desktop"} before this device's decision was applied.`,
+      };
+    }
+    return {
+      status: "rejected",
+      reason: resolved.reason ?? `Approval ticket resolved with outcome "${resolved.outcome}".`,
+    };
+  }
+
+  private extractApprovalResolved(
+    event: Extract<ControlPlaneEvent, { type: "approval_resolved" }>,
+  ): ApprovalResolvedEvent | null {
+    if (event.resolved) {
+      return event.resolved;
+    }
+    if (
+      typeof event.ticket_id === "string" &&
+      typeof event.host_id === "string" &&
+      typeof event.outcome === "string" &&
+      typeof event.resolved_at === "number"
+    ) {
+      return {
+        ticket_id: event.ticket_id,
+        host_id: event.host_id,
+        outcome: event.outcome,
+        applied_decision: event.applied_decision,
+        resolved_by: event.resolved_by,
+        reason: event.reason,
+        resolved_at: event.resolved_at,
+      };
+    }
+    return null;
+  }
+
+  private recordResolvedTicket(
+    resolved: ApprovalResolvedEvent,
+  ): Readonly<Record<string, ApprovalResolvedEvent>> {
+    const next: Record<string, ApprovalResolvedEvent> = {
+      ...this.state.resolvedTickets,
+      [resolved.ticket_id]: resolved,
+    };
+    this.resolvedTicketOrder = this.resolvedTicketOrder.filter((id) => id !== resolved.ticket_id);
+    this.resolvedTicketOrder.push(resolved.ticket_id);
+    while (this.resolvedTicketOrder.length > MAX_RESOLVED_TICKETS) {
+      const oldest = this.resolvedTicketOrder.shift();
+      if (oldest) {
+        delete next[oldest];
+      }
+    }
+    return next;
+  }
+
+  private upsertMutation(input: {
+    id: string;
+    kind: PendingMutationKind;
+    status: PendingMutationStatus;
+    sessionKey?: string;
+    ticketId?: string;
+    deviceId?: string;
+    decision?: PendingMutation["decision"];
+    hostId?: string;
+    reason?: string;
+  }): void {
+    const now = this.now();
+    const existing = this.state.pendingMutations[input.id];
+    const mutation: PendingMutation = {
+      ...input,
+      createdAtMs: existing?.createdAtMs ?? now,
+      updatedAtMs: now,
+    };
+    this.setState({
+      pendingMutations: {
+        ...this.state.pendingMutations,
+        [input.id]: mutation,
+      },
+    });
+  }
+
+  private updateMutationStatus(
+    id: string,
+    status: PendingMutationStatus,
+    reason?: string,
+  ): void {
+    const existing = this.state.pendingMutations[id];
+    if (!existing) return;
+    this.setState({
+      pendingMutations: {
+        ...this.state.pendingMutations,
+        [id]: {
+          ...existing,
+          status,
+          reason: reason ?? existing.reason,
+          updatedAtMs: this.now(),
+        },
+      },
+    });
+  }
+
+  private armMutationTimeout(mutationId: string, onTimeout: () => void): void {
+    this.clearMutationTimer(mutationId);
+    const timer = this.scheduleTimer(() => {
+      this.mutationTimers.delete(mutationId);
+      onTimeout();
+    }, this.mutationTimeoutMs);
+    this.mutationTimers.set(mutationId, timer);
+  }
+
+  private clearMutationTimer(mutationId: string): void {
+    const timer = this.mutationTimers.get(mutationId);
+    if (timer !== undefined) {
+      this.clearTimer(timer);
+      this.mutationTimers.delete(mutationId);
+    }
+  }
+
+  private failInFlightMutationsOnDisconnect(
+    connState: ConnectionState,
+    reason: string,
+  ): void {
+    const disconnectError = new ControlPlaneDisconnectedError(connState, reason);
+
+    for (const [reqId, waiter] of this.pendingSteeringPreviews) {
+      this.pendingSteeringPreviews.delete(reqId);
+      this.clearMutationTimer(waiter.mutationId);
+      this.updateMutationStatus(waiter.mutationId, "failed_disconnected", reason);
+      waiter.reject(disconnectError);
+    }
+
+    for (const [reqId, waiter] of this.pendingSteeringConfirms) {
+      this.pendingSteeringConfirms.delete(reqId);
+      this.clearMutationTimer(waiter.mutationId);
+      this.updateMutationStatus(waiter.mutationId, "failed_disconnected", reason);
+      waiter.reject(disconnectError);
+    }
+
+    for (const [mutationId, rejector] of this.disconnectRejectors) {
+      this.disconnectRejectors.delete(mutationId);
+      rejector(disconnectError);
+    }
+
+    let changed = false;
+    const nextMutations: Record<string, PendingMutation> = { ...this.state.pendingMutations };
+    for (const [id, mutation] of Object.entries(nextMutations)) {
+      if (mutation.status === "pending_host" && mutation.kind !== "device_enroll") {
+        this.clearMutationTimer(id);
+        nextMutations[id] = {
+          ...mutation,
+          status: "failed_disconnected",
+          reason,
+          updatedAtMs: this.now(),
+        };
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.setState({ pendingMutations: nextMutations });
     }
   }
 
@@ -609,13 +1198,6 @@ export class ControlPlaneClient {
       title: "Remote Control Disconnected",
       message: reason,
     });
-  }
-
-  private sendControlFrame(payload: Record<string, unknown>): void {
-    if (!this.tunnel) {
-      return;
-    }
-    this.tunnel.sendEncryptedEvent(payload);
   }
 
   private scheduleReconnect(): void {
