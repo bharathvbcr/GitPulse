@@ -49,17 +49,37 @@ pub async fn cmd_mcp_info() -> Result<crate::insights::McpInfo, IpcError> {
 }
 
 /// What connecting an installed agent to the GitPulse MCP server would do.
-/// Read-only: it stats `~/.local/bin` and asks each agent CLI `mcp get`.
+/// Read-only: it stats `~/.local/bin`, probes login-shell `PATH`, and asks each
+/// agent CLI `mcp get` / `plugin list`.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_plan() -> Result<crate::agent_connect::ConnectPlan, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::plan_for_this_app())).await
+pub async fn cmd_agent_connect_plan(
+    claude_mcp_only: Option<bool>,
+) -> Result<crate::agent_connect::ConnectPlan, IpcError> {
+    let mcp_only = claude_mcp_only.unwrap_or(false);
+    off_thread(move || Ok(crate::agent_connect::plan_for_this_app_with(mcp_only))).await
 }
 
 /// Applies the connect plan after the user confirmed the one shown. Rebuilds
 /// the plan itself, so only what is true now is written.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_apply() -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::apply_for_this_app())).await
+pub async fn cmd_agent_connect_apply(
+    claude_mcp_only: Option<bool>,
+) -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
+    let mcp_only = claude_mcp_only.unwrap_or(false);
+    off_thread(move || Ok(crate::agent_connect::apply_for_this_app_with(mcp_only))).await
+}
+
+/// Removes a duplicate direct MCP server registration for Claude Code,
+/// Antigravity, or Cursor after user confirmation, keeping the active plugin.
+#[tauri::command(async)]
+pub async fn cmd_agent_connect_resolve_conflict(
+    agent: String,
+) -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
+    off_thread(move || {
+        crate::agent_connect::resolve_conflict_for_this_app(agent.trim())
+            .map_err(CommandError::from)
+    })
+    .await
 }
 
 /// Probe whether `devmap` / `manvi` are installed, which path answered, and

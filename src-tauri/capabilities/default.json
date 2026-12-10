@@ -27,6 +27,7 @@
     "allow-cmd-add-worktree",
     "allow-cmd-agent-connect-apply",
     "allow-cmd-agent-connect-plan",
+    "allow-cmd-agent-connect-resolve-conflict",
     "allow-cmd-agent-defaults",
     "allow-cmd-agent-defaults-save",
     "allow-cmd-agent-handoff",

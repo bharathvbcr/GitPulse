@@ -18,6 +18,7 @@ struct FakeRunner {
     validate: RefCell<(bool, String)>,
     add_ok: bool,
     remove_ok: bool,
+    plugin_install_ok: bool,
 }
 
 impl FakeRunner {
@@ -34,6 +35,7 @@ impl FakeRunner {
             validate: RefCell::new((true, r#"{"findings":[]}"#.to_string())),
             add_ok: true,
             remove_ok: true,
+            plugin_install_ok: true,
         }
     }
     fn with_legacy(self, program: &str, success: bool, output: &str) -> Self {
@@ -86,6 +88,19 @@ impl CliRunner for FakeRunner {
             if args.get(1).map(String::as_str) == Some("validate") {
                 let (success, output) = self.validate.borrow().clone();
                 return Ok(CliRun { success, output });
+            }
+            if matches!(
+                args.get(1).map(String::as_str),
+                Some("marketplace") | Some("install")
+            ) {
+                return Ok(CliRun {
+                    success: self.plugin_install_ok,
+                    output: if self.plugin_install_ok {
+                        String::new()
+                    } else {
+                        "marketplace unavailable".into()
+                    },
+                });
             }
             let (success, output) = self.plugins.borrow().clone();
             return Ok(CliRun { success, output });
@@ -186,6 +201,14 @@ fn env<'a>(
         cargo_bin: fx.home.join(".cargo/bin"),
         mcp: Ok(fx.bundle.join("waylode-mcp")),
         hook: Ok(fx.bundle.join("waylode-hook")),
+        claude_mcp_only: false,
+        path_status: Some(evaluate_shell_path(
+            "/usr/bin:/bin",
+            Some("/bin/zsh"),
+            &fx.home,
+            &fx.home.join(".cargo/bin"),
+            true,
+        )),
         find_tool: find,
         runner,
     }
@@ -229,7 +252,9 @@ fn register_argv_is_exact_for_each_agent() {
         ("/fake/bin/claude", false, NOT_FOUND),
         ("/fake/bin/codex", false, NOT_FOUND),
     ]);
-    apply(&env(&fx, &runner, &both));
+    let mut e = env(&fx, &runner, &both);
+    e.claude_mcp_only = true;
+    apply(&e);
     let mcp = fx.bundle.join("waylode-mcp").to_string_lossy().into_owned();
     let to_strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(
@@ -920,7 +945,9 @@ fn coinstalled_devmap_mcp_auto_injects_waylode_mcp_no_devmap_env() {
             "{\"name\":\"devmap\",\"transport\":{\"type\":\"stdio\",\"command\":\"/usr/local/bin/devmap\"}}".to_string(),
         ),
     ]);
-    let out = apply(&env(&fx, &runner, &both));
+    let mut e = env(&fx, &runner, &both);
+    e.claude_mcp_only = true;
+    let out = apply(&e);
     let mcp = fx.bundle.join("waylode-mcp").to_string_lossy().into_owned();
     let to_strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     assert_eq!(
@@ -1351,4 +1378,196 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
         std::fs::read_link(&stale_waylode).unwrap(),
         fx.bundle.join("waylode-hook")
     );
+}
+
+#[test]
+fn claude_defaults_to_plugin_first_and_falls_back_on_install_failure() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]);
+    let e = env(&fx, &runner, &only_claude);
+    let plan = build_plan(&e);
+    let claude = action(&plan, "register:claude");
+    assert_eq!(claude.kind, ConnectActionKind::PluginInstall);
+    assert_eq!(claude.state, ConnectActionState::Todo);
+    assert!(claude.target.contains(CLAUDE_PLUGIN_MARKETPLACE_ADD));
+    assert!(claude.target.contains(CLAUDE_PLUGIN_INSTALL));
+
+    let out = apply(&e);
+    let res = out
+        .results
+        .iter()
+        .find(|r| r.id == "register:claude")
+        .unwrap();
+    assert!(res.ok, "{}", res.message);
+    assert!(
+        runner.adds().is_empty(),
+        "plugin-first install must not also run bare claude mcp add"
+    );
+    let plugin_calls: Vec<Call> = runner
+        .calls
+        .borrow()
+        .iter()
+        .filter(|(_, a)| {
+            a.first().map(String::as_str) == Some("plugin")
+                && matches!(
+                    a.get(1).map(String::as_str),
+                    Some("marketplace") | Some("install")
+                )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(plugin_calls.len(), 2);
+
+    // When plugin install fails, apply falls back to bare `claude mcp add`.
+    let mut failing_runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]);
+    failing_runner.plugin_install_ok = false;
+    let fallback_out = apply(&env(&fx, &failing_runner, &only_claude));
+    let fallback_res = fallback_out
+        .results
+        .iter()
+        .find(|r| r.id == "register:claude")
+        .unwrap();
+    assert!(fallback_res.ok, "{}", fallback_res.message);
+    assert!(fallback_res.message.contains("fell back"));
+    assert_eq!(failing_runner.adds().len(), 1);
+}
+
+#[test]
+fn resolve_conflict_removes_duplicate_entry_for_claude_and_cursor_and_refuses_without_plugin() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![(
+        "/fake/bin/claude",
+        true,
+        "waylode:\n  Scope: User config\n  Command: /old/waylode-mcp\n",
+    )])
+    .with_plugins(true, &waylode_plugin(true));
+    let e = env(&fx, &runner, &only_claude);
+    let plan = build_plan(&e);
+    let reg = action(&plan, "register:claude");
+    assert_eq!(reg.kind, ConnectActionKind::ResolveConflict);
+    assert_eq!(reg.state, ConnectActionState::Blocked);
+
+    let resolved = resolve_conflict(&e, "claude").expect("resolve claude conflict");
+    assert!(resolved.results[0].ok);
+    assert_eq!(
+        runner.removes(),
+        vec![(
+            "/fake/bin/claude".to_string(),
+            vec![
+                "mcp".to_string(),
+                "remove".to_string(),
+                "waylode".to_string(),
+                "-s".to_string(),
+                "user".to_string(),
+            ]
+        )]
+    );
+
+    // Refuses when no plugin is active.
+    let no_plugin_runner = FakeRunner::new(vec![(
+        "/fake/bin/claude",
+        true,
+        "waylode:\n  Scope: User config\n  Command: /old/waylode-mcp\n",
+    )]);
+    let err = resolve_conflict(&env(&fx, &no_plugin_runner, &only_claude), "claude").unwrap_err();
+    assert!(err.contains("refusing"), "{err}");
+
+    // Cursor duplicate conflict resolution removes ~/.cursor/mcp.json entry.
+    let cursor_dir = fx.home.join(".cursor");
+    let plugin_dir = cursor_dir.join("plugins/local/waylode");
+    std::fs::create_dir_all(plugin_dir.join(".cursor-plugin")).unwrap();
+    std::fs::write(
+        plugin_dir.join(".cursor-plugin/plugin.json"),
+        r#"{"name":"waylode"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin_dir.join(".mcp.json"),
+        r#"{"mcpServers":{"waylode":{"command":"waylode-mcp"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        cursor_dir.join("mcp.json"),
+        r#"{"mcpServers":{"waylode":{"command":"/old/waylode-mcp"},"other":{"command":"x"}}}"#,
+    )
+    .unwrap();
+    let cursor_runner = FakeRunner::new(vec![]);
+    let cursor_env = env(&fx, &cursor_runner, &none);
+    let cursor_plan = build_plan(&cursor_env);
+    assert_eq!(
+        action(&cursor_plan, "register:cursor").kind,
+        ConnectActionKind::ResolveConflict
+    );
+    let cursor_out = resolve_conflict(&cursor_env, "cursor").expect("resolve cursor conflict");
+    assert_eq!(
+        action(&cursor_out.plan, "register:cursor").state,
+        ConnectActionState::Done
+    );
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(cursor_dir.join("mcp.json")).unwrap())
+            .unwrap();
+    assert!(after["mcpServers"].get("waylode").is_none());
+    assert!(after["mcpServers"].get("other").is_some());
+}
+
+#[test]
+fn evaluate_shell_path_detects_missing_local_bin_and_cargo_shadowing() {
+    let fx = fixture();
+    let cargo_bin = fx.home.join(".cargo/bin");
+    std::fs::create_dir_all(&cargo_bin).unwrap();
+    std::fs::write(cargo_bin.join("waylode-hook"), b"#!/bin/sh\n").unwrap();
+
+    let missing = evaluate_shell_path(
+        &format!("{}:/usr/bin", cargo_bin.display()),
+        Some("/bin/zsh"),
+        &fx.home,
+        &cargo_bin,
+        true,
+    );
+    assert!(!missing.local_bin_on_path);
+    assert!(missing.cargo_bin_shadows);
+    assert_eq!(missing.shell, "zsh");
+    assert_eq!(missing.profile_path, "~/.zshrc");
+    assert_eq!(
+        missing.export_line,
+        r#"export PATH="$HOME/.local/bin:$PATH""#
+    );
+    assert!(missing.cargo_shadow_warning.is_some());
+
+    let healthy = evaluate_shell_path(
+        &format!(
+            "{}:{}:/usr/bin",
+            fx.home.join(".local/bin").display(),
+            cargo_bin.display()
+        ),
+        Some("/usr/local/bin/fish"),
+        &fx.home,
+        &cargo_bin,
+        true,
+    );
+    assert!(healthy.local_bin_on_path);
+    assert!(!healthy.cargo_bin_shadows);
+    assert_eq!(healthy.shell, "fish");
+    assert_eq!(healthy.profile_path, "~/.config/fish/config.fish");
+    assert!(healthy.export_line.is_empty());
+}
+
+#[test]
+fn detects_opencode_and_grok_clis_in_plan() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![]);
+    let find = |name: &str| match name {
+        "opencode" => Some("/usr/local/bin/opencode".to_string()),
+        "devmap" => Some("/usr/local/bin/devmap".to_string()),
+        "grok" => Some("/usr/local/bin/grok".to_string()),
+        _ => None,
+    };
+    let plan = build_plan(&env(&fx, &runner, &find));
+    assert!(plan.agents_found.contains(&"opencode".to_string()));
+    assert!(plan.agents_found.contains(&"grok".to_string()));
+    assert_eq!(
+        action(&plan, "register:opencode").state,
+        ConnectActionState::Todo
+    );
+    assert_eq!(action(&plan, "detect:grok").state, ConnectActionState::Done);
 }
