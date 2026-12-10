@@ -330,7 +330,8 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  const tagsStore = repoStore.tags;
+  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $tagsStore));
 
   let totalCommits = $derived(filteredRows.length);
 
