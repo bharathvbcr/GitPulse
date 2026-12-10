@@ -30,7 +30,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 
 | Tool | When |
 | --- | --- |
-| `waylode_insights` | First look at a repo: worktrees, agents, collisions, ledger, and code-graph health |
+| `waylode_insights` | First look at a repo: worktrees, agents, collisions, ledger, and code-graph health (pass `include_coverage: true` for opt-in repository test coverage totals, language splits, artifact health, and toolchain plans) |
 | `waylode_sessions` | Live sessions (`is_caller`, `run_id`, `tree`, `task_id`, `state`: `working`/`blocked`/`done`/`idle`/`unknown`, `state_source`, `state_age_s`) without spawning git |
 | `waylode_change_context` | Inspect one worktree's branch, dirty files, and parked merge/rebase before editing |
 | `waylode_collision_risk` | Overlapping dirty files across worktrees and shared checkouts (`path` for single-file pre-edit checks) |
@@ -104,13 +104,15 @@ waylode-mcp describe waylode_insights         # description and input schema
 waylode-mcp collisions --repo /abs/repo       # human-readable collision gate (exit 0 clean, 5 conflicts, 3 incomplete)
 waylode-mcp collisions --repo /abs/repo --radar --merge --json
 waylode-mcp call waylode_insights repo_path=/abs/repo
+waylode-mcp call waylode_insights repo_path=/abs/repo include_coverage=true
 waylode-mcp call waylode_collision_risk repo_path=/abs/repo path=src/lib.rs --compact
 waylode-mcp call waylode_agent_send --write repo_path=/abs/repo from_peer=claude:coord to_peers='["codex-1","agy-1"]' body='Ready'
 printf '{"repo_path":"/abs/repo","from_peer":"claude:coord","to_peers":["codex-1"],"body":"Ready"}\n' | waylode-mcp call waylode_agent_send --write --json -
 waylode-mcp read waylode://server/manifest    # resources and URI templates
-waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast
+waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast, coverage
+waylode-mcp read waylode://coverage/abs/repo  # compact coverage totals, language splits, artifacts, toolchain plans, top uncovered files
 # Also: waylode://peers{+repo_path}, waylode://threads{+repo_path}, waylode://handoffs{+repo_path},
-#       waylode://radar{+repo_path}, waylode://blast{+repo_path}
+#       waylode://radar{+repo_path}, waylode://blast{+repo_path}, waylode://coverage{+repo_path}
 ```
 
 `call` runs the server's own in-process validation, trust, and policy gates. Non-read-only tools require `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD`), pass array arguments as JSON-quoted values (e.g. `to_peers='[...]'`), or pass a full JSON object via `--json -` on stdin. `collisions` is strictly read-only, defaults `--repo` to the canonical git root of the current directory, accepts `--path <rel>`, `--radar`, `--merge`, `--json`, `--compact`, and `--timeout-ms <ms>`, and prints a concise human-readable summary unless `--json` or `--compact` is passed.

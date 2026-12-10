@@ -140,7 +140,7 @@ Show the owner the plan again with the fix branches added.
 
 Each finding is critical (step 4, then re-review) or not (a card in step 8).
 
-**Verify** the approved batch with `waylode:commit-and-merge` step 4. That is `waylode:merge-train` for two or more branches, and you already hold `coordinator.lock`. It finds the branch behind each new failure and confirms it on a re-run.
+**Verify** the approved batch with `waylode:commit-and-merge` step 4. That is `waylode:merge-train` for two or more branches, and you already hold `coordinator.lock`. It finds the branch behind each new failure and confirms it on a re-run. During verification, read `waylode://coverage{+repo_path}` (or call `waylode_insights` with `include_coverage: true`) to check overall coverage totals, artifact staleness, toolchain plans, and top uncovered files; check `coverage.ok` so an untrusted or unscanned repository is reported rather than treated as covered.
 
 **Regressed** means one of two things:
 - merge-train confirmed the branch introduced a failure: it fails on the batch, passes on the default branch, and does so twice;

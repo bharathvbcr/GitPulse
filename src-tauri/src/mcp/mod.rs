@@ -652,6 +652,15 @@ tool_args! {
 }
 
 tool_args! {
+    struct InsightsArgs {
+        repo_path: String = repo_spec(),
+        include_coverage: Option<bool> = Spec::flag(
+            "Include a compact repository test coverage summary (overall totals, language splits, artifact health, toolchain plans, and top uncovered files). Default false; requires repository trust, degrading gracefully to coverage.ok=false on inert-only or untrusted repositories",
+        ),
+    }
+}
+
+tool_args! {
     struct ForgeSnapshotArgs {
         repo_path: String = repo_spec(),
         max_age_s: Option<u64> = Spec::int(
@@ -3251,9 +3260,9 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_insights",
             "Repository insights",
-            "One-shot snapshot of worktrees, agent sessions (agents.live: running Claude Code and Codex sessions per worktree path, found by executable in the process table; a kind that could not be observed is reported unknown, never zero), uncommitted changes, overlapping dirty files, ledger, and code-graph availability. Facets fail independently so a missed scan never looks clean. When the GitPulse app is running its worktrees, changes, collisions and agent counts may come from the app's shared reads instead of a scan made at call time; such a document carries served_by {source: \"app\", age_ms}. age_ms is the age, when the answer was assembled, of the oldest read it stands on: the worktree listing, the status of this checkout (changes) and the status of each worktree. It is at most about 4 seconds (an older answer is not used). A collision reported absent may therefore have begun up to age_ms ago, and so may dirty files in a worktree shared by two sessions that was clean when last read; a collision between worktrees, and a shared worktree that was dirty, were read again for this call. No served_by means this call scanned for itself, and app_unserved then says why the app's answer was not used. stages_ms gives the milliseconds each stage took (app_ask, observe, listing, main_status, worktree_status, derive, ledger, codeintel); a stage that did not run in this process is absent.",
-            RepoArgs::properties(),
-            &RepoArgs::required(),
+            "One-shot snapshot of worktrees, agent sessions (agents.live: running Claude Code and Codex sessions per worktree path, found by executable in the process table; a kind that could not be observed is reported unknown, never zero), uncommitted changes, overlapping dirty files, ledger, and code-graph availability, plus an opt-in compact test coverage summary when include_coverage is true (default false; requires repository trust and degrades gracefully to coverage.ok=false on inert-only or untrusted repositories). Facets fail independently so a missed scan never looks clean. When the GitPulse app is running its worktrees, changes, collisions and agent counts may come from the app's shared reads instead of a scan made at call time; such a document carries served_by {source: \"app\", age_ms}. age_ms is the age, when the answer was assembled, of the oldest read it stands on: the worktree listing, the status of this checkout (changes) and the status of each worktree. It is at most about 4 seconds (an older answer is not used). A collision reported absent may therefore have begun up to age_ms ago, and so may dirty files in a worktree shared by two sessions that was clean when last read; a collision between worktrees, and a shared worktree that was dirty, were read again for this call. No served_by means this call scanned for itself, and app_unserved then says why the app's answer was not used. stages_ms gives the milliseconds each stage took (app_ask, observe, listing, main_status, worktree_status, derive, ledger, codeintel, coverage); a stage that did not run in this process is absent.",
+            InsightsArgs::properties(),
+            &InsightsArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
@@ -3264,6 +3273,7 @@ fn build_tools() -> Vec<Value> {
                     "collisions": collision_risk_output(),
                     "ledger": ledger_facet_output(),
                     "codeintel": { "type": "object" },
+                    "coverage": { "type": "object" },
                     "served_by": {
                         "type": "object",
                         "properties": {
@@ -6664,9 +6674,18 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
     validate_arguments(name, arguments)?;
     match name {
         "waylode_insights" => {
-            let a: RepoArgs = parse(name, arguments)?;
+            let a: InsightsArgs = parse(name, arguments)?;
+            let include_coverage = a.include_coverage.unwrap_or(false);
             Ok(with_production_retry(|retry| {
-                read_insights(|| resources::insights_document_partial(&a.repo_path), retry)
+                read_insights(
+                    || {
+                        resources::insights_document_partial_with_options(
+                            &a.repo_path,
+                            include_coverage,
+                        )
+                    },
+                    retry,
+                )
             }))
         }
         "waylode_forge_snapshot" => {
@@ -17564,7 +17583,7 @@ mod tests {
         }
         use devmap_parity as dm;
         rows![
-            ("waylode_insights", RepoArgs),
+            ("waylode_insights", InsightsArgs),
             ("waylode_forge_snapshot", ForgeSnapshotArgs),
             ("waylode_sessions", SessionsArgs),
             ("waylode_status", RepoArgs),
@@ -17730,7 +17749,7 @@ mod tests {
             }
             use devmap_parity as dm;
             rows![
-                ("waylode_insights", RepoArgs),
+                ("waylode_insights", InsightsArgs),
                 ("waylode_forge_snapshot", ForgeSnapshotArgs),
                 ("waylode_sessions", SessionsArgs),
                 ("waylode_status", RepoArgs),
@@ -21735,6 +21754,109 @@ done
         assert_eq!(kept["outcomes"][0]["worktree_removed"], false, "{kept}");
         assert_eq!(kept["outcomes"][0]["branch_deleted"], false, "{kept}");
         assert!(wt_keep.exists());
+    }
+
+    #[test]
+    fn waylode_insights_coverage_is_opt_in_and_degrades_gracefully_without_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q", &repo])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"insights_cov\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["-C", &repo, "add", "."])
+            .status()
+            .unwrap()
+            .success());
+        std::fs::create_dir_all(dir.path().join("coverage")).unwrap();
+        std::fs::write(
+            dir.path().join("coverage/lcov.info"),
+            "SF:src/lib.rs\nDA:1,1\nend_of_record\n",
+        )
+        .unwrap();
+
+        // Default call (include_coverage absent) omits coverage completely.
+        let default_res =
+            handle_tool_call("waylode_insights", &json!({ "repo_path": repo })).expect("default");
+        assert!(default_res.get("coverage").is_none(), "{default_res}");
+        assert!(
+            default_res["stages_ms"].get("coverage").is_none(),
+            "{default_res}"
+        );
+
+        // Explicit include_coverage: false also omits coverage.
+        let false_res = handle_tool_call(
+            "waylode_insights",
+            &json!({ "repo_path": repo, "include_coverage": false }),
+        )
+        .expect("include_coverage=false");
+        assert!(false_res.get("coverage").is_none(), "{false_res}");
+
+        // Inert-only (untrusted) repo with include_coverage: true keeps other
+        // facets healthy and reports coverage.ok=false with REPOSITORY_TRUST_REQUIRED.
+        let inert_res = handle_tool_call(
+            "waylode_insights",
+            &json!({ "repo_path": repo, "include_coverage": true }),
+        )
+        .expect("inert repo with include_coverage=true should not fail whole call");
+        assert_eq!(inert_res["worktrees"]["ok"], true, "{inert_res}");
+        assert_eq!(inert_res["coverage"]["ok"], false, "{inert_res}");
+        assert_eq!(
+            inert_res["coverage"]["error"], "REPOSITORY_TRUST_REQUIRED",
+            "{inert_res}"
+        );
+
+        // Once explicitly trusted, include_coverage: true populates the summary.
+        crate::test_support::trust_repo(dir.path());
+        let trusted_res = handle_tool_call(
+            "waylode_insights",
+            &json!({ "repo_path": repo, "include_coverage": true }),
+        )
+        .expect("trusted repo with include_coverage=true");
+        assert_eq!(trusted_res["coverage"]["ok"], true, "{trusted_res}");
+        assert_eq!(
+            trusted_res["coverage"]["overall"]["lines_found"], 1,
+            "{trusted_res}"
+        );
+        assert_eq!(
+            trusted_res["coverage"]["overall"]["lines_hit"], 1,
+            "{trusted_res}"
+        );
+        assert!(
+            !trusted_res["coverage"]["languages"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{trusted_res}"
+        );
+        assert!(
+            !trusted_res["coverage"]["artifacts"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{trusted_res}"
+        );
+        assert!(
+            !trusted_res["coverage"]["families"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{trusted_res}"
+        );
+        assert_eq!(
+            trusted_res["coverage"]["files"].as_array().unwrap().len(),
+            1,
+            "{trusted_res}"
+        );
     }
 }
 
