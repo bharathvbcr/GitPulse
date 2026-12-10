@@ -265,7 +265,7 @@
       destructive: true,
     });
     if (!ok) return;
-    await repoStore.push(undefined, undefined, true, target);
+    void repoStore.push(undefined, undefined, true, target);
   }
 
   /** The floating panel rises out of the rail's edge: transform and opacity only. */
@@ -750,7 +750,7 @@
             <ArrowDownToLine size={13} class="shrink-0" />
             <span class="@max-[279px]/actions:hidden">Pull</span>
           </button>
-          <div class="flex min-w-0 flex-[1.2] items-stretch">
+          <span role="group" aria-label="Push actions" class="flex min-w-0 flex-[1.2] items-stretch">
             <button
               type="button"
               class="gp-btn min-w-0 flex-1 justify-center gap-1 pl-1.5! pr-1! rounded-r-none border-r-0 hover:text-accent disabled:cursor-not-allowed" data-size="sm"
@@ -777,7 +777,7 @@
             >
               <ChevronDown size={11} class="shrink-0" />
             </button>
-          </div>
+          </span>
           <button
             type="button"
             class="gp-btn min-w-0 flex-1 justify-center gap-1 px-1.5! hover:text-accent disabled:cursor-not-allowed" data-size="sm"
