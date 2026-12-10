@@ -1478,6 +1478,7 @@ pub fn run() {
             campaigns::commands::cmd_campaign_export_replay,
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
+            mcp::inspector::cmd_mcp_inspector_stats,
             workspace::importers::cmd_workspace_import_preview,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,

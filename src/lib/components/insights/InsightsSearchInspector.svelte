@@ -1,12 +1,24 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Activity, FileCode, RefreshCw, Search } from "@lucide/svelte";
+  import {
+    Activity,
+    ChevronDown,
+    ChevronRight,
+    FileCode,
+    Pause,
+    Play,
+    RefreshCw,
+    Search,
+  } from "@lucide/svelte";
   import {
     formatPayloadBytes,
     getMcpInspectorRecent,
+    getMcpInspectorStats,
     parseHighlightedSnippet,
     searchTranscriptFts,
+    type McpCallRecord,
     type McpInspectorSnapshot,
+    type McpInspectorStats,
     type TranscriptFtsHit,
   } from "../../insights/searchInspector";
   import { currentRepoPath } from "../../stores/repoStore";
@@ -29,10 +41,32 @@
   let mcpLoading = $state(false);
   let mcpError = $state<string | null>(null);
   let snapshot = $state<McpInspectorSnapshot | null>(null);
+  let stats = $state<McpInspectorStats | null>(null);
+  let livePolling = $state(true);
+  let showToolMetrics = $state(false);
+  let expandedSeq = $state<number | null>(null);
+
+  const toolEntries = $derived(
+    stats
+      ? Object.entries(stats.by_tool).sort((a, b) => b[1].calls - a[1].calls || a[0].localeCompare(b[0]))
+      : [],
+  );
 
   $effect(() => {
     void initialTab;
     tabOverride = null;
+  });
+
+  // Poll snapshot + aggregate stats every 2s while on the MCP tab in Live mode.
+  // Automatically clears the interval when paused, switched to FTS, or unmounted.
+  $effect(() => {
+    if (tab !== "mcp" || !livePolling) return;
+    const timer = setInterval(() => {
+      if (!mcpLoading) {
+        void refreshInspector({ silent: true });
+      }
+    }, 2000);
+    return () => clearInterval(timer);
   });
 
   onMount(() => {
@@ -55,16 +89,34 @@
     }
   }
 
-  async function refreshInspector() {
-    mcpLoading = true;
+  async function refreshInspector(options: { silent?: boolean } = {}) {
+    if (!options.silent) {
+      mcpLoading = true;
+    }
     mcpError = null;
     try {
-      snapshot = await getMcpInspectorRecent(toolFilter || null, 100);
+      const [nextSnapshot, nextStats] = await Promise.all([
+        getMcpInspectorRecent(toolFilter || null, 100),
+        getMcpInspectorStats(),
+      ]);
+      snapshot = nextSnapshot;
+      stats = nextStats;
     } catch (err) {
       mcpError = formatError(err);
     } finally {
-      mcpLoading = false;
+      if (!options.silent) {
+        mcpLoading = false;
+      }
     }
+  }
+
+  function hasExpandableError(entry: McpCallRecord): boolean {
+    return !entry.ok && Boolean(entry.error);
+  }
+
+  function toggleErrorRow(entry: McpCallRecord) {
+    if (!hasExpandableError(entry)) return;
+    expandedSeq = expandedSeq === entry.seq ? null : entry.seq;
   }
 </script>
 
@@ -169,6 +221,26 @@
           type="button"
           class="gp-btn"
           data-size="sm"
+          data-variant={livePolling ? "primary" : undefined}
+          aria-pressed={livePolling}
+          onclick={() => {
+            livePolling = !livePolling;
+            if (livePolling) void refreshInspector();
+          }}
+          data-testid="mcp-inspector-live-toggle"
+        >
+          {#if livePolling}
+            <Pause size={11} />
+            <span>Live</span>
+          {:else}
+            <Play size={11} />
+            <span>Paused</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
           disabled={mcpLoading}
           onclick={() => void refreshInspector()}
           data-testid="mcp-inspector-refresh"
@@ -178,13 +250,67 @@
         </button>
       </div>
       {#if snapshot}
-        <div class="flex items-center gap-2 text-micro" data-testid="mcp-inspector-summary">
+        <div class="flex items-center gap-2 text-micro flex-wrap" data-testid="mcp-inspector-summary">
           <span class="gp-chip" data-tone="neutral">{snapshot.total_recorded} recorded</span>
           <span class="gp-chip" data-tone={snapshot.error_count > 0 ? "danger" : "ok"}>{snapshot.error_count} errors</span>
           <span class="gp-chip" data-tone={snapshot.truncated_count > 0 ? "warn" : "neutral"}>{snapshot.truncated_count} truncated</span>
+          {#if stats}
+            <span class="gp-chip" data-tone="neutral" data-testid="mcp-inspector-avg-latency">avg {stats.avg_latency_ms}ms</span>
+            <span class="gp-chip" data-tone="neutral" data-testid="mcp-inspector-p95-latency">p95 {stats.p95_latency_ms}ms</span>
+          {/if}
         </div>
       {/if}
     </div>
+
+    {#if stats && toolEntries.length > 0}
+      <div class="flex flex-col gap-2">
+        <div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            aria-expanded={showToolMetrics}
+            onclick={() => (showToolMetrics = !showToolMetrics)}
+            data-testid="mcp-inspector-tools-toggle"
+          >
+            {#if showToolMetrics}
+              <ChevronDown size={11} />
+            {:else}
+              <ChevronRight size={11} />
+            {/if}
+            <span>Per-tool metrics ({toolEntries.length})</span>
+          </button>
+        </div>
+        {#if showToolMetrics}
+          <div class="gp-card p-2.5 bg-background/40 overflow-x-auto" data-testid="mcp-inspector-by-tool">
+            <table class="w-full text-meta border-collapse">
+              <thead>
+                <tr class="text-left text-micro text-textMuted">
+                  <th class="py-1 pr-3">Tool</th>
+                  <th class="py-1 pr-3">Calls</th>
+                  <th class="py-1 pr-3">Errors</th>
+                  <th class="py-1 pr-3">Avg</th>
+                  <th class="py-1 pr-3">Max</th>
+                  <th class="py-1">Payload</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each toolEntries as [toolName, toolStats] (toolName)}
+                  <tr>
+                    <td class="py-1 pr-3 font-mono text-xs text-textPrimary">{toolName}</td>
+                    <td class="py-1 pr-3 font-mono text-micro">{toolStats.calls}</td>
+                    <td class="py-1 pr-3 font-mono text-micro">{toolStats.errors}</td>
+                    <td class="py-1 pr-3 font-mono text-micro">{toolStats.avg_latency_ms}ms</td>
+                    <td class="py-1 pr-3 font-mono text-micro">{toolStats.max_latency_ms}ms</td>
+                    <td class="py-1 font-mono text-micro">{formatPayloadBytes(toolStats.total_payload_bytes)}</td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+        {/if}
+      </div>
+    {/if}
 
     {#if mcpError}
       <div class="gp-notice text-meta" data-tone="danger" role="alert">{mcpError}</div>
@@ -205,14 +331,40 @@
           </thead>
           <tbody>
             {#each snapshot.entries as entry (entry.seq)}
-              <tr class="hover:bg-surfaceHover/40" data-testid="mcp-inspector-row">
+              {@const expandable = hasExpandableError(entry)}
+              {@const isExpanded = expandable && expandedSeq === entry.seq}
+              <tr
+                class="hover:bg-surfaceHover/40 {expandable ? 'cursor-pointer' : ''}"
+                data-testid="mcp-inspector-row"
+                onclick={() => toggleErrorRow(entry)}
+              >
                 <td class="py-1.5 pr-3 font-mono text-micro text-textMuted">#{entry.seq}</td>
                 <td class="py-1.5 pr-3 font-mono text-xs text-textPrimary">{entry.tool_name}</td>
                 <td class="py-1.5 pr-3 font-mono text-micro">{entry.latency_ms}ms</td>
                 <td class="py-1.5 pr-3 font-mono text-micro">{formatPayloadBytes(entry.payload_bytes)}</td>
                 <td class="py-1.5 pr-3">
-                  <div class="flex flex-wrap gap-1">
-                    <span class="gp-chip" data-tone={entry.ok ? "ok" : "danger"}>{entry.ok ? "ok" : "error"}</span>
+                  <div class="flex flex-wrap gap-1 items-center">
+                    {#if expandable}
+                      <button
+                        type="button"
+                        class="gp-chip inline-flex items-center gap-1"
+                        data-tone="danger"
+                        aria-expanded={isExpanded}
+                        onclick={(event) => {
+                          event.stopPropagation();
+                          toggleErrorRow(entry);
+                        }}
+                      >
+                        {#if isExpanded}
+                          <ChevronDown size={10} />
+                        {:else}
+                          <ChevronRight size={10} />
+                        {/if}
+                        <span>error</span>
+                      </button>
+                    {:else}
+                      <span class="gp-chip" data-tone={entry.ok ? "ok" : "danger"}>{entry.ok ? "ok" : "error"}</span>
+                    {/if}
                     {#if entry.deadline_expired}
                       <span class="gp-chip" data-tone="warn" data-testid="badge-deadline-expired">Deadline expired</span>
                     {/if}
@@ -226,6 +378,13 @@
                 </td>
                 <td class="py-1.5 font-mono text-micro text-textMuted truncate max-w-44">{entry.repo_path ?? "—"}</td>
               </tr>
+              {#if isExpanded && entry.error}
+                <tr class="bg-background/40" data-testid="mcp-inspector-error-detail">
+                  <td colspan="6" class="py-2 px-3">
+                    <pre class="font-mono text-micro text-textPrimary whitespace-pre-wrap break-words m-0">{entry.error}</pre>
+                  </td>
+                </tr>
+              {/if}
             {/each}
           </tbody>
         </table>
