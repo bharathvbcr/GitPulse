@@ -1335,7 +1335,20 @@ pub const COVERAGE_LOSS_REASON: &str =
 /// constants read from other files, calls through a Protocol), causes the
 /// L-Python and interface-dispatch cards own. Each comes back when the record
 /// says so.
-pub const CONFIDENT_TIER_ELIGIBLE: &[&str] = &["go", "rust", "tsx", "typescript"];
+pub const CONFIDENT_TIER_ELIGIBLE: &[&str] = &[
+    "c",
+    "cpp",
+    "csharp",
+    "go",
+    "java",
+    "javascript",
+    "php",
+    "ruby",
+    "rust",
+    "scala",
+    "tsx",
+    "typescript",
+];
 
 /// Whether `language` may publish dead rows in the confident tier.
 pub fn confident_tier_eligible(language: &str) -> bool {

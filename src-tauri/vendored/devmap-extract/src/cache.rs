@@ -1261,12 +1261,12 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "svelte",
                 tree_sitter_svelte_ng::LANGUAGE.into(),
             ),
-            "vue" => (
-                "vendored/tree-sitter-vue",
-                "ce8011a",
-                "vue",
-                crate::treesitter::vendored::vue(),
-            ),
+            "vue" => {
+                let Some(grammar) = crate::treesitter::vendored::vue() else {
+                    return "unavailable:vue".to_string();
+                };
+                ("vendored/tree-sitter-vue", "ce8011a", "vue", grammar)
+            }
             "astro" => (
                 "tree-sitter-astro-next",
                 env!("DEVMAP_GRAMMAR_ASTRO_VERSION"),
@@ -1276,12 +1276,12 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
             // Deliberately unlinked (UNSAFE_GRAMMARS / MSVC VLAs). Fingerprint
             // must not call into a grammar that is not in the binary.
             "cobol" => return "unavailable:cobol".to_string(),
-            "liquid" => (
-                "vendored/tree-sitter-liquid",
-                "depth1",
-                "liquid",
-                crate::treesitter::vendored::liquid(),
-            ),
+            "liquid" => {
+                let Some(grammar) = crate::treesitter::vendored::liquid() else {
+                    return "unavailable:liquid".to_string();
+                };
+                ("vendored/tree-sitter-liquid", "depth1", "liquid", grammar)
+            }
             _ => return format!("unavailable:{language}"),
         };
     format!(

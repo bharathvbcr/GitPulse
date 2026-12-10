@@ -1049,6 +1049,9 @@ pub enum LspQuery {
     /// Where an item is declared, as opposed to defined: for a trait
     /// implementation's method, the trait's own method.
     Declaration,
+    /// In-repository references to a symbol (`textDocument/references`,
+    /// excluding the declaration itself), used by the oracle liveness pass.
+    References,
 }
 
 impl LspQuery {
@@ -1057,6 +1060,7 @@ impl LspQuery {
             LspQuery::Definition => "textDocument/definition",
             LspQuery::Implementation => "textDocument/implementation",
             LspQuery::Declaration => "textDocument/declaration",
+            LspQuery::References => "textDocument/references",
         }
     }
 }
@@ -1393,13 +1397,14 @@ impl<'cancel> LspClient<'cancel> {
             )?;
             self.open_files.insert(relative.to_string());
         }
-        let result = self.request(
-            query.method(),
-            json!({
-                "textDocument": { "uri": uri },
-                "position": { "line": line, "character": character }
-            }),
-        )?;
+        let mut params = json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": line, "character": character }
+        });
+        if query == LspQuery::References {
+            params["context"] = json!({ "includeDeclaration": false });
+        }
+        let result = self.request(query.method(), params)?;
         Ok(parse_locations(&result, &self.repo_root))
     }
 
@@ -1548,6 +1553,42 @@ fn language_id_for(path: &str) -> &'static str {
         "javascriptreact"
     } else if lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts") {
         "typescript"
+    } else if lower.ends_with(".java") {
+        "java"
+    } else if lower.ends_with(".cs") {
+        "csharp"
+    } else if lower.ends_with(".php") || lower.ends_with(".phtml") {
+        "php"
+    } else if lower.ends_with(".rb") || lower.ends_with(".rake") {
+        "ruby"
+    } else if lower.ends_with(".c") || lower.ends_with(".h") {
+        "c"
+    } else if lower.ends_with(".cc")
+        || lower.ends_with(".cpp")
+        || lower.ends_with(".cxx")
+        || lower.ends_with(".hh")
+        || lower.ends_with(".hpp")
+        || lower.ends_with(".hxx")
+    {
+        "cpp"
+    } else if lower.ends_with(".swift") {
+        "swift"
+    } else if lower.ends_with(".kt") || lower.ends_with(".kts") {
+        "kotlin"
+    } else if lower.ends_with(".scala") || lower.ends_with(".sc") {
+        "scala"
+    } else if lower.ends_with(".dart") {
+        "dart"
+    } else if lower.ends_with(".lua") {
+        "lua"
+    } else if lower.ends_with(".nix") {
+        "nix"
+    } else if lower.ends_with(".svelte") {
+        "svelte"
+    } else if lower.ends_with(".erl") || lower.ends_with(".hrl") {
+        "erlang"
+    } else if lower.ends_with(".sol") {
+        "solidity"
     } else {
         "javascript"
     }

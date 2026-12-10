@@ -32,7 +32,22 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 /// Records the resolved version of every grammar, for the extraction cache key.
 fn stamp_grammar_versions(manifest_dir: &Path) -> Result<(), Box<dyn Error>> {
-    let lock_path = manifest_dir.join("..").join("Cargo.lock");
+    let candidates = [
+        env::var_os("DEVMAP_CARGO_LOCK").map(PathBuf::from),
+        Some(manifest_dir.join("..").join("Cargo.lock")),
+        Some(
+            manifest_dir
+                .join("..")
+                .join("devmap-accuracy-smoke")
+                .join("Cargo.lock"),
+        ),
+        Some(manifest_dir.join("Cargo.lock")),
+    ];
+    let lock_path = candidates
+        .into_iter()
+        .flatten()
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| manifest_dir.join("..").join("Cargo.lock"));
     println!("cargo:rerun-if-changed={}", lock_path.display());
 
     let lock = fs::read_to_string(&lock_path)?;
@@ -93,10 +108,12 @@ fn stamp_grammar_versions(manifest_dir: &Path) -> Result<(), Box<dyn Error>> {
 /// Compiling the C directly and declaring the entry point ourselves sidesteps
 /// it and keeps the grammar on the same runtime as every other one.
 fn build_vendored_grammars(manifest_dir: &Path) -> Result<(), Box<dyn Error>> {
+    println!("cargo::rustc-check-cfg=cfg(devmap_vendored_grammars)");
     let vendor = manifest_dir.join("../vendor/grammars");
     if !vendor.is_dir() {
         return Ok(());
     }
+    println!("cargo:rustc-cfg=devmap_vendored_grammars");
     // Watch the *root*, not just the grammar directories found on this run:
     // registering only the latter means adding a new grammar never re-triggers
     // the build script, so its C is silently never compiled and the link fails
