@@ -11,7 +11,7 @@
    * neither carries it to another thread nor loses it.
    */
   import { tick } from "svelte";
-  import { ArrowUp, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
+  import { ArrowUp, ChevronDown, ChevronUp, CornerDownLeft, Paperclip, Square, X, ShieldAlert } from "@lucide/svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
@@ -62,6 +62,9 @@
     onSend,
     onStop,
     onUnqueue,
+    onUpdateQueued,
+    onMoveQueued,
+    onSteerQueued,
     onReviewApproval,
     onSlashAction,
     onPickAgentModel,
@@ -95,6 +98,9 @@
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
     onUnqueue: (index: number) => void;
+    onUpdateQueued?: (index: number, text: string) => void;
+    onMoveQueued?: (fromIndex: number, toIndex: number) => void;
+    onSteerQueued?: (index: number) => Promise<void> | void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
     onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
@@ -116,6 +122,86 @@
   let fileInputEl: HTMLInputElement | undefined = $state();
   let dragDepth = 0;
   let localDragOver = $state(false);
+  let editingQueueIndex = $state<number | null>(null);
+  let editingQueueText = $state("");
+  let queueEditEl: HTMLTextAreaElement | undefined = $state();
+  let steeringIndex = $state<number | null>(null);
+
+  $effect(() => {
+    if (editingQueueIndex !== null && editingQueueIndex >= queue.length) {
+      editingQueueIndex = null;
+      editingQueueText = "";
+    }
+  });
+
+  async function startQueueEdit(index: number) {
+    editingQueueIndex = index;
+    editingQueueText = queue[index] ?? "";
+    await tick();
+    queueEditEl?.focus();
+    queueEditEl?.setSelectionRange(editingQueueText.length, editingQueueText.length);
+  }
+
+  function cancelQueueEdit() {
+    editingQueueIndex = null;
+    editingQueueText = "";
+  }
+
+  function commitQueueEdit(index: number) {
+    if (editingQueueIndex !== index) return;
+    onUpdateQueued?.(index, editingQueueText);
+    editingQueueIndex = null;
+    editingQueueText = "";
+  }
+
+  function handleMoveQueued(fromIndex: number, toIndex: number) {
+    if (!onMoveQueued) return;
+    if (editingQueueIndex !== null) {
+      onUpdateQueued?.(editingQueueIndex, editingQueueText);
+      if (editingQueueIndex === fromIndex) editingQueueIndex = toIndex;
+      else if (editingQueueIndex === toIndex) editingQueueIndex = fromIndex;
+    }
+    onMoveQueued(fromIndex, toIndex);
+  }
+
+  function handleUnqueue(index: number) {
+    if (editingQueueIndex === index) cancelQueueEdit();
+    else if (editingQueueIndex !== null && editingQueueIndex > index) editingQueueIndex -= 1;
+    onUnqueue(index);
+  }
+
+  async function handleSteerQueued(index: number) {
+    if (!onSteerQueued || steeringIndex !== null) return;
+    if (editingQueueIndex === index) {
+      onUpdateQueued?.(index, editingQueueText);
+      editingQueueIndex = null;
+      editingQueueText = "";
+    }
+    steeringIndex = index;
+    error = null;
+    try {
+      await onSteerQueued(index);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      steeringIndex = null;
+    }
+  }
+
+  function onQueueEditKeydown(event: KeyboardEvent, index: number) {
+    if (event.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      cancelQueueEdit();
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      commitQueueEdit(index);
+    }
+  }
 
   let repoFiles = $state<readonly string[]>([]);
   let filesLoading = $state(false);
@@ -529,25 +615,129 @@
         <ul class="mavi-queue-list" aria-label="Queued messages">
           {#each queue as item, i (i)}
             {@const qAtts = queuedAttachments[i] ?? []}
-            <li class="mavi-queue-item flex items-center gap-2 text-meta">
-              <span class="gp-chip shrink-0" data-kind="count" data-tone="neutral">#{i + 1}</span>
-              <span class="truncate flex-1 text-textPrimary">
-                {item || (qAtts.length ? `${qAtts.length} ${qAtts.length === 1 ? "attachment" : "attachments"}` : "")}
-              </span>
-              {#if qAtts.length > 0}
-                <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
-                  <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
-                </span>
+            {@const isEditing = editingQueueIndex === i}
+            <li class="mavi-queue-item text-meta" class:mavi-queue-item-editing={isEditing} data-testid="mavi-queue-item">
+              {#if isEditing}
+                <div class="flex flex-col gap-1.5">
+                  <div class="flex items-center gap-2">
+                    <span class="gp-chip shrink-0" data-kind="count" data-tone="neutral">#{i + 1}</span>
+                    <span class="text-micro text-textMuted">Editing queued prompt</span>
+                    {#if qAtts.length > 0}
+                      <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
+                        <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
+                      </span>
+                    {/if}
+                  </div>
+                  <textarea
+                    bind:this={queueEditEl}
+                    bind:value={editingQueueText}
+                    rows="3"
+                    class="gp-field-multi w-full text-xs"
+                    aria-label="Edit queued message #{i + 1}"
+                    data-testid="mavi-queue-editor"
+                    onkeydown={(e) => onQueueEditKeydown(e, i)}
+                  ></textarea>
+                  <div class="flex items-center gap-1.5">
+                    <span class="text-micro text-textMuted">Enter to save · Shift+Enter newline · Esc cancel</span>
+                    <span class="ml-auto"></span>
+                    <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={cancelQueueEdit}>
+                      Cancel
+                    </button>
+                    <button type="button" class="gp-btn" data-variant="secondary" data-size="sm" onclick={() => commitQueueEdit(i)}>
+                      Save
+                    </button>
+                    {#if onSteerQueued}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-variant="primary"
+                        data-size="sm"
+                        disabled={steeringIndex !== null}
+                        onclick={() => void handleSteerQueued(i)}
+                      >
+                        <CornerDownLeft size={11} aria-hidden="true" /> Steer now
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+              {:else}
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="gp-chip shrink-0" data-kind="count" data-tone="neutral">#{i + 1}</span>
+                  {#if onUpdateQueued}
+                    <button
+                      type="button"
+                      class="mavi-queue-expand truncate flex-1 text-left text-textPrimary"
+                      aria-expanded="false"
+                      aria-label="Edit queued message #{i + 1}"
+                      title="Click to expand and edit"
+                      data-testid="mavi-queue-expand"
+                      onclick={() => void startQueueEdit(i)}
+                    >
+                      {item || (qAtts.length ? `${qAtts.length} ${qAtts.length === 1 ? "attachment" : "attachments"}` : "")}
+                    </button>
+                  {:else}
+                    <span class="truncate flex-1 text-textPrimary">
+                      {item || (qAtts.length ? `${qAtts.length} ${qAtts.length === 1 ? "attachment" : "attachments"}` : "")}
+                    </span>
+                  {/if}
+                  {#if qAtts.length > 0}
+                    <span class="gp-chip shrink-0" data-kind="count" data-tone="accent" title={`${qAtts.length} attached`}>
+                      <Paperclip size={10} aria-hidden="true" /> {qAtts.length}
+                    </span>
+                  {/if}
+                  {#if onMoveQueued && queue.length > 1}
+                    <button
+                      type="button"
+                      class="gp-icon-btn shrink-0"
+                      data-size="sm"
+                      disabled={i === 0}
+                      aria-label="Move queued message #{i + 1} up"
+                      title="Move up"
+                      data-testid="mavi-queue-move-up"
+                      onclick={() => handleMoveQueued(i, i - 1)}
+                    >
+                      <ChevronUp size={11} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-icon-btn shrink-0"
+                      data-size="sm"
+                      disabled={i === queue.length - 1}
+                      aria-label="Move queued message #{i + 1} down"
+                      title="Move down"
+                      data-testid="mavi-queue-move-down"
+                      onclick={() => handleMoveQueued(i, i + 1)}
+                    >
+                      <ChevronDown size={11} aria-hidden="true" />
+                    </button>
+                  {/if}
+                  {#if onSteerQueued}
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0"
+                      data-variant="ghost"
+                      data-size="sm"
+                      disabled={steeringIndex !== null}
+                      aria-label="Steer now with queued message #{i + 1}"
+                      title="Interrupt the current turn and send this prompt next"
+                      data-testid="mavi-queue-steer"
+                      onclick={() => void handleSteerQueued(i)}
+                    >
+                      <CornerDownLeft size={10} aria-hidden="true" /> Steer now
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="gp-icon-btn shrink-0"
+                    data-size="sm"
+                    aria-label="Remove queued message #{i + 1}"
+                    title="Remove from queue"
+                    onclick={() => handleUnqueue(i)}
+                  >
+                    <X size={11} aria-hidden="true" />
+                  </button>
+                </div>
               {/if}
-              <button
-                class="gp-icon-btn shrink-0"
-                data-size="sm"
-                aria-label="Remove queued message #{i + 1}"
-                title="Remove from queue"
-                onclick={() => onUnqueue(i)}
-              >
-                <X size={11} aria-hidden="true" />
-              </button>
             </li>
           {/each}
         </ul>
@@ -778,6 +968,21 @@
   .mavi-queue-item {
     padding: 2px 4px;
     border-radius: var(--gp-r-sm);
+  }
+  .mavi-queue-item-editing {
+    padding: 6px;
+    background: rgb(var(--c-surface) / 0.85);
+    border: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-queue-expand {
+    background: transparent;
+    border: 0;
+    padding: 2px 4px;
+    border-radius: var(--gp-r-xs);
+    cursor: pointer;
+  }
+  .mavi-queue-expand:hover {
+    background: rgb(var(--c-surface-hover) / 0.65);
   }
   .mavi-dock {
     margin: 0 0 8px;

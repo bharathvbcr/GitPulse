@@ -35,6 +35,7 @@
     Sparkles,
     Square,
     SquareTerminal,
+    TriangleAlert,
     X,
   } from "@lucide/svelte";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
@@ -56,6 +57,7 @@
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { contextMeter, rateLimitNotice } from "../../mavi/telemetry";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
@@ -604,6 +606,8 @@
         </button>
       {/if}
       {#if record && !showNew}
+        {@const meter = contextMeter(thread)}
+        {@const limit = rateLimitNotice(thread?.rateLimit)}
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
@@ -615,10 +619,41 @@
             {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
-            {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
+            {#if record.target.kind === "ssh"}<Server size={10} class="shrink-0" aria-hidden="true" />{:else}<Laptop size={10} class="shrink-0" aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
-            {#if thread?.model}<span>· {thread.model}</span>{/if}
-            {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
+            {#if thread?.model}<span class="shrink-0">· {thread.model}</span>{/if}
+            {#if summary && summary.cost_usd > 0}<span class="shrink-0">· ${summary.cost_usd.toFixed(2)}</span>{/if}
+            {#if meter}
+              <span
+                class="mavi-ctx-meter shrink-0 inline-flex items-center gap-1 font-mono"
+                class:text-warn={meter.tone === "warn"}
+                class:text-danger={meter.tone === "danger"}
+                data-testid="mavi-context-meter"
+                data-tone={meter.tone}
+                title={meter.title}
+              >
+                <span aria-hidden="true">·</span>
+                <span class="mavi-ctx-bar" aria-hidden="true">
+                  <span class="mavi-ctx-fill" data-tone={meter.tone} style:width={`${meter.percent}%`}></span>
+                </span>
+                <span>{meter.percent}%</span>
+              </span>
+            {/if}
+            {#if limit}
+              <span
+                class="mavi-rate-limit shrink-0 inline-flex items-center gap-1 font-medium"
+                class:text-warn={limit.tone === "warn"}
+                class:text-danger={limit.tone === "danger"}
+                data-testid="mavi-rate-limit-warning"
+                data-tone={limit.tone}
+                title={limit.title}
+                role="status"
+              >
+                <span aria-hidden="true">·</span>
+                <TriangleAlert size={10} aria-hidden="true" />
+                <span>{limit.label}</span>
+              </span>
+            {/if}
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
@@ -805,6 +840,9 @@
             onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
             onStop={() => maviStore.interrupt(record.key)}
             onUnqueue={(i) => maviStore.unqueue(record.key, i)}
+            onUpdateQueued={(i, text) => maviStore.updateQueued(record.key, i, text)}
+            onMoveQueued={(from, to) => maviStore.moveQueued(record.key, from, to)}
+            onSteerQueued={(i) => maviStore.steerQueued(record.key, i)}
             onReviewApproval={reviewApproval}
           />
         {/key}
@@ -919,6 +957,27 @@
     height: 44px;
     min-height: 44px;
     border-bottom: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-ctx-bar {
+    display: inline-block;
+    width: 28px;
+    height: 4px;
+    border-radius: var(--gp-r-full);
+    background: rgb(var(--c-text-faint) / 0.25);
+    overflow: hidden;
+    vertical-align: middle;
+  }
+  .mavi-ctx-fill {
+    display: block;
+    height: 100%;
+    border-radius: var(--gp-r-full);
+    background: rgb(var(--c-accent));
+  }
+  .mavi-ctx-fill[data-tone="warn"] {
+    background: rgb(var(--c-warn));
+  }
+  .mavi-ctx-fill[data-tone="danger"] {
+    background: rgb(var(--c-danger));
   }
   .mavi-new-wrap {
     padding: 36px 28px 48px;

@@ -12,7 +12,15 @@
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import {
+    STATUS_LABEL,
+    STATUS_PRIORITY,
+    disambiguateTargetLabels,
+    statusTone,
+    targetGroupKey,
+    type ThreadRecord,
+    type ThreadStatus,
+  } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -26,25 +34,53 @@
   let now = $state(Date.now());
   $effect(() => createAdaptiveTimer(() => (now = Date.now()), 30_000));
 
+  type StatusFilter = "all" | "needs_you" | "working" | "failed";
+  const STATUS_FILTERS: readonly { id: StatusFilter; label: string }[] = [
+    { id: "all", label: "All" },
+    { id: "needs_you", label: "Needs you" },
+    { id: "working", label: "Working" },
+    { id: "failed", label: "Failed" },
+  ];
+
   let query = $state("");
+  let statusFilter = $state<StatusFilter>("all");
+
+  let statusByKey = $derived(new Map<string, ThreadStatus>(maviStore.records.map((r) => [r.key, maviStore.status(r)])));
+
+  let filterCounts = $derived.by(() => {
+    let needs_you = 0;
+    let working = 0;
+    let failed = 0;
+    for (const status of statusByKey.values()) {
+      if (status === "needs_you") needs_you += 1;
+      else if (status === "working") working += 1;
+      else if (status === "failed") failed += 1;
+    }
+    return { all: maviStore.records.length, needs_you, working, failed };
+  });
+
+  let disambiguatedLabels = $derived(disambiguateTargetLabels(maviStore.records.map((r) => r.target)));
 
   let groups = $derived.by(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
+    const byTarget = new Map<string, { key: string; label: string; fullPath: string; ssh: boolean; records: ThreadRecord[] }>();
     for (const record of maviStore.records) {
-      const label = targetLabel(record.target);
+      const status = statusByKey.get(record.key) ?? maviStore.status(record);
+      if (statusFilter !== "all" && status !== statusFilter) continue;
+      const key = targetGroupKey(record.target);
+      const fullPath = record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root;
+      const label = disambiguatedLabels.get(key) ?? fullPath;
       if (tokens.length > 0) {
-        const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const statusText = STATUS_LABEL[status].toLowerCase();
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${fullPath.toLowerCase()} ${statusText}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
-      const key = `${record.target.kind}:${label}`;
-      const group = byTarget.get(key) ?? { label, ssh: record.target.kind === "ssh", records: [] };
+      const group = byTarget.get(key) ?? { key, label, fullPath, ssh: record.target.kind === "ssh", records: [] };
       group.records.push(record);
       byTarget.set(key, group);
     }
     // Each status once, not once per comparison.
-    const rank = new Map(maviStore.records.map((r) => [r.key, STATUS_PRIORITY.indexOf(maviStore.status(r))]));
+    const rank = new Map(maviStore.records.map((r) => [r.key, STATUS_PRIORITY.indexOf(statusByKey.get(r.key) ?? "idle")]));
     for (const group of byTarget.values()) {
       group.records.sort((a, b) => rank.get(a.key)! - rank.get(b.key)! || b.lastActivityAt - a.lastActivityAt);
     }
@@ -90,10 +126,9 @@
     }
 
     if (event.key === "Enter" && !isInput) {
-      const activeKey =
-        (target?.closest?.("[data-thread-key]") as HTMLElement | null)?.dataset.threadKey ??
-        focusedKey ??
-        maviStore.openKey;
+      const threadBtn = target?.closest?.("[data-thread-key]") as HTMLElement | null;
+      if (!threadBtn && target?.closest?.("button")) return;
+      const activeKey = threadBtn?.dataset.threadKey ?? focusedKey ?? maviStore.openKey;
       if (activeKey && flatKeys.includes(activeKey)) {
         event.preventDefault();
         onOpen(activeKey);
@@ -153,8 +188,8 @@
       <Plus size={12} aria-hidden="true" /> New
     </button>
   </div>
-  {#if maviStore.records.length >= 6}
-    <div class="mavi-rail-search">
+  {#if maviStore.records.length > 0}
+    <div class="mavi-rail-search flex flex-col gap-1.5">
       <div class="relative flex items-center">
         <Search size={12} class="mavi-search-icon text-faint pointer-events-none" aria-hidden="true" />
         <input
@@ -164,6 +199,7 @@
           data-size="sm"
           placeholder="Filter threads…"
           aria-label="Filter threads"
+          data-testid="mavi-rail-search"
         />
         {#if query.length > 0}
           <span class="mavi-search-clear">
@@ -180,6 +216,26 @@
           </span>
         {/if}
       </div>
+      <div class="mavi-rail-filters flex flex-wrap items-center gap-1" role="group" aria-label="Filter by status" data-testid="mavi-rail-status-filters">
+        {#each STATUS_FILTERS as chip (chip.id)}
+          {@const active = statusFilter === chip.id}
+          {@const count = filterCounts[chip.id]}
+          <button
+            type="button"
+            class="gp-chip cursor-pointer gap-1"
+            data-tone={active ? (chip.id === "needs_you" ? "warn" : chip.id === "failed" ? "danger" : "accent") : "neutral"}
+            data-active={active ? "true" : "false"}
+            aria-pressed={active}
+            data-testid={`mavi-rail-filter-${chip.id}`}
+            onclick={() => (statusFilter = chip.id)}
+          >
+            <span>{chip.label}</span>
+            {#if chip.id !== "all" && count > 0}
+              <span class="opacity-80">{count}</span>
+            {/if}
+          </button>
+        {/each}
+      </div>
     </div>
   {/if}
   <div class="flex-1 min-h-0 overflow-y-auto py-1">
@@ -193,14 +249,30 @@
       </div>
     {:else if groups.length === 0}
       <div class="px-3 py-4 text-meta text-textMuted">
-        <p>No threads match “{query.trim()}”.</p>
-        <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => (query = "")}>Clear filter</button>
+        <p>
+          {#if query.trim()}
+            No threads match “{query.trim()}”.
+          {:else}
+            No {STATUS_FILTERS.find((f) => f.id === statusFilter)?.label.toLowerCase() ?? "matching"} threads.
+          {/if}
+        </p>
+        <button
+          type="button"
+          class="gp-btn mt-1.5"
+          data-variant="ghost"
+          onclick={() => {
+            query = "";
+            statusFilter = "all";
+          }}
+        >
+          Clear filter
+        </button>
       </div>
     {/if}
-    {#each groups as group (group.label + group.ssh)}
-      <div class="mavi-group-label flex items-center gap-1.5 gp-label">
+    {#each groups as group (group.key)}
+      <div class="mavi-group-label flex items-center gap-1.5 gp-label" data-testid="mavi-rail-group">
         {#if group.ssh}<Server size={11} aria-hidden="true" />{:else}<Laptop size={11} aria-hidden="true" />{/if}
-        <span class="truncate" title={group.label}>{group.label}</span>
+        <span class="truncate" title={group.fullPath}>{group.label}</span>
       </div>
       <ul>
         {#each group.records as record (record.key)}
