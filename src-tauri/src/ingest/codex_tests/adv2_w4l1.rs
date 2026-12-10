@@ -104,6 +104,7 @@ fn poison_marker(w: &str, key: &str, text: String) {
             from: progress.offsets.get(key).copied(),
             to: 1,
             fingerprint: Some(text),
+            parser_state: None,
             drafts: vec![],
         }],
     )

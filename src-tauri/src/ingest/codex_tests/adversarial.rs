@@ -14,6 +14,7 @@ fn parser() -> Box<dyn RecordParser> {
         .open(
             std::path::Path::new("/nonexistent/rollout.jsonl"),
             0,
+            None,
             &mut 0,
         )
         .unwrap()
