@@ -392,6 +392,7 @@ import { adoptOutput } from "./tauriMocks";
   };
   const seen = el => el && el.getClientRects().length > 0;
   const byLabel = name => [...document.querySelectorAll(`[aria-label="${name}"]`)].find(seen);
+  const sessionTypeButton = () => [...document.querySelectorAll('button[aria-label$=", new session type"]')].find(seen);
   const byText = (selector, text) => [...document.querySelectorAll(selector)].find(el => seen(el) && el.textContent.trim() === text);
   // The session in front is the one in the selected tab's panel. Opening a
   // session splits it beside the one that was active, so several can be
@@ -416,15 +417,15 @@ import { adoptOutput } from "./tauriMocks";
   const run = async () => {
     const { results, check, stopped } = createChecks();
     try {
-      await wait(() => byLabel("New session type"), "the terminal panel");
+      await wait(() => sessionTypeButton(), "the terminal panel");
 
       // ---- the session type -------------------------------------------------
-      byLabel("New session type").click();
+      sessionTypeButton().click();
       await wait(() => byText("[role=option]", "Browser"), "the session-type menu");
       check("The session-type menu offers Browser on a host that reports browser sessions", () => byText("[role=option]", "Browser"));
       byText("[role=option]", "Browser").click();
       await tick();
-      check("Choosing it makes Browser the next session type", () => byLabel("New session type").textContent.trim() === "Browser");
+      check("Choosing it makes Browser the next session type", () => sessionTypeButton().textContent.trim() === "Browser");
       const spawnsBefore = spawns.length;
       byLabel("New Browser session").click();
       await wait(() => session(), "a browser tab");
@@ -532,7 +533,7 @@ import { adoptOutput } from "./tauriMocks";
       await wait(() => lastVisible() === true, "the page to come back after the corner");
 
       // The real session-type menu, portaled to the body over the dock.
-      byLabel("New session type").click();
+      sessionTypeButton().click();
       await wait(() => lastVisible() === false, "the page to hide under the session-type menu");
       check("The session-type menu opened over the page hides it", () => lastVisible() === false);
       document.querySelector("#terminal-launcher-menu input").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));

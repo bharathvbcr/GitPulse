@@ -141,7 +141,7 @@ const press = async (target, key, init = {}) => { target.dispatchEvent(new Keybo
   check("a glob query keeps only the files it matches, with their folders", () => leaves().length === 2 && leaves().every(name => name.includes(".md")) && items().some(el => nameOf(el).startsWith("docs")));
   check("and the count says how many of the files it kept", () => /2 of 5 files shown/.test(host.innerHTML));
   await typed("");
-  const untracked = () => host.querySelector('[aria-label^="Untracked ("]');
+  const untracked = () => host.querySelector('button[aria-label$=" Untracked"]');
   untracked().click(); await tick(); await wait(200);
   check("the Untracked scope shows only the untracked file, and says it is pressed", () => leaves().length === 1 && leaves()[0].includes("guide.md") && untracked().getAttribute("aria-pressed") === "true");
   untracked().click(); await tick(); await wait(200);
