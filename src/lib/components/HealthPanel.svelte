@@ -1425,8 +1425,8 @@
       >
         Preview prompt
       </button>
-      {#if agentPreviewOpen}
-        <div id="health-agent-prompt-preview" class="w-full space-y-1.5">
+      <div id="health-agent-prompt-preview" class="w-full space-y-1.5" hidden={!agentPreviewOpen}>
+        {#if agentPreviewOpen}
           <p class="text-textMuted">
             {#if agentAction === "deps"}
               {report ? "Attaches the health report shown below." : "No health report is loaded yet; the prompt tells the agent to audit before changing anything."}
@@ -1443,8 +1443,8 @@
             spellcheck={false}
             class="gp-field gp-field-multi h-48 w-full resize-y p-3 font-mono text-meta leading-relaxed"
           ></textarea>
-        </div>
-      {/if}
+        {/if}
+      </div>
       {#if agentLaunching}<p role="status" class="w-full text-textMuted">Opening agent terminal…</p>{/if}
       {#if agentCopied}<p role="status" class="sr-only">Health agent prompt copied</p>{/if}
       {#if agentError}

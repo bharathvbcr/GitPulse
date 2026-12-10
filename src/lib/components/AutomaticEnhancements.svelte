@@ -1,10 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { scale } from "svelte/transition";
   import { X } from "@lucide/svelte";
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import { cardScale, cardScaleOut } from "../ui/transitions";
   import { LAYERS } from "../ui/layers";
   import { automaticQueueCount, automaticUpdates, enhancementConfiguration, explainError, getAutomation, newID, putAutomation, wakeAutomatic, watchAutomatic, WorkbenchError, type AutomationSettings } from "../workbench/client";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
@@ -96,10 +94,10 @@
   </div>
   {#if (!compact || opened) && $automaticUpdates.error}<p role="alert">Tasks remain saved. Automatic suggestions couldn't start: {$automaticUpdates.error}</p>{/if}
   {#if (!compact || opened) && status?.reason}<p role="status">{status.reason}</p>{/if}
-  {#if opened}
-    <div id={settingsID} class="settings" class:gp-card={compact} class:shadow-float={compact}
-      style={compact ? `z-index: ${LAYERS.MENU}` : undefined}
-      in:scale={cardScale()} out:scale={cardScaleOut()}>
+  <div id={settingsID} class="settings" class:gp-card={compact} class:shadow-float={compact}
+    style={compact ? `z-index: ${LAYERS.MENU}` : undefined}
+    hidden={!opened}>
+    {#if opened}
       {#if compact}<div class="settings-heading"><strong>Automatic suggestions</strong><button class="gp-icon-btn" type="button" aria-label="Close automatic settings" data-size="sm" disabled={saving || pending !== null} onclick={() => dismiss(true)}><X size={12} aria-hidden="true" /></button></div>{/if}
       <p>Applies to this Waylode profile across all workspaces and repositories. Saved title and description changes are queued after one second; moving cards does not generate suggestions.</p>
       {#if loading}<div role="status" aria-label="Loading settings"><Skeleton variant="text" count={2} /></div>{/if}
@@ -117,8 +115,8 @@
       {#if error}<p role="alert">{error}</p>{/if}
       {#if note}<p role="status">{note}</p>{/if}
       {#if pending}<p>The settings result is uncertain. Try the same request again to reconcile it.</p><button class="gp-btn" type="button" disabled={saving} onclick={() => save()}>Try again</button>{:else}<button class="gp-btn" type="button" disabled={loading || saving} onclick={() => load()}>Refresh automatic settings</button>{/if}
-    </div>
-  {/if}
+    {/if}
+  </div>
 </section>
 
 <style>

@@ -240,7 +240,7 @@
   }
 </script>
 
-<section id="task-archive-dock" class="archive gp-glass bg-surface" aria-label="Archive" data-testid="task-archive">
+<section class="archive gp-glass bg-surface" aria-label="Archive" data-testid="task-archive">
   <header>
     <strong><Archive size={13} aria-hidden="true" /> Archive</strong>
     <div class="gp-segmented" role="group" aria-label="Show">

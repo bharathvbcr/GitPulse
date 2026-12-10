@@ -42,6 +42,7 @@
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
 
   let {
+    open = true,
     pillEl,
     terminalPill,
     focusSearchOnMount = false,
@@ -56,6 +57,7 @@
     onBuildQueue,
     onLaunchingChange,
   }: {
+    open?: boolean;
     pillEl: HTMLButtonElement | null;
     terminalPill: TerminalPillView;
     focusSearchOnMount?: boolean;
@@ -349,6 +351,7 @@
   }
 
   const menuPopover = $derived({
+    active: open,
     anchor: {
       kind: "element" as const,
       element: pillEl,
@@ -447,6 +450,16 @@
     };
   }
 
+  $effect(() => {
+    if (!open) {
+      polledSessionKeys.clear();
+      leasesPolled = false;
+      searchQuery = "";
+      selectedActionId = null;
+      launchError = null;
+    }
+  });
+
   onDestroy(() => {
     onLaunchingChange(false);
   });
@@ -469,7 +482,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   {@attach trackMenu}
-  {@attach watchActivity(activityKey)}
+  {@attach watchActivity(open ? activityKey : "")}
   id="terminal-pill-menu"
   data-testid="terminal-pill-menu"
   data-terminal-pill-menu
@@ -477,6 +490,7 @@
   aria-label="Dock sessions"
   use:portal={"body"}
   use:popover={menuPopover} out:popoverExit
+  hidden={!open}
   onpointerenter={onPointerEnter}
   onpointerleave={onPointerLeave}
   onfocusin={onFocusIn}
@@ -485,6 +499,7 @@
   class="fixed w-80 max-w-[calc(100vw-16px)] gp-menu gp-pop p-1.5 text-meta font-sans text-textPrimary"
   style="z-index: {LAYERS.MENU}"
 >
+  {#if open}
   {#snippet highlightedText(text: string)}
     {#if isSearching}
       {#each highlightSearchText(text, searchResults.query) as chunk}
@@ -832,5 +847,6 @@
       <span class="flex-1 truncate text-left">New {launcherLabel($interfaceStore.terminalLauncher)} session</span>
       <Plus size={12} class="shrink-0 text-textMuted" />
     </button>
+  {/if}
   {/if}
 </div>

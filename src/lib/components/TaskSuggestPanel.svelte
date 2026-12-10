@@ -39,7 +39,7 @@
   }
 </script>
 
-<section id="task-suggest" class="suggest gp-card" data-testid="task-suggest" aria-label="Suggested next tasks" aria-busy={loading}>
+<section class="suggest gp-card" data-testid="task-suggest" aria-label="Suggested next tasks" aria-busy={loading}>
   <div class="head">
     <h2 class="text-xs font-semibold">Suggested next</h2>
     <select class="gp-select" aria-label="Suggest tasks at or above this priority" value={String(priority)} onchange={choose} disabled={loading}>

@@ -809,6 +809,7 @@
   });
 
   const createMenuPopover = $derived({
+    active: createMenuOpen,
     anchor: {
       kind: "element" as const,
       element: createMenuTrigger,
@@ -1510,19 +1511,20 @@
   />
 {/if}
 
-{#if createMenuOpen}
-  <div
-    bind:this={createMenuEl}
-    id="branch-create-menu"
-    data-branch-create-menu
-    use:portal={"body"}
-    use:popover={createMenuPopover} out:popoverExit
-    class="fixed gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden"
-    style="z-index: {LAYERS.MENU};"
-    role="menu"
-    aria-label="Create"
-    tabindex="-1"
-  >
+<div
+  bind:this={createMenuEl}
+  id="branch-create-menu"
+  data-branch-create-menu
+  use:portal={"body"}
+  use:popover={createMenuPopover} out:popoverExit
+  hidden={!createMenuOpen}
+  class="fixed gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden"
+  style="z-index: {LAYERS.MENU};"
+  role="menu"
+  aria-label="Create"
+  tabindex="-1"
+>
+  {#if createMenuOpen}
     <button
       type="button"
       role="menuitem"
@@ -1545,8 +1547,8 @@
       <Tag size={12} aria-hidden="true" />
       Tag
     </button>
-  </div>
-{/if}
+  {/if}
+</div>
 
 {#if menu}
   <!-- svelte-ignore a11y_no_static_element_interactions a11y_click_events_have_key_events -->

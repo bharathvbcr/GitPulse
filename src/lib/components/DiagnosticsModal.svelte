@@ -788,21 +788,24 @@
               </button>
             </div>
             <pre class="whitespace-pre-wrap wrap-break-word font-mono text-meta leading-relaxed text-textPrimary m-0 select-text">{group.message}</pre>
-            {#if open}
+            {#if group.count > 1}
               <ul
                 id={`diagnostic-occurrences-${groupDomId(group.key)}`}
                 aria-label="Occurrences"
                 class="mt-2 space-y-1 rounded-lg bg-background/60 px-2 py-1.5 list-none"
+                hidden={!open}
               >
-                {#each group.entries as entry (entry.id)}
-                  <li class="text-micro text-textMuted">
-                    <span class="font-mono">{formatDiagnosticRange(diagnosticEntryFirstAt(entry), entry.at)}</span>
-                    {#if entry.count > 1}<span class="font-semibold text-textPrimary"> ×{entry.count}</span>{/if}
-                    {#if entry.message !== group.message}
-                      <pre class="mt-0.5 whitespace-pre-wrap wrap-break-word font-mono text-meta leading-relaxed text-textPrimary m-0 select-text">{entry.message}</pre>
-                    {/if}
-                  </li>
-                {/each}
+                {#if open}
+                  {#each group.entries as entry (entry.id)}
+                    <li class="text-micro text-textMuted">
+                      <span class="font-mono">{formatDiagnosticRange(diagnosticEntryFirstAt(entry), entry.at)}</span>
+                      {#if entry.count > 1}<span class="font-semibold text-textPrimary"> ×{entry.count}</span>{/if}
+                      {#if entry.message !== group.message}
+                        <pre class="mt-0.5 whitespace-pre-wrap wrap-break-word font-mono text-meta leading-relaxed text-textPrimary m-0 select-text">{entry.message}</pre>
+                      {/if}
+                    </li>
+                  {/each}
+                {/if}
               </ul>
             {/if}
           </div>

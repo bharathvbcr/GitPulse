@@ -116,9 +116,11 @@ describe("DiagnosticsModal grouping", () => {
     expect(body.split("graph blew up").length - 1).toBe(1);
     expect(body).toContain("×3");
     expect(body).toContain("×2");
-    // The grouped card is a disclosure, closed until asked for.
+    // The grouped card is a disclosure, closed until asked for: the controlled
+    // occurrence list stays mounted with `hidden` so aria-controls resolves,
+    // and renders no occurrence rows until expanded.
     expect(body).toMatch(/<button[^>]*aria-expanded="false"[^>]*aria-controls="diagnostic-occurrences-/);
-    expect(body).not.toContain('aria-label="Occurrences"');
+    expect(body).toMatch(/<ul[^>]*id="diagnostic-occurrences-[^"]*"[^>]*aria-label="Occurrences"[^>]*hidden[^>]*>(?:<!--[^>]*-->)*<\/ul>/);
     diagnostics.clear();
   });
 

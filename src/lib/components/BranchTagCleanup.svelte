@@ -299,8 +299,8 @@
     {/if}
   </button>
 
-  {#if open}
-    <div id="branch-tag-cleanup-body" class="mt-2 space-y-3 text-xs text-textPrimary">
+  <div id="branch-tag-cleanup-body" class="mt-2 space-y-3 text-xs text-textPrimary" hidden={!open}>
+    {#if open}
       <div class="flex flex-wrap items-center gap-2">
         <button type="button" class="gp-btn" data-size="sm" onclick={scanBranches} disabled={busy !== null}>
           <GitBranch size={13} /> Scan branches
@@ -432,6 +432,6 @@
           {/if}
         </section>
       </div>
-    </div>
-  {/if}
+    {/if}
+  </div>
 </section>

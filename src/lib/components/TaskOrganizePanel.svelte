@@ -44,7 +44,7 @@
   }
 </script>
 
-<section id="task-organize" class="organize gp-card" data-testid="task-organize" aria-label="Priority proposal" aria-busy={loading || applying}>
+<section class="organize gp-card" data-testid="task-organize" aria-label="Priority proposal" aria-busy={loading || applying}>
   <div class="head">
     <h2 class="text-xs font-semibold">Organize by priority</h2>
     <button type="button" class="gp-btn" data-size="sm" data-testid="task-organize-accept-all" onclick={() => onAcceptAll(pending.map((change) => change.id))} disabled={loading || applying || pending.length === 0}>Accept all</button>

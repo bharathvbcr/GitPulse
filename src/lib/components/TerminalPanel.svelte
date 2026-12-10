@@ -2061,6 +2061,7 @@
    * picker, so it uses the shared portaled popover (`ui/popover.ts`).
    */
   const launcherMenuDismissal = $derived({
+    active: launcherMenuOpen && mode === "shell",
     anchor: { kind: "element" as const, element: launcherTriggerEl, gap: 6 },
     estimate: { width: 240, height: 320 },
     inset: 8,
@@ -5295,17 +5296,18 @@
        which makes a full-screen program repaint everything. The anchor has no height of its own. -->
   <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="header">
     <div class="absolute inset-x-0 top-0 max-h-[70vh] overflow-y-auto shadow-lg">
-    {#if sessionListOpen}
-      <div
-        bind:this={sessionListEl}
-        id="terminal-session-list"
-        class="terminal-popover terminal-session-list px-3 py-2 bg-surface text-meta"
-        role="listbox"
-        aria-label="Sessions across repositories"
-        aria-activedescendant={sessionListIndex >= 0 ? `terminal-session-option-${sessionListIndex}` : undefined}
-        tabindex="0"
-        onkeydown={onSessionListKey}
-      >
+    <div
+      bind:this={sessionListEl}
+      id="terminal-session-list"
+      class="terminal-popover terminal-session-list px-3 py-2 bg-surface text-meta"
+      role="listbox"
+      aria-label="Sessions across repositories"
+      aria-activedescendant={sessionListIndex >= 0 ? `terminal-session-option-${sessionListIndex}` : undefined}
+      tabindex="0"
+      hidden={!sessionListOpen}
+      onkeydown={onSessionListKey}
+    >
+      {#if sessionListOpen}
         <input
           type="search"
           aria-label="Search terminal sessions"
@@ -5422,8 +5424,8 @@
           {/each}
         {/each}
         <LegacySessions open={sessionListOpen} />
-      </div>
-    {/if}
+      {/if}
+    </div>
     </div>
   </div>
 
@@ -6296,7 +6298,7 @@
     </div>
 
 
-    {#if launcherMenuOpen && mode === "shell"}
+    {#if mode === "shell"}
       {@const presetAgentKind = preferredPresetAgent()}
       <div
         id="terminal-launcher-menu"
@@ -6308,9 +6310,11 @@
         role="dialog"
         aria-label="New session type menu"
         tabindex="-1"
+        hidden={!launcherMenuOpen}
         onkeydown={handleLauncherSearchKey}
       >
-        <input
+        {#if launcherMenuOpen}
+          <input
           bind:this={launcherSearchInput}
           type="search"
           aria-label="Search session types"
@@ -6459,6 +6463,7 @@
             <span class="truncate">Isolated Worktree Agent Split…</span>
           </button>
         </div>
+        {/if}
       </div>
     {/if}
 

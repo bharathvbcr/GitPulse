@@ -409,6 +409,7 @@
     if (options?.restoreFocus) restoreFocusTo(opener);
   }
   const addMenuDismissal = $derived({
+    active: addMenu,
     anchor: { kind: "element" as const, element: addRepoTriggerEl, gap: 6 },
     estimate: { width: 280, height: 240 },
     revision: menuTabs.length + attachable.length,
@@ -478,6 +479,7 @@
     closeRail({ restoreFocus: true });
   }
   const railDismissal = $derived({
+    active: railOpen,
     dismiss: {
       inside: "[data-task-rail], [data-nav-toggle], [data-add-repo-popup], [data-repo-sort-popup]",
       pointer: "pointerdown" as const,
@@ -558,6 +560,7 @@
     closeRepoSortMenu({ restoreFocus: true });
   }
   const repoSortMenuDismissal = $derived({
+    active: repoSortMenu,
     anchor: { kind: "element" as const, element: repoSortTriggerEl, gap: 6 },
     estimate: { width: 184, height: 156 },
     revision: repositorySort,
@@ -2929,21 +2932,22 @@
         </span>
       </span>
     </div>
-    {#if repoSortMenu}
-      <div
-        bind:this={repoSortMenuEl}
-        use:portal={"body"}
-        use:popover={repoSortMenuDismissal} out:popoverExit
-        id="task-repo-sort-menu"
-        data-repo-sort-popup
-        data-testid="task-repo-sort-menu"
-        class="repo-sort-menu gp-menu gp-pop fixed"
-        role="menu"
-        aria-label="Sort repositories"
-        tabindex="-1"
-        style="z-index: {LAYERS.MENU}"
-        onkeydown={onRepoSortMenuKey}
-      >
+    <div
+      bind:this={repoSortMenuEl}
+      use:portal={"body"}
+      use:popover={repoSortMenuDismissal} out:popoverExit
+      id="task-repo-sort-menu"
+      data-repo-sort-popup
+      data-testid="task-repo-sort-menu"
+      class="repo-sort-menu gp-menu gp-pop fixed"
+      role="menu"
+      aria-label="Sort repositories"
+      tabindex="-1"
+      hidden={!repoSortMenu}
+      style="z-index: {LAYERS.MENU}"
+      onkeydown={onRepoSortMenuKey}
+    >
+      {#if repoSortMenu}
         <div class="add-menu-label">Sort repositories</div>
         {#each TASK_REPOSITORY_SORTS as option (option)}
           {@const checked = repositorySort === option}
@@ -2959,23 +2963,24 @@
             <span>{TASK_REPOSITORY_SORT_LABELS[option]}</span>
           </button>
         {/each}
-      </div>
-    {/if}
-    {#if addMenu}
-      <div
-        bind:this={addMenuEl}
-        use:portal={"body"}
-        use:popover={addMenuDismissal} out:popoverExit
-        id="task-add-repo-menu"
-        data-add-repo-popup
-        data-testid="task-add-repo-menu"
-        class="add-menu gp-menu gp-pop fixed"
-        role="menu"
-        aria-label={addRepoLabel}
-        tabindex="-1"
-        style="z-index: {LAYERS.MENU}"
-        onkeydown={onAddMenuKey}
-      >
+      {/if}
+    </div>
+    <div
+      bind:this={addMenuEl}
+      use:portal={"body"}
+      use:popover={addMenuDismissal} out:popoverExit
+      id="task-add-repo-menu"
+      data-add-repo-popup
+      data-testid="task-add-repo-menu"
+      class="add-menu gp-menu gp-pop fixed"
+      role="menu"
+      aria-label={addRepoLabel}
+      tabindex="-1"
+      hidden={!addMenu}
+      style="z-index: {LAYERS.MENU}"
+      onkeydown={onAddMenuKey}
+    >
+      {#if addMenu}
         {#if menuTabs.length}<div class="add-menu-label">Open</div>{/if}
         {#each menuTabs as tab (tab.path)}
           <button type="button" class="add-item gp-menu-item" role="menuitem" title={tab.path} onclick={() => void addPaths([tab.path])}>
@@ -2994,8 +2999,8 @@
           {#if attachable.length > 1}<button type="button" class="gp-menu-item" role="menuitem" onclick={() => void addRegistered(attachable.map((repo) => repo.id))}>Add all registered</button>{/if}
         {/if}
         <button type="button" class="gp-menu-item" role="menuitem" onclick={() => void pickFolder()}>Choose folder…</button>
-      </div>
-    {/if}
+      {/if}
+    </div>
     {#each orderedRepositories as repo (repo.id)}
       {#if !hiddenRepositorySet.has(repo.id) && navShowsRepository(repo)}{@render repositoryRow(repo, false)}{/if}
     {/each}
@@ -3008,14 +3013,14 @@
         <button type="button" class="gp-btn nav-disclosure" data-variant="ghost" data-size="inline" data-testid="task-hidden-toggle" aria-expanded={expanded} aria-controls="task-hidden-repository-rows" onclick={() => { showHiddenRepositories = !expanded; }}>{#if expanded}<ChevronDown size={11} />{:else}<ChevronRight size={11} />{/if}<span class="hidden-label">{hiddenGroupLabel}</span></button>
         <button type="button" class="gp-icon-btn" data-size="sm" title="Show every hidden repository's tasks on the board" aria-label="Show every hidden repository" onclick={() => interfaceStore.showAllTaskRepositories()}><Eye size={12} /></button>
       </div>
-      {#if expanded}
-        <div id="task-hidden-repository-rows">
+      <div id="task-hidden-repository-rows" hidden={!expanded}>
+        {#if expanded}
           {#each orderedRepositories as repo (repo.id)}
             {#if hiddenRepositorySet.has(repo.id) && navShowsRepository(repo)}{@render repositoryRow(repo, true)}{/if}
           {/each}
           {#if hiddenUnloaded > 0}<p class="nav-empty">{plural(hiddenUnloaded, "hidden repository is", "hidden repositories are")} not among the loaded rows.</p>{/if}
-        </div>
-      {/if}
+        {/if}
+      </div>
     {/if}
     {#if navFiltering && navRepositoryMatches === 0}<p class="nav-empty" data-testid="task-nav-no-repositories">No repository matches “{navFilter.trim()}”{repositoryCursor ? " in the loaded rows" : ""}.</p>{/if}
     {#if repositoryCursor}<button type="button" class="gp-btn nav-more" data-variant="ghost" data-size="sm" onclick={moreRepositories}>More ({repositories.length}/{repositoryTotal}){navFiltering ? " — search and sort cover loaded rows" : " — sort covers loaded rows"}</button>{/if}
@@ -3026,8 +3031,8 @@
   {#if !repositoryPath}
     {#if railDocked}
       {@render scopeRail(false)}
-    {:else if railOpen}
-      <div class="rail-overlay" style="z-index: {LAYERS.SCROLL_CUE}; top: {railTop}px" use:popover={railDismissal} in:fly={{ x: -16, opacity: 0, ...backdropFade() }} out:fly={{ x: -16, opacity: 0, ...backdropFadeOut() }}>
+    {:else}
+      <div class="rail-overlay" hidden={!railOpen} style="z-index: {LAYERS.SCROLL_CUE}; top: {railTop}px" use:popover={railDismissal} in:fly={{ x: -16, opacity: 0, ...backdropFade() }} out:fly={{ x: -16, opacity: 0, ...backdropFadeOut() }}>
         {@render scopeRail(true)}
       </div>
     {/if}
@@ -3168,30 +3173,34 @@
         {#if filtering}<button type="button" class="gp-btn" onclick={() => { facet = emptyFacet(); search = ""; }}>Clear filters</button>{/if}
       </div>
     {/if}
-    {#if initialized && showSuggest}
-      <TaskSuggestPanel
-        result={suggestion} loading={suggestLoading} error={suggestError} priority={suggestPriority}
-        onPriority={(value) => { suggestPriority = value; void askSuggest(); }}
-        onOpen={(id) => void openTask(id)} onRefresh={() => void askSuggest()} onClose={() => { showSuggest = false; }}
-      />
-      <WavePanel repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />
-    {/if}
+    <div id="task-suggest" class="contents" hidden={!(initialized && showSuggest)}>
+      {#if initialized && showSuggest}
+        <TaskSuggestPanel
+          result={suggestion} loading={suggestLoading} error={suggestError} priority={suggestPriority}
+          onPriority={(value) => { suggestPriority = value; void askSuggest(); }}
+          onOpen={(id) => void openTask(id)} onRefresh={() => void askSuggest()} onClose={() => { showSuggest = false; }}
+        />
+        <WavePanel repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />
+      {/if}
+    </div>
     {#if initialized && showCampaigns}
       <div class="px-3.5 pt-2">
         <LazyView load={loadCampaignsMatrixPanel} name="Campaigns & Best-of-N Races" props={{ active: active && showCampaigns }} />
       </div>
     {/if}
-    {#if initialized && showOrganize}
-      {#key organizeEpoch}
-        <TaskOrganizePanel
-          result={organization} loading={organizeLoading} applying={organizeApplying} error={organizeError} outcomes={organizeOutcomes}
-          onOpen={(id) => void openTask(id)} onAccept={(id) => void acceptOrganized([id])} onAcceptAll={(ids) => void acceptOrganized(ids)}
-          onRefresh={() => void askOrganize()} onClose={() => { showOrganize = false; }}
-        />
-      {/key}
-    {/if}
-    {#if initialized && (showFilters || filtering || showSearchHelp)}
-      <div class="query-bar" data-testid="task-query-bar">
+    <div id="task-organize" class="contents" hidden={!(initialized && showOrganize)}>
+      {#if initialized && showOrganize}
+        {#key organizeEpoch}
+          <TaskOrganizePanel
+            result={organization} loading={organizeLoading} applying={organizeApplying} error={organizeError} outcomes={organizeOutcomes}
+            onOpen={(id) => void openTask(id)} onAccept={(id) => void acceptOrganized([id])} onAcceptAll={(ids) => void acceptOrganized(ids)}
+            onRefresh={() => void askOrganize()} onClose={() => { showOrganize = false; }}
+          />
+        {/key}
+      {/if}
+    </div>
+    <div class="query-bar" data-testid="task-query-bar" hidden={!(initialized && (showFilters || filtering || showSearchHelp))}>
+      {#if initialized && (showFilters || filtering || showSearchHelp)}
         <div class="quick-filters" role="group" aria-label="Quick filters">
           {#each QUICK_FILTERS as quick (quick.filter)}
             {@const on = queryHas(parsedQuery, quick.filter)}
@@ -3231,16 +3240,16 @@
             {#each parsedQuery.problems as problem}<li><AlertTriangle size={11} aria-hidden="true" /> {problem}</li>{/each}
           </ul>
         {/if}
-        {#if showSearchHelp}
-          <dl id="task-search-help" class="query-help" data-testid="task-search-help">
-            <div><dt>words</dt><dd>Every word must match: titles, labels, type, owner and repository (word forms, related words, close spellings), and descriptions through the store</dd></div>
-            <div><dt>login OR signin</dt><dd>Either word</dd></div>
-            <div><dt>"sign in"</dt><dd>That phrase in the title or a label</dd></div>
-            {#each QUERY_HELP as row (row.example)}<div><dt><button type="button" class="gp-btn" data-variant="ghost" data-size="sm" title="Add to the search" onclick={() => { search = toggleQueryTerm(search, row.example); }}>{row.example}</button></dt><dd>{row.meaning}</dd></div>{/each}
-          </dl>
+      {/if}
+      <dl id="task-search-help" class="query-help" data-testid="task-search-help" hidden={!(initialized && showSearchHelp)}>
+        {#if initialized && showSearchHelp}
+          <div><dt>words</dt><dd>Every word must match: titles, labels, type, owner and repository (word forms, related words, close spellings), and descriptions through the store</dd></div>
+          <div><dt>login OR signin</dt><dd>Either word</dd></div>
+          <div><dt>"sign in"</dt><dd>That phrase in the title or a label</dd></div>
+          {#each QUERY_HELP as row (row.example)}<div><dt><button type="button" class="gp-btn" data-variant="ghost" data-size="sm" title="Add to the search" onclick={() => { search = toggleQueryTerm(search, row.example); }}>{row.example}</button></dt><dd>{row.meaning}</dd></div>{/each}
         {/if}
-      </div>
-    {/if}
+      </dl>
+    </div>
     {#if creation.allowed}
       <div
         class="quick-add-row"
@@ -3351,19 +3360,21 @@
     {/if}
     {#if pendingUpdate && !moving}<div class="banner error gp-notice gp-notice-error" role="alert">Confirm the interrupted task update before making another change.<button type="button" class="gp-btn" onclick={() => { if(pendingUpdate) void applyUpdate(pendingUpdate); }}>Try again</button></div>{/if}
     {#if showInbox}<AttentionInbox {scope} {active} onopen={openTask} onchange={() => void loadUnread()} />{/if}
-    {#if showArchive}
-      <TaskArchive
-        {scope}
-        {active}
-        {busy}
-        refreshToken={archiveToken}
-        hiddenIds={pendingDelete?.ids}
-        onopen={openTask}
-        onaction={(cards, action) => void archiveDockAction(cards, action)}
-        onrestoredeleted={restoreDeleted}
-        repository={(id) => repositoryById.get(id)}
-      />
-    {/if}
+    <div id="task-archive-dock" class="contents" hidden={!showArchive}>
+      {#if showArchive}
+        <TaskArchive
+          {scope}
+          {active}
+          {busy}
+          refreshToken={archiveToken}
+          hiddenIds={pendingDelete?.ids}
+          onopen={openTask}
+          onaction={(cards, action) => void archiveDockAction(cards, action)}
+          onrestoredeleted={restoreDeleted}
+          repository={(id) => repositoryById.get(id)}
+        />
+      {/if}
+    </div>
     {#if relinkPending}<div class="banner error gp-notice gp-notice-error" role="alert" data-testid="repository-relink-uncertain"><span>{relinkPending.message}</span><button type="button" class="gp-btn" disabled={relinking} onclick={() => void retryRelink()}>Try again</button></div>{/if}
     {#if catalogError}<div class="banner error gp-notice gp-notice-error" role="alert">{catalogError}<button type="button" class="gp-btn" onclick={() => initialized ? refresh() : initialize()}>Try again</button></div>{/if}
     {#if issueProgress}<div class="banner gp-notice" data-testid="task-issue-progress"><span>Filing issue {issueProgress.index} of {issueProgress.total}: {issueProgress.title}</span>{#if issueProgress.total > 1}<button type="button" class="gp-btn" disabled={issueStop} onclick={() => { issueStop = true; }}>{issueStop ? "Stopping…" : "Stop"}</button>{/if}</div>{/if}

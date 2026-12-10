@@ -1171,7 +1171,7 @@
           scroller().scrollLeft = 0;
           await frames();
           const overflowTrigger = $('[data-testid="repo-overflow"]');
-          const overflowMenu = () => $("#repo-overflow-menu");
+          const overflowMenu = () => $("#repo-overflow-menu:not([hidden])");
           overflowTrigger.click();
           await settle(); await wait(20);
           const overflowItems = items(overflowMenu());
@@ -1203,7 +1203,7 @@
           // By now two hundred repositories have been opened, so the recents
           // list is far longer than the window can show.
           const recentsTrigger = $('[title="Clone or open a recent repository"]');
-          const recentsMenu = () => $("#recent-repositories-menu");
+          const recentsMenu = () => $("#recent-repositories-menu:not([hidden])");
           check("the recents trigger announces a menu and starts closed", () =>
             recentsTrigger.getAttribute("aria-haspopup") === "menu" && recentsTrigger.getAttribute("aria-expanded") === "false" && !recentsMenu());
           recentsTrigger.click();

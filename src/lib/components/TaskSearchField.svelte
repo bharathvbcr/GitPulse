@@ -106,8 +106,8 @@
     onblur={() => { focused = false; }}
     {onkeydown}
   />
-  {#if open}
-    <ul id={listId} class="list gp-menu gp-pop" role="listbox" aria-label="Search completions" style="z-index: {LAYERS.MENU}">
+  <ul id={listId} class="list gp-menu gp-pop" role="listbox" aria-label="Search completions" style="z-index: {LAYERS.MENU}" hidden={!open}>
+    {#if open}
       {#each options as option, index (option.insert)}
         <li
           id={`${listId}-${index}`}
@@ -120,8 +120,8 @@
           {#if option.detail}<span class="detail">{option.detail}</span>{/if}
         </li>
       {/each}
-    </ul>
-  {/if}
+    {/if}
+  </ul>
 </div>
 
 <style>

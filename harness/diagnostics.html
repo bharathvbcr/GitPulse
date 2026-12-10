@@ -437,7 +437,7 @@
     const groupCount = text => target.textContent.split(text).length-1;
     check("interleaved repeats render as one card per failure with a count",groupCount("Group canary A")===1&&groupCount("Group canary B")===1&&target.textContent.includes("×3")&&target.textContent.includes("×2"),target.textContent.slice(0,400));
     const disclosure=()=>[...target.querySelectorAll("button[aria-expanded]")].find(b=>b.textContent.includes("×3"));
-    check("a grouped card is a closed disclosure listing no occurrences yet",disclosure()?.getAttribute("aria-expanded")==="false"&&!target.querySelector('[aria-label="Occurrences"]'));
+    check("a grouped card is a closed disclosure listing no occurrences yet",disclosure()?.getAttribute("aria-expanded")==="false"&&!target.querySelector('[aria-label="Occurrences"]:not([hidden])')&&target.querySelectorAll('[aria-label="Occurrences"] li').length===0);
     disclosure()?.click();await settle();
     check("opening the disclosure lists each recorded run",disclosure()?.getAttribute("aria-expanded")==="true"&&target.querySelectorAll('[aria-label="Occurrences"] li').length>=1);
     diagnostics.clear();

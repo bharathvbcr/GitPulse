@@ -1790,8 +1790,8 @@
       </div>
     {/if}
 
-    {#if filtersOpen && !contentMode}
-      <div id="file-tree-filters" class="space-y-1.5 pt-0.5">
+    <div id="file-tree-filters" class="space-y-1.5 pt-0.5" hidden={!(filtersOpen && !contentMode)}>
+      {#if filtersOpen && !contentMode}
         <label class="flex items-center gap-1.5">
           <span class="text-meta text-textMuted shrink-0">Sort</span>
           <select bind:value={sortOrder} class="gp-select flex-1">
@@ -1816,8 +1816,8 @@
             {/each}
           </div>
         {/if}
-      </div>
-    {/if}
+      {/if}
+    </div>
   </div>
 
   <!-- Contents mode swaps the tree for the search results beneath the same
