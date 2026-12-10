@@ -316,23 +316,21 @@ fn what_an_output_acknowledgement_costs() {
     // Every ack the run sends, counted where it is sent: the credit held is
     // checked against this, not against a second copy of the loop's shape.
     let sent = std::cell::Cell::new(0usize);
-    let run = |name: &str, answered: bool| -> Block {
+    let run = |name: &str, _answered: bool| -> Block {
         sent.set(sent.get() + BLOCK + 1);
         let mut each = Vec::with_capacity(BLOCK);
         let before = counters();
         let started = Instant::now();
         for _ in 0..BLOCK {
             let one = Instant::now();
-            if answered {
-                state.host.ack(&spawned.id, 1).unwrap();
-            } else {
-                state.host.ack_one_way(&spawned.id, 1).unwrap();
-            }
+            state.host.ack(&spawned.id, 1).unwrap();
             each.push(one.elapsed());
         }
-        // The host handles a connection's frames in order: this answered ack
-        // returns only after every one-way ack before it was applied.
+        // Final ack plus an answered inline request as a barrier: the host
+        // handles a connection's frames in order, so `list_sessions` returns
+        // only after every one-way ack before it has been applied.
         state.host.ack(&spawned.id, 1).unwrap();
+        let _ = list_sessions(&state).unwrap();
         let wall = started.elapsed();
         eprintln!("ACKCOST at t={:.1}s:", origin.elapsed().as_secs_f64());
         report(name, BLOCK, wall, since(before, counters()), each)

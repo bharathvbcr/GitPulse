@@ -203,6 +203,10 @@ export function createSessionLifecycle(options: {
     if (retain) lossNotice = mergeTerminalNotice(lossNotice, message);
     state("error", message);
   }
+  /** Surfaces a non-fatal transport warning without disposing the live input queue. */
+  function warn(message: string) {
+    if (!disposed) hooks.warning(message);
+  }
   /** The input queue for the live process `sessionId`; one owner, so a refused close can put it back. */
   function openInput(sessionId: string) {
     return createTerminalInput((data, binary) => transport.write(sessionId, data, binary), (message, fatal) => {
@@ -531,6 +535,7 @@ export function createSessionLifecycle(options: {
       void resizeLatest();
     },
     fail,
+    warn,
     retitle(nextTitle: string | undefined) {
       currentTitle = nextTitle;
       slot?.retitle(nextTitle);

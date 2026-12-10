@@ -621,12 +621,11 @@ pub async fn cmd_terminal_backend(
 
 /// Releases rendered output bytes so the PTY reader can continue.
 ///
-/// With the terminal host (all Unix platforms) this is a round trip to that
-/// process (answered inline there, so a refused acknowledgement is refused
-/// here), and a wait does not belong on an async-runtime worker: it goes to the
-/// control pool, never the session's input lane, which would hold the release
-/// of output behind a write waiting on a stuck child. On non-Unix in-process
-/// targets it runs inline under short locks with no I/O.
+/// With the terminal host (all Unix platforms) this sends a one-way frame to
+/// that process on the dedicated `ack` worker: it never queues behind slow
+/// control commands (`control_async`), never blocks an async-runtime worker if
+/// the Unix socket buffer is full, and never touches the session's input lane.
+/// On non-Unix in-process targets it runs inline under short locks with no I/O.
 #[tauri::command(async)]
 pub async fn cmd_terminal_ack(
     state: State<'_, crate::terminal::TerminalSessions>,
@@ -635,10 +634,7 @@ pub async fn cmd_terminal_ack(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
-        crate::terminal::control_async(&state, "terminal_ack", move |state| {
-            crate::terminal::acknowledge_output(state, &session_id, bytes)
-        })
-        .await
+        crate::terminal::ack_async(&state, session_id, bytes).await
     }
     #[cfg(not(unix))]
     {

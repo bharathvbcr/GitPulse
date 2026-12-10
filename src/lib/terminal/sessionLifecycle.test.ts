@@ -901,3 +901,20 @@ describe("a start the backend refuses because the repository is not trusted", ()
     }
   });
 });
+
+describe("non-fatal transport warnings", () => {
+  it("surfaces an acknowledgement transport error via hooks.warning while keeping input active", async () => {
+    const f = fixture();
+    await f.owner.start();
+    f.owner.warn("Output acknowledgement failed: socket disconnected");
+    expect(f.hooks.warning).toHaveBeenCalledWith("Output acknowledgement failed: socket disconnected");
+    expect(f.hooks.state).not.toHaveBeenCalledWith("error", expect.anything());
+    expect(f.owner.write("still-alive\n")).toBe(true);
+    expect(f.transport.write).toHaveBeenCalledWith("native-a", "still-alive\n", false);
+    f.owner.dispose(); await flush();
+    // Warnings after dispose are suppressed.
+    f.hooks.warning.mockClear();
+    f.owner.warn("late warning");
+    expect(f.hooks.warning).not.toHaveBeenCalled();
+  });
+});

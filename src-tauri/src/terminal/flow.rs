@@ -59,6 +59,8 @@ struct State {
     /// accepted, never counted against the new window, and one that never
     /// comes costs nothing. Bounded by the window, like `uncertain`.
     stale: usize,
+    /// Diagnostic count of invalid acknowledgements rejected by [`OutputFlow::acknowledge`].
+    invalid_acks: u64,
 }
 
 impl State {
@@ -248,9 +250,14 @@ impl OutputFlow {
     pub(super) fn is_shedding(&self) -> bool {
         self.lock().shedding
     }
+    #[cfg(test)]
+    pub(super) fn invalid_acks(&self) -> u64 {
+        self.lock().invalid_acks
+    }
     pub(super) fn acknowledge(&self, bytes: usize) -> Result<(), String> {
         let mut state = self.lock();
         if bytes == 0 || bytes > state.pending + state.uncertain + state.stale {
+            state.invalid_acks = state.invalid_acks.saturating_add(1);
             return Err("Invalid terminal output acknowledgement".into());
         }
         let from_uncertain = bytes.min(state.uncertain);
@@ -723,5 +730,18 @@ mod tests {
         flow.stop();
         assert!(!flow.attach());
         assert!(flow.reserve(1, Duration::ZERO).is_err());
+    }
+
+    #[test]
+    fn invalid_acknowledgements_are_counted_for_diagnostics() {
+        let flow = OutputFlow::default();
+        assert_eq!(flow.invalid_acks(), 0);
+        assert!(flow.acknowledge(0).is_err());
+        assert_eq!(flow.invalid_acks(), 1);
+        assert_eq!(flow.reserve(64, Duration::ZERO).unwrap(), Route::Deliver);
+        assert!(flow.acknowledge(65).is_err());
+        assert_eq!(flow.invalid_acks(), 2);
+        flow.acknowledge(64).unwrap();
+        assert_eq!(flow.invalid_acks(), 2);
     }
 }

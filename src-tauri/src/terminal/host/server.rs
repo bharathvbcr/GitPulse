@@ -392,6 +392,8 @@ struct Host {
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
+    /// Diagnostic count of invalid `Request::Ack` frames rejected by `OutputFlow`.
+    invalid_acks: AtomicU64,
 }
 
 impl Host {
@@ -567,15 +569,16 @@ impl Host {
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
-            // Inline: a counter update under a short lock. Answered, so an
-            // acknowledgement the window refuses is refused to the view, as
-            // in-process.
+            // Inline, one-way: a counter update under a short lock. No reply
+            // frame is written; invalid credit is logged and counted here.
             Request::Ack { session, bytes } => {
-                conn.reply(
-                    id,
-                    engine::acknowledge_output(&self.engine, &session, bytes)
-                        .map(|()| serde_json::Value::Null),
-                );
+                if let Err(error) = engine::acknowledge_output(&self.engine, &session, bytes) {
+                    self.invalid_acks.fetch_add(1, Ordering::Relaxed);
+                    log::warn!(
+                        target: "terminal_host",
+                        "ignored invalid output acknowledgement for session '{session}' ({bytes} bytes): {error}"
+                    );
+                }
             }
             Request::Background { sessions } => {
                 engine::set_background_sessions(&self.engine, &sessions);
@@ -929,6 +932,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         retire: AtomicBool::new(false),
         wake,
         signalled: Arc::new(AtomicBool::new(false)),
+        invalid_acks: AtomicU64::new(0),
     });
     if install_shutdown_hook {
         let host = host.clone();
@@ -1496,5 +1500,56 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    /// `Request::Ack` is one-way: the host processes it inline without writing
+    /// a reply frame, and invalid credit is logged rather than crashing the
+    /// host or leaking an unread reply onto the client socket.
+    #[test]
+    fn one_way_ack_writes_no_reply_frame_even_on_invalid_credit() {
+        use crate::terminal::host::proto::{write_frame, Envelope, Request};
+        use std::time::Duration;
+        let host = start_host(Duration::from_secs(30), None);
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        send_hello(&mut stream);
+        let hello = read_reply(&mut stream).expect("hello must be answered");
+        assert!(hello.get("ok").is_some(), "hello failed: {hello:?}");
+
+        // Send a one-way Ack with invalid credit (0 bytes) and a bogus session,
+        // followed immediately by an answered List request.
+        write_frame(
+            &mut stream,
+            &Envelope {
+                id: 2,
+                request: Request::Ack {
+                    session: "missing-session".into(),
+                    bytes: 0,
+                },
+            },
+            &[],
+        )
+        .unwrap();
+        write_frame(
+            &mut stream,
+            &Envelope {
+                id: 3,
+                request: Request::List,
+            },
+            &[],
+        )
+        .unwrap();
+
+        // The very next frame on the socket must be the reply for id=3 (List),
+        // proving no reply frame was written for id=2 (Ack).
+        let reply = read_reply(&mut stream).expect("list must be answered");
+        assert_eq!(
+            reply.get("id").and_then(serde_json::Value::as_u64),
+            Some(3),
+            "unexpected reply frame before List (Ack must not send a reply): {reply:?}"
+        );
+        assert!(reply.get("ok").is_some(), "list failed: {reply:?}");
     }
 }

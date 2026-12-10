@@ -48,6 +48,8 @@ use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
 pub use host::legacy::LegacyHostReport;
+#[cfg(unix)]
+pub use ipc::ack_async;
 pub use ipc::{control_async, deliver_peer_wake_async, resize_async, write_async};
 pub use lifecycle::{KillOrigin, KillOutcome};
 pub use ring::RING_BYTES;
@@ -116,6 +118,9 @@ pub const INPUT_QUEUE_CAPACITY: usize = 64;
 pub const GEOMETRY_QUEUE_CAPACITY: usize = 16;
 /// Slow terminal commands (context, close, attach) that may wait for a thread.
 const CONTROL_QUEUE_CAPACITY: usize = 256;
+/// One-way output acknowledgements that may wait for the dedicated ack worker.
+#[cfg(unix)]
+const ACK_QUEUE_CAPACITY: usize = 256;
 /// How long a session's lane thread outlives its last job.
 const LANE_IDLE: Duration = Duration::from_secs(30);
 /// How long a control-pool thread outlives its last job.
@@ -1209,6 +1214,10 @@ pub struct TerminalSessions {
     /// Where slow terminal commands run, outside Tauri's runtime so a blocking
     /// host call never stalls other IPC commands.
     control: Executor,
+    /// Dedicated single-worker queue for one-way output acknowledgements so
+    /// `cmd_terminal_ack` never queues behind slow control commands and never
+    /// blocks a Tauri async runtime worker on a full Unix socket buffer.
+    ack: Executor,
     host: host::client::HostClient,
     /// Whether this app's quit leaves the host's sessions running. Starts
     /// `true` for a live host (updated from the quit choice); `false` when the
@@ -1317,6 +1326,7 @@ impl Default for TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: Executor::new("ack", 1, ACK_QUEUE_CAPACITY, CONTROL_IDLE),
             host,
             leave_running: Arc::new(AtomicBool::new(true)),
             agent_meta,
@@ -1344,6 +1354,7 @@ struct SessionParts {
     output_stall_ms: Arc<AtomicU64>,
     incidents: Arc<incident::Recorder>,
     control: Executor,
+    ack: Executor,
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     session_ledger: Arc<session_ledger::SessionLedger>,
@@ -1364,6 +1375,7 @@ impl TerminalSessions {
                 output_stall_ms: self.output_stall_ms.clone(),
                 incidents: self.incidents.clone(),
                 control: self.control.clone(),
+                ack: self.ack.clone(),
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
                 session_ledger: self.session_ledger.clone(),
@@ -1386,6 +1398,7 @@ impl WeakTerminalSessions {
             output_stall_ms: rest.output_stall_ms.clone(),
             incidents: rest.incidents.clone(),
             control: rest.control.clone(),
+            ack: rest.ack.clone(),
             host: self.host.upgrade()?,
             leave_running: rest.leave_running.clone(),
             agent_meta: rest.agent_meta.clone(),
@@ -1547,6 +1560,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: Executor::new("ack", 1, ACK_QUEUE_CAPACITY, CONTROL_IDLE),
             host: host::client::HostClient::with_shared_state(
                 config,
                 orchestration.clone(),
@@ -1576,6 +1590,7 @@ impl TerminalSessions {
                 CONTROL_QUEUE_CAPACITY,
                 CONTROL_IDLE,
             ),
+            ack: Executor::new("ack", 1, ACK_QUEUE_CAPACITY, CONTROL_IDLE),
             host: host::client::HostClient::unavailable(
                 reason,
                 orchestration.clone(),
