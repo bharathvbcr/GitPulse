@@ -387,6 +387,7 @@ pub(crate) fn config_hosts(text: &str) -> Vec<String> {
 }
 
 /// The hosts in the person's `~/.ssh/config`, or none when it is absent.
+#[allow(dead_code)]
 pub(crate) fn list_hosts() -> Vec<String> {
     let Some(home) = std::env::var_os("HOME") else {
         return Vec::new();

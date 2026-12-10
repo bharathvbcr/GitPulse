@@ -21,9 +21,9 @@ use super::registry::{
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
 use super::types::{
-    ApprovalList, ApprovalView, CloudVmView, EndedApproval, ProvisionBudgetView, RunnerProbe,
-    RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
-    TeardownOutcome,
+    ApprovalList, ApprovalView, CloudVmView, DiscoveredHosts, DiscoveredSshHost,
+    DiscoveredTailscalePeer, EndedApproval, ProvisionBudgetView, RunnerProbe, RunnerSession,
+    RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome, TeardownOutcome,
 };
 use super::wire::{self, is_session_id};
 #[cfg(feature = "gui")]
@@ -890,6 +890,187 @@ impl RunnerService {
             .collect())
     }
 
+    /// Discovers selectable SSH config hosts (following OpenSSH `Include`
+    /// directives) and read-only Tailscale peers, annotated with whether each
+    /// host is already registered as a runner.
+    pub fn discover_hosts(&self) -> Result<DiscoveredHosts, RunnerError> {
+        let tailscale = super::transport::tailscale::read_status();
+        self.discover_hosts_with_tailscale(tailscale)
+    }
+
+    /// Injectable variant of [`Self::discover_hosts`] for deterministic tests.
+    pub fn discover_hosts_with_tailscale(
+        &self,
+        tailscale: super::transport::tailscale::TailscaleStatus,
+    ) -> Result<DiscoveredHosts, RunnerError> {
+        self.gate_features(false)?;
+        let file = self.load()?;
+
+        let home_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        let parsed_ssh = match self.deps().ssh.config_file.as_deref() {
+            Some(path) => {
+                super::transport::config_parse::parse_config_file(path, home_dir.as_deref())
+            }
+            None => match home_dir.as_deref() {
+                Some(home) => super::transport::config_parse::parse_config_file(
+                    &home.join(".ssh").join("config"),
+                    Some(home),
+                ),
+                None => super::transport::config_parse::ParsedSshConfig::default(),
+            },
+        };
+
+        let target_host = |target: &str| -> String {
+            let after_at = target.rsplit_once('@').map_or(target, |(_, rest)| rest);
+            if let Some(bracketed) = after_at.strip_prefix('[') {
+                bracketed
+                    .split_once(']')
+                    .map_or(after_at, |(h, _)| h)
+                    .to_ascii_lowercase()
+            } else {
+                after_at
+                    .split_once(':')
+                    .map_or(after_at, |(h, _)| h)
+                    .to_ascii_lowercase()
+            }
+        };
+
+        let find_registered = |candidates: &[&str]| -> Option<&Runner> {
+            file.runners.iter().find(|r| {
+                let r_target_host = target_host(&r.target);
+                candidates.iter().any(|c| {
+                    !c.is_empty()
+                        && (r.alias.eq_ignore_ascii_case(c)
+                            || r_target_host.eq_ignore_ascii_case(c))
+                })
+            })
+        };
+
+        let ssh_hosts = parsed_ssh
+            .entries
+            .into_iter()
+            .map(|entry| {
+                let mut candidates: Vec<&str> = vec![entry.alias.as_str()];
+                if let Some(hn) = entry.hostname.as_deref() {
+                    candidates.push(hn);
+                }
+                let matched = find_registered(&candidates);
+                DiscoveredSshHost {
+                    alias: entry.alias,
+                    hostname: entry.hostname,
+                    user: entry.user,
+                    port: entry.port,
+                    proxy_jump: entry.proxy_jump,
+                    registered: matched.is_some(),
+                    registered_runner_id: matched.map(|r| r.id.clone()),
+                    registered_runner_label: matched.map(|r| r.label.clone()),
+                }
+            })
+            .collect();
+
+        let tailscale_peers = tailscale
+            .peers
+            .into_iter()
+            .map(|peer| {
+                let mut candidates: Vec<&str> = vec![peer.alias.as_str(), peer.hostname.as_str()];
+                if let Some(dns) = peer.dns_name.as_deref() {
+                    candidates.push(dns);
+                }
+                for ip in &peer.tailscale_ips {
+                    candidates.push(ip.as_str());
+                }
+                let matched = find_registered(&candidates);
+                DiscoveredTailscalePeer {
+                    alias: peer.alias,
+                    hostname: peer.hostname,
+                    dns_name: peer.dns_name,
+                    tailscale_ips: peer.tailscale_ips,
+                    os: peer.os,
+                    online: peer.online,
+                    registered: matched.is_some(),
+                    registered_runner_id: matched.map(|r| r.id.clone()),
+                    registered_runner_label: matched.map(|r| r.label.clone()),
+                }
+            })
+            .collect();
+
+        Ok(DiscoveredHosts {
+            ssh_hosts,
+            ssh_truncated: parsed_ssh.truncated,
+            tailscale_available: tailscale.available,
+            tailscale_note: tailscale.note,
+            tailscale_peers,
+        })
+    }
+
+    /// Rebuilds an ephemeral [`super::transport::MachineIdentityIndex`] from
+    /// existing runners' pinned `known_hosts` files and reconciles `fingerprints`
+    /// for `alias`.
+    ///
+    /// - Refuses any alias presenting a different fingerprint than its recorded
+    ///   entry with [`Code::HostKeyChanged`].
+    /// - Refuses any duplicate fingerprint matching an already-registered runner
+    ///   with [`Code::AlreadyAdded`], citing the existing runner's label and alias.
+    fn reconcile_fingerprints(
+        runners: &[Runner],
+        alias: &str,
+        target: Option<&str>,
+        fingerprints: &[String],
+    ) -> Result<(), RunnerRefusal> {
+        let mut index = super::transport::MachineIdentityIndex::new();
+        let mut meta_by_alias: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+        for runner in runners {
+            meta_by_alias.insert(
+                runner.alias.clone(),
+                (runner.label.clone(), runner.alias.clone()),
+            );
+            let Some(path) = runner.ssh.known_hosts_file.as_deref() else {
+                continue;
+            };
+            match super::hostkey::pinned_fingerprints(Path::new(path)) {
+                Ok(fps) => {
+                    for fp in fps {
+                        let _ = index.register_or_merge(&fp, &runner.alias, Some(&runner.target));
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "runner",
+                        "skipping unreadable pinned known_hosts for '{}': {}",
+                        runner.alias,
+                        error.message
+                    );
+                }
+            }
+        }
+
+        for fp in fingerprints {
+            match index.register_or_merge(fp, alias, target)? {
+                super::transport::MachineMergeOutcome::Registered { .. } => {}
+                super::transport::MachineMergeOutcome::Deduplicated {
+                    existing_primary, ..
+                } => {
+                    let (existing_label, existing_alias) = meta_by_alias
+                        .get(&existing_primary)
+                        .cloned()
+                        .unwrap_or_else(|| (existing_primary.clone(), existing_primary.clone()));
+                    return Err(refuse(
+                        Code::AlreadyAdded,
+                        format!(
+                            "This machine is already registered as runner '{}' ({}) with the same SSH host key.",
+                            plain(&existing_label, 80),
+                            plain(&existing_alias, 64),
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn label_signin(probe: &mut RunnerProbe, state: SigninState) {
         match state {
             SigninState::Off => {}
@@ -1712,10 +1893,22 @@ impl RunnerService {
         };
         {
             let file = self.load()?;
-            if file.runners.iter().any(|r| r.alias == alias) {
+            if let Some(existing) = file.runners.iter().find(|r| r.alias == alias) {
+                if let Some(key) = &pinned_key {
+                    Self::reconcile_fingerprints(
+                        &file.runners,
+                        alias,
+                        None,
+                        std::slice::from_ref(&key.fingerprint),
+                    )?;
+                }
                 return Err(refuse(
                     Code::AlreadyAdded,
-                    "A runner with that host alias is already registered.",
+                    format!(
+                        "A runner with host alias '{}' is already registered as '{}'.",
+                        plain(&existing.alias, 64),
+                        plain(&existing.label, 80),
+                    ),
                 )
                 .into());
             }
@@ -1837,6 +2030,42 @@ impl RunnerService {
             }
         };
 
+        // Reconcile the verified host-key fingerprint against an ephemeral
+        // MachineIdentityIndex built from existing runners' pinned known_hosts
+        // files before confirming or persisting.
+        let verified_fps: Vec<String> = if host_ca.is_none() {
+            match &pinned_path {
+                Some(path) => match super::hostkey::pinned_fingerprints(path) {
+                    Ok(fps) => fps,
+                    Err(err) => {
+                        cleanup_pinned(&pinned_path);
+                        return Err(err.into());
+                    }
+                },
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        if !verified_fps.is_empty() {
+            let current_file = match self.load() {
+                Ok(file) => file,
+                Err(err) => {
+                    cleanup_pinned(&pinned_path);
+                    return Err(err.into());
+                }
+            };
+            if let Err(err) = Self::reconcile_fingerprints(
+                &current_file.runners,
+                alias,
+                Some(&target),
+                &verified_fps,
+            ) {
+                cleanup_pinned(&pinned_path);
+                return Err(err.into());
+            }
+        }
+
         let verdict = if evaluated.probe.ready {
             "The runner passed every required check.".to_string()
         } else {
@@ -1902,11 +2131,31 @@ impl RunnerService {
         };
         let view = Self::view(&runner);
         if let Err(err) = self.update(|file| {
-            if file.runners.iter().any(|r| r.alias == runner.alias) {
+            if let Some(existing) = file.runners.iter().find(|r| r.alias == runner.alias) {
+                if !verified_fps.is_empty() {
+                    Self::reconcile_fingerprints(
+                        &file.runners,
+                        &runner.alias,
+                        Some(&runner.target),
+                        &verified_fps,
+                    )?;
+                }
                 return Err(refuse(
                     Code::AlreadyAdded,
-                    "A runner with that host alias is already registered.",
+                    format!(
+                        "A runner with host alias '{}' is already registered as '{}'.",
+                        plain(&existing.alias, 64),
+                        plain(&existing.label, 80),
+                    ),
                 ));
+            }
+            if !verified_fps.is_empty() {
+                Self::reconcile_fingerprints(
+                    &file.runners,
+                    &runner.alias,
+                    Some(&runner.target),
+                    &verified_fps,
+                )?;
             }
             if file.runners.len() >= registry::MAX_RUNNERS {
                 return Err(refuse(

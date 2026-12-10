@@ -243,3 +243,40 @@ pub struct ApprovalList {
     /// which is not the same as there being none.
     pub signin_accounts: Option<Vec<SigninAccountView>>,
 }
+
+/// One `~/.ssh/config` host entry returned by `cmd_runner_discover_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveredSshHost {
+    pub alias: String,
+    pub hostname: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub proxy_jump: Option<String>,
+    pub registered: bool,
+    pub registered_runner_id: Option<String>,
+    pub registered_runner_label: Option<String>,
+}
+
+/// One Tailscale peer returned by `cmd_runner_discover_hosts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveredTailscalePeer {
+    pub alias: String,
+    pub hostname: String,
+    pub dns_name: Option<String>,
+    pub tailscale_ips: Vec<String>,
+    pub os: Option<String>,
+    pub online: bool,
+    pub registered: bool,
+    pub registered_runner_id: Option<String>,
+    pub registered_runner_label: Option<String>,
+}
+
+/// `cmd_runner_discover_hosts`: Include-aware SSH config hosts and read-only Tailscale peers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiscoveredHosts {
+    pub ssh_hosts: Vec<DiscoveredSshHost>,
+    pub ssh_truncated: bool,
+    pub tailscale_available: bool,
+    pub tailscale_note: Option<String>,
+    pub tailscale_peers: Vec<DiscoveredTailscalePeer>,
+}
