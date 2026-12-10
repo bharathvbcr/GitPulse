@@ -38,8 +38,9 @@
 </script>
 
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { diagnostics } from "../diagnostics/diagnostics";
-  import { toastStore } from "../stores/toastStore";
+  import { reportLazyMountFailure } from "./lazyMountRetry";
 
   /**
    * Mounts a deferred component with props, rendering NOTHING until it lands.
@@ -61,15 +62,40 @@
     name: string;
     /** Spread onto the component once it resolves. */
     props?: Record<string, unknown>;
+    /** Called when the chunk import rejects so latched callers can reset. */
+    onError?: (error: unknown) => void;
+    /** Called after a toast retry succeeds so unmounted overlays can reopen. */
+    onRetry?: () => void;
   }
 
-  let { load, name, props = {} }: Props = $props();
+  let { load, name, props = {}, onError, onRetry }: Props = $props();
 
   let view = $derived(resolved.get(load));
+  /** Bumped by Try again to re-run the load effect for the same loader. */
+  let attempt = $state(0);
+  let mounted = true;
+  let retryResolve: ((succeeded: boolean) => void) | null = null;
+
+  function settleRetry(succeeded: boolean) {
+    if (!retryResolve) return;
+    const resolve = retryResolve;
+    retryResolve = null;
+    resolve(succeeded);
+  }
+
+  onDestroy(() => {
+    mounted = false;
+    settleRetry(true);
+  });
 
   $effect(() => {
     const loader = load;
-    if (resolved.has(loader)) return;
+    // Read so a retry re-runs this effect; the loader identity has not changed.
+    void attempt;
+    if (resolved.has(loader)) {
+      settleRetry(true);
+      return;
+    }
     // Guarded like LazyView's: the caller can close and unmount before the
     // chunk lands, and a late failure from an abandoned load must not raise a
     // toast about something the user is no longer waiting for.
@@ -77,13 +103,32 @@
     loader().then(
       (module) => {
         resolved.set(loader, module.default);
+        const wasRetry = retryResolve !== null;
+        settleRetry(true);
+        if (wasRetry) onRetry?.();
       },
       (error: unknown) => {
         if (cancelled) return;
-        diagnostics.error(`lazy-mount:${name}`, error);
-        toastStore.error(
-          `${name} couldn't be loaded. It ships as its own chunk, so this means the install is incomplete — reopening the window retries it.`,
-        );
+        if (retryResolve) {
+          diagnostics.error(`lazy-mount:${name}`, error);
+          onError?.(error);
+          settleRetry(false);
+          return;
+        }
+        reportLazyMountFailure(error, {
+          name,
+          load: loader,
+          isResolved: () => resolved.has(loader),
+          setResolved: (component) => resolved.set(loader, component),
+          isMounted: () => mounted,
+          retryMounted: () =>
+            new Promise<boolean>((resolve) => {
+              retryResolve = resolve;
+              attempt += 1;
+            }),
+          onError,
+          onRetry,
+        });
       },
     );
     return () => {
