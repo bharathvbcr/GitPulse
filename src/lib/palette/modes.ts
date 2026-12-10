@@ -30,7 +30,7 @@ export const PALETTE_MODES: ReadonlyArray<{ mode: PaletteMode; prefix: string; l
   { mode: "commits", prefix: "#", label: "Commits", hint: "Search loaded history by hash, message or author" },
   { mode: "branches", prefix: "@", label: "Branches", hint: "Search local and remote branches" },
   { mode: "symbols", prefix: ":", label: "Symbols", hint: "Search the active repository's code map" },
-  { mode: "workspace", prefix: "::", label: "Workspace", hint: "Search registered repositories; append ~ for TF-IDF name ranking" },
+  { mode: "workspace", prefix: "::", label: "Workspace", hint: "Search registered repositories; append ~ for fuzzy name ranking" },
   { mode: "help", prefix: "?", label: "Help", hint: "Discover search modes and keyboard shortcuts" },
 ];
 

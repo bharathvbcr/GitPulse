@@ -80,12 +80,12 @@ export const WELCOME_PILLARS: readonly WelcomePillar[] = [
   {
     id: "git-views",
     title: "Git + 5 Views",
-    detail: "Work, Mavi, Code, History, and Insights across 11 focused lenses.",
+    detail: "Work, Threads, Code, History, and Insights across 11 focused lenses.",
   },
   {
     id: "agents-worktrees",
     title: "Parallel Agents + Worktrees",
-    detail: "Live sessions, collision radar, peer inbox, and isolated checkouts.",
+    detail: "Live agent threads, conflict radar, shared inbox, and isolated worktrees.",
   },
   {
     id: "task-board",
@@ -95,7 +95,7 @@ export const WELCOME_PILLARS: readonly WelcomePillar[] = [
   {
     id: "local-privacy",
     title: "Local-First Privacy",
-    detail: "Explicit repository trust, on-demand OS prompts, zero hardware spying.",
+    detail: "Explicit repository trust, policy checks, and local-only commit helpers.",
   },
 ];
 
@@ -124,7 +124,7 @@ export function workspaceSurfaces(os: HostOS): readonly WorkspaceSurfaceCard[] {
       id: "dock",
       name: "Terminal Dock",
       shortcut: shortcutTextLabel("⌃`", os),
-      summary: "Nested splits, Browser pane, and persistent waylode-ptyd shells across view switches.",
+      summary: "Nested splits, Browser pane, and persistent background terminal host shells across view switches.",
     },
   ];
 }
@@ -148,13 +148,13 @@ export const AGENT_TOOL_HIGHLIGHTS: readonly OptionalToolHighlight[] = [
   },
   {
     id: "devmap",
-    name: "DevCouncil (DevMap + Analysis)",
+    name: "Code analysis (Code map + checks)",
     badge: "Optional CLI",
-    summary: "Structural code map (DevMap) for Code → Map plus dcstore, dcverify, and dcgrep for Manvi.",
+    summary: "Structural code map for Code → Map plus local index and verification tools.",
   },
   {
     id: "manvi",
-    name: "Manvi",
+    name: "Policy checks",
     badge: "Optional CLI",
     summary: "Local command policy gate, build leases, and optional local AI model routing.",
   },

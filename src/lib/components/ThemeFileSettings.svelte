@@ -243,7 +243,10 @@
   {/if}
 
   <p class="text-micro text-textMuted">
-    Save, Export and Copy JSON use the name above. Import supports <code>.waylode-theme.json</code> (and legacy <code>.gitpulse-theme.json</code>) and VS Code
+    Save, Export and Copy JSON use the name above. Import supports <code>.waylode-theme.json</code> and VS Code
     <code>.json</code>/<code>.jsonc</code>/<code>.vsix</code> color themes. CSS, URLs, filters and layering are refused.
+  </p>
+  <p class="text-micro text-textMuted">
+    Legacy compatibility: older <code>.gitpulse-theme.json</code> theme files are still accepted on import.
   </p>
 </div>

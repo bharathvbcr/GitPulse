@@ -64,7 +64,7 @@ export function scheduleSearch(request: SearchRequest, publish: (result: SearchR
         result.workspace = response.items;
         result.repos = registry.repos;
         const notes: string[] = [];
-        if (request.semantic) notes.push("TF-IDF name ranking");
+        if (request.semantic) notes.push("fuzzy name ranking");
         if (response.unavailable.length) {
           notes.push(
             boundedJoin(

@@ -495,8 +495,8 @@ describe("design-lint rule 14: banned UI terms", () => {
 
   it("accepts the search filter operator \"repo:\" and still fails \"repo\" in prose, a capitalized label or a colon elsewhere", () => {
     expect(rule14("<p>Narrow with repo: or label: to reach the rest</p>")).toEqual([]);
-    expect(rule14("<p>Narrow with repo:gitpulse</p>")).toEqual([]);
-    expect(rule14("<p>Repo: gitpulse</p>")).toHaveLength(1);
+    expect(rule14("<p>Narrow with repo:waylode</p>")).toEqual([]);
+    expect(rule14("<p>Repo: waylode</p>")).toHaveLength(1);
     expect(rule14("<p>Open this repo: it is large</p>")).toHaveLength(1);
     expect(rule14("<p>Open this repo now</p>")).toHaveLength(1);
     expect(rule14("<p>Pick a repo</p>")).toHaveLength(1);
@@ -581,7 +581,9 @@ describe("design-lint rule 14: banned UI terms", () => {
   it("the linter and the vocabulary agree: every listed term is a hit in text, via the shared list", async () => {
     const { BANNED_UI_TERMS } = await import("../src/lib/ui/copy/vocabulary");
     const samples: Record<string, string> = {
-      "code graph": "code graph", "repo map": "repo map", codeintel: "codeintel", devmap: "devmap", MANVI: "MANVI",
+      "code graph": "code graph", "repo map": "repo map", codeintel: "codeintel", devmap: "DevMap",
+      DevCouncil: "DevCouncil", Lappi: "Lappi", "Pure-ODB": "Pure-ODB", "ODB tree": "ODB tree",
+      "TF-IDF": "TF-IDF", "waylode-ptyd": "waylode-ptyd", gitpulse: "GitPulse", MANVI: "MANVI",
       harness: "harness", sidecar: "sidecar", posture: "posture", attempt: "attempt", lane: "lane",
       "linked checkout": "linked checkout", ticket: "ticket", repo: "repo", project: "project", Preferences: "Preferences",
       Options: "Options", "min rung": "min rung", rung: "rung", "ledger record": "ledger record", "generation N": "generation 12",
@@ -924,7 +926,7 @@ describe("the committed gate config", () => {
     for (const e of cfg.deferred) expect(e.owner).not.toBe("");
   });
 
-  it("allow-lists nothing but the brand marks (rule 4), the model picker's invisible native select (rule 12), Firebase's own word \"project\" two agent prompts and the embedded browser's reload (rule 14)", () => {
+  it("allow-lists only approved brand marks (rule 4), native select overlay (rule 12), and narrow rule 14 exemptions", () => {
     const cfg = readGateConfig(configFile);
     expect(cfg.allow.map((e) => `${e.rule}:${e.file}${e.term ? `:${e.term}` : ""}`)).toEqual([
       "4:src/lib/components/Logo.svelte",
@@ -934,6 +936,24 @@ describe("the committed gate config", () => {
       "14:src/lib/secrets/agentPrompt.ts:project",
       "14:src/lib/components/BrowserSession.svelte:Reload",
       "12:src/lib/components/HarnessBadge.svelte:<select>",
+      "14:src/lib/components/DevcouncilSuitePanel.svelte:DevCouncil",
+      "14:src/lib/components/onboarding/SetupWizard.svelte:DevCouncil",
+      "14:src/lib/components/onboarding/SetupWizard.svelte:devmap",
+      "14:src/lib/tools/devcouncilInstall.ts:DevCouncil",
+      "14:src/lib/tools/devcouncilInstall.ts:devmap",
+      "14:src/lib/tools/agentConnect.ts:DevCouncil",
+      "14:src/lib/tools/agentConnect.ts:gitpulse",
+      "14:src/lib/ui/settingsCatalog.ts:devmap",
+      "14:src/lib/ui/settingsGroups.ts:devmap",
+      "14:src/lib/ui/settingsSections.ts:devmap",
+      "14:src/lib/components/BrowserSession.svelte:gitpulse",
+      "14:src/lib/components/GitHubPanel.svelte:gitpulse",
+      "14:src/lib/components/ReflogViewer.svelte:gitpulse",
+      "14:src/lib/components/TaskHandoffForm.svelte:gitpulse",
+      "14:src/lib/components/ThemeFileSettings.svelte:gitpulse",
+      "14:src/lib/components/TurnCheckpointsPanel.svelte:gitpulse",
+      "14:src/lib/components/WorktreesPanel.svelte:gitpulse",
+      "14:src/lib/workbench/verifyStatus.ts:DevCouncil",
     ]);
   });
 

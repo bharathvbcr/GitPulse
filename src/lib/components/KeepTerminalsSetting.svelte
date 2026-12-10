@@ -102,10 +102,10 @@
     {#if $hostPlatform.os === "windows" && !runningInHost}
       On Windows, terminal sessions run inside Waylode and end when Waylode quits.
     {:else if backend && !runningInHost}
-      The terminal host (<code>waylode-ptyd</code>) is not active for this session, so terminal sessions run inside
+      The background terminal host is not active for this session, so terminal sessions run inside
       Waylode and end when Waylode quits.
     {:else}
-      Terminal sessions run in a separate host process (<code>waylode-ptyd</code>), so quitting Waylode — or Waylode
+      Terminal sessions run in a separate background terminal host, so quitting Waylode — or Waylode
       crashing — does not end them. The next launch lists them, replays buffered output, and reconciles any that
       finished; quitting asks whether to stop them or leave them running.
     {/if}

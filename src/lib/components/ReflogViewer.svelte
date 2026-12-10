@@ -329,7 +329,7 @@
       {:else if $filterStore.searchQuery.trim() && entries.length > 0}
         {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match
       {:else}
-        HEAD's reflog · {plural(entries.length, "entry", "entries")}
+        Branch movement log (HEAD) · {plural(entries.length, "entry", "entries")}
       {/if}
     </span>
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
@@ -350,20 +350,20 @@
     {:else if entries.length === 0}
       <EmptyState
         icon={History}
-        title="No reflog entries"
+        title="No recent branch movements"
         hint="Reference updates (commits, checkouts, resets, merges) will appear here."
       />
     {:else if shown.length === 0}
       <EmptyState
         icon={History}
-        title="No reflog entries match"
+        title="No branch movements match"
         hint="The commit filter narrows the entries already loaded. Clear it to see them all."
       />
     {:else}
       {#if entries.length >= REFLOG_ENTRY_LIMIT}
         <div class="shrink-0 px-3 pt-2">
           <div class="gp-notice text-meta" data-tone="warn" role="status">
-            Showing the 200 most recent reflog entries. Older reflog history may exist.
+            Showing the 200 most recent branch movements. Older history may exist.
           </div>
         </div>
       {/if}

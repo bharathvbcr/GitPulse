@@ -371,8 +371,8 @@ export async function runInstallStack(
     if (needDevcouncil) {
       const label =
         preset === "analysis"
-          ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep)…"
-          : "Installing DevMap…";
+          ? "Installing Code analysis suite…"
+          : "Installing Code map…";
       if (!(await installOne("devmap", label, preset))) {
         return false;
       }

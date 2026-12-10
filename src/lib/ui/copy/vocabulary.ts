@@ -225,9 +225,51 @@ export const BANNED_UI_TERMS: readonly BannedTerm[] = [
   },
   {
     term: "devmap",
-    pattern: /(?<![\w./-])devmap(?![\w/-])/,
+    pattern: /(?<![\w./-])devmap(?![\w/-])/i,
     use: "code map",
-    note: "Case-sensitive: lowercase only. DevMap may name the CLI in Settings → Agents, which the lint cannot see. Paths (devmap/…, .devmap) are excluded; a CLI command in a code-formatted span is not and needs a human look.",
+    note: "Case-insensitive: catches both DevMap and devmap outside allow-listed Settings → Agents CLI installer rows. Paths (devmap/…, .devmap) are excluded.",
+  },
+  {
+    term: "DevCouncil",
+    pattern: /\bdevcouncil\b/i,
+    use: "code analysis",
+    note: "Internal suite codename. Allowed only in Settings → Agents CLI installer rows via design-lint.config.json.",
+  },
+  {
+    term: "Lappi",
+    pattern: /\blappi\b/i,
+    use: "commit type helper",
+    note: "Internal codename for the local commit-type classifier.",
+  },
+  {
+    term: "Pure-ODB",
+    pattern: /\bpure-odb\b/i,
+    use: "saved",
+    note: "Internal Git object-database jargon.",
+  },
+  {
+    term: "ODB tree",
+    pattern: /\bodb trees?\b/i,
+    use: "resolved snapshot",
+    note: "Internal Git object-database jargon.",
+  },
+  {
+    term: "TF-IDF",
+    pattern: /\btf-idf\b/i,
+    use: "fuzzy",
+    note: "Low-level ranking algorithm jargon.",
+  },
+  {
+    term: "waylode-ptyd",
+    pattern: /\bwaylode-ptyd\b/i,
+    use: "background terminal host",
+    note: "Internal daemon binary name.",
+  },
+  {
+    term: "gitpulse",
+    pattern: /\bgitpulse\b/i,
+    use: "Waylode",
+    note: "Legacy brand name. Exempt only where legacy compatibility or wire/CLI identifiers must be named.",
   },
   {
     term: "MANVI",
