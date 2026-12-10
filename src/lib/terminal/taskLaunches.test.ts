@@ -83,8 +83,17 @@ describe("resumed conversations in the task terminal queue", () => {
     expect(get(taskTerminalRequests)).toEqual([]);
   });
 
-  it("refuses a resume Claude Code could not act on", () => {
-    for (const [provider, sessionId] of [["codex", SESSION], ["claude", "run-1"], ["claude", `${SESSION}x`], ["claude", ""]] as const) {
+  it("accepts a codex resume with a canonical UUID", () => {
+    enqueueTaskTerminal({ runId: "codex-1", repoPath: "/one", provider: "codex", title: "Codex", resume: { sessionId: SESSION, mode: "edit" } });
+    expect(get(taskTerminalRequests)).toHaveLength(1);
+    expect(get(taskTerminalRequests)[0]?.provider).toBe("codex");
+    expect(get(taskTerminalRequests)[0]?.resume?.sessionId).toBe(SESSION);
+    consumeTaskTerminalRequest(get(taskTerminalRequests)[0]);
+    expect(get(taskTerminalRequests)).toEqual([]);
+  });
+
+  it("refuses a resume with an unsupported provider or malformed session id", () => {
+    for (const [provider, sessionId] of [["shell", SESSION], ["codex", "run-1"], ["codex", "__agy_continue__"], ["claude", "run-1"], ["claude", `${SESSION}x`], ["claude", ""]] as const) {
       expect(() => enqueueTaskTerminal({ runId: "a", repoPath: "/one", provider, title: "First", resume: { sessionId, mode: "edit" } })).toThrow(/resumed/);
     }
     expect(get(taskTerminalRequests)).toEqual([]);

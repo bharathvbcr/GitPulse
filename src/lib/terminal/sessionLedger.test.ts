@@ -338,6 +338,62 @@ describe("sessionLedger store dismissal and reopen lifecycle (S2-03 & S2-05)", (
     expect(enqueued[0]?.title).toBe("Fixing zoomed split unread state");
   });
 
+  it("reopens a resumable Codex offer with its recorded mode and ledgerRowId, and rejects unresumable Codex offers", async () => {
+    const codexOffer = makeOffer({
+      row_id: "row-codex-1",
+      launcher: "codex",
+      native_id: UUID_1,
+      repo_path: "/work/repo",
+      start_dir: null,
+      cwd: "/work/repo",
+      mode: "edit",
+      end_state: "lost",
+      resumable: true,
+      reason: null,
+    });
+    setSessionLedgerViewForTest({ offers: [codexOffer], reopenable_count: 1, unreadable_count: 0 });
+    const enqueued: TaskTerminalRequest[] = [];
+    const outcome = await reopenSessionLedgerOffer(codexOffer, {
+      check: async () => ({ offer: codexOffer }),
+      repo: {
+        showRepositorySurface: () => {},
+        snapshot: () => ({ openTabs: [{ id: "tab-1", path: "/work/repo" }], activeTabId: "tab-1" }),
+        activateTab: async () => {},
+        openRepo: async () => true,
+        setTerminalOpen: () => true,
+        identity: { caseInsensitive: false },
+      },
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(outcome.reopened).toBe(true);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]).toMatchObject({
+      provider: "codex",
+      repoPath: "/work/repo",
+      resume: {
+        sessionId: UUID_1,
+        mode: "edit",
+        ledgerRowId: "row-codex-1",
+      },
+    });
+
+    const ambiguousCodex = makeOffer({
+      row_id: "row-codex-ambig",
+      launcher: "codex",
+      native_id: null,
+      resumable: false,
+      reason: "Multiple Codex transcripts (2) matched this checkout and launch window; cannot safely determine which thread to resume.",
+    });
+    setSessionLedgerViewForTest({ offers: [ambiguousCodex], reopenable_count: 0, unreadable_count: 0 });
+    const blocked = await reopenSessionLedgerOffer(ambiguousCodex, {
+      check: async () => ({ offer: ambiguousCodex }),
+      enqueue: (req) => enqueued.push(req),
+    });
+    expect(blocked.reopened).toBe(false);
+    expect(blocked.error).toContain("Multiple Codex transcripts");
+    expect(enqueued).toHaveLength(1);
+  });
+
   it("normalizes malformed or non-object session ledger IPC payloads safely at the boundary", async () => {
     const { normalizeSessionLedgerView } = await import("./sessionLedger");
     expect(normalizeSessionLedgerView([])).toEqual({

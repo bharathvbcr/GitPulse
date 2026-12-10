@@ -395,8 +395,8 @@ impl Request {
                 if !crate::alerts::bridge::valid_key(terminal_id) {
                     return Err("agent session terminal_id is invalid".into());
                 }
-                if !matches!(agent.as_str(), "agy" | "claude") {
-                    return Err("agent session kind must be agy or claude".into());
+                if !matches!(agent.as_str(), "agy" | "claude" | "codex") {
+                    return Err("agent session kind must be agy, claude, or codex".into());
                 }
                 if !crate::workbench::terminal_command::is_canonical_uuid(conversation_id) {
                     return Err("agent session conversation_id must be a canonical UUID".into());

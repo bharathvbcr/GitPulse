@@ -591,7 +591,7 @@ export function openTab(state: TabState, launcher: TabKind, launch?: string | Ta
         tab.launchName = launchLabel;
       }
     } else {
-      if ((launcher !== "claude" && launcher !== "agy") || !isResumableSessionRef(task.resume.sessionId, launcher)) return state;
+      if ((launcher !== "claude" && launcher !== "agy" && launcher !== "codex") || !isResumableSessionRef(task.resume.sessionId, launcher)) return state;
       const suffix = task.resume.ledgerRowId ? "(reopened)" : "(resumed)";
       const launchLabel = cleanTabName(`${task.title} ${suffix}`, 120) || undefined;
       tab.resume = { ...task.resume, ...(task.runId ? { runId: task.runId } : {}) };
