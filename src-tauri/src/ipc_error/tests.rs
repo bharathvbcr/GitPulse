@@ -112,6 +112,15 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             );
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
         }
+        IpcErrorKind::RunnerRefused => {
+            let refused = crate::runner::error::RunnerError::Refused(
+                crate::runner::error::RunnerRefusal::new(
+                    crate::runner::error::Code::HostKeyUnknown,
+                    message,
+                ),
+            );
+            run_command(|| Err::<(), _>(refused.into_command_error())).expect_err("the body failed")
+        }
         _ => written_as(kind, message),
     }
 }
@@ -148,7 +157,8 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::AiEndpointUnconfirmed
             | IpcErrorKind::ReadCancelled
             | IpcErrorKind::SecretScanBlocked
-            | IpcErrorKind::EditorNotFound => {}
+            | IpcErrorKind::EditorNotFound
+            | IpcErrorKind::RunnerRefused => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();

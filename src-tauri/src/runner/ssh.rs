@@ -390,18 +390,31 @@ impl Run {
     }
 }
 
-/// Which code an ssh-level failure (exit 255) is, from OpenSSH's own words. The
-/// changed-key warning is checked before the unknown-key one, because it ends
-/// with the same "Host key verification failed." line.
-pub fn classify_failure(stderr: &str) -> RunnerRefusal {
-    let lower = stderr.to_ascii_lowercase();
+/// Classifies known OpenSSH transport, host-key, and authentication failures
+/// from `stderr`, returning `None` when the text does not match a known OpenSSH
+/// failure pattern (e.g. a non-SSH git error). Every returned refusal carries
+/// the redacted OpenSSH stderr in `diagnostic` and a backend-authored
+/// `recovery_hint`.
+///
+/// The changed-key warning is checked before the unknown-key one, because it
+/// ends with the same "Host key verification failed." line.
+pub fn try_classify_failure(stderr: &str) -> Option<RunnerRefusal> {
+    let diag = stderr_tail(stderr.as_bytes());
+    let lower = diag.to_ascii_lowercase();
     let has = |needle: &str| lower.contains(needle);
     if has("remote host identification has changed") || (has("offending") && has("key in")) {
-        return RunnerRefusal::new(
-            Code::HostKeyChanged,
-            format!(
-                "The runner's SSH host key is not the one on record, so Waylode refused to \
-                 connect. OpenSSH said: {stderr}"
+        return Some(
+            RunnerRefusal::new(
+                Code::HostKeyChanged,
+                format!(
+                    "The runner's SSH host key is not the one on record, so Waylode refused to \
+                     connect. OpenSSH said: {diag}"
+                ),
+            )
+            .with_diagnostic(&diag)
+            .with_recovery_hint(
+                "The host key differs from the one on record. Find out why before trusting this \
+                 machine; Waylode will not connect.",
             ),
         );
     }
@@ -410,38 +423,93 @@ pub fn classify_failure(stderr: &str) -> RunnerRefusal {
     // the wrong way. It is checked before the unknown-key words below, because
     // OpenSSH can follow it with "Host key verification failed." too.
     if has("no matching host key type") || has("no matching host key") {
-        return RunnerRefusal::new(
-            Code::HostKeyAlgorithm,
-            format!(
-                "SSH and the runner share no host key algorithm, so the connection was refused \
-                 before any key could be checked. This is a configuration mismatch (an old \
-                 OpenSSH on one side, or a HostKeyAlgorithms setting in ~/.ssh/config), not an \
-                 unknown key. OpenSSH said: {stderr}"
+        return Some(
+            RunnerRefusal::new(
+                Code::HostKeyAlgorithm,
+                format!(
+                    "SSH and the runner share no host key algorithm, so the connection was refused \
+                     before any key could be checked. This is a configuration mismatch (an old \
+                     OpenSSH on one side, or a HostKeyAlgorithms setting in ~/.ssh/config), not an \
+                     unknown key. OpenSSH said: {diag}"
+                ),
+            )
+            .with_diagnostic(&diag)
+            .with_recovery_hint(
+                "SSH and the runner share no host key algorithm. That is a configuration mismatch, \
+                 not an unknown key; fix it in ~/.ssh/config or on the runner.",
             ),
         );
     }
     if has("host key verification failed") || has("strict checking") || has("is not known") {
-        return RunnerRefusal::new(
-            Code::HostKeyUnknown,
-            "The runner's SSH host key is not in known_hosts. Waylode never accepts an unknown \
-             key: pin the host public key when adding the runner or verify the fingerprint in \
-             OpenSSH first.",
+        return Some(
+            RunnerRefusal::new(
+                Code::HostKeyUnknown,
+                "The runner's SSH host key is not in known_hosts. Waylode never accepts an unknown \
+                 key: pin the host public key when adding the runner or verify the fingerprint in \
+                 OpenSSH first.",
+            )
+            .with_diagnostic(&diag)
+            .with_recovery_hint(
+                "Waylode never accepts an unknown host key. Scan and confirm the fingerprint, or \
+                 paste the host's public key or @cert-authority line when adding the runner.",
+            ),
         );
     }
     if has("permission denied")
         || has("authentication failed")
         || has("too many authentication failures")
     {
-        return RunnerRefusal::new(
-            Code::SshAuthFailed,
-            "SSH could not authenticate to the runner without a prompt. Load the key into your \
-             agent (ssh-add) or use a key without a passphrase, then try again.",
+        return Some(
+            RunnerRefusal::new(
+                Code::SshAuthFailed,
+                "SSH could not authenticate to the runner without a prompt. Load the key into your \
+                 agent (ssh-add) or use a key without a passphrase, then try again.",
+            )
+            .with_diagnostic(&diag)
+            .with_recovery_hint(
+                "SSH needs to sign in without a prompt. Load the key into your agent (ssh-add) or \
+                 check ~/.ssh/config.",
+            ),
         );
     }
-    RunnerRefusal::new(
-        Code::RunnerUnreachable,
-        format!("The runner could not be reached over SSH: {stderr}"),
-    )
+    if has("could not resolve hostname")
+        || has("connection timed out")
+        || has("connection refused")
+        || has("no route to host")
+        || has("operation timed out")
+        || has("network is unreachable")
+        || has("connection closed by")
+        || has("connection reset by peer")
+    {
+        return Some(
+            RunnerRefusal::new(
+                Code::RunnerUnreachable,
+                format!("The runner could not be reached over SSH: {diag}"),
+            )
+            .with_diagnostic(&diag)
+            .with_recovery_hint(
+                "The runner did not answer over SSH. Check that it is on and reachable.",
+            ),
+        );
+    }
+    None
+}
+
+/// Which code an ssh-level failure (exit 255) is, from OpenSSH's own words.
+/// Always populates `diagnostic` with redacted OpenSSH stderr and a
+/// `recovery_hint`.
+pub fn classify_failure(stderr: &str) -> RunnerRefusal {
+    try_classify_failure(stderr).unwrap_or_else(|| {
+        let diag = stderr_tail(stderr.as_bytes());
+        RunnerRefusal::new(
+            Code::RunnerUnreachable,
+            format!("The runner could not be reached over SSH: {diag}"),
+        )
+        .with_diagnostic(&diag)
+        .with_recovery_hint(
+            "The runner did not answer over SSH. Check that it is on and reachable.",
+        )
+    })
 }
 
 /// The ssh `Command` for `argv`, with `GITPULSE_*` removed from its
@@ -1178,5 +1246,54 @@ mod target_hash_tests {
         assert!(resolved_target_hash(b"user fake\nport 22\n").is_err());
         assert!(resolved_target_hash(b"").is_err());
         assert!(resolved_target_hash(b"hostname \nport 22\n").is_err());
+    }
+
+    #[test]
+    fn classify_failure_populates_redacted_diagnostic_and_recovery_hint_for_all_variants() {
+        let cases = [
+            (
+                "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nOffending ED25519 key in /tmp/kh:1",
+                Code::HostKeyChanged,
+            ),
+            (
+                "Unable to negotiate with 10.0.0.1 port 22: no matching host key type found.",
+                Code::HostKeyAlgorithm,
+            ),
+            (
+                "Host key verification failed.\nThe authenticity of host 'mini' can't be established.",
+                Code::HostKeyUnknown,
+            ),
+            (
+                "Permission denied (publickey,keyboard-interactive).",
+                Code::SshAuthFailed,
+            ),
+            (
+                "ssh: connect to host mini port 22: Connection refused",
+                Code::RunnerUnreachable,
+            ),
+            ("unexpected ssh exit 255 message", Code::RunnerUnreachable),
+        ];
+        for (stderr, expected_code) in cases {
+            let refusal = classify_failure(stderr);
+            assert_eq!(refusal.code, expected_code, "{stderr}");
+            let diag = refusal
+                .diagnostic
+                .as_deref()
+                .expect("diagnostic must be populated");
+            assert!(!diag.is_empty(), "empty diagnostic for {stderr}");
+            let hint = refusal
+                .recovery_hint
+                .as_deref()
+                .expect("recovery_hint must be populated");
+            assert!(!hint.is_empty(), "empty recovery_hint for {stderr}");
+            let detail = refusal.detail_json();
+            assert_eq!(detail["code"], expected_code.as_str());
+            assert_eq!(detail["diagnostic"], diag);
+            assert_eq!(detail["recovery_hint"], hint);
+        }
+        assert!(
+            try_classify_failure("fatal: repository '/nope' does not exist").is_none(),
+            "non-SSH git errors must return None from try_classify_failure"
+        );
     }
 }

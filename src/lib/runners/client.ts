@@ -1,4 +1,4 @@
-import { invoke } from "../ipc/invoke";
+import { invoke, readIpcError } from "../ipc/invoke";
 import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
 import { ptyBus } from "../terminal/ptyBus.tauri";
 
@@ -187,15 +187,54 @@ export interface CloudVmsConfigView {
   max_lifetime_s?: number;
 }
 
-/** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
-export function isValidHostPublicKeyFormat(raw: string): boolean {
-  const key = raw.trim();
-  if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
-  const parts = key.split(/\s+/);
-  if (parts.length < 2) return false;
-  const [kind, b64] = parts;
-  if (!kind || (!kind.startsWith("ssh-") && !kind.startsWith("ecdsa-"))) return false;
-  return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+function refusalDetail(error: unknown): Record<string, unknown> | null {
+  const ipc = readIpcError(error);
+  if (ipc?.kind !== "runner_refused" || !ipc.detail || typeof ipc.detail !== "object") {
+    return null;
+  }
+  return ipc.detail as Record<string, unknown>;
+}
+
+/** The backend's refusal code, or null when the failure is not a runner refusal. */
+export function refusalCode(error: unknown): string | null {
+  const code = refusalDetail(error)?.code;
+  return typeof code === "string" && code.trim() ? code.trim() : null;
+}
+
+/** Backend-owned recovery hint attached to a runner refusal, when present. */
+export function refusalRecoveryHint(error: unknown): string | null {
+  const hint = refusalDetail(error)?.recovery_hint;
+  return typeof hint === "string" && hint.trim() ? hint.trim() : null;
+}
+
+/** Sanitized diagnostic detail (e.g. redacted OpenSSH stderr) attached to a runner refusal. */
+export function refusalDiagnostic(error: unknown): string | null {
+  const diag = refusalDetail(error)?.diagnostic;
+  return typeof diag === "string" && diag.trim() ? diag.trim() : null;
+}
+
+const FALLBACK_RECOVERY_HINTS: Record<string, string> = {
+  mac_signin_unavailable: "Save a Claude setup-token in Runners on this Mac, then try again.",
+};
+
+/**
+ * Formats a runner refusal using backend-owned `recovery_hint` and `diagnostic`
+ * fields from `IpcError.detail` when available, returning null for non-refusals.
+ */
+export function runnerRefusalText(error: unknown): string | null {
+  const ipc = readIpcError(error);
+  if (ipc?.kind !== "runner_refused") return null;
+  const parts = [ipc.message.trim()].filter(Boolean);
+  const diagnostic = refusalDiagnostic(error);
+  if (diagnostic && !parts.some((p) => p.includes(diagnostic))) {
+    parts.push(`SSH detail: ${diagnostic}`);
+  }
+  const code = refusalCode(error);
+  const hint = refusalRecoveryHint(error) ?? (code ? FALLBACK_RECOVERY_HINTS[code] ?? null : null);
+  if (hint && !parts.some((p) => p.includes(hint))) {
+    parts.push(hint);
+  }
+  return parts.join(" ");
 }
 
 export function formatCentsUsd(cents: number): string {
@@ -228,8 +267,8 @@ export function addRunner(
   return invoke<RunnerView>("cmd_runner_add", {
     alias: alias.trim(),
     label: label?.trim() ? label.trim() : null,
-    hostPublicKey: hostPublicKey?.trim() ? hostPublicKey.trim() : null,
-    hostCaLine: hostCaLine?.trim() ? hostCaLine.trim() : null,
+    hostPublicKey: hostPublicKey === undefined || hostPublicKey === null ? null : hostPublicKey.trim(),
+    hostCaLine: hostCaLine === undefined || hostCaLine === null ? null : hostCaLine.trim(),
   });
 }
 

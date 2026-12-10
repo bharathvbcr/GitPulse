@@ -4432,6 +4432,11 @@ fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
     w.advance(5 * 24 * 60 * 60 * 1000);
     let sid = w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish(), "the tab's command ran to the end");
+    assert!(
+        w.service
+            .wait_for_handoff(&sid, std::time::Duration::from_secs(10)),
+        "background handoff finished"
+    );
 
     // It reached the agent's environment, and the agent proved it without saying it.
     assert_eq!(
@@ -4583,11 +4588,20 @@ fn no_token_in_the_keychain_is_a_refusal_not_an_empty_token() {
     let before = w.log().len();
     let refused = w.start(repo.path(), &runner, &RunningTabs::new());
     let error = refused.expect_err("refused");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("no Claude sign-in token"),
         "{}",
         error.message()
+    );
+    let ipc = crate::ipc_error::IpcError::from(error);
+    let detail = ipc.detail.expect("detail present");
+    assert_eq!(detail["code"], "mac_signin_unavailable");
+    assert!(
+        detail["recovery_hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("Keychain")),
+        "expected Keychain recovery_hint: {detail}"
     );
     // Reading where the alias goes (`ssh -G`, which connects to nothing and
     // logs no command) is all that was asked of ssh.
@@ -5136,7 +5150,7 @@ fn a_named_account_without_a_token_is_refused_by_name() {
     let error = w
         .start(repo.path(), &runner, &RunningTabs::new())
         .expect_err("refused");
-    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert_eq!(error.code(), Some(Code::MacSigninUnavailable));
     assert!(
         error.message().contains("the 'work' account"),
         "{}",
@@ -5194,4 +5208,223 @@ fn turning_the_switch_off_forgets_the_account() {
     w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
+}
+
+#[test]
+fn classify_git_transport_delegates_all_openssh_patterns_to_ssh_try_classify_failure() {
+    let cases = [
+        (
+            "Unable to negotiate with 10.0.0.1 port 22: no matching host key type found.",
+            Code::HostKeyAlgorithm,
+        ),
+        (
+            "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nOffending key in /tmp/kh:1",
+            Code::HostKeyChanged,
+        ),
+        ("Host key verification failed.", Code::HostKeyUnknown),
+        (
+            "Received disconnect from 10.0.0.1: Too many authentication failures",
+            Code::SshAuthFailed,
+        ),
+        ("Permission denied (publickey).", Code::SshAuthFailed),
+        (
+            "ssh: connect to host mini port 22: Connection refused",
+            Code::RunnerUnreachable,
+        ),
+        (
+            "fatal: repository '/srv/missing.git' does not exist",
+            Code::RemoteFailed,
+        ),
+    ];
+    for (msg, expected) in cases {
+        let refusal = super::service::classify_git_transport(msg);
+        assert_eq!(refusal.code, expected, "{msg}");
+        assert!(
+            refusal.diagnostic.is_some(),
+            "expected diagnostic for {msg}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn async_mac_signin_returns_immediately_and_delivers_after_delayed_interactive_login() {
+    use super::service::{SigninHandoffEvent, SigninHandoffStatus, SigninStatusSink};
+
+    struct DelayedTab {
+        delay: std::time::Duration,
+        events: Arc<Mutex<Vec<SigninHandoffEvent>>>,
+        handle: Mutex<Option<std::thread::JoinHandle<bool>>>,
+        spawned_at: Mutex<Option<std::time::Instant>>,
+        tab_ran: Arc<AtomicBool>,
+    }
+
+    impl TabSpawner for DelayedTab {
+        fn spawn(&self, tab: &TabSpec) -> Result<TerminalSpawned, CommandError> {
+            let program = tab.program.clone();
+            let args = tab.args.clone();
+            let delay = self.delay;
+            let tab_ran = self.tab_ran.clone();
+            *self.spawned_at.lock().unwrap() = Some(std::time::Instant::now());
+            // Simulate a user spending time at an interactive SSH passphrase /
+            // YubiKey prompt before the remote `start.sh` opens `token.pipe`.
+            let join = std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                tab_ran.store(true, Ordering::SeqCst);
+                Command::new(&program)
+                    .args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            });
+            *self.handle.lock().unwrap() = Some(join);
+            Ok(TerminalSpawned {
+                id: "term-delayed".into(),
+                shell: tab.program.clone(),
+                cwd: tab.repo_path.clone(),
+                isolation: None,
+            })
+        }
+
+        fn signin_status_sink(&self) -> Option<SigninStatusSink> {
+            let events = self.events.clone();
+            Some(Arc::new(move |ev| {
+                events.lock().unwrap().push(ev);
+            }))
+        }
+    }
+
+    let (w, runner, approval) = signed_in_world();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .expect("turned on");
+    // Short slice timeout so the first delivery slice times out while the user
+    // is still "typing a passphrase", and a subsequent slice delivers cleanly.
+    w.service
+        .set_mac_signin_attempt_timeout_for_test(Some(std::time::Duration::from_millis(300)));
+
+    let repo = laptop();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let tab_ran = Arc::new(AtomicBool::new(false));
+    let spawner = DelayedTab {
+        delay: std::time::Duration::from_millis(750),
+        events: events.clone(),
+        handle: Mutex::new(None),
+        spawned_at: Mutex::new(None),
+        tab_ran: tab_ran.clone(),
+    };
+
+    let sid = w.start(repo.path(), &runner, &spawner).expect("started");
+    let post_spawn_elapsed = spawner
+        .spawned_at
+        .lock()
+        .unwrap()
+        .expect("spawn recorded")
+        .elapsed();
+    assert!(
+        !tab_ran.load(Ordering::SeqCst),
+        "cmd_runner_start should return before the delayed interactive SSH login completes"
+    );
+    assert!(
+        post_spawn_elapsed < std::time::Duration::from_millis(500),
+        "cmd_runner_start should return immediately after spawn, took {post_spawn_elapsed:?}"
+    );
+
+    let tab_ok = spawner
+        .handle
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(tab_ok, "delayed tab succeeded after async token handoff");
+    assert!(
+        w.service
+            .wait_for_handoff(&sid, std::time::Duration::from_secs(10)),
+        "background handoff finished"
+    );
+    assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
+
+    let recorded = events.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e.status == SigninHandoffStatus::Waiting),
+        "expected Waiting event: {recorded:?}"
+    );
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e.status == SigninHandoffStatus::Delivered),
+        "expected Delivered event: {recorded:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn async_mac_signin_aborts_cleanly_when_terminal_tab_closes_before_handoff() {
+    use super::service::{SigninHandoffEvent, SigninHandoffStatus, SigninStatusSink};
+
+    struct NeverOpensPipeTab {
+        events: Arc<Mutex<Vec<SigninHandoffEvent>>>,
+    }
+
+    impl TabSpawner for NeverOpensPipeTab {
+        fn spawn(&self, tab: &TabSpec) -> Result<TerminalSpawned, CommandError> {
+            Ok(TerminalSpawned {
+                id: "term-cancel-me".into(),
+                shell: tab.program.clone(),
+                cwd: tab.repo_path.clone(),
+                isolation: None,
+            })
+        }
+
+        fn signin_status_sink(&self) -> Option<SigninStatusSink> {
+            let events = self.events.clone();
+            Some(Arc::new(move |ev| {
+                events.lock().unwrap().push(ev);
+            }))
+        }
+    }
+
+    let (w, runner, approval) = signed_in_world();
+    w.service
+        .approval_set_mac_signin(&approval, true, None)
+        .expect("turned on");
+    w.service
+        .set_mac_signin_attempt_timeout_for_test(Some(std::time::Duration::from_millis(250)));
+
+    let repo = laptop();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let spawner = NeverOpensPipeTab {
+        events: events.clone(),
+    };
+    let sid = w.start(repo.path(), &runner, &spawner).expect("started");
+
+    // Simulate closing the terminal tab before SSH auth completes.
+    assert!(w.service.cancel_mac_signin_for_terminal("term-cancel-me"));
+    assert!(
+        w.service
+            .wait_for_handoff(&sid, std::time::Duration::from_secs(5)),
+        "cancelled handoff stopped promptly"
+    );
+
+    let recorded = events.lock().unwrap();
+    assert!(
+        recorded
+            .iter()
+            .any(|e| e.status == SigninHandoffStatus::Cancelled),
+        "expected Cancelled event: {recorded:?}"
+    );
+    assert!(
+        !recorded
+            .iter()
+            .any(|e| e.status == SigninHandoffStatus::Delivered),
+        "must never report Delivered after cancellation: {recorded:?}"
+    );
+    assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
 }

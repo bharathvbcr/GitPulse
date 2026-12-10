@@ -1,10 +1,15 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const invokeMock = vi.fn();
-vi.mock("../ipc/invoke", () => ({
-  invoke: (...args: unknown[]) => invokeMock(...args),
-}));
+vi.mock("../ipc/invoke", async () => {
+  const actual = await vi.importActual<typeof import("../ipc/invoke")>("../ipc/invoke");
+  return {
+    ...actual,
+    invoke: (...args: unknown[]) => invokeMock(...args),
+  };
+});
 
+import { IpcError } from "../ipc/invoke";
 import {
   addRunner,
   bringBackRunnerSession,
@@ -16,8 +21,11 @@ import {
   getProvisionStatus,
   getRunnerStatus,
   grantRunnerApproval,
-  isValidHostPublicKeyFormat,
   listRunnerApprovals,
+  refusalCode,
+  refusalDiagnostic,
+  refusalRecoveryHint,
+  runnerRefusalText,
   parseBudgetCapCents,
   parseHourlyEstimateCents,
   parseWholeNumber,
@@ -52,16 +60,28 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     invokeMock.mockReset();
   });
 
-  it("validates pinned host public key format and formatting helpers", () => {
-    expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
-    expect(isValidHostPublicKeyFormat("ecdsa-sha2-nistp256 AAAAE2VjZHNh")).toBe(true);
-    expect(isValidHostPublicKeyFormat("")).toBe(false);
-    expect(isValidHostPublicKeyFormat("ssh-ed25519")).toBe(false);
-    expect(isValidHostPublicKeyFormat("rsa-only AAA\nBBB")).toBe(false);
+  it("formats runner currency, byte sizes, and backend-driven refusal details", () => {
     expect(formatCentsUsd(0)).toBe("$0.00");
     expect(formatCentsUsd(2550)).toBe("$25.50");
     expect(formatRunnerBytes(null)).toBe("unknown");
     expect(formatRunnerBytes(2 * 1024 ** 3)).toBe("2.0 GiB");
+
+    const refusal = new IpcError("runner_refused", "No saved Mac Claude sign-in token.", {
+      code: "mac_signin_unavailable",
+      diagnostic: "Keychain item missing",
+      recovery_hint: "Save a Claude setup-token in Runners on this Mac, then try again.",
+    });
+    expect(refusalCode(refusal)).toBe("mac_signin_unavailable");
+    expect(refusalDiagnostic(refusal)).toBe("Keychain item missing");
+    expect(refusalRecoveryHint(refusal)).toBe(
+      "Save a Claude setup-token in Runners on this Mac, then try again.",
+    );
+    expect(runnerRefusalText(refusal)).toContain("No saved Mac Claude sign-in token.");
+    expect(runnerRefusalText(refusal)).toContain("SSH detail: Keychain item missing");
+    expect(runnerRefusalText(refusal)).toContain(
+      "Save a Claude setup-token in Runners on this Mac, then try again.",
+    );
+    expect(runnerRefusalText(new Error("plain error"))).toBeNull();
   });
 
   it("invokes status, list, add, probe, and remove with exact Rust param names", async () => {
@@ -72,11 +92,27 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     await listRunners();
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_list");
 
+    await addRunner(" devbox ", " Dev Box ", null, null);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {
+      alias: "devbox",
+      label: "Dev Box",
+      hostPublicKey: null,
+      hostCaLine: null,
+    });
+
     await addRunner(" devbox ", " Dev Box ", " ssh-ed25519 AAAAC3Nza ");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {
       alias: "devbox",
       label: "Dev Box",
       hostPublicKey: "ssh-ed25519 AAAAC3Nza",
+      hostCaLine: null,
+    });
+
+    await addRunner("devbox", null, "   ", null);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {
+      alias: "devbox",
+      label: null,
+      hostPublicKey: "",
       hostCaLine: null,
     });
 

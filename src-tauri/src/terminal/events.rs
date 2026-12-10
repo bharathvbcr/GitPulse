@@ -118,6 +118,8 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
     }
 
     fn exit(&self, ended: SessionEnded) {
+        crate::runner::service::RunnerService::global()
+            .cancel_mac_signin_for_terminal(&ended.payload.id);
         self.session_ledger.record_lifecycle(
             "exit",
             serde_json::json!({

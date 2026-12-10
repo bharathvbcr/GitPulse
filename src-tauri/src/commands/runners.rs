@@ -50,6 +50,21 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
             },
         )
     }
+
+    fn signin_status_sink(&self) -> Option<crate::runner::service::SigninStatusSink> {
+        use tauri::Emitter as _;
+        let app = self.app.clone();
+        Some(std::sync::Arc::new(move |event| {
+            if let Err(error) = app.emit(crate::runner::service::RUNNER_SIGNIN_STATUS_EVENT, &event)
+            {
+                log::warn!(
+                    target: "runner",
+                    "failed to emit {} event: {error}",
+                    crate::runner::service::RUNNER_SIGNIN_STATUS_EVENT
+                );
+            }
+        }))
+    }
 }
 
 /// Where remote runners stand on this machine; local state only, never an error.

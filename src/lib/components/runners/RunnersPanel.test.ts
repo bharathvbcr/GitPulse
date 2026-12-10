@@ -15,10 +15,15 @@ describe("RunnersPanel", () => {
     expect(body).toContain("Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.");
     expect(body).not.toContain("zero sign-in");
     expect(body).toContain('data-testid="runner-alias-input"');
-    expect(body).toContain('data-testid="runner-hostkey-input"');
+    expect(body).toContain('data-testid="runner-pin-mode-group"');
+    expect(body).toContain('data-testid="runner-pin-mode-scan"');
+    expect(body).toContain('data-testid="runner-pin-mode-paste-key"');
+    expect(body).toContain('data-testid="runner-pin-mode-host-ca"');
     expect(body).toContain("no TOFU");
     expect(body).toContain('data-testid="cloud-profile-input"');
     expect(body).toContain('data-testid="provision-create-btn"');
+    expect(source).not.toContain("isValidHostPublicKeyFormat");
+    expect(source).toContain("runnerRefusalText");
   });
 
   it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {

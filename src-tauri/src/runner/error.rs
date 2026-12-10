@@ -1,6 +1,6 @@
 //! Coded refusals and errors for remote runners (100% Primary / sign-in-free).
 
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcError, IpcErrorKind};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -20,6 +20,7 @@ pub enum Code {
     SshAuthFailed,
     RunnerUnreachable,
     RunnerNotReady,
+    MacSigninUnavailable,
     RemoteFailed,
     SessionRunning,
     ModeNotAllowedRemotely,
@@ -48,6 +49,7 @@ impl Code {
             Self::SshAuthFailed => "ssh_auth_failed",
             Self::RunnerUnreachable => "runner_unreachable",
             Self::RunnerNotReady => "runner_not_ready",
+            Self::MacSigninUnavailable => "mac_signin_unavailable",
             Self::RemoteFailed => "remote_failed",
             Self::SessionRunning => "session_running",
             Self::ModeNotAllowedRemotely => "mode_not_allowed_remotely",
@@ -64,6 +66,10 @@ impl Code {
 pub struct RunnerRefusal {
     pub code: Code,
     pub message: String,
+    /// Sanitized underlying diagnostic detail (for example redacted OpenSSH stderr).
+    pub diagnostic: Option<String>,
+    /// Backend-owned recovery hint shown by the UI instead of duplicating static strings.
+    pub recovery_hint: Option<String>,
 }
 
 impl RunnerRefusal {
@@ -71,7 +77,37 @@ impl RunnerRefusal {
         Self {
             code,
             message: message.into(),
+            diagnostic: None,
+            recovery_hint: None,
         }
+    }
+
+    pub fn with_diagnostic(mut self, diagnostic: impl Into<String>) -> Self {
+        let trimmed = diagnostic.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.diagnostic = Some(trimmed);
+        }
+        self
+    }
+
+    pub fn with_recovery_hint(mut self, hint: impl Into<String>) -> Self {
+        let trimmed = hint.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.recovery_hint = Some(trimmed);
+        }
+        self
+    }
+
+    pub fn detail_json(&self) -> serde_json::Value {
+        let mut detail = serde_json::Map::new();
+        detail.insert("code".into(), serde_json::json!(self.code.as_str()));
+        if let Some(diagnostic) = &self.diagnostic {
+            detail.insert("diagnostic".into(), serde_json::json!(diagnostic));
+        }
+        if let Some(recovery_hint) = &self.recovery_hint {
+            detail.insert("recovery_hint".into(), serde_json::json!(recovery_hint));
+        }
+        serde_json::Value::Object(detail)
     }
 }
 
@@ -112,7 +148,12 @@ impl RunnerError {
     pub fn into_command_error(self) -> CommandError {
         match self {
             Self::Refused(refusal) => {
-                CommandError::plain(format!("[{}] {}", refusal.code.as_str(), refusal.message))
+                let detail = refusal.detail_json();
+                CommandError::typed_with_detail(
+                    IpcErrorKind::RunnerRefused,
+                    refusal.message,
+                    detail,
+                )
             }
             Self::Command(command) => command,
         }
@@ -125,18 +166,61 @@ impl From<RunnerError> for CommandError {
     }
 }
 
+impl From<RunnerError> for IpcError {
+    fn from(error: RunnerError) -> Self {
+        match error {
+            RunnerError::Refused(refusal) => {
+                let detail = refusal.detail_json();
+                IpcError::new(IpcErrorKind::RunnerRefused, refusal.message).with_detail(detail)
+            }
+            RunnerError::Command(command) => {
+                match crate::ipc_error::run_command_as(None, || Err::<(), _>(command)) {
+                    Err(typed) => typed,
+                    Ok(()) => IpcError::from("The command failed."),
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn coded_refusal_converts_to_command_error_preserving_code_and_message() {
-        let err = RunnerError::Refused(RunnerRefusal::new(
-            Code::HostKeyUnknown,
-            "Host key is not pinned yet.",
-        ));
-        let cmd: CommandError = err.into();
-        assert!(cmd.message().contains("host_key_unknown"));
-        assert!(cmd.message().contains("Host key is not pinned yet."));
+        let err = RunnerError::Refused(
+            RunnerRefusal::new(Code::HostKeyUnknown, "Host key is not pinned yet.")
+                .with_diagnostic("ssh: host key verification failed")
+                .with_recovery_hint("Re-add the host and confirm its fingerprint."),
+        );
+        let ipc: IpcError = err.into();
+        assert_eq!(ipc.kind, IpcErrorKind::RunnerRefused);
+        assert_eq!(ipc.message, "Host key is not pinned yet.");
+        let detail = ipc.detail.expect("runner refusal detail present");
+        assert_eq!(detail["code"], "host_key_unknown");
+        assert_eq!(detail["diagnostic"], "ssh: host key verification failed");
+        assert_eq!(
+            detail["recovery_hint"],
+            "Re-add the host and confirm its fingerprint."
+        );
+    }
+
+    #[test]
+    fn mac_signin_unavailable_code_serializes_in_detail() {
+        let refusal = RunnerRefusal::new(
+            Code::MacSigninUnavailable,
+            "No saved Mac Claude sign-in token was found in Keychain.",
+        )
+        .with_recovery_hint("Save a Claude setup-token in Runners on this Mac, then try again.");
+        let ipc = IpcError::from(RunnerError::Refused(refusal));
+        assert_eq!(ipc.kind, IpcErrorKind::RunnerRefused);
+        let detail = ipc.detail.expect("detail present");
+        assert_eq!(detail["code"], "mac_signin_unavailable");
+        assert!(detail.get("diagnostic").is_none());
+        assert_eq!(
+            detail["recovery_hint"],
+            "Save a Claude setup-token in Runners on this Mac, then try again."
+        );
     }
 }
