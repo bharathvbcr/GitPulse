@@ -10,6 +10,7 @@ import { emptyThread } from "../../mavi/reduce";
 import type { MaviAttachmentDraft, MaviAttachmentInfo, ThreadState } from "../../mavi/types";
 
 const attachmentBarSource = readFileSync(new URL("./MaviAttachmentBar.svelte", import.meta.url), "utf8");
+const surfaceSource = readFileSync(new URL("./MaviComposerSurface.svelte", import.meta.url), "utf8");
 const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
 const newThreadSource = readFileSync(new URL("./MaviNewThread.svelte", import.meta.url), "utf8");
 const viewSource = readFileSync(new URL("./MaviView.svelte", import.meta.url), "utf8");
@@ -168,22 +169,24 @@ describe("MaviComposer attachments", () => {
     expect(html).toContain('title="2 attached"');
   });
 
-  it("wires /attach, isTauri picker vs file input, window drag reset, Escape guard, paste, and clearing on send", () => {
-    expect(composerSource).toContain('cmd.id === "attach"');
-    expect(composerSource).toContain("isTauri() && onPickFiles");
-    expect(composerSource).toContain("await onPickFiles()");
-    expect(composerSource).toContain("fileInputEl?.click()");
-    expect(composerSource).toContain('input.value = ""');
-    expect(composerSource).toContain("let dragDepth = 0");
-    expect(composerSource).toContain("<svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />");
-    expect(composerSource).toContain("{#if localDragOver && !dropActive}");
-    expect(composerSource).toContain("event.key === \"Escape\" && working && !text && attachments.length === 0");
-    expect(composerSource).toContain("terminalDropZones.currentInAppDrag()");
-    expect(composerSource).toContain('types.includes("application/x-waylode-filepath")');
-    expect(composerSource).toContain("terminalDropZones.endInAppDrag()");
-    expect(composerSource).toContain("extractClipboardImageFiles(event.clipboardData)");
+  it("delegates shared attachment, drag-and-drop, paste, and /attach wiring to MaviComposerSurface and clears on send", () => {
+    expect(composerSource).toContain("<MaviComposerSurface");
+    expect(composerSource).toContain("surfaceRef?.openFilePicker()");
+    expect(composerSource).toContain("onEscapeEmpty={stop}");
     expect(composerSource).toContain("await onSend(value, sentAttachments)");
     expect(composerSource).toContain("onAttachmentsChange?.(attachments.filter((a) => !sentIds.has(a.id)))");
+    expect(surfaceSource).toContain('cmd.id === "attach"');
+    expect(surfaceSource).toContain("isTauri() && onPickFiles");
+    expect(surfaceSource).toContain("await onPickFiles()");
+    expect(surfaceSource).toContain("fileInputEl?.click()");
+    expect(surfaceSource).toContain('input.value = ""');
+    expect(surfaceSource).toContain("let dragDepth = 0");
+    expect(surfaceSource).toContain("<svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />");
+    expect(surfaceSource).toContain("{#if localDragOver && !dropActive}");
+    expect(surfaceSource).toContain("terminalDropZones.currentInAppDrag()");
+    expect(surfaceSource).toContain('types.includes("application/x-waylode-filepath")');
+    expect(surfaceSource).toContain("terminalDropZones.endInAppDrag()");
+    expect(surfaceSource).toContain("extractClipboardImageFiles(event.clipboardData)");
     // Ensure the pre-existing 1-line deletion in .mavi-composer-wrap stays preserved.
     expect(composerSource).not.toContain("linear-gradient(to bottom, transparent, rgb(var(--c-bg)) 18px)");
   });
@@ -208,16 +211,14 @@ describe("MaviNewThread attachments", () => {
     expect(newThreadSource).toContain("(message.trim().length > 0 || attachments.length > 0)");
   });
 
-  it("wires attachPaths/attachFiles exports, planPathAttachments, window drag reset, agy notice, and SSH note", () => {
+  it("wires attachPaths/attachFiles exports, planPathAttachments, MaviComposerSurface delegation, agy notice, and SSH note", () => {
+    expect(newThreadSource).toContain("<MaviComposerSurface");
     expect(newThreadSource).toContain("export async function attachPaths(");
     expect(newThreadSource).toContain("export async function attachFiles(");
     expect(newThreadSource).toContain("planPathAttachments(attachments, paths)");
-    expect(newThreadSource).toContain("<svelte:window ondragend={resetDrag} ondrop={resetDrag} onblur={resetDrag} />");
-    expect(newThreadSource).toContain("{#if localDragOver && !dropActive}");
-    expect(newThreadSource).toContain('cmd.id === "attach"');
-    expect(newThreadSource).toContain('types.includes("application/x-waylode-filepath")');
-    expect(newThreadSource).toContain("terminalDropZones.endInAppDrag()");
-    expect(newThreadSource).toContain("extractClipboardImageFiles(event.clipboardData)");
+    expect(newThreadSource).toContain("surfaceRef?.openFilePicker()");
+    expect(newThreadSource).toContain("onDropPaths={attachPaths}");
+    expect(newThreadSource).toContain("onDropFiles={attachFiles}");
     expect(newThreadSource).toContain("formatAttachmentsForPlainPrompt(finalMessage, attachments, repoPath)");
     expect(newThreadSource).toContain("attachments: attachments.length > 0 ? [...attachments] : undefined");
     expect(newThreadSource).toContain("Local file paths cannot be read directly on the remote SSH host; inline images still work.");
