@@ -27,6 +27,7 @@
     onAnswer,
     compact = false,
     bypass = false,
+    focused = true,
   }: {
     tool: ToolItem;
     root: string | null;
@@ -34,6 +35,8 @@
     compact?: boolean;
     /** The thread runs in Bypass, so this request came from a check Bypass does not switch off. */
     bypass?: boolean;
+    /** Whether the enclosing pane is focused; unfocused panes ignore global approval shortcuts. */
+    focused?: boolean;
   } = $props();
 
   let busy = $state(false);
@@ -42,6 +45,7 @@
   let note = $state("");
   let error = $state<string | null>(null);
   let copied = $state(false);
+  let sectionEl: HTMLElement | undefined = $state();
   let denyNoteEl: HTMLTextAreaElement | undefined = $state();
   const commandCopy = createCopyFlash((value) => (copied = value), 1600);
 
@@ -104,7 +108,7 @@
 
   /** The keymap's `mavi.approve` / `mavi.deny` actions, answered as the buttons would. */
   function onKeymapAction(rawEvent: Event) {
-    if (busy || rawEvent.defaultPrevented) return;
+    if (!focused || busy || rawEvent.defaultPrevented || sectionEl?.closest("[inert]")) return;
     const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
     if (action === "mavi.approve") {
       rawEvent.preventDefault();
@@ -120,10 +124,11 @@
     }
   }
 
-  // Only registers the listener: the handler runs on events, outside this
-  // effect, so the state it reads and writes is never tracked here.
+  // Only registers the listener while this pane is focused: the handler runs
+  // on events, outside this effect, so the state it reads and writes is never
+  // tracked here.
   $effect(() => {
-    if (typeof window === "undefined") return;
+    if (!focused || typeof window === "undefined") return;
     window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
     return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
   });
@@ -134,9 +139,11 @@
      card takes focus only programmatically (tabindex -1, the composer's Review). -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <section
+  bind:this={sectionEl}
   class="mavi-approval gp-card overflow-hidden"
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}
+  data-focused={focused ? "true" : "false"}
   tabindex="-1"
   onkeydown={handleKeydown}
 >

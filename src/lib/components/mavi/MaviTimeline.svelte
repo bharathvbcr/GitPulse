@@ -56,6 +56,7 @@
     thread,
     root,
     working,
+    focused = true,
     autoScroll = true,
     showThinking = true,
     expandTools = false,
@@ -75,6 +76,7 @@
     thread: ThreadState;
     root: string | null;
     working: boolean;
+    focused?: boolean;
     autoScroll?: boolean;
     showThinking?: boolean;
     expandTools?: boolean;
@@ -339,6 +341,7 @@
               <MaviApproval
                 tool={row.tool}
                 {root}
+                {focused}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
               />

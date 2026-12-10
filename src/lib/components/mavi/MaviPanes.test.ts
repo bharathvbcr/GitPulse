@@ -10,7 +10,29 @@ import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
 import { maviStore } from "../../mavi/store.svelte";
 import { emptyThread } from "../../mavi/reduce";
 import type { ThreadRecord } from "../../mavi/threads";
-import type { MaviSummary } from "../../mavi/types";
+import type { MaviSummary, ToolItem } from "../../mavi/types";
+
+function approvalTool(id: string, requestId: string, command: string): ToolItem {
+  return {
+    kind: "tool",
+    id,
+    turn: 1,
+    name: "Bash",
+    input: { command },
+    partialInput: "",
+    status: "running",
+    result: "",
+    patch: null,
+    parentId: null,
+    approval: {
+      requestId,
+      state: "open",
+      reason: null,
+    },
+    background: false,
+    startedAt: null,
+  };
+}
 
 function record(key: string, title: string): ThreadRecord {
   return {
@@ -78,6 +100,28 @@ describe("MaviView split panes", () => {
     // One customize popover for the page, in the rightmost pane.
     expect(count(html, 'data-testid="mavi-customize-btn"')).toBe(1);
     expect(count(html, 'data-pane-focused="true"')).toBe(1);
+  });
+
+  it("propagates focused state to MaviApproval cards in split panes", () => {
+    const threadA = emptyThread();
+    threadA.items = [approvalTool("tool-a", "req-a", "git status")];
+    const threadB = emptyThread();
+    threadB.items = [approvalTool("tool-b", "req-b", "git diff")];
+    maviStore.timelines = { a: threadA, b: threadB };
+    maviStore.panes = [
+      { id: "p1", key: "a" },
+      { id: "p2", key: "b" },
+    ];
+    maviStore.focusedPaneId = "p2";
+
+    let html = render(MaviView).body;
+    expect(html).toContain('data-request="req-a" data-focused="false"');
+    expect(html).toContain('data-request="req-b" data-focused="true"');
+
+    maviStore.focusedPaneId = "p1";
+    html = render(MaviView).body;
+    expect(html).toContain('data-request="req-a" data-focused="true"');
+    expect(html).toContain('data-request="req-b" data-focused="false"');
   });
 
   it("has no close button with a single pane, and no split once the page is full", () => {

@@ -60,6 +60,37 @@ describe("MaviApproval keyboard triage", () => {
     expect(source).toContain('void answer(denying ? "deny" : "allow");');
     expect(source).toContain('event.key === "Backspace" || event.key === "Delete"');
   });
+
+  it("defaults focused to true, reflects focused state, and scopes KEYMAP_ACTION_EVENT to focused non-inert cards", () => {
+    const defaultHtml = render(MaviApproval, {
+      props: {
+        tool: sampleTool,
+        root: "/repo",
+        onAnswer: async () => {},
+      },
+    }).body;
+    expect(defaultHtml).toContain('data-request="req-1"');
+    expect(defaultHtml).toContain('data-focused="true"');
+
+    const unfocusedHtml = render(MaviApproval, {
+      props: {
+        tool: sampleTool,
+        root: "/repo",
+        onAnswer: async () => {},
+        focused: false,
+      },
+    }).body;
+    expect(unfocusedHtml).toContain('data-request="req-1"');
+    expect(unfocusedHtml).toContain('data-focused="false"');
+
+    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    expect(source).toContain("focused = true");
+    expect(source).toContain('if (!focused || typeof window === "undefined") return;');
+    expect(source).toContain('if (!focused || busy || rawEvent.defaultPrevented || sectionEl?.closest("[inert]")) return;');
+    expect(source).toContain("bind:this={sectionEl}");
+    expect(source).toContain('action === "mavi.approve"');
+    expect(source).toContain('action === "mavi.deny"');
+  });
 });
 
 describe("MaviRail keyboard navigation", () => {

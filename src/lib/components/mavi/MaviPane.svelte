@@ -745,6 +745,7 @@
           {thread}
           {root}
           {working}
+          {focused}
           autoScroll={maviPrefs.autoScroll}
           showThinking={maviPrefs.showThinking}
           expandTools={maviPrefs.expandTools}
