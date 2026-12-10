@@ -114,6 +114,12 @@
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
   import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    forgeListingUrl,
+    formatRemoteCount,
+    resolveForgeKind,
+    type RemoteListingSection,
+  } from "../github/remoteLinks";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
@@ -241,6 +247,12 @@
   let ciReportOpen = $state(true);
 
   const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
+  const activeForgeKind = $derived(
+    resolveForgeKind(ctx?.host, ctx?.html_url, discoveredForge?.kind),
+  );
+  const activeForgeLabel = $derived(forgeKindLabel(activeForgeKind));
+  const sectionViewAllUrl = (section: RemoteListingSection): string | null =>
+    forgeListingUrl(ctx?.html_url, section, activeForgeKind);
   const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
   /**
@@ -1175,7 +1187,7 @@
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                  {visiblePrs.length} of {formatRemoteCount(ctx.pull_requests.length, ctx.prs_truncated, ctx.prs_total_count)}
                 </span>
               {/if}
               <button
@@ -1243,7 +1255,7 @@
                         out:sendSelection={{ key: "pr-facet" }}
                       ></span>
                     {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{candidate === "all" ? formatRemoteCount(prCounts.all, ctx.prs_truncated, ctx.prs_total_count) : prCounts[candidate]}</span></span>
                   </button>
                 {/each}
               </div>
@@ -1362,7 +1374,27 @@
               </div>
             {/if}
             {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+              {@const allPrsUrl = sectionViewAllUrl("prs")}
+              <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta">
+                <span>
+                  {#if ctx.prs_total_count != null && ctx.prs_total_count >= ctx.pull_requests.length}
+                    Showing {ctx.pull_requests.length} of {ctx.prs_total_count.toLocaleString()} pull requests; more open PRs exist.
+                  {:else}
+                    Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.
+                  {/if}
+                </span>
+                {#if allPrsUrl}
+                  <button
+                    type="button"
+                    class="gp-btn inline-flex items-center gap-1 shrink-0"
+                    data-size="sm"
+                    onclick={() => openExternal(allPrsUrl)}
+                  >
+                    <span>View all on {activeForgeLabel}</span>
+                    <ExternalLink size={12} />
+                  </button>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
@@ -1437,7 +1469,27 @@
             </div>
           {/if}
           {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+            {@const allIssuesUrl = sectionViewAllUrl("issues")}
+            <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta">
+              <span>
+                {#if c.issues_total_count != null && c.issues_total_count >= c.issues.length}
+                  Showing {c.issues.length} of {c.issues_total_count.toLocaleString()} issues; more open issues exist.
+                {:else}
+                  Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.
+                {/if}
+              </span>
+              {#if allIssuesUrl}
+                <button
+                  type="button"
+                  class="gp-btn inline-flex items-center gap-1 shrink-0"
+                  data-size="sm"
+                  onclick={() => openExternal(allIssuesUrl)}
+                >
+                  <span>View all on {activeForgeLabel}</span>
+                  <ExternalLink size={12} />
+                </button>
+              {/if}
+            </div>
           {/if}
             {/snippet}
           </IssueTaskActions>
@@ -1511,10 +1563,31 @@
               class="mt-2"
               total={workflows.workflows.length}
               noun="workflows"
+              truncated={workflows.truncated}
               bind:expanded={workflowsExpanded}
             />
             {#if workflows.truncated}
-              <div class="mt-2 text-warn text-meta">Showing {workflows.workflows.length} workflows; more exist.</div>
+              {@const allWorkflowsUrl = sectionViewAllUrl("workflows")}
+              <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta">
+                <span>
+                  {#if workflows.total_count != null && workflows.total_count >= workflows.workflows.length}
+                    Showing {workflows.workflows.length} of {workflows.total_count.toLocaleString()} workflows; more exist.
+                  {:else}
+                    Showing {workflows.workflows.length} workflows; more exist.
+                  {/if}
+                </span>
+                {#if allWorkflowsUrl}
+                  <button
+                    type="button"
+                    class="gp-btn inline-flex items-center gap-1 shrink-0"
+                    data-size="sm"
+                    onclick={() => openExternal(allWorkflowsUrl)}
+                  >
+                    <span>View all on {activeForgeLabel}</span>
+                    <ExternalLink size={12} />
+                  </button>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
@@ -1678,11 +1751,32 @@
               class="mt-2"
               total={visibleRuns.length}
               noun="runs"
+              truncated={runsTruncated}
               bind:expanded={runsExpanded}
             />
           {/if}
           {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+            {@const allRunsUrl = sectionViewAllUrl("runs")}
+            <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta">
+              <span>
+                {#if !runsFromPoll && ctx.runs_total_count != null && ctx.runs_total_count >= runs.length}
+                  Showing the {runs.length} most recent of {ctx.runs_total_count.toLocaleString()} runs; older runs exist.
+                {:else}
+                  Showing the {runs.length} most recent runs; older runs exist.
+                {/if}
+              </span>
+              {#if allRunsUrl}
+                <button
+                  type="button"
+                  class="gp-btn inline-flex items-center gap-1 shrink-0"
+                  data-size="sm"
+                  onclick={() => openExternal(allRunsUrl)}
+                >
+                  <span>View all on {activeForgeLabel}</span>
+                  <ExternalLink size={12} />
+                </button>
+              {/if}
+            </div>
           {/if}
         </section>
 
@@ -1691,7 +1785,7 @@
             <div class="flex items-center gap-2">
               <h3 class="gp-label">Releases</h3>
               {#if (ctx.releases?.length ?? 0) > 0}
-                <span class="gp-chip" data-kind="count" data-tone="neutral">{ctx.releases.length}</span>
+                <span class="gp-chip" data-kind="count" data-tone="neutral">{formatRemoteCount(ctx.releases.length, ctx.releases_truncated, ctx.releases_total_count)}</span>
               {/if}
             </div>
             {#if (ctx.releases?.length ?? 0) > 0}
@@ -1765,7 +1859,27 @@
               {/each}
             </div>
             {#if ctx.releases_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.releases.length} releases; more releases exist.</div>
+              {@const allReleasesUrl = sectionViewAllUrl("releases")}
+              <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-warn text-meta">
+                <span>
+                  {#if ctx.releases_total_count != null && ctx.releases_total_count >= ctx.releases.length}
+                    Showing {ctx.releases.length} of {ctx.releases_total_count.toLocaleString()} releases; more releases exist.
+                  {:else}
+                    Showing {ctx.releases.length} releases; more releases exist.
+                  {/if}
+                </span>
+                {#if allReleasesUrl}
+                  <button
+                    type="button"
+                    class="gp-btn inline-flex items-center gap-1 shrink-0"
+                    data-size="sm"
+                    onclick={() => openExternal(allReleasesUrl)}
+                  >
+                    <span>View all on {activeForgeLabel}</span>
+                    <ExternalLink size={12} />
+                  </button>
+                {/if}
+              </div>
             {/if}
           {/if}
           <ReleasePublish
