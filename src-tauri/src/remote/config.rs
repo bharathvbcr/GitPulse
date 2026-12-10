@@ -831,6 +831,56 @@ impl RemoteControlConfig {
         parsed.version = REMOTE_CONFIG_SCHEMA_VERSION;
         Ok(parsed)
     }
+
+    /// Atomically persists `remote-control.json` to `config_dir` using a
+    /// private `0600` temp file opened with `create_new` + `O_NOFOLLOW`,
+    /// fsynced, and atomically renamed into place.
+    pub fn save_to_dir(&self, config_dir: &Path) -> Result<PathBuf, String> {
+        crate::fs_entry::ensure_private_dir(config_dir)?;
+        let mut normalized = self.clone();
+        normalized.version = REMOTE_CONFIG_SCHEMA_VERSION;
+        let bytes = serde_json::to_vec_pretty(&normalized)
+            .map_err(|e| format!("serialize remote config: {e}"))?;
+        if bytes.len() as u64 > MAX_REMOTE_CONFIG_BYTES {
+            return Err(format!(
+                "remote config exceeds {} byte cap",
+                MAX_REMOTE_CONFIG_BYTES
+            ));
+        }
+        static SAVE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SAVE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let target = config_dir.join(REMOTE_CONFIG_FILE);
+        let tmp = config_dir.join(format!(
+            "{REMOTE_CONFIG_FILE}.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("clear {}: {e}", tmp.display())),
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let write = options.open(&tmp).and_then(|mut file| {
+            use std::io::Write;
+            file.write_all(&bytes)?;
+            file.sync_all()
+        });
+        if let Err(e) = write {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write {}: {e}", tmp.display()));
+        }
+        std::fs::rename(&tmp, &target).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("rename to {}: {e}", target.display())
+        })?;
+        Ok(target)
+    }
 }
 
 /// Validated, ready-to-run relay settings produced only after all tier, opt-in,

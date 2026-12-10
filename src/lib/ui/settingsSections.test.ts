@@ -25,8 +25,8 @@ describe("isSettingsSectionId", () => {
   });
 });
 
-describe("consolidated 7 + 3 section taxonomy", () => {
-  it("exposes 7 primary categories and 3 advanced categories", () => {
+describe("consolidated 7 + 4 section taxonomy", () => {
+  it("exposes 7 primary categories and 4 advanced categories", () => {
     expect(PRIMARY_SETTINGS_SECTION_IDS).toEqual([
       "appearance",
       "workspace",
@@ -36,9 +36,9 @@ describe("consolidated 7 + 3 section taxonomy", () => {
       "keybindings-sync",
       "system-privacy",
     ]);
-    expect(ADVANCED_SETTINGS_SECTION_IDS).toEqual(["awake", "mods", "host-load"]);
+    expect(ADVANCED_SETTINGS_SECTION_IDS).toEqual(["awake", "mods", "host-load", "remote"]);
     expect(PRIMARY_SETTINGS_SECTIONS).toHaveLength(7);
-    expect(ADVANCED_SETTINGS_SECTIONS).toHaveLength(3);
+    expect(ADVANCED_SETTINGS_SECTIONS).toHaveLength(4);
     expect(SETTINGS_SECTION_IDS).toEqual([
       ...PRIMARY_SETTINGS_SECTION_IDS,
       ...ADVANCED_SETTINGS_SECTION_IDS,

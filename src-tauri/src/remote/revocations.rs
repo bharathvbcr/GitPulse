@@ -37,6 +37,8 @@ pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
 /// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
 pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
+/// Keychain account name storing the 32-byte Account IdentityKey Ed25519 signing seed.
+pub const IDENTITY_SEED_ACCOUNT: &str = "account-identity-ed25519-seed";
 /// Keychain account name storing the 32-byte host device Ed25519 signing seed.
 pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
 /// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
@@ -163,6 +165,28 @@ impl PlatformTrustAnchor {
         }
     }
 
+    /// Replaces a 32-byte trust anchor item in `store` (Linux Secret Service /
+    /// Windows Credential Manager via [`crate::secitem::SecItems`]). The store's
+    /// `add` never updates, so an existing item is removed first.
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    pub(crate) fn write_fixed_32_to_store(
+        &self,
+        store: &dyn crate::secitem::GenericPasswords,
+        account: &str,
+        value: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        let scoped = self.scoped_service();
+        let map_err = |err: String| {
+            if err.to_ascii_lowercase().contains("locked") {
+                TrustAnchorError::KeychainLocked(err)
+            } else {
+                TrustAnchorError::Unavailable(err)
+            }
+        };
+        store.delete(&scoped, account).map_err(map_err)?;
+        store.add(&scoped, account, value).map_err(map_err)
+    }
+
     fn read_fixed_32(&self, account: &str) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
         match self.keychain_status() {
             KeychainStatus::Unlocked { .. } => {}
@@ -189,6 +213,66 @@ impl PlatformTrustAnchor {
             ))
         }
     }
+
+    fn write_fixed_32(&self, account: &str, value: &[u8; 32]) -> Result<(), TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { reason } => {
+                return Err(TrustAnchorError::Unavailable(reason));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_data_protection::write_item_32(&self.access_group, &self.service, account, value)
+        }
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        {
+            self.write_fixed_32_to_store(&crate::secitem::SecItems, account, value)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (account, value);
+            Err(TrustAnchorError::Unavailable(
+                "OS Secret Service trust anchor provisioning is unavailable on this platform"
+                    .into(),
+            ))
+        }
+    }
+
+    /// Provisions the three required 32-byte host trust anchor keys into the
+    /// OS Keychain (macOS Data Protection Keychain) or Linux Secret Service
+    /// (`org.freedesktop.secrets`) without ever calling `/usr/bin/security` or
+    /// writing key material to disk.
+    pub fn provision_keys(
+        &self,
+        identity_pub_ed25519: &[u8; 32],
+        host_ed25519_seed: &[u8; 32],
+        host_noise_static_x25519: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        self.write_fixed_32(IDENTITY_PUB_ACCOUNT, identity_pub_ed25519)?;
+        self.write_fixed_32(HOST_ED25519_SEED_ACCOUNT, host_ed25519_seed)?;
+        self.write_fixed_32(HOST_NOISE_X25519_ACCOUNT, host_noise_static_x25519)?;
+        Ok(())
+    }
+
+    /// Provisions the 32-byte Account `IdentityKey` Ed25519 signing seed in
+    /// the same OS Keychain / Secret Service so Desktop can issue
+    /// `DeviceCertificate` v2 and `SignedRevocationList` without touching disk.
+    pub fn provision_identity_seed(
+        &self,
+        identity_seed: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        self.write_fixed_32(IDENTITY_SEED_ACCOUNT, identity_seed)
+    }
+
+    /// Reads the Account `IdentityKey` Ed25519 signing seed from the OS
+    /// Keychain / Secret Service.
+    pub fn identity_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.read_fixed_32(IDENTITY_SEED_ACCOUNT)
+    }
 }
 
 impl TrustAnchorProvider for PlatformTrustAnchor {
@@ -214,14 +298,15 @@ impl TrustAnchorProvider for PlatformTrustAnchor {
 mod macos_data_protection {
     use super::TrustAnchorError;
     use crate::macos_cf::{
-        cf_dictionary_try, cf_string_try, kCFBooleanTrue, CFDataGetBytePtr, CFDataGetLength,
-        CFTypeRef, OwnedCf,
+        cf_data_try, cf_dictionary_try, cf_string_try, kCFBooleanTrue, CFDataGetBytePtr,
+        CFDataGetLength, CFTypeRef, OwnedCf,
     };
     use zeroize::Zeroizing;
 
     type OSStatus = i32;
 
     const ERR_SEC_SUCCESS: OSStatus = 0;
+    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
     const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
     const ERR_SEC_INTERACTION_NOT_ALLOWED: OSStatus = -25308;
     const ERR_SEC_MISSING_ENTITLEMENT: OSStatus = -34018;
@@ -233,11 +318,16 @@ mod macos_data_protection {
         static kSecAttrService: CFTypeRef;
         static kSecAttrAccount: CFTypeRef;
         static kSecAttrAccessGroup: CFTypeRef;
+        static kSecAttrAccessible: CFTypeRef;
+        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFTypeRef;
         static kSecUseDataProtectionKeychain: CFTypeRef;
         static kSecReturnData: CFTypeRef;
+        static kSecValueData: CFTypeRef;
         static kSecMatchLimit: CFTypeRef;
         static kSecMatchLimitOne: CFTypeRef;
         fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemAdd(attributes: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
+        fn SecItemUpdate(query: CFTypeRef, attributes_to_update: CFTypeRef) -> OSStatus;
     }
 
     fn cf_string(s: &str) -> Result<OwnedCf, TrustAnchorError> {
@@ -310,6 +400,113 @@ mod macos_data_protection {
             ))),
             other => Err(TrustAnchorError::Unavailable(format!(
                 "Data Protection Keychain lookup for '{account}' failed (OSStatus {other})"
+            ))),
+        }
+    }
+
+    /// Writes or updates a 32-byte key in the macOS Data Protection Keychain
+    /// Access Group via `SecItemAdd` / `SecItemUpdate` with
+    /// `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (never calling
+    /// `/usr/bin/security`).
+    pub(super) fn write_item_32(
+        access_group: &str,
+        service: &str,
+        account: &str,
+        secret: &[u8; 32],
+    ) -> Result<(), TrustAnchorError> {
+        let cf_service = cf_string(service)?;
+        let cf_account = cf_string(account)?;
+        let cf_group = cf_string(access_group)?;
+        let cf_secret = cf_data_try(secret, || {
+            TrustAnchorError::Unavailable("CFDataCreate returned null".into())
+        })?;
+
+        // SAFETY: Security.framework and CoreFoundation extern statics are valid
+        // constant CFTypeRefs for the lifetime of the process.
+        let add_dict = unsafe {
+            cf_dictionary_try(
+                &[
+                    (kSecClass, kSecClassGenericPassword),
+                    (kSecAttrService, cf_service.as_ptr()),
+                    (kSecAttrAccount, cf_account.as_ptr()),
+                    (kSecAttrAccessGroup, cf_group.as_ptr()),
+                    (kSecUseDataProtectionKeychain, kCFBooleanTrue),
+                    (
+                        kSecAttrAccessible,
+                        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                    ),
+                    (kSecValueData, cf_secret.as_ptr()),
+                ],
+                || TrustAnchorError::Unavailable("CFDictionaryCreate returned null".into()),
+            )?
+        };
+
+        // SAFETY: `add_dict` is a valid CFDictionaryRef.
+        let status = unsafe { SecItemAdd(add_dict.as_ptr(), std::ptr::null_mut()) };
+        if status == ERR_SEC_SUCCESS {
+            return Ok(());
+        }
+        if status == ERR_SEC_DUPLICATE_ITEM {
+            // SAFETY: see above; all values are live CFTypeRefs.
+            let query = unsafe {
+                cf_dictionary_try(
+                    &[
+                        (kSecClass, kSecClassGenericPassword),
+                        (kSecAttrService, cf_service.as_ptr()),
+                        (kSecAttrAccount, cf_account.as_ptr()),
+                        (kSecAttrAccessGroup, cf_group.as_ptr()),
+                        (kSecUseDataProtectionKeychain, kCFBooleanTrue),
+                    ],
+                    || {
+                        TrustAnchorError::Unavailable(
+                            "CFDictionaryCreate returned null for update query".into(),
+                        )
+                    },
+                )?
+            };
+            // SAFETY: see above; all values are live CFTypeRefs.
+            let update = unsafe {
+                cf_dictionary_try(
+                    &[
+                        (kSecValueData, cf_secret.as_ptr()),
+                        (
+                            kSecAttrAccessible,
+                            kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                        ),
+                    ],
+                    || {
+                        TrustAnchorError::Unavailable(
+                            "CFDictionaryCreate returned null for update attrs".into(),
+                        )
+                    },
+                )?
+            };
+
+            // SAFETY: Both `query` and `update` are valid CFDictionaryRefs.
+            let upd_status = unsafe { SecItemUpdate(query.as_ptr(), update.as_ptr()) };
+            return match upd_status {
+                ERR_SEC_SUCCESS => Ok(()),
+                ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
+                    "Data Protection Keychain locked while updating '{account}' (OSStatus {upd_status})"
+                ))),
+                ERR_SEC_MISSING_ENTITLEMENT => Err(TrustAnchorError::Unavailable(format!(
+                    "Data Protection Keychain entitlement missing for access group '{access_group}' (OSStatus {upd_status})"
+                ))),
+                other => Err(TrustAnchorError::Unavailable(format!(
+                    "Data Protection Keychain update for '{account}' failed (OSStatus {other})"
+                ))),
+            };
+        }
+
+        match status {
+            ERR_SEC_INTERACTION_NOT_ALLOWED => Err(TrustAnchorError::KeychainLocked(format!(
+                "Data Protection Keychain locked while writing '{account}' (OSStatus {status})"
+            ))),
+            ERR_SEC_MISSING_ENTITLEMENT => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain entitlement missing for access group '{access_group}' (OSStatus {status})"
+            ))),
+            other => Err(TrustAnchorError::Unavailable(format!(
+                "Data Protection Keychain write for '{account}' failed (OSStatus {other})"
             ))),
         }
     }

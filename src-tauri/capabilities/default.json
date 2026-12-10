@@ -578,6 +578,16 @@
     "allow-cmd-open-document",
     "allow-cmd-get-document-lines",
     "allow-cmd-search-document",
-    "allow-cmd-close-document"
+    "allow-cmd-close-document",
+    "allow-cmd-remote-status",
+    "allow-cmd-remote-config-save",
+    "allow-cmd-remote-provision-trust-anchors",
+    "allow-cmd-remote-relay-start",
+    "allow-cmd-remote-relay-stop",
+    "allow-cmd-remote-pairing-qr-generate",
+    "allow-cmd-remote-pair-device",
+    "allow-cmd-remote-revoke-device",
+    "allow-cmd-remote-pty-consent-grant",
+    "allow-cmd-remote-pty-consent-revoke"
   ]
 }

@@ -35,6 +35,7 @@
     ChevronRight,
     Cpu,
     Zap,
+    Smartphone,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -164,6 +165,7 @@
     if (workspaceImporterOpen) workspaceImporterMounted = true;
   });
   import AwakeSettings from "./AwakeSettings.svelte";
+  import RemoteControlSettings from "./RemoteControlSettings.svelte";
 
   let {
     isOpen = false,
@@ -848,6 +850,7 @@
     awake: Moon,
     mods: Puzzle,
     "host-load": Cpu,
+    remote: Smartphone,
   };
 
   const SIDEBAR_SIDE_OPTIONS = [
@@ -2427,6 +2430,12 @@
                     </div>
                   </section>
                 </div>
+              {:else if entry.id === "remote"}
+                <RemoteControlSettings
+                  {shown}
+                  filtering={!filter.all}
+                  active={isOpen && activeSection === "remote"}
+                />
               {/if}
             </div>
           {/each}

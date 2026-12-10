@@ -154,6 +154,20 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
     ],
   },
   { section: "host-load", label: "Watch scope", settings: ["watch-scope"] },
+
+  // Advanced: Remote Control
+  {
+    section: "remote",
+    label: "Connection & daemon",
+    settings: ["remote-control-enable", "remote-relay-config"],
+  },
+  { section: "remote", label: "Trust anchors", settings: ["remote-trust-anchors"] },
+  {
+    section: "remote",
+    label: "Mobile pairing",
+    settings: ["remote-pairing-qr", "remote-paired-devices"],
+  },
+  { section: "remote", label: "PTY consent", settings: ["remote-pty-consent"] },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */

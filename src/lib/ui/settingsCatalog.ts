@@ -228,6 +228,42 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     requires: "macos",
   },
   {
+    id: "remote-control-enable",
+    section: "remote",
+    label: "Enable Remote Control",
+    keywords: "remote control mobile relay daemon wayloded toggle enable start stop sidecar status approval",
+  },
+  {
+    id: "remote-relay-config",
+    section: "remote",
+    label: "Relay URL, tier & host identity",
+    keywords: "relay url wss tier pro team enterprise org id host name concurrency mobile sessions",
+  },
+  {
+    id: "remote-trust-anchors",
+    section: "remote",
+    label: "OS Keychain trust anchors",
+    keywords: "keychain secret service trust anchor ed25519 p256 provision keys data protection",
+  },
+  {
+    id: "remote-pairing-qr",
+    section: "remote",
+    label: "Pair mobile device (QR & safety code)",
+    keywords: "pair pairing qr code scan safety code x25519 mobile ios android device certificate",
+  },
+  {
+    id: "remote-paired-devices",
+    section: "remote",
+    label: "Paired devices & revocation",
+    keywords: "paired devices revoke certificate revocation list mobile device management",
+  },
+  {
+    id: "remote-pty-consent",
+    section: "remote",
+    label: "Per-session PTY input consent leases",
+    keywords: "pty input terminal consent lease ttl 15m mobile keyboard grant revoke",
+  },
+  {
     id: "theme",
     section: "appearance",
     label: "Theme",

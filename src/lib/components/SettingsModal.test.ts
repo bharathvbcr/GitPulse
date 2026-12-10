@@ -39,6 +39,10 @@ const awakeSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "AwakeSettings.svelte"),
   "utf8",
 );
+const remoteSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "RemoteControlSettings.svelte"),
+  "utf8",
+);
 
 const appCss = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "..", "..", "app.css"),
@@ -399,7 +403,11 @@ describe("SettingsModal restore defaults", () => {
 
 describe("SettingsModal is wired to the search catalog", () => {
   /** Every `data-setting` id the template stamps on a control row. */
-  const stamped = [...(source + appearanceSource + permissionsSource + awakeSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stamped = [
+    ...(source + appearanceSource + permissionsSource + awakeSource + remoteSource).matchAll(
+      /data-setting="([^"]+)"/g,
+    ),
+  ].map((m) => m[1]);
 
   it("stamps each id exactly once, so a filter cannot half-hide a row", () => {
     expect(new Set(stamped).size).toBe(stamped.length);
@@ -414,6 +422,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     expect(nestedSettings(appearanceSource)).toEqual([]);
     expect(nestedSettings(permissionsSource)).toEqual([]);
     expect(nestedSettings(awakeSource)).toEqual([]);
+    expect(nestedSettings(remoteSource)).toEqual([]);
     expect(nestedSettings('<div data-setting="a"><div data-setting="b"></div></div>')).toEqual(["b in a"]);
     expect(nestedSettings('<div data-setting="a"></div><div data-setting="b"><div></div></div>')).toEqual([]);
   });
@@ -472,7 +481,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     for (const id of stamped) {
       if (soleControl.has(id)) continue;
       expect(
-        prose(source + appearanceSource + permissionsSource + awakeSource),
+        prose(source + appearanceSource + permissionsSource + awakeSource + remoteSource),
         `data-setting="${id}" is not gated on the filter`,
       ).toContain(`data-setting="${id}" hidden={!shown("${id}")}`);
     }
@@ -958,6 +967,22 @@ describe("SettingsModal Keep Awake panel", () => {
       expect(awakePanel).toContain(`data-setting="${entry.id}"`);
     }
     resetHostPlatformForTests();
+  });
+
+  it("mounts RemoteControlSettings under the remote section with all controls and no macOS-only gate", () => {
+    const remoteEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "remote");
+    expect(remoteEntries.length).toBeGreaterThanOrEqual(6);
+    expect(source).toContain("<RemoteControlSettings");
+    for (const entry of remoteEntries) {
+      expect(entry.requires, `${entry.id} should be cross-platform`).toBeUndefined();
+    }
+    const remotePanel = panel(open(), "remote");
+    expect(remotePanel).toContain("wayloded --relay");
+    expect(remotePanel).toContain("OS Keychain Trust Anchors");
+    expect(remotePanel).toContain("Per-Session PTY Input Consent Leases");
+    for (const entry of remoteEntries) {
+      expect(remotePanel).toContain(`data-setting="${entry.id}"`);
+    }
   });
 });
 

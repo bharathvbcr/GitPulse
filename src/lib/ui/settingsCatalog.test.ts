@@ -58,6 +58,10 @@ describe("matchSettings", () => {
     expect(matchSettings("dependabot").settings).toContain("auto-github-alerts");
     // The title-bar label does not say "local model"; the keyword column does.
     expect(matchSettings("local model").settings).toContain("harness-badges");
+    // Remote Control keywords surface the dedicated remote section.
+    expect(matchSettings("wayloded").settings).toContain("remote-control-enable");
+    expect(matchSettings("safety code").settings).toContain("remote-pairing-qr");
+    expect(matchSettings("15m").settings).toContain("remote-pty-consent");
   });
 
   it("is case-insensitive", () => {

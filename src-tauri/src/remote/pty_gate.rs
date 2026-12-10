@@ -768,6 +768,35 @@ impl PtyInputGate {
         log.push_back(entry);
     }
 
+    /// Immediately revokes all active consent tokens bound to `mobile_device_id`
+    /// (called on device revocation).
+    pub fn revoke_consents_for_device(&self, mobile_device_id: &str) -> usize {
+        let mut guard = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|_, token| token.mobile_device_id != mobile_device_id);
+        before.saturating_sub(guard.len())
+    }
+
+    /// Returns all currently active (non-expired) in-memory consent tokens,
+    /// pruning expired entries.
+    pub fn list_active_consents(&self, now_secs: i64) -> Vec<PtyInputConsentToken> {
+        let mut guard = self
+            .consents
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, token| now_secs < token.expires_at);
+        let mut out: Vec<PtyInputConsentToken> = guard.values().cloned().collect();
+        out.sort_by(|a, b| {
+            a.granted_at
+                .cmp(&b.granted_at)
+                .then_with(|| a.token_id.cmp(&b.token_id))
+        });
+        out
+    }
+
     /// Validates a mobile `pty.input` request against all Opus P0-7 gates via
     /// `waylode-protocol`, records an audit entry regardless of outcome, and
     /// returns the verified raw payload bytes only if every check passes.

@@ -3740,3 +3740,354 @@ fn primary_byok_surfaces_never_reference_labs_gates() {
         violations.join("\n")
     );
 }
+
+// ---------------------------------------------------------------------------
+// 9. Desktop Remote Control: atomic RemoteControlConfig persistence, Pairing
+//    QR v1 contract, DeviceCertificate v2 pairing/revocation, in-memory PTY
+//    consent leases, and the relay control socket.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn remote_config_save_to_dir_is_atomic_0600_and_roundtrips() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("config dir");
+    let cfg = RemoteControlConfig {
+        version: 1,
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        relay_url: Some("wss://relay.waylode.dev".into()),
+        pty_input_entitled: false,
+        keychain_access_group: "dev.waylode.remote".into(),
+        org_policy_bundle: None,
+        workspace_roots: Vec::new(),
+        allow_insecure_loopback: false,
+    };
+
+    let path = cfg.save_to_dir(dir.path()).expect("save_to_dir");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "remote-control.json must be 0600");
+
+    let loaded = RemoteControlConfig::load_from_dir(dir.path()).expect("load_from_dir");
+    assert!(loaded.remote_control_enabled);
+    assert_eq!(loaded.relay_url.as_deref(), Some("wss://relay.waylode.dev"));
+    assert_eq!(loaded.tier, Tier::Pro);
+    assert!(!loaded.pty_input_entitled);
+}
+
+#[test]
+fn pairing_qr_payload_matches_mobile_v1_contract() {
+    use base64::Engine as _;
+    let now_ms = super::tunnel::now_unix_ms();
+    let host_x25519 = [0x42u8; 32];
+    let payload = super::commands::build_pairing_qr_payload(
+        "host_test_1",
+        "wss://relay.waylode.dev",
+        &host_x25519,
+        now_ms,
+    )
+    .expect("build_pairing_qr_payload")
+    .payload;
+
+    assert_eq!(payload.v, 1);
+    assert_eq!(payload.host_id, "host_test_1");
+    assert!(payload.relay_url.starts_with("wss://"));
+    assert!(!payload.relay_url.contains('@'));
+
+    let decoded_pub = base64::engine::general_purpose::STANDARD
+        .decode(&payload.host_x25519_pub_b64)
+        .expect("canonical base64");
+    assert_eq!(decoded_pub.len(), 32);
+
+    assert!(
+        payload.pairing_token.len() >= 22 && payload.pairing_token.len() <= 128,
+        "pairing_token length {}",
+        payload.pairing_token.len()
+    );
+    assert!(payload
+        .pairing_token
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+
+    // Safety code: NNN-NNN derived exactly as mobile `derivePairingSafetyCode`
+    // does (waylode-protocol `derive_pairing_safety_code(host_id, host_x25519_pub)`).
+    let sc = payload.safety_code.as_bytes();
+    assert_eq!(sc.len(), 7);
+    assert!(sc[0..3].iter().all(|b| b.is_ascii_digit()));
+    assert_eq!(sc[3], b'-');
+    assert!(sc[4..7].iter().all(|b| b.is_ascii_digit()));
+    assert_eq!(
+        payload.safety_code,
+        waylode_protocol::canonical::derive_pairing_safety_code("host_test_1", &host_x25519)
+    );
+
+    assert!(payload.expires_at_ms > now_ms);
+    assert!(payload.expires_at_ms <= now_ms + 10 * 60 * 1000);
+}
+
+#[test]
+fn pair_and_revoke_device_increments_revocation_version_and_marks_revoked() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().expect("config dir");
+    let now = super::tunnel::now_unix_secs();
+    let identity_seed = [0x11u8; 32];
+    let mob_x25519_b64 = base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]);
+    let mob_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode([0x33u8; 32]);
+
+    let cert = super::commands::pair_device_with_identity_seed(
+        dir.path(),
+        &identity_seed,
+        &super::commands::PairMobileDeviceRequest {
+            device_id: "mob_iphone_99".into(),
+            name: "Test iPhone".into(),
+            x25519_pub_b64: mob_x25519_b64,
+            ed25519_pub_b64: mob_ed25519_b64,
+            approval_pub_p256_b64: None,
+            ttl_days: Some(30),
+        },
+        now,
+    )
+    .expect("pair_device_with_identity_seed");
+    assert_eq!(cert.device_id, "mob_iphone_99");
+
+    let rev_list = super::commands::revoke_device_with_identity_seed(
+        dir.path(),
+        &identity_seed,
+        "mob_iphone_99",
+        now,
+    )
+    .expect("revoke_device_with_identity_seed");
+    assert_eq!(rev_list.version, 1);
+    assert!(rev_list
+        .revoked_device_ids
+        .contains(&"mob_iphone_99".to_string()));
+
+    // Verify signed revocation list against the matching Ed25519 public key.
+    let verifying_key = ed25519_dalek::SigningKey::from_bytes(&identity_seed).verifying_key();
+    let mut rev_cache = RevocationCache::new(
+        verifying_key.to_bytes(),
+        super::revocations::DEFAULT_REVOCATION_STALE_TTL,
+    );
+    rev_cache
+        .update(rev_list, now)
+        .expect("signed revocation list must verify");
+    assert!(rev_cache.is_revoked("mob_iphone_99"));
+
+    // Re-pairing a previously revoked device_id must be rejected.
+    let repair_err = super::commands::pair_device_with_identity_seed(
+        dir.path(),
+        &identity_seed,
+        &super::commands::PairMobileDeviceRequest {
+            device_id: "mob_iphone_99".into(),
+            name: "Reused iPhone".into(),
+            x25519_pub_b64: base64::engine::general_purpose::STANDARD.encode([0x22u8; 32]),
+            ed25519_pub_b64: base64::engine::general_purpose::STANDARD.encode([0x33u8; 32]),
+            approval_pub_p256_b64: None,
+            ttl_days: Some(30),
+        },
+        now + 1,
+    );
+    assert!(
+        repair_err.is_err(),
+        "re-pairing a revoked device_id must fail"
+    );
+
+    // Revoking a second device increments version to 2 and preserves the first revocation.
+    let rev_list_2 = super::commands::revoke_device_with_identity_seed(
+        dir.path(),
+        &identity_seed,
+        "mob_ipad_100",
+        now + 2,
+    )
+    .expect("second revoke_device_with_identity_seed");
+    assert_eq!(rev_list_2.version, 2);
+    assert!(rev_list_2
+        .revoked_device_ids
+        .contains(&"mob_iphone_99".to_string()));
+    assert!(rev_list_2
+        .revoked_device_ids
+        .contains(&"mob_ipad_100".to_string()));
+
+    // Corrupt persisted revocation list must error rather than being overwritten.
+    std::fs::write(
+        dir.path().join(super::commands::REVOCATION_LIST_FILE),
+        b"{not-valid-json",
+    )
+    .expect("write corrupt revocation file");
+    assert!(
+        super::commands::revoke_device_with_identity_seed(
+            dir.path(),
+            &identity_seed,
+            "mob_ipad_101",
+            now + 3,
+        )
+        .is_err(),
+        "corrupt revocation list must propagate error instead of overwriting"
+    );
+}
+
+#[test]
+fn pty_consent_leases_list_active_and_revoke_on_device_revocation() {
+    let now = 1_750_000_000i64;
+    let gate = super::pty_gate::PtyInputGate::new("host-1", true, RemoteApprovalPolicy::Allow);
+    let lease = gate
+        .grant_desktop_consent("sess-42", "mob-1", 600, now)
+        .expect("grant_desktop_consent");
+    let other = gate
+        .grant_desktop_consent("sess-43", "mob-2", 600, now + 1)
+        .expect("grant_desktop_consent");
+
+    // Active leases are listed oldest first; expired ones are pruned.
+    let active = gate.list_active_consents(now + 10);
+    assert_eq!(
+        active
+            .iter()
+            .map(|c| c.token_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![lease.token_id.as_str(), other.token_id.as_str()]
+    );
+    assert!(gate.list_active_consents(now + 601 + 1).is_empty());
+
+    // Revoking a device clears only that device's leases immediately.
+    let lease = gate
+        .grant_desktop_consent("sess-42", "mob-1", 600, now)
+        .expect("grant_desktop_consent");
+    let other = gate
+        .grant_desktop_consent("sess-43", "mob-2", 600, now)
+        .expect("grant_desktop_consent");
+    assert_eq!(gate.revoke_consents_for_device("mob-1"), 1);
+    let remaining = gate.list_active_consents(now + 10);
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].token_id, other.token_id);
+    assert_ne!(remaining[0].token_id, lease.token_id);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_control_socket_roundtrip_status_grant_revoke_and_shutdown() {
+    let dir = tempfile::tempdir().expect("control sock dir");
+    let pty_gate = Arc::new(super::pty_gate::PtyInputGate::new(
+        "host-ctrl-1",
+        true,
+        RemoteApprovalPolicy::Allow,
+    ));
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let gate_for_srv = pty_gate.clone();
+    let tx_for_srv = shutdown_tx.clone();
+    let _server = super::control_socket::RelayControlServer::bind_and_start(
+        dir.path(),
+        move |req| match req {
+            super::control_socket::RelayControlRequest::Status => {
+                super::control_socket::RelayControlResponse::Status {
+                    host_device_id: "host-ctrl-1".into(),
+                    host_epoch: 1,
+                    revocation_version: 0,
+                    connected_devices: Vec::new(),
+                    active_consents: gate_for_srv
+                        .list_active_consents(super::tunnel::now_unix_secs()),
+                    owns_control_plane: true,
+                }
+            }
+            super::control_socket::RelayControlRequest::GrantPtyConsent {
+                session_id,
+                mobile_device_id,
+                ttl_secs,
+            } => match gate_for_srv.grant_desktop_consent(
+                session_id,
+                mobile_device_id,
+                ttl_secs,
+                super::tunnel::now_unix_secs(),
+            ) {
+                Ok(token) => {
+                    super::control_socket::RelayControlResponse::PtyConsentGranted { token }
+                }
+                Err(e) => super::control_socket::RelayControlResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            super::control_socket::RelayControlRequest::ListPtyConsents => {
+                super::control_socket::RelayControlResponse::PtyConsents {
+                    consents: gate_for_srv.list_active_consents(super::tunnel::now_unix_secs()),
+                }
+            }
+            super::control_socket::RelayControlRequest::RevokePtyConsent { token_id } => {
+                let revoked = gate_for_srv.revoke_consent(&token_id);
+                super::control_socket::RelayControlResponse::PtyConsentRevoked { revoked }
+            }
+            super::control_socket::RelayControlRequest::Shutdown => {
+                let _ = tx_for_srv.send(true);
+                super::control_socket::RelayControlResponse::ShuttingDown
+            }
+            _ => super::control_socket::RelayControlResponse::Error {
+                message: "unsupported in test".into(),
+            },
+        },
+    )
+    .expect("bind_and_start");
+
+    let status_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::Status,
+    )
+    .expect("Status");
+    assert!(matches!(
+        status_resp,
+        super::control_socket::RelayControlResponse::Status { ref host_device_id, .. } if host_device_id == "host-ctrl-1"
+    ));
+
+    let grant_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::GrantPtyConsent {
+            session_id: "sess-1".into(),
+            mobile_device_id: "mob-1".into(),
+            ttl_secs: 300,
+        },
+    )
+    .expect("GrantPtyConsent");
+    let token_id = match grant_resp {
+        super::control_socket::RelayControlResponse::PtyConsentGranted { token } => token.token_id,
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    let list_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::ListPtyConsents,
+    )
+    .expect("ListPtyConsents");
+    match list_resp {
+        super::control_socket::RelayControlResponse::PtyConsents { consents } => {
+            assert_eq!(consents.len(), 1);
+            assert_eq!(consents[0].token_id, token_id);
+        }
+        other => panic!("unexpected response: {other:?}"),
+    }
+
+    let revoke_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::RevokePtyConsent {
+            token_id: token_id.clone(),
+        },
+    )
+    .expect("RevokePtyConsent");
+    assert!(matches!(
+        revoke_resp,
+        super::control_socket::RelayControlResponse::PtyConsentRevoked { revoked: true }
+    ));
+
+    let shutdown_resp = super::control_socket::send_control_request(
+        dir.path(),
+        &super::control_socket::RelayControlRequest::Shutdown,
+    )
+    .expect("Shutdown");
+    assert!(matches!(
+        shutdown_resp,
+        super::control_socket::RelayControlResponse::ShuttingDown
+    ));
+
+    tokio::time::timeout(Duration::from_secs(2), shutdown_rx.changed())
+        .await
+        .expect("shutdown watch signaled")
+        .expect("watch ok");
+    assert!(*shutdown_rx.borrow());
+}

@@ -29,6 +29,7 @@ export const ADVANCED_SETTINGS_SECTION_IDS = [
   "awake",
   "mods",
   "host-load",
+  "remote",
 ] as const;
 
 export const SETTINGS_SECTION_IDS = [
@@ -103,6 +104,13 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "host-load",
     label: "Host Load & Lappi",
     summary: "Host load governor, idle memory shedding, file watch scope, and the Lappi local decision model.",
+    advanced: true,
+  },
+  {
+    id: "remote",
+    label: "Remote Control",
+    summary:
+      "End-to-end encrypted mobile relay daemon, OS keychain trust anchors, device pairing, and time-bounded PTY input consent.",
     advanced: true,
   },
 ];

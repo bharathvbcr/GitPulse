@@ -6,7 +6,9 @@
 //! single audited `waylode-protocol` crate (Opus R1/M4/#31).
 
 pub mod codex_app_server;
+pub mod commands;
 pub mod config;
+pub mod control_socket;
 pub mod manvi_tickets;
 pub mod pty_gate;
 pub mod pty_stream;
@@ -45,7 +47,8 @@ use tunnel::{
     RemoteApprovalState, StaticInboxSnapshotProvider, TunnelSessionEnd,
 };
 /// Local Unix control socket filename under `<config_dir>/wayloded/` that
-/// accepts `TakeoverPtydRequest` JSON lines from Waylode Desktop.
+/// accepts [`control_socket::RelayControlRequest`] (and bare
+/// `TakeoverPtydRequest`) JSON lines from Waylode Desktop.
 pub const RELAY_CONTROL_SOCKET_FILE: &str = "relay-control.sock";
 
 /// Cached signed revocation list filename under `<config_dir>/wayloded/`.
@@ -72,68 +75,118 @@ fn try_load_cached_revocations(config_dir: &Path, cache: &Arc<Mutex<RevocationCa
     let _ = guard.update(list, now_unix_secs());
 }
 
-/// Spawns the local Unix control socket listener that coordinates
-/// `TakeoverPtydRequest` -> `TakeoverAck` via [`PtydHandoffCoordinator`].
+/// Starts the private local control socket (`0600` in a `0700` directory,
+/// peer-UID checked) that Waylode Desktop uses to reach `wayloded --relay`:
+/// status, in-memory PTY consent leases, revocation propagation, paired
+/// certificate registration, `TakeoverPtyd` handoff, and clean shutdown.
+/// A bare `TakeoverPtydRequest` line is still answered with a bare
+/// `TakeoverAck` (see [`control_socket::RelayControlServer`]).
 #[cfg(unix)]
-fn spawn_ptyd_control_listener(
-    socket_path: PathBuf,
+fn start_relay_control_server(
+    config_dir: &Path,
     handoff: Arc<PtydHandoffCoordinator>,
-    mut shutdown: watch::Receiver<bool>,
-) -> Option<tokio::task::JoinHandle<()>> {
-    use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixListener;
+    revocations: Arc<Mutex<RevocationCache>>,
+    noise_mgr: Arc<Mutex<HostNoiseManager>>,
+    pty_gate: Arc<pty_gate::PtyInputGate>,
+    shutdown_tx: Arc<watch::Sender<bool>>,
+) -> Option<control_socket::RelayControlServer> {
+    use control_socket::{RelayControlRequest, RelayControlResponse};
 
-    if let Some(parent) = socket_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::remove_file(&socket_path);
-    let listener = match UnixListener::bind(&socket_path) {
-        Ok(listener) => listener,
-        Err(err) => {
-            log::warn!(
-                target: "wayloded",
-                "failed to bind relay control socket {}: {err}",
-                socket_path.display()
-            );
-            return None;
-        }
-    };
-    let _ = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
-
-    Some(tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = shutdown.changed() => {
-                    if *shutdown.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else {
-                        continue;
-                    };
-                    let handoff = Arc::clone(&handoff);
-                    tokio::spawn(async move {
-                        let (reader, mut writer) = stream.into_split();
-                        let mut line = String::new();
-                        let mut buf_reader = BufReader::new(reader);
-                        if buf_reader.read_line(&mut line).await.is_ok() && !line.trim().is_empty() {
-                            if let Ok(req) = serde_json::from_str::<ptyd_handoff::TakeoverPtydRequest>(line.trim()) {
-                                let ack = handoff.handle_takeover(req);
-                                if let Ok(mut payload) = serde_json::to_string(&ack) {
-                                    payload.push('\n');
-                                    let _ = writer.write_all(payload.as_bytes()).await;
-                                    let _ = writer.flush().await;
-                                }
-                            }
-                        }
-                    });
+    let result = control_socket::RelayControlServer::bind_and_start(config_dir, move |req| {
+        match req {
+            RelayControlRequest::Status => {
+                let (host_device_id, host_epoch) = {
+                    let mgr = noise_mgr
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (mgr.host_device_id().to_string(), mgr.host_epoch())
+                };
+                let revocation_version = revocations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .current_version();
+                RelayControlResponse::Status {
+                    host_device_id,
+                    host_epoch,
+                    revocation_version,
+                    connected_devices: Vec::new(),
+                    active_consents: pty_gate.list_active_consents(now_unix_secs()),
+                    owns_control_plane: false,
                 }
             }
+            RelayControlRequest::GrantPtyConsent {
+                session_id,
+                mobile_device_id,
+                ttl_secs,
+            } => match pty_gate.grant_desktop_consent(
+                session_id,
+                mobile_device_id,
+                ttl_secs,
+                now_unix_secs(),
+            ) {
+                Ok(token) => RelayControlResponse::PtyConsentGranted { token },
+                Err(e) => RelayControlResponse::Error {
+                    message: e.to_string(),
+                },
+            },
+            RelayControlRequest::RevokePtyConsent { token_id } => {
+                RelayControlResponse::PtyConsentRevoked {
+                    revoked: pty_gate.revoke_consent(&token_id),
+                }
+            }
+            RelayControlRequest::ListPtyConsents => RelayControlResponse::PtyConsents {
+                consents: pty_gate.list_active_consents(now_unix_secs()),
+            },
+            RelayControlRequest::ApplyRevocationList { list } => {
+                let version = list.version;
+                let revoked_ids = list.revoked_device_ids.clone();
+                let mut rev = revocations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match rev.update(list, now_unix_secs()) {
+                    Ok(()) => {
+                        let evicted_sessions = noise_mgr
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .evict_revoked(&rev);
+                        let revoked_consents = revoked_ids
+                            .iter()
+                            .map(|id| pty_gate.revoke_consents_for_device(id))
+                            .sum();
+                        RelayControlResponse::RevocationApplied {
+                            version,
+                            evicted_sessions,
+                            revoked_consents,
+                        }
+                    }
+                    Err(e) => RelayControlResponse::Error {
+                        message: format!("revocation update rejected: {e}"),
+                    },
+                }
+            }
+            RelayControlRequest::RegisterPairedCert { cert } => {
+                // Certificates arrive with the mobile `noise_ik_init` frame and
+                // are verified there; the daemon only acknowledges the pairing.
+                RelayControlResponse::PairedCertRegistered {
+                    device_id: cert.device_id,
+                }
+            }
+            RelayControlRequest::TakeoverPtyd { req } => RelayControlResponse::TakeoverAck {
+                ack: handoff.handle_takeover(req),
+            },
+            RelayControlRequest::Shutdown => {
+                let _ = shutdown_tx.send(true);
+                RelayControlResponse::ShuttingDown
+            }
         }
-        let _ = std::fs::remove_file(&socket_path);
-    }))
+    });
+    match result {
+        Ok(server) => Some(server),
+        Err(err) => {
+            log::warn!(target: "wayloded", "relay control socket unavailable: {err}");
+            None
+        }
+    }
 }
 
 /// Supervised relay runtime: runs the local `PtydHandoffCoordinator` control
@@ -152,7 +205,7 @@ pub async fn run_relay_runtime_with_components(
     noise_mgr: Arc<Mutex<HostNoiseManager>>,
     snapshot_provider: &dyn InboxSnapshotProvider,
     handoff: Arc<PtydHandoffCoordinator>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> i32 {
     let host_device_id = noise_mgr
         .lock()
@@ -160,13 +213,42 @@ pub async fn run_relay_runtime_with_components(
         .host_device_id()
         .to_string();
 
+    // Merge the caller's shutdown signal with a local one the control socket's
+    // `Shutdown` request can raise.
+    let (merged_shutdown_tx, merged_shutdown_rx) = watch::channel(*shutdown_rx.borrow());
+    let merged_shutdown_tx = Arc::new(merged_shutdown_tx);
+    let shutdown_forwarder = {
+        let tx = Arc::clone(&merged_shutdown_tx);
+        let mut external = shutdown_rx.clone();
+        tokio::spawn(async move {
+            loop {
+                if *external.borrow() {
+                    let _ = tx.send(true);
+                    break;
+                }
+                if external.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
+    let mut shutdown_rx = merged_shutdown_rx;
+
     #[cfg(unix)]
-    let control_socket = relay_control_socket_path(config_dir);
-    #[cfg(unix)]
-    let control_task =
-        spawn_ptyd_control_listener(control_socket, Arc::clone(&handoff), shutdown_rx.clone());
+    let control_server = start_relay_control_server(
+        config_dir,
+        Arc::clone(&handoff),
+        Arc::clone(&revocations),
+        Arc::clone(&noise_mgr),
+        Arc::new(pty_gate::PtyInputGate::new(
+            host_device_id.clone(),
+            effective.pty_input_entitled,
+            effective.remote_approval_policy,
+        )),
+        Arc::clone(&merged_shutdown_tx),
+    );
     #[cfg(not(unix))]
-    let _ = &handoff;
+    let _ = (&handoff, &merged_shutdown_tx);
 
     let params = HostTunnelParams {
         relay_url: effective.relay_url.clone(),
@@ -302,12 +384,9 @@ pub async fn run_relay_runtime_with_components(
         }
     };
 
+    shutdown_forwarder.abort();
     #[cfg(unix)]
-    if let Some(handle) = control_task {
-        handle.abort();
-        let _ = handle.await;
-        let _ = std::fs::remove_file(relay_control_socket_path(config_dir));
-    }
+    drop(control_server);
 
     exit_code
 }
@@ -536,7 +615,7 @@ pub async fn run_supervised_relay_loop(
 
 /// Stable per-host device id derived from the host device Ed25519 public key
 /// (from its seed), so distinct hosts sharing one pinned identity never collide.
-fn derive_host_device_id(seed: &[u8; 32]) -> String {
+pub(crate) fn derive_host_device_id(seed: &[u8; 32]) -> String {
     let pub_bytes = waylode_protocol::crypto::ed25519_public_from_secret(seed);
     let mut hex = String::with_capacity(16);
     for byte in &pub_bytes[..8] {
