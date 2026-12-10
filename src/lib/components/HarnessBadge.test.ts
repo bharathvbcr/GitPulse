@@ -471,3 +471,108 @@ describe("HarnessBadge cloud mode", () => {
     expect(menu).toContain('aria-label="Local model"');
   });
 });
+
+describe("HarnessBadge governance posture, degraded checks, and grants", () => {
+  it("shows connected strict devcouncil posture in ok tone on chip and popover", () => {
+    const body = renderState(
+      {
+        harness: harnessStatus({ available: true, posture: "devcouncil" }),
+        activeGrantCount: 0,
+        grantsError: null,
+        lastVerdict: verdictOf("allowed"),
+      },
+      true,
+    );
+    const chip = chipTag(body);
+    expect(chip).toContain('data-tone="ok"');
+    expect(body).toContain('data-manvi-posture="">Task required<');
+    expect(body).not.toContain("data-manvi-grants");
+    expect(body).not.toContain("data-manvi-degraded");
+
+    const menu = body.slice(body.indexOf("data-manvi-menu"));
+    expect(menu).toContain("Governance");
+    expect(menu).toContain("data-manvi-governance-posture");
+    expect(menu).toContain("Task required");
+    expect(menu).toContain("Active grants");
+    expect(menu).toContain("data-manvi-open-activity");
+    expect(menu).toContain("Open policy activity");
+  });
+
+  it("shows relaxed host posture in warn tone instead of green clean state", () => {
+    const body = renderState(
+      {
+        harness: harnessStatus({ available: true, posture: "host" }),
+        activeGrantCount: 0,
+        grantsError: null,
+      },
+      true,
+    );
+    const chip = chipTag(body);
+    expect(chip).toContain('data-tone="warn"');
+    expect(chip).toContain("No task required (hard rules still apply)");
+    expect(body).toContain('data-manvi-posture="">No task<');
+
+    const menu = body.slice(body.indexOf("data-manvi-menu"));
+    expect(menu).toContain("No task required (hard rules still apply)");
+  });
+
+  it("never shows green clean state when lastVerdict.degraded is non-empty", () => {
+    const degradedVerdict: PolicyVerdict = {
+      ...verdictOf("allowed"),
+      degraded: ["lint", "policy-tests"],
+    };
+    const body = renderState(
+      {
+        harness: harnessStatus({ available: true, posture: "devcouncil" }),
+        lastVerdict: degradedVerdict,
+      },
+      true,
+    );
+    const chip = chipTag(body);
+    expect(chip).toContain('data-tone="warn"');
+    expect(chip).toContain("Degraded checks: lint, policy-tests");
+    expect(body).toContain('data-manvi-degraded="">Degraded<');
+
+    const menu = body.slice(body.indexOf("data-manvi-menu"));
+    expect(menu).toContain("data-manvi-governance-degraded");
+    expect(menu).toContain("lint, policy-tests");
+  });
+
+  it("shows active grant count on the chip and popover with non-strict warn tone", () => {
+    const body = renderState(
+      {
+        harness: harnessStatus({ available: true, posture: "devcouncil" }),
+        activeGrantCount: 2,
+        grantsError: null,
+      },
+      true,
+    );
+    const chip = chipTag(body);
+    expect(chip).toContain('data-tone="warn"');
+    expect(chip).toContain("Active grants: 2");
+    expect(body).toContain("data-manvi-grants");
+    expect(body).toContain("grants");
+
+    const menu = body.slice(body.indexOf("data-manvi-menu"));
+    expect(menu).toContain("data-manvi-governance-grants");
+    expect(menu).toContain(">2<");
+  });
+
+  it("never shows green clean state when grantsError reports refused grant records", () => {
+    const body = renderState(
+      {
+        harness: harnessStatus({ available: true, posture: "devcouncil" }),
+        activeGrantCount: 0,
+        grantsError: "line 3: invalid signature",
+      },
+      true,
+    );
+    const chip = chipTag(body);
+    expect(chip).toContain('data-tone="warn"');
+    expect(chip).toContain("Refused grant records: line 3: invalid signature");
+
+    const menu = body.slice(body.indexOf("data-manvi-menu"));
+    expect(menu).toContain("data-manvi-governance-grants-error");
+    expect(menu).toContain("Refused grant records: line 3: invalid signature");
+  });
+});

@@ -5,6 +5,8 @@ import {
   harnessPermissionMode,
   harnessPermissionSummary,
   harnessPostureLabel,
+  harnessPostureShortLabel,
+  isRelaxedPosture,
 } from "./availability";
 
 function status(
@@ -62,6 +64,21 @@ describe("harness permission availability", () => {
     expect(harnessPostureLabel("   ")).toBeNull();
     expect(harnessPostureLabel(undefined)).toBeNull();
     expect(readFileSync(new URL("../components/ManviConnection.svelte", import.meta.url), "utf8")).not.toContain("harness.posture}");
+  });
+
+  it("shortens posture labels for compact chrome and flags host as relaxed", () => {
+    expect(harnessPostureShortLabel("host")).toBe("No task");
+    expect(harnessPostureShortLabel("Host ")).toBe("No task");
+    expect(harnessPostureShortLabel("devcouncil")).toBe("Task required");
+    expect(harnessPostureShortLabel("strict_write")).toBe("strict write");
+    expect(harnessPostureShortLabel("")).toBeNull();
+    expect(harnessPostureShortLabel(undefined)).toBeNull();
+
+    expect(isRelaxedPosture("host")).toBe(true);
+    expect(isRelaxedPosture(" Host ")).toBe(true);
+    expect(isRelaxedPosture("devcouncil")).toBe(false);
+    expect(isRelaxedPosture("")).toBe(false);
+    expect(isRelaxedPosture(undefined)).toBe(false);
   });
 
   it("routes every MANVI status surface through the same permission truth", () => {

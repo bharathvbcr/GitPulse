@@ -1091,3 +1091,163 @@ describe("AI endpoint consent, shared and stale", () => {
     expect(long.endsWith("…")).toBe(true);
   });
 });
+
+describe("grant metadata caching", () => {
+  const futureExpiry = "2099-01-01T00:00:00Z";
+  const pastExpiry = "2020-01-01T00:00:00Z";
+
+  function grantOf(id: string, expires_at = futureExpiry, consumed = false) {
+    return {
+      id,
+      grantor: { authority: "human", id: "alice" },
+      reason: "hotfix",
+      scope: { task_id: "", rules: ["no-force-push"], paths: [], once: false },
+      issued_at: "2026-01-01T00:00:00Z",
+      expires_at,
+      consumed,
+    };
+  }
+
+  it("refreshes activeGrantCount and grantsError on repository switch and clears immediately across repos", async () => {
+    const repoA = "/repos/a";
+    const repoB = "/repos/b";
+    const reqA = deferred<unknown>();
+    const reqB = deferred<unknown>();
+    const grantCalls: string[] = [];
+
+    const store = createHarnessStore({
+      invoke: (async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "cmd_grants_view") {
+          const path = String(args?.repoPath ?? "");
+          grantCalls.push(path);
+          return path === repoA ? reqA.promise : reqB.promise;
+        }
+        throw new Error(`unexpected ${cmd}`);
+      }) as never,
+    });
+
+    store.activateRepository(repoA);
+    expect(get(store).activeGrantCount).toBe(0);
+    expect(get(store).grantsError).toBeNull();
+    expect(grantCalls).toEqual([repoA]);
+
+    reqA.resolve({
+      available: true,
+      path: `${repoA}/.devcouncil/grants.jsonl`,
+      grants: [
+        grantOf("g1", futureExpiry, false),
+        grantOf("g2", pastExpiry, false),
+        grantOf("g3", futureExpiry, true),
+      ],
+      error: "line 4: malformed grant",
+    });
+    await vi.waitFor(() => expect(get(store).activeGrantCount).toBe(1));
+    expect(get(store).grantsError).toContain("line 4: malformed grant");
+
+    // Switching to repo B clears cached grant metadata synchronously before B resolves.
+    store.activateRepository(repoB);
+    expect(get(store).activeGrantCount).toBe(0);
+    expect(get(store).grantsError).toBeNull();
+    expect(grantCalls).toEqual([repoA, repoB]);
+
+    reqB.resolve({
+      available: true,
+      path: `${repoB}/.devcouncil/grants.jsonl`,
+      grants: [grantOf("g4"), grantOf("g5")],
+      error: "",
+    });
+    await vi.waitFor(() => expect(get(store).activeGrantCount).toBe(2));
+    expect(get(store).grantsError).toBeNull();
+
+    // Switching to null clears active grant metadata immediately.
+    store.activateRepository(null);
+    expect(get(store).activeGrantCount).toBe(0);
+    expect(get(store).grantsError).toBeNull();
+  });
+
+  it("refreshes cached grant metadata after a guarded action records a verdict", async () => {
+    const repo = "/repos/guarded";
+    let calls = 0;
+    const store = createHarnessStore({
+      invoke: (async (cmd: string) => {
+        if (cmd === "cmd_grants_view") {
+          calls += 1;
+          return {
+            available: true,
+            path: `${repo}/.devcouncil/grants.jsonl`,
+            grants: calls === 1 ? [grantOf("g1")] : [],
+            error: "",
+          };
+        }
+        throw new Error(`unexpected ${cmd}`);
+      }) as never,
+    });
+
+    store.activateRepository(repo);
+    await vi.waitFor(() => expect(get(store).activeGrantCount).toBe(1));
+
+    store.recordVerdict(verdict({ status: "granted", grant_id: "g1" }), repo);
+    await vi.waitFor(() => expect(calls).toBe(2));
+    expect(get(store).activeGrantCount).toBe(0);
+  });
+
+  it("ignores stale grant responses from an earlier request", async () => {
+    const repo = "/repos/stale";
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    let n = 0;
+    const store = createHarnessStore({
+      invoke: (async (cmd: string) => {
+        if (cmd === "cmd_grants_view") {
+          n += 1;
+          return n === 1 ? first.promise : second.promise;
+        }
+        throw new Error(`unexpected ${cmd}`);
+      }) as never,
+    });
+
+    store.activateRepository(repo);
+    const secondRun = store.refreshGrants(repo);
+    second.resolve({
+      available: true,
+      path: `${repo}/.devcouncil/grants.jsonl`,
+      grants: [grantOf("fresh")],
+      error: "",
+    });
+    await secondRun;
+    expect(get(store).activeGrantCount).toBe(1);
+
+    first.resolve({
+      available: true,
+      path: `${repo}/.devcouncil/grants.jsonl`,
+      grants: [grantOf("stale-1"), grantOf("stale-2")],
+      error: "stale error",
+    });
+    await Promise.resolve();
+    expect(get(store).activeGrantCount).toBe(1);
+    expect(get(store).grantsError).toBeNull();
+  });
+
+  it("syncs a GrantView directly without issuing another IPC call", () => {
+    const repo = "/repos/sync";
+    const invoke = vi.fn(async () => ({
+      available: false,
+      path: "",
+      grants: [],
+      error: "",
+    }));
+    const store = createHarnessStore({ invoke: invoke as never });
+    store.activateRepository(repo);
+    const before = invoke.mock.calls.length;
+
+    store.syncGrantView(repo, {
+      available: true,
+      path: `${repo}/.devcouncil/grants.jsonl`,
+      grants: [grantOf("g1"), grantOf("g2")],
+      error: "refused entry",
+    });
+    expect(invoke.mock.calls.length).toBe(before);
+    expect(get(store).activeGrantCount).toBe(2);
+    expect(get(store).grantsError).toBe("refused entry");
+  });
+});

@@ -134,6 +134,7 @@
       grantsRepo = repo;
       grantsLoadError = null;
       grantClock = Date.now();
+      harnessStore.syncGrantView(repo, view, grantClock);
     } catch (error: unknown) {
       if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;
       grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));
@@ -173,6 +174,19 @@
   /** MANVI persists oldest first; retain spent grants as reviewable history. */
   let orderedGrants = $derived((grants?.grants ?? []).slice().reverse());
   let activeGrantCount = $derived(selectActiveGrants(grants?.grants ?? [], grantClock).length);
+  /**
+   * Collapsed summary bar reads lightweight grant metadata cached in
+   * `harnessStore` (no background polling while collapsed); once open, live
+   * ledger state takes precedence.
+   */
+  let summaryActiveGrantCount = $derived(
+    open && grants?.available ? activeGrantCount : $harnessStore.activeGrantCount,
+  );
+  let summaryGrantsError = $derived(
+    open && grants
+      ? (grants.error?.trim() ? redactDiagnosticText(grants.error.trim()) : null)
+      : $harnessStore.grantsError,
+  );
 
   // Wave-2 Policy Dry-Run Simulator & Scoped Capability Grant modal state.
   let simCommand = $state("");
@@ -345,7 +359,28 @@
     aria-controls="policy-activity-body"
   >
     <ChevronRight size={13} class="shrink-0 transition-transform {open ? 'rotate-90' : ''}" />
-    Policy activity
+    <span>Policy activity</span>
+    {#if summaryActiveGrantCount > 0 || summaryGrantsError}
+      <span class="ml-auto flex items-center gap-1.5" data-testid="policy-activity-summary-badges">
+        {#if summaryActiveGrantCount > 0}
+          <span class="gp-chip font-mono" data-kind="label" data-tone="warn" data-testid="policy-activity-grant-count">
+            {summaryActiveGrantCount} {summaryActiveGrantCount === 1 ? "active grant" : "active grants"}
+          </span>
+        {/if}
+        {#if summaryGrantsError}
+          <span
+            class="gp-chip"
+            data-kind="label"
+            data-tone="warn"
+            data-testid="policy-activity-grants-warning"
+            title={summaryGrantsError}
+          >
+            <ShieldAlert size={11} aria-hidden="true" />
+            <span>Refused grant records</span>
+          </span>
+        {/if}
+      </span>
+    {/if}
   </button>
 
   {#if open}

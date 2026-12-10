@@ -18,6 +18,9 @@
   import {
     harnessPermissionMode,
     harnessPermissionSummary,
+    harnessPostureLabel,
+    harnessPostureShortLabel,
+    isRelaxedPosture,
   } from "../harness/availability";
   import { MANVI_FOCUS_TARGETS, manviFocusHint, type ManviFocusId } from "../ui/manviFocus";
   import { openManviFocus } from "../ui/openManviFocus";
@@ -46,11 +49,20 @@
   let menuEl = $state<HTMLElement | null>(null);
 
   onMount(() => {
+    const onWindowFocus = () => {
+      const repoPath = $repoStore.currentPath;
+      if (repoPath) void harnessStore.refreshGrants(repoPath);
+    };
+    window.addEventListener("focus", onWindowFocus);
     // One probe at startup: the sweep is a handful of loopback connections and
     // a handshake, and the answer decides what the commit box can offer.
-    if (startupProbed) return;
-    startupProbed = true;
-    void harnessStore.refresh();
+    if (!startupProbed) {
+      startupProbed = true;
+      void harnessStore.refresh();
+    }
+    return () => {
+      window.removeEventListener("focus", onWindowFocus);
+    };
   });
 
   /**
@@ -62,6 +74,10 @@
   function openManvi(target: ManviFocusId) {
     open = false;
     openManviFocus(target);
+  }
+
+  function openActivity() {
+    openManvi("activity");
   }
 
   /**
@@ -108,6 +124,7 @@
   function toggleMenu() {
     open = !open;
     if (open && onCloud) void loadCloudCredential();
+    if (open && $repoStore.currentPath) void harnessStore.refreshGrants($repoStore.currentPath);
     if (open) void tick().then(() => menuEl?.querySelector<HTMLElement>("select")?.focus());
   }
 
@@ -207,9 +224,27 @@
   );
   let verdict = $derived($harnessStore.lastVerdict);
   let permissionMode = $derived(harnessPermissionMode(harness));
+  let postureLabel = $derived(harnessPostureLabel(harness?.posture));
+  let postureShort = $derived(harnessPostureShortLabel(harness?.posture));
+  let relaxedPosture = $derived(isRelaxedPosture(harness?.posture));
+  let degradedChecks = $derived(verdict?.degraded ?? []);
+  let hasDegradedChecks = $derived(degradedChecks.length > 0);
+  let activeGrantCount = $derived($harnessStore.activeGrantCount);
+  let hasActiveGrants = $derived(activeGrantCount > 0);
+  let grantsError = $derived($harnessStore.grantsError);
+  /**
+   * Any relaxed posture, degraded check, active override grant, or refused grant
+   * ledger entry demotes the chip out of green clean state into a warning tone.
+   */
+  let hasNonStrictState = $derived(
+    relaxedPosture || hasDegradedChecks || hasActiveGrants || Boolean(grantsError),
+  );
+  let hasGovernanceInfo = $derived(
+    Boolean(harness?.available || postureLabel || hasDegradedChecks || hasActiveGrants || grantsError),
+  );
   /** Not probed yet is unknown, never a neutral that reads as "fine". */
   let harnessTone = $derived(
-    permissionMode === "connected" ? "ok"
+    permissionMode === "connected" ? (hasNonStrictState ? "warn" : "ok")
       : permissionMode === "blocked" ? "danger"
         : permissionMode === "unguarded" ? "warn"
           : "unknown",
@@ -227,14 +262,27 @@
         : permissionMode === "unguarded" ? "not installed"
           : "not checked",
   );
-  let chipLabel = $derived(`Manvi, ${harnessStateWord}`);
+  let chipLabel = $derived(
+    `Manvi, ${harnessStateWord}${
+      relaxedPosture && postureShort ? `, ${postureShort}` : ""
+    }${hasDegradedChecks ? ", degraded checks" : ""}${
+      hasActiveGrants ? `, ${activeGrantCount} active ${activeGrantCount === 1 ? "grant" : "grants"}` : ""
+    }${grantsError ? ", refused grant records" : ""}`,
+  );
   /** A fired rule or an unchecked action never hides behind the menu. */
   let verdictInline = $derived(verdict?.status === "blocked" || verdict?.status === "unchecked");
 
   let chipTitle = $derived(
-    `${harnessPermissionSummary(harness)}${harness?.binary ? `\n${harness.binary}` : ""}\n${manviModelStatus}`,
+    `${harnessPermissionSummary(harness)}${
+      postureLabel ? `\nChecks: ${postureLabel}` : ""
+    }${hasDegradedChecks ? `\nDegraded checks: ${degradedChecks.join(", ")}` : ""}${
+      hasActiveGrants ? `\nActive grants: ${activeGrantCount}` : ""
+    }${grantsError ? `\nRefused grant records: ${grantsError}` : ""}${
+      harness?.binary ? `\n${harness.binary}` : ""
+    }\n${manviModelStatus}`,
   );
   let openManviTitle = $derived(reachableFor("harness") ? manviFocusHint("harness") : unreachableHint);
+  let openActivityTitle = $derived(reachableFor("activity") ? manviFocusHint("activity") : unreachableHint);
 
   let modelTitle = $derived(
     `${modelStatus}${
@@ -270,7 +318,7 @@
   {#if verdict}
     <button
       type="button"
-      onclick={() => openManvi("activity")}
+      onclick={openActivity}
       disabled={!reachableFor("activity")}
       title={verdictTitle}
       role={inline ? undefined : "menuitem"}
@@ -305,7 +353,7 @@
     class="gp-chip {variant === "full" ? "min-h-5" : "min-h-6"} shrink-0 cursor-pointer gap-1.5"
     data-tone={harnessTone}
   >
-    {#if permissionMode === "connected"}
+    {#if permissionMode === "connected" && !hasNonStrictState}
       <ShieldCheck size={12} />
     {:else if permissionMode === "not-probed"}
       <ShieldQuestion size={12} />
@@ -317,6 +365,17 @@
       <CircleAlert size={12} class="shrink-0 text-danger" aria-hidden="true" />
     {/if}
     {#if variant === "full"}
+      {#if postureShort}
+        <span class="hidden min-[1100px]:inline text-micro font-medium opacity-85" data-manvi-posture>{postureShort}</span>
+      {/if}
+      {#if hasActiveGrants}
+        <span class="text-micro font-mono font-medium" data-manvi-grants>
+          {activeGrantCount}<span class="max-[1099px]:sr-only"> {activeGrantCount === 1 ? "grant" : "grants"}</span>
+        </span>
+      {/if}
+      {#if hasDegradedChecks}
+        <span class="text-micro font-medium" data-manvi-degraded>Degraded</span>
+      {/if}
       {#if onCloud}
         <span class="inline-flex min-w-0 items-center gap-1 text-textMuted" aria-hidden="true" data-manvi-cloud>
           <Cloud size={12} class="shrink-0" />
@@ -434,6 +493,45 @@
           </button>
         </div>
         <span class="gp-menu-sep" role="separator"></span>
+        {/if}
+        {#if hasGovernanceInfo}
+          <p class="gp-label px-1">Governance</p>
+          <div role="none" class="flex flex-col gap-1 px-1 text-textMuted" data-manvi-governance>
+            {#if postureLabel}
+              <div class="flex items-start justify-between gap-2" data-manvi-governance-posture>
+                <span class="shrink-0">Checks</span>
+                <span class="text-right text-textPrimary">{postureLabel}</span>
+              </div>
+            {/if}
+            {#if hasDegradedChecks}
+              <div class="flex items-start justify-between gap-2 text-warn" data-manvi-governance-degraded>
+                <span class="shrink-0">Degraded</span>
+                <span class="text-right font-mono">{degradedChecks.join(", ")}</span>
+              </div>
+            {/if}
+            <div class="flex items-start justify-between gap-2" data-manvi-governance-grants>
+              <span class="shrink-0">Active grants</span>
+              <span class="text-right font-mono {hasActiveGrants ? 'text-warn' : 'text-textPrimary'}">{activeGrantCount}</span>
+            </div>
+            {#if grantsError}
+              <div class="text-warn wrap-break-word" data-manvi-governance-grants-error>
+                Refused grant records: {grantsError}
+              </div>
+            {/if}
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            onclick={openActivity}
+            disabled={!reachableFor("activity")}
+            title={openActivityTitle}
+            data-manvi-open-activity
+            class="gp-menu-item disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent"
+          >
+            <ShieldAlert size={12} class="text-textMuted" />
+            <span>Open policy activity</span>
+          </button>
+          <span class="gp-menu-sep" role="separator"></span>
         {/if}
         {#if verdict && !verdictInline}
           {@render verdictButton(false)}
