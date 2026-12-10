@@ -229,6 +229,7 @@ class MaviStore {
   #buffer = new Map<string, MaviEntry[]>();
   #loading = new Set<string>();
   #flushing = new Set<string>();
+  #steering = new Set<string>();
   #loads = new Map<string, Promise<void>>();
   #init: Promise<void> | null = null;
 
@@ -289,7 +290,13 @@ class MaviStore {
   }
 
   status(record: ThreadRecord): ThreadStatus {
-    return threadStatus(record, this.summaryOf(record), this.timelines[record.key] ?? null, this.isShown(record.key));
+    return threadStatus(
+      record,
+      this.summaryOf(record),
+      this.timelines[record.key] ?? null,
+      this.isShown(record.key),
+      childTabs.waiting(record.key),
+    );
   }
 
   /** The focused pane's thread: what the rail marks as open and the changes column follows. */
@@ -834,8 +841,92 @@ class MaviStore {
     this.#saveUnsent();
   }
 
+  /** Edits a queued prompt in place without disturbing its attachments or order. */
+  updateQueued(key: string, index: number, text: string): void {
+    const queue = this.queues[key];
+    if (!queue || index < 0 || index >= queue.length) return;
+    const trimmed = text.trim();
+    const atts = this.queuedAttachments[key]?.[index] ?? [];
+    if (!trimmed && atts.length === 0) {
+      this.unqueue(key, index);
+      return;
+    }
+    this.queues[key] = queue.map((item, i) => (i === index ? text : item));
+    this.#saveUnsent();
+  }
+
+  /** Reorders a queued prompt and its lockstep attachments from `fromIndex` to `toIndex`. */
+  moveQueued(key: string, fromIndex: number, toIndex: number): void {
+    const queue = this.queues[key];
+    if (!queue || fromIndex === toIndex) return;
+    if (fromIndex < 0 || fromIndex >= queue.length || toIndex < 0 || toIndex >= queue.length) return;
+    const nextQueue = [...queue];
+    const [movedText] = nextQueue.splice(fromIndex, 1);
+    nextQueue.splice(toIndex, 0, movedText!);
+    this.queues[key] = nextQueue;
+
+    const queuedAtts = this.queuedAttachments[key];
+    if (queuedAtts && queuedAtts.length > 0) {
+      const normalized = queue.map((_, i) => queuedAtts[i] ?? []);
+      const [movedAtts] = normalized.splice(fromIndex, 1);
+      normalized.splice(toIndex, 0, movedAtts!);
+      this.queuedAttachments[key] = normalized;
+    }
+    this.#saveUnsent();
+  }
+
+  /**
+   * Atomically interrupts the running turn via `cmd_mavi_steer` and dispatches
+   * the selected queued item immediately once the host transitions out of
+   * `working`/`approval`. Restores the item to the queue on failure.
+   */
+  async steerQueued(key: string, index: number): Promise<void> {
+    if (this.#steering.has(key)) {
+      throw new Error("A priority steer is already in progress on this thread.");
+    }
+    const record = this.record(key);
+    if (!record?.sessionId) throw new Error("Resume this thread before steering.");
+    const queue = this.queues[key];
+    if (!queue || index < 0 || index >= queue.length) return;
+    const text = queue[index]!;
+    const atts = this.queuedAttachments[key]?.[index] ?? [];
+    this.queues[key] = queue.filter((_, i) => i !== index);
+    if (this.queuedAttachments[key]) {
+      this.queuedAttachments[key] = this.queuedAttachments[key]!.filter((_, i) => i !== index);
+    }
+    this.#saveUnsent();
+    this.#steering.add(key);
+    try {
+      const shared = this.sharedContext[key] ?? [];
+      const outgoing = composeWithSharedContext(text, shared);
+      const inputs = toAttachmentInputs(atts);
+      if (inputs.length > 0) await maviClient.steer(record.sessionId, outgoing, inputs);
+      else await maviClient.steer(record.sessionId, outgoing);
+      this.#dropDelivered(key, shared);
+      delete this.errors[key];
+      this.#saveUnsent();
+    } catch (error) {
+      const currentQueue = [...(this.queues[key] ?? [])];
+      const restoreAt = Math.min(index, currentQueue.length);
+      currentQueue.splice(restoreAt, 0, text);
+      this.queues[key] = currentQueue;
+
+      const currentAtts = (this.queuedAttachments[key] ?? []).slice();
+      while (currentAtts.length < currentQueue.length - 1) currentAtts.push([]);
+      currentAtts.splice(restoreAt, 0, atts);
+      this.queuedAttachments[key] = currentAtts;
+
+      this.#saveUnsent();
+      const message = error instanceof Error ? error.message : String(error);
+      this.errors[key] = message;
+      throw error;
+    } finally {
+      this.#steering.delete(key);
+    }
+  }
+
   async #flushQueue(key: string): Promise<void> {
-    if (this.#flushing.has(key)) return;
+    if (this.#flushing.has(key) || this.#steering.has(key)) return;
     const queue = this.queues[key];
     const record = this.record(key);
     if (!queue?.length || !record?.sessionId) return;

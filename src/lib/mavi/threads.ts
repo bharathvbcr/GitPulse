@@ -129,6 +129,69 @@ export function targetLabel(target: MaviTarget): string {
   return parts[parts.length - 1] ?? target.root;
 }
 
+/** Normalizes a local worktree root path for canonical grouping (trims trailing separators). */
+export function canonicalLocalRoot(root: string): string {
+  const trimmed = root.replace(/[\\/]+$/, "");
+  return trimmed || root;
+}
+
+/** Stable grouping key for MaviRail so distinct local roots with identical basenames never merge. */
+export function targetGroupKey(target: MaviTarget): string {
+  if (target.kind === "ssh") return `ssh:${target.host}:${target.dir}`;
+  return `local:${canonicalLocalRoot(target.root)}`;
+}
+
+/**
+ * Computes display labels for a set of targets, disambiguating colliding local
+ * directory basenames with the shortest distinguishing parent path suffix.
+ */
+export function disambiguatedTargetLabels(targets: readonly MaviTarget[]): Map<string, string> {
+  const labels = new Map<string, string>();
+  const byBasename = new Map<string, { key: string; parts: string[]; fallback: string }[]>();
+
+  for (const target of targets) {
+    const key = targetGroupKey(target);
+    if (labels.has(key)) continue;
+    if (target.kind === "ssh") {
+      labels.set(key, `${target.host}:${target.dir}`);
+      continue;
+    }
+    const canon = canonicalLocalRoot(target.root);
+    const parts = canon.split(/[\\/]/).filter(Boolean);
+    const base = parts[parts.length - 1] ?? canon;
+    const list = byBasename.get(base) ?? [];
+    if (!list.some((item) => item.key === key)) {
+      list.push({ key, parts, fallback: canon });
+      byBasename.set(base, list);
+    }
+  }
+
+  for (const [base, entries] of byBasename) {
+    if (entries.length === 1) {
+      labels.set(entries[0]!.key, base);
+      continue;
+    }
+    for (const entry of entries) {
+      let depth = 2;
+      let chosen = entry.fallback;
+      while (depth <= entry.parts.length) {
+        const candidate = entry.parts.slice(-depth).join("/");
+        const collides = entries.some(
+          (other) => other.key !== entry.key && other.parts.slice(-depth).join("/") === candidate,
+        );
+        if (!collides) {
+          chosen = candidate;
+          break;
+        }
+        depth += 1;
+      }
+      labels.set(entry.key, chosen);
+    }
+  }
+
+  return labels;
+}
+
 /**
  * What the rail shows for a thread, most urgent first. One status per thread;
  * the order is the order a person should attend to them.
@@ -171,7 +234,9 @@ export function threadStatus(
     Partial<Pick<MaviSummary, "last_turn">> | null,
   state: Pick<ThreadState, "items"> | null,
   open: boolean,
+  waitingChildren = 0,
 ): ThreadStatus {
+  if (waitingChildren > 0) return "needs_you";
   if (!summary) return "not_running";
   const phase: MaviPhase = summary.phase;
   if (phase === "approval") return "needs_you";

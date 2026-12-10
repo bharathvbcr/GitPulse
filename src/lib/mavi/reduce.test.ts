@@ -463,3 +463,89 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("context telemetry and per-turn tokens", () => {
+  it("tracks autocompact_state, stream/assistant usage, result modelUsage + turn tokens, rate_limit_event, and codex usage", () => {
+    const state = emptyThread();
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "autocompact_state",
+        value: {
+          effective_window: 200_000,
+          threshold: 160_000,
+          enabled: true,
+        },
+      }),
+    );
+    expect(state.contextTelemetry).toEqual({
+      context_window: 200_000,
+      autocompact_threshold: 160_000,
+      autocompact_enabled: true,
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: {
+          type: "message_start",
+          message: {
+            usage: { input_tokens: 50_000, cache_read_input_tokens: 5_000, output_tokens: 200 },
+          },
+        },
+      }),
+    );
+    expect(state.contextTelemetry?.used_tokens).toBe(55_000);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        duration_ms: 1200,
+        total_cost_usd: 0.15,
+        usage: { input_tokens: 55_000, output_tokens: 1_400 },
+        modelUsage: {
+          "claude-sonnet": { contextWindow: 200_000, inputTokens: 60_000, outputTokens: 1_400 },
+        },
+      }),
+    );
+    expect(state.contextTelemetry?.context_window).toBe(200_000);
+    expect(state.contextTelemetry?.used_tokens).toBe(55_000);
+    const turnEnd = state.items.find((item) => item.kind === "turn_end");
+    expect(turnEnd).toMatchObject({
+      kind: "turn_end",
+      inputTokens: 55_000,
+      outputTokens: 1_400,
+    });
+
+    // Rate limit warning adds one notice without duplicating on repeat.
+    const rateLimitLine = JSON.stringify({
+      type: "rate_limit_event",
+      rate_limit_info: { status: "allowed_warning", resetsAt: 1_750_000_000 },
+    });
+    applyLine(state, rateLimitLine);
+    const noticesAfterFirst = state.items.filter((item) => item.kind === "notice").length;
+    applyLine(state, rateLimitLine);
+    expect(state.items.filter((item) => item.kind === "notice")).toHaveLength(noticesAfterFirst);
+    expect(state.contextTelemetry?.rate_limit_status).toBe("allowed_warning");
+    expect(state.contextTelemetry?.rate_limit_resets_at).toBe(1_750_000_000);
+
+    // Codex usage updates used_tokens and context_window.
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_codex_usage",
+        cost_usd: 0.42,
+        token_usage: {
+          modelContextWindow: 256_000,
+          last: { totalTokens: 136_000, inputTokens: 120_000, cachedInputTokens: 8_000, outputTokens: 8_000 },
+        },
+      }),
+    );
+    expect(state.contextTelemetry?.used_tokens).toBe(128_000);
+    expect(state.contextTelemetry?.context_window).toBe(256_000);
+  });
+});

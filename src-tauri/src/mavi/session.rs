@@ -22,7 +22,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub(crate) const EVENT: &str = "mavi-event";
@@ -57,6 +57,9 @@ const READER_DRAIN: Duration = Duration::from_millis(1500);
 /// drained, so 30s gives the initial handshake room while late responses are
 /// still reconciled on the processor thread.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an atomic steer (`cmd_mavi_steer`) waits for an interrupted turn to
+/// leave `working`/`approval` before failing with an actionable error.
+const STEER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Something that delivers an event to the page. Tauri's `emit` in the app; a
 /// collector in tests.
@@ -73,14 +76,14 @@ pub enum MaviBackend {
 }
 
 /// Where the agent runs.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum MaviTarget {
     Local { root: String },
     Ssh { host: String, dir: String },
 }
 
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum MaviPhase {
     /// Launched; no turn has been sent yet.
@@ -93,9 +96,34 @@ pub enum MaviPhase {
     Ended,
 }
 
+/// Compact context saturation and rate-limit snapshot aggregated by the local
+/// host so both open and unopened background threads report live pressure
+/// immediately after reload without replaying JSONL logs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviContextTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autocompact_threshold: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autocompact_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_utilization: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_resets_at: Option<u64>,
+}
+
 /// What the rail, the Live pulse strip and a reloaded page read without
 /// replaying a thread.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MaviSummary {
     pub id: String,
     #[serde(default)]
@@ -121,6 +149,10 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Host-aggregated context saturation and rate-limit snapshot. Optional on
+    /// deserialization so older persisted records remain backward compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_telemetry: Option<MaviContextTelemetry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -189,6 +221,11 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    /// Host-aggregated context window and rate-limit telemetry.
+    context_telemetry: Option<MaviContextTelemetry>,
+    /// An atomic `cmd_mavi_steer` operation is currently interrupting and
+    /// waiting to dispatch a priority prompt.
+    steering: bool,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -230,6 +267,9 @@ pub(crate) struct Session {
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
     core: Mutex<Core>,
+    /// Notified whenever `core.phase` changes (e.g. `Working -> Idle` or `Ended`)
+    /// so atomic steering wakes immediately without polling.
+    phase_cv: Condvar,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
@@ -356,7 +396,10 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                context_telemetry: None,
+                steering: false,
             }),
+            phase_cv: Condvar::new(),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -497,7 +540,10 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                context_telemetry: None,
+                steering: false,
             }),
+            phase_cv: Condvar::new(),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
@@ -729,6 +775,7 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            context_telemetry: core.context_telemetry.clone(),
         }
     }
 
@@ -861,6 +908,15 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
+        self.send_with_attachments_inner(text, attachments, false)
+    }
+
+    fn send_with_attachments_inner(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+        allow_during_steer: bool,
+    ) -> Result<u64, String> {
         // A Codex or ACP backend takes a turn as text only: refuse attachments
         // rather than send the turn without them.
         if self.has_backend_ctrl() && !attachments.is_empty() {
@@ -878,6 +934,9 @@ impl Session {
         let started = std::time::Instant::now();
         loop {
             let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.steering && !allow_during_steer {
+                return Err("A priority steer is in progress; try again in a moment.".into());
+            }
             match core.phase {
                 MaviPhase::Ended => {
                     return Err("The agent has ended. Start or resume the thread.".into())
@@ -902,6 +961,9 @@ impl Session {
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.steering && !allow_during_steer {
+                return Err("A priority steer is in progress; try again in a moment.".into());
+            }
             if matches!(
                 core.phase,
                 MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
@@ -939,6 +1001,7 @@ impl Session {
             // landed meanwhile stays ended.
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Idle;
+                self.phase_cv.notify_all();
             }
             drop(core);
             self.emit_status();
@@ -946,6 +1009,109 @@ impl Session {
         }
         self.emit_status();
         Ok(u64::from(turn))
+    }
+
+    /// Atomically interrupts a running turn (when active), waits up to
+    /// [`STEER_TIMEOUT`] for the session to leave `Working`/`Approval`, and
+    /// dispatches the priority prompt exactly once.
+    pub(crate) fn steer_with_attachments(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+    ) -> Result<u64, String> {
+        self.steer_with_attachments_timeout(text, attachments, STEER_TIMEOUT)
+    }
+
+    pub(crate) fn steer_with_attachments_timeout(
+        &self,
+        text: &str,
+        attachments: &[wire::MaviAttachmentInput],
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        // Validate up front so an invalid prompt never interrupts a running turn.
+        if self.has_backend_ctrl() && !attachments.is_empty() {
+            return Err(
+                "Attachments reach only Claude threads; this thread's agent cannot receive them."
+                    .into(),
+            );
+        }
+        let local_root = match &self.target {
+            MaviTarget::Local { root } => Some(root.as_str()),
+            MaviTarget::Ssh { .. } => None,
+        };
+        let _ = wire::user_message_with_attachments(text, attachments, local_root)?;
+
+        struct SteerGuard<'a>(&'a Session);
+        impl Drop for SteerGuard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .steering = false;
+            }
+        }
+
+        let need_interrupt = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Start or resume the thread.".into());
+            }
+            if core.steering {
+                return Err("Another steer is already in progress on this thread.".into());
+            }
+            core.steering = true;
+            matches!(core.phase, MaviPhase::Working | MaviPhase::Approval)
+        };
+        let _guard = SteerGuard(self);
+
+        if need_interrupt {
+            // Only send a fresh interrupt if one is not already in flight.
+            let already_interrupting = self
+                .core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .interrupting;
+            if !already_interrupting {
+                if let Err(err) = self.interrupt() {
+                    // The turn may have finished between our check and `interrupt()`.
+                    let phase = self.core.lock().unwrap_or_else(|p| p.into_inner()).phase;
+                    if matches!(phase, MaviPhase::Working | MaviPhase::Approval) {
+                        return Err(err);
+                    }
+                }
+            }
+
+            let deadline = std::time::Instant::now() + timeout;
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            while matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(
+                        "Timed out waiting for the active turn to stop; prompt kept in queue."
+                            .into(),
+                    );
+                }
+                let (next_core, wait_res) = self
+                    .phase_cv
+                    .wait_timeout(core, remaining)
+                    .unwrap_or_else(|p| p.into_inner());
+                core = next_core;
+                if wait_res.timed_out()
+                    && matches!(core.phase, MaviPhase::Working | MaviPhase::Approval)
+                {
+                    return Err(
+                        "Timed out waiting for the active turn to stop; prompt kept in queue."
+                            .into(),
+                    );
+                }
+            }
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent ended before the steered prompt could be sent.".into());
+            }
+        }
+
+        self.send_with_attachments_inner(text, attachments, true)
     }
 
     /// Answers one open permission request.
@@ -1251,6 +1417,7 @@ impl Session {
                             core.finishing = baseline.is_some();
                             core.last_turn = Some("interrupted".to_owned());
                             core.phase = MaviPhase::Idle;
+                            self.phase_cv.notify_all();
                             Some((baseline, core.turns))
                         } else {
                             None
@@ -1313,6 +1480,7 @@ impl Session {
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
+                        self.phase_cv.notify_all();
                         core.pending.clear();
                         if let Some(pending) = core.pending_mode_switch.take() {
                             let _ = pending.tx.send(Err(
@@ -1436,6 +1604,7 @@ impl Session {
                 core.turn_ends += 1;
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Idle;
+                    self.phase_cv.notify_all();
                 }
                 core.pending.clear();
                 let value = prepared.value.as_ref();
@@ -1643,6 +1812,9 @@ impl Session {
             }
             _ => {}
         }
+        if update_context_telemetry(&mut core.context_telemetry, value) {
+            dirty = true;
+        }
         dirty
     }
 
@@ -1689,6 +1861,182 @@ impl Session {
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Extracts context saturation, per-turn token usage, and rate-limit status
+/// from Claude Code stream-json lines and Codex `mavi_codex_usage` events.
+/// Returns `true` when `slot` changed.
+fn update_context_telemetry(slot: &mut Option<MaviContextTelemetry>, value: &Value) -> bool {
+    let before = slot.clone();
+    fn ensure(slot: &mut Option<MaviContextTelemetry>) -> &mut MaviContextTelemetry {
+        slot.get_or_insert_with(MaviContextTelemetry::default)
+    }
+
+    fn sum_claude_context_tokens(usage: &Value) -> Option<u64> {
+        let input = usage
+            .get("input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_create = usage
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let total = input
+            .saturating_add(cache_create)
+            .saturating_add(cache_read);
+        (total > 0).then_some(total)
+    }
+
+    match value.get("type").and_then(Value::as_str) {
+        Some("autocompact_state") => {
+            if let Some(v) = value.get("value").and_then(Value::as_object) {
+                let t = ensure(slot);
+                if let Some(window) = v.get("effective_window").and_then(Value::as_u64) {
+                    t.context_window = Some(window);
+                }
+                if let Some(threshold) = v.get("threshold").and_then(Value::as_u64) {
+                    t.autocompact_threshold = Some(threshold);
+                }
+                if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                    t.autocompact_enabled = Some(enabled);
+                }
+            }
+        }
+        Some("stream_event") => {
+            if let Some(ev) = value.get("event") {
+                let usage = match ev.get("type").and_then(Value::as_str) {
+                    Some("message_start") => ev.pointer("/message/usage"),
+                    Some("message_delta") => ev.get("usage"),
+                    _ => None,
+                };
+                if let Some(usage) = usage {
+                    if let Some(used) = sum_claude_context_tokens(usage) {
+                        ensure(slot).used_tokens = Some(used);
+                    }
+                }
+            }
+        }
+        Some("assistant") => {
+            if let Some(usage) = value.pointer("/message/usage") {
+                if let Some(used) = sum_claude_context_tokens(usage) {
+                    ensure(slot).used_tokens = Some(used);
+                }
+            }
+        }
+        Some("result") => {
+            if let Some(models) = value.get("modelUsage").and_then(Value::as_object) {
+                if let Some(window) = models
+                    .values()
+                    .filter_map(|m| m.get("contextWindow").and_then(Value::as_u64))
+                    .find(|&w| w > 0)
+                {
+                    let t = ensure(slot);
+                    // Prefer autocompact effective_window when already known; otherwise set model window.
+                    if t.context_window.is_none() {
+                        t.context_window = Some(window);
+                    }
+                }
+            }
+            if let Some(usage) = value.get("usage") {
+                let t = ensure(slot);
+                // The last iteration reflects the active context occupancy at turn end.
+                let iter_used = usage
+                    .get("iterations")
+                    .and_then(Value::as_array)
+                    .and_then(|iters| iters.last())
+                    .and_then(sum_claude_context_tokens);
+                if let Some(used) = iter_used.or_else(|| sum_claude_context_tokens(usage)) {
+                    t.used_tokens = Some(used);
+                }
+                if let Some(in_tok) = sum_claude_context_tokens(usage) {
+                    t.last_turn_input_tokens = Some(in_tok);
+                }
+                if let Some(out_tok) = usage.get("output_tokens").and_then(Value::as_u64) {
+                    t.last_turn_output_tokens = Some(out_tok);
+                }
+            }
+        }
+        Some("rate_limit_event") => {
+            if let Some(info) = value.get("rate_limit_info").and_then(Value::as_object) {
+                let t = ensure(slot);
+                if let Some(status) = info.get("status").and_then(Value::as_str) {
+                    t.rate_limit_status = Some(status.to_owned());
+                }
+                if let Some(util) = info.get("utilization").and_then(Value::as_f64) {
+                    t.rate_limit_utilization = Some(util);
+                }
+                if let Some(resets) = info
+                    .get("resetsAt")
+                    .or_else(|| info.get("resets_at"))
+                    .and_then(Value::as_u64)
+                {
+                    t.rate_limit_resets_at = Some(resets);
+                }
+            }
+        }
+        Some("mavi_codex_usage") => {
+            if let Some(usage) = value.get("token_usage").filter(|v| v.is_object()) {
+                let t = ensure(slot);
+                if let Some(window) = usage
+                    .get("modelContextWindow")
+                    .or_else(|| usage.get("model_context_window"))
+                    .or_else(|| usage.get("contextWindow"))
+                    .or_else(|| usage.get("context_window"))
+                    .and_then(Value::as_u64)
+                    .filter(|&w| w > 0)
+                {
+                    t.context_window = Some(window);
+                }
+                let last_bucket = usage
+                    .get("last")
+                    .or_else(|| usage.get("last_token_usage"))
+                    .or_else(|| usage.get("lastTokenUsage"))
+                    .or_else(|| usage.get("total"))
+                    .or_else(|| usage.get("total_token_usage"))
+                    .or_else(|| usage.get("totalTokenUsage"))
+                    .unwrap_or(usage);
+                let input = last_bucket
+                    .get("inputTokens")
+                    .or_else(|| last_bucket.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let cached = last_bucket
+                    .get("cachedInputTokens")
+                    .or_else(|| last_bucket.get("cached_input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let output = last_bucket
+                    .get("outputTokens")
+                    .or_else(|| last_bucket.get("output_tokens"))
+                    .and_then(Value::as_u64);
+                let total = last_bucket
+                    .get("totalTokens")
+                    .or_else(|| last_bucket.get("total_tokens"))
+                    .or_else(|| last_bucket.get("usedTokens"))
+                    .or_else(|| last_bucket.get("used_tokens"))
+                    .and_then(Value::as_u64);
+                let context_used = if input > 0 || cached > 0 {
+                    Some(input.saturating_add(cached))
+                } else {
+                    total
+                };
+                if let Some(used) = context_used.filter(|&u| u > 0) {
+                    t.used_tokens = Some(used);
+                    t.last_turn_input_tokens = Some(used);
+                }
+                if let Some(out_tok) = output {
+                    t.last_turn_output_tokens = Some(out_tok);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    *slot != before
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -3320,6 +3668,249 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[test]
+    fn context_telemetry_updates_from_claude_and_codex_lines_and_deserializes_compatibly() {
+        let mut slot: Option<MaviContextTelemetry> = None;
+
+        // Claude autocompact_state
+        let autocompact = json!({
+            "type": "autocompact_state",
+            "value": {
+                "enabled": true,
+                "effective_window": 980_000,
+                "threshold": 901_600
+            }
+        });
+        assert!(update_context_telemetry(&mut slot, &autocompact));
+        assert!(
+            !update_context_telemetry(&mut slot, &autocompact),
+            "unchanged telemetry is not dirty"
+        );
+        let t = slot.as_ref().unwrap();
+        assert_eq!(t.context_window, Some(980_000));
+        assert_eq!(t.autocompact_threshold, Some(901_600));
+        assert_eq!(t.autocompact_enabled, Some(true));
+
+        // Claude assistant usage
+        let assistant = json!({
+            "type": "assistant",
+            "message": {
+                "usage": {
+                    "input_tokens": 2,
+                    "cache_creation_input_tokens": 21_312,
+                    "cache_read_input_tokens": 29_498,
+                    "output_tokens": 8
+                }
+            }
+        });
+        assert!(update_context_telemetry(&mut slot, &assistant));
+        assert_eq!(slot.as_ref().unwrap().used_tokens, Some(50_812));
+
+        // Claude result with modelUsage and iterations
+        let result = json!({
+            "type": "result",
+            "subtype": "success",
+            "usage": {
+                "input_tokens": 6,
+                "cache_creation_input_tokens": 24_430,
+                "cache_read_input_tokens": 133_980,
+                "output_tokens": 317,
+                "iterations": [
+                    { "input_tokens": 2, "cache_creation_input_tokens": 256, "cache_read_input_tokens": 53_672, "output_tokens": 33 }
+                ]
+            },
+            "modelUsage": {
+                "claude-opus-5-5": { "contextWindow": 1_000_000 }
+            }
+        });
+        assert!(update_context_telemetry(&mut slot, &result));
+        let t = slot.as_ref().unwrap();
+        assert_eq!(t.used_tokens, Some(53_930));
+        assert_eq!(t.last_turn_input_tokens, Some(158_416));
+        assert_eq!(t.last_turn_output_tokens, Some(317));
+        // Existing effective_window from autocompact_state is preserved over raw model contextWindow.
+        assert_eq!(t.context_window, Some(980_000));
+
+        // Claude rate_limit_event with allowed_warning
+        let rate_limit = json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed_warning",
+                "utilization": 0.88,
+                "resetsAt": 1_800_000_000u64
+            }
+        });
+        assert!(update_context_telemetry(&mut slot, &rate_limit));
+        let t = slot.as_ref().unwrap();
+        assert_eq!(t.rate_limit_status.as_deref(), Some("allowed_warning"));
+        assert_eq!(t.rate_limit_utilization, Some(0.88));
+        assert_eq!(t.rate_limit_resets_at, Some(1_800_000_000));
+
+        // Codex mavi_codex_usage
+        let mut codex_slot: Option<MaviContextTelemetry> = None;
+        let codex_usage = json!({
+            "type": "mavi_codex_usage",
+            "cost_usd": 0.35,
+            "token_usage": {
+                "modelContextWindow": 200_000,
+                "last": {
+                    "inputTokens": 45_000,
+                    "cachedInputTokens": 15_000,
+                    "outputTokens": 420,
+                    "totalTokens": 60_420
+                }
+            }
+        });
+        assert!(update_context_telemetry(&mut codex_slot, &codex_usage));
+        let ct = codex_slot.as_ref().unwrap();
+        assert_eq!(ct.context_window, Some(200_000));
+        assert_eq!(ct.used_tokens, Some(60_000));
+        assert_eq!(ct.last_turn_input_tokens, Some(60_000));
+        assert_eq!(ct.last_turn_output_tokens, Some(420));
+
+        // Backward-compatible deserialization of MaviSummary without context_telemetry
+        let legacy_json = json!({
+            "id": "mavi-1",
+            "target": { "kind": "local", "root": "/repo" },
+            "mode": "ask",
+            "model": null,
+            "phase": "idle",
+            "conversation_id": null,
+            "pending": 0,
+            "turns": 1,
+            "cost_usd": 0.1,
+            "touched": [],
+            "background_tasks": 0,
+            "started_at_ms": 1,
+            "last_activity_ms": 2,
+            "exit": null,
+            "exit_ok": false,
+            "last_turn": "ok"
+        });
+        let parsed: MaviSummary = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.context_telemetry, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steer_interrupts_running_turn_and_dispatches_priority_prompt_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("received.log");
+        let script = dir.path().join("fake-claude.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{log}"
+  case "$line" in
+    *'"subtype":"interrupt"'*)
+      printf '%s\n' '{{"type":"result","subtype":"error_during_execution","is_error":true}}'
+      ;;
+    *'"type":"user"'*)
+      case "$line" in
+        *'urgent priority'*)
+          printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.05}}'
+          ;;
+        *)
+          printf '%s\n' '{{"type":"system","subtype":"status","status":"requesting"}}'
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+                log = log_path.display()
+            ),
+        )
+        .unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&script);
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-steer-test".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("long running turn").unwrap();
+        assert_eq!(session.summary().phase, MaviPhase::Working);
+
+        let steered_turn = session
+            .steer_with_attachments_timeout("urgent priority", &[], Duration::from_secs(5))
+            .expect("steer interrupts active turn and sends priority prompt");
+        assert_eq!(steered_turn, 2);
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 2 && s.last_turn.as_deref() == Some("ok")
+            }
+        ));
+
+        let received = std::fs::read_to_string(&log_path).unwrap();
+        let urgent_count = received.matches("urgent priority").count();
+        assert_eq!(
+            urgent_count, 1,
+            "priority prompt sent exactly once: {received}"
+        );
+        assert!(received.contains("\"subtype\":\"interrupt\""));
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steer_times_out_cleanly_when_agent_does_not_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("wedged.sh");
+        std::fs::write(&script, "#!/bin/sh\nwhile IFS= read -r _line; do :; done\n").unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg(&script);
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "mavi-steer-timeout".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("wedged turn").unwrap();
+        let err = session
+            .steer_with_attachments_timeout("urgent", &[], Duration::from_millis(120))
+            .expect_err("wedged turn must time out");
+        assert!(
+            err.to_lowercase().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        // Steering flag must be cleared after timeout so session is not wedged.
+        assert!(!session.core.lock().unwrap().steering);
 
         session.stop();
         assert!(crate::test_support::wait_until(

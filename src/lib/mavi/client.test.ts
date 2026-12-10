@@ -38,6 +38,8 @@ describe("maviClient", () => {
     await maviClient.setMode("s", "edit");
     await maviClient.setMode("s", "bypass", true);
     await maviClient.interrupt("s");
+    await maviClient.steer("s", "urgent");
+    await maviClient.steer("s", "urgent with file", [attachment]);
     await maviClient.stop("s");
     await maviClient.list();
     await maviClient.events("s", 4);
@@ -58,6 +60,8 @@ describe("maviClient", () => {
       ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_interrupt", { id: "s" }],
+      ["cmd_mavi_steer", { id: "s", text: "urgent" }],
+      ["cmd_mavi_steer", { id: "s", text: "urgent with file", attachments: [attachment] }],
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
