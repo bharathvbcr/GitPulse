@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import { Check, ExternalLink, GitPullRequest, Import, KeyRound, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
   import {
     discoverForgeRemote,
     forgeKindLabel,
@@ -8,6 +8,7 @@
     importJiraIssues,
     importLinearIssues,
     importTasksToWorkbench,
+    isMissingCredentialError,
     loadForgeContext,
     postForgeNote,
     type ForgeKind,
@@ -44,6 +45,14 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
+  const missingCredential = $derived(isMissingCredentialError(error));
+
+  function openIntegrationsSettings() {
+    onClose?.();
+    window.dispatchEvent(
+      new CustomEvent("waylode:open-settings", { detail: { section: "integrations" } }),
+    );
+  }
 
   // Forge state
   let discovered = $state<ForgeRepoRef | null>(null);
@@ -265,7 +274,21 @@
 
       <div class="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
         {#if error}
-          <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>
+          <div class="gp-notice text-meta flex items-center justify-between gap-2 flex-wrap" data-tone="danger" role="alert">
+            <span>{error}</span>
+            {#if missingCredential}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                onclick={openIntegrationsSettings}
+                data-testid="forge-open-integrations-btn"
+              >
+                <KeyRound size={11} />
+                <span>Open Integrations</span>
+              </button>
+            {/if}
+          </div>
         {/if}
         {#if notice}
           <div class="gp-notice text-meta" data-tone="ok" role="status">{notice}</div>

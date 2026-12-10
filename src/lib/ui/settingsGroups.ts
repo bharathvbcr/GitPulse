@@ -129,6 +129,13 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
 
+  { section: "integrations", label: "Git Forges", settings: ["integrations-gitlab", "integrations-bitbucket"] },
+  {
+    section: "integrations",
+    label: "Issue Trackers",
+    settings: ["integrations-linear", "integrations-jira", "integrations-trello"],
+  },
+
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },
   { section: "permissions", label: "Trusted repositories", settings: ["permissions-repo-trust"] },

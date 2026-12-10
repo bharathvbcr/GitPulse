@@ -13,8 +13,8 @@ use http::Method;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const LINEAR_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.linear";
-pub const JIRA_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.tracker.jira";
+pub const LINEAR_KEYCHAIN_SERVICE: &str = super::keychain::LINEAR_APP_SERVICE;
+pub const JIRA_KEYCHAIN_SERVICE: &str = super::keychain::JIRA_APP_SERVICE;
 const LINEAR_API_URL: &str = "https://api.linear.app/graphql";
 
 /// Supported external issue trackers.
@@ -191,7 +191,7 @@ pub fn fetch_linear_issues(
     let token = lookup_forge_token(LINEAR_KEYCHAIN_SERVICE, "linear", &["LINEAR_API_KEY"])
         .ok_or_else(|| {
             CommandError::from(
-                "Linear import requires a token in Keychain or LINEAR_API_KEY environment variable",
+                "Linear import requires a token in Settings → Integrations or LINEAR_API_KEY environment variable",
             )
         })?;
     let url = validate_https_api_base(LINEAR_API_URL)?;
@@ -363,7 +363,7 @@ pub fn fetch_jira_issues(
     let token =
         lookup_forge_token(JIRA_KEYCHAIN_SERVICE, &host, &["JIRA_API_TOKEN"]).ok_or_else(|| {
             CommandError::from(format!(
-                "Jira import for {host} requires a token in Keychain or JIRA_API_TOKEN"
+                "Jira import for {host} requires a token in Settings → Integrations or JIRA_API_TOKEN"
             ))
         })?;
 

@@ -45,6 +45,61 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+/** Mirrors Rust `IntegrationProvider` (`#[serde(rename_all = "snake_case")]`). */
+export type IntegrationProvider = "gitlab" | "bitbucket" | "linear" | "jira" | "trello";
+
+/** Mirrors Rust `CredentialSource` (`#[serde(rename_all = "snake_case")]`). */
+export type CredentialSource = "keychain" | "env" | "none";
+
+/** Non-secret credential status returned from the OS credential vault. Never includes raw tokens. */
+export interface IntegrationCredentialStatus {
+  provider: IntegrationProvider;
+  account: string;
+  saved: boolean;
+  source: CredentialSource;
+}
+
+/** Non-secret connectivity test result returned from `cmd_integration_test_connection`. */
+export interface IntegrationTestResult {
+  ok: boolean;
+  message: string;
+  status_code?: number | null;
+}
+
+export interface JiraSourceConfig {
+  base_url: string;
+  project_key: string;
+  email?: string | null;
+  account_id: string;
+  enabled: boolean;
+  configured: boolean;
+  consent_at?: number | null;
+}
+
+export interface LinearSourceConfig {
+  team_key?: string | null;
+  account_id: string;
+  enabled: boolean;
+  configured: boolean;
+  consent_at?: number | null;
+}
+
+export interface TrelloSourceConfig {
+  api_base_url?: string | null;
+  board_id: string;
+  list_filter?: string | null;
+  account_id: string;
+  enabled: boolean;
+  configured: boolean;
+  consent_at?: number | null;
+}
+
+export interface ExternalSourcesConfigFile {
+  jira?: JiraSourceConfig | null;
+  linear?: LinearSourceConfig | null;
+  trello?: TrelloSourceConfig | null;
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -103,6 +158,87 @@ export function importJiraIssues(params: {
     email: params.email?.trim() ? params.email.trim() : null,
     limit: params.limit ?? 20,
   });
+}
+
+/** Queries non-secret credential status (`keychain`, `env`, or `none`) for a provider. */
+export function getIntegrationCredentialStatus(
+  provider: IntegrationProvider,
+  account?: string | null,
+): Promise<IntegrationCredentialStatus> {
+  return invoke<IntegrationCredentialStatus>("cmd_integration_credential_status", {
+    provider,
+    account: account?.trim() ? account.trim() : null,
+  });
+}
+
+/** Saves a token in the OS credential vault and returns updated non-secret status. */
+export function saveIntegrationCredential(
+  provider: IntegrationProvider,
+  token: string,
+  account?: string | null,
+): Promise<IntegrationCredentialStatus> {
+  return invoke<IntegrationCredentialStatus>("cmd_integration_credential_save", {
+    provider,
+    account: account?.trim() ? account.trim() : null,
+    token: token.trim(),
+  });
+}
+
+/** Removes a saved token from the OS credential vault and returns updated non-secret status. */
+export function deleteIntegrationCredential(
+  provider: IntegrationProvider,
+  account?: string | null,
+): Promise<IntegrationCredentialStatus> {
+  return invoke<IntegrationCredentialStatus>("cmd_integration_credential_delete", {
+    provider,
+    account: account?.trim() ? account.trim() : null,
+  });
+}
+
+/** Tests connectivity using the stored OS credential or environment variable fallback. */
+export function testIntegrationConnection(params: {
+  provider: IntegrationProvider;
+  account?: string | null;
+  siteBaseUrl?: string | null;
+  email?: string | null;
+}): Promise<IntegrationTestResult> {
+  return invoke<IntegrationTestResult>("cmd_integration_test_connection", {
+    provider: params.provider,
+    account: params.account?.trim() ? params.account.trim() : null,
+    siteBaseUrl: params.siteBaseUrl?.trim() ? params.siteBaseUrl.trim() : null,
+    email: params.email?.trim() ? params.email.trim() : null,
+  });
+}
+
+/** Loads non-secret external task-source settings from `external-sources.json`. */
+export function getExternalSourcesConfig(): Promise<ExternalSourcesConfigFile> {
+  return invoke<ExternalSourcesConfigFile>("cmd_external_sources_config_get");
+}
+
+/** Validates and persists non-secret external task-source settings to `external-sources.json`. */
+export function saveExternalSourcesConfig(
+  config: ExternalSourcesConfigFile,
+): Promise<ExternalSourcesConfigFile> {
+  return invoke<ExternalSourcesConfigFile>("cmd_external_sources_config_save", { config });
+}
+
+/** Returns true when a forge or tracker error indicates a missing or rejected credential. */
+export function isMissingCredentialError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("settings → integrations") ||
+    lower.includes("settings -> integrations") ||
+    lower.includes("authentication required") ||
+    lower.includes("requires a token") ||
+    lower.includes("no gitlab token") ||
+    lower.includes("no bitbucket token") ||
+    lower.includes("no linear api key") ||
+    lower.includes("no jira token") ||
+    lower.includes("no trello token") ||
+    lower.includes("http 401") ||
+    lower.includes("http 403")
+  );
 }
 
 export function mapImportedStatusToWorkbench(raw: string): TaskStatus {

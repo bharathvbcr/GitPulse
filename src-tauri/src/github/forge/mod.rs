@@ -588,12 +588,198 @@ pub(crate) fn lookup_forge_token(
 
     for var in env_vars {
         if let Ok(val) = std::env::var(var) {
-            if let Ok(clean) = validate_forge_token(&val) {
+            let zeroized = Zeroizing::new(val);
+            if let Ok(clean) = validate_forge_token(&zeroized) {
                 return Some(Zeroizing::new(clean.to_string()));
             }
         }
     }
     None
+}
+
+/// Non-secret result of testing connectivity for a configured integration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IntegrationTestResult {
+    pub ok: bool,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+}
+
+/// Tests connectivity for an integration using its stored OS credential or environment
+/// fallback. Every API base URL is validated with [`validate_https_api_base`] before any
+/// network request is attempted. Raw tokens are never returned in the result.
+pub fn test_integration_connection(
+    provider: keychain::IntegrationProvider,
+    account: Option<&str>,
+    site_base_url: Option<&str>,
+    email: Option<&str>,
+) -> Result<IntegrationTestResult, CommandError> {
+    use base64::Engine;
+    use keychain::IntegrationProvider;
+
+    let resolved_account =
+        keychain::resolve_account(provider, account).map_err(CommandError::from)?;
+
+    match provider {
+        IntegrationProvider::Gitlab => {
+            let url = validate_https_api_base(&format!("https://{resolved_account}/api/v4/user"))?;
+            let token = lookup_forge_token(
+                provider.service(),
+                &resolved_account,
+                provider.env_vars(),
+            )
+            .ok_or_else(|| {
+                CommandError::from(format!(
+                    "No GitLab token found for {resolved_account}. Save a token in Settings → Integrations or set GITLAB_TOKEN."
+                ))
+            })?;
+            let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+            let resp = forge_http_request(Method::GET, url, &headers, None)?;
+            if (200..300).contains(&resp.status) {
+                Ok(IntegrationTestResult {
+                    ok: true,
+                    message: format!("Connected to GitLab ({resolved_account})."),
+                    status_code: Some(resp.status),
+                })
+            } else {
+                Ok(IntegrationTestResult {
+                    ok: false,
+                    message: format!(
+                        "GitLab ({resolved_account}) rejected the token (HTTP {}).",
+                        resp.status
+                    ),
+                    status_code: Some(resp.status),
+                })
+            }
+        }
+        IntegrationProvider::Bitbucket => {
+            let url = validate_https_api_base("https://api.bitbucket.org/2.0/user")?;
+            let token = lookup_forge_token(
+                provider.service(),
+                &resolved_account,
+                provider.env_vars(),
+            )
+            .ok_or_else(|| {
+                CommandError::from(
+                    "No Bitbucket token found. Save a token in Settings → Integrations or set BITBUCKET_TOKEN.",
+                )
+            })?;
+            let auth_value = if token.contains(':') {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(token.as_bytes());
+                Zeroizing::new(format!("Basic {encoded}"))
+            } else {
+                Zeroizing::new(format!("Bearer {}", token.as_str()))
+            };
+            let headers = [("Authorization", auth_value.as_str(), true)];
+            let resp = forge_http_request(Method::GET, url, &headers, None)?;
+            if (200..300).contains(&resp.status) {
+                Ok(IntegrationTestResult {
+                    ok: true,
+                    message: "Connected to Bitbucket.".to_string(),
+                    status_code: Some(resp.status),
+                })
+            } else {
+                Ok(IntegrationTestResult {
+                    ok: false,
+                    message: format!("Bitbucket rejected the token (HTTP {}).", resp.status),
+                    status_code: Some(resp.status),
+                })
+            }
+        }
+        IntegrationProvider::Linear => {
+            let url = validate_https_api_base("https://api.linear.app/graphql")?;
+            let token = lookup_forge_token(
+                provider.service(),
+                &resolved_account,
+                provider.env_vars(),
+            )
+            .ok_or_else(|| {
+                CommandError::from(
+                    "No Linear API key found. Save a token in Settings → Integrations or set LINEAR_API_KEY.",
+                )
+            })?;
+            let payload = serde_json::json!({ "query": "query { viewer { id name } }" });
+            let headers = [("Authorization", token.as_str(), true)];
+            let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+            if (200..300).contains(&resp.status) {
+                Ok(IntegrationTestResult {
+                    ok: true,
+                    message: "Connected to Linear.".to_string(),
+                    status_code: Some(resp.status),
+                })
+            } else {
+                Ok(IntegrationTestResult {
+                    ok: false,
+                    message: format!("Linear rejected the token (HTTP {}).", resp.status),
+                    status_code: Some(resp.status),
+                })
+            }
+        }
+        IntegrationProvider::Jira => {
+            let raw_base = site_base_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CommandError::from("Enter a Jira site HTTPS URL before testing."))?;
+            let base = validate_https_api_base(raw_base)?;
+            let host = base.host_str().unwrap_or("jira").to_string();
+            let token = lookup_forge_token(provider.service(), &host, provider.env_vars())
+                .ok_or_else(|| {
+                    CommandError::from(format!(
+                        "No Jira token found for {host}. Save a token in Settings → Integrations or set JIRA_API_TOKEN."
+                    ))
+                })?;
+            let mut myself_url = base.clone();
+            myself_url.set_path("/rest/api/3/myself");
+            let auth_value = if let Some(addr) = email.map(str::trim).filter(|e| !e.is_empty()) {
+                let encoded = base64::engine::general_purpose::STANDARD
+                    .encode(format!("{addr}:{}", token.as_str()));
+                Zeroizing::new(format!("Basic {encoded}"))
+            } else if token.contains(':') {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(token.as_bytes());
+                Zeroizing::new(format!("Basic {encoded}"))
+            } else {
+                Zeroizing::new(format!("Bearer {}", token.as_str()))
+            };
+            let headers = [("Authorization", auth_value.as_str(), true)];
+            let resp = forge_http_request(Method::GET, myself_url, &headers, None)?;
+            if (200..300).contains(&resp.status) {
+                Ok(IntegrationTestResult {
+                    ok: true,
+                    message: format!("Connected to Jira ({host})."),
+                    status_code: Some(resp.status),
+                })
+            } else {
+                Ok(IntegrationTestResult {
+                    ok: false,
+                    message: format!("Jira ({host}) rejected the token (HTTP {}).", resp.status),
+                    status_code: Some(resp.status),
+                })
+            }
+        }
+        IntegrationProvider::Trello => {
+            let raw_base = site_base_url
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://api.trello.com");
+            let _ = validate_https_api_base(raw_base)?;
+            let _token = lookup_forge_token(
+                provider.service(),
+                &resolved_account,
+                provider.env_vars(),
+            )
+            .ok_or_else(|| {
+                CommandError::from(
+                    "No Trello token found. Save a token in Settings → Integrations or set TRELLO_TOKEN.",
+                )
+            })?;
+            Ok(IntegrationTestResult {
+                ok: true,
+                message: "Trello credential is saved and API URL is valid.".to_string(),
+                status_code: None,
+            })
+        }
+    }
 }
 
 /// Bounded HTTP request helper reusing `reqwest` with no redirects, no proxy, strict timeouts,

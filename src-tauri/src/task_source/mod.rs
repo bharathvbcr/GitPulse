@@ -213,6 +213,73 @@ pub(crate) fn load_external_sources_config(
     Ok(Some(parsed))
 }
 
+/// Validates and persists non-secret external task-source settings (`external-sources.json`)
+/// atomically into `config_dir`. All configured HTTPS API base URLs are checked with
+/// [`crate::github::forge::validate_https_api_base`] and each provider's config validator.
+/// Raw tokens or secrets are never stored in this file.
+pub(crate) fn save_external_sources_config(
+    config_dir: Option<&Path>,
+    config: &ExternalSourcesConfigFile,
+) -> Result<(), TaskSourceError> {
+    let Some(dir) = config_dir else {
+        return Err(TaskSourceError::InvalidConfig(
+            "Configuration directory is unavailable.".into(),
+        ));
+    };
+
+    if let Some(ref jira) = config.jira {
+        if !jira.base_url.trim().is_empty() {
+            crate::github::forge::validate_https_api_base(&jira.base_url)
+                .map_err(|e| TaskSourceError::InvalidConfig(e.into_message()))?;
+        }
+        if jira.enabled || jira.configured {
+            jira.validate()?;
+        }
+    }
+    if let Some(ref linear) = config.linear {
+        if linear.enabled || linear.configured {
+            linear.validate()?;
+        }
+    }
+    if let Some(ref trello) = config.trello {
+        if let Some(ref base) = trello.api_base_url {
+            if !base.trim().is_empty() {
+                crate::github::forge::validate_https_api_base(base)
+                    .map_err(|e| TaskSourceError::InvalidConfig(e.into_message()))?;
+            }
+        }
+        if trello.enabled || trello.configured {
+            trello.validate()?;
+        }
+    }
+
+    let serialized = serde_json::to_vec_pretty(config).map_err(|err| {
+        TaskSourceError::InvalidConfig(format!(
+            "could not serialize external sources config: {err}"
+        ))
+    })?;
+    if serialized.len() as u64 > MAX_EXTERNAL_SOURCES_BYTES {
+        return Err(TaskSourceError::InvalidConfig(format!(
+            "external sources config exceeds {MAX_EXTERNAL_SOURCES_BYTES} bytes"
+        )));
+    }
+
+    std::fs::create_dir_all(dir).map_err(|err| {
+        TaskSourceError::Store(format!("could not create {}: {err}", dir.display()))
+    })?;
+
+    let path = dir.join(EXTERNAL_SOURCES_CONFIG_FILE);
+    let tmp_path = dir.join(format!("{EXTERNAL_SOURCES_CONFIG_FILE}.tmp"));
+    std::fs::write(&tmp_path, &serialized).map_err(|err| {
+        TaskSourceError::Store(format!("could not write {}: {err}", tmp_path.display()))
+    })?;
+    std::fs::rename(&tmp_path, &path).map_err(|err| {
+        let _ = std::fs::remove_file(&tmp_path);
+        TaskSourceError::Store(format!("could not save {}: {err}", path.display()))
+    })?;
+    Ok(())
+}
+
 pub fn has_configured_external_source(config_dir: Option<&Path>) -> bool {
     let Ok(Some(cfg)) = load_external_sources_config(config_dir) else {
         return false;
@@ -475,5 +542,49 @@ mod tests {
         )
         .unwrap();
         assert!(has_configured_external_source(Some(dir.path())));
+    }
+
+    #[test]
+    fn save_external_sources_config_round_trips_and_rejects_ssrf_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = ExternalSourcesConfigFile {
+            jira: Some(jira::JiraSourceConfig {
+                base_url: "https://acme.atlassian.net".to_string(),
+                project_key: "WAY".to_string(),
+                email: Some("dev@acme.example".to_string()),
+                account_id: "jira-1".to_string(),
+                enabled: true,
+                configured: true,
+                consent_at: Some(1_700_000_000),
+            }),
+            linear: Some(linear::LinearSourceConfig {
+                team_key: Some("ENG".to_string()),
+                account_id: "linear-1".to_string(),
+                enabled: true,
+                configured: true,
+                consent_at: Some(1_700_000_000),
+            }),
+            trello: Some(trello::TrelloSourceConfig {
+                api_base_url: Some("https://api.trello.com".to_string()),
+                board_id: "board_123".to_string(),
+                list_filter: None,
+                account_id: "trello-1".to_string(),
+                enabled: true,
+                configured: true,
+                consent_at: Some(1_700_000_000),
+            }),
+        };
+
+        save_external_sources_config(Some(dir.path()), &valid).unwrap();
+        let loaded = load_external_sources_config(Some(dir.path()))
+            .unwrap()
+            .expect("config should be readable after save");
+        assert_eq!(loaded.jira, valid.jira);
+        assert_eq!(loaded.linear, valid.linear);
+        assert_eq!(loaded.trello, valid.trello);
+
+        let mut bad = valid;
+        bad.jira.as_mut().unwrap().base_url = "http://127.0.0.1:8080".to_string();
+        assert!(save_external_sources_config(Some(dir.path()), &bad).is_err());
     }
 }

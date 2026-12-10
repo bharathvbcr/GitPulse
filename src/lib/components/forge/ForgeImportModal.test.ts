@@ -1,6 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import ForgeImportModal from "./ForgeImportModal.svelte";
+import { isMissingCredentialError } from "../../forge/client";
+
+const modalSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "ForgeImportModal.svelte"),
+  "utf8",
+);
 
 describe("ForgeImportModal", () => {
   it("renders nothing when closed", () => {
@@ -28,5 +37,24 @@ describe("ForgeImportModal", () => {
     expect(body).toContain('data-testid="linear-team-input"');
     expect(body).toContain("Linear");
     expect(body).toContain("Jira");
+  });
+
+  it("detects missing credential errors and wires the Open Integrations shortcut", () => {
+    expect(
+      isMissingCredentialError(
+        "Linear import requires a token in Settings → Integrations or LINEAR_API_KEY environment variable",
+      ),
+    ).toBe(true);
+    expect(
+      isMissingCredentialError(
+        "GitLab authentication required for gitlab.com (HTTP 401). Save a token in Settings → Integrations or set GITLAB_TOKEN.",
+      ),
+    ).toBe(true);
+    expect(isMissingCredentialError("Network timeout")).toBe(false);
+    expect(isMissingCredentialError(null)).toBe(false);
+
+    expect(modalSource).toContain('data-testid="forge-open-integrations-btn"');
+    expect(modalSource).toContain("Open Integrations");
+    expect(modalSource).toContain('section: "integrations"');
   });
 });
