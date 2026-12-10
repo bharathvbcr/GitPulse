@@ -1,5 +1,11 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type {
+  GitHubContext,
+  PrMergeMethod,
+  PullRequestDetail,
+  PullRequestDiff,
+} from "../github/types";
+import type { PrWorktreeOpened } from "../github/prActions";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -17,6 +23,14 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+/** Mirrors Rust `ForgeTokenStatus` — never carries raw secret values. */
+export interface ForgeTokenStatus {
+  configured: boolean;
+  source: string;
+  keychain_supported: boolean;
+  env_var_hint: string;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -61,6 +75,22 @@ export function forgePrNoun(kind: ForgeKind): string {
   return kind === "git_lab" ? "Merge Request" : "Pull Request";
 }
 
+export function forgePrPrefix(kind: ForgeKind): "!" | "#" {
+  return kind === "git_lab" ? "!" : "#";
+}
+
+/** True when a forge error message indicates missing or rejected credentials (HTTP 401/403). */
+export function isForgeAuthError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("authentication required") ||
+    lower.includes("http 401") ||
+    lower.includes("http 403") ||
+    lower.includes("requires a token")
+  );
+}
+
 export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | null> {
   return invoke<ForgeRepoRef | null>("cmd_forge_discover", { repoPath });
 }
@@ -78,6 +108,74 @@ export function postForgeNote(
     repo,
     prNumber,
     body,
+  });
+}
+
+export function getForgeTokenStatus(kind: ForgeKind, host: string): Promise<ForgeTokenStatus> {
+  return invoke<ForgeTokenStatus>("cmd_forge_token_status", { kind, host });
+}
+
+export function saveForgeToken(
+  kind: ForgeKind,
+  host: string,
+  token: string,
+): Promise<ForgeTokenStatus> {
+  return invoke<ForgeTokenStatus>("cmd_forge_save_token", { kind, host, token });
+}
+
+export function deleteForgeToken(kind: ForgeKind, host: string): Promise<ForgeTokenStatus> {
+  return invoke<ForgeTokenStatus>("cmd_forge_delete_token", { kind, host });
+}
+
+export function getForgePrDetail(repo: ForgeRepoRef, prNumber: number): Promise<PullRequestDetail> {
+  return invoke<PullRequestDetail>("cmd_forge_pr_detail", { repo, prNumber });
+}
+
+export function getForgePrDiff(repo: ForgeRepoRef, prNumber: number): Promise<PullRequestDiff> {
+  return invoke<PullRequestDiff>("cmd_forge_pr_diff", { repo, prNumber });
+}
+
+export function approveForgePr(repo: ForgeRepoRef, prNumber: number): Promise<string> {
+  return invoke<string>("cmd_forge_approve_pr", { repo, prNumber });
+}
+
+export function mergeForgePr(
+  repo: ForgeRepoRef,
+  prNumber: number,
+  method: PrMergeMethod,
+  deleteBranch: boolean,
+  headOid: string | null,
+): Promise<string> {
+  return invoke<string>("cmd_forge_merge_pr", {
+    repo,
+    prNumber,
+    method,
+    deleteBranch,
+    headOid: headOid?.trim() ? headOid.trim() : null,
+  });
+}
+
+export function checkoutForgePr(
+  repoPath: string,
+  headRef: string,
+  prNumber: number,
+): Promise<string> {
+  return invoke<string>("cmd_forge_checkout_pr", { repoPath, headRef, prNumber });
+}
+
+export function openForgePrWorktree(
+  repoPath: string,
+  headRef: string,
+  prNumber: number,
+  cowCaches = true,
+  runHooks = false,
+): Promise<PrWorktreeOpened> {
+  return invoke<PrWorktreeOpened>("cmd_forge_open_pr_worktree", {
+    repoPath,
+    headRef,
+    prNumber,
+    cowCaches,
+    runHooks,
   });
 }
 

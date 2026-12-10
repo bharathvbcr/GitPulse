@@ -5,6 +5,7 @@
     discoverForgeRemote,
     forgeKindLabel,
     forgePrNoun,
+    forgePrPrefix,
     importJiraIssues,
     importLinearIssues,
     importTasksToWorkbench,
@@ -145,7 +146,7 @@
       const receipt = await postForgeNote(ref, selectedPrNumber, noteBody.trim());
       lastReceipt = receipt;
       noteBody = "";
-      notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;
+      notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} ${forgePrPrefix(ref.kind)}${selectedPrNumber}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -306,10 +307,23 @@
                 onclick={() => void handleLoadForge()}
                 data-testid="forge-load-btn"
               >
-                Load MRs &amp; Pipelines
+                Load {forgePrNoun(manualKind)}s &amp; Pipelines
               </button>
             </div>
           </div>
+
+          {#if discovered && discovered.kind !== "git_hub"}
+            <div class="gp-notice text-meta flex items-center justify-between gap-2" data-tone="accent">
+              <span>
+                {forgeKindLabel(discovered.kind)} requests, diffs, issues, pipelines, and Keychain setup are available directly in the Remote panel.
+              </span>
+              {#if onClose}
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onClose}>
+                  Back to Remote
+                </button>
+              {/if}
+            </div>
+          {/if}
 
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
@@ -327,14 +341,14 @@
                         onclick={() => (selectedPrNumber = pr.number)}
                       >
                         <div class="text-xs font-medium text-textPrimary truncate">
-                          !{pr.number} {pr.title}
+                          {forgePrPrefix(manualKind)}{pr.number} {pr.title}
                         </div>
                         <div class="text-micro text-textMuted font-mono truncate">
                           {pr.head_ref} → {pr.base_ref} · {pr.state} · CI: {pr.ci_status || "unknown"}
                         </div>
                       </button>
                       {#if pr.url}
-                        <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open MR in browser" onclick={() => void openExternal(pr.url)}>
+                        <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open {forgePrNoun(manualKind)} in browser" onclick={() => void openExternal(pr.url)}>
                           <ExternalLink size={12} />
                         </button>
                       {/if}
@@ -343,8 +357,58 @@
                 </ul>
               {/if}
 
+              {#if forgeContext.issues.length > 0}
+                <div class="flex flex-col gap-1.5" data-testid="forge-modal-issues">
+                  <div class="gp-label">Open issues ({forgeContext.issues.length})</div>
+                  <ul class="flex flex-col gap-1.5 max-h-40 overflow-y-auto">
+                    {#each forgeContext.issues as issue (issue.number)}
+                      <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40">
+                        <div class="min-w-0 flex-1">
+                          <div class="text-xs font-medium text-textPrimary truncate">
+                            #{issue.number} {issue.title}
+                          </div>
+                          <div class="text-micro text-textMuted font-mono truncate">
+                            {issue.author || "unknown"}{#if issue.labels.length > 0} · {issue.labels.slice(0, 4).join(", ")}{/if}
+                          </div>
+                        </div>
+                        {#if issue.url}
+                          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open issue #{issue.number} in browser" onclick={() => void openExternal(issue.url)}>
+                            <ExternalLink size={12} />
+                          </button>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                </div>
+              {/if}
+
+              {#if forgeContext.workflow_runs.length > 0}
+                <div class="flex flex-col gap-1.5" data-testid="forge-modal-pipelines">
+                  <div class="gp-label">Pipelines ({forgeContext.workflow_runs.length})</div>
+                  <ul class="flex flex-col gap-1.5 max-h-40 overflow-y-auto">
+                    {#each forgeContext.workflow_runs as run (run.id)}
+                      <li class="gp-card p-2 flex items-center justify-between gap-2 bg-background/40">
+                        <div class="min-w-0 flex-1">
+                          <div class="text-xs font-medium text-textPrimary truncate">
+                            {run.title || run.name}
+                          </div>
+                          <div class="text-micro text-textMuted font-mono truncate">
+                            {run.head_branch || "default"} · {run.conclusion || run.status || "unknown"}
+                          </div>
+                        </div>
+                        {#if run.url}
+                          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open pipeline {run.name} in browser" onclick={() => void openExternal(run.url)}>
+                            <ExternalLink size={12} />
+                          </button>
+                        {/if}
+                      </li>
+                    {/each}
+                  </ul>
+                </div>
+              {/if}
+
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
-                <div class="gp-label">Post review note on {forgePrNoun(manualKind)} {selectedPrNumber !== null ? `!${selectedPrNumber}` : "(select one above)"}</div>
+                <div class="gp-label">Post review note on {forgePrNoun(manualKind)} {selectedPrNumber !== null ? `${forgePrPrefix(manualKind)}${selectedPrNumber}` : "(select one above)"}</div>
                 <textarea
                   class="gp-field-multi min-h-20"
                   placeholder="Write a review note…"
@@ -464,7 +528,9 @@
                       <div class="text-micro text-textMuted flex flex-wrap items-center gap-1.5 mt-0.5">
                         <span class="gp-chip" data-tone="neutral">{item.status}</span>
                         <span class="gp-chip" data-tone="neutral">{item.priority}</span>
-                        <span class="font-mono">outbox: {item.outbox_seed.state} (confirmed={String(item.outbox_seed.confirmed)})</span>
+                        {#if item.external_key}
+                          <span class="font-mono">{item.external_key}</span>
+                        {/if}
                       </div>
                     </div>
                   </li>
