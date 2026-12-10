@@ -8,6 +8,7 @@
  * two copies would let the card say one thing in Graph and another in Diff
  * about the same commit.
  */
+import { derived, type Readable } from "svelte/store";
 import { authorIdentity } from "../authors/authorIdentity";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 import type { RefDecoration } from "../stores/graphStore";
@@ -83,6 +84,40 @@ export function buildRefsByCommit(
     map.set(ref.commit_id, list);
   }
   return map;
+}
+
+/**
+ * Shared memoized store of ref chips per commit id.
+ *
+ * Both `CommitTable` and `CommitGraphRail` render from `graphStore.refs` and
+ * `repoStore.tags`. Sharing one derived store ensures `buildRefsByCommit` runs
+ * once per `(refs, tags)` reference change instead of once per mounted view or
+ * on unrelated store updates (selection, loading flags, branches).
+ */
+export function createRefsByCommitStore(
+  graph: Readable<{ refs: readonly RefDecoration[] }>,
+  repo: Readable<{ tags: readonly TagStandingLike[] }>,
+  build: (
+    refs: readonly RefDecoration[],
+    tags: readonly TagStandingLike[],
+  ) => Map<string, RefItem[]> = buildRefsByCommit,
+): Readable<ReadonlyMap<string, RefItem[]>> {
+  let prevRefs: readonly RefDecoration[] | undefined;
+  let prevTags: readonly TagStandingLike[] | undefined;
+  let cached: Map<string, RefItem[]> = new Map();
+  return derived(
+    [graph, repo],
+    ([$graph, $repo], set) => {
+      if ($graph.refs === prevRefs && $repo.tags === prevTags) {
+        return;
+      }
+      prevRefs = $graph.refs;
+      prevTags = $repo.tags;
+      cached = build(prevRefs, prevTags);
+      set(cached);
+    },
+    cached,
+  );
 }
 
 /**

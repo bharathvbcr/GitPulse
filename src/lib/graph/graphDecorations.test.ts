@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { writable } from "svelte/store";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 import type { RefDecoration } from "../stores/graphStore";
 import {
@@ -6,6 +7,7 @@ import {
   buildCloseTargets,
   buildRefsByCommit,
   countCommitsByAuthor,
+  createRefsByCommitStore,
 } from "./graphDecorations";
 
 const ref = (name: string, kind: RefDecoration["kind"], commit_id: string, is_head = false): RefDecoration => ({
@@ -73,6 +75,45 @@ describe("buildRefsByCommit", () => {
   it("keeps one chip per name and kind", () => {
     const map = buildRefsByCommit([ref("main", "local", "c1"), ref("main", "local", "c1")], []);
     expect(map.get("c1")).toHaveLength(1);
+  });
+});
+
+describe("createRefsByCommitStore", () => {
+  it("shares one memoized map across subscribers and skips unrelated store updates", () => {
+    const initialRefs = [ref("main", "local", "c1", true), ref("v1", "tag", "c1")];
+    const initialTags = [{ name: "v1", commits_ahead_of_base: 2, compared_to: "main" }];
+    const graph = writable({ refs: initialRefs, isLoading: false });
+    const repo = writable({ tags: initialTags, currentPath: "/repo" });
+    const buildSpy = vi.fn(buildRefsByCommit);
+    const store = createRefsByCommitStore(graph, repo, buildSpy);
+
+    const seenA: ReadonlyMap<string, unknown>[] = [];
+    const seenB: ReadonlyMap<string, unknown>[] = [];
+    const unsubA = store.subscribe((m) => seenA.push(m));
+    const unsubB = store.subscribe((m) => seenB.push(m));
+
+    expect(buildSpy).toHaveBeenCalledTimes(1);
+    expect(seenA[0]).toBe(seenB[0]);
+    expect(seenA[0]?.get("c1")).toHaveLength(2);
+
+    // Unrelated updates to graphStore or repoStore keep the same refs/tags
+    // references and must not trigger a rebuild.
+    graph.update((s) => ({ ...s, isLoading: true }));
+    repo.update((s) => ({ ...s, currentPath: "/repo" }));
+    expect(buildSpy).toHaveBeenCalledTimes(1);
+    expect(seenA).toHaveLength(1);
+    expect(seenB).toHaveLength(1);
+
+    // Changing refs rebuilds once for both subscribers.
+    const nextRefs = [ref("main", "local", "c2", true)];
+    graph.update((s) => ({ ...s, refs: nextRefs }));
+    expect(buildSpy).toHaveBeenCalledTimes(2);
+    expect(seenA[1]).toBe(seenB[1]);
+    expect(seenA[1]?.get("c2")).toHaveLength(1);
+    expect(seenA[1]?.has("c1")).toBe(false);
+
+    unsubA();
+    unsubB();
   });
 });
 
