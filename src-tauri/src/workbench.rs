@@ -736,6 +736,9 @@ impl WorkbenchState {
         if method == "runs.prepare_managed" {
             return terminal_launch::prepare_managed(self, input);
         }
+        if method == "runs.prepare_mavi" {
+            return terminal_launch::prepare_mavi(self, input);
+        }
         if method == "runs.launch_managed" {
             return managed_run::launch(self, input);
         }
@@ -747,6 +750,9 @@ impl WorkbenchState {
         }
         if method == "runs.bind_terminal_thread" {
             return terminal_launch::bind_terminal_thread(self, input);
+        }
+        if method == "runs.bind_mavi_thread" {
+            return terminal_launch::bind_mavi_thread(self, input);
         }
         if method == "runs.cancel" {
             return terminal_launch::cancel(self, input);

@@ -106,8 +106,11 @@ export function asAgentProvider(value: unknown): AgentProvider | null {
   return AGENT_PROVIDERS.find((provider) => provider === value) ?? null;
 }
 
-/** A provider terminal GitPulse opens, or a connection GitPulse supervises. */
-export type RunKind = "external_terminal" | "managed";
+/** All supported run execution kinds. Mirrored in `dc-store/src/workbench/runs.rs` (`RUN_KINDS`). */
+export const RUN_KINDS = ["external_terminal", "managed", "mavi"] as const;
+
+/** A provider terminal GitPulse opens, a connection GitPulse supervises, or a native Mavi thread. */
+export type RunKind = (typeof RUN_KINDS)[number];
 
 /**
  * How many attempts the profile may hold at once when the user has not

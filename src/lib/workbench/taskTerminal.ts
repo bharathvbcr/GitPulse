@@ -42,7 +42,10 @@ import {
 import { handOverDetachedRun, isAdoptedSession } from "../terminal/detachedSessions";
 import { focusTerminalSession } from "../terminal/sessionFocus";
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
-import { explainError, findConversation, launchManagedRun, WorkbenchError, type TaskRun } from "./client";
+import { bindMaviRunThread, explainError, findConversation, getTaskBrief, launchManagedRun, WorkbenchError, type TaskRun } from "./client";
+import { maviStore } from "../mavi/store.svelte";
+import { showMaviThread } from "../mavi/navigate";
+import type { PermissionMode } from "./vocabulary";
 import { resolveGitRoot } from "../desktop/nativeShell";
 import { describeFailure } from "../ui/copy/describeFailure";
 import { identityKey, isCaseInsensitiveFs, normalizeRepoPath } from "../repos/paths";
@@ -514,6 +517,16 @@ export const DEFAULT_MANAGED_CONTINUATIONS = 8;
 export interface PreparedAttemptDeps {
   startTerminal: (run: TaskRun) => Promise<AttemptStart>;
   launchManaged: (runId: string, options?: { maxContinuations?: number }) => Promise<TaskRun>;
+  createMaviThread?: (options: {
+    repoPath: string;
+    mode: PermissionMode;
+    acknowledged: boolean;
+    model?: string;
+    firstMessage: string;
+  }) => Promise<string>;
+  bindMaviThread?: (runId: string, maviThreadKey: string) => Promise<TaskRun>;
+  getTaskBriefMarkdown?: (taskId: string, revision: number) => Promise<string | null>;
+  showMavi?: (key: string) => Promise<unknown>;
   remember: (settings: HandoffSettings) => void;
   show: (run: TaskRun) => Promise<unknown>;
   toast: {
@@ -530,6 +543,20 @@ export interface PreparedAttemptDeps {
 const DEPS: PreparedAttemptDeps = {
   startTerminal: startTaskTerminal,
   launchManaged: (runId, options) => bounded(launchManagedRun(runId, options)),
+  createMaviThread: ({ repoPath, mode, acknowledged, model, firstMessage }) =>
+    maviStore.create({
+      target: { kind: "local", repoPath },
+      mode,
+      acknowledged,
+      model,
+      firstMessage,
+    }),
+  bindMaviThread: (runId, maviThreadKey) => bounded(bindMaviRunThread(runId, maviThreadKey)),
+  getTaskBriefMarkdown: (taskId, revision) =>
+    getTaskBrief(taskId, revision)
+      .then((brief) => brief.markdown)
+      .catch(() => null),
+  showMavi: (key) => showMaviThread(key),
   remember: (settings) => interfaceStore.setTaskHandoff(settings),
   show: showTaskTerminal,
   toast: toastStore,
@@ -576,7 +603,7 @@ export function watchedAttempts(): string[] {
  */
 export async function startPreparedAttempt(
   run: TaskRun,
-  options: { remember?: HandoffSettings; maxContinuations?: number } = {},
+  options: { remember?: HandoffSettings; maxContinuations?: number; maviPrompt?: string } = {},
   deps: PreparedAttemptDeps = DEPS,
 ): Promise<PreparedAttemptResult> {
   if (options.remember) {
@@ -592,7 +619,50 @@ export async function startPreparedAttempt(
       options.maxContinuations ?? (options.remember?.keepWarm === true ? DEFAULT_MANAGED_CONTINUATIONS : 0);
     return startManaged(run, label, maxContinuations, deps);
   }
+  if (run.kind === "mavi") {
+    return startMavi(run, options.maviPrompt, deps);
+  }
   return startTerminal(run, label, deps);
+}
+
+async function startMavi(
+  run: TaskRun,
+  maviPrompt: string | undefined,
+  deps: PreparedAttemptDeps,
+): Promise<PreparedAttemptResult> {
+  const createMaviThread = deps.createMaviThread ?? DEPS.createMaviThread!;
+  const bindMaviThread = deps.bindMaviThread ?? DEPS.bindMaviThread!;
+  const getTaskBriefMarkdown = deps.getTaskBriefMarkdown ?? DEPS.getTaskBriefMarkdown!;
+  const showMavi = deps.showMavi ?? DEPS.showMavi!;
+
+  noteAttempt(run.id, "starting", "Starting Mavi thread…", deps.now());
+  try {
+    const brief = maviPrompt?.trim() || (await getTaskBriefMarkdown(run.task_id, run.source_revision))?.trim() || run.task_title;
+    const threadKey = await createMaviThread({
+      repoPath: run.worktree_path || run.cwd,
+      mode: run.permission_mode,
+      acknowledged: run.permission_mode === "bypass",
+      model: run.model_choice?.model,
+      firstMessage: brief,
+    });
+    const bound = await bindMaviThread(run.id, threadKey);
+    const openAction: ToastAction = {
+      label: "Open in Mavi",
+      onClick: () => {
+        void showMavi(threadKey).catch((cause: unknown) => {
+          deps.toast.error(explainError(cause));
+        });
+      },
+    };
+    noteAttempt(run.id, "running", "Mavi thread is running.", deps.now());
+    deps.toast.success("Mavi thread started.", openAction);
+    return { ok: true, run: bound };
+  } catch (cause) {
+    const error = startFailure("Mavi thread", explainError(cause));
+    noteAttempt(run.id, "failed", error, deps.now());
+    deps.toast.error(error);
+    return { ok: false, run, error };
+  }
 }
 
 async function startManaged(
