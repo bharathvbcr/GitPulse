@@ -41,19 +41,6 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   { section: "appearance", label: "Motion", settings: ["motion", "high-refresh"] },
   { section: "appearance", label: "Density", settings: ["density"] },
-  {
-    section: "appearance",
-    label: "Terminal",
-    settings: [
-      "terminal-screen-reader",
-      "terminal-gpu",
-      "terminal-option-as-meta",
-      "terminal-smooth-wheel",
-      "terminal-copy-on-select",
-      "terminal-agent-composer",
-      "terminal-scrollback",
-    ],
-  },
   { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
 
   {
@@ -106,11 +93,14 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
-  { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
+  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
+  { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+
+  { section: "system", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
   {
-    section: "agents",
+    section: "system",
     label: "Host load",
     settings: [
       "host-load",
@@ -123,11 +113,9 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "host-load-disk",
       "host-load-disk-fill",
       "host-load-disk-coverage",
-      "watch-scope",
     ],
   },
-  { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
-  { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+  { section: "system", label: "Watch scope", settings: ["watch-scope"] },
 
   { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
   { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },

@@ -43,6 +43,7 @@
     ArrowDown,
     EyeOff,
     Moon,
+    CircleHelp,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -70,6 +71,7 @@
   import { repoStore } from "../stores/repoStore";
   import { productTour } from "../tools/productTour";
   import {
+    SETTINGS_CLUSTERS,
     SETTINGS_SECTIONS,
     isSettingsSectionId,
     type SettingsSectionId,
@@ -364,6 +366,12 @@
         filter.sections.includes(entry.id) &&
         (!modifiedOnly || isSectionModified(entry.id, $interfaceStore)),
     ),
+  );
+  const railClusters = $derived(
+    SETTINGS_CLUSTERS.map((cluster) => ({
+      ...cluster,
+      sections: railSections.filter((entry) => entry.cluster === cluster.id),
+    })).filter((cluster) => cluster.sections.length > 0),
   );
   const noMatches = $derived(!filter.all && railSections.length === 0);
 
@@ -808,6 +816,7 @@
     analysis: FlaskConical,
     keybindings: Keyboard,
     agents: Plug,
+    system: CircleHelp,
     permissions: Lock,
     hygiene: ShieldCheck,
     awake: Moon,
@@ -1045,30 +1054,39 @@
           aria-orientation="vertical"
           class="w-52 shrink-0 overflow-y-auto bg-surfaceHover/30 px-3 py-3 flex flex-col gap-0.5"
         >
-          {#each railSections as entry (entry.id)}
-            {@const Icon = SECTION_ICONS[entry.id]}
-            {@const active = activeSection === entry.id}
-            {@const modified = isSectionModified(entry.id, $interfaceStore)}
-            <button
-              type="button"
-              role="tab"
-              id="settings-tab-{entry.id}"
-              aria-selected={active}
-              aria-controls="settings-panel-{entry.id}"
-              tabindex={active ? 0 : -1}
-              onclick={() => (activeSection = entry.id)}
-              onkeydown={onRailKeydown}
-              title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
-              class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
-                ? 'bg-surface text-accent font-semibold shadow-xs'
-                : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
+          {#each railClusters as cluster, clusterIndex (cluster.id)}
+            <div
+              role="presentation"
+              data-rail-cluster={cluster.id}
+              class="px-3 pb-1 text-micro font-semibold uppercase text-textMuted/75 select-none {clusterIndex > 0 ? 'pt-3' : 'pt-1'}"
             >
-              <Icon size={14} class="shrink-0" />
-              <span class="truncate flex-1">{entry.label}</span>
-              {#if modified}
-                <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
-              {/if}
-            </button>
+              {cluster.label}
+            </div>
+            {#each cluster.sections as entry (entry.id)}
+              {@const Icon = SECTION_ICONS[entry.id]}
+              {@const active = activeSection === entry.id}
+              {@const modified = isSectionModified(entry.id, $interfaceStore)}
+              <button
+                type="button"
+                role="tab"
+                id="settings-tab-{entry.id}"
+                aria-selected={active}
+                aria-controls="settings-panel-{entry.id}"
+                tabindex={active ? 0 : -1}
+                onclick={() => (activeSection = entry.id)}
+                onkeydown={onRailKeydown}
+                title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
+                class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
+                  ? 'bg-surface text-accent font-semibold shadow-xs'
+                  : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
+              >
+                <Icon size={14} class="shrink-0" />
+                <span class="truncate flex-1">{entry.label}</span>
+                {#if modified}
+                  <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
+                {/if}
+              </button>
+            {/each}
           {/each}
           {#if noMatches}
             <p class="px-3 py-2 text-micro text-textMuted">
@@ -1811,37 +1829,6 @@
                     <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
-                  <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
-                    <div>
-                      <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
-                      <p class="text-micro text-textMuted">
-                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      onclick={() => (workspaceImporterOpen = true)}
-                      data-testid="open-workspace-importer-btn"
-                    >
-                      Import from Cursor / VS Code / GitKraken…
-                    </button>
-                  </div>
-                  <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
-                    <DiagnosticsBundleCard />
-                  </div>
-                  <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
-                    <SettingToggle
-                      label="Offer to report crashes"
-                      description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
-                      ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
-                      checked={$interfaceStore.offerCrashReports}
-                      onchange={(next) => interfaceStore.setOfferCrashReports(next)}
-                    />
-                  </div>
-                </section>
                 <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
                   <ManviConnection onNavigate={() => onClose?.()} />
                 </div>
@@ -1886,48 +1873,6 @@
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
                   <div data-setting="lappi" hidden={!shown("lappi")}>
                     <LappiSettings active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
-                  <div data-setting="host-load" hidden={!shown("host-load")}>
-                    <HostLoadSetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
-                  <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
-                    <IdleMemorySetting active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
-                  <h3 class="gp-label">Host load inputs</h3>
-                  <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
-                    <HostLoadInputSetting input="swap" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
-                    <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
-                    <HostLoadInputSetting input="load" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
-                    <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
-                    <HostLoadInputSetting input="battery" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
-                    <HostLoadInputSetting input="disk" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
-                    <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "agents"} />
-                  </div>
-                  <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
-                    <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "agents"} />
-                  </div>
-                </section>
-                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
-                  <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
-                    <WatchScopeSetting />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
@@ -2123,6 +2068,83 @@
                     />
                   </div>
                 </section>
+                </div>
+              {:else if entry.id === "system"}
+                <div class="flex flex-col gap-4">
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle", "crash-reports"])}>
+                    <h3 class="gp-label">Import and support</h3>
+                    <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
+                      <div>
+                        <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                        <p class="text-micro text-textMuted">
+                          Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        onclick={() => (workspaceImporterOpen = true)}
+                        data-testid="open-workspace-importer-btn"
+                      >
+                        Import from Cursor / VS Code / GitKraken…
+                      </button>
+                    </div>
+                    <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
+                      <DiagnosticsBundleCard />
+                    </div>
+                    <div data-setting="crash-reports" hidden={!shown("crash-reports")}>
+                      <SettingToggle
+                        label="Offer to report crashes"
+                        description="On by default. After a crash, the next launch shows what Waylode recorded, for you to edit. Nothing is sent unless you press a send button."
+                        ariaLabel="Offer to report crashes after Waylode quits unexpectedly"
+                        checked={$interfaceStore.offerCrashReports}
+                        onchange={(next) => interfaceStore.setOfferCrashReports(next)}
+                      />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
+                    <div data-setting="host-load" hidden={!shown("host-load")}>
+                      <HostLoadSetting active={isOpen && activeSection === "system"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["idle-memory"])}>
+                    <div data-setting="idle-memory" hidden={!shown("idle-memory")}>
+                      <IdleMemorySetting active={isOpen && activeSection === "system"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(HOST_LOAD_INPUT_ROWS)}>
+                    <h3 class="gp-label">Host load inputs</h3>
+                    <div data-setting="host-load-swap" hidden={!shown("host-load-swap")}>
+                      <HostLoadInputSetting input="swap" active={isOpen && activeSection === "system"} />
+                    </div>
+                    <div data-setting="host-load-compressor" hidden={!shown("host-load-compressor")}>
+                      <HostLoadInputSetting input={COMPRESSOR_INPUT} active={isOpen && activeSection === "system"} />
+                    </div>
+                    <div data-setting="host-load-cpu" hidden={!shown("host-load-cpu")}>
+                      <HostLoadInputSetting input="load" active={isOpen && activeSection === "system"} />
+                    </div>
+                    <div data-setting="host-load-thermal" hidden={!shown("host-load-thermal")}>
+                      <HostLoadInputSetting input="thermal" active={isOpen && activeSection === "system"} />
+                    </div>
+                    <div data-setting="host-load-battery" hidden={!shown("host-load-battery")}>
+                      <HostLoadInputSetting input="battery" active={isOpen && activeSection === "system"} />
+                    </div>
+                    <div data-setting="host-load-disk" hidden={!shown("host-load-disk")}>
+                      <HostLoadInputSetting input="disk" active={isOpen && activeSection === "system"} />
+                    </div>
+                    <div data-setting="host-load-disk-fill" hidden={!shown("host-load-disk-fill")}>
+                      <HostLoadDiskGuardSetting guard="fill" active={isOpen && activeSection === "system"} />
+                    </div>
+                    <div data-setting="host-load-disk-coverage" hidden={!shown("host-load-disk-coverage")}>
+                      <HostLoadDiskGuardSetting guard="coverage" active={isOpen && activeSection === "system"} />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
+                    <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
+                      <WatchScopeSetting />
+                    </div>
+                  </section>
                 </div>
               {:else if entry.id === "permissions"}
                 <PermissionsSettings

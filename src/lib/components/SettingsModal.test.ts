@@ -4,9 +4,10 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import SettingsModal from "./SettingsModal.svelte";
-import { SETTINGS_SECTIONS } from "../ui/settingsSections";
+import { SETTINGS_CLUSTERS, SETTINGS_SECTIONS } from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
 import { SETTINGS_GROUPS } from "../ui/settingsGroups";
+import TerminalSettingsSection from "./settings/TerminalSettingsSection.svelte";
 import { ACCENTS } from "../ui/accents";
 import { TAB_WIDTHS } from "../ui/codeDisplay";
 import { VIEW_TABS } from "../repos/persist";
@@ -872,12 +873,14 @@ describe("SettingsModal group pills and rail tooltips", () => {
   );
 
   it("puts a pill per group of the open page above the scroller, each with its settings as hover text", () => {
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "appearance")).toHaveLength(9);
     const start = body.indexOf('data-settings-groups="appearance"');
     expect(start).toBeGreaterThan(-1);
     const nav = body.slice(start, body.indexOf("</nav>", start));
-    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+    for (const label of ["Theme and wallpaper", "Brand mark", "Colors", "Type", "Shape", "Motion", "Density", "Interface"]) {
       expect(nav, label).toContain(asRendered(label));
     }
+    expect(nav).not.toContain(">Terminal<");
     expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
     // Outside the scroller, so it stays in view while the page scrolls.
     expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
@@ -922,5 +925,95 @@ describe("SettingsModal group pills and rail tooltips", () => {
     expect(fn).toContain("panelEl.contains(card)");
     const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
     expect(manvi).toContain("revealCard(card)");
+  });
+});
+
+describe("SettingsModal grouped rail and canonical sections", () => {
+  const body = open();
+
+  it("renders four non-interactive domain cluster headers in the sidebar rail", () => {
+    expect(SETTINGS_CLUSTERS.map((cluster) => cluster.label)).toEqual([
+      "Interface",
+      "Workspace",
+      "Agents & AI",
+      "System",
+    ]);
+    for (const cluster of SETTINGS_CLUSTERS) {
+      expect(body).toContain(`data-rail-cluster="${cluster.id}"`);
+      expect(body).toContain(asRendered(cluster.label));
+    }
+    expect(body).toContain('role="presentation" data-rail-cluster="interface"');
+  });
+
+  it("removes duplicated terminal preferences from Appearance and owns them canonically in Terminal", () => {
+    const appearance = panel(body, "appearance");
+    expect(appearance).not.toContain('data-group="terminal"');
+    for (const id of [
+      "terminal-screen-reader",
+      "terminal-gpu",
+      "terminal-option-as-meta",
+      "terminal-smooth-wheel",
+      "terminal-copy-on-select",
+      "terminal-agent-composer",
+      "terminal-scrollback",
+    ]) {
+      expect(appearance).not.toContain(`data-setting="${id}"`);
+    }
+
+    const typeBody = render(TerminalSettingsSection, { props: { part: "type" } }).body;
+    expect(typeBody).toContain('aria-label="Shell terminal scrollback presets"');
+    expect(typeBody).toContain('aria-label="Agent terminal scrollback presets"');
+    expect(typeBody).toContain("5,000");
+
+    const inputBody = render(TerminalSettingsSection, { props: { part: "input" } }).body;
+    expect(inputBody.match(/role="switch"/g) ?? []).toHaveLength(6);
+    for (const label of [
+      "Select to copy in terminals",
+      "Prompt box under agent terminals",
+      "Smooth mouse-wheel scrolling in terminals",
+      "GPU terminal rendering",
+      "Terminal screen reader support",
+    ]) {
+      expect(inputBody, label).toContain(label);
+    }
+
+    const scrollbackHits = matchSettings("scrollback");
+    expect(scrollbackHits.sections).toContain("terminal");
+    expect(scrollbackHits.sections).not.toContain("appearance");
+    expect(scrollbackHits.settings).toContain("terminal-type");
+    expect(scrollbackHits.settings).not.toContain("terminal-scrollback");
+  });
+
+  it("moves all 14 system, support, and host-load controls from Agents to System & support", () => {
+    const agentsEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "agents");
+    const systemEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "system");
+    expect(agentsEntries).toHaveLength(19);
+    expect(systemEntries).toHaveLength(14);
+
+    const agents = panel(body, "agents");
+    const system = panel(body, "system");
+    for (const id of [
+      "workspace-importer",
+      "diagnostics-bundle",
+      "crash-reports",
+      "host-load",
+      "idle-memory",
+      "host-load-swap",
+      "host-load-compressor",
+      "host-load-cpu",
+      "host-load-thermal",
+      "host-load-battery",
+      "host-load-disk",
+      "host-load-disk-fill",
+      "host-load-disk-coverage",
+      "watch-scope",
+    ]) {
+      expect(agents, `${id} should not be in agents`).not.toContain(`data-setting="${id}"`);
+      expect(system, `${id} should be in system`).toContain(`data-setting="${id}"`);
+    }
+
+    const diagHits = matchSettings("diagnostics bundle");
+    expect(diagHits.sections).toEqual(["system"]);
+    expect(diagHits.settings).toContain("diagnostics-bundle");
   });
 });
