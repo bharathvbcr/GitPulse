@@ -1891,3 +1891,86 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+/// Edition boundary contract parity test: asserts `examples[0]` of
+/// `specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json`
+/// matches `Tier` and `evaluate_relay_gate` in host code, including `cloud_a2a`,
+/// `team_presence`, and `team_blast`.
+#[test]
+fn edition_contract_schema_matches_host_tier_and_capabilities() {
+    use super::config::{
+        evaluate_relay_gate, RelayGateError, RemoteControlConfig, Tier, EXIT_CODE_FREE_OR_DISABLED,
+    };
+    use std::collections::BTreeMap;
+
+    const SCHEMA_JSON: &str = include_str!(
+        "../../../specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json"
+    );
+    let schema: serde_json::Value =
+        serde_json::from_str(SCHEMA_JSON).expect("edition-boundary.schema.json must parse");
+    let example = &schema["examples"][0];
+    let wire_tiers = example["wire_tiers"]
+        .as_array()
+        .expect("examples[0].wire_tiers array");
+    assert_eq!(wire_tiers.len(), 4);
+
+    let mut schema_tier_caps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for entry in wire_tiers {
+        let tier_id = entry["tier_id"].as_str().expect("tier_id");
+        let edition = entry["edition"].as_str().expect("edition");
+        let paywalled = entry["paywalled"].as_bool().expect("paywalled");
+        let tier = match tier_id {
+            "free" => Tier::Free,
+            "pro" => Tier::Pro,
+            "team" => Tier::Team,
+            "enterprise" => Tier::Enterprise,
+            other => panic!("unexpected tier_id {other}"),
+        };
+        assert_eq!(tier.as_str(), tier_id);
+        assert_eq!(
+            tier.allows_remote_control(),
+            paywalled,
+            "paywalled/remote-control parity mismatch for {tier_id}"
+        );
+        let expected_edition = match tier {
+            Tier::Free => "primary",
+            Tier::Pro | Tier::Team | Tier::Enterprise => "labs",
+        };
+        assert_eq!(edition, expected_edition, "edition mismatch for {tier_id}");
+        assert_eq!(
+            entry["requires_sign_in"].as_bool(),
+            Some(true),
+            "wire_tiers[{tier_id}].requires_sign_in"
+        );
+        let caps: Vec<String> = entry["capabilities"]
+            .as_array()
+            .expect("capabilities array")
+            .iter()
+            .map(|v| v.as_str().expect("capability string").to_string())
+            .collect();
+        schema_tier_caps.insert(tier_id.to_string(), caps);
+    }
+
+    // Primary offline (Tier::Free / remote_control_enabled = false) always fails closed with exit code 4.
+    assert_eq!(EXIT_CODE_FREE_OR_DISABLED, 4);
+    let primary_cfg = RemoteControlConfig::default();
+    assert!(matches!(
+        evaluate_relay_gate(&primary_cfg, None, now_secs()),
+        Err(RelayGateError::FreeOrDisabled(_))
+    ));
+
+    // Explicitly pin the 3 Team-tier capabilities reconciled in this contract.
+    let team_caps = &schema_tier_caps["team"];
+    for required in [
+        "space_radar",
+        "team_presence",
+        "team_blast",
+        "cloud_a2a",
+        "team_killswitch",
+    ] {
+        assert!(
+            team_caps.iter().any(|c| c == required),
+            "team tier must declare {required}"
+        );
+    }
+}
