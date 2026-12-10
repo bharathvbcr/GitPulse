@@ -265,6 +265,10 @@ describe("unified canonical keybindings registry and store", () => {
       native_material: true,
       liquid_glass: true,
       high_refresh: true,
+      keep_awake: true,
+      macos_bundle_trust: true,
+      pty_host_daemon: true,
+      agent_op_hooks: true,
     });
 
     keymapStore.rebindAction("global", "settings.open", "CmdOrCtrl+;");

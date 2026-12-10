@@ -414,6 +414,7 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
         metrics: () => {},
         codeIndex: () => {},
         docs: () => {},
+        openDocuments: () => {},
       });
     }
 

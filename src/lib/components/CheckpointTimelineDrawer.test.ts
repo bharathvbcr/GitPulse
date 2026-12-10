@@ -69,6 +69,8 @@ describe("CheckpointTimelineDrawer", () => {
       key: "waylode",
       total: 3,
       truncated: false,
+      has_more: false,
+      next_offset: 3,
       entries: [
         makeTurn({ id: "t-1", label: "Refactor auth middleware", session_id: "a4f91c2e-1111" }),
         makeTurn({ id: "t-2", label: "Add retry backoff", session_id: "a4f91c2e-1111" }),
