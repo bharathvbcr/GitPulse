@@ -531,6 +531,22 @@ pub fn run() {
             // centre that failed to install is a fault the status readout has
             // to be able to report rather than a reason to have no worker.
             alerts::start(workbench::notifications::session_host(app.handle()));
+            #[cfg(unix)]
+            match alerts::approval_broker::start_default_broker() {
+                Ok(true) => {}
+                Ok(false) => {
+                    log::info!(
+                        target: "alerts",
+                        "approval broker socket already owned by another control-plane host"
+                    );
+                }
+                Err(error) => {
+                    log::warn!(
+                        target: "alerts",
+                        "approval broker socket did not start: {error}"
+                    );
+                }
+            }
             // The host-load sampler: here and nowhere else, so only the app
             // process ever samples (`tests/host_load_sampler_scope.rs` pins
             // that). A second GitPulse beside this one loses the snapshot's
@@ -1152,6 +1168,8 @@ pub fn run() {
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
                 use tauri::Manager;
+                #[cfg(unix)]
+                alerts::approval_broker::stop_default_broker();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());
