@@ -803,7 +803,7 @@
       ],
       "files": {
         "Cargo.toml": "5de99d9c7c1e7cd50ad7304b14e6243411348c7244e11c95f09909c1a5302add",
-        "src/lib.rs": "aa90472fa82e5223252bcf6487d1bdfb0d42b9274a0b1220f6a7d95b4228ce73",
+        "src/lib.rs": "e0a921b39a8f541d6489c95401f552352d58f7eb39f7c9c160cde3a2b0570c6c",
         "src/mermaid/class_diagram.rs": "3848315ef8b14d7efc8703bd788fd2cad93199ab3849107bf2f98b2b69925427",
         "src/mermaid/er.rs": "915adab5bebeaa72012df6a6b19ba8758576257d50a79fab9df6884daedbd31b",
         "src/mermaid/flowchart.rs": "05f6a97c712cb4d6b1c0eb9f672482d2d96a03598b50052334e9625e80abdbee",
