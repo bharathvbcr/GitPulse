@@ -95,15 +95,16 @@
       check("a quote inside a list item stays inside it", () => page().querySelector("ol > li > blockquote"));
       check("task items are disabled checkboxes, one checked", () => {
         const boxes = [...page().querySelectorAll('input[type="checkbox"]')];
-        return boxes.length === 2 && boxes.every(b => b.disabled) && boxes.filter(b => b.checked).length === 1;
+        return boxes.length === 3 && boxes.every(b => b.disabled) && boxes.filter(b => b.checked).length === 1;
       });
       check("the table has its header and alignment", () => {
         const ths = page().querySelectorAll("table th");
         return ths.length === 3 && css(ths[2], "text-align") === "right";
       });
-      check("five callouts, each with its title", () => {
+      check("seven callouts (five static, two foldable), each with its title", () => {
         const callouts = [...page().querySelectorAll(".callout")];
-        return callouts.length === 5 && callouts[1].querySelector(".callout-title").textContent.trim() === "Custom title";
+        const foldables = [...page().querySelectorAll("details.callout")];
+        return callouts.length === 7 && foldables.length === 2 && callouts[1].querySelector(".callout-title").textContent.trim() === "Custom title";
       });
       check("a highlight wraps the bold inside it", () => page().querySelector("mark > strong")?.textContent === "strong");
       check("footnotes are listed with their labels", () => page().querySelectorAll(".footnote-definition").length === 2);
@@ -128,6 +129,39 @@
       check("callouts are told apart by colour", () => {
         const [note, warning] = page().querySelectorAll(".callout");
         return css(note, "border-left-color") !== css(warning, "border-left-color");
+      });
+      check("foldable callouts show a rotating chevron, pointer cursor, and flush collapsed summary", () => {
+        const [openCallout, closedCallout] = page().querySelectorAll("details.callout");
+        const openSummary = openCallout.querySelector("summary");
+        const closedSummary = closedCallout.querySelector("summary");
+        const openAfter = getComputedStyle(openSummary, "::after");
+        const closedAfter = getComputedStyle(closedSummary, "::after");
+        return openCallout.open && !closedCallout.open &&
+          css(openSummary, "cursor") === "pointer" &&
+          css(openSummary.querySelector(".callout-title-inner"), "flex-grow") === "1" &&
+          px(closedSummary, "margin-bottom") === 0 &&
+          parseFloat(openAfter.borderRightWidth) > 0 &&
+          parseFloat(openAfter.borderBottomWidth) > 0 &&
+          openAfter.transform !== closedAfter.transform;
+      });
+      check("checked tasks are dimmed and struck through while unchecked and nested child tasks reset", () => {
+        const [openBox, checkedBox, nestedOpenBox] = page().querySelectorAll('input[type="checkbox"]');
+        const openLi = openBox.closest("li");
+        const checkedLi = checkedBox.closest("li");
+        const nestedLi = nestedOpenBox.closest("li");
+        return css(checkedLi, "text-decoration-line").includes("line-through") &&
+          css(checkedLi, "color") !== css(openLi, "color") &&
+          css(openLi, "text-decoration-line") === "none" &&
+          css(nestedLi, "text-decoration-line") === "none" &&
+          css(nestedLi, "color") === css(openLi, "color");
+      });
+      check("embeds carry their link/pdf markers and block media layout", () => {
+        const embedLink = page().querySelector(".embed-link:not(.pdf-embed)");
+        const pdfEmbed = page().querySelector(".pdf-embed");
+        const mediaEmbed = page().querySelector(".media-embed");
+        return getComputedStyle(embedLink, "::before").content.includes("↪") &&
+          getComputedStyle(pdfEmbed, "::before").content.includes("PDF") &&
+          css(mediaEmbed, "display") === "block";
       });
       check("heading anchors stay out of the way until hovered", () => css(page().querySelector(".anchor"), "opacity") === "0");
       check("a long line wraps inside the page instead of widening it", () => page().scrollWidth <= page().clientWidth + 1);
@@ -208,9 +242,19 @@ ${row(["tokio", "1.40.0", "1.41.1", "maintained", "none", "", "cancelling_the_to
 </tbody></table>`;
       answer = () => ({ ...rendered, headings: [], frontmatter: [], html: `${wide}
 <ul><li><p>In a list item:</p>${wide}</li></ul>
-<div class="callout" data-callout="note" data-callout-type="note"><div class="callout-title"><span class="callout-title-inner">Note</span></div><div class="callout-content">${wide}</div></div>` });
+<div class="callout" data-callout="note" data-callout-type="note"><div class="callout-title"><span class="callout-title-inner">Note</span></div><div class="callout-content">${wide}</div></div>
+<div class="markdown-embed"><div class="markdown-embed-title"><a class="internal-link" href="Spec.md">Spec</a></div><div class="markdown-embed-content"><p>Embedded note body.</p></div></div>` });
       host.update({ text: "wide table", commitBody: "wide table" });
       await until(() => [page(), commit()].every(root => root.querySelectorAll("table").length === 3), 2000); await settle();
+      check("transcluded markdown embeds are framed with a border and muted title", () => {
+        const embed = page().querySelector(".markdown-embed");
+        const title = embed?.querySelector(".markdown-embed-title");
+        const body = embed?.querySelector(".markdown-embed-content > :last-child");
+        return px(embed, "border-left-width") >= 2 &&
+          px(embed, "padding-left") >= 8 &&
+          parseFloat(css(title, "font-weight")) >= 600 &&
+          px(body, "margin-bottom") === 0;
+      });
       const brokenWords = root => [...root.querySelectorAll("table :is(th, td)")].flatMap(cell => {
         const out = [], walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {

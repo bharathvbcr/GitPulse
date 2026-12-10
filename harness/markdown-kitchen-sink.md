@@ -30,6 +30,7 @@ Heading named "App" — its id must not shadow the app's `#app`.
 
 - [ ] task open
 - [x] task done
+  - [ ] nested open task
 
 Term
 : Definition of the term.
@@ -63,6 +64,12 @@ Term
 > [!CAUTION]
 > Caution.
 
+> [!TIP]+ Expandable tip
+> Open foldable callout body.
+
+> [!NOTE]- Collapsed note
+> Hidden until opened.
+
 ## Code
 
 ```rust
@@ -87,6 +94,9 @@ $$
 
 ![A badge](https://img.shields.io/badge/build-passing-green.svg)
 ![Missing local picture](images/missing.png)
+![[Missing Note]]
+![[spec.pdf]]
+![[clip.mp3]]
 
 ## Footnotes
 
