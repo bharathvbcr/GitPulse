@@ -29,8 +29,8 @@
 # branch, wait for green, then push the tag. Getting that wrong costs three
 # platform builds before the gate says no.
 #
-# Installed with:  git config core.hooksPath .githooks
-# Bypassed with:   git push --no-verify   (re-releasing an older commit)
+# Installed with:  bun install --frozen-lockfile (via lefthook.yml)
+# Bypassed with:   git push --no-verify   (or LEFTHOOK=0; re-releasing an older commit)
 
 set -euo pipefail
 

@@ -74,6 +74,12 @@ diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
 repository's required verification commands.
 
+Git hooks are managed by Lefthook (`lefthook.yml`) and installed automatically
+during `bun install --frozen-lockfile` (skipped when `CI` is set or outside a
+Git worktree). Run the staged pre-commit checks on demand with
+`bunx lefthook run pre-commit` (bypass only when deliberate with
+`git commit --no-verify` or `LEFTHOOK=0`).
+
 Use these installed DevMap skills for code navigation:
 
 - General navigation: [.agents/skills/devmap/SKILL.md](.agents/skills/devmap/SKILL.md)

@@ -136,4 +136,19 @@ describe("pre-push release hook", () => {
     });
     expect(result).toBe("");
   });
+
+  it("is wired into lefthook.yml with stdin forwarding and installed via prepare", () => {
+    const lefthook = readFileSync(new URL("../lefthook.yml", import.meta.url), "utf8");
+    const prePushSection = lefthook.slice(lefthook.indexOf("pre-push:"));
+    expect(prePushSection).toContain(".githooks/pre-push");
+    expect(prePushSection).toContain("use_stdin: true");
+    expect(prePushSection).toContain("{1} {2}");
+
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      scripts?: Record<string, string>;
+      devDependencies?: Record<string, string>;
+    };
+    expect(pkg.devDependencies?.lefthook).toBeTruthy();
+    expect(pkg.scripts?.prepare).toContain("install-hooks.mjs");
+  });
 });

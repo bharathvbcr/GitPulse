@@ -1,0 +1,92 @@
+# Managed Git hooks for GitPulse / Waylode.
+#
+# Installed automatically by `bun install --frozen-lockfile` via package.json's
+# `prepare` script (skipped in CI and outside Git worktrees).
+# Run pre-commit checks on demand with: `bunx lefthook run pre-commit`
+# Bypass for a deliberate exception with: `git commit --no-verify` or `LEFTHOOK=0`
+
+pre-commit:
+  parallel: true
+  commands:
+    fixture-authors:
+      # Always run even when no files are staged (e.g. `git commit --amend`).
+      files: echo .githooks/pre-commit
+      run: bash {files}
+
+    rust-fmt:
+      glob:
+        - "src-tauri/**/*.rs"
+      exclude:
+        - "src-tauri/crates/waylode-vt/**"
+      run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+
+    rust-fmt-worktree:
+      glob:
+        - "crates/waylode-worktree/**/*.rs"
+      run: cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check
+
+    rust-fmt-gate-proxy:
+      glob:
+        - "crates/waylode-gate-proxy/**/*.rs"
+      run: cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml -- --check
+
+    rust-fmt-vt:
+      glob:
+        - "src-tauri/crates/waylode-vt/**/*.rs"
+      run: cargo fmt --manifest-path src-tauri/crates/waylode-vt/Cargo.toml -- --check
+
+    design-gate:
+      glob:
+        - "src/**/*.svelte"
+        - "src/**/*.ts"
+        - "src/**/*.css"
+        - "scripts/design-lint.*"
+      run: bun run design:gate
+
+    ipc-contract:
+      glob:
+        - "src/**/*.ts"
+        - "src/**/*.svelte"
+        - "src-tauri/src/**/*.rs"
+        - "src-tauri/capabilities/default.json"
+        - "scripts/check-ipc-contract.mjs"
+      run: bun run check:ipc
+
+    type-contract:
+      glob:
+        - "src/**/*.ts"
+        - "src-tauri/src/**/*.rs"
+        - "scripts/check-coverage-types.mjs"
+      run: bun run check:types
+
+    workflow-lint:
+      glob:
+        - ".github/workflows/*.yml"
+        - ".github/workflows/*.yaml"
+        - "scripts/check-workflows.mjs"
+        - "scripts/release-state.mjs"
+        - ".githooks/pre-push"
+      run: bun run check:workflows
+
+    release-version:
+      glob:
+        - "package.json"
+        - "src-tauri/tauri.conf.json"
+        - "**/Cargo.toml"
+        - "**/Cargo.lock"
+        - "plugins/**/*.json"
+        - "scripts/check-release-version.mjs"
+      run: bun run check:release
+
+pre-merge-commit:
+  commands:
+    fixture-authors:
+      files: echo .githooks/pre-merge-commit
+      run: bash {files}
+
+pre-push:
+  commands:
+    release-and-fixture-guards:
+      use_stdin: true
+      files: echo .githooks/pre-push
+      run: bash {files} {1} {2}

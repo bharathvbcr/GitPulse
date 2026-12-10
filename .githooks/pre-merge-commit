@@ -4,7 +4,7 @@
 # hook instead of pre-commit. Without it, a fixture identity left in this
 # checkout's git config passed every merge clean.
 #
-# Installed with:  git config core.hooksPath .githooks
-# Bypassed with:   git merge --no-verify
+# Installed with:  bun install --frozen-lockfile (via lefthook.yml)
+# Bypassed with:   git merge --no-verify  (or LEFTHOOK=0)
 
 exec "$(dirname "$0")/pre-commit" "$@"

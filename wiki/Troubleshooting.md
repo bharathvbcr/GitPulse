@@ -114,7 +114,7 @@ Floors: frontend 90% lines / 85% branches, Rust 80% lines. `ci:local` regenerate
 
 ## Release tag did not build what I committed
 
-`release.yml` builds the commit the `v*` tag points at. A tag left on an older commit produces a self-consistent older build. The pre-push hook (`git config core.hooksPath .githooks`) is there to refuse that. See [[Development]].
+`release.yml` builds the commit the `v*` tag points at. A tag left on an older commit produces a self-consistent older build. The pre-push hook (installed automatically by Lefthook during `bun install --frozen-lockfile`) is there to refuse that. See [[Development]].
 
 ## Still stuck
 

@@ -9,8 +9,8 @@
 # pre-merge-commit runs this file for merges, and pre-push refuses a fixture
 # commit that reached the branch by any other route.
 #
-# Installed with:  git config core.hooksPath .githooks
-# Bypassed with:   git commit --no-verify
+# Installed with:  bun install --frozen-lockfile (via lefthook.yml)
+# Bypassed with:   git commit --no-verify  (or LEFTHOOK=0)
 
 set -euo pipefail
 
