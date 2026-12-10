@@ -228,6 +228,54 @@ fn install_lease_links() {
     }
 }
 
+/// Makes the `pkill`, `killall`, `git`, `rm`, `chmod`, and `chown` links in
+/// `<config>/guard-bin`, pointing at the `waylode-hook` beside this executable.
+/// Non-Claude agent PTYs (`codex`, `agy`, `grok`) prepend this directory to
+/// `PATH` so high-risk commands pass through Signal Guard and Manvi's command
+/// gate before `exec`.
+#[cfg(feature = "gui")]
+#[cfg(unix)]
+fn install_guard_links() {
+    let Some(config) = tool_config::default_config_dir() else {
+        log::warn!(target: "hooks", "no per-user config directory; command-guard shim has no links");
+        return;
+    };
+    let hook = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        let primary = dir.join("waylode-hook");
+        if primary.exists() {
+            Some(primary)
+        } else {
+            let legacy = dir.join("gitpulse-hook");
+            if legacy.exists() {
+                Some(legacy)
+            } else {
+                Some(primary)
+            }
+        }
+    });
+    let Some(hook) = hook else {
+        log::warn!(target: "hooks", "cannot locate waylode-hook; command-guard shim has no links");
+        return;
+    };
+    if desktop::launch_agent::is_ephemeral_mount(&hook) {
+        let kind = if desktop::launch_agent::is_appimage_mount(&hook) {
+            "a Linux AppImage temporary mount; install a package (.deb/.rpm) or standalone binaries for persistent command-guard shim links"
+        } else {
+            "a macOS App Translocation path; move Waylode.app into /Applications and reopen it"
+        };
+        log::warn!(
+            target: "hooks",
+            "skipping command-guard shim links: {} runs from {kind}",
+            hook.display()
+        );
+        return;
+    }
+    if let Err(error) = hooks::guard_shim::ensure_links(&config, &hook) {
+        log::warn!(target: "hooks", "command-guard shim links not installed: {error}");
+    }
+}
+
 #[cfg(feature = "gui")]
 fn prompt_blocked_profile_migration(reason: &str) -> bool {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -568,6 +616,14 @@ pub fn run() {
                 supervisor::spawn_once("lease-links", "build lease links", install_lease_links)
             {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
+            }
+            #[cfg(unix)]
+            if let Err(error) = supervisor::spawn_once(
+                "guard-links",
+                "command guard shim links",
+                install_guard_links,
+            ) {
+                log::warn!(target: "hooks", "command-guard shim links not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
             workbench::agy_plugin::apply_from_settings();
