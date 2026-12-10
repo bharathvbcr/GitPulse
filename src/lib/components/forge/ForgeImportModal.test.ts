@@ -8,14 +8,20 @@ describe("ForgeImportModal", () => {
     expect(body).not.toContain('data-testid="forge-import-modal"');
   });
 
-  it("renders GitLab/Bitbucket forge controls when open on forge tab", () => {
+  it("renders full-height split-pane review drawer controls when open on forge tab", () => {
     const { body } = render(ForgeImportModal, {
       props: { isOpen: true, initialTab: "forge" },
     });
     expect(body).toContain('data-testid="forge-import-modal"');
+    expect(body).toContain("max-w-5xl");
     expect(body).toContain('aria-labelledby="forge-import-modal-title"');
     expect(body).toContain('data-testid="forge-discover-btn"');
     expect(body).toContain('data-testid="forge-load-btn"');
+    expect(body).toContain('data-testid="forge-split-pane"');
+    expect(body).toContain('data-testid="forge-pr-list-pane"');
+    expect(body).toContain('data-testid="forge-pr-detail-pane"');
+    expect(body).toContain('data-testid="forge-pr-search"');
+    expect(body).toContain('data-testid="forge-remote-only-badge"');
     expect(body).toContain("GitLab");
     expect(body).toContain("Bitbucket");
   });

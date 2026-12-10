@@ -7,14 +7,19 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
+  checkoutForgePullRequest,
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  getForgePullRequestDetail,
+  getForgePullRequestDiff,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
+  mergeForgePullRequest,
   postForgeNote,
+  submitForgeReview,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -55,6 +60,49 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       repo,
       prNumber: 42,
       body: "LGTM",
+    });
+
+    invokeMock.mockResolvedValueOnce({ number: 42, title: "MR", head_oid: "abc1234" });
+    await getForgePullRequestDetail(repo, 42);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_detail", {
+      repo,
+      prNumber: 42,
+    });
+
+    invokeMock.mockResolvedValueOnce({ number: 42, patch: "", truncated: false, total_bytes: 0 });
+    await getForgePullRequestDiff(repo, 42);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_diff", {
+      repo,
+      prNumber: 42,
+    });
+
+    invokeMock.mockResolvedValueOnce({ pr_number: 42, verdict: "approve", message: "ok", url: null });
+    await submitForgeReview(repo, 42, "approve", "Ship it");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_submit_review", {
+      repo,
+      prNumber: 42,
+      verdict: "approve",
+      body: "Ship it",
+    });
+
+    invokeMock.mockResolvedValueOnce({ pr_number: 42, merged: true, sha: "deadbeef", message: "Merged" });
+    await mergeForgePullRequest(repo, 42, "squash", true, "abc1234");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_merge_pr", {
+      repo,
+      prNumber: 42,
+      method: "squash",
+      deleteBranch: true,
+      headOid: "abc1234",
+    });
+
+    invokeMock.mockResolvedValueOnce({ branch: "feat/x", path: "/repo", worktree: false, message: "ok" });
+    await checkoutForgePullRequest("/repo", repo, 42, "feat/x", false);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_checkout_pr", {
+      repoPath: "/repo",
+      repo,
+      prNumber: 42,
+      headRef: "feat/x",
+      worktree: false,
     });
 
     invokeMock.mockResolvedValueOnce([]);

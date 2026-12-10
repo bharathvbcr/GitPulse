@@ -9,9 +9,12 @@ pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
 
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_text, git_text_network, validate_repo};
+use crate::engine::git_writer::validate_ref_name;
+use crate::engine::worktree::resolve_worktree_path_for_branch;
 use crate::github::{
-    is_github_host, outcome, GitHubContext, IssueInfo, PullRequestInfo, WorkflowRunInfo,
+    is_github_host, outcome, GitHubContext, IssueInfo, PrMergeMethod, PrReviewVerdict,
+    PullRequestDetail, PullRequestDiff, PullRequestInfo, WorkflowRunInfo,
 };
 use crate::ipc_error::CommandError;
 use http::{header, HeaderValue, Method};
@@ -191,6 +194,33 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
+/// Receipt returned when submitting a review (approve, comment, request changes) on a PR or MR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeReviewReceipt {
+    pub pr_number: u64,
+    pub verdict: PrReviewVerdict,
+    pub message: String,
+    pub url: Option<String>,
+}
+
+/// Receipt returned when merging a PR or MR on a remote forge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeMergeReceipt {
+    pub pr_number: u64,
+    pub merged: bool,
+    pub sha: Option<String>,
+    pub message: String,
+}
+
+/// Result returned when checking out a forge PR/MR branch locally (in place or in a new worktree).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCheckoutResult {
+    pub branch: String,
+    pub path: String,
+    pub worktree: bool,
+    pub message: String,
+}
+
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
@@ -206,6 +236,31 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+    fn get_pull_request_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDetail, CommandError>;
+    fn get_pull_request_diff(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<PullRequestDiff, CommandError>;
+    fn submit_review(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        verdict: PrReviewVerdict,
+        body: &str,
+    ) -> Result<ForgeReviewReceipt, CommandError>;
+    fn merge_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        head_oid: &str,
+    ) -> Result<ForgeMergeReceipt, CommandError>;
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -378,6 +433,120 @@ pub fn discover_forge_remote(repo_path: &str) -> Result<Option<ForgeRepoRef>, Co
     let stdout = git_text(&repo, &["remote", "-v"])?;
     let extra_hosts = configured_self_hosted_gitlab_hosts();
     Ok(pick_forge_remote(&stdout, &extra_hosts).map(|named| named.repo))
+}
+
+/// Returns true when two [`ForgeRepoRef`] values identify the same forge repository.
+pub fn forge_repo_matches(a: &ForgeRepoRef, b: &ForgeRepoRef) -> bool {
+    a.kind == b.kind
+        && a.host.eq_ignore_ascii_case(&b.host)
+        && a.full_path.eq_ignore_ascii_case(&b.full_path)
+}
+
+/// Computes a safe local branch name for a forge PR/MR checkout without clobbering `main`/`master`.
+pub fn safe_local_forge_branch_name(kind: ForgeKind, pr_number: u64, head_ref: &str) -> String {
+    let trimmed = head_ref.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("main")
+        || trimmed.eq_ignore_ascii_case("master")
+        || trimmed.eq_ignore_ascii_case("HEAD")
+    {
+        let prefix = match kind {
+            ForgeKind::GitLab => "mr",
+            ForgeKind::Bitbucket | ForgeKind::GitHub => "pr",
+        };
+        format!("{prefix}/{pr_number}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Fetches and checks out a GitLab MR or Bitbucket PR branch in the active local repository,
+/// either in place or in a new linked worktree. Refuses if the target forge repository does not
+/// match the local repository's detected forge remote.
+pub fn checkout_forge_pull_request(
+    repo_path: &str,
+    expected_repo: &ForgeRepoRef,
+    pr_number: u64,
+    head_ref: &str,
+    worktree: bool,
+) -> Result<ForgeCheckoutResult, CommandError> {
+    if pr_number == 0 {
+        return Err(CommandError::from("Invalid pull/merge request number"));
+    }
+    if expected_repo.kind == ForgeKind::GitHub {
+        return Err(CommandError::from(
+            "Use GitHub CLI actions for GitHub pull requests.",
+        ));
+    }
+    let clean_head_ref = head_ref.trim();
+    if clean_head_ref.is_empty() || clean_head_ref.starts_with('-') {
+        return Err(CommandError::from("Invalid source branch name"));
+    }
+    validate_ref_name(clean_head_ref)?;
+
+    let repo = validate_repo(repo_path)?;
+    let stdout = git_text(&repo, &["remote", "-v"])?;
+    let extra_hosts = configured_self_hosted_gitlab_hosts();
+    let named = pick_forge_remote(&stdout, &extra_hosts).ok_or_else(|| {
+        CommandError::from("No GitLab or Bitbucket remote detected for this local repository.")
+    })?;
+    if !forge_repo_matches(&named.repo, expected_repo) {
+        return Err(CommandError::from(format!(
+            "Target repository {} on {} does not match local remote {} on {}; local checkout is disabled.",
+            expected_repo.full_path, expected_repo.host, named.repo.full_path, named.repo.host
+        )));
+    }
+
+    let branch_refspec = format!("refs/heads/{clean_head_ref}");
+    let fetch_ok = git_text_network(&repo, &["fetch", &named.remote_name, &branch_refspec]);
+    if let Err(branch_err) = fetch_ok {
+        if expected_repo.kind == ForgeKind::GitLab {
+            let mr_refspec = format!("refs/merge-requests/{pr_number}/head");
+            git_text_network(&repo, &["fetch", &named.remote_name, &mr_refspec]).map_err(|_| {
+                CommandError::from(format!(
+                    "Could not fetch branch '{clean_head_ref}' or MR !{pr_number} from {}: {}",
+                    named.remote_name,
+                    branch_err.into_message()
+                ))
+            })?;
+        } else {
+            return Err(branch_err);
+        }
+    }
+
+    let local_branch = safe_local_forge_branch_name(expected_repo.kind, pr_number, clean_head_ref);
+    validate_ref_name(&local_branch)?;
+
+    if worktree {
+        let target_path = resolve_worktree_path_for_branch(repo_path, &local_branch, None)?;
+        let target_str = target_path.to_string_lossy().to_string();
+        git_text(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-B",
+                &local_branch,
+                &target_str,
+                "FETCH_HEAD",
+            ],
+        )?;
+        Ok(ForgeCheckoutResult {
+            branch: local_branch.clone(),
+            path: target_str.clone(),
+            worktree: true,
+            message: format!("Opened {local_branch} in new worktree at {target_str}."),
+        })
+    } else {
+        git_text(&repo, &["checkout", "-B", &local_branch, "FETCH_HEAD"])?;
+        let repo_str = repo.to_string_lossy().to_string();
+        Ok(ForgeCheckoutResult {
+            branch: local_branch.clone(),
+            path: repo_str,
+            worktree: false,
+            message: format!("Checked out {local_branch} in place."),
+        })
+    }
 }
 
 /// Loads unified context for a non-GitHub forge (`GitLab` or `Bitbucket`) using [`ForgeProvider`].
@@ -612,9 +781,13 @@ pub(crate) fn forge_http_request(
 ) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let mut req = client.request(method, url);
+    let has_accept = headers
+        .iter()
+        .any(|(name, _, _)| name.eq_ignore_ascii_case("accept"));
+    if !has_accept {
+        req = req.header(header::ACCEPT, "application/json");
+    }
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;
@@ -764,5 +937,42 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn matches_forge_repo_case_insensitively_and_protects_default_branch_names() {
+        let a = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "GitLab.com".to_string(),
+            owner: "Acme/Core".to_string(),
+            name: "App".to_string(),
+            full_path: "Acme/Core/App".to_string(),
+        };
+        let b = ForgeRepoRef {
+            kind: ForgeKind::GitLab,
+            host: "gitlab.com".to_string(),
+            owner: "acme/core".to_string(),
+            name: "app".to_string(),
+            full_path: "acme/core/app".to_string(),
+        };
+        let other = ForgeRepoRef {
+            full_path: "acme/core/other".to_string(),
+            ..b.clone()
+        };
+        assert!(forge_repo_matches(&a, &b));
+        assert!(!forge_repo_matches(&a, &other));
+
+        assert_eq!(
+            safe_local_forge_branch_name(ForgeKind::GitLab, 42, "feat/drawer"),
+            "feat/drawer"
+        );
+        assert_eq!(
+            safe_local_forge_branch_name(ForgeKind::GitLab, 42, "main"),
+            "mr/42"
+        );
+        assert_eq!(
+            safe_local_forge_branch_name(ForgeKind::Bitbucket, 12, "master"),
+            "pr/12"
+        );
     }
 }
