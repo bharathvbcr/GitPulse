@@ -347,17 +347,28 @@ pub fn build_common_options(
 }
 
 /// Builds the hardened non-interactive OpenSSH argument vector used by Mavi
-/// remote sessions (`-T`, `BatchMode=yes`, `HARD_SSH_OPTIONS`, keepalives,
-/// `--`, destination, remote command).
-pub fn build_mavi_ssh_args(host: &str, remote: &str) -> Vec<String> {
-    let mut args: Vec<String> = Vec::with_capacity(24);
-    args.push("-T".into());
-    for option in HARD_SSH_OPTIONS {
-        args.push("-o".into());
-        args.push(option.into());
-    }
-    args.push("-o".into());
-    args.push("BatchMode=yes".into());
+/// remote invocations via [`build_common_options`], appending `BatchMode=yes`,
+/// `-T`, keepalives, `--`, destination, and remote command.
+///
+/// When `shared` is `true` and `control_dir` is `Some`, connection sharing is
+/// enabled with `ControlMaster=auto`, `ControlPath=<dir>/%C`, and
+/// `ControlPersist=DEFAULT_CONTROL_PERSIST_SECS` (10 seconds). Long-lived
+/// streaming sessions pass `shared = false` so they never share or pin a
+/// master socket.
+pub fn build_mavi_ssh_args_with_control_dir(
+    host: &str,
+    remote: &str,
+    shared: bool,
+    control_dir: Option<&Path>,
+) -> Vec<String> {
+    let mut args = build_common_options(
+        None,
+        None,
+        control_dir.filter(|_| shared),
+        DEFAULT_CONTROL_PERSIST_SECS,
+    )
+    .expect("build_common_options with no config or known_hosts is infallible");
+    args.extend(["-o".into(), "BatchMode=yes".into(), "-T".into()]);
     for option in KEEPALIVE_SSH_OPTIONS {
         args.push("-o".into());
         args.push(option.into());
@@ -366,6 +377,18 @@ pub fn build_mavi_ssh_args(host: &str, remote: &str) -> Vec<String> {
     args.push(host.to_owned());
     args.push(remote.to_owned());
     args
+}
+
+/// Builds the hardened non-interactive OpenSSH argument vector used by Mavi
+/// remote invocations, using the process-cached verified control directory
+/// when `shared` is `true`.
+pub fn build_mavi_ssh_args(host: &str, remote: &str, shared: bool) -> Vec<String> {
+    let control_dir = if shared {
+        crate::runner::ssh::shared_control_dir()
+    } else {
+        None
+    };
+    build_mavi_ssh_args_with_control_dir(host, remote, shared, control_dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -902,5 +925,57 @@ mod tests {
             assert!(!is_recorded_path(bad), "{bad:?}");
             assert!(!crate::runner::ssh::is_recorded_path(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn build_mavi_ssh_args_emits_control_options_only_for_shared_batch_calls() {
+        let has_opt =
+            |argv: &[String], opt: &str| argv.windows(2).any(|w| w[0] == "-o" && w[1] == opt);
+        let dir = Path::new("/tmp/wl-501");
+
+        let shared = build_mavi_ssh_args_with_control_dir("devbox", "true", true, Some(dir));
+        for required in HARD_SSH_OPTIONS {
+            assert!(has_opt(&shared, required), "{required} missing: {shared:?}");
+        }
+        for keepalive in KEEPALIVE_SSH_OPTIONS {
+            assert!(
+                has_opt(&shared, keepalive),
+                "{keepalive} missing: {shared:?}"
+            );
+        }
+        assert!(has_opt(&shared, "BatchMode=yes") && shared.contains(&"-T".to_string()));
+        assert!(has_opt(&shared, "ControlMaster=auto"), "{shared:?}");
+        assert!(has_opt(&shared, "ControlPath=/tmp/wl-501/%C"), "{shared:?}");
+        assert!(
+            has_opt(
+                &shared,
+                &format!("ControlPersist={DEFAULT_CONTROL_PERSIST_SECS}")
+            ),
+            "{shared:?}"
+        );
+        let dashes = shared.iter().position(|a| a == "--").unwrap();
+        assert_eq!(shared[dashes + 1], "devbox");
+        assert_eq!(shared[dashes + 2], "true");
+
+        // Streaming sessions (shared = false) never emit Control* options even
+        // when a verified control_dir is available.
+        let streaming = build_mavi_ssh_args_with_control_dir("devbox", "true", false, Some(dir));
+        assert!(
+            !streaming.iter().any(|a| a.starts_with("Control")),
+            "{streaming:?}"
+        );
+        for required in HARD_SSH_OPTIONS {
+            assert!(
+                has_opt(&streaming, required),
+                "{required} missing: {streaming:?}"
+            );
+        }
+
+        // Batch calls without a verified control_dir degrade cleanly without Control*.
+        let unverified = build_mavi_ssh_args_with_control_dir("devbox", "true", true, None);
+        assert!(
+            !unverified.iter().any(|a| a.starts_with("Control")),
+            "{unverified:?}"
+        );
     }
 }

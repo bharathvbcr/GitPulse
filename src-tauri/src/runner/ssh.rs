@@ -105,9 +105,9 @@ impl SshEnv {
     /// the private socket directory can be verified. The second value says why
     /// sharing is off when it is.
     pub fn system() -> (Self, Option<String>) {
-        let (control_dir, note) = match system_control_dir() {
-            Ok(dir) => (Some(dir), None),
-            Err(why) => (None, Some(why)),
+        let (control_dir, note) = match shared_control_dir_result() {
+            Ok(dir) => (Some(dir.clone()), None),
+            Err(why) => (None, Some(why.clone())),
         };
         (
             Self {
@@ -126,27 +126,89 @@ impl SshEnv {
     }
 }
 
+static SYSTEM_CONTROL_DIR: std::sync::OnceLock<Result<PathBuf, String>> =
+    std::sync::OnceLock::new();
+
+/// Returns the process-cached verified SSH connection-sharing directory (or
+/// the reason sharing is off), resolved once via [`system_control_dir`]. Both
+/// [`SshEnv::system`] (used by `RunnerService::global`) and Mavi batch SSH
+/// callers read from this cache so they share the same socket directory.
+pub fn shared_control_dir_result() -> &'static Result<PathBuf, String> {
+    SYSTEM_CONTROL_DIR.get_or_init(system_control_dir)
+}
+
+/// Returns the process-cached verified SSH connection-sharing directory, or
+/// `None` when multiplexing is unavailable or refused.
+pub fn shared_control_dir() -> Option<&'static Path> {
+    shared_control_dir_result().as_deref().ok()
+}
+
 /// Where the sharing sockets live: a short per-user directory, never macOS's
 /// `$TMPDIR` (`/var/folders/xx/<28 characters>/T/`), whose own length leaves no
 /// room for a socket name under the 104-byte limit. The home directory is short
 /// and private to the user; elsewhere `$XDG_RUNTIME_DIR` (`/run/user/<uid>`) is
 /// shorter still and is used first.
-fn control_base(home: Option<PathBuf>, runtime: Option<PathBuf>) -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
+#[cfg(any(unix, test))]
+fn control_base_for(
+    home: Option<PathBuf>,
+    runtime: Option<PathBuf>,
+    prefer_home_first: bool,
+) -> Option<PathBuf> {
+    if prefer_home_first {
         home
     } else {
         runtime.or(home)
     }
 }
 
+#[cfg(test)]
+fn control_base(home: Option<PathBuf>, runtime: Option<PathBuf>) -> Option<PathBuf> {
+    control_base_for(home, runtime, cfg!(target_os = "macos"))
+}
+
+/// Resolves and verifies the connection-sharing socket directory: tries the
+/// platform primary base (`$HOME` on macOS, `$XDG_RUNTIME_DIR` then `$HOME` on
+/// other Unix) with [`CONTROL_DIR_NAME`] first, and falls back to a short
+/// per-user directory `<fallback_root>/wl-<euid>` when `socket_path_error`
+/// rejects the primary path (e.g. a macOS `$HOME` longer than 31 bytes).
+#[cfg(unix)]
+fn resolve_control_dir_with(
+    home: Option<PathBuf>,
+    runtime: Option<PathBuf>,
+    prefer_home_first: bool,
+    fallback_root: &Path,
+    expected_uid: u32,
+) -> Result<PathBuf, String> {
+    let base = control_base_for(home, runtime, prefer_home_first)
+        .filter(|base| base.is_absolute())
+        .ok_or_else(|| {
+            "there is no per-user directory to keep the shared connection in".to_string()
+        })?;
+    let primary = base.join(CONTROL_DIR_NAME);
+    if socket_path_error(&primary).is_none() {
+        return ensure_verified_control_dir_for_uid(&primary, expected_uid);
+    }
+    let fallback = fallback_root.join(format!("wl-{expected_uid}"));
+    ensure_verified_control_dir_for_uid(&fallback, expected_uid)
+}
+
 fn system_control_dir() -> Result<PathBuf, String> {
-    let base = control_base(
-        std::env::var_os("HOME").map(PathBuf::from),
-        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-    )
-    .filter(|base| base.is_absolute())
-    .ok_or_else(|| "there is no per-user directory to keep the shared connection in".to_string())?;
-    control_dir_in(&base)
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        resolve_control_dir_with(
+            std::env::var_os("HOME").map(PathBuf::from),
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            cfg!(target_os = "macos"),
+            Path::new("/tmp"),
+            me,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        Err("connection sharing is not available on this platform".to_string())
+    }
 }
 
 /// Why a socket named `<dir>/<40-character hash>` cannot be bound, when it
@@ -161,6 +223,36 @@ fn socket_path_error(dir: &Path) -> Option<String> {
     })
 }
 
+/// Creates `dir` with mode `0o700` if absent and verifies it is a real
+/// directory (not a symlink), owned by `expected_uid`, with zero group or
+/// other permissions (`mode & 0o077 == 0`), and short enough for a unix
+/// socket path.
+#[cfg(unix)]
+fn ensure_verified_control_dir_for_uid(dir: &Path, expected_uid: u32) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    if let Some(too_long) = socket_path_error(dir) {
+        return Err(too_long);
+    }
+    let made = std::fs::DirBuilder::new().mode(0o700).create(dir);
+    if let Err(error) = made {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err("the socket directory could not be created".to_string());
+        }
+    }
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|_| "the socket directory could not be inspected".to_string())?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err("the socket directory is not a plain directory".to_string());
+    }
+    if meta.uid() != expected_uid {
+        return Err("the socket directory is owned by someone else".to_string());
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err("the socket directory is accessible to other users".to_string());
+    }
+    Ok(dir.to_path_buf())
+}
+
 /// The sharing-socket directory under `base`: made 0700 if absent, and refused
 /// unless it is a real directory (not a link) owned by this user with no group
 /// or other access, and short enough for a unix socket path. The `Err` is the
@@ -172,27 +264,9 @@ pub fn control_dir_in(base: &Path) -> Result<PathBuf, String> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-        let made = std::fs::DirBuilder::new().mode(0o700).create(&dir);
-        if let Err(error) = made {
-            if error.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err("the socket directory could not be created".to_string());
-            }
-        }
-        let meta = std::fs::symlink_metadata(&dir)
-            .map_err(|_| "the socket directory could not be inspected".to_string())?;
         // SAFETY: `geteuid` has no preconditions and cannot fail.
         let me = unsafe { libc::geteuid() };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
-            return Err("the socket directory is not a plain directory".to_string());
-        }
-        if meta.uid() != me {
-            return Err("the socket directory is owned by someone else".to_string());
-        }
-        if meta.mode() & 0o077 != 0 {
-            return Err("the socket directory is accessible to other users".to_string());
-        }
-        Ok(dir)
+        ensure_verified_control_dir_for_uid(&dir, me)
     }
     #[cfg(not(unix))]
     {
@@ -818,6 +892,100 @@ mod tests {
         std::os::unix::fs::symlink(base.path(), &dir).unwrap();
         let refusal = control_dir_in(base.path()).unwrap_err();
         assert!(refusal.contains("not a plain directory"), "{refusal}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_macos_home_falls_back_to_verified_per_user_tmp_directory() {
+        use std::os::unix::fs::MetadataExt;
+        // A macOS $HOME longer than 31 bytes (35 bytes here) exceeds
+        // MAX_SOCKET_PATH (103) once `/.gitpulse-ssh` and the `%C` socket
+        // suffix are appended.
+        let long_home = PathBuf::from("/Users/firstname.lastname.corp.user");
+        assert!(long_home.as_os_str().len() > 31);
+        assert!(socket_path_error(&long_home.join(CONTROL_DIR_NAME)).is_some());
+
+        let fallback_root = tempfile::Builder::new()
+            .prefix("gp")
+            .tempdir_in("/tmp")
+            .unwrap();
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        let resolved = resolve_control_dir_with(
+            Some(long_home),
+            Some(PathBuf::from("/run/user/1000")),
+            true,
+            fallback_root.path(),
+            me,
+        )
+        .expect("long macOS $HOME should fall back to /tmp/wl-<euid>");
+
+        assert_eq!(resolved, fallback_root.path().join(format!("wl-{me}")));
+        assert_eq!(socket_path_error(&resolved), None, "{resolved:?}");
+        let meta = std::fs::symlink_metadata(&resolved).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.uid(), me);
+        assert_eq!(meta.mode() & 0o077, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsafe_tmp_fallback_directory_is_refused_and_disables_sharing_safely() {
+        use std::os::unix::fs::PermissionsExt;
+        let long_home = PathBuf::from("/Users/firstname.lastname.corp.user");
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+
+        // 1. Symlinked fallback directory is refused.
+        let root_symlink = tempfile::Builder::new()
+            .prefix("gp")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let target = root_symlink.path().join("real");
+        std::fs::create_dir(&target).unwrap();
+        let fallback_link = root_symlink.path().join(format!("wl-{me}"));
+        std::os::unix::fs::symlink(&target, &fallback_link).unwrap();
+        let err =
+            resolve_control_dir_with(Some(long_home.clone()), None, true, root_symlink.path(), me)
+                .unwrap_err();
+        assert!(err.contains("not a plain directory"), "{err}");
+
+        // 2. Group- or world-accessible fallback directory is refused.
+        for bad_mode in [0o750, 0o755, 0o777] {
+            let root_perms = tempfile::Builder::new()
+                .prefix("gp")
+                .tempdir_in("/tmp")
+                .unwrap();
+            let dir = root_perms.path().join(format!("wl-{me}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = resolve_control_dir_with(
+                Some(long_home.clone()),
+                None,
+                true,
+                root_perms.path(),
+                me,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("accessible to other users"),
+                "mode {bad_mode:o}: {err}"
+            );
+        }
+
+        // 3. Foreign-owned fallback directory is refused.
+        let root_owner = tempfile::Builder::new()
+            .prefix("gp")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let other_uid = me.wrapping_add(1);
+        let dir = root_owner.path().join(format!("wl-{other_uid}"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err =
+            resolve_control_dir_with(Some(long_home), None, true, root_owner.path(), other_uid)
+                .unwrap_err();
+        assert!(err.contains("owned by someone else"), "{err}");
     }
 
     #[test]

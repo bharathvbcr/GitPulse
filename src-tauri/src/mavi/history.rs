@@ -25,8 +25,7 @@
 
 use super::wire;
 use crate::workbench::conversation::{
-    claude_config_dirs, claude_project_dir_name, locate_claude_transcript_in,
-    ClaudeTranscriptLocation,
+    claude_config_dirs, locate_claude_transcript_in, ClaudeTranscriptLocation,
 };
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
@@ -144,65 +143,44 @@ fn tail_text(bytes: &[u8], cut: bool) -> String {
     }
 }
 
-/// Where a conversation's transcript is on an SSH host.
+/// Result of the single-call remote transcript search-and-tail script
+/// ([`super::ssh::remote_transcript_load_script`]).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RemoteTranscript {
-    /// Saved for this directory, at this path on the host.
-    Found(String),
+    /// Saved for this directory: transcript tail text and whether it was cut
+    /// at the byte limit.
+    Found { text: String, cut: bool },
     /// Saved for another directory on the host.
     Elsewhere,
+    /// No transcript with this conversation id was found on the host.
     Absent,
 }
 
-/// Picks `conversation`'s transcript from what
-/// [`super::ssh::remote_transcript_find_script`] printed: the directory's
-/// physical and logical paths, then candidate transcript paths. The project
-/// directory is matched with the same encoding a local resume uses
-/// ([`claude_project_dir_name`]), for either spelling of the directory, as
-/// [`locate_claude_transcript_in`] does for the canonical and given ones.
-pub(crate) fn pick_remote_transcript(
-    listing: &str,
-    conversation: &str,
+/// Parses what [`super::ssh::remote_transcript_load_script`] printed: a status
+/// line (`FOUND`, `ELSEWHERE`, or `ABSENT`), followed for `FOUND` by the
+/// file's byte size on one line and its last `max` bytes.
+pub(crate) fn parse_remote_transcript_load(
+    bytes: &[u8],
+    max: u64,
 ) -> Result<RemoteTranscript, String> {
-    let mut lines = listing.lines();
-    let physical = lines
-        .next()
-        .filter(|l| l.starts_with('/'))
-        .ok_or_else(|| "The host did not say where the directory is.".to_string())?;
-    let logical = lines
-        .next()
-        .filter(|l| l.starts_with('/'))
-        .unwrap_or(physical);
-    let want = [
-        claude_project_dir_name(Path::new(physical)),
-        claude_project_dir_name(Path::new(logical)),
-    ];
-    let suffix = format!("/{conversation}.jsonl");
-    let mut elsewhere = false;
-    for line in lines {
-        let Some(project_path) = line.strip_suffix(&suffix) else {
-            continue;
-        };
-        let Some((projects, project)) = project_path.rsplit_once('/') else {
-            continue;
-        };
-        if !line.starts_with('/') || !projects.ends_with("/projects") || project.is_empty() {
-            continue;
+    let newline = bytes
+        .iter()
+        .position(|b| *b == b'\n')
+        .ok_or_else(|| "The host's answer was incomplete.".to_string())?;
+    let status = String::from_utf8_lossy(&bytes[..newline]);
+    match status.trim() {
+        "FOUND" => {
+            let (text, cut) = parse_remote_tail(&bytes[newline + 1..], max)?;
+            Ok(RemoteTranscript::Found { text, cut })
         }
-        if want.iter().any(|w| w == project) {
-            return Ok(RemoteTranscript::Found(line.to_owned()));
-        }
-        elsewhere = true;
+        "ELSEWHERE" => Ok(RemoteTranscript::Elsewhere),
+        "ABSENT" => Ok(RemoteTranscript::Absent),
+        _ => Err("The host's answer was incomplete.".to_string()),
     }
-    Ok(if elsewhere {
-        RemoteTranscript::Elsewhere
-    } else {
-        RemoteTranscript::Absent
-    })
 }
 
-/// Parses what [`super::ssh::remote_tail_script`] printed (the file's size on
-/// one line, then its tail) as transcript text and whether it was cut.
+/// Parses a remote transcript tail payload (the file's size on one line, then
+/// its tail) as transcript text and whether it was cut.
 pub(crate) fn parse_remote_tail(bytes: &[u8], max: u64) -> Result<(String, bool), String> {
     let newline = bytes
         .iter()
@@ -225,45 +203,38 @@ pub(crate) enum RemoteLoad {
     Elsewhere,
 }
 
-/// How long each ssh read of a remote resume may take.
+/// How long the single ssh read of a remote resume may take.
 const REMOTE_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Reads and converts the transcript of `conversation` saved for `dir` on
-/// `host`: one ssh read to find it, one to read its tail (at most
-/// [`MAX_READ_BYTES`], as a local read). An error is a reason to show; the
-/// resume itself goes on.
+/// `host` in a single ssh call that locates the matching project transcript
+/// and tails at most [`MAX_READ_BYTES`] (as a local read). An error is a
+/// reason to show; the resume itself goes on.
 pub(crate) fn load_remote(host: &str, dir: &str, conversation: &str) -> Result<RemoteLoad, String> {
     use super::ssh;
     if !ssh::is_uuid(conversation) {
         return Err("A conversation id is a UUID.".into());
     }
-    let (ok, bytes, _) = ssh::run_remote(
-        host,
-        &ssh::in_sh(&ssh::remote_transcript_find_script(dir, conversation)),
-        REMOTE_READ_DEADLINE,
-        64 * 1024,
-    )?;
-    if !ok {
-        return Err("Couldn't look for the transcript on the host.".into());
-    }
-    let path = match pick_remote_transcript(&String::from_utf8_lossy(&bytes), conversation)? {
-        RemoteTranscript::Found(path) => path,
-        RemoteTranscript::Elsewhere => return Ok(RemoteLoad::Elsewhere),
-        RemoteTranscript::Absent => {
-            return Err("Claude Code saved no conversation with this id on the host.".into())
-        }
-    };
     let (ok, bytes, over) = ssh::run_remote(
         host,
-        &ssh::in_sh(&ssh::remote_tail_script(&path, MAX_READ_BYTES)),
+        &ssh::in_sh(&ssh::remote_transcript_load_script(
+            dir,
+            conversation,
+            MAX_READ_BYTES,
+        )),
         REMOTE_READ_DEADLINE,
-        MAX_READ_BYTES as usize + 64,
+        MAX_READ_BYTES as usize + 128,
     )?;
     if !ok || over {
         return Err("Couldn't read the transcript from the host.".into());
     }
-    let (text, cut) = parse_remote_tail(&bytes, MAX_READ_BYTES)?;
-    Ok(RemoteLoad::Loaded(convert(&text, cut)))
+    match parse_remote_transcript_load(&bytes, MAX_READ_BYTES)? {
+        RemoteTranscript::Found { text, cut } => Ok(RemoteLoad::Loaded(convert(&text, cut))),
+        RemoteTranscript::Elsewhere => Ok(RemoteLoad::Elsewhere),
+        RemoteTranscript::Absent => {
+            Err("Claude Code saved no conversation with this id on the host.".into())
+        }
+    }
 }
 
 struct ExtractedPrompt {
@@ -682,43 +653,121 @@ mod tests {
         );
     }
     #[test]
-    fn a_remote_listing_picks_the_directory_s_own_project() {
-        let id = "0d235a3d-03cf-44a9-ad04-effb59321456";
-        let listing = format!(
-            "/home/me/work/app\n/home/me/app-link\n/home/me/.claude/projects/-home-me-other/{id}.jsonl\n/home/me/.claude-b/projects/-home-me-work-app/{id}.jsonl\n"
+    fn single_call_remote_transcript_parser_handles_loaded_elsewhere_absent_and_truncation() {
+        assert_eq!(
+            parse_remote_transcript_load(b"FOUND\n5\nabcde", MAX_READ_BYTES).unwrap(),
+            RemoteTranscript::Found {
+                text: "abcde".into(),
+                cut: false,
+            }
+        );
+        // Size exceeding MAX_READ_BYTES marks `cut = true` and drops the partial first line.
+        let oversized = format!("FOUND\n{}\npartial\nkept\n", MAX_READ_BYTES + 1);
+        assert_eq!(
+            parse_remote_transcript_load(oversized.as_bytes(), MAX_READ_BYTES).unwrap(),
+            RemoteTranscript::Found {
+                text: "kept\n".into(),
+                cut: true,
+            }
         );
         assert_eq!(
-            pick_remote_transcript(&listing, id).unwrap(),
-            RemoteTranscript::Found(format!(
-                "/home/me/.claude-b/projects/-home-me-work-app/{id}.jsonl"
-            ))
-        );
-        // The logical spelling counts too, as a local resume's given path does.
-        let listing = format!("/real/app\n/home/me/app\n/c/projects/-home-me-app/{id}.jsonl\n");
-        assert!(matches!(
-            pick_remote_transcript(&listing, id).unwrap(),
-            RemoteTranscript::Found(_)
-        ));
-        let listing = format!("/home/me/app\n/home/me/app\n/c/projects/-elsewhere/{id}.jsonl\n");
-        assert_eq!(
-            pick_remote_transcript(&listing, id).unwrap(),
+            parse_remote_transcript_load(b"ELSEWHERE\n", MAX_READ_BYTES).unwrap(),
             RemoteTranscript::Elsewhere
         );
         assert_eq!(
-            pick_remote_transcript("/home/me/app\n/home/me/app\n", id).unwrap(),
+            parse_remote_transcript_load(b"ABSENT\n", MAX_READ_BYTES).unwrap(),
             RemoteTranscript::Absent
         );
-        // Lines that are not a transcript in a projects directory are ignored.
-        let listing = format!(
-            "/home/me/app\n/home/me/app\nrelative/projects/-home-me-app/{id}.jsonl\n/c/notprojects/-home-me-app/{id}.jsonl\n/c/projects/-home-me-app/other.jsonl\n"
-        );
-        assert_eq!(
-            pick_remote_transcript(&listing, id).unwrap(),
-            RemoteTranscript::Absent
-        );
-        // No directory line: the host did not answer as the script does.
-        assert!(pick_remote_transcript("", id).is_err());
-        assert!(pick_remote_transcript("not a path\n", id).is_err());
+        // Malformed or empty answers are rejected.
+        assert!(parse_remote_transcript_load(b"", MAX_READ_BYTES).is_err());
+        assert!(parse_remote_transcript_load(b"UNKNOWN\n", MAX_READ_BYTES).is_err());
+        assert!(parse_remote_transcript_load(b"FOUND\n", MAX_READ_BYTES).is_err());
+        assert!(parse_remote_transcript_load(b"FOUND\nnot-a-size\nx", MAX_READ_BYTES).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_call_remote_transcript_script_round_trips_loaded_elsewhere_absent_and_truncation() {
+        use crate::procguard::LockedSpawn as _;
+        use crate::workbench::conversation::claude_project_dir_name;
+
+        let home = tempfile::tempdir().unwrap();
+        let real_dir = home.path().join("real-app");
+        let link_dir = home.path().join("link-app");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let id = "0d235a3d-03cf-44a9-ad04-effb59321456";
+        let line1 =
+            json!({"type":"user","isSidechain":false,"message":{"role":"user","content":"First prompt"}})
+                .to_string();
+        let line2 =
+            json!({"type":"user","isSidechain":false,"message":{"role":"user","content":"Second prompt"}})
+                .to_string();
+        let body = format!("{line1}\n{line2}\n");
+
+        // Match via logical symlink spelling, just as a local resume does.
+        let logical_project = home
+            .path()
+            .join(".claude/projects")
+            .join(claude_project_dir_name(&link_dir));
+        let other_project = home.path().join(".claude/projects/-other-project");
+        std::fs::create_dir_all(&logical_project).unwrap();
+        std::fs::create_dir_all(&other_project).unwrap();
+        std::fs::write(logical_project.join(format!("{id}.jsonl")), &body).unwrap();
+        std::fs::write(other_project.join(format!("{id}.jsonl")), "{}\n").unwrap();
+
+        let run = |dir: &Path, max: u64| {
+            let script =
+                super::super::ssh::remote_transcript_load_script(dir.to_str().unwrap(), id, max);
+            let out = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .env("HOME", home.path())
+                .env_remove("CLAUDE_CONFIG_DIR")
+                .env_remove("XDG_CONFIG_HOME")
+                .output_locked()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            parse_remote_transcript_load(&out.stdout, max).unwrap()
+        };
+
+        // Loaded (uncut)
+        match run(&link_dir, MAX_READ_BYTES) {
+            RemoteTranscript::Found { text, cut } => {
+                assert!(!cut);
+                let history = convert(&text, cut);
+                assert_eq!(history.turns, 2);
+                let lines = parsed(&history);
+                assert_eq!(lines[0]["truncated"], false);
+            }
+            other => panic!("expected Found, got {other:?}"),
+        }
+
+        // Loaded (truncated at cap: drops partial first line, preserves second turn)
+        let small_cap = (line2.len() + 5) as u64;
+        match run(&link_dir, small_cap) {
+            RemoteTranscript::Found { text, cut } => {
+                assert!(cut);
+                let history = convert(&text, cut);
+                assert_eq!(history.turns, 1);
+                let lines = parsed(&history);
+                assert_eq!(lines[0]["truncated"], true);
+                assert_eq!(lines[1]["text"], "Second prompt");
+            }
+            other => panic!("expected Found(cut), got {other:?}"),
+        }
+
+        // Elsewhere
+        std::fs::remove_dir_all(&logical_project).unwrap();
+        assert_eq!(run(&link_dir, MAX_READ_BYTES), RemoteTranscript::Elsewhere);
+
+        // Absent
+        std::fs::remove_dir_all(&other_project).unwrap();
+        assert_eq!(run(&link_dir, MAX_READ_BYTES), RemoteTranscript::Absent);
     }
 
     #[test]

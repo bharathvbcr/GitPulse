@@ -418,6 +418,7 @@ fn start(
             command.args(ssh::ssh_args(
                 host,
                 &ssh::remote_command(&dir, "claude", args),
+                false,
             ));
             (
                 MaviTarget::Ssh {
@@ -532,6 +533,7 @@ fn start(
                             command.args(ssh::ssh_args(
                                 &host,
                                 &ssh::remote_command(&dir, "claude", &args),
+                                false,
                             ));
                             Ok(command)
                         });

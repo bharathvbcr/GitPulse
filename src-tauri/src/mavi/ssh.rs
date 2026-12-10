@@ -29,37 +29,6 @@ const MAX_CONFIG_BYTES: u64 = 512 * 1024;
 const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 
-/// Options every Mavi ssh call carries.
-///
-/// A command-line `-o` wins over the person's `~/.ssh/config` for every
-/// single-valued option, so a host block cannot turn these back on. `SendEnv`
-/// is a list the command line cannot clear; [`confine_env`] handles it.
-pub(crate) const SSH_OPTIONS: [&str; 19] = [
-    "-T",
-    // A host whose config forwards ports would fail to bind them on a second
-    // connection; Mavi never needs a forward.
-    "-o",
-    "ClearAllForwardings=yes",
-    // The host never gets this Mac's agent keys, its display, or a command
-    // run here on its behalf (spec 004 D7).
-    "-o",
-    "ForwardAgent=no",
-    "-o",
-    "ForwardX11=no",
-    "-o",
-    "PermitLocalCommand=no",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "StrictHostKeyChecking=yes",
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=4",
-    "-o",
-    "ConnectTimeout=10",
-];
-
 /// Bounded exponential backoff delays before auto-reconnecting a Mavi SSH
 /// transport after a transient network or VPN flap (~17.5s total).
 pub(crate) const SSH_RECONNECT_DELAYS: [Duration; 4] = [
@@ -234,36 +203,34 @@ pub(crate) fn remote_fingerprint_script(dir: &str) -> String {
 /// The most transcripts a remote search lists.
 pub(crate) const MAX_REMOTE_TRANSCRIPTS: usize = 16;
 
-/// The POSIX script that prints where Claude Code keeps `conversation` on the
-/// host: the directory's physical path, its logical path, then every
-/// `<config>/projects/<project>/<conversation>.jsonl` across the config
-/// directories Claude Code reads there (`CLAUDE_CONFIG_DIR`, `~/.claude`,
-/// `$XDG_CONFIG_HOME/claude`, `~/.claude-*`), at most
-/// [`MAX_REMOTE_TRANSCRIPTS`]. The profile is read first, as it is before the
-/// agent starts, so a `CLAUDE_CONFIG_DIR` set there counts. Which project is the
-/// directory's is decided by the transcript-location owner
-/// (`workbench::conversation::claude_project_dir_name`), not in shell.
-pub(crate) fn remote_transcript_find_script(dir: &str, conversation: &str) -> String {
+/// The POSIX script that locates `conversation`'s transcript for `dir` across
+/// the config directories Claude Code reads (`CLAUDE_CONFIG_DIR`, `~/.claude`,
+/// `$XDG_CONFIG_HOME/claude`, `~/.claude-*`, inspecting at most
+/// [`MAX_REMOTE_TRANSCRIPTS`] candidates) and tails its last `max` bytes in a
+/// single SSH invocation.
+///
+/// The profile is read first, as it is before the agent starts, so a
+/// `CLAUDE_CONFIG_DIR` set there counts. The directory's physical and logical
+/// paths are encoded with the same `[A-Za-z0-9]`-or-`-` rule as
+/// `workbench::conversation::claude_project_dir_name`. Output starts with a
+/// status line:
+/// - `FOUND\n<byte_size>\n<last max bytes>` when saved for `dir`
+/// - `ELSEWHERE\n` when saved only for another directory
+/// - `ABSENT\n` when no transcript with this id exists
+pub(crate) fn remote_transcript_load_script(dir: &str, conversation: &str, max: u64) -> String {
     format!(
-        r#"cd {} 2>/dev/null || exit 97; {REMOTE_PATH_PREFIX}; pwd -P; pwd -L; n=0; for c in "${{CLAUDE_CONFIG_DIR:-}}" "$HOME/.claude" "${{XDG_CONFIG_HOME:-$HOME/.config}}/claude" "$HOME"/.claude-*; do [ -n "$c" ] && [ -d "$c/projects" ] || continue; for f in "$c"/projects/*/{}; do [ -f "$f" ] || continue; printf '%s\n' "$f"; n=$((n+1)); [ "$n" -ge {MAX_REMOTE_TRANSCRIPTS} ] && exit 0; done; done; exit 0"#,
+        r#"cd {} 2>/dev/null || exit 97; {REMOTE_PATH_PREFIX}; phys=$(pwd -P) || exit 97; logi=$(pwd -L) || exit 97; p_enc=$(printf '%s' "$phys" | LC_ALL=C tr -c 'A-Za-z0-9' '-'); l_enc=$(printf '%s' "$logi" | LC_ALL=C tr -c 'A-Za-z0-9' '-'); n=0; found=; elsewhere=0; for c in "${{CLAUDE_CONFIG_DIR:-}}" "$HOME/.claude" "${{XDG_CONFIG_HOME:-$HOME/.config}}/claude" "$HOME"/.claude-*; do [ -n "$c" ] && [ -d "$c/projects" ] || continue; for f in "$c"/projects/*/{}; do [ -f "$f" ] || continue; d=${{f%/*}}; proj=${{d##*/}}; case "$proj" in "$p_enc"|"$l_enc") found=$f; break ;; *) elsewhere=1 ;; esac; n=$((n+1)); [ "$n" -ge {MAX_REMOTE_TRANSCRIPTS} ] && break; done; if [ -n "$found" ] || [ "$n" -ge {MAX_REMOTE_TRANSCRIPTS} ]; then break; fi; done; if [ -n "$found" ]; then sz=$(wc -c <"$found") || exit 96; printf 'FOUND\n%s\n' "$sz"; tail -c {max} -- "$found" || exit 96; elif [ "$elsewhere" = 1 ]; then printf 'ELSEWHERE\n'; else printf 'ABSENT\n'; fi"#,
         quoted_dir(dir),
         quote(&format!("{conversation}.jsonl"))
     )
 }
 
-/// The POSIX script that prints the size of the file at `path` on one line,
-/// then its last `max` bytes. Exit 96 when it is not a regular file.
-pub(crate) fn remote_tail_script(path: &str, max: u64) -> String {
-    format!(
-        r#"f={}; [ -f "$f" ] || exit 96; wc -c <"$f"; tail -c {max} -- "$f""#,
-        quote(path)
-    )
-}
-
-/// Runs `remote` on `host` with [`SSH_OPTIONS`] and the environment confined
-/// ([`confine_env`]), through the process seam's deadline and output cap: the
-/// one spawn path every Mavi read over ssh shares. Returns whether it exited
-/// cleanly, its stdout and whether that was cut at `max`.
+/// Runs `remote` on `host` with the hardened batch SSH options from
+/// [`crate::runner::transport::build_mavi_ssh_args`] (with connection sharing
+/// enabled) and the environment confined ([`confine_env`]), through the
+/// process seam's deadline and output cap: the one spawn path every Mavi read
+/// over ssh shares. Returns whether it exited cleanly, its stdout and whether
+/// that was cut at `max`.
 pub(crate) fn run_remote(
     host: &str,
     remote: &str,
@@ -275,7 +242,7 @@ pub(crate) fn run_remote(
     }
     let program = crate::engine::process::find_external_tool("ssh")
         .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
-    let args = ssh_args(host, remote);
+    let args = ssh_args(host, remote, true);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     super::worktree::run_capped_with(&program, &refs, None, deadline, max, confine_env)
 }
@@ -346,13 +313,12 @@ pub(crate) fn parse_remote_fingerprint_answer(
     }))
 }
 
-/// The full ssh argument list for running `remote` on `host`.
-pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
-    let mut args: Vec<String> = SSH_OPTIONS.iter().map(|s| (*s).to_owned()).collect();
-    args.push("--".into());
-    args.push(host.to_owned());
-    args.push(remote.to_owned());
-    args
+/// The full ssh argument list for running `remote` on `host`, delegated to
+/// the single SSH transport owner ([`crate::runner::transport::build_mavi_ssh_args`]).
+/// Batch callers pass `shared = true`; long-lived streaming sessions pass
+/// `shared = false`.
+pub(crate) fn ssh_args(host: &str, remote: &str, shared: bool) -> Vec<String> {
+    crate::runner::transport::build_mavi_ssh_args(host, remote, shared)
 }
 
 /// The concrete `Host` aliases in an ssh config text. Patterns (`*`, `?`,
@@ -558,7 +524,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     };
     // Through the process seam: its deadline stops ssh (and anything it
     // started), and both streams are capped.
-    let args = ssh_args(host, &probe_script(dir));
+    let args = ssh_args(host, &probe_script(dir), true);
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
@@ -801,11 +767,45 @@ mod tests {
 
     #[test]
     fn the_destination_follows_a_double_dash() {
-        let args = ssh_args("devbox", "true");
-        let at = args.iter().position(|a| a == "--").unwrap();
-        assert_eq!(args[at + 1], "devbox");
-        assert!(args.contains(&"BatchMode=yes".to_string()));
-        assert!(args.contains(&"StrictHostKeyChecking=yes".to_string()));
+        for shared in [true, false] {
+            let args = ssh_args("devbox", "true", shared);
+            let at = args.iter().position(|a| a == "--").unwrap();
+            assert_eq!(args[at + 1], "devbox");
+            assert!(args.contains(&"BatchMode=yes".to_string()));
+            assert!(args.contains(&"StrictHostKeyChecking=yes".to_string()));
+        }
+    }
+
+    #[test]
+    fn batch_ssh_args_share_control_master_and_streaming_args_omit_it() {
+        let has_opt =
+            |argv: &[String], opt: &str| argv.windows(2).any(|w| w[0] == "-o" && w[1] == opt);
+        let streaming = ssh_args("devbox", "true", false);
+        assert!(
+            !streaming.iter().any(|a| a.starts_with("Control")),
+            "streaming Mavi calls must never pass Control* options: {streaming:?}"
+        );
+
+        let batch = ssh_args("devbox", "true", true);
+        if let Some(dir) = crate::runner::ssh::shared_control_dir() {
+            assert!(has_opt(&batch, "ControlMaster=auto"), "{batch:?}");
+            assert!(
+                has_opt(&batch, &format!("ControlPath={}/%C", dir.display())),
+                "{batch:?}"
+            );
+            assert!(
+                has_opt(
+                    &batch,
+                    &format!(
+                        "ControlPersist={}",
+                        crate::runner::transport::DEFAULT_CONTROL_PERSIST_SECS
+                    )
+                ),
+                "{batch:?}"
+            );
+        } else {
+            assert!(!batch.iter().any(|a| a.starts_with("Control")), "{batch:?}");
+        }
     }
 
     #[test]
@@ -874,16 +874,18 @@ mod tests {
 
     #[test]
     fn every_call_refuses_agent_x11_and_local_command_forwarding() {
-        let args = ssh_args("devbox", "true");
-        for option in [
-            "ForwardAgent=no",
-            "ForwardX11=no",
-            "PermitLocalCommand=no",
-            "ClearAllForwardings=yes",
-        ] {
-            let at = args.iter().position(|a| a == option).expect(option);
-            assert_eq!(args[at - 1], "-o", "{option}");
-            assert!(at < args.iter().position(|a| a == "--").unwrap());
+        for shared in [true, false] {
+            let args = ssh_args("devbox", "true", shared);
+            for option in [
+                "ForwardAgent=no",
+                "ForwardX11=no",
+                "PermitLocalCommand=no",
+                "ClearAllForwardings=yes",
+            ] {
+                let at = args.iter().position(|a| a == option).expect(option);
+                assert_eq!(args[at - 1], "-o", "{option}");
+                assert!(at < args.iter().position(|a| a == "--").unwrap());
+            }
         }
     }
 
@@ -1263,13 +1265,14 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
         assert!(parse_remote_fingerprint_answer(true, b"", false).is_err());
     }
 
-    /// The transcript search finds the conversation in the directory's own
-    /// project, across the config directories Claude Code reads, and reports
-    /// one saved for another directory as elsewhere.
+    /// The single-call transcript script finds and tails the conversation in
+    /// the directory's own project, across the config directories Claude Code
+    /// reads, reports one saved for another directory as elsewhere, and caps
+    /// the tail at `max` bytes starting at a line boundary.
     #[cfg(unix)]
     #[test]
     fn the_remote_transcript_search_finds_the_directory_s_own_project() {
-        use super::super::history::{pick_remote_transcript, RemoteTranscript};
+        use super::super::history::{parse_remote_transcript_load, RemoteTranscript};
         let home = tempfile::tempdir().unwrap();
         let dir = home.path().join("work dir");
         std::fs::create_dir(&dir).unwrap();
@@ -1281,60 +1284,58 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
         let other = home.path().join(".claude/projects/-somewhere-else");
         for project in [&own, &other] {
             std::fs::create_dir_all(project).unwrap();
-            std::fs::write(project.join(format!("{id}.jsonl")), "{}\n").unwrap();
+            std::fs::write(
+                project.join(format!("{id}.jsonl")),
+                "first line is long\nsecond\nthird\n",
+            )
+            .unwrap();
         }
-        let script = remote_transcript_find_script(dir.to_str().unwrap(), id);
+        let script = remote_transcript_load_script(dir.to_str().unwrap(), id, 1024);
         let out = run_script(&script, Some(home.path()));
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let listing = String::from_utf8_lossy(&out.stdout);
-        match pick_remote_transcript(&listing, id).unwrap() {
-            RemoteTranscript::Found(path) => assert_eq!(
-                std::fs::canonicalize(path).unwrap(),
-                std::fs::canonicalize(own.join(format!("{id}.jsonl"))).unwrap()
-            ),
-            other => panic!("{other:?} from {listing}"),
-        }
+        assert_eq!(
+            parse_remote_transcript_load(&out.stdout, 1024).unwrap(),
+            RemoteTranscript::Found {
+                text: "first line is long\nsecond\nthird\n".to_string(),
+                cut: false,
+            }
+        );
+
+        // Bounded tail drops the partial first line and flags `cut = true`.
+        let cut_script = remote_transcript_load_script(dir.to_str().unwrap(), id, 10);
+        let out = run_script(&cut_script, Some(home.path()));
+        assert!(out.status.success());
+        assert_eq!(
+            parse_remote_transcript_load(&out.stdout, 10).unwrap(),
+            RemoteTranscript::Found {
+                text: "third\n".to_string(),
+                cut: true,
+            }
+        );
 
         std::fs::remove_dir_all(&own).unwrap();
         let out = run_script(&script, Some(home.path()));
-        let listing = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success());
         assert_eq!(
-            pick_remote_transcript(&listing, id).unwrap(),
+            parse_remote_transcript_load(&out.stdout, 1024).unwrap(),
             RemoteTranscript::Elsewhere
         );
 
         std::fs::remove_dir_all(&other).unwrap();
         let out = run_script(&script, Some(home.path()));
-        let listing = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success());
         assert_eq!(
-            pick_remote_transcript(&listing, id).unwrap(),
+            parse_remote_transcript_load(&out.stdout, 1024).unwrap(),
             RemoteTranscript::Absent
         );
-    }
 
-    #[cfg(unix)]
-    #[test]
-    fn the_remote_tail_is_bounded_and_starts_at_a_line() {
-        use super::super::history::parse_remote_tail;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("it's.jsonl");
-        std::fs::write(&path, "first line is long\nsecond\nthird\n").unwrap();
-        let out = run_script(&remote_tail_script(path.to_str().unwrap(), 10), None);
-        assert!(out.status.success());
-        let (text, cut) = parse_remote_tail(&out.stdout, 10).unwrap();
-        assert!(cut);
-        assert_eq!(text, "third\n");
-        let out = run_script(&remote_tail_script(path.to_str().unwrap(), 1024), None);
-        assert_eq!(
-            parse_remote_tail(&out.stdout, 1024).unwrap(),
-            ("first line is long\nsecond\nthird\n".to_string(), false)
-        );
-        let out = run_script(&remote_tail_script("/nonexistent/x.jsonl", 10), None);
-        assert_eq!(out.status.code(), Some(96));
+        let missing = remote_transcript_load_script("/nonexistent/mavi-dir", id, 1024);
+        let out = run_script(&missing, Some(home.path()));
+        assert_eq!(out.status.code(), Some(97));
     }
 
     /// Against a real sshd: set `WAYLODE_TEST_MAVI_SSH_HOST` to an ssh alias that
