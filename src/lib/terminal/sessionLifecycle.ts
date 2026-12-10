@@ -112,6 +112,8 @@ export function createSessionLifecycle(options: {
   title?: string;
   taskRunId?: string;
   continuesRunId?: string;
+  runner?: boolean;
+  runnerLabel?: string;
   parentSessionId?: string;
   childAlias?: string;
   /**
@@ -328,6 +330,8 @@ export function createSessionLifecycle(options: {
           ...(currentPlacement.attention ? { attention: currentPlacement.attention } : {}),
           ...(options.taskRunId ? { taskRunId: options.taskRunId } : {}),
           ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}),
+          ...(options.runner ? { runner: true } : {}),
+          ...(options.runnerLabel ? { runnerLabel: options.runnerLabel } : {}),
           ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
           ...(options.childAlias ? { childAlias: options.childAlias } : {}),
         };

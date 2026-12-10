@@ -7,6 +7,7 @@ import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repo
 import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { formatError } from "../ui/formatError";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
+import { isRunnerLauncher, isRunnerMode, type RunnerTabSpec } from "../runners/tab";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
 
 export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy">;
@@ -102,6 +103,8 @@ interface LaunchRequest {
   name?: string;
   /** What the launch is for; selects the model it starts on and nothing else. */
   purpose?: LaunchPurpose;
+  /** A tab that is a window onto a remote runner's session (`requestRunner`); `launcher` is its agent. */
+  runner?: RunnerTabSpec;
   /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
   permissionMode?: PermissionMode;
   complete(error?: string): void;
@@ -246,6 +249,24 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
         },
         signal,
       );
+    },
+    /**
+     * A runner tab in `repoPath`'s dock: the terminal view in runner mode, which
+     * starts the session (`kind: "start"`) or attaches to a running one
+     * (`kind: "reconnect"`) itself, with its own output channel.
+     */
+    async requestRunner(repoPath: string, spec: RunnerTabSpec, signal?: AbortSignal): Promise<void> {
+      if (spec.kind === "start" && (!isRunnerLauncher(spec.launcher) || !isRunnerMode(spec.mode))) {
+        throw new Error("A runner starts Claude or Codex in Inspect, Ask or Edit mode.");
+      }
+      if (spec.kind === "start" && spec.attemptId !== undefined && spec.prompt !== null) {
+        throw new Error("A task run on a runner is sent the task's own brief, not a prompt.");
+      }
+      if (spec.kind === "start" && spec.attemptId !== undefined && spec.signinAccount?.trim()) {
+        throw new Error("A task run on a runner uses the host's own sign-in setting, not a sign-in account.");
+      }
+      if (spec.kind === "start" && spec.prompt !== null) agentPromptArgs(spec.launcher, spec.prompt);
+      return enqueue({ repoPath, launcher: spec.launcher, runner: { ...spec } }, signal);
     },
     /**
      * A browser session on `url` in `repoPath`'s dock: a session already on

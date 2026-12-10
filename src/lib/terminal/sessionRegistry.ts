@@ -67,6 +67,10 @@ export interface TerminalSessionRecord {
    * `taskRunId`, closing it ends no attempt.
    */
   continuesRunId?: string;
+  /** True when this session runs on a remote SSH/cloud runner (`remote · ungated`). */
+  runner?: boolean;
+  /** Display label of the remote runner hosting this session, if any. */
+  runnerLabel?: string;
   /**
    * Stops the process without asking; the tab stays, showing that it ended.
    * `origin` is the route that asked (`killOrigin.ts`): a protected session

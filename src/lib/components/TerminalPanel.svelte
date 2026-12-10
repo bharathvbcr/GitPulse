@@ -24,6 +24,7 @@
     type RecipientCandidate,
   } from "../terminal/recipient";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
+  import { detachNotice, runnerLabelOfTab, ungatedNotice, UNGATED_WORD, type RunnerTabSpec } from "../runners/tab";
   import { requestPin } from "../files/pinRequests";
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
   import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
@@ -256,6 +257,7 @@
     isHandoffCapableLauncher,
     openAttachedChildTab,
     openCheckoutTab,
+    openRunnerTab,
     openTab,
     sanitizeWorktreeSlug,
     tabFor,
@@ -1718,7 +1720,26 @@
   );
   // Split peers: the backend learns which panes share a split, so the agents in them can find and
   // message each other (`split:mine`); the group chip shows how many agents a split links.
-  const splitPublish = $derived(splitPublishPayload(splitGroups, backendSessionIdByTabId));
+  // A runner tab is ungated and remote, so, as in the recipient lists, it never joins a split's
+  // peer list.
+  const runnerBackendIds = $derived(
+    new Set(
+      tabState.tabs
+        .filter((tab) => runnerLabelOfTab(tab))
+        .map((tab) => backendSessionIdByTabId[tab.id])
+        .filter((id): id is string => Boolean(id)),
+    ),
+  );
+  function withoutRunnerSessions(payload: ReturnType<typeof splitPublishPayload>): ReturnType<typeof splitPublishPayload> {
+    if (runnerBackendIds.size === 0) return payload;
+    return {
+      sessions: payload.sessions.filter((id) => !runnerBackendIds.has(id)),
+      groups: payload.groups
+        .map((group) => ({ ...group, members: group.members.filter((id) => !runnerBackendIds.has(id)) }))
+        .filter((group) => group.members.length >= 2),
+    };
+  }
+  const splitPublish = $derived(withoutRunnerSessions(splitPublishPayload(splitGroups, backendSessionIdByTabId)));
   const splitPublishKey = $derived(JSON.stringify(splitPublish));
   let splitPublisher = $state.raw<ReturnType<typeof createSplitPublisher> | null>(null);
   let splitReach = $state<Record<string, number>>({});
@@ -2894,6 +2915,17 @@
     return true;
   }
 
+  /** Opens a tab that is a window onto a remote runner session. */
+  function newRunnerTab(spec: RunnerTabSpec): string | null {
+    if (!repoPath) return null;
+    focusTabStrip = false;
+    const openedState = openRunnerTab(tabState, spec);
+    const created = openedState.tabs.find((tab) => !tabState.tabs.includes(tab));
+    if (!created) return null;
+    tabState = openedState;
+    return created.id;
+  }
+
   /** The Sessions list's close: the panel's question first, then stop the process. */
   async function closeListed(session: TerminalSessionRecord) {
     try {
@@ -2990,6 +3022,15 @@
     // A browser session runs no job to interrupt; its page closes with it.
     if (tab.launcher === "browser") return true;
     if (tab.launcher === "file") return (await filePanes[id]?.confirmClose()) ?? true;
+    const runnerLabel = runnerLabelOfTab(tab);
+    if (runnerLabel) {
+      return askConfirm({
+        title: `Detach from ${runnerLabel}?`,
+        message: detachNotice(runnerLabel),
+        confirmLabel: "Detach",
+        destructive: false,
+      });
+    }
     const status = tabStatuses[id];
     const agent = tab.launcher === "shell" ? null : {
       name: launcherLabel(tab.launcher),
@@ -3042,6 +3083,10 @@
         claimed.complete(err);
         return;
       }
+      if (claimed.runner) {
+        claimed.complete(newRunnerTab(claimed.runner) ? undefined : capacityTitleFor(claimed.launcher));
+        return;
+      }
       const createdId = newTab(
         claimed.launcher,
         claimed.prompt,
@@ -3073,7 +3118,8 @@
   let publishedRecipientsFor: string | null = null;
   $effect(() => {
     const here = repoPath;
-    const rows: RecipientCandidate[] = tabState.tabs.map((tab) => ({
+    // A remote runner tab is ungated: text is never routed to it.
+    const rows: RecipientCandidate[] = tabState.tabs.filter((tab) => !runnerLabelOfTab(tab)).map((tab) => ({
       id: tab.id,
       launcher: tab.launcher,
       checkout: tab.checkout ?? here ?? "",
@@ -4165,9 +4211,9 @@
     );
   }
 
-  /** Every tab as a send candidate: liveness asked of the session itself, which is the truth at the moment of sending. */
+  /** Every tab as a send candidate, except remote runner tabs (ungated, never receive routed text). */
   function recipientCandidates(): RecipientCandidate[] {
-    return tabState.tabs.map((tab) => ({
+    return tabState.tabs.filter((tab) => !runnerLabelOfTab(tab)).map((tab) => ({
       id: tab.id,
       launcher: tab.launcher,
       checkout: tab.checkout ?? repoPath ?? "",
@@ -5712,7 +5758,7 @@
             onkeydown={handleTabKey}
             title={`${launcherLabel(tab.launcher)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
           >
-            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
+            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if runnerLabelOfTab(tab)}<span class="gp-chip ml-1" data-kind="label" data-tone="warn" data-testid="terminal-tab-runner-badge" title={ungatedNotice(runnerLabelOfTab(tab) ?? "the runner")}>{UNGATED_WORD}</span>{/if}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if isolationReducedBadge(tabIsolation[tab.id])}{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}{#if reduced}<span class="text-warn" data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
           </button>
           {#if canOpenInSplit}
             <button
@@ -5736,7 +5782,7 @@
             data-size="sm"
             onclick={() => void requestClose(tab.id)}
             aria-label={`Close ${tabLabel(tab)}`}
-            title="Close this session ({shortcutTextLabel('⌃⇧W', $hostPlatform.os)}) — the process is terminated"
+            title={runnerLabelOfTab(tab) ? detachNotice(runnerLabelOfTab(tab) ?? "the runner") : `Close this session (${shortcutTextLabel("⌃⇧W", $hostPlatform.os)}) — the process is terminated`}
           >
             <X size={11} />
           </button>
@@ -6477,7 +6523,7 @@
         {@const closableOtherIds = orderedStripTabs.filter((candidate) => candidate.id !== ctxTab.id && !candidate.pinned).map((candidate) => candidate.id)}
         {@const closableRightIds = ctxStripIdx >= 0 ? orderedStripTabs.slice(ctxStripIdx + 1).filter((candidate) => !candidate.pinned).map((candidate) => candidate.id) : []}
         {@const endedTabIds = orderedStripTabs.filter((candidate) => tabStatuses[candidate.id] === "exited").map((candidate) => candidate.id)}
-        {@const ctxPeerId = ctxGroup ? (splitPeerIds[backendSessionIdByTabId[ctxTab.id] ?? ""]?.[0] ?? null) : null}
+        {@const ctxPeerId = ctxGroup && !runnerLabelOfTab(ctxTab) ? (splitPeerIds[backendSessionIdByTabId[ctxTab.id] ?? ""]?.[0] ?? null) : null}
         <div
           {@attach focusFirstContextMenuItem}
           use:portal={"body"}
@@ -8227,6 +8273,7 @@
               taskRunId={tab.taskRunId}
               resume={tab.resume}
               attachSessionId={tab.attachSessionId}
+              runner={tab.runner}
               bind:this={sessions[tab.id]}
               warming={warming.has(tab.id)}
               repoPath={repoPath}

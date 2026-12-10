@@ -96,6 +96,9 @@ fi
 
 if [ "$mode" = G ]; then
   printf 'user fake\nhostname %s.test\nport 22\nidentityfile ~/.ssh/id_ed25519\n' "$alias_"
+  if [ -f "$FAKE_RUNNERS/$alias_/user_known_hosts" ]; then
+    printf 'userknownhostsfile %s\n' "$(cat "$FAKE_RUNNERS/$alias_/user_known_hosts")"
+  fi
   # A machine with a `proxy` file is reached through that jump host.
   if [ -f "$FAKE_RUNNERS/$alias_/proxy" ]; then
     printf 'proxyjump %s\n' "$(cat "$FAKE_RUNNERS/$alias_/proxy")"

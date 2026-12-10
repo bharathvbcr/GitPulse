@@ -5195,3 +5195,117 @@ fn turning_the_switch_off_forgets_the_account() {
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
 }
+
+#[cfg(unix)]
+#[test]
+fn adding_an_already_known_host_auto_pins_and_enables_approvals() {
+    use super::approval::Tier;
+
+    let w = World::new();
+    let user_kh = w.root().join("user_known_hosts");
+    std::fs::write(&user_kh, format!("mini.test {HOST_KEY}\n")).unwrap();
+    std::fs::write(
+        w.root().join("runners/mini/user_known_hosts"),
+        user_kh.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    write_exec(
+        &w.root().join("ssh-keygen"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-F\" ] && [ \"$2\" = \"mini.test\" ] && [ \"$3\" = \"-f\" ]; then\n\
+               printf '# Host mini.test found: line 1\\n'\n\
+               printf '|1|hashed|entry {HOST_KEY}\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n"
+        ),
+    );
+
+    // Declining confirmation cleans up any temporary pinned known_hosts file.
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(
+        code_of(w.service.add("mini", Some("Mini"), None)),
+        Code::Declined
+    );
+    assert!(
+        pinned_files(&w).is_empty(),
+        "declining add must clean up temporary pinned known_hosts"
+    );
+
+    // Accepting auto-pins the extracted key into Waylode's pinned known_hosts.
+    w.yes.store(true, Ordering::SeqCst);
+    let added = w.service.add("mini", Some("Mini"), None).expect("added");
+    assert!(added.host_key_pinned);
+    let files = pinned_files(&w);
+    assert_eq!(files.len(), 1);
+    let pinned_text = std::fs::read_to_string(&files[0]).unwrap();
+    assert!(pinned_text.contains(&format!("mini.test {HOST_KEY}")));
+
+    // Approvals succeed immediately for the newly added known host.
+    let approval = w
+        .service
+        .approval_grant(&added.id, Tier::Host, None)
+        .expect("approval granted for auto-pinned host");
+    assert_eq!(approval.tier, Tier::Host);
+    assert_eq!(approval.status, "valid");
+}
+
+#[cfg(unix)]
+#[test]
+fn pin_host_key_repairs_legacy_runner_after_confirmation() {
+    use super::approval::Tier;
+
+    let w = World::new();
+    // Add without user known_hosts so known_hosts_file is None (simulating a legacy runner).
+    let added = w.service.add("mini", Some("Mini"), None).expect("added");
+    assert!(!added.host_key_pinned);
+    assert!(w.registry().runners[0].ssh.known_hosts_file.is_none());
+
+    // Approval fails until the runner has a pinned host key.
+    assert_eq!(
+        code_of(w.service.approval_grant(&added.id, Tier::Host, None)),
+        Code::HostKeyUnknown
+    );
+
+    // Now make the host key available in the user's known_hosts via sibling ssh-keygen.
+    let user_kh = w.root().join("user_known_hosts");
+    std::fs::write(&user_kh, format!("mini.test {HOST_KEY}\n")).unwrap();
+    std::fs::write(
+        w.root().join("runners/mini/user_known_hosts"),
+        user_kh.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+    write_exec(
+        &w.root().join("ssh-keygen"),
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-F\" ] && [ \"$2\" = \"mini.test\" ] && [ \"$3\" = \"-f\" ]; then\n\
+               printf 'mini.test {HOST_KEY}\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n"
+        ),
+    );
+
+    // Declining native fingerprint confirmation refuses without pinning.
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(code_of(w.service.pin_host_key(&added.id)), Code::Declined);
+    assert!(w.registry().runners[0].ssh.known_hosts_file.is_none());
+
+    // Confirming pins the host key and unlocks approvals.
+    w.yes.store(true, Ordering::SeqCst);
+    let repaired = w.service.pin_host_key(&added.id).expect("pinned");
+    assert!(repaired.host_key_pinned);
+    let asked = w.asked();
+    assert_eq!(asked.last().unwrap().0, "Pin host key?");
+    assert!(asked.last().unwrap().1.contains(HOST_KEY_FINGERPRINT));
+    assert!(w.registry().runners[0].ssh.known_hosts_file.is_some());
+
+    let approval = w
+        .service
+        .approval_grant(&added.id, Tier::Host, None)
+        .expect("approval granted after pin_host_key");
+    assert_eq!(approval.tier, Tier::Host);
+    assert_eq!(approval.status, "valid");
+}

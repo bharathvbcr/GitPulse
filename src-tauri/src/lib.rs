@@ -1095,6 +1095,7 @@ pub fn run() {
             cmd_runner_list,
             cmd_runner_add,
             cmd_runner_probe,
+            cmd_runner_pin_host_key,
             cmd_runner_remove,
             cmd_runner_approval_list,
             cmd_runner_approval_grant,
