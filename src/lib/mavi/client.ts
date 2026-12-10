@@ -14,6 +14,8 @@ import type {
   MaviEntry,
   MaviEventPayload,
   MaviFileDiff,
+  MaviHistory,
+  MaviHistoryRequest,
   MaviProbe,
   MaviReplay,
   MaviSummary,
@@ -99,6 +101,7 @@ export const maviClient = {
     invoke<MaviSummary>("cmd_mavi_rate_limit_set_auto_resume", { id, enabled }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),
   events: (id: string, after: number) => invoke<MaviReplay>("cmd_mavi_events", { id, after }),
+  history: (request: MaviHistoryRequest) => invoke<MaviHistory>("cmd_mavi_history", { request }),
   fileDiff: (id: string, path: string, turn?: number | null) =>
     invoke<MaviFileDiff>("cmd_mavi_file_diff", turn !== undefined && turn !== null ? { id, path, turn } : { id, path }),
   turnFileContent: (id: string, path: string, turn?: number | null) =>

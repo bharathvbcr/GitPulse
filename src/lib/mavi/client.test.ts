@@ -46,6 +46,7 @@ describe("maviClient", () => {
     await maviClient.stop("s");
     await maviClient.list();
     await maviClient.events("s", 4);
+    await maviClient.history({ conversationId: "c", repoPath: "/r" });
     await maviClient.fileDiff("s", "a.ts");
     await maviClient.fileDiff("s", "a.ts", 2);
     await maviClient.turnFileContent("s", "a.ts", 2);
@@ -77,6 +78,7 @@ describe("maviClient", () => {
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],
       ["cmd_mavi_events", { id: "s", after: 4 }],
+      ["cmd_mavi_history", { request: { conversationId: "c", repoPath: "/r" } }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts" }],
       ["cmd_mavi_file_diff", { id: "s", path: "a.ts", turn: 2 }],
       ["cmd_mavi_turn_file_content", { id: "s", path: "a.ts", turn: 2 }],

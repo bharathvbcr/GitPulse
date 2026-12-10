@@ -317,6 +317,7 @@
     "allow-cmd-mavi-file-diff",
     "allow-cmd-mavi-forget-cache",
     "allow-cmd-mavi-harnesses",
+    "allow-cmd-mavi-history",
     "allow-cmd-mavi-inspect-attachments",
     "allow-cmd-mavi-interrupt",
     "allow-cmd-mavi-list",

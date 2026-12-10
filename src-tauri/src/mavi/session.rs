@@ -5546,6 +5546,7 @@ done
             lines: vec![],
             turns: 2,
             cost_usd: 0.20,
+            truncated: false,
             resumed: Some("conv-1".into()),
         };
         let session = Session::spawn(
@@ -5610,6 +5611,7 @@ done
             lines: vec![],
             turns: 2,
             cost_usd: 0.20,
+            truncated: false,
             resumed: Some("conv-2".into()),
         };
         let session = Session::spawn(

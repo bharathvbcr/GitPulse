@@ -457,8 +457,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // _run, _replay and _reset.
     // 565 with #978's five Patch Drawer commands: cmd_patch_preview_export,
     // _export_folder, _open_session, _close_session and _apply_session.
+    // 566 with #1028's cmd_runner_check_target (count bump not recorded on that merge).
+    // 567 with #1092's read-only cmd_mavi_history.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(565);
+    expect(found.size).toBe(567);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     for (const editCmd of [
