@@ -70,7 +70,13 @@ impl Shared {
                 .into_iter()
                 .filter(|op| Some(*op) != missing)
                 .collect();
-                json!({"protocol": 1, "ops": ops, "posture": "host"})
+                json!({
+                    "protocol": 1,
+                    "ops": ops,
+                    "posture": "host",
+                    "withholds_provider_credentials": true,
+                    "withheld_provider_env": [CLAUDE_KEY_ENV]
+                })
             }
             "serve.stop_all" => {
                 let stopped: Vec<String> = relock(&self.jobs).drain(..).map(|(id, _)| id).collect();
@@ -947,4 +953,256 @@ fn a_record_without_a_socket_is_adopted_on_the_checks_that_remain() {
         hosted::View::Live { jobs, .. } => assert_eq!(jobs.len(), 1),
         other => panic!("an older record was refused: {other:?}"),
     }
+}
+
+/// Reattaching to a hosted Claude sidecar started on a prior UTC date or with
+/// a stale `daily_cap_usd` replaces the idle server and launches the
+/// replacement with the updated `MANVI_ANTHROPIC_BUDGET_USD` and
+/// `MANVI_ANTHROPIC_BUDGET_LEDGER`.
+#[test]
+fn hosted_claude_server_is_replaced_on_utc_rollover_and_daily_cap_change() {
+    use crate::procguard::LockedSpawn;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+
+    let serial = test_serial();
+    let _reset = Reset;
+    let dir = short_dir();
+
+    // Stand-in `manvi` binary supporting `--listen` and `version --json`.
+    let binary = dir.path().join("manvi");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+if [ "$1" = "serve" ] && [ "$2" = "--help" ]; then
+  echo "manvi serve --listen /abs/serve.sock"
+  exit 0
+fi
+if [ "$1" = "version" ] && [ "$2" = "--json" ]; then
+  echo '{"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"],"accepts_credential_fd":1}'
+  exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Stand-in `anthropic-account` binary + registry so `claude_credential_for`
+    // resolves deterministically without touching the system Keychain.
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let acct_bin = bin_dir.join("anthropic-account");
+    std::fs::write(
+        &acct_bin,
+        r#"#!/bin/sh
+if [ "$1" = "which" ]; then
+  echo '{"account":"test-org","source":"default","key_prefix":"sk-ant-test"}'
+  exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&acct_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let fake_home = dir.path().join("home");
+    std::fs::create_dir_all(&fake_home).unwrap();
+    std::fs::write(
+        fake_home.join(".anthropic-accounts"),
+        "default = test-org\n",
+    )
+    .unwrap();
+
+    let config_dir = dir.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_file = config_dir.join("tool-config.json");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", bin_dir.display());
+
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("HOME", &fake_home)
+        .set("PATH", &test_path)
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &config_file)
+        .remove(crate::tool_config::LEGACY_TOOL_CONFIG_ENV);
+    let _binary = bind_test_binary(&serial, binary.to_str().unwrap());
+
+    crate::insights::spend::save_breaker_config_in_dir(
+        &config_dir,
+        &crate::insights::spend::SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(25.0),
+            session_cap_usd: Some(5.0),
+            active_waivers: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    let selection = ModelSelection::Claude {
+        model: "claude-sonnet-4-6".into(),
+    };
+    let paths = hosted::HostPaths::under(&dir.path().join("h"));
+    paths.prepare().unwrap();
+
+    // Helper: spawn a real idle child stand-in paired with a FakeServer whose
+    // socket disappears as soon as the stand-in is SIGTERMed by `end_idle_server`.
+    let spawn_standin = |socket: &Path| -> (Arc<Shared>, u32, u64) {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn_locked()
+            .expect("spawn stand-in");
+        let pid = child.id();
+        let start_us = crate::sysload::procscan::probe_one(pid as i32)
+            .map(|facts| facts.start_us)
+            .unwrap_or(0);
+        let server = FakeServer::start_as(socket, &[], true, pid);
+        let shared = server.shared.clone();
+        thread::spawn(move || {
+            let _ = child.wait();
+            drop(server);
+        });
+        (shared, pid, start_us)
+    };
+
+    let launched_envs: Arc<Mutex<Vec<std::collections::HashMap<String, Option<String>>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let launched_envs_slot = launched_envs.clone();
+    let launch: hosted::Launcher = Arc::new(move |command, paths: &hosted::HostPaths| {
+        let envs = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        relock(&launched_envs_slot).push(envs);
+        let (_, pid, start_us) = spawn_standin(&paths.socket);
+        Ok(hosted::Launched {
+            exited: Arc::new(AtomicBool::new(false)),
+            pid,
+            start_us,
+        })
+    });
+    let plan = hosted::HostPlan {
+        paths: paths.clone(),
+        launch,
+    };
+
+    // 1. Pre-existing hosted server started on a prior UTC date (1999-12-31).
+    let (old_shared, old_pid, old_start_us) = spawn_standin(&paths.socket);
+    let profile = dir.path().join("profile.sqlite");
+    let stale_day_budget = AnthropicBudgetEnv {
+        cap_usd: "25".into(),
+        ledger_path: Some(crate::insights::spend::manvi_anthropic_ledger_path(
+            &config_dir,
+            "1999-12-31",
+        )),
+        utc_date: "1999-12-31".into(),
+    };
+    let stale_day_selection = hosted_wanted_selection(Some(&selection), Some(&stale_day_budget));
+    hosted::write_record(
+        &paths,
+        &hosted::Record {
+            version: 1,
+            socket: paths.socket.display().to_string(),
+            owner_id: old_shared.owner.clone(),
+            process_id: old_pid,
+            protocol: 1,
+            selection: stale_day_selection,
+            profile: profile.display().to_string(),
+            restart: false,
+            start_us: old_start_us,
+        },
+    )
+    .unwrap();
+
+    let (conn1, _) = connection(dir.path(), plan.clone(), Some(selection.clone()));
+    conn1
+        .call("work.enhancements.configuration", json!({}))
+        .unwrap();
+    assert_eq!(
+        relock(&launched_envs).len(),
+        1,
+        "stale UTC-date hosted server must be replaced on attach"
+    );
+    let today = crate::insights::spend::utc_today();
+    let expected_ledger = crate::insights::spend::manvi_anthropic_ledger_path(&config_dir, &today);
+    {
+        let envs = &relock(&launched_envs)[0];
+        assert_eq!(
+            envs.get(MANVI_ANTHROPIC_BUDGET_USD_ENV).cloned().flatten(),
+            Some("25".to_string())
+        );
+        assert_eq!(
+            envs.get(MANVI_ANTHROPIC_BUDGET_LEDGER_ENV)
+                .cloned()
+                .flatten(),
+            Some(expected_ledger.display().to_string())
+        );
+    }
+    let rec_after_rollover = hosted::read_record(&paths).unwrap().unwrap();
+    assert_ne!(rec_after_rollover.process_id, old_pid);
+    assert!(conn1.shutdown());
+
+    // 2. Save a new daily_cap_usd (12.5) and reattach: hosted server must be
+    //    replaced again with the updated cap.
+    crate::insights::spend::save_breaker_config_in_dir(
+        &config_dir,
+        &crate::insights::spend::SpendBreakerConfig {
+            enabled: true,
+            daily_cap_usd: Some(12.5),
+            session_cap_usd: Some(5.0),
+            active_waivers: Vec::new(),
+        },
+    )
+    .unwrap();
+    let (conn2, _) = connection(dir.path(), plan.clone(), Some(selection.clone()));
+    conn2
+        .call("work.enhancements.configuration", json!({}))
+        .unwrap();
+    assert_eq!(
+        relock(&launched_envs).len(),
+        2,
+        "hosted server with stale daily_cap_usd must be replaced on attach"
+    );
+    {
+        let envs = &relock(&launched_envs)[1];
+        assert_eq!(
+            envs.get(MANVI_ANTHROPIC_BUDGET_USD_ENV).cloned().flatten(),
+            Some("12.5".to_string())
+        );
+        assert_eq!(
+            envs.get(MANVI_ANTHROPIC_BUDGET_LEDGER_ENV)
+                .cloned()
+                .flatten(),
+            Some(expected_ledger.display().to_string())
+        );
+    }
+    let rec_after_cap = hosted::read_record(&paths).unwrap().unwrap();
+    assert_ne!(rec_after_cap.process_id, rec_after_rollover.process_id);
+    assert!(conn2.shutdown());
+
+    // 3. Reattach with the same UTC date and cap: server is reused, not replaced.
+    let (conn3, _) = connection(dir.path(), plan.clone(), Some(selection));
+    conn3
+        .call("work.enhancements.configuration", json!({}))
+        .unwrap();
+    assert_eq!(
+        relock(&launched_envs).len(),
+        2,
+        "matching UTC date and daily cap must reuse the hosted server"
+    );
+    assert!(conn3.shutdown());
+
+    // Clean up the final stand-in process.
+    let final_rec = hosted::read_record(&paths).unwrap().unwrap();
+    let _ = crate::procguard::signal::signal_process(
+        final_rec.process_id as i32,
+        final_rec.start_us,
+        &|pid| crate::sysload::procscan::probe_one(pid).map(|f| f.start_us),
+        libc::SIGTERM,
+        "cleaning up test stand-in",
+    );
 }

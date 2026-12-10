@@ -568,8 +568,15 @@ pub async fn cmd_run_spend_summary(
 pub async fn cmd_spend_breakers_save(
     config: crate::insights::spend::SpendBreakerConfig,
     repo_path: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<crate::insights::spend::SpendBreakerConfig, IpcError> {
-    off_thread(move || crate::insights::spend::save_breaker_config(config, repo_path)).await
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        let saved = crate::insights::spend::save_breaker_config(config, repo_path)?;
+        workbench.retire_claude_worker();
+        Ok(saved)
+    })
+    .await
 }
 
 /// Grant a time-bounded or session-scoped temporary spend circuit-breaker waiver.
