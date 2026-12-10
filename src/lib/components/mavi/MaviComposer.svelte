@@ -10,7 +10,7 @@
    * The text is the thread's draft, held by the store, so switching threads
    * neither carries it to another thread nor loses it.
    */
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import {
     ArrowDown,
     ArrowUp,
@@ -28,6 +28,7 @@
   import { isTauri } from "../../platform";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { describeError } from "../../ui/copy/describeFailure";
+  import type { EffortLevel } from "../../terminal/agentDefaults";
   import type { MaviModeId } from "../../mavi/client";
   import type { MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { findHarness } from "../../mavi/harnesses";
@@ -37,12 +38,15 @@
   import { createTriggerComboboxIds, triggerComboboxAttrs } from "../../mavi/triggerCombobox";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
+  import MaviModelEffortPicker from "./MaviModelEffortPicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
 
   let {
     disabled = false,
     working,
     rateLimited = false,
+    reconnecting = false,
+    uploadingCount = 0,
     queue,
     queuedAttachments = [],
     pendingApprovals,
@@ -60,6 +64,12 @@
     modeSwitchDisabledReason = null,
     ungated = false,
     onChangeMode,
+    model = null,
+    detectedModel = null,
+    effort = null,
+    reconfiguring = false,
+    reconfigureBlockedReason = null,
+    onReconfigure,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
     textSize = "md",
@@ -81,6 +91,8 @@
     disabled?: boolean;
     working: boolean;
     rateLimited?: boolean;
+    reconnecting?: boolean;
+    uploadingCount?: number;
     queue: readonly string[];
     queuedAttachments?: readonly (readonly MaviAttachmentDraft[])[];
     /** Open requests not on screen now; the bar points at them. */
@@ -103,6 +115,12 @@
     /** The thread lacks an active Waylode command gate (Codex, ACP, or Claude without waylode-hook). */
     ungated?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
+    model?: string | null;
+    detectedModel?: string | null;
+    effort?: EffortLevel | null;
+    reconfiguring?: boolean;
+    reconfigureBlockedReason?: string | null;
+    onReconfigure?: (next: { model: string | null; effort: EffortLevel | null }) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
     textSize?: "sm" | "md" | "lg";
@@ -174,7 +192,24 @@
     },
   });
 
-  let queueing = $derived(working || rateLimited);
+  // External draft updates (e.g. staging from the browser element picker)
+  // sync into the composer; the thread's own typing comes back through
+  // `onDraft` as the same text and changes nothing.
+  // svelte-ignore state_referenced_locally
+  let lastSyncedDraft = draft;
+  $effect(() => {
+    const incoming = draft;
+    if (incoming !== lastSyncedDraft) {
+      lastSyncedDraft = incoming;
+      if (incoming !== untrack(() => input.text)) {
+        input.text = incoming;
+        input.caret = incoming.length;
+        void tick().then(input.fit);
+      }
+    }
+  });
+
+  let queueing = $derived(working || rateLimited || reconnecting);
   let effectivePlaceholder = $derived(
     rateLimited && placeholder === "Ask for a change… / commands · @ files · & agents"
       ? "Queue a follow-up message while paused… / commands · @ files · & agents"
@@ -182,7 +217,18 @@
   );
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
+  let isUploading = $derived(uploadingCount > 0 || (sending && remote && attachments.length > 0));
   let hintText = $derived.by(() => {
+    if (isUploading) {
+      return uploadingCount > 1
+        ? `Uploading ${uploadingCount} attachments over SSH…`
+        : "Uploading attachment over SSH…";
+    }
+    if (reconnecting) {
+      return sendKey === "mod_enter"
+        ? `Reconnecting SSH… ${modChord} queues · Enter new line`
+        : "Reconnecting SSH… Enter queues · Shift+Enter new line";
+    }
     if (rateLimited) {
       return sendKey === "mod_enter"
         ? `${modChord} queues while paused · Enter new line`
@@ -195,6 +241,8 @@
   });
   let sendTitle = $derived.by(() => {
     const keyLabel = sendKey === "mod_enter" ? modChord : "Enter";
+    if (isUploading) return "Uploading attachments over SSH…";
+    if (reconnecting) return `Queue until SSH reconnects (${keyLabel})`;
     if (rateLimited) return `Queue for when the session resumes (${keyLabel})`;
     return working ? `Queue for when this turn ends (${keyLabel})` : `Send (${keyLabel})`;
   });
@@ -348,7 +396,7 @@
             {/if}
             <span>Queued ({queue.length})</span>
           </button>
-          <span>{queueExpanded ? "Edit, reorder, or steer immediately" : rateLimited ? "Sends after the session resumes" : "Sends when this turn ends"}</span>
+          <span>{queueExpanded ? "Edit, reorder, or steer immediately" : reconnecting ? "Sends when reconnected" : rateLimited ? "Sends after the session resumes" : "Sends when this turn ends"}</span>
         </div>
         <ul
           class="mavi-queue-list"
@@ -495,9 +543,21 @@
     {/if}
     {#if pendingHandoff}
       {@const handoffHarness = findHarness(pendingHandoff.agent, maviStore.harnesses)}
-      <div class="mavi-handoff gp-notice flex items-center gap-2" data-tone="info">
+      {@const isClaudeSwitch = pendingHandoff.agent === "claude" && Boolean(onReconfigure)}
+      {@const blocked = isClaudeSwitch && Boolean(reconfigureBlockedReason)}
+      <div
+        class="mavi-handoff gp-notice flex items-center gap-2"
+        data-tone={blocked ? "warn" : "info"}
+        data-testid="mavi-composer-handoff-banner"
+      >
         <span class="text-xs text-textPrimary min-w-0 flex-1 truncate">
-          {#if handoffHarness.id === pendingHandoff.agent}
+          {#if isClaudeSwitch}
+            {#if blocked}
+              Switch to {pendingHandoff.model || "Default"} · {reconfigureBlockedReason}
+            {:else}
+              Reconnect with {pendingHandoff.model || "Default"} via --resume (keeps this thread)
+            {/if}
+          {:else if handoffHarness.id === pendingHandoff.agent}
             {handoffHarness.terminalFallback
               ? `Hand off to ${handoffHarness.label}`
               : `New ${handoffHarness.label} thread`}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
@@ -511,7 +571,16 @@
                   : "New Claude Code thread"}{pendingHandoff.model ? ` · ${pendingHandoff.model}` : ""}
           {/if}
         </span>
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => onConfirmHandoff?.()}>Open</button>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          disabled={blocked || reconfiguring}
+          data-testid="mavi-composer-handoff-confirm"
+          onclick={() => onConfirmHandoff?.()}
+        >
+          {isClaudeSwitch ? (reconfiguring ? "Reconnecting…" : "Reconnect") : "Open"}
+        </button>
         <button
           type="button"
           class="gp-icon-btn shrink-0"
@@ -597,11 +666,24 @@
               requireBypassAck={true}
               {remote}
               {ungated}
-              {disabled}
-              disabledReason={modeSwitchDisabledReason}
+              disabled={disabled || reconnecting}
+              disabledReason={reconnecting ? "Wait for the SSH connection to come back before changing mode." : modeSwitchDisabledReason}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
               onSelect={handleChangeMode}
+            />
+          {/if}
+          {#if onReconfigure}
+            <MaviModelEffortPicker
+              {model}
+              {detectedModel}
+              {effort}
+              {disabled}
+              busy={reconfiguring}
+              blockedReason={reconfigureBlockedReason}
+              place="above"
+              testId="mavi-composer-model-effort-pill"
+              onApply={onReconfigure}
             />
           {/if}
           <div class="flex items-center gap-0.5 shrink-0">
@@ -668,7 +750,7 @@
             onclick={send}
             title={sendTitle}
           >
-            <ArrowUp size={12} aria-hidden="true" /> {queueing ? "Queue" : "Send"}
+            <ArrowUp size={12} aria-hidden="true" /> {isUploading ? "Uploading…" : queueing ? "Queue" : "Send"}
           </button>
         </div>
         {#if error}

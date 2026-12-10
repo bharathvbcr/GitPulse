@@ -7,6 +7,8 @@ import {
   calculateDocumentStats,
   clearMarkDevRenderCache,
   capMarkdownForRender,
+  decodeBase64ToBlobUrl,
+  readMarkdownMedia,
   renderMarkDevMarkdown,
 } from "./markdevRender";
 
@@ -170,6 +172,26 @@ describe("markdevRender IPC", () => {
 
     const rendered = await renderMarkDevMarkdown(oversized);
     expect(rendered.omittedBytes).toBe(512);
+  });
+
+  it("reads local markdown media through cmd_read_markdown_media and decodes to a blob URL", async () => {
+    const media = { base64: btoa("fake-mp4"), mime: "video/mp4", sizeBytes: 8 };
+    invoke.mockResolvedValueOnce(media);
+    const result = await readMarkdownMedia("/r", "docs/demo.mp4");
+    expect(invoke).toHaveBeenCalledWith("cmd_read_markdown_media", { repoPath: "/r", filePath: "docs/demo.mp4" });
+    expect(result).toEqual(media);
+
+    const createSpy = vi.spyOn(URL, "createObjectURL").mockReturnValueOnce("blob:mock/media");
+    try {
+      const url = decodeBase64ToBlobUrl(media);
+      expect(url).toBe("blob:mock/media");
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      const blob = createSpy.mock.calls[0][0] as Blob;
+      expect(blob.type).toBe("video/mp4");
+      expect(blob.size).toBe(8);
+    } finally {
+      createSpy.mockRestore();
+    }
   });
 });
 

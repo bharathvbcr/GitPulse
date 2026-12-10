@@ -174,6 +174,14 @@ export interface GitHubRepoListReport {
   error: string | null;
 }
 
+/** Bounded, sanitized failure log payload from `gh run view <id> --log-failed`. */
+export interface WorkflowRunLog {
+  run_id: number;
+  log: string;
+  truncated: boolean;
+  total_bytes: number;
+}
+
 /** One executed (or skipped) step of a local CI run. */
 export interface CiStepResult {
   name: string;
@@ -285,6 +293,46 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCommit` in src-tauri/src/github/mod.rs (`gh pr view --json commits`). */
+export interface PullRequestCommit {
+  oid: string;
+  message_headline: string;
+  author: string;
+  committed_at: string;
+}
+
+/** One CI check row from `statusCheckRollup` (`CheckRun` or `StatusContext`). */
+export interface PullRequestCheck {
+  name: string;
+  workflow_name: string;
+  /** Normalized status: `failure` | `pending` | `success` | `neutral` | `unknown`. */
+  status: string;
+  /** Raw uppercase conclusion/state from GitHub. */
+  conclusion: string;
+  url: string;
+  /** Parsed GitHub Actions run ID when `url` points to an Actions run; `null` for external checks. */
+  run_id: number | null;
+  /** Parsed GitHub Actions job ID when `url` points to `.../job/<id>`; opens the job step inspector. */
+  job_id: number | null;
+}
+
+/** One top-level pull request conversation comment. */
+export interface PullRequestComment {
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** One submitted pull request review summary. */
+export interface PullRequestReview {
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  url: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -306,6 +354,13 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  commits: PullRequestCommit[];
+  checks: PullRequestCheck[];
+  checks_truncated: boolean;
+  comments: PullRequestComment[];
+  comments_truncated: boolean;
+  reviews: PullRequestReview[];
+  reviews_truncated: boolean;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -457,6 +512,77 @@ export interface PrReviewMutationResult {
   body: string | null;
   state: string | null;
   message: string;
+}
+
+/** Mirrors `PullRequestTimelineItem` in src-tauri/src/github/mod.rs. */
+export interface PullRequestTimelineItem {
+  id: string;
+  /** `"comment"` or `"review"`. */
+  kind: string;
+  author: string;
+  state: string;
+  body: string;
+  body_truncated: boolean;
+  created_at: string;
+  url: string;
+  commit_oid: string;
+  is_minimized: boolean;
+}
+
+/** Mirrors `PullRequestReviewer` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewer {
+  name: string;
+  /** `"user"` | `"team"` | `"bot"`. */
+  kind: string;
+}
+
+/** Mirrors `PullRequestTimelinePage` in src-tauri/src/github/mod.rs (`cmd_github_pr_timeline`). */
+export interface PullRequestTimelinePage {
+  number: number;
+  items: PullRequestTimelineItem[];
+  requested_reviewers: PullRequestReviewer[];
+  total_count: number;
+  has_next_page: boolean;
+  end_cursor: string | null;
+}
+
+/** Mirrors `WorkflowJobStep` in src-tauri/src/github/actions.rs. */
+export interface WorkflowJobStep {
+  number: number;
+  name: string;
+  status: string;
+  conclusion: string;
+  outcome: RunOutcome;
+  started_at: string;
+  completed_at: string;
+}
+
+/** Mirrors `WorkflowJobInfo` in src-tauri/src/github/actions.rs. */
+export interface WorkflowJobInfo {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string;
+  outcome: RunOutcome;
+  url: string;
+  started_at: string;
+  completed_at: string;
+  steps: WorkflowJobStep[];
+}
+
+/** Mirrors `WorkflowRunJobs` in src-tauri/src/github/actions.rs (`cmd_github_run_jobs`). */
+export interface WorkflowRunJobs {
+  run_id: number;
+  jobs: WorkflowJobInfo[];
+}
+
+/** Mirrors `WorkflowJobLog` in src-tauri/src/github/actions.rs (`cmd_github_job_log`). */
+export interface WorkflowJobLog {
+  job_id: number;
+  content: string;
+  truncated: boolean;
+  total_bytes: number;
+  notice: string;
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

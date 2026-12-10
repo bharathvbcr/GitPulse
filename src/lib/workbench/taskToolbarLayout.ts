@@ -61,6 +61,8 @@ export interface ManviToolActivity {
   showCampaigns: boolean;
   showSuggest: boolean;
   showOrganize: boolean;
+  /** Routines panel toggle; optional so older callers keep compiling. */
+  showRoutines?: boolean;
   automaticStatus: AutomaticStatus | null;
 }
 
@@ -73,6 +75,7 @@ export function countActiveManviTools(state: ManviToolActivity): number {
     (state.showCampaigns ? 1 : 0) +
     (state.showSuggest ? 1 : 0) +
     (state.showOrganize ? 1 : 0) +
+    (state.showRoutines ? 1 : 0) +
     (isAutomaticEnhancementsActive(state.automaticStatus) ? 1 : 0)
   );
 }

@@ -33,6 +33,7 @@ import {
   openDocumentBuffer,
   type ViewportDocumentInfo,
 } from "./documentBufferClient";
+import type { ChangeKind, RepoChange } from "../repos/events";
 import type { FileBlob, SavedFile } from "./types";
 
 export type LoadedFileBlob = FileBlob & {
@@ -500,6 +501,49 @@ export function loadDocument(
   });
   inflight.set(key, read);
   return read;
+}
+
+const BROAD_RELOAD_KINDS: ReadonlySet<ChangeKind> = new Set(["index", "ignore", "unknown"]);
+
+function normalizeChangedPath(path: string): string {
+  return normalizeDocumentPath(path.replace(/\\/g, "/"));
+}
+
+function matchesChangedPath(docPath: string, changedPaths: readonly string[]): boolean {
+  return changedPaths.some(
+    (entry) => entry === "" || docPath === entry || docPath.startsWith(`${entry}/`),
+  );
+}
+
+/**
+ * Reloads held documents in `repo` after an external worktree change.
+ *
+ * Skips read-only browse folders (never watched as Git checkouts). When
+ * `change` names specific non-truncated paths and carries no broad kind
+ * (`index`, `ignore`, `unknown`), only held documents matching those paths or
+ * directories are reloaded; otherwise every held document for `repo` is
+ * reloaded in place via `loadDocument(repo, path, { force: true })`.
+ */
+export function refreshHeldDocuments(
+  repo: string,
+  change: RepoChange | null = null,
+): Promise<DocumentLoad[]> {
+  if (!repo || isExplorerBrowseFolder(repo)) return Promise.resolve([]);
+  const filterPaths =
+    change &&
+    !change.paths_truncated &&
+    change.paths.length > 0 &&
+    !change.kinds.some((kind) => BROAD_RELOAD_KINDS.has(kind))
+      ? change.paths.map(normalizeChangedPath)
+      : null;
+  const reloads: Promise<DocumentLoad>[] = [];
+  for (const [key, doc] of documents) {
+    if (doc.repo !== repo || doc.readOnly) continue;
+    if ((holders.get(key)?.size ?? 0) === 0) continue;
+    if (filterPaths && !matchesChangedPath(doc.path, filterPaths)) continue;
+    reloads.push(loadDocument(doc.repo, doc.path, { force: true }));
+  }
+  return Promise.all(reloads);
 }
 
 /**

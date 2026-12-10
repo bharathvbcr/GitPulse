@@ -2,6 +2,9 @@
   import {
     ArrowLeft,
     Check,
+    ChevronDown,
+    ChevronRight,
+    ExternalLink,
     EyeOff,
     Funnel,
     Maximize2,
@@ -19,24 +22,29 @@
   import { askConfirm } from "../stores/modalStore";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
+  import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
+  import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import Checkbox from "./Checkbox.svelte";
   import { LAYERS } from "../ui/layers";
   import {
     canApplyTurnCheckpointRewind,
-    diffTurnCheckpoint,
+    diffTurnCheckpointFile,
     executeTurnCheckpointRestore,
     filterTurnCheckpoints,
     formatCheckpointScopeLabel,
     formatOmissionSummary,
     formatRelativeTurnTime,
     getTurnCheckpointSettings,
+    listTurnCheckpointFiles,
     listTurnCheckpoints,
     previewTurnCheckpointRestore,
     restoreTurnCheckpoint,
     saveTurnCheckpointSettings,
     totalOmittedFiles,
     type TurnCheckpointDiff,
+    type TurnCheckpointFileEntry,
+    type TurnCheckpointFileList,
     type TurnCheckpointList,
     type TurnCheckpointRestore,
     type TurnCheckpointRestorePreview,
@@ -58,23 +66,39 @@
     repoPath: string | null;
     onOpenTimeline?: (turnId?: string) => void;
     onRestored?: (event: TurnCheckpointRestoredEvent) => void;
+    onCompare?: (base: string, target: string) => void;
   }
 
-  let { repoPath, onOpenTimeline, onRestored }: Props = $props();
+  let { repoPath, onOpenTimeline, onRestored, onCompare }: Props = $props();
+
+  const PAGE_SIZE = 50;
 
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
+  let loadingMore = $state(false);
   let loadError = $state<string | null>(null);
+  let loadMoreError = $state<string | null>(null);
   let query = $state("");
+  let expanded = $state(false);
   let checkpointsEnabled = $state<boolean | null>(null);
   let enabling = $state(false);
   let enableError = $state<string | null>(null);
 
   let selected = $state<TurnCheckpointSummary | null>(null);
   let againstPrevious = $state(false);
-  let diffData = $state<TurnCheckpointDiff | null>(null);
-  let diffLoading = $state(false);
-  let diffError = $state<string | null>(null);
+  let fileListData = $state<TurnCheckpointFileList | null>(null);
+  let filesLoading = $state(false);
+  let filesError = $state<string | null>(null);
+  let fileFilter = $state("");
+
+  interface FilePatchState {
+    loading: boolean;
+    diff: TurnCheckpointDiff | null;
+    error: string | null;
+  }
+
+  let expandedFiles = $state<Record<string, boolean>>({});
+  let filePatches = $state<Record<string, FilePatchState>>({});
   let restoring = $state(false);
   let restoreError = $state<string | null>(null);
 
@@ -92,7 +116,9 @@
   let rewindError = $state<string | null>(null);
 
   let listGuard: AsyncGuard | null = null;
-  let diffGuard: AsyncGuard | null = null;
+  let moreGuard: AsyncGuard | null = null;
+  let filesGuard: AsyncGuard | null = null;
+  let filePatchGuards = new Map<string, AsyncGuard>();
   let previewGuard: AsyncGuard | null = null;
 
   const settingsState = $derived($turnCheckpointSettingsStore);
@@ -104,9 +130,21 @@
   const checkpointsActive = $derived(settingsView?.effective_enabled ?? false);
 
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
+  const visible = $derived(previewSlice(filtered, expanded, LIST_PREVIEW_ROWS));
   const applyAllowed = $derived(
     canApplyTurnCheckpointRewind(previewData, overwriteConfirmed, rewindApplying),
   );
+
+  const filteredFiles = $derived.by(() => {
+    const entries = fileListData?.files ?? [];
+    const needle = fileFilter.trim().toLowerCase();
+    if (!needle) return entries;
+    return entries.filter(
+      (file) =>
+        file.path.toLowerCase().includes(needle) ||
+        (file.old_path?.toLowerCase().includes(needle) ?? false),
+    );
+  });
 
   function previousIdFor(turnId: string): string | null {
     if (!listData) return null;
@@ -117,19 +155,68 @@
 
   const previousTurnId = $derived(selected ? previousIdFor(selected.id) : null);
 
+  function cancelFilePatchGuards() {
+    for (const guard of filePatchGuards.values()) guard.cancel();
+    filePatchGuards.clear();
+  }
+
+  function resetFileState() {
+    filesGuard?.cancel();
+    cancelFilePatchGuards();
+    fileListData = null;
+    filesError = null;
+    fileFilter = "";
+    expandedFiles = {};
+    filePatches = {};
+  }
+
+  function statusCodeFor(status: string): string {
+    switch (status) {
+      case "added":
+        return "A";
+      case "deleted":
+        return "D";
+      case "renamed":
+        return "R";
+      case "copied":
+        return "C";
+      case "typechange":
+        return "T";
+      default:
+        return "M";
+    }
+  }
+
+  function statusToneFor(status: string): string {
+    switch (status) {
+      case "added":
+        return "ok";
+      case "deleted":
+        return "danger";
+      case "renamed":
+      case "copied":
+        return "accent";
+      default:
+        return "neutral";
+    }
+  }
+
   async function refresh() {
     if (!repoPath) {
       listData = null;
       return;
     }
     listGuard?.cancel();
+    moreGuard?.cancel();
+    loadingMore = false;
+    loadMoreError = null;
     const guard = createAsyncGuard();
     listGuard = guard;
     loading = true;
     loadError = null;
     try {
       const [next, settings] = await Promise.all([
-        listTurnCheckpoints(repoPath, 60),
+        listTurnCheckpoints(repoPath, PAGE_SIZE),
         getTurnCheckpointSettings().catch(() => null),
       ]);
       if (guard.isLive()) {
@@ -139,13 +226,45 @@
         }
         if (selected && !next.entries.some((entry) => entry.id === selected?.id)) {
           selected = null;
-          diffData = null;
+          resetFileState();
+        } else if (
+          selected &&
+          fileListData?.against &&
+          !next.entries.some((entry) => entry.id === fileListData?.against)
+        ) {
+          againstPrevious = false;
+          void loadFilesForSelected(false);
         }
       }
     } catch (err) {
       if (guard.isLive()) loadError = describeError(err, "history");
     } finally {
       if (guard.isLive()) loading = false;
+    }
+  }
+
+  async function loadMore() {
+    if (!repoPath || !listData || loading || loadingMore || !listData.has_more) return;
+    moreGuard?.cancel();
+    const guard = createAsyncGuard();
+    moreGuard = guard;
+    loadingMore = true;
+    loadMoreError = null;
+    try {
+      const next = await listTurnCheckpoints(repoPath, PAGE_SIZE, listData.next_offset);
+      if (guard.isLive() && listData) {
+        const seen = new Set(listData.entries.map((entry) => entry.id));
+        const appended = next.entries.filter((entry) => !seen.has(entry.id));
+        listData = {
+          ...next,
+          entries: [...listData.entries, ...appended],
+        };
+        expanded = true;
+      }
+    } catch (err) {
+      if (guard.isLive()) loadMoreError = describeError(err, "history");
+    } finally {
+      if (guard.isLive()) loadingMore = false;
     }
   }
 
@@ -188,56 +307,99 @@
     }
   }
 
-  async function loadDiffForSelected(comparePrev: boolean) {
+  async function loadFilesForSelected(comparePrev: boolean) {
     if (!repoPath || !selected) return;
     const prevId = previousIdFor(selected.id);
     const against = comparePrev ? prevId : null;
     if (against === null && selected.parent === null) {
-      diffLoading = false;
-      diffData = null;
-      diffError = null;
+      filesLoading = false;
+      resetFileState();
       return;
     }
-    diffGuard?.cancel();
+    filesGuard?.cancel();
+    resetFileState();
     const guard = createAsyncGuard();
-    diffGuard = guard;
-    diffLoading = true;
-    diffError = null;
+    filesGuard = guard;
+    filesLoading = true;
     try {
-      const next = await diffTurnCheckpoint(repoPath, selected.id, against);
-      if (guard.isLive()) diffData = next;
+      const next = await listTurnCheckpointFiles(repoPath, selected.id, against);
+      if (guard.isLive()) fileListData = next;
     } catch (err) {
-      if (guard.isLive()) diffError = describeError(err, "diff");
+      if (guard.isLive()) filesError = describeError(err, "diff");
     } finally {
-      if (guard.isLive()) diffLoading = false;
+      if (guard.isLive()) filesLoading = false;
     }
+  }
+
+  async function loadPatchForFile(file: TurnCheckpointFileEntry) {
+    if (!repoPath || !selected || !fileListData) return;
+    const against = fileListData.against;
+    const key = file.path;
+
+    filePatchGuards.get(key)?.cancel();
+    const guard = createAsyncGuard();
+    filePatchGuards.set(key, guard);
+
+    filePatches = {
+      ...filePatches,
+      [key]: { loading: true, diff: filePatches[key]?.diff ?? null, error: null },
+    };
+
+    try {
+      const diff = await diffTurnCheckpointFile(repoPath, selected.id, file.path, {
+        against,
+        oldPath: file.old_path,
+      });
+      if (guard.isLive()) {
+        filePatches = { ...filePatches, [key]: { loading: false, diff, error: null } };
+      }
+    } catch (err) {
+      if (guard.isLive()) {
+        filePatches = {
+          ...filePatches,
+          [key]: { loading: false, diff: null, error: describeError(err, "diff") },
+        };
+      }
+    }
+  }
+
+  function toggleFile(file: TurnCheckpointFileEntry) {
+    const key = file.path;
+    const nextOpen = !expandedFiles[key];
+    expandedFiles = { ...expandedFiles, [key]: nextOpen };
+    if (nextOpen && !filePatches[key]?.diff && !filePatches[key]?.loading) {
+      void loadPatchForFile(file);
+    }
+  }
+
+  function openInDiffViewer() {
+    if (!onCompare || !fileListData) return;
+    onCompare(fileListData.base_commit, fileListData.commit);
   }
 
   function selectTurn(entry: TurnCheckpointSummary) {
     selected = entry;
     const hasPrev = previousIdFor(entry.id) !== null;
     againstPrevious = hasPrev;
-    diffData = null;
-    diffError = null;
+    resetFileState();
     restoreError = null;
     if (!hasPrev && entry.parent === null) {
-      diffLoading = false;
+      filesLoading = false;
       return;
     }
-    void loadDiffForSelected(hasPrev);
+    void loadFilesForSelected(hasPrev);
   }
 
   function backToList() {
-    diffGuard?.cancel();
+    filesGuard?.cancel();
+    resetFileState();
     selected = null;
-    diffData = null;
-    diffError = null;
     restoreError = null;
   }
 
   function setCompareMode(comparePrev: boolean) {
     againstPrevious = comparePrev;
-    void loadDiffForSelected(comparePrev);
+    void loadFilesForSelected(comparePrev);
   }
 
   function closeRewindPreview() {
@@ -341,12 +503,12 @@
   }
 
   async function loadCheckpointFileLines(filePath: string): Promise<readonly string[] | null> {
-    if (!repoPath || !diffData?.commit) return null;
+    if (!repoPath || !fileListData?.commit) return null;
     try {
       const raw = await invoke<string>("cmd_get_file_content", {
         repoPath,
         filePath,
-        commitId: diffData.commit,
+        commitId: fileListData.commit,
       });
       const split = raw.split(/\r?\n/);
       if (split.length > 0 && split[split.length - 1] === "") split.pop();
@@ -364,13 +526,17 @@
     popoverOpen = false;
     settingsError = null;
     listData = null;
+    expanded = false;
+    loadMoreError = null;
     void refresh();
     if (repoPath) {
       void refreshTurnCheckpointSettings(repoPath).catch(() => {});
     }
     return () => {
       listGuard?.cancel();
-      diffGuard?.cancel();
+      moreGuard?.cancel();
+      filesGuard?.cancel();
+      cancelFilePatchGuards();
       previewGuard?.cancel();
     };
   });
@@ -642,8 +808,8 @@
         </button>
         <div class="flex items-center gap-1.5 min-w-0">
           <span class="font-mono text-micro text-textMuted truncate">
-            {#if diffData}
-              {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
+            {#if fileListData}
+              {shortHash(fileListData.base_commit)} → {shortHash(fileListData.commit)}
             {:else}
               {shortHash(selected.commit)}
             {/if}
@@ -735,6 +901,25 @@
           </div>
         {/if}
 
+        {#if onCompare && fileListData}
+          <div class="space-y-1">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              data-testid="turn-checkpoint-open-diffviewer"
+              title="Open base..commit in full-width DiffViewer (bypasses sidebar secret redaction)"
+              onclick={openInDiffViewer}
+            >
+              <ExternalLink size={11} />
+              <span>Open in DiffViewer</span>
+            </button>
+            <div class="text-micro text-textMuted">
+              Full-width DiffViewer compare mode shows raw Git diffs without sidebar secret redaction.
+            </div>
+          </div>
+        {/if}
+
         {#if restoreError}
           <div class="gp-notice" data-tone="danger" role="alert" data-testid="turn-checkpoint-restore-error">
             {restoreError}
@@ -757,25 +942,124 @@
           <div class="rounded border border-border px-2.5 py-2 text-micro text-textMuted">
             Initial checkpoint has no parent commit or earlier turn to diff against.
           </div>
-        {:else if diffLoading}
-          <div class="py-3 text-micro text-textMuted">Loading turn diff…</div>
-        {:else if diffError}
+        {:else if filesLoading}
+          <div class="py-3 text-micro text-textMuted">Loading changed files…</div>
+        {:else if filesError}
           <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
-            <div>{diffError}</div>
-            <button type="button" class="gp-btn" data-size="sm" onclick={() => void loadDiffForSelected(againstPrevious)}>
+            <div>{filesError}</div>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              onclick={() => void loadFilesForSelected(againstPrevious)}
+            >
               Try again
             </button>
           </div>
-        {:else if diffData}
-          <UnifiedPatchView
-            patch={diffData.patch}
-            repoPath={repoPath}
-            truncated={diffData.truncated}
-            redacted={diffData.redacted}
-            defaultExpandLimit={4}
-            emptyMessage="No textual diff recorded for this turn."
-            loadFileLines={loadCheckpointFileLines}
-          />
+        {:else if fileListData}
+          {#if fileListData.truncated}
+            <div class="rounded border border-warn/35 bg-warn/10 px-2 py-1.5 text-micro text-textMuted">
+              Changed file list was truncated at the capture limit.
+            </div>
+          {/if}
+
+          {#if fileListData.files.length === 0}
+            <div class="rounded border border-border/65 px-2.5 py-2 text-micro text-textMuted">
+              No files changed in this turn.
+            </div>
+          {:else}
+            <div class="flex items-center justify-between gap-2 text-micro font-mono text-textMuted">
+              <span>
+                {fileListData.files.length} {fileListData.files.length === 1 ? "file" : "files"}
+              </span>
+              <span>Click a file to load its redacted patch</span>
+            </div>
+
+            {#if fileListData.files.length > 5}
+              <div class="flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
+                <Funnel size={11} class="shrink-0 text-textMuted" />
+                <input
+                  bind:value={fileFilter}
+                  type="text"
+                  placeholder="Filter changed files…"
+                  aria-label="Filter changed files"
+                  class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
+                />
+              </div>
+            {/if}
+
+            <div class="space-y-1">
+              {#each filteredFiles as file (file.path)}
+                {@const isOpen = Boolean(expandedFiles[file.path])}
+                {@const patchState = filePatches[file.path]}
+                <div class="rounded border border-border/65 bg-background/60 overflow-hidden">
+                  <button
+                    type="button"
+                    class="w-full flex items-center gap-1.5 px-2 py-1.5 text-left hover:bg-background transition-colors"
+                    aria-expanded={isOpen}
+                    onclick={() => toggleFile(file)}
+                  >
+                    {#if isOpen}
+                      <ChevronDown size={11} class="shrink-0 text-textMuted" />
+                    {:else}
+                      <ChevronRight size={11} class="shrink-0 text-textMuted" />
+                    {/if}
+                    <span class="gp-chip shrink-0 font-mono" data-tone={statusToneFor(file.status)}>
+                      {statusCodeFor(file.status)}
+                    </span>
+                    <span
+                      class="min-w-0 flex-1 truncate font-mono text-micro text-text"
+                      title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}
+                    >
+                      {#if file.old_path}
+                        <span class="text-textMuted">{file.old_path} → </span>{file.path}
+                      {:else}
+                        {file.path}
+                      {/if}
+                    </span>
+                    <span class="shrink-0 font-mono text-micro text-textMuted">
+                      {#if file.binary}
+                        bin
+                      {:else}
+                        <span class="text-ok">+{file.additions}</span>
+                        <span class="text-danger">−{file.deletions}</span>
+                      {/if}
+                    </span>
+                  </button>
+
+                  {#if isOpen}
+                    <div class="bg-background/40 px-2 pb-2 pt-1">
+                      {#if patchState?.loading}
+                        <div class="py-1 text-micro text-textMuted">Loading file diff…</div>
+                      {:else if patchState?.error}
+                        <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
+                          <div>{patchState.error}</div>
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            onclick={() => void loadPatchForFile(file)}
+                          >
+                            Try again
+                          </button>
+                        </div>
+                      {:else if patchState?.diff}
+                        <UnifiedPatchView
+                          patch={patchState.diff.patch}
+                          repoPath={repoPath}
+                          truncated={patchState.diff.truncated}
+                          redacted={patchState.diff.redacted}
+                          defaultExpandLimit={1}
+                          emptyMessage="No textual diff recorded for this file."
+                          loadFileLines={loadCheckpointFileLines}
+                        />
+                      {/if}
+                    </div>
+                  {/if}
+                </div>
+              {/each}
+            </div>
+          {/if}
         {/if}
 
         <p class="text-micro text-textMuted leading-relaxed" data-testid="turn-checkpoint-restore-note">
@@ -862,7 +1146,7 @@
             {/if}
           </div>
         {:else}
-          {#each filtered as entry (entry.id)}
+          {#each visible as entry (entry.id)}
             {@const omitted = totalOmittedFiles(entry.omissions)}
             {@const isPreviewing = previewTarget?.id === entry.id}
             <div
@@ -910,10 +1194,25 @@
               {/if}
             </div>
           {/each}
-          {#if listData?.truncated}
-            <div class="px-2 py-1 text-micro text-textMuted">
-              Showing {listData.entries.length} of {listData.total} checkpoints.
+          <ListPreviewToggle total={filtered.length} noun="checkpoints" bind:expanded={expanded} />
+          {#if loadMoreError}
+            <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
+              <div>{loadMoreError}</div>
+              <button type="button" class="gp-btn" data-size="sm" onclick={() => void loadMore()}>Try again</button>
             </div>
+          {/if}
+          {#if listData?.has_more}
+            <button
+              type="button"
+              class="gp-btn w-full"
+              data-size="sm"
+              disabled={loadingMore || loading}
+              onclick={() => void loadMore()}
+            >
+              {loadingMore
+                ? "Loading older checkpoints…"
+                : `Load older checkpoints (${listData.entries.length} of ${listData.total})`}
+            </button>
           {/if}
         {/if}
       </div>

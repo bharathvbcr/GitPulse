@@ -6440,6 +6440,8 @@ pub struct OpSnapshotList {
     pub entries: Vec<OpSnapshotSummary>,
     pub total: usize,
     pub truncated: bool,
+    pub has_more: bool,
+    pub next_offset: usize,
 }
 
 /// Caller's reviewed expectation for a single ref during CAS undo.
@@ -7656,6 +7658,17 @@ impl GitWriter {
         repo_path: &str,
         limit: usize,
     ) -> Result<OpSnapshotList, CommandError> {
+        Self::list_op_snapshots_page(repo_path, limit, 0)
+    }
+
+    /// Lists one offset-paginated page of recorded snapshots under
+    /// `refs/gitpulse/ops/*` newest first. `offset` counts readable snapshots,
+    /// the same unit as `total` and `next_offset`.
+    pub fn list_op_snapshots_page(
+        repo_path: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<OpSnapshotList, CommandError> {
         let repo = validate_repo(repo_path)?;
         let live_refs = read_heads_and_tags(&repo)?;
         let live_map: HashMap<String, String> =
@@ -7663,6 +7676,9 @@ impl GitWriter {
         let mut tips = list_op_ref_tips(&repo)?;
         tips.reverse();
 
+        // One batched read for every payload (a single `cat-file --batch`), so
+        // `total` and the page offsets count only snapshots that parse; corrupt
+        // or sequence-mismatched refs never shift a page boundary.
         let oids: Vec<String> = tips.iter().map(|(_, _, oid)| oid.clone()).collect();
         let commits = read_op_payloads_batch(&repo, &oids);
 
@@ -7700,12 +7716,16 @@ impl GitWriter {
             });
         }
         let total = parsed.len();
-        let truncated = total > cap;
-        parsed.truncate(cap);
+        let start = offset.min(total);
+        let entries: Vec<OpSnapshotSummary> = parsed.into_iter().skip(start).take(cap).collect();
+        let next_offset = start + entries.len();
+        let has_more = next_offset < total;
         Ok(OpSnapshotList {
-            entries: parsed,
+            entries,
             total,
-            truncated,
+            truncated: has_more,
+            has_more,
+            next_offset,
         })
     }
 
@@ -9127,14 +9147,24 @@ mod tests {
                 GitWriter::rename_branch(&path, "main", name),
             );
             refused(
-                "get_range_diff (from)",
-                crate::engine::git_reader::GitReader::get_range_diff(&path, name, "main")
-                    .map(|_| ()),
+                "get_compare_diff (from)",
+                crate::engine::git_reader::GitReader::get_compare_diff(
+                    &path,
+                    name,
+                    "main",
+                    crate::engine::git_reader::CompareMode::ThreeDot,
+                )
+                .map(|_| ()),
             );
             refused(
-                "get_range_diff (to)",
-                crate::engine::git_reader::GitReader::get_range_diff(&path, "main", name)
-                    .map(|_| ()),
+                "get_compare_diff (to)",
+                crate::engine::git_reader::GitReader::get_compare_diff(
+                    &path,
+                    "main",
+                    name,
+                    crate::engine::git_reader::CompareMode::ThreeDot,
+                )
+                .map(|_| ()),
             );
         }
     }
@@ -9153,9 +9183,14 @@ mod tests {
                 repo.path(),
                 &["commit", "-q", "-m", "work on the odd branch"],
             );
-            let diff = crate::engine::git_reader::GitReader::get_range_diff(&path, "main", name)
-                .expect("diff")
-                .text;
+            let diff = crate::engine::git_reader::GitReader::get_compare_diff(
+                &path,
+                "main",
+                name,
+                crate::engine::git_reader::CompareMode::ThreeDot,
+            )
+            .expect("diff")
+            .text;
             assert!(diff.contains(file), "{name}: {diff}");
             GitWriter::checkout_branch(&path, "main").expect("back to main");
             // Force: the branch carries a commit main does not have.
@@ -14170,6 +14205,35 @@ mod bound_to_checked_state {
             vec![2, 1],
             "the new ref exists; the locked one stayed"
         );
+        assert_eq!(listed.total, 2);
+        assert!(!listed.has_more);
+        assert_eq!(listed.next_offset, 2);
+
+        let page1 = GitWriter::list_op_snapshots_page(&repo, 1, 0).expect("page 1");
+        assert_eq!(page1.total, 2);
+        assert!(page1.has_more);
+        assert!(page1.truncated);
+        assert_eq!(page1.next_offset, 1);
+        assert_eq!(
+            page1.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![2]
+        );
+
+        let page2 = GitWriter::list_op_snapshots_page(&repo, 1, page1.next_offset).expect("page 2");
+        assert_eq!(page2.total, 2);
+        assert!(!page2.has_more);
+        assert!(!page2.truncated);
+        assert_eq!(page2.next_offset, 2);
+        assert_eq!(
+            page2.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1]
+        );
+
+        let past_end = GitWriter::list_op_snapshots_page(&repo, 5, 99).expect("past end");
+        assert_eq!(past_end.total, 2);
+        assert!(past_end.entries.is_empty());
+        assert!(!past_end.has_more);
+        assert_eq!(past_end.next_offset, 2);
 
         let page = crate::ledger::query_readonly_page(
             &repo,

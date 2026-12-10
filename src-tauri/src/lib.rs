@@ -583,6 +583,11 @@ pub fn run() {
                 workbench::ci_watch::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                 );
+                // Recurring cron and GitHub-triggered workbench routines run
+                // through the same host-owned trust and RateGovernor gates.
+                workbench::routine_scheduler::install(
+                    app.state::<workbench::WorkbenchState>().inner().clone(),
+                );
             }
             // A crash or force-quit leaves its task runs holding their
             // checkouts with no owner left to end them. Release the ones whose
@@ -1033,7 +1038,6 @@ pub fn run() {
             cmd_get_file_diff,
             cmd_get_commit_diff,
             cmd_get_commit_file_diff,
-            cmd_get_range_diff,
             cmd_get_compare_diff,
             cmd_get_compare_files,
             cmd_get_commit_notes,
@@ -1101,9 +1105,12 @@ pub fn run() {
             cmd_get_stack_hierarchy,
             cmd_list_tags,
             cmd_get_reflog,
+            cmd_get_reflog_page,
             cmd_list_turn_checkpoints,
+            cmd_list_turn_checkpoint_files,
             cmd_diff_turn_checkpoint,
             cmd_preview_turn_checkpoint_restore,
+            cmd_diff_turn_checkpoint_file,
             cmd_restore_turn_checkpoint,
             cmd_turn_checkpoint_settings,
             cmd_turn_checkpoint_settings_save,
@@ -1202,10 +1209,14 @@ pub fn run() {
             cmd_github_pr_file_patch,
             cmd_github_pr_review_state,
             cmd_github_pr_review_mutation,
+            cmd_github_pr_commit_diff,
+            cmd_github_pr_timeline,
             cmd_github_pr_action,
             cmd_forge_pr_action,
             cmd_forge_pr_body,
             cmd_github_workflows,
+            cmd_github_run_jobs,
+            cmd_github_job_log,
             cmd_firebase_status,
             cmd_firebase_backends,
             cmd_firebase_rollouts,
@@ -1214,6 +1225,7 @@ pub fn run() {
             cmd_github_rerun_run,
             cmd_github_cancel_run,
             cmd_github_set_default_remote,
+            cmd_github_run_failed_log,
             cmd_ci_local,
             cmd_watch_repo,
             cmd_unwatch_repo,
@@ -1292,6 +1304,7 @@ pub fn run() {
             cmd_ai_pre_review,
             cmd_terminal_spawn,
             cmd_terminal_write,
+            cmd_terminal_write_reference,
             cmd_terminal_deliver_peer,
             cmd_peer_inbox_pending,
             cmd_peer_set_auto_wake,
@@ -1323,6 +1336,7 @@ pub fn run() {
             cmd_rate_limit_resume_cancel,
             cmd_rate_limit_resume_now,
             cmd_terminal_sessions,
+            cmd_terminal_supervision_replay,
             cmd_terminal_transcript,
             cmd_terminal_attach,
             cmd_terminal_detach,
@@ -1414,6 +1428,7 @@ pub fn run() {
             cmd_fleet_snapshot,
             cmd_fleet_record_metrics,
             cmd_markdown_render,
+            cmd_read_markdown_media,
             cmd_docs_refresh,
             cmd_docs_status,
             cmd_docs_search,

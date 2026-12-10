@@ -275,6 +275,21 @@ pub async fn cmd_terminal_sessions(
     .await
 }
 
+/// Replays buffered terminal supervision events (child spawns, redacted
+/// commands, gate verdicts, exits, closes) with `seq > after_seq`, hydrating
+/// both live and recently completed child shells after headless MCP runs.
+#[tauri::command(async)]
+pub async fn cmd_terminal_supervision_replay(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    after_seq: Option<u64>,
+) -> Result<Vec<crate::terminal::supervision::SupervisionEvent>, String> {
+    let cursor = after_seq.unwrap_or(0);
+    crate::terminal::control_async(&state, "terminal_supervision_replay", move |state| {
+        state.supervision_replay(cursor)
+    })
+    .await
+}
+
 /// Shows a session a reloaded page left running in a new tab, from now on on
 /// `on_output`. Refused for a session a tab still holds. When `since_offset`
 /// is supplied and falls inside the host's 512 KiB ring, only unseen delta
@@ -362,6 +377,20 @@ pub async fn cmd_terminal_write(
     binary: Option<bool>,
 ) -> Result<(), String> {
     crate::terminal::write_async(&state, session_id, data, binary.unwrap_or(false)).await
+}
+
+/// Validates and feeds a programmatic reference (element context, `@file`, or
+/// bracketed code block) into a live session's PTY, rejecting C0, DEL, and C1
+/// control characters and single-line newlines on the host before writing.
+#[tauri::command(async)]
+pub async fn cmd_terminal_write_reference(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+    data: String,
+    bracketed: Option<bool>,
+) -> Result<(), String> {
+    crate::terminal::write_reference_async(&state, session_id, data, bracketed.unwrap_or(false))
+        .await
 }
 
 /// Wakes an idle `agy` terminal tab when unread peer messages are waiting in

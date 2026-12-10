@@ -61,7 +61,9 @@ fn standing_of(summary: &MaviSummary, questions_only: bool) -> Standing {
             // An interrupt or cancelled rate-limit wait is not an error alert.
             _ => Standing::Quiet,
         },
-        MaviPhase::Ready | MaviPhase::Working | MaviPhase::Approval => Standing::Quiet,
+        MaviPhase::Ready | MaviPhase::Working | MaviPhase::Approval | MaviPhase::Reconnecting => {
+            Standing::Quiet
+        }
     }
 }
 
@@ -193,6 +195,7 @@ mod tests {
             },
             mode: "bypass".into(),
             model: None,
+            effort: None,
             phase,
             conversation_id: Some("b8617512-2b9a-48b7-9c4f-ec65e24e71fe".into()),
             pending,
@@ -357,6 +360,22 @@ mod tests {
             events,
             ["agent_completed", "prompt_submitted", "agent_completed"]
         );
+    }
+
+    #[test]
+    fn reconnecting_stays_quiet_without_false_done_or_failed_banners() {
+        let events = run(&[
+            (summary(MaviPhase::Working, 0, None, false), false),
+            (
+                summary(MaviPhase::Reconnecting, 0, Some("interrupted"), false),
+                false,
+            ),
+            (
+                summary(MaviPhase::Idle, 0, Some("interrupted"), false),
+                false,
+            ),
+        ]);
+        assert!(events.is_empty());
     }
 
     /// Every event named here must be one the hub knows, or the hub drops it

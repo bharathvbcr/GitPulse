@@ -33,6 +33,7 @@
     FolderGit2,
     GitPullRequest,
     ExternalLink,
+    FileText,
     Play,
     GitBranch,
     Tag,
@@ -48,11 +49,15 @@
     X,
     ChevronDown,
     KeyRound,
+    FileDiff,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
   import ForgeAccountsDrawer from "./forge/ForgeAccountsDrawer.svelte";
+  import RunLogModal from "./github/RunLogModal.svelte";
+  import PullRequestReviewDrawer from "./github/PullRequestReviewDrawer.svelte";
+  import RunInspectorDrawer from "./github/RunInspectorDrawer.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -147,6 +152,18 @@
   let settingDefaultRemote = $state(false);
   /** The repository the remote selection belongs to; a switch starts from its default. */
   let selectedRemoteRepo = "";
+  let runLogOpen = $state(false);
+  let runLogTarget = $state<{ runId: number; title: string; url: string } | null>(null);
+
+  function openRunLog(run: WorkflowRunInfo) {
+    runLogTarget = {
+      runId: run.id,
+      title: run.title || run.name,
+      url: run.url,
+    };
+    runLogOpen = true;
+  }
+  let inspectedRun = $state<WorkflowRunInfo | null>(null);
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
@@ -261,6 +278,8 @@
       }
     });
   });
+  /** The pull request currently open in the full-height review drawer, if any. */
+  let reviewingPr = $state<{ number: number; title: string } | null>(null);
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
@@ -1730,6 +1749,18 @@
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
+                      {#if activeForgeKind === "git_hub"}
+                      <button
+                        type="button"
+                        onclick={() => (reviewingPr = { number: pr.number, title: pr.title })}
+                        class="gp-icon-btn hover:text-accent"
+                        title="Open PR review drawer"
+                        aria-label={`Open review drawer for pull request #${pr.number}`}
+                        data-testid="pr-open-review-drawer"
+                      >
+                        <FileDiff size={14} />
+                      </button>
+                      {/if}
                       <button
                         type="button"
                         onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
@@ -1788,6 +1819,9 @@
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
                       onWorktreeOpened={(message) => openedInWorktree(message)}
                       onBusyChange={(busy) => (detailBusy = busy)}
+                      onOpenReviewDrawer={activeForgeKind === "git_hub"
+                        ? () => (reviewingPr = { number: pr.number, title: pr.title })
+                        : undefined}
                     />
                   {/if}
                   </div>
@@ -1826,6 +1860,17 @@
             {/if}
           {/if}
         </section>
+
+        {#if reviewingPr && $repoStore.currentPath && activeForgeKind === "git_hub"}
+          <PullRequestReviewDrawer
+            repoPath={$repoStore.currentPath}
+            number={reviewingPr.number}
+            slug="{ctx.owner}/{ctx.repo}"
+            remoteName={selectedRemote}
+            initialTitle={reviewingPr.title}
+            onClose={() => (reviewingPr = null)}
+          />
+        {/if}
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
@@ -2152,7 +2197,14 @@
             <div class={compactRunRows ? "space-y-1" : "space-y-2"}>
               {#each previewedRuns as run (run.id)}
                 <div class="{compactRunRows ? 'px-2.5 py-1.5 rounded-xl' : 'p-3 rounded-2xl'} bg-surface border border-edge shadow-card flex items-start justify-between gap-3 transition-colors hover:border-accent/35">
-                  <div class="min-w-0">
+                  <button
+                    type="button"
+                    class="min-w-0 flex-1 text-left {isGitHubForge ? 'cursor-pointer' : 'cursor-default'}"
+                    onclick={() => { if (isGitHubForge) inspectedRun = run; }}
+                    title="Inspect jobs and failure logs"
+                    aria-label={`Inspect jobs for ${run.title || run.name}`}
+                    data-testid="github-run-inspect-row"
+                  >
                     <div class="flex items-center gap-2 text-textPrimary font-medium {compactRunRows ? 'text-sm leading-tight' : ''}">
                       <Play size={14} class="text-accent shrink-0" />
                       <span class="truncate">{run.title || run.name}</span>
@@ -2167,8 +2219,32 @@
                       {/if}
                       <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
                     </div>
-                  </div>
+                  </button>
                   <div class="flex items-center gap-1 shrink-0">
+                    {#if isGitHubForge && run.outcome === "failed"}
+                      <button
+                        type="button"
+                        onclick={() => openRunLog(run)}
+                        class="gp-icon-btn" data-tone="danger"
+                        data-testid="run-view-failed-log"
+                        title="View failed log"
+                        aria-label={`View failed log for ${run.title || run.name}`}
+                      >
+                        <FileText size={13} />
+                      </button>
+                    {/if}
+                    {#if isGitHubForge}
+                      <button
+                        type="button"
+                        onclick={() => (inspectedRun = run)}
+                        class="gp-btn"
+                        data-size="sm"
+                        title="Inspect jobs and step logs"
+                        data-testid="github-run-inspect-btn"
+                      >
+                        Jobs
+                      </button>
+                    {/if}
                     {#if canCancelRun(run)}
                       <button
                         type="button"
@@ -2389,4 +2465,21 @@
       }}
     />
   {/if}
+  <RunLogModal
+    bind:open={runLogOpen}
+    repoPath={$repoStore.currentPath ?? ""}
+    runId={runLogTarget?.runId ?? null}
+    title={runLogTarget?.title ?? ""}
+    url={runLogTarget?.url ?? ""}
+  />
+  <RunInspectorDrawer
+    open={inspectedRun !== null}
+    repoPath={$currentRepoPath ?? ""}
+    runId={inspectedRun?.id ?? null}
+    title={inspectedRun?.title || inspectedRun?.name || ""}
+    subtitle={inspectedRun ? [inspectedRun.name, inspectedRun.head_branch, inspectedRun.event].filter(Boolean).join(" · ") : ""}
+    runUrl={inspectedRun?.url ?? ""}
+    cacheKey={inspectedRun?.updated_at ?? ""}
+    onClose={() => (inspectedRun = null)}
+  />
 </div>

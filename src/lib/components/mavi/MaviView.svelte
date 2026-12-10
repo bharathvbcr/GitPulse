@@ -27,6 +27,7 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { askConfirm } from "../../stores/modalStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_HOST_AUTO_RETRIES, MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { describeError } from "../../ui/copy/describeFailure";
@@ -340,8 +341,49 @@
 
   async function confirmEndSession(
     key: string,
-    opts: { summarize: boolean; engine: MaviSummaryEngine; model: string },
+    opts: {
+      summarize: boolean;
+      engine: MaviSummaryEngine;
+      model: string;
+      removeWorktree: boolean;
+      deleteBranch: boolean;
+    },
   ) {
+    if (opts.removeWorktree) {
+      const result = await maviStore.forget(key, {
+        removeWorktree: true,
+        deleteBranch: opts.deleteBranch,
+        forceWorktree: false,
+      });
+      if (result.ok) {
+        for (const notice of result.notices) toastStore.warning(notice);
+        return;
+      }
+      if (result.dirtyBlocked) {
+        const force = await askConfirm({
+          title: "Uncommitted changes blocked worktree removal",
+          message:
+            `${result.error ?? "This worktree has uncommitted or untracked files."} ` +
+            "The thread and worktree were kept. Choose Cancel to keep them, or Force remove to permanently discard uncommitted files and delete the worktree.",
+          confirmLabel: "Force remove worktree",
+          destructive: true,
+        });
+        if (!force) return;
+        const forced = await maviStore.forget(key, {
+          removeWorktree: true,
+          deleteBranch: opts.deleteBranch,
+          forceWorktree: true,
+        });
+        if (!forced.ok) {
+          toastStore.warning(forced.error ?? "Couldn't force-remove the worktree; the thread was kept.");
+          return;
+        }
+        for (const notice of forced.notices) toastStore.warning(notice);
+        return;
+      }
+      toastStore.warning(result.error ?? "Couldn't remove the worktree; the thread was kept.");
+      return;
+    }
     try {
       await maviStore.stop(key);
     } catch (e) {
@@ -556,6 +598,7 @@
     title={endDialogTarget?.title ?? ""}
     working={endDialogTarget?.working ?? false}
     hasActivity={endDialogTarget?.hasActivity ?? false}
+    ownedWorktree={endDialogTarget?.ownedWorktree ?? null}
     onConfirm={(opts) => {
       const target = endDialogTarget;
       endDialogTarget = null;

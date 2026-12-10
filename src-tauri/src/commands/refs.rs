@@ -296,8 +296,12 @@ pub async fn cmd_publish_release(
 pub async fn cmd_list_op_snapshots(
     repo_path: String,
     limit: Option<usize>,
+    offset: Option<usize>,
 ) -> Result<crate::engine::OpSnapshotList, IpcError> {
-    off_thread(move || GitWriter::list_op_snapshots(&repo_path, limit.unwrap_or(50))).await
+    off_thread(move || {
+        GitWriter::list_op_snapshots_page(&repo_path, limit.unwrap_or(50), offset.unwrap_or(0))
+    })
+    .await
 }
 
 #[tauri::command(async)]

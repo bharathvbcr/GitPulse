@@ -82,7 +82,7 @@ pub use git_reader::{
     BranchPage, BranchStatsReport, BranchStatsUpdate, CodeAgeDistribution, CommitDetails,
     CommitFileChange, DoraReport, FileStatus, GitReader, KnowledgeReport, OrphanedFile,
     PulseCommitSummary, PulseExtensionChurn, PulseFileChurn, PulseReport, ReflogEntry,
-    RepoLanguageStat, TagInfo, TagList,
+    ReflogPage, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
     CommitOptions, CommitSigningConfig, CommitSigningMode, GitWriter, OpRefEntry, OpSnapshotList,

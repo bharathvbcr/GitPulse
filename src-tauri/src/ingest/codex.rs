@@ -145,9 +145,113 @@ impl TranscriptSource for CodexSource {
     }
 }
 
+/// Resolves Codex rollout session directories using the same precedence as
+/// [`CodexSource::roots`]: `GITPULSE_CODEX_TRANSCRIPT_ROOT` wins over
+/// `CODEX_HOME/sessions`, which falls back to `~/.codex/sessions`.
+pub(crate) fn codex_session_roots() -> Vec<PathBuf> {
+    if let Some(path) = std::env::var_os(ROOT_ENV).filter(|p| !p.is_empty()) {
+        return vec![PathBuf::from(path)];
+    }
+    let home = std::env::var_os("CODEX_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| super::dirs_home().map(|home| home.join(".codex")));
+    home.into_iter().map(|h| h.join("sessions")).collect()
+}
+
+/// Maximum number of directories/files examined when probing Codex rollout
+/// transcripts so a corrupted or huge directory tree fails closed as
+/// `Transcript::Unknown` instead of hanging or falsely reporting `Absent`.
+const MAX_CODEX_PROBE_ENTRIES: usize = 16_384;
+/// Maximum recursion depth under `$CODEX_HOME/sessions` (`YYYY/MM/DD/<file>`).
+const MAX_CODEX_PROBE_DEPTH: usize = 4;
+
+/// Probes Codex rollout directories (`YYYY/MM/DD/rollout-<time>-<uuid>.jsonl`)
+/// for a non-empty transcript belonging to canonical UUID `session_id` whose
+/// first line is a valid Codex `session_meta` envelope.
+pub(crate) fn search_codex_roots(
+    roots: &[PathBuf],
+    session_id: &str,
+) -> crate::workbench::conversation::Transcript {
+    use crate::workbench::conversation::Transcript;
+
+    if roots.is_empty() {
+        return Transcript::Unknown("Codex home directory could not be determined.".into());
+    }
+    let sid = session_id.trim().to_ascii_lowercase();
+    let suffix_dash = format!("-{sid}.jsonl");
+    let exact_name = format!("{sid}.jsonl");
+    let mut visited = 0usize;
+    let mut first_error: Option<String> = None;
+
+    for root in roots {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    first_error
+                        .get_or_insert_with(|| format!("cannot read {}: {err}", dir.display()));
+                    continue;
+                }
+            };
+            for entry in entries {
+                visited += 1;
+                if visited > MAX_CODEX_PROBE_ENTRIES {
+                    first_error.get_or_insert_with(|| {
+                        format!(
+                            "Codex sessions directory exceeded {MAX_CODEX_PROBE_ENTRIES} entries while probing {sid}"
+                        )
+                    });
+                    return Transcript::Unknown(first_error.unwrap());
+                }
+                let Ok(entry) = entry else {
+                    first_error.get_or_insert_with(|| {
+                        format!("could not read entry in {}", dir.display())
+                    });
+                    continue;
+                };
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if ft.is_dir() {
+                    if depth < MAX_CODEX_PROBE_DEPTH {
+                        stack.push((path, depth + 1));
+                    }
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str().map(str::to_ascii_lowercase) else {
+                    continue;
+                };
+                if name == exact_name || name.ends_with(&suffix_dash) {
+                    let Ok(meta) = entry.metadata() else {
+                        first_error
+                            .get_or_insert_with(|| format!("could not stat {}", path.display()));
+                        continue;
+                    };
+                    if meta.len() > 0 && first_line_is_session_meta(&path) {
+                        return Transcript::Found;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(why) = first_error {
+        Transcript::Unknown(why)
+    } else {
+        Transcript::Absent
+    }
+}
+
 /// Whether the file's first line is a Codex `session_meta` envelope: the one
 /// thing no Claude transcript starts with.
-fn first_line_is_session_meta(path: &Path) -> bool {
+pub(crate) fn first_line_is_session_meta(path: &Path) -> bool {
     use std::io::{BufRead, Read};
     let Ok(file) = std::fs::File::open(path) else {
         return false;

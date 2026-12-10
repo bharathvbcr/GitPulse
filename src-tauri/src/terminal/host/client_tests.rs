@@ -476,6 +476,7 @@ fn unavailable_host_client_fails_closed_and_reports_reason() {
         "The terminal host has no directory: missing AppData".to_owned(),
         Default::default(),
         Default::default(),
+        Default::default(),
     );
     assert_eq!(
         client.trouble(),
@@ -506,6 +507,7 @@ fn cold_detach_and_shutdown_do_not_spawn_host_when_socket_absent() {
             detached_shell_ttl: None,
             log_dir: None,
         },
+        Default::default(),
         Default::default(),
         Default::default(),
         move |_| {
@@ -1008,6 +1010,7 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         },
         Default::default(),
         Default::default(),
+        Default::default(),
         starter,
     );
     let connected = client.connect();
@@ -1152,6 +1155,7 @@ fn failed_attach_tracked_restores_viewed_state_and_allows_reattach() {
             idle_exit: None,
             log_dir: None,
         },
+        Default::default(),
         Default::default(),
         Default::default(),
         |_| Err("test starter should not be invoked".into()),

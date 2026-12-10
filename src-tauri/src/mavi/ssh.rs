@@ -307,6 +307,261 @@ pub(crate) fn run_remote(
     super::worktree::run_capped_with(&program, &refs, None, deadline, max, confine_env)
 }
 
+/// Maximum size of a single file staged onto a remote SSH host (20 MiB).
+pub(crate) const MAX_STAGED_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Maximum cumulative size of all files staged in a single turn (50 MiB).
+pub(crate) const MAX_STAGED_TURN_BYTES: u64 = 50 * 1024 * 1024;
+/// Transfer timeout for staging one attachment over SSH.
+pub(crate) const STAGE_DEADLINE: Duration = Duration::from_secs(30);
+/// Best-effort timeout for cleaning up a remote session's staging directory.
+pub(crate) const CLEANUP_DEADLINE: Duration = Duration::from_secs(10);
+const MAX_STAGE_OUTPUT: usize = 8 * 1024;
+const REMOTE_STAGING_ROOT: &str = "/tmp/mavi-attachments";
+
+/// Builds the private per-session remote staging directory path under
+/// `/tmp/mavi-attachments/<session_id>`.
+pub(crate) fn remote_staging_dir(session_id: &str) -> Result<String, String> {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("Invalid session id for remote attachment staging.".into());
+    }
+    Ok(format!("{REMOTE_STAGING_ROOT}/{trimmed}"))
+}
+
+/// Sanitizes an attachment filename into a safe POSIX basename with no path
+/// separators, traversal segments, leading dots, or shell metacharacters.
+pub(crate) fn sanitize_staged_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name).trim();
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while cleaned.starts_with('.') {
+        cleaned.remove(0);
+    }
+    if cleaned.len() > 120 {
+        cleaned.truncate(120);
+    }
+    let cleaned = cleaned.trim_matches('_');
+    if cleaned.is_empty() {
+        "attachment".to_owned()
+    } else {
+        cleaned.to_owned()
+    }
+}
+
+/// Builds the remote path for one staged attachment using a unique prefix and
+/// sanitized basename inside the session's staging directory.
+pub(crate) fn remote_staged_path(
+    staging_dir: &str,
+    unique_prefix: &str,
+    display_name: &str,
+) -> Result<String, String> {
+    if !staging_dir.starts_with(&format!("{REMOTE_STAGING_ROOT}/"))
+        || staging_dir.contains("..")
+        || staging_dir.chars().any(char::is_control)
+    {
+        return Err("Invalid remote staging directory.".into());
+    }
+    let prefix: String = unique_prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(32)
+        .collect();
+    let prefix = if prefix.is_empty() {
+        "att".to_owned()
+    } else {
+        prefix
+    };
+    let safe_name = sanitize_staged_filename(display_name);
+    Ok(format!("{staging_dir}/{prefix}-{safe_name}"))
+}
+
+/// Builds the POSIX script wrapped in [`in_sh`] that creates `staging_dir`
+/// with `0700` permissions and writes stdin bytes into `remote_file`.
+pub(crate) fn remote_stage_command(staging_dir: &str, remote_file: &str) -> String {
+    let script = format!(
+        "umask 077 && mkdir -p -- {dir} && chmod 0700 -- {dir} && cat > {file}",
+        dir = quote(staging_dir),
+        file = quote(remote_file),
+    );
+    in_sh(&script)
+}
+
+/// Builds the POSIX script wrapped in [`in_sh`] that removes a session's
+/// remote staging directory under `/tmp/mavi-attachments/`.
+pub(crate) fn remote_cleanup_command(staging_dir: &str) -> Result<String, String> {
+    let expected_prefix = format!("{REMOTE_STAGING_ROOT}/");
+    if !staging_dir.starts_with(&expected_prefix)
+        || staging_dir.len() <= expected_prefix.len()
+        || staging_dir.contains("..")
+        || staging_dir.chars().any(char::is_control)
+    {
+        return Err("Refusing to clean up path outside /tmp/mavi-attachments/.".into());
+    }
+    Ok(in_sh(&format!("rm -rf -- {}", quote(staging_dir))))
+}
+
+/// Runs `remote` on `host` with [`SSH_OPTIONS`], confined environment, a
+/// bounded deadline, and `stdin_bytes` streamed to the remote command's stdin.
+pub(crate) fn run_remote_with_stdin(
+    host: &str,
+    remote: &str,
+    stdin_bytes: &[u8],
+    deadline: Duration,
+    max_output: usize,
+) -> Result<(bool, Vec<u8>, Vec<u8>), String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    let program = crate::engine::process::find_external_tool("ssh")
+        .ok_or_else(|| "ssh is not installed on this computer.".to_string())?;
+    let args = ssh_args(host, remote);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let mut cmd = crate::engine::process::build_capture_command(
+        &program,
+        &refs,
+        None,
+        &[("GIT_OPTIONAL_LOCKS", "0"), ("GIT_TERMINAL_PROMPT", "0")],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    confine_env(&mut cmd);
+    let run = crate::engine::process::run_bounded_capped(
+        cmd,
+        "ssh",
+        deadline,
+        Some(stdin_bytes),
+        max_output,
+    )
+    .map_err(|e| format!("Could not run ssh: {}", e.message()))?;
+    match &run.incomplete {
+        None | Some(crate::engine::process::Incomplete::OverCap(_)) => {
+            Ok((run.success, run.stdout, run.stderr))
+        }
+        Some(crate::engine::process::Incomplete::Deadline { .. }) => Err(format!(
+            "Uploading attachment over SSH took longer than {}s.",
+            deadline.as_secs()
+        )),
+        Some(other) => Err(format!("ssh output {}", other.describe())),
+    }
+}
+
+/// Stages raw bytes onto `host` under `/tmp/mavi-attachments/<session_id>/`
+/// with `0700` directory permissions and `0600` file permissions.
+pub(crate) fn stage_bytes(
+    host: &str,
+    session_id: &str,
+    bytes: &[u8],
+    display_name: &str,
+    unique_prefix: &str,
+    deadline: Duration,
+) -> Result<(String, u64), String> {
+    let size = bytes.len() as u64;
+    if size > MAX_STAGED_FILE_BYTES {
+        return Err(format!(
+            "Attachment {display_name} exceeds the {} MiB SSH upload limit.",
+            MAX_STAGED_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let staging_dir = remote_staging_dir(session_id)?;
+    let remote_file = remote_staged_path(&staging_dir, unique_prefix, display_name)?;
+    let remote_cmd = remote_stage_command(&staging_dir, &remote_file);
+    let (ok, _stdout, stderr) =
+        run_remote_with_stdin(host, &remote_cmd, bytes, deadline, MAX_STAGE_OUTPUT)?;
+    if !ok {
+        let detail = String::from_utf8_lossy(&stderr);
+        let first = detail
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("remote write failed");
+        let snippet: String = first.chars().take(240).collect();
+        return Err(format!(
+            "Couldn't stage attachment {display_name} on {host}: {snippet}"
+        ));
+    }
+    Ok((remote_file, size))
+}
+
+/// Reads a local regular file (bounded by [`MAX_STAGED_FILE_BYTES`]) and stages
+/// it onto `host` under `/tmp/mavi-attachments/<session_id>/`.
+pub(crate) fn stage_file(
+    host: &str,
+    session_id: &str,
+    local_path: &Path,
+    display_name: &str,
+    unique_prefix: &str,
+    deadline: Duration,
+) -> Result<(String, u64), String> {
+    let file = std::fs::File::open(local_path)
+        .map_err(|e| format!("Couldn't read attachment {display_name}: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Couldn't inspect attachment {display_name}: {e}"))?;
+    if meta.is_dir() {
+        return Err(
+            "Directory attachments are not supported on remote SSH threads; attach individual files instead."
+                .into(),
+        );
+    }
+    if !meta.is_file() {
+        return Err(format!(
+            "Attachment {display_name} is not a regular file and cannot be staged over SSH."
+        ));
+    }
+    if meta.len() > MAX_STAGED_FILE_BYTES {
+        return Err(format!(
+            "Attachment {display_name} exceeds the {} MiB SSH upload limit.",
+            MAX_STAGED_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let cap = usize::try_from(meta.len()).unwrap_or(MAX_STAGED_FILE_BYTES as usize);
+    let mut buf = Vec::with_capacity(cap);
+    file.take(MAX_STAGED_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Couldn't read attachment {display_name}: {e}"))?;
+    if buf.len() as u64 > MAX_STAGED_FILE_BYTES {
+        return Err(format!(
+            "Attachment {display_name} exceeds the {} MiB SSH upload limit.",
+            MAX_STAGED_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    stage_bytes(
+        host,
+        session_id,
+        &buf,
+        display_name,
+        unique_prefix,
+        deadline,
+    )
+}
+
+/// Removes a session's remote staging directory best-effort over SSH.
+pub(crate) fn cleanup_staging_dir(host: &str, session_id: &str) -> Result<(), String> {
+    let staging_dir = remote_staging_dir(session_id)?;
+    let cmd = remote_cleanup_command(&staging_dir)?;
+    let (ok, _, _) = run_remote(host, &cmd, CLEANUP_DEADLINE, MAX_STAGE_OUTPUT)?;
+    if !ok {
+        return Err(format!(
+            "Remote staging cleanup exited non-zero for {staging_dir}."
+        ));
+    }
+    Ok(())
+}
+
 /// How long a remote fingerprint may take: a connection, then `git status`.
 const REMOTE_STATUS_DEADLINE: Duration = Duration::from_secs(20);
 
@@ -1820,5 +2075,96 @@ exec /usr/bin/stat -f "$fmt" -- "$@""#,
         );
         assert_eq!(ok_kind, MaviProbeKind::Ok);
         assert_eq!(ok_root.as_deref(), Some("/home/dev/repo"));
+    }
+
+    #[test]
+    fn staging_filename_sanitization_prevents_traversal_and_shell_injection() {
+        assert_eq!(sanitize_staged_filename("stack.log"), "stack.log");
+        assert_eq!(sanitize_staged_filename("../../etc/passwd"), "passwd");
+        assert_eq!(
+            sanitize_staged_filename("..hidden$(rm -rf /);'file'.txt"),
+            "file_.txt"
+        );
+        assert_eq!(
+            sanitize_staged_filename("..hidden$(id);'file'.txt"),
+            "hidden__id___file_.txt"
+        );
+        assert_eq!(sanitize_staged_filename("..."), "attachment");
+        assert_eq!(sanitize_staged_filename(""), "attachment");
+        assert_eq!(
+            sanitize_staged_filename(r"C:\Users\me\my report (1).pdf"),
+            "my_report__1_.pdf"
+        );
+    }
+
+    #[test]
+    fn staging_dir_and_commands_quote_paths_and_enforce_bounds() {
+        let dir = remote_staging_dir("mavi-1700000000000-1").unwrap();
+        assert_eq!(dir, "/tmp/mavi-attachments/mavi-1700000000000-1");
+        assert!(remote_staging_dir("../escape").is_err());
+        assert!(remote_staging_dir("bad;id").is_err());
+        assert!(remote_staging_dir("").is_err());
+
+        let file = remote_staged_path(&dir, "t1-0", "../weird 'name'.log").unwrap();
+        assert_eq!(
+            file,
+            "/tmp/mavi-attachments/mavi-1700000000000-1/t1-0-weird__name_.log"
+        );
+
+        let stage_cmd = remote_stage_command(&dir, &file);
+        assert!(stage_cmd.starts_with("exec sh -c "));
+        assert!(stage_cmd.contains("umask 077"));
+        assert!(stage_cmd.contains("chmod 0700"));
+        assert!(stage_cmd.contains("mkdir -p --"));
+        assert!(stage_cmd.contains("cat >"));
+
+        let cleanup_cmd = remote_cleanup_command(&dir).unwrap();
+        assert!(cleanup_cmd.starts_with("exec sh -c "));
+        assert!(cleanup_cmd.contains("rm -rf --"));
+        assert!(remote_cleanup_command("/tmp").is_err());
+        assert!(remote_cleanup_command("/tmp/mavi-attachments/../other").is_err());
+    }
+
+    #[test]
+    fn stage_bytes_and_stage_file_enforce_size_and_directory_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("folder");
+        std::fs::create_dir(&sub).unwrap();
+        let err = stage_file(
+            "devbox",
+            "mavi-1-1",
+            &sub,
+            "folder",
+            "0",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("Directory attachments are not supported"));
+
+        let huge_path = dir.path().join("huge.bin");
+        let f = std::fs::File::create(&huge_path).unwrap();
+        f.set_len(MAX_STAGED_FILE_BYTES + 1).unwrap();
+        let err = stage_file(
+            "devbox",
+            "mavi-1-1",
+            &huge_path,
+            "huge.bin",
+            "0",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("20 MiB"));
+
+        let oversized = vec![0u8; MAX_STAGED_FILE_BYTES as usize + 1];
+        let err = stage_bytes(
+            "devbox",
+            "mavi-1-1",
+            &oversized,
+            "big.bin",
+            "0",
+            Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(err.contains("20 MiB"));
     }
 }

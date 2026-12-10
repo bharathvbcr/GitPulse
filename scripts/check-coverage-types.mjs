@@ -198,7 +198,7 @@ export const CONTRACTS = Object.freeze([
   { label: "file-write", rustPath: rust("engine", "git_cli.rs"), tsPath: ts("files", "types.ts"), structs: ["SavedFile"] },
   { label: "markdown-render", rustPath: rust("markdown", "mod.rs"), tsPath: ts("files", "markdevRender.ts"), structs: ["RenderedMarkdown", "MarkdownHeading", "FrontmatterField"] },
   { label: "language-detect", rustPath: rust("analyzer", "language.rs"), tsPath: ts("files", "types.ts"), structs: ["LanguageInfo"] },
-  { label: "reflog", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("branches", "types.ts"), structs: ["ReflogEntry", "ResetPreview", "PreviewCommit"] },
+  { label: "reflog", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("branches", "types.ts"), structs: ["ReflogEntry", "ReflogPage", "ResetPreview", "PreviewCommit"] },
   { label: "worktrees", rustPath: rust("engine", "worktree.rs"), tsPath: ts("branches", "types.ts"), structs: ["WorktreeInfo", "WorktreeCreated", "MergeTeardownResult", "WorktreeRemoval"] },
   // The pull request opened in its own worktree: `update_error` decides whether
   // the notice says the branch is the pull request head.
@@ -243,8 +243,8 @@ export const CONTRACTS = Object.freeze([
   { label: "native rendering", rustPath: rust("native_rendering.rs"), tsPath: ts("desktop", "nativeRendering.ts"), structs: ["FlagStatus", "NativeRenderingStatus"] },
   { label: "repository trust", rustPath: rust("repository_trust.rs"), tsPath: ts("repos", "repositoryTrust.ts"), structs: ["TrustPreview"] },
   { label: "ci-local", rustPath: rust("ci_local.rs"), tsPath: ts("github", "types.ts"), structs: ["CiLocalReport"] },
-  { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "WorkflowsPage"] },
-  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestDetail", "PullRequestDiff", "PullRequestReviewComment", "PullRequestReviewThread", "PullRequestReviewThreads", "PrReviewInlineComment", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFilePatch", "PullRequestsPage", "IssuesPage", "ReleasesPage", "WorkflowRunsPage", "GitHubRepoItem", "GitHubRepoListReport"] },
+  { label: "workflows", rustPath: rust("github", "actions.rs"), tsPath: ts("github", "types.ts"), structs: ["WorkflowsReport", "WorkflowsPage", "WorkflowRunLog", "WorkflowJobStep", "WorkflowJobInfo", "WorkflowRunJobs", "WorkflowJobLog"] },
+  { label: "github", rustPath: rust("github", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["GitHubContext", "PullRequestInfo", "WorkflowRunInfo", "GitHubRunsReport", "PullRequestCommit", "PullRequestCheck", "PullRequestComment", "PullRequestReview", "PullRequestDetail", "PullRequestDiff", "PullRequestTimelineItem", "PullRequestReviewer", "PullRequestTimelinePage", "PullRequestReviewComment", "PullRequestReviewThread", "PullRequestReviewThreads", "PrReviewInlineComment", "PullRequestFileEntry", "PullRequestFilesPage", "PullRequestFilePatch", "PullRequestsPage", "IssuesPage", "ReleasesPage", "WorkflowRunsPage", "GitHubRepoItem", "GitHubRepoListReport"] },
   { label: "remote-context", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("github", "types.ts"), structs: ["RemoteContext"] },
   { label: "forge-core", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeCapabilities", "ForgeRepoRef", "NamedForgeRemote", "ForgePipelineRun", "ForgeNoteReceipt"] },
   { label: "forge-accounts", rustPath: rust("github", "forge", "accounts.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeAccountView", "ForgeAuthTestResult"] },
@@ -416,7 +416,7 @@ export const CONTRACTS = Object.freeze([
   // Turn checkpoints (`refs/gitpulse/turns/`): `omissions` is how a partial
   // checkpoint says so, and a renamed field there would read as complete.
   { label: "turn-checkpoint-settings", rustPath: rust("tool_config.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointSettings"] },
-  { label: "turn-checkpoints", rustPath: rust("engine", "turn_checkpoint.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointList", "TurnCheckpointSummary", "Omissions", "TurnCheckpointDiff", "TurnCheckpointRestore"] },
+  { label: "turn-checkpoints", rustPath: rust("engine", "turn_checkpoint.rs"), tsPath: ts("diff", "turnCheckpoints.ts"), structs: ["TurnCheckpointList", "TurnCheckpointSummary", "Omissions", "TurnCheckpointDiff", "TurnCheckpointRestore", "TurnCheckpointFileEntry", "TurnCheckpointFileList"] },
   { label: "worktree-merge-batch", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("workbench", "attemptWorktree.ts"), structs: ["WorktreeMergeBatchLane", "WorktreeMergeBatchOutcome", "WorktreeMergeBatchResult"] },
   { label: "conflict-proposal-session", rustPath: rust("diff", "conflict_session.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalSessionFile", "ProposalSessionSnapshot", "ResolvedProposalTree"] },
   { label: "conflict-proposal-request", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalFileResolutionInput", "BuildProposalTreeInput"] },

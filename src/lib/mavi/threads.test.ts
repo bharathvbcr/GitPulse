@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   canonicalLocalRoot,
+  ownedMaviWorktreeOf,
   disambiguatedTargetLabels,
   readThreadRecords,
+  STATUS_LABEL,
   statusTone,
   targetGroupKey,
   targetLabel,
@@ -188,6 +190,61 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("persists worktree ownership metadata and rejects incomplete ownedByMavi records", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("owned", {
+        target: { kind: "local", root: "/code/app.wt-fix" },
+        parentRepo: "/code/app",
+        worktreePath: "/code/app.wt-fix",
+        branch: "mavi/fix-1234",
+        ownedByMavi: true,
+      }),
+      record("incomplete", {
+        target: { kind: "local", root: "/code/app" },
+        ownedByMavi: true,
+      }),
+      record("ssh-owned", {
+        target: { kind: "ssh", host: "gpu", dir: "~/app" },
+        parentRepo: "/code/app",
+        worktreePath: "/code/app.wt-ssh",
+        branch: "mavi/ssh-1234",
+        ownedByMavi: true,
+      }),
+    ]);
+
+    const loaded = readThreadRecords(storage);
+    const owned = loaded.find((r) => r.key === "owned")!;
+    const incomplete = loaded.find((r) => r.key === "incomplete")!;
+    const sshOwned = loaded.find((r) => r.key === "ssh-owned")!;
+
+    expect(owned.ownedByMavi).toBe(true);
+    expect(owned.parentRepo).toBe("/code/app");
+    expect(owned.worktreePath).toBe("/code/app.wt-fix");
+    expect(owned.branch).toBe("mavi/fix-1234");
+    expect(ownedMaviWorktreeOf(owned)).toEqual({
+      parentRepo: "/code/app",
+      worktreePath: "/code/app.wt-fix",
+      branch: "mavi/fix-1234",
+    });
+
+    expect(incomplete.ownedByMavi).toBeUndefined();
+    expect(ownedMaviWorktreeOf(incomplete)).toBeNull();
+    expect(sshOwned.ownedByMavi).toBeUndefined();
+    expect(ownedMaviWorktreeOf(sshOwned)).toBeNull();
+  });
+
+  it("persists valid effort levels and drops unknown ones", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("with-effort", { effort: "xhigh", lastActivityAt: 10 }),
+      record("bad-effort", { effort: "turbo" as never, lastActivityAt: 5 }),
+    ]);
+    const read = readThreadRecords(storage);
+    expect(read[0]!.effort).toBe("xhigh");
+    expect(read[1]!.effort).toBeUndefined();
+  });
 });
 
 describe("labels", () => {
@@ -262,5 +319,17 @@ describe("labels", () => {
     expect(threadStatus(rec, idleSummary, null, true, 0)).toBe("idle");
     expect(threadStatus(rec, idleSummary, null, true, 2)).toBe("needs_you");
     expect(threadStatus(rec, { ...idleSummary, phase: "working" }, null, true, 1)).toBe("needs_you");
+  });
+
+  it("maps reconnecting phase to reconnecting status with warn tone", () => {
+    const status = threadStatus(
+      { seenAt: 0 },
+      { phase: "reconnecting", last_activity_ms: 10, background_tasks: 0, exit_ok: false },
+      null,
+      false,
+    );
+    expect(status).toBe("reconnecting");
+    expect(STATUS_LABEL[status]).toBe("Reconnecting");
+    expect(statusTone(status)).toBe("warn");
   });
 });

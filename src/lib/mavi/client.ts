@@ -5,6 +5,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type { FilePatch } from "../diff/patchBuilder";
+import type { EffortLevel } from "../terminal/agentDefaults";
 import type {
   HarnessDescriptor,
   MaviAttachmentInfo,
@@ -54,6 +55,10 @@ export const MAVI_SSH_MODE_NOTE =
 export const MAVI_UNGATED_MODE_NOTE =
   "Waylode's command gate is not active for this thread, so it offers Plan only, Ask first and Edit files.";
 
+/** Shown when the active isolation posture (Contained or Container) prohibits Bypass mode. */
+export const MAVI_ISOLATION_BYPASS_NOTE =
+  "Bypass is disabled while runtime isolation is Contained or Container.";
+
 /** The modes a thread may choose from: all of them when command-gated locally, three when remote or ungated. */
 export function maviModesFor(remote: boolean, ungated = false): readonly (typeof MAVI_MODES)[number][] {
   return remote || ungated ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
@@ -66,6 +71,7 @@ export interface StartRequest {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  effort?: EffortLevel;
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;

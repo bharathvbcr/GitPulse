@@ -58,6 +58,11 @@ pub struct AcpLaunchConfig {
     pub permission_timeout: Duration,
     pub client_info: AcpClientInfo,
     pub client_capabilities: AcpClientCapabilities,
+    /// Optional Waylode isolation spec applied before spawning the ACP binary.
+    /// Under `Contained` posture, `AcpClient::spawn` wraps the binary with
+    /// `isolation::os_sandbox::wrap_command` and strips host credential/socket
+    /// variables, failing closed if the OS sandbox binary is unavailable.
+    pub isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 }
 
 impl AcpLaunchConfig {
@@ -72,6 +77,7 @@ impl AcpLaunchConfig {
             permission_timeout: DEFAULT_PERMISSION_TIMEOUT,
             client_info: AcpClientInfo::default(),
             client_capabilities: AcpClientCapabilities::default(),
+            isolation: None,
         }
     }
 }
@@ -435,30 +441,104 @@ impl Drop for AcpClient {
     }
 }
 
+/// Builds the `std::process::Command` for an ACP child process, wrapping it in
+/// Waylode's OS sandbox (`isolation::os_sandbox::wrap_command_with_binary_check`)
+/// and stripping host credential/socket variables whenever `config.isolation`
+/// requests a non-`Native` posture.
+fn build_acp_command_with_binary_check<F>(
+    config: &AcpLaunchConfig,
+    binary_exists: F,
+) -> Result<std::process::Command, AcpError>
+where
+    F: Fn(&str) -> bool,
+{
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+    if let Some(spec) = &config.isolation {
+        if spec.posture != crate::isolation::policy::IsolationPosture::Native {
+            let extended_path =
+                crate::engine::process::extended_child_path(path_var.as_deref(), home.as_deref());
+            let resolved_program = crate::engine::process::resolve_spawn_program_with(
+                &config.program,
+                extended_path.as_deref().or(path_var.as_deref()),
+                home.as_deref(),
+            );
+            let wrapped = crate::isolation::os_sandbox::wrap_command_with_binary_check(
+                &resolved_program,
+                &config.args,
+                spec,
+                binary_exists,
+            )
+            .map_err(AcpError::SpawnFailed)?;
+
+            let raw_env: Vec<(String, String)> = config
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let mut sanitized_env =
+                crate::isolation::os_sandbox::sanitized_os_sandbox_env(&raw_env, spec.egress.mode);
+            sanitized_env.extend(wrapped.env);
+            let extra_env_refs: Vec<(&str, &str)> = sanitized_env
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let wrapped_arg_refs: Vec<&str> = wrapped.args.iter().map(String::as_str).collect();
+
+            let mut cmd = crate::engine::process::build_capture_command(
+                &wrapped.program,
+                &wrapped_arg_refs,
+                Some(&config.cwd),
+                &extra_env_refs,
+                path_var.as_deref(),
+                home.as_deref(),
+            );
+            for removed in wrapped.env_remove {
+                cmd.env_remove(removed);
+            }
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            return Ok(cmd);
+        }
+    }
+
+    let arg_refs: Vec<&str> = config.args.iter().map(String::as_str).collect();
+    let extra_env: Vec<(&str, &str)> = config
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+
+    let mut cmd = crate::engine::process::build_capture_command(
+        &config.program,
+        &arg_refs,
+        Some(&config.cwd),
+        &extra_env,
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(cmd)
+}
+
 impl AcpClient {
     /// Spawns an ACP agent child process strictly via
     /// `crate::engine::process::build_capture_command` and `procguard::spawn`.
+    /// When `config.isolation` specifies a non-`Native` posture, the binary is
+    /// wrapped in `isolation::os_sandbox::wrap_command` with host credential
+    /// and socket variables stripped, failing closed if the OS sandbox binary
+    /// is absent.
     pub fn spawn(
         config: AcpLaunchConfig,
         permission_callback: Option<PermissionCallback>,
     ) -> Result<Self, AcpError> {
-        let arg_refs: Vec<&str> = config.args.iter().map(String::as_str).collect();
-        let extra_env: Vec<(&str, &str)> = config
-            .env
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let path_var = std::env::var_os("PATH");
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-
-        let mut cmd = crate::engine::process::build_capture_command(
-            &config.program,
-            &arg_refs,
-            Some(&config.cwd),
-            &extra_env,
-            path_var.as_deref(),
-            home.as_deref(),
-        );
+        let mut cmd = build_acp_command_with_binary_check(&config, |bin| {
+            std::path::Path::new(bin).is_file()
+        })?;
         for name in [
             crate::hooks::lease_env::BIN_ENV,
             crate::hooks::lease_env::LEGACY_BIN_ENV,
@@ -1213,5 +1293,132 @@ done
             .expect("prompt");
         assert_eq!(res.stop_reason, StopReason::EndTurn);
         client.shutdown().await;
+    }
+
+    #[test]
+    fn contained_acp_wraps_with_os_sandbox_and_strips_host_credential_sockets() {
+        use crate::isolation::os_sandbox::{
+            LINUX_BWRAP, MACOS_SANDBOX_EXEC, SANDBOX_STRIPPED_ENV_VARS,
+        };
+        use crate::isolation::policy::{
+            EgressPolicy, IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = AcpLaunchConfig::new("/usr/local/bin/custom-acp", temp.path());
+        cfg.args = vec!["--stdio".into()];
+        cfg.env
+            .insert("SSH_AUTH_SOCK".into(), "/tmp/agent.sock".into());
+        cfg.env
+            .insert("DOCKER_HOST".into(), "unix:///var/run/docker.sock".into());
+        cfg.env.insert("CUSTOM_SAFE".into(), "1".into());
+        cfg.isolation = Some(IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: if cfg!(target_os = "macos") {
+                SandboxOwner::WaylodeSeatbelt
+            } else {
+                SandboxOwner::WaylodeBwrap
+            },
+            runtime: Default::default(),
+            egress: EgressPolicy::default(),
+            limits: ResourceLimits::default(),
+            repo_root: Some(temp.path().to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: Some("acp".into()),
+            egress_proxy_addr: None,
+            degraded_reason: None,
+        });
+
+        let built = build_acp_command_with_binary_check(&cfg, |_| true);
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let err = built.unwrap_err();
+            assert!(err.to_string().contains("Fail-closed"), "{err}");
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let cmd = built.expect("contained ACP command should wrap cleanly");
+            let expected_prog = if cfg!(target_os = "macos") {
+                MACOS_SANDBOX_EXEC
+            } else {
+                LINUX_BWRAP
+            };
+            assert_eq!(cmd.get_program().to_string_lossy(), expected_prog);
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|a| a.ends_with("custom-acp")),
+                "wrapped args should include ACP binary: {args:?}"
+            );
+            assert!(args.iter().any(|a| a == "--stdio"), "{args:?}");
+
+            let envs: Vec<(String, Option<String>)> = cmd
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect();
+            for stripped in SANDBOX_STRIPPED_ENV_VARS {
+                assert!(
+                    envs.iter().any(|(k, v)| k == stripped && v.is_none()),
+                    "expected {stripped} to be explicitly removed from child env: {envs:?}"
+                );
+            }
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| k == "CUSTOM_SAFE" && v.as_deref() == Some("1")),
+                "non-sensitive env var should be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn contained_acp_fails_closed_when_os_sandbox_binary_is_absent() {
+        use crate::isolation::policy::{
+            EgressPolicy, IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = AcpLaunchConfig::new("/usr/local/bin/custom-acp", temp.path());
+        cfg.isolation = Some(IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: if cfg!(target_os = "macos") {
+                SandboxOwner::WaylodeSeatbelt
+            } else {
+                SandboxOwner::WaylodeBwrap
+            },
+            runtime: Default::default(),
+            egress: EgressPolicy::default(),
+            limits: ResourceLimits::default(),
+            repo_root: Some(temp.path().to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: Some("acp".into()),
+            egress_proxy_addr: None,
+            degraded_reason: None,
+        });
+
+        let err = build_acp_command_with_binary_check(&cfg, |_| false)
+            .expect_err("missing OS sandbox binary must fail closed");
+        assert!(
+            matches!(err, AcpError::SpawnFailed(ref msg) if msg.contains("Fail-closed")),
+            "expected fail-closed SpawnFailed error, got {err:?}"
+        );
     }
 }

@@ -52,6 +52,7 @@ pub mod session_ledger;
 pub mod shell_integration;
 mod sink;
 pub mod snapshots;
+pub mod supervision;
 #[cfg(unix)]
 mod sync_scan;
 mod transcript;
@@ -65,7 +66,10 @@ use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
 pub use host::legacy::LegacyHostReport;
-pub use ipc::{ack_async, control_async, deliver_peer_wake_async, resize_async, write_async};
+pub use ipc::{
+    ack_async, control_async, deliver_peer_wake_async, resize_async, write_async,
+    write_reference_async,
+};
 pub use lifecycle::{KillOrigin, KillOutcome};
 pub use ring::RING_BYTES;
 use serde::{Deserialize, Serialize};
@@ -1446,6 +1450,10 @@ pub struct TerminalSessions {
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     /// Option A child orchestration registry shared with `HostClient::output`.
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
+    /// Dedicated supervision broker for orchestrated child writes and audit records.
+    pub(crate) audit_broker: Arc<supervision::OrchestrationAuditBroker>,
+    /// Bounded per-session replay buffer hydrated from the terminal host.
+    pub(crate) supervision_replay: Arc<supervision::SupervisionReplayBuffer>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
     /// Persisted per-session xterm.js scrollback snapshots.
@@ -1467,6 +1475,10 @@ pub struct TerminalSessions {
     pub(crate) incidents: Arc<incident::Recorder>,
     control: Executor,
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
+    /// Dedicated supervision broker for orchestrated child writes and audit records.
+    pub(crate) audit_broker: Arc<supervision::OrchestrationAuditBroker>,
+    /// Bounded per-session replay buffer for recent supervision events.
+    pub(crate) supervision_replay: Arc<supervision::SupervisionReplayBuffer>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
     /// Each session's saved output, or why the store could not be opened:
@@ -1522,6 +1534,8 @@ impl Default for TerminalSessions {
         Self {
             control: engine.control.clone(),
             orchestration: engine.orchestration.clone(),
+            audit_broker: Arc::default(),
+            supervision_replay: Arc::default(),
             engine,
             incidents: Arc::default(),
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
@@ -1557,6 +1571,7 @@ impl Default for TerminalSessions {
         };
         let orchestration: Arc<orchestrate::OrchestrationRegistry> = Arc::default();
         let agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>> = Arc::default();
+        let supervision_replay: Arc<supervision::SupervisionReplayBuffer> = Arc::default();
         let server_engine = test_engine.clone();
         let server_dir = unit_dir.clone();
         let starter_seq = Arc::new(AtomicU64::new(0));
@@ -1564,6 +1579,7 @@ impl Default for TerminalSessions {
             config,
             orchestration.clone(),
             agent_meta.clone(),
+            supervision_replay.clone(),
             move |cfg| {
                 let seq = starter_seq.fetch_add(1, Ordering::Relaxed);
                 let dir_guard = server_dir.clone();
@@ -1603,6 +1619,8 @@ impl Default for TerminalSessions {
             leave_running: Arc::new(AtomicBool::new(true)),
             agent_meta,
             orchestration,
+            audit_broker: Arc::default(),
+            supervision_replay,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
             snapshots: Some(Arc::new(snapshots::SnapshotStore::new(
                 unit_dir.path().join("snapshots"),
@@ -1632,6 +1650,8 @@ struct SessionParts {
     ack: Executor,
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
+    audit_broker: Arc<supervision::OrchestrationAuditBroker>,
+    supervision_replay: Arc<supervision::SupervisionReplayBuffer>,
     session_ledger: Arc<session_ledger::SessionLedger>,
     snapshots: Option<Arc<snapshots::SnapshotStore>>,
     #[cfg(test)]
@@ -1654,6 +1674,8 @@ impl TerminalSessions {
                 ack: self.ack.clone(),
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
+                audit_broker: self.audit_broker.clone(),
+                supervision_replay: self.supervision_replay.clone(),
                 session_ledger: self.session_ledger.clone(),
                 snapshots: self.snapshots.clone(),
                 #[cfg(test)]
@@ -1680,6 +1702,8 @@ impl WeakTerminalSessions {
             leave_running: rest.leave_running.clone(),
             agent_meta: rest.agent_meta.clone(),
             orchestration: self.orchestration.upgrade()?,
+            audit_broker: rest.audit_broker.clone(),
+            supervision_replay: rest.supervision_replay.clone(),
             session_ledger: rest.session_ledger.clone(),
             snapshots: rest.snapshots.clone(),
             #[cfg(test)]
@@ -1719,6 +1743,39 @@ impl TerminalSessions {
     /// Disk-backed per-session xterm.js scrollback snapshot store.
     pub fn snapshots(&self) -> Option<&Arc<snapshots::SnapshotStore>> {
         self.snapshots.as_ref()
+    }
+
+    /// Dedicated supervision broker for orchestrated child PTY writes and audit records.
+    pub fn audit_broker(&self) -> &Arc<supervision::OrchestrationAuditBroker> {
+        &self.audit_broker
+    }
+
+    /// Buffers a redacted supervision event locally and mirrors it to the
+    /// terminal host's bounded replay buffer when connected.
+    pub(crate) fn record_supervision_event(
+        &self,
+        event: supervision::SupervisionEvent,
+    ) -> supervision::SupervisionEvent {
+        let stored = self.supervision_replay.push(event);
+        #[cfg(unix)]
+        self.host.record_supervision_event(stored.clone());
+        stored
+    }
+
+    /// Returns buffered supervision events with `seq > after_seq`, refreshing
+    /// from the terminal host replay buffer when connected.
+    pub fn supervision_replay(
+        &self,
+        after_seq: u64,
+    ) -> Result<Vec<supervision::SupervisionEvent>, String> {
+        #[cfg(unix)]
+        {
+            self.host.fetch_supervision_replay(after_seq)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(self.supervision_replay.snapshot_after(after_seq))
+        }
     }
 
     /// Marks every non-withdrawn running session as `AppQuit` before shutdown
@@ -1862,6 +1919,7 @@ impl TerminalSessions {
         let agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>> = Arc::default();
         let snapshots = Arc::new(snapshots::SnapshotStore::new(config.dir.join("snapshots")));
         snapshots.prune_expired();
+        let supervision_replay: Arc<supervision::SupervisionReplayBuffer> = Arc::default();
         Self {
             limit: Arc::new(AtomicUsize::new(DEFAULT_PTY_SESSIONS)),
             output_stall_ms: Arc::new(AtomicU64::new(DEFAULT_OUTPUT_STALL.as_millis() as u64)),
@@ -1877,10 +1935,13 @@ impl TerminalSessions {
                 config,
                 orchestration.clone(),
                 agent_meta.clone(),
+                supervision_replay.clone(),
             ),
             leave_running: Arc::new(AtomicBool::new(true)),
             agent_meta,
             orchestration,
+            audit_broker: Arc::default(),
+            supervision_replay,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
             snapshots: Some(snapshots),
             #[cfg(test)]
@@ -1893,6 +1954,7 @@ impl TerminalSessions {
     fn with_unavailable_host(reason: String) -> Self {
         let orchestration: Arc<orchestrate::OrchestrationRegistry> = Arc::default();
         let agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>> = Arc::default();
+        let supervision_replay: Arc<supervision::SupervisionReplayBuffer> = Arc::default();
         Self {
             limit: Arc::new(AtomicUsize::new(DEFAULT_PTY_SESSIONS)),
             output_stall_ms: Arc::new(AtomicU64::new(DEFAULT_OUTPUT_STALL.as_millis() as u64)),
@@ -1908,10 +1970,13 @@ impl TerminalSessions {
                 reason,
                 orchestration.clone(),
                 agent_meta.clone(),
+                supervision_replay.clone(),
             ),
             leave_running: Arc::new(AtomicBool::new(false)),
             agent_meta,
             orchestration,
+            audit_broker: Arc::default(),
+            supervision_replay,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
             snapshots: None,
             #[cfg(test)]
@@ -4408,7 +4473,10 @@ pub(in crate::terminal) fn engine_list_sessions(
                 shell: s.spawned.shell.clone(),
                 cwd: s.spawned.cwd.clone(),
                 repo: s.repo.to_string_lossy().into_owned(),
-                launcher: launcher_kind(&s.spawned.shell).map(str::to_owned),
+                launcher: s
+                    .child_launcher
+                    .clone()
+                    .or_else(|| launcher_kind(&s.spawned.shell).map(str::to_owned)),
                 run_id: s.tracked_run.clone(),
                 ending: s.dead.load(Ordering::Acquire),
                 // An ending session has no view to show it in: it is only ever
@@ -5568,14 +5636,20 @@ pub(crate) fn spawn_at_with_isolation(
     // change what the caller is told: spawn used to wait on all of it, and a
     // renderer watchdog then killed the new session for being slow to start.
     // Done beside the session, never in front of it.
-    record_session_spawn(
-        repo.to_string_lossy().into_owned(),
-        ledger.0,
-        spawned.id.clone(),
-        ledger.1,
-        agent_launcher(&spawned.shell).is_some(),
-        parent_terminal.clone(),
-    );
+    //
+    // Orchestrated child spawns (`parent_terminal.is_some()`) are recorded with
+    // `ActorKind::Agent` and structured parent/child lineage through
+    // `OrchestrationAuditBroker::record_spawn`, so they are not written twice.
+    if parent_terminal.is_none() {
+        record_session_spawn(
+            repo.to_string_lossy().into_owned(),
+            ledger.0,
+            spawned.id.clone(),
+            ledger.1,
+            agent_launcher(&spawned.shell).is_some(),
+            parent_terminal.clone(),
+        );
+    }
     let parent_row_id = parent_terminal
         .as_deref()
         .and_then(|parent| state.session_ledger.row_id_for_terminal(parent));

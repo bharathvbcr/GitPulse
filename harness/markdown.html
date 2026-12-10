@@ -225,26 +225,32 @@
         const cards = [...page().querySelectorAll("button.gp-md-withheld-media")];
         return cards.length === 2 &&
           cards[0].getAttribute("type") === "button" &&
-          cards[0].getAttribute("data-withheld-media-kind") === "audio" &&
+          cards[0].getAttribute("data-media-kind") === "audio" &&
           cards[0].getAttribute("data-withheld-media-src") === "https://media.example.com/clip.mp3" &&
           cards[0].textContent.includes("media.example.com") &&
           cards[0].textContent.includes("Load") &&
-          cards[1].getAttribute("data-withheld-media-kind") === "video" &&
+          cards[1].getAttribute("data-media-kind") === "video" &&
           cards[1].getAttribute("data-withheld-media-src") === "https://video.example.com/demo.mp4" &&
           cards[1].textContent.includes("video.example.com") &&
           cards[1].textContent.includes("Load");
       });
-      check("local, plain HTTP, and file: media render as muted placeholder pills with reasons", () => {
+      check("a local repository media file renders as a click-to-play card", () => {
+        const local = page().querySelector("button.gp-md-local-media");
+        return local !== null &&
+          local.getAttribute("data-media-kind") === "audio" &&
+          local.getAttribute("data-local-media-path") === "voice-note.mp3" &&
+          /Play local audio/.test(local.textContent);
+      });
+      check("plain HTTP and file: media render as muted placeholder pills with reasons", () => {
         const pills = [...page().querySelectorAll(".gp-md-missing-media")];
-        return pills.length === 3 &&
-          /local file/i.test(pills[0].textContent) && /voice-note\.mp3/.test(pills[0].title) &&
-          /plain HTTP/i.test(pills[1].textContent) && /plain http/i.test(pills[1].title) &&
-          /local file/i.test(pills[2].textContent) && /file:\/\//.test(pills[2].title);
+        return pills.length === 2 &&
+          /unavailable/i.test(pills[0].textContent) && /plain http/i.test(pills[0].title) &&
+          /unavailable/i.test(pills[1].textContent) && /file:\/\//.test(pills[1].title);
       });
       check("media placeholders stay inside the viewer without horizontal overflow", () =>
         page().scrollWidth <= page().clientWidth + 1);
       {
-        const audioCard = page().querySelector('button.gp-md-withheld-media[data-withheld-media-kind="audio"]');
+        const audioCard = page().querySelector('button.gp-md-withheld-media[data-media-kind="audio"]');
         clickable(audioCard);
         await settle();
         const audio = page().querySelector("audio.media-embed");
@@ -255,7 +261,7 @@
           audio.getAttribute("referrerpolicy") === "no-referrer" &&
           audio.getBoundingClientRect().height > 0);
 
-        const videoCard = page().querySelector('button.gp-md-withheld-media[data-withheld-media-kind="video"]');
+        const videoCard = page().querySelector('button.gp-md-withheld-media[data-media-kind="video"]');
         const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
         videoCard.dispatchEvent(enter);
         await settle();

@@ -17,7 +17,7 @@
 //! - `unreadable`: corrupt JSONL line on disk, preserved and surfaced as `"unreadable"`
 
 use super::lifecycle::{self, KillOrigin, RotatingJsonl};
-use crate::workbench::{conversation, terminal_command};
+use crate::workbench::{conversation, provider_recovery, terminal_command};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -100,6 +100,10 @@ pub struct SessionLedgerOffer {
     pub ended_at: Option<u64>,
     pub end_state: SessionEndState,
     pub signal: Option<String>,
+    /// Whether this row's provider supports resuming conversations according to
+    /// the backend [`provider_recovery`] registry.
+    #[serde(default)]
+    pub resume_supported: bool,
     pub resumable: bool,
     pub reason: Option<String>,
     pub last_error: Option<String>,
@@ -1664,10 +1668,9 @@ impl SessionLedger {
     /// Verifies right now whether `row_id` can be reopened against real disk
     /// transcripts and checkout paths.
     pub fn check_reopen(&self, row_id: &str) -> Result<SessionReopenCheck, String> {
-        let configs = conversation::claude_config_dirs();
-        let agy_homes = conversation::antigravity_homes();
+        let ctx = provider_recovery::TranscriptProbeContext::collect();
         self.check_reopen_with(row_id, |provider, sid| {
-            probe_with_dirs(&configs, &agy_homes, provider, sid)
+            provider_recovery::probe_with_context(&ctx, provider, sid)
         })
     }
 
@@ -1798,9 +1801,8 @@ impl SessionLedger {
 
     /// Projects the durable ledger against live transcript directories on disk.
     pub fn view(&self) -> SessionLedgerView {
-        let configs = conversation::claude_config_dirs();
-        let agy_homes = conversation::antigravity_homes();
-        self.view_with(|provider, sid| probe_with_dirs(&configs, &agy_homes, provider, sid))
+        let ctx = provider_recovery::TranscriptProbeContext::collect();
+        self.view_with(|provider, sid| provider_recovery::probe_with_context(&ctx, provider, sid))
     }
 
     /// Emits `SESSION_LEDGER_EVENT` to all webview listeners with the current view.
@@ -1873,19 +1875,6 @@ fn clone_transcript(t: &conversation::Transcript) -> conversation::Transcript {
         conversation::Transcript::Found => conversation::Transcript::Found,
         conversation::Transcript::Absent => conversation::Transcript::Absent,
         conversation::Transcript::Unknown(why) => conversation::Transcript::Unknown(why.clone()),
-    }
-}
-
-fn probe_with_dirs(
-    configs: &conversation::ClaudeConfigDirs,
-    agy_homes: &[PathBuf],
-    provider: &str,
-    sid: &str,
-) -> conversation::Transcript {
-    if provider == "agy" || provider == "antigravity" {
-        conversation::search_antigravity_homes(agy_homes, sid)
-    } else {
-        conversation::search_claude_configs(configs, sid)
     }
 }
 
@@ -1991,19 +1980,24 @@ fn is_offer_end_state(state: SessionEndState) -> bool {
     )
 }
 
-/// The conversation a row belongs to: its launcher and native id. The agy
-/// "continue" sentinel names no conversation, so it has no key.
+/// The conversation a row belongs to: its launcher and native id. Provider
+/// fallback sentinels (e.g. agy `--continue`, codex `--last`) name no specific
+/// conversation, so they have no key.
 fn conversation_key(row: &StoredRow) -> Option<(String, String)> {
     let native = row.native_id.as_deref()?;
-    if native == terminal_command::AGY_CONTINUE_SENTINEL {
+    if provider_recovery::is_fallback_sentinel(&row.launcher, native) {
         return None;
     }
     Some((row.launcher.clone(), native.to_owned()))
 }
 
 fn ensure_agy_fallback(row: &mut StoredRow) {
-    if row.launcher == "agy" && row.native_id.is_none() {
-        row.native_id = Some(terminal_command::AGY_CONTINUE_SENTINEL.to_owned());
+    if row.native_id.is_none() {
+        if let Some(sentinel) = provider_recovery::lookup(&row.launcher)
+            .and_then(provider_recovery::ProviderRecoveryAdapter::fallback_sentinel)
+        {
+            row.native_id = Some(sentinel.to_owned());
+        }
     }
 }
 
@@ -2012,8 +2006,8 @@ fn normalize_launcher(raw: &str) -> String {
     if trimmed.is_empty() {
         return "shell".to_owned();
     }
-    if trimmed == "antigravity" {
-        return "agy".to_owned();
+    if let Some(adapter) = provider_recovery::lookup(trimmed) {
+        return adapter.id().to_owned();
     }
     super::launcher_kind(trimmed)
         .unwrap_or_else(|| if trimmed == "shell" { "shell" } else { trimmed })
@@ -2022,8 +2016,8 @@ fn normalize_launcher(raw: &str) -> String {
 
 fn sanitize_native_id(launcher: &str, native_id: Option<&str>) -> Option<String> {
     let sid = native_id.map(str::trim).filter(|s| !s.is_empty())?;
-    if launcher == "agy" && sid == terminal_command::AGY_CONTINUE_SENTINEL {
-        return Some(sid.to_owned());
+    if let Some(adapter) = provider_recovery::lookup(launcher) {
+        return adapter.normalize_native_id(sid);
     }
     if terminal_command::is_canonical_uuid(sid) {
         Some(sid.to_ascii_lowercase())
@@ -2046,6 +2040,7 @@ fn project_corrupt_row(row_id: &str, detail: &str) -> SessionLedgerOffer {
         ended_at: None,
         end_state: SessionEndState::Unreadable,
         signal: None,
+        resume_supported: false,
         resumable: false,
         reason: Some("unreadable".to_owned()),
         last_error: Some(detail.to_owned()),
@@ -2079,6 +2074,7 @@ fn project_valid_row_with_status(
     } else {
         status.reason
     };
+    let resume_supported = provider_recovery::supports_resume(&row.launcher);
     SessionLedgerOffer {
         row_id: row.row_id.clone(),
         terminal_id: row.terminal_id.clone(),
@@ -2092,6 +2088,7 @@ fn project_valid_row_with_status(
         ended_at: row.ended_at,
         end_state: row.end_state,
         signal: row.signal.clone(),
+        resume_supported,
         resumable: status.resumable,
         reason,
         last_error: row.last_error.clone(),
@@ -4090,5 +4087,97 @@ mod tests {
             (true, false)
         );
         assert_eq!(ledger.mark_app_quit(), 1);
+    }
+
+    #[test]
+    fn codex_sessions_project_resume_supported_and_fallback_sentinel_while_grok_and_shell_stay_non_resumable(
+    ) {
+        let cwd = tempfile::tempdir().unwrap();
+        let cwd_str = cwd.path().to_string_lossy().into_owned();
+        let ledger = SessionLedger::in_memory();
+        let codex_uuid = "6f0a6d1e-1111-4222-8333-444455556677";
+
+        ledger.record_spawn(NewSessionRow {
+            terminal_id: "term-codex-uuid".into(),
+            launcher: "codex".into(),
+            native_id: Some(codex_uuid.into()),
+            repo_path: cwd_str.clone(),
+            start_dir: None,
+            cwd: cwd_str.clone(),
+            mode: Some("edit".into()),
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+        ledger.record_spawn(NewSessionRow {
+            terminal_id: "term-codex-last".into(),
+            launcher: "codex".into(),
+            native_id: None,
+            repo_path: cwd_str.clone(),
+            start_dir: None,
+            cwd: cwd_str.clone(),
+            mode: None,
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+        ledger.record_spawn(NewSessionRow {
+            terminal_id: "term-grok".into(),
+            launcher: "grok".into(),
+            native_id: Some(codex_uuid.into()),
+            repo_path: cwd_str.clone(),
+            start_dir: None,
+            cwd: cwd_str.clone(),
+            mode: None,
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+        ledger.record_spawn(NewSessionRow {
+            terminal_id: "term-shell".into(),
+            launcher: "shell".into(),
+            native_id: None,
+            repo_path: cwd_str.clone(),
+            start_dir: None,
+            cwd: cwd_str,
+            mode: None,
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+
+        ledger.mark_app_quit();
+        let view = ledger.view_with(|provider, sid| {
+            if provider == "codex" && sid == codex_uuid {
+                conversation::Transcript::Found
+            } else {
+                conversation::Transcript::Absent
+            }
+        });
+
+        let find = |tid: &str| {
+            view.offers
+                .iter()
+                .find(|o| o.terminal_id.as_deref() == Some(tid))
+                .expect(tid)
+        };
+
+        let codex_row = find("term-codex-uuid");
+        assert!(codex_row.resume_supported);
+        assert!(codex_row.resumable);
+        assert_eq!(codex_row.native_id.as_deref(), Some(codex_uuid));
+
+        let codex_last = find("term-codex-last");
+        assert!(codex_last.resume_supported);
+        assert!(codex_last.resumable);
+        assert_eq!(
+            codex_last.native_id.as_deref(),
+            Some(terminal_command::CODEX_LAST_SENTINEL)
+        );
+
+        let grok_row = find("term-grok");
+        assert!(!grok_row.resume_supported);
+        assert!(!grok_row.resumable);
+
+        let shell_row = find("term-shell");
+        assert!(!shell_row.resume_supported);
+        assert!(!shell_row.resumable);
+        assert_eq!(view.reopenable_count, 2);
     }
 }

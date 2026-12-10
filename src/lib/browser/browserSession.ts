@@ -12,6 +12,7 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import { bytesToBase64, MAX_CLIPBOARD_IMAGE_BYTES } from "../terminal/clipboardImage";
+import { sanitizeDomInline, sanitizePathInline } from "./domSanitize";
 
 /** Where a pane sits, in window points from the content area's top-left. */
 export interface PaneBounds {
@@ -542,28 +543,24 @@ export function paneShown(state: {
   );
 }
 
-function sanitizeInlineToken(raw: string, maxChars: number): string {
-  return raw
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, maxChars);
-}
-
 /**
  * Formats an inspected DOM element and its cropped screenshot path into a
- * single-line multimodal `@path` prompt reference for `claude` / `agy`.
+ * single-line multimodal `@path` prompt reference for `claude` / `agy`,
+ * wrapping untrusted page-controlled fields inside an explicit untrusted-data
+ * frame.
  */
 export function formatPickedElementReference(pngPath: string, pick: BrowserElementPick): string {
-  const cleanPath = pngPath.replace(/[\x00-\x1f\x7f]+/g, "").trim();
+  const cleanPath = sanitizePathInline(pngPath);
   const formattedPath = /\s/.test(cleanPath) ? `"${cleanPath}"` : cleanPath;
-  const cleanUrl = sanitizeInlineToken(pick.url, 512).replace(/[\[\]]/g, "");
-  const cleanSelector = (sanitizeInlineToken(pick.selector || pick.tag || "element", 128) || "element")
+  const cleanUrl = sanitizeDomInline(pick.url, 512).replace(/[\[\]]/g, "");
+  const cleanSelector = (sanitizeDomInline(pick.selector || pick.tag || "element", 128) || "element")
     .replace(/[<>[\]]/g, "");
-  const cleanText = sanitizeInlineToken(pick.text, 140).replace(/"/g, "'");
+  const cleanText = sanitizeDomInline(pick.text, 140)
+    .replace(/"/g, "'")
+    .replace(/[\[\]]/g, "");
   const textPart = cleanText ? ` "${cleanText}"` : "";
   const urlPart = cleanUrl ? `${cleanUrl} ` : "";
-  return `@${formattedPath} [${urlPart}<${cleanSelector}>${textPart}] `;
+  return `@${formattedPath} [untrusted-browser-element-context: ${urlPart}<${cleanSelector}>${textPart}] `;
 }
 
 export interface ElementCropBox {

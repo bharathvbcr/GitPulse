@@ -850,6 +850,32 @@ fn list_is_newest_first_with_stats_and_says_when_it_was_cut() {
             .len()
             <= MAX_LIST_LIMIT
     );
+    assert_eq!(MAX_LIST_LIMIT, 200);
+
+    let page1 = list_turn_checkpoints_page(&path_of(&dir), 2, 0).unwrap();
+    assert_eq!(page1.total, 3);
+    assert!(page1.has_more);
+    assert!(page1.truncated);
+    assert_eq!(page1.next_offset, 2);
+    assert_eq!(page1.entries.len(), 2);
+    assert_eq!(page1.entries[0].id, all.entries[0].id);
+    assert_eq!(page1.entries[1].id, all.entries[1].id);
+    assert_eq!(page1.entries[1].files, all.entries[1].files);
+
+    let page2 = list_turn_checkpoints_page(&path_of(&dir), 2, page1.next_offset).unwrap();
+    assert_eq!(page2.total, 3);
+    assert!(!page2.has_more);
+    assert!(!page2.truncated);
+    assert_eq!(page2.next_offset, 3);
+    assert_eq!(page2.entries.len(), 1);
+    assert_eq!(page2.entries[0].id, all.entries[2].id);
+    assert_eq!(page2.entries[0].files, all.entries[2].files);
+
+    let past_end = list_turn_checkpoints_page(&path_of(&dir), 2, 10).unwrap();
+    assert_eq!(past_end.total, 3);
+    assert!(past_end.entries.is_empty());
+    assert!(!past_end.has_more);
+    assert_eq!(past_end.next_offset, 3);
 }
 
 #[test]
@@ -998,6 +1024,122 @@ fn diff_output_scrubs_multiline_pem_private_key_blocks() {
         diff.patch
     );
     assert!(!dc_redact::contains_secret(&diff.patch));
+}
+
+#[test]
+fn list_and_diff_per_file_handles_large_turns_over_max_diff_bytes() {
+    let dir = init();
+    let root = dir.path();
+    std::fs::write(root.join("a_huge.txt"), "seed\n").unwrap();
+    std::fs::write(root.join("z_small.txt"), "seed\n").unwrap();
+    git_ok(root, &["add", "a_huge.txt", "z_small.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "seed tracked files"]);
+
+    let rig = rig(41_000_000);
+    let big: String = (0..40_000).map(|i| format!("alpha line {i}\n")).collect();
+    assert!(big.len() > MAX_DIFF_BYTES);
+    std::fs::write(root.join("a_huge.txt"), &big).unwrap();
+    std::fs::write(
+        root.join("z_small.txt"),
+        format!("tail change\ntoken = {}\n", secret()),
+    )
+    .unwrap();
+
+    let taken = take(&dir, &rig.cfg);
+    let id = taken.id.unwrap();
+
+    // Combined diff is truncated before z_small.txt, but per-file API lists and loads both.
+    let combined = diff_turn_checkpoint(&path_of(&dir), &id, None).unwrap();
+    assert!(combined.truncated);
+    assert!(!combined.patch.contains("tail change"));
+
+    let file_list = list_turn_checkpoint_files(&path_of(&dir), &id, None).unwrap();
+    assert!(!file_list.truncated);
+    let paths: Vec<&str> = file_list.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"a_huge.txt"), "{paths:?}");
+    assert!(paths.contains(&"z_small.txt"), "{paths:?}");
+
+    let small_diff =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "z_small.txt", None).unwrap();
+    assert!(!small_diff.truncated);
+    assert!(small_diff.redacted);
+    assert!(small_diff.patch.contains("+tail change"));
+    assert!(!small_diff.patch.contains(&secret()));
+
+    let huge_diff =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "a_huge.txt", None).unwrap();
+    assert!(huge_diff.truncated);
+    assert!(huge_diff.patch.len() <= MAX_DIFF_BYTES + 64);
+
+    // Path traversal is rejected.
+    assert!(diff_turn_checkpoint_file(&path_of(&dir), &id, None, "../outside.txt", None).is_err());
+    assert!(
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "z_small.txt", Some("../x")).is_err()
+    );
+}
+
+#[test]
+fn turn_checkpoint_detects_renames_in_numstat_file_list_and_diffs() {
+    let dir = init();
+    let root = dir.path();
+    let content = (0..20)
+        .map(|i| format!("stable line {i}\n"))
+        .collect::<String>();
+    std::fs::write(root.join("before_rename.txt"), &content).unwrap();
+    git_ok(root, &["add", "before_rename.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "add rename fixture"]);
+
+    // Rename with a small edit.
+    std::fs::remove_file(root.join("before_rename.txt")).unwrap();
+    std::fs::write(
+        root.join("after_rename.txt"),
+        format!("{content}added after rename\n"),
+    )
+    .unwrap();
+
+    let rig = rig(42_000_000);
+    let taken = take(&dir, &rig.cfg);
+    let id = taken.id.unwrap();
+
+    // numstat with -M counts the rename as 1 file, not 2 (delete + add).
+    let listed = list_turn_checkpoints(&path_of(&dir), 10).unwrap();
+    assert_eq!(listed.entries[0].files, 1);
+    assert_eq!(listed.entries[0].additions, 1);
+    assert_eq!(listed.entries[0].deletions, 0);
+
+    // File list reports paired rename entry.
+    let files = list_turn_checkpoint_files(&path_of(&dir), &id, None).unwrap();
+    assert_eq!(files.files.len(), 1);
+    let entry = &files.files[0];
+    assert_eq!(entry.status, "renamed");
+    assert_eq!(entry.old_path.as_deref(), Some("before_rename.txt"));
+    assert_eq!(entry.path, "after_rename.txt");
+    assert_eq!(entry.additions, 1);
+    assert_eq!(entry.deletions, 0);
+
+    // Combined diff with -M emits rename headers instead of delete+add.
+    let combined = diff_turn_checkpoint(&path_of(&dir), &id, None).unwrap();
+    assert!(combined.patch.contains("rename from before_rename.txt"));
+    assert!(combined.patch.contains("rename to after_rename.txt"));
+
+    // Per-file diff pairs the rename both with and without explicit old_path.
+    let with_old = diff_turn_checkpoint_file(
+        &path_of(&dir),
+        &id,
+        None,
+        "after_rename.txt",
+        Some("before_rename.txt"),
+    )
+    .unwrap();
+    assert!(with_old.patch.contains("rename from before_rename.txt"));
+    assert!(with_old.patch.contains("rename to after_rename.txt"));
+    assert!(with_old.patch.contains("+added after rename"));
+
+    let without_old =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "after_rename.txt", None).unwrap();
+    assert!(without_old.patch.contains("rename from before_rename.txt"));
+    assert!(without_old.patch.contains("rename to after_rename.txt"));
+    assert!(without_old.patch.contains("+added after rename"));
 }
 
 // ── adversarial worktrees ────────────────────────────────────────────────────
@@ -1778,4 +1920,53 @@ fn turn_end_triggers_catch_up_only_for_trusted_repos() {
         }
     ));
     assert!(triggered.is_empty());
+}
+
+#[test]
+fn diff_turn_checkpoint_file_pairs_renames_and_redacts_secrets() {
+    let dir = init();
+    let tok = secret();
+    let base_body = (0..30)
+        .map(|i| format!("config line {i:02}\n"))
+        .collect::<String>();
+    std::fs::write(dir.path().join("old_cfg.txt"), &base_body).unwrap();
+    git_ok(dir.path(), &["add", "old_cfg.txt"]);
+    git_ok(dir.path(), &["commit", "-q", "-m", "add cfg"]);
+
+    // Rename old_cfg.txt -> new_cfg.txt (staged so tracked capture admits it)
+    // and embed a secret-like token in both the renamed file and tracked.txt.
+    std::fs::remove_file(dir.path().join("old_cfg.txt")).unwrap();
+    std::fs::write(
+        dir.path().join("new_cfg.txt"),
+        format!("{base_body}TOKEN={tok}\n"),
+    )
+    .unwrap();
+    git_ok(dir.path(), &["add", "new_cfg.txt"]);
+    std::fs::write(dir.path().join("tracked.txt"), format!("base\nAPI={tok}\n")).unwrap();
+
+    let r = rig(5_100_000);
+    let captured = take(&dir, &r.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let id = captured.id.unwrap();
+
+    // Even without passing old_path, rename pairing detects old_cfg.txt -> new_cfg.txt.
+    let renamed_diff =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "new_cfg.txt", None).unwrap();
+    assert!(
+        renamed_diff.patch.contains("rename from old_cfg.txt")
+            && renamed_diff.patch.contains("rename to new_cfg.txt"),
+        "expected paired rename patch, got:\n{}",
+        renamed_diff.patch
+    );
+    assert!(renamed_diff.redacted, "expected secret redaction flag");
+    assert!(
+        !renamed_diff.patch.contains(&tok),
+        "raw secret leaked in renamed file diff"
+    );
+
+    // Tracked modified file is also redacted.
+    let tracked_diff =
+        diff_turn_checkpoint_file(&path_of(&dir), &id, None, "tracked.txt", None).unwrap();
+    assert!(tracked_diff.redacted);
+    assert!(!tracked_diff.patch.contains(&tok));
 }

@@ -27,6 +27,23 @@ describe("CI notices from a host watcher", () => {
       expect(notice.signal?.source).toBe(source);
     }
   });
+  it("decodes routine completion, failure, and skipped notices from the host scheduler", () => {
+    for (const [kind, title, kindOfSignal] of [
+      ["run_routine_completed", "Routine run completed", "routine_completed"],
+      ["run_routine_failed", "Routine run failed", "routine_failed"],
+      ["run_routine_skipped", "Routine run skipped", "routine_skipped"],
+    ] as const) {
+      const notice = attention({
+        ...ciFailed,
+        kind,
+        title,
+        signal: { ...signal, source: "routine", url: null, workflow: "Morning triage", kind: kindOfSignal },
+      });
+      expect(notice.kind).toBe(kind);
+      expect(notice.title).toBe(title);
+      expect(notice.signal).toMatchObject({ source: "routine", kind: kindOfSignal, workflow: "Morning triage" });
+    }
+  });
   it("refuses a CI notice without its facts, and facts on a notice that has none", () => {
     const { signal: _omitted, ...bare } = ciFailed;
     expect(() => attention(bare)).toThrow();

@@ -20,6 +20,10 @@ pub(crate) mod agy_plugin;
 #[doc(hidden)]
 pub(crate) mod ci_watch;
 pub mod claude_hook;
+pub use claude_hook::{
+    claude_version_supports_on_failure_block, remote_pre_tool_use_hooks,
+    MIN_ON_FAILURE_BLOCK_CLAUDE_VERSION,
+};
 pub mod conversation;
 #[doc(hidden)]
 #[cfg(feature = "gui")]
@@ -41,6 +45,7 @@ pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
 pub(crate) mod provenance;
+pub mod provider_recovery;
 mod queue_driver;
 pub(crate) mod rate_governor;
 mod receipts;
@@ -49,6 +54,7 @@ mod refine;
 pub(crate) mod resume_scheduler;
 pub(crate) mod retention;
 pub mod review;
+pub(crate) mod routine_scheduler;
 pub(crate) mod runner_attempt;
 mod send_to_agent;
 pub(crate) mod store_probe;
@@ -744,6 +750,8 @@ impl WorkbenchState {
                 | "outbox.preflight"
                 | "outbox.complete"
                 | "outbox.fail"
+                | "routines.advance"
+                | "routines.runs.record"
         ) {
             return Err(WorkbenchError::new(
                 "host_only",
@@ -764,6 +772,12 @@ impl WorkbenchState {
         }
         if method == "outbox.deliver" {
             return github_sync::deliver(self, input);
+        }
+        if method == "routines.run_now" {
+            return routine_scheduler::run_now(self, input);
+        }
+        if method == "routines.status" {
+            return routine_scheduler::status(self, input);
         }
         if method == "runs.prepare_managed" {
             return terminal_launch::prepare_managed(self, input);

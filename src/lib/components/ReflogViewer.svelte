@@ -1,19 +1,34 @@
 <script module lang="ts">
+  import type { ReflogEntry } from "../branches/types";
+  import type { OpSnapshotSummary } from "../ops/model";
   import { createRepoPanelCache } from "../panels/repoPanelCache";
 
 
+  interface CachedReflog {
+    entries: ReflogEntry[];
+    total: number;
+    hasMore: boolean;
+    nextOffset: number;
+  }
+
+  interface CachedOps {
+    entries: OpSnapshotSummary[];
+    total: number;
+    hasMore: boolean;
+    nextOffset: number;
+  }
+
   // Survives the per-tab remount so revisiting the reflog view renders the
   // last-known table instantly; the fetch then refreshes it in place.
-  const reflogCache = createRepoPanelCache<ReflogEntry[]>();
-  const opCache = createRepoPanelCache<OpSnapshotSummary[]>();
+  const reflogCache = createRepoPanelCache<CachedReflog>();
+  const opCache = createRepoPanelCache<CachedOps>();
 </script>
 
 <script lang="ts">
-  import type { ReflogEntry } from "../branches/types";
+  import type { ReflogPage } from "../branches/types";
   import type {
     OpRefEntry,
     OpSnapshotList,
-    OpSnapshotSummary,
     OpUndoOutcome,
     OpUndoPlan,
   } from "../ops/model";
@@ -29,6 +44,8 @@
   import Checkbox from "./Checkbox.svelte";
   import HistoryPaneStatus from "./HistoryPaneStatus.svelte";
   import { resolveHistoryPaneState } from "../history/paneState";
+  import ListPreviewToggle from "./ListPreviewToggle.svelte";
+  import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import { LAYERS } from "../ui/layers";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
@@ -45,17 +62,30 @@
 
   let { mode = "reflog" }: { mode?: ReflogMode } = $props();
   let entries: ReflogEntry[] = $state([]);
+  let total = $state(0);
+  let hasMore = $state(false);
+  let nextOffset = $state(0);
   let loading = $state(false);
+  let loadingMore = $state(false);
+  let reflogExpanded = $state(false);
   let errorMsg = $state<string | null>(null);
+  let loadMoreError = $state<string | null>(null);
   let inflight: AsyncGuard | null = null;
+  let moreInflight: AsyncGuard | null = null;
   /** The entry last selected here; several entries can name one commit. */
   let selectedSelector = $state<string | null>(null);
 
   let opEntries: OpSnapshotSummary[] = $state([]);
   let opTotal = $state(0);
+  let opHasMore = $state(false);
+  let opNextOffset = $state(0);
   let opLoading = $state(false);
+  let opLoadingMore = $state(false);
+  let opsExpanded = $state(false);
   let opErrorMsg = $state<string | null>(null);
+  let opLoadMoreError = $state<string | null>(null);
   let opInflight: AsyncGuard | null = null;
+  let opMoreInflight: AsyncGuard | null = null;
   let reviewingOp: OpSnapshotSummary | null = $state(null);
   let confirmDirty = $state(false);
   let undoing = $state(false);
@@ -66,6 +96,7 @@
   // It narrows the entries already loaded (up to REFLOG_ENTRY_LIMIT); the
   // branch chip cannot apply, because this is HEAD's log, not a branch's.
   let shown = $derived(filterReflogEntries(entries, $filterStore.searchQuery));
+  let visibleEntries = $derived(previewSlice(shown, reflogExpanded, LIST_PREVIEW_ROWS));
   let shownOps = $derived.by(() => {
     const q = $filterStore.searchQuery.trim().toLowerCase();
     if (!q) return opEntries;
@@ -95,6 +126,7 @@
       hasActiveFilter: hasSearchFilter && opEntries.length > 0,
     }),
   );
+  let visibleOps = $derived(previewSlice(shownOps, opsExpanded, LIST_PREVIEW_ROWS));
   let selectedCommitId = $derived($graphStore.selectedCommit?.id ?? null);
   // Commits the Suspects list ranked, marked here too: a HEAD move that is
   // also a suspect is the recovery point worth reading first.
@@ -114,19 +146,30 @@
     const repo = $repoStore.currentPath;
     if (!repo) return;
     opInflight?.cancel();
+    opMoreInflight?.cancel();
+    opLoadingMore = false;
     const guard = createAsyncGuard();
     opInflight = guard;
     opLoading = true;
     opErrorMsg = null;
+    opLoadMoreError = null;
     try {
       const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", {
         repoPath: repo,
         limit: OP_LIST_LIMIT,
+        offset: 0,
       });
       if (!guard.isLive()) return;
       opEntries = list.entries;
       opTotal = list.total;
-      opCache.set(repo, list.entries);
+      opHasMore = list.has_more;
+      opNextOffset = list.next_offset;
+      opCache.set(repo, {
+        entries: list.entries,
+        total: list.total,
+        hasMore: list.has_more,
+        nextOffset: list.next_offset,
+      });
       if (reviewingOp) {
         const refreshed = list.entries.find((item) => item.seq === reviewingOp?.seq) ?? null;
         reviewingOp = refreshed;
@@ -137,8 +180,47 @@
       opErrorMsg = `${describeFailure({ verb: "load", object: "agent operations" }, err).headline} ${reported}`;
       opEntries = [];
       opTotal = 0;
+      opHasMore = false;
+      opNextOffset = 0;
     } finally {
       if (guard.isLive()) opLoading = false;
+    }
+  }
+
+  async function loadMoreOps() {
+    const repo = $repoStore.currentPath;
+    if (!repo || opLoading || opLoadingMore || !opHasMore) return;
+    opMoreInflight?.cancel();
+    const guard = createAsyncGuard();
+    opMoreInflight = guard;
+    opLoadingMore = true;
+    opLoadMoreError = null;
+    try {
+      const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", {
+        repoPath: repo,
+        limit: OP_LIST_LIMIT,
+        offset: opNextOffset,
+      });
+      if (!guard.isLive()) return;
+      const seen = new Set(opEntries.map((snap) => snap.op_ref));
+      const appended = list.entries.filter((snap) => !seen.has(snap.op_ref));
+      opEntries = [...opEntries, ...appended];
+      opTotal = list.total;
+      opHasMore = list.has_more;
+      opNextOffset = list.next_offset;
+      opsExpanded = true;
+      opCache.set(repo, {
+        entries: opEntries,
+        total: opTotal,
+        hasMore: opHasMore,
+        nextOffset: opNextOffset,
+      });
+    } catch (err) {
+      if (!guard.isLive()) return;
+      const reported = reportPanelError("reflog", err);
+      opLoadMoreError = `${describeFailure({ verb: "load", object: "older agent operations" }, err).headline} ${reported}`;
+    } finally {
+      if (guard.isLive()) opLoadingMore = false;
     }
   }
 
@@ -200,25 +282,77 @@
     const repo = $repoStore.currentPath;
     if (!repo) return;
     inflight?.cancel();
+    moreInflight?.cancel();
+    loadingMore = false;
     const guard = createAsyncGuard();
     inflight = guard;
     loading = true;
     errorMsg = null;
+    loadMoreError = null;
     try {
-      const next = await invoke<ReflogEntry[]>("cmd_get_reflog", {
+      const page = await invoke<ReflogPage>("cmd_get_reflog_page", {
         repoPath: repo,
-        maxEntries: REFLOG_ENTRY_LIMIT,
+        limit: REFLOG_ENTRY_LIMIT,
+        offset: 0,
       });
       if (!guard.isLive()) return;
-      entries = next;
-      reflogCache.set(repo, next);
+      entries = page.entries;
+      total = page.total;
+      hasMore = page.has_more;
+      nextOffset = page.next_offset;
+      reflogCache.set(repo, {
+        entries: page.entries,
+        total: page.total,
+        hasMore: page.has_more,
+        nextOffset: page.next_offset,
+      });
     } catch (err) {
       if (!guard.isLive()) return;
       const reported = reportPanelError("reflog", err);
       errorMsg = `${describeFailure({ verb: "load", object: "the reflog" }, err).headline} ${reported}`;
       entries = [];
+      total = 0;
+      hasMore = false;
+      nextOffset = 0;
     } finally {
       if (guard.isLive()) loading = false;
+    }
+  }
+
+  async function loadMore() {
+    const repo = $repoStore.currentPath;
+    if (!repo || loading || loadingMore || !hasMore) return;
+    moreInflight?.cancel();
+    const guard = createAsyncGuard();
+    moreInflight = guard;
+    loadingMore = true;
+    loadMoreError = null;
+    try {
+      const page = await invoke<ReflogPage>("cmd_get_reflog_page", {
+        repoPath: repo,
+        limit: REFLOG_ENTRY_LIMIT,
+        offset: nextOffset,
+      });
+      if (!guard.isLive()) return;
+      const seen = new Set(entries.map((entry) => entry.selector));
+      const appended = page.entries.filter((entry) => !seen.has(entry.selector));
+      entries = [...entries, ...appended];
+      total = page.total;
+      hasMore = page.has_more;
+      nextOffset = page.next_offset;
+      reflogExpanded = true;
+      reflogCache.set(repo, {
+        entries,
+        total,
+        hasMore,
+        nextOffset,
+      });
+    } catch (err) {
+      if (!guard.isLive()) return;
+      const reported = reportPanelError("reflog", err);
+      loadMoreError = `${describeFailure({ verb: "load", object: "older reflog entries" }, err).headline} ${reported}`;
+    } finally {
+      if (guard.isLive()) loadingMore = false;
     }
   }
 
@@ -265,7 +399,9 @@
   $effect(() => {
     return () => {
       inflight?.cancel();
+      moreInflight?.cancel();
       opInflight?.cancel();
+      opMoreInflight?.cancel();
     };
   });
 
@@ -277,14 +413,27 @@
     return untrack(() => {
       if (!repo) {
         inflight?.cancel();
+        moreInflight?.cancel();
         opInflight?.cancel();
+        opMoreInflight?.cancel();
         entries = [];
+        total = 0;
+        hasMore = false;
+        nextOffset = 0;
+        reflogExpanded = false;
         errorMsg = null;
+        loadMoreError = null;
         loading = false;
+        loadingMore = false;
         opEntries = [];
         opTotal = 0;
+        opHasMore = false;
+        opNextOffset = 0;
+        opsExpanded = false;
         opErrorMsg = null;
+        opLoadMoreError = null;
         opLoading = false;
+        opLoadingMore = false;
         reviewingOp = null;
         confirmDirty = false;
         undoError = null;
@@ -294,13 +443,20 @@
       // Hydrate last-known entries synchronously so a revisit renders
       // instantly and the refresh below updates the table in place.
       const cached = reflogCache.get(repo);
-      if (cached) entries = cached;
+      if (cached) {
+        entries = cached.entries;
+        total = cached.total;
+        hasMore = cached.hasMore;
+        nextOffset = cached.nextOffset;
+      }
+      reflogExpanded = false;
       void load();
       const started = inflight;
       return () => {
         if (inflight === started) {
           started?.cancel();
         }
+        moreInflight?.cancel();
       };
     });
   });
@@ -313,13 +469,20 @@
     return untrack(() => {
       if (!repo || currentMode !== "ops") return undefined;
       const cachedOps = opCache.get(repo);
-      if (cachedOps) opEntries = cachedOps;
+      if (cachedOps) {
+        opEntries = cachedOps.entries;
+        opTotal = cachedOps.total;
+        opHasMore = cachedOps.hasMore;
+        opNextOffset = cachedOps.nextOffset;
+      }
+      opsExpanded = false;
       void loadOps();
       const started = opInflight;
       return () => {
         if (opInflight === started) {
           started?.cancel();
         }
+        opMoreInflight?.cancel();
       };
     });
   });
@@ -331,13 +494,17 @@
       {#if mode === "ops"}
         {#if $filterStore.searchQuery.trim() && opEntries.length > 0}
           {shownOps.length} of {plural(opEntries.length, "snapshot", "snapshots")} match
+        {:else if opEntries.length > 0}
+          Agent ops · {opEntries.length} of {plural(Math.max(opTotal, opEntries.length), "snapshot", "snapshots")}
         {:else}
-          Agent ops · {plural(opEntries.length, "snapshot", "snapshots")}{#if opTotal > opEntries.length} (of {opTotal}){/if}
+          Agent ops · {plural(opTotal, "snapshot", "snapshots")}
         {/if}
       {:else if $filterStore.searchQuery.trim() && entries.length > 0}
         {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match
+      {:else if entries.length > 0}
+        HEAD's reflog · {entries.length} of {plural(Math.max(total, entries.length), "entry", "entries")}
       {:else}
-        HEAD's reflog · {plural(entries.length, "entry", "entries")}
+        HEAD's reflog · {plural(total, "entry", "entries")}
       {/if}
     </span>
     <button type="button" onclick={() => (mode === "ops" ? void loadOps() : void load())} class="gp-btn" data-size="sm">Refresh</button>
@@ -359,13 +526,6 @@
         onClearFilter={() => filterStore.clear()}
       />
     {:else}
-      {#if entries.length >= REFLOG_ENTRY_LIMIT}
-        <div class="shrink-0 px-3 pt-2">
-          <div class="gp-notice text-meta" data-tone="warn" role="status">
-            Showing the 200 most recent reflog entries. Older reflog history may exist.
-          </div>
-        </div>
-      {/if}
       <div class="flex-1 min-h-0 overflow-auto">
         <table class="w-full text-left">
           <thead class="sticky top-0 bg-surface text-textMuted" style="z-index: {LAYERS.STICKY}">
@@ -378,7 +538,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each shown as entry (entry.selector)}
+            {#each visibleEntries as entry (entry.selector)}
               {@const current = entry.selector === selectedSelector && entry.commit_id === selectedCommitId}
               <tr
                 aria-current={current ? "true" : undefined}
@@ -411,6 +571,29 @@
             {/each}
           </tbody>
         </table>
+        {#if shown.length > LIST_PREVIEW_ROWS || hasMore || loadMoreError}
+          <div class="p-2 flex flex-col gap-1.5">
+            <ListPreviewToggle total={shown.length} noun="entries" bind:expanded={reflogExpanded} />
+            {#if loadMoreError}
+              <div class="gp-notice" data-tone="unknown" role="alert">
+                <CircleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+                <span class="min-w-0 flex-1 break-words">{loadMoreError}</span>
+                <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadMore()}>Try again</button>
+              </div>
+            {/if}
+            {#if hasMore}
+              <button
+                type="button"
+                class="gp-btn w-full"
+                data-size="sm"
+                disabled={loadingMore || loading}
+                onclick={() => void loadMore()}
+              >
+                {loadingMore ? "Loading older entries…" : "Load older entries"}
+              </button>
+            {/if}
+          </div>
+        {/if}
       </div>
     {/if}
     {:else}
@@ -505,7 +688,7 @@
               </tr>
             </thead>
             <tbody>
-              {#each shownOps as snap (snap.op_ref)}
+              {#each visibleOps as snap (snap.op_ref)}
                 {@const changed = changedRefCount(snap)}
                 {@const reviewing = reviewingOp?.seq === snap.seq}
                 <tr
@@ -537,6 +720,29 @@
               {/each}
             </tbody>
           </table>
+          {#if shownOps.length > LIST_PREVIEW_ROWS || opHasMore || opLoadMoreError}
+            <div class="p-2 flex flex-col gap-1.5">
+              <ListPreviewToggle total={shownOps.length} noun="snapshots" bind:expanded={opsExpanded} />
+              {#if opLoadMoreError}
+                <div class="gp-notice" data-tone="unknown" role="alert">
+                  <CircleAlert size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+                  <span class="min-w-0 flex-1 break-words">{opLoadMoreError}</span>
+                  <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadMoreOps()}>Try again</button>
+                </div>
+              {/if}
+              {#if opHasMore}
+                <button
+                  type="button"
+                  class="gp-btn w-full"
+                  data-size="sm"
+                  disabled={opLoadingMore || opLoading}
+                  onclick={() => void loadMoreOps()}
+                >
+                  {opLoadingMore ? "Loading older snapshots…" : "Load older snapshots"}
+                </button>
+              {/if}
+            </div>
+          {/if}
         </div>
       {/if}
     {/if}

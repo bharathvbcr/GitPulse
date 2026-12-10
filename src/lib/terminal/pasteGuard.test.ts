@@ -39,6 +39,9 @@ describe("pastes that run before they are read", () => {
     expect(plan.question?.message).toContain("2 control characters");
     expect(plan.text).toBe("vim\x1b:q!\r\x03");
     expect(planPaste("\x7f", true).question?.message).toContain("1 control character,");
+    expect(planPaste("echo \x9b31mhi\x9d", true).question?.message).toContain("2 control characters");
+    expect(planPaste("hello\x9b31mworld", true).question?.message).toContain("1 control character,");
+    expect(planPaste("\x80\x9d\x9f", false).question?.message).toContain("3 control characters");
   });
 
   it("treats tabs and Unicode as ordinary text", () => {
@@ -46,4 +49,10 @@ describe("pastes that run before they are read", () => {
     const big = "世界🚀é".repeat(25000);
     expect(planPaste(big, false)).toEqual({ text: big, question: null });
   });
+
+  it("asks about C1 control characters (0x80-0x9f) in planPaste", () => {
+    const plan = planPaste("echo \x9b31mred\x9d0;title", true);
+    expect(plan.question?.message).toContain("2 control characters");
+  });
 });
+

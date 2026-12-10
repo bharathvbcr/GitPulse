@@ -334,10 +334,12 @@ describe("a resumed conversation's tab", () => {
     }
   });
 
-  it("opens nothing for a launcher or session id Claude Code would refuse", () => {
+  it("opens nothing for a non-resumable launcher or invalid session id, and opens for codex", () => {
     const start = initialState();
-    expect(openTab(start, "codex", resume)).toBe(start);
+    expect(openTab(start, "grok", resume)).toBe(start);
     expect(openTab(start, "claude", { ...resume, resume: { sessionId: "run-1", mode: "edit" as const } })).toBe(start);
+    const codexState = openTab(start, "codex", resume);
+    expect(codexState.tabs.find((item) => item.id === codexState.activeId)?.launcher).toBe("codex");
   });
 });
 
@@ -1031,5 +1033,28 @@ describe("createTitleCoalescer's default clock", () => {
     coalescer.push("Second");
     expect(delivered).toEqual(["First", "Second"]);
     coalescer.dispose();
+  });
+});
+
+describe("isSupervisedAgentSession", () => {
+  it("includes agent launchers and orchestrated child shells while excluding standalone human shells", async () => {
+    const { isSupervisedAgentSession } = await import("./tabs");
+    expect(isSupervisedAgentSession("claude")).toBe(true);
+    expect(isSupervisedAgentSession("codex", null)).toBe(true);
+    expect(isSupervisedAgentSession("manvi", undefined)).toBe(true);
+    expect(isSupervisedAgentSession("shell", "parent-session-1")).toBe(true);
+    expect(isSupervisedAgentSession("shell", null)).toBe(false);
+    expect(isSupervisedAgentSession("shell", "")).toBe(false);
+    expect(isSupervisedAgentSession("shell", "   ")).toBe(false);
+    expect(isSupervisedAgentSession("browser", "parent-session-1")).toBe(false);
+    expect(isSupervisedAgentSession("file", "parent-session-1")).toBe(false);
+    for (const kind of ["claude", "manvi", "codex", "grok", "agy"] as const) {
+      expect(isSupervisedAgentSession(kind)).toBe(true);
+      expect(isSupervisedAgentSession(kind, null)).toBe(true);
+      expect(isSupervisedAgentSession(kind, "term-parent-1")).toBe(true);
+    }
+    expect(isSupervisedAgentSession("shell", "  term-parent-1  ")).toBe(true);
+    expect(isSupervisedAgentSession("shell")).toBe(false);
+    expect(isSupervisedAgentSession(undefined, "term-parent-1")).toBe(false);
   });
 });

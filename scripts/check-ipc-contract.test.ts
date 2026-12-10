@@ -479,13 +479,32 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 586: that lane adds 14 net new commands (596 on the lane against 582),
     // including the 7 recorded above and #1196's MCP registry / workspace
     // import commands, which recorded no bump.
+    // b2l0 side lane count bumps, recorded on that lane against 565:
+    // 566 with #1016's cmd_github_pr_commit_diff (per-commit diff in PR Files tab).
+    // 567 with #1021's cmd_terminal_supervision_replay (supervision replay buffer).
+    // 569 with #1027's paginated reflog (cmd_get_reflog_page).
+    // 571 with #1046's cmd_list_turn_checkpoint_files and cmd_diff_turn_checkpoint_file.
+    // 572 with #1167's cmd_read_markdown_media (sandboxed local Markdown media).
+    // 575 with #1022's cmd_github_pr_timeline, cmd_github_run_jobs and
+    // cmd_github_job_log (PR timeline and CI job/step inspector).
+    // 610 after merging the b2l0 side lane on top of 600: that lane adds 10
+    // net new commands (575 on the lane against 565), recorded above.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(600);
+    expect(found.size).toBe(610);
     expect(found.has("cmd_manvi_cancel_action")).toBe(true);
     expect(found.has("cmd_github_list_repos")).toBe(true);
     for (const waylodedCmd of ["cmd_wayloded_supervise", "cmd_wayloded_status"]) {
       expect(found.has(waylodedCmd)).toBe(true);
     }
+    expect(found.has("cmd_github_pr_timeline")).toBe(true);
+    expect(found.has("cmd_github_run_jobs")).toBe(true);
+    expect(found.has("cmd_github_job_log")).toBe(true);
+    expect(found.has("cmd_read_markdown_media")).toBe(true);
+    expect(found.has("cmd_list_turn_checkpoint_files")).toBe(true);
+    expect(found.has("cmd_diff_turn_checkpoint_file")).toBe(true);
+    expect(found.has("cmd_get_reflog_page")).toBe(true);
+    expect(found.has("cmd_terminal_supervision_replay")).toBe(true);
+    expect(found.has("cmd_github_pr_commit_diff")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     for (const hookCmd of [
       "cmd_detect_competitor_hooks",

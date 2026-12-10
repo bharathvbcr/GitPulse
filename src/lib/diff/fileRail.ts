@@ -20,7 +20,8 @@
 
 /** Where a rail's entries came from. `none` renders no rail at all. */
 import { hasUnstagedChanges, statusForSide } from "../files/fileStatus";
-export type RailSource = "commit" | "compare" | "worktree" | "none";
+import type { UnifiedFileStatus, UnifiedPatchFile } from "./unifiedPatch";
+export type RailSource = "commit" | "compare" | "worktree" | "pr" | "none";
 
 export interface RailEntry {
   path: string;
@@ -76,7 +77,7 @@ export interface WorktreeFileLike {
 
 export interface RailInput {
   /** How the current selection was made. */
-  selectionKind: "file" | "commit" | "range" | "compare";
+  selectionKind: "file" | "commit" | "compare";
   /**
    * The changed files of the selection on screen: the commit's for a commit,
    * the comparison's for a compare. Null while they have not landed.
@@ -100,10 +101,8 @@ export const EMPTY_RAIL: FileRail = {
 /**
  * Builds the rail for the current selection.
  *
- * A range diff (`from...to`) gets no rail: the backend returns one combined
- * patch, not a per-file list, and inventing entries by parsing the diff text
- * would produce a list that silently disagrees with what is on screen. A
- * comparison (`base..target`) does: its file list is a read of its own.
+ * A comparison (`base..target` or `base...target`) gets its own file list read,
+ * a commit uses its changed files, and a working-tree file uses repo statuses.
  */
 export function buildFileRail(input: RailInput): FileRail {
   if (input.selectionKind === "commit" || input.selectionKind === "compare") {
@@ -129,23 +128,73 @@ export function buildFileRail(input: RailInput): FileRail {
     };
   }
 
-  if (input.selectionKind === "file") {
-    const sides = input.statuses.flatMap((file) => file.is_staged && hasUnstagedChanges(file)
-      ? [statusForSide(file, true), statusForSide(file, false)]
-      : [statusForSide(file, file.is_staged)]);
-    const entries = sides.map((file) => ({
+  const sides = input.statuses.flatMap((file) => file.is_staged && hasUnstagedChanges(file)
+    ? [statusForSide(file, true), statusForSide(file, false)]
+    : [statusForSide(file, file.is_staged)]);
+  const entries = sides.map((file) => ({
+    path: file.path,
+    oldPath: file.old_path ?? undefined,
+    statusCode: file.status_code,
+    additions: file.additions,
+    deletions: file.deletions,
+    isStaged: file.is_staged,
+  }));
+  if (entries.length === 0) return EMPTY_RAIL;
+  return { source: "worktree", entries, truncated: false, totalCount: 0 };
+}
+
+function unifiedStatusCode(status: UnifiedFileStatus): string {
+  switch (status) {
+    case "added":
+      return "A";
+    case "deleted":
+      return "D";
+    case "renamed":
+      return "R";
+    case "binary":
+      return "B";
+    case "modified":
+    default:
+      return "M";
+  }
+}
+
+export interface UnifiedPatchRailOptions {
+  /** Whether the entries belong to an entire PR or a single commit within it. */
+  source?: Exclude<RailSource, "none" | "worktree">;
+  /** True when the underlying patch payload was truncated at MAX_PR_DIFF_BYTES. */
+  truncated?: boolean;
+  /** True file count reported by the PR metadata when known and larger than `files.length`. */
+  totalCount?: number;
+}
+
+/**
+ * Pure adapter that maps parsed unified-patch files (`splitUnifiedPatch`) into
+ * a `FileRail` consumable by `DiffFileRail`.
+ */
+export function buildUnifiedPatchRail(
+  files: readonly UnifiedPatchFile[],
+  options: UnifiedPatchRailOptions = {},
+): FileRail {
+  if (files.length === 0) return EMPTY_RAIL;
+  const truncated = Boolean(options.truncated);
+  const totalCount =
+    truncated && (options.totalCount ?? 0) > files.length
+      ? (options.totalCount ?? 0)
+      : 0;
+  return {
+    source: options.source ?? "pr",
+    entries: files.map((file) => ({
       path: file.path,
-      oldPath: file.old_path ?? undefined,
-      statusCode: file.status_code,
+      oldPath: file.oldPath ?? undefined,
+      statusCode: unifiedStatusCode(file.status),
       additions: file.additions,
       deletions: file.deletions,
-      isStaged: file.is_staged,
-    }));
-    if (entries.length === 0) return EMPTY_RAIL;
-    return { source: "worktree", entries, truncated: false, totalCount: 0 };
-  }
-
-  return EMPTY_RAIL;
+      isStaged: false,
+    })),
+    truncated,
+    totalCount,
+  };
 }
 
 /**

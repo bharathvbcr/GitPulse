@@ -678,6 +678,64 @@ describe("mavi_user attachments", () => {
       },
     ]);
   });
+
+  it("parses element_context attachments on mavi_user while keeping legacy attachments backwards compatible", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_user",
+        turn: 1,
+        text: "Fix button",
+        attachments: [
+          {
+            path: null,
+            name: "button#deploy",
+            kind: "element_context",
+            mimeType: "application/vnd.gitpulse.element-context+json",
+            sizeBytes: null,
+            elementContext: {
+              url: "http://localhost:5173/dashboard",
+              picks: [
+                {
+                  url: "http://localhost:5173/dashboard",
+                  selector: "button#deploy",
+                  tag: "button",
+                  text: "Deploy",
+                  width: 100,
+                  height: 32,
+                },
+              ],
+              note: "Center text",
+            },
+          },
+        ],
+      }),
+    );
+
+    const user = state.items[0];
+    expect(user?.kind).toBe("user");
+    if (user?.kind !== "user") return;
+    expect(user.attachments).toHaveLength(1);
+    expect(user.attachments?.[0]).toMatchObject({
+      kind: "element_context",
+      name: "button#deploy",
+      elementContext: {
+        url: "http://localhost:5173/dashboard",
+        picks: [
+          {
+            url: "http://localhost:5173/dashboard",
+            selector: "button#deploy",
+            tag: "button",
+            text: "Deploy",
+            width: 100,
+            height: 32,
+          },
+        ],
+        note: "Center text",
+      },
+    });
+  });
 });
 
 describe("mavi_mode", () => {
@@ -1237,3 +1295,51 @@ describe("system/status and rate_limit_event wait phases", () => {
   });
 });
 
+describe("mavi_reconnecting and mavi_reconnected", () => {
+  it("voids open approvals, stops streaming, interrupts running tools, and posts notices", () => {
+    const state = emptyThread();
+    state.turn = 1;
+    state.activity = "Reading file";
+    state.items.push(
+      { kind: "assistant", id: "a1", turn: 1, messageId: "m1", text: "Working...", streaming: true, final: false },
+      { kind: "thinking", id: "th1", turn: 1, messageId: "m1", text: "hmm", streaming: true, final: false },
+      {
+        kind: "tool",
+        id: "t1",
+        turn: 1,
+        name: "Bash",
+        input: { command: "ls" },
+        partialInput: "",
+        status: "running",
+        result: "",
+        patch: null,
+        parentId: null,
+        approval: { requestId: "req-1", state: "open", reason: null },
+        background: false,
+        startedAt: 1000,
+      },
+    );
+
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 4 }));
+    expect(state.activity).toBeNull();
+    expect(state.items[0]).toMatchObject({ kind: "assistant", streaming: false });
+    expect(state.items[1]).toMatchObject({ kind: "thinking", streaming: false });
+    expect(state.items[2]).toMatchObject({
+      kind: "tool",
+      status: "interrupted",
+      approval: { requestId: "req-1", state: "void" },
+    });
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "SSH connection dropped; reconnecting (attempt 1 of 4)…",
+    });
+
+    applyLine(state, JSON.stringify({ type: "mavi_reconnected", attempt: 2 }));
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "info",
+      text: "SSH connection restored after 2 attempts.",
+    });
+  });
+});

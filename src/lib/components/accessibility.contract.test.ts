@@ -681,3 +681,44 @@ describe("shared composite ARIA primitives contract", () => {
   });
 });
 
+describe("form-control accessible-name contract", () => {
+  const formTagPattern = /<(input|textarea)\b[\s\S]*?>/g;
+
+  function assertEveryFormControlIsLabeled(file: string) {
+    const text = source(file);
+    const controls = [...text.matchAll(formTagPattern)];
+    expect(controls.length, `${file} should contain form controls`).toBeGreaterThan(0);
+
+    for (const match of controls) {
+      const tag = match[0];
+      const offset = match.index ?? 0;
+      const hasAriaLabel = /\baria-label(?:ledby)?\s*=/.test(tag);
+      const idMatch = /\bid\s*=\s*"([^"]+)"/.exec(tag);
+      const hasForLabel = idMatch ? text.includes(`for="${idMatch[1]}"`) : false;
+      const preceding = text.slice(Math.max(0, offset - 400), offset);
+      const lastLabelOpen = preceding.lastIndexOf("<label");
+      const lastLabelClose = preceding.lastIndexOf("</label>");
+      const insideLabel = lastLabelOpen !== -1 && lastLabelOpen > lastLabelClose;
+      // FormField renders a <label for={id}> and hands the id to its snippet,
+      // so a control spreading `{id}` inside an open <FormField> is labelled.
+      const lastFieldOpen = preceding.lastIndexOf("<FormField");
+      const lastFieldClose = preceding.lastIndexOf("</FormField>");
+      const wiredByFormField =
+        /(?:^|\s)(?:\{id\}|id=\{id\})/.test(tag) && lastFieldOpen !== -1 && lastFieldOpen > lastFieldClose;
+
+      expect(
+        hasAriaLabel || hasForLabel || insideLabel || wiredByFormField,
+        `${file} has unlabeled <${match[1]}>: ${tag.slice(0, 120)}`,
+      ).toBe(true);
+    }
+  }
+
+  it.each([
+    "files/CodeViewer.svelte",
+    "AgentInbox.svelte",
+    "KeybindingsSettings.svelte",
+    "settings/ProfilesSettingsSection.svelte",
+  ])("gives every <input> and <textarea> in %s a programmatic label", (file) => {
+    assertEveryFormControlIsLabeled(file);
+  });
+});

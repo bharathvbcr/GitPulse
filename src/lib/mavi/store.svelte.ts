@@ -7,9 +7,12 @@
  * summary (`mavi-status`), so the rail never has to replay a thread it is not
  * showing.
  */
+import { get } from "svelte/store";
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
+import { worktreeSetupNotices } from "../branches/types";
+import { repoStore } from "../stores/repoStore";
 import {
   MAX_SHARED_BYTES,
   MAX_SHARED_CONTEXTS,
@@ -21,6 +24,7 @@ import {
   type SharedContextKind,
 } from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
+import { isEffortLevel, type EffortLevel } from "../terminal/agentDefaults";
 import { maviClient, MAVI_SSH_MODES, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import { FALLBACK_HARNESSES, harnessForRecord, resolveThreadHarnessMeta } from "./harnesses";
 import { maviPrefs } from "./prefs.svelte";
@@ -28,6 +32,7 @@ import { terminalHolding } from "./terminalGuard";
 import { formatMaviError, type MaviError } from "./errors";
 import { describeError } from "../ui/copy/describeFailure";
 import {
+  ownedMaviWorktreeOf,
   readThreadRecords,
   threadStatus,
   titleFrom,
@@ -122,7 +127,10 @@ export function buildClientTranscript(timeline: ThreadState | null | undefined):
       const { contexts, body } = splitSharedContext(item.text);
       const sharedNote = contexts.map((c) => `[shared context from “${c.fromTitle}”]`).join(" ");
       const text = [sharedNote, body.trim()].filter(Boolean).join(" ");
-      const attNames = item.attachments?.map((a) => a.name).filter(Boolean) ?? [];
+      const attNames =
+        item.attachments
+          ?.map((a) => (a.kind === "element_context" ? `element context: ${a.name}` : a.name))
+          .filter(Boolean) ?? [];
       const attNote = attNames.length > 0 ? `[attached: ${attNames.join(", ")}]` : "";
       if (text) {
         const clipped = text.length > 2000 ? `${text.slice(0, 1999)}…` : text;
@@ -283,6 +291,8 @@ export interface MaviComposeOptions {
   repoPath?: string;
   baseBranch?: string;
   branchName?: string;
+  /** Composer attachments (e.g. a browser element screenshot) to stage in the new-thread form. */
+  attachments?: readonly MaviAttachmentDraft[];
 }
 
 export interface MaviComposeRequest {
@@ -292,6 +302,14 @@ export interface MaviComposeRequest {
   repoPath?: string;
   baseBranch?: string;
   branchName?: string;
+  attachments?: readonly MaviAttachmentDraft[];
+}
+
+export interface NewThreadWorktree {
+  parentRepo: string;
+  worktreePath: string;
+  branch: string;
+  ownedByMavi: boolean;
 }
 
 export interface NewThreadOptions {
@@ -304,10 +322,38 @@ export interface NewThreadOptions {
   model?: string;
   /** Registry harness id (`claude`, `codex`, `agy`, or `acp:<id>`). */
   harnessId?: string;
+  effort?: EffortLevel;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
+  /** Branch checked out when the thread starts (for existing checkouts or new worktrees). */
+  branch?: string | null;
+  /** Ownership metadata when Mavi created a sibling worktree for this thread. */
+  worktree?: NewThreadWorktree;
+}
+
+export interface ForgetThreadOptions {
+  /** Remove the Mavi-created sibling worktree from disk before forgetting the thread. */
+  removeWorktree?: boolean;
+  /** Also delete the local `mavi/*` branch after removing the worktree. */
+  deleteBranch?: boolean;
+  /** Force-remove a dirty worktree (only after explicit user confirmation). */
+  forceWorktree?: boolean;
+}
+
+export interface ForgetThreadResult {
+  ok: boolean;
+  forgotten: boolean;
+  worktreeRemoved: boolean;
+  branchDeleted: boolean;
+  dirtyBlocked?: boolean;
+  error?: string;
+  notices: string[];
+}
+
+function isDirtyWorktreeError(message: string): boolean {
+  return /modified or untracked|uncommitted|dirty|contains modified|use --force/i.test(message);
 }
 
 /** Host startup lifecycle state for MaviView's startup banner and retry coordinator. */
@@ -371,6 +417,9 @@ class MaviStore {
   errors = $state<Record<string, MaviError>>({});
   /** Read-only transcript availability for stopped threads loaded without a live session. */
   historyStatus = $state<Record<string, { status: MaviHistoryStatus; reason: string | null }>>({});
+  reconfiguring = $state<Record<string, boolean>>({});
+  /** Active SSH attachment staging upload progress per thread key. */
+  uploading = $state<Record<string, { count: number } | undefined>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
   #started = false;
@@ -805,6 +854,26 @@ class MaviStore {
     else delete this.draftAttachments[key];
   }
 
+  /**
+   * Stages browser element context (and optional screenshot) drafts into a
+   * thread's composer without ever auto-submitting the turn.
+   */
+  stageElementContext(
+    key: string,
+    incoming: readonly MaviAttachmentDraft[],
+    note?: string,
+  ): { staged: number; dropped: number } {
+    const existing = this.draftAttachments[key] ?? [];
+    const { items, dropped } = mergeAttachments(existing, incoming);
+    this.setDraftAttachments(key, items);
+    const cleanNote = note?.trim();
+    if (cleanNote) {
+      const prevDraft = (this.drafts[key] ?? "").trim();
+      this.setDraft(key, prevDraft ? `${prevDraft}\n${cleanNote}` : cleanNote);
+    }
+    return { staged: Math.max(0, items.length - existing.length), dropped };
+  }
+
   #onSummary(summary: MaviSummary): void {
     this.summaries[summary.id] = summary;
     const record = this.recordFor(summary.id);
@@ -824,6 +893,10 @@ class MaviStore {
       }
       if (summary.phase !== "ended" && summary.mode && record.mode !== summary.mode) {
         record.mode = summary.mode;
+        changed = true;
+      }
+      if (summary.phase !== "ended" && summary.effort && isEffortLevel(summary.effort) && record.effort !== summary.effort) {
+        record.effort = summary.effort;
         changed = true;
       }
       if (Number.isFinite(summary.cost_usd) && summary.cost_usd > (record.costUsd ?? 0)) {
@@ -1149,6 +1222,7 @@ class MaviStore {
       request.backend = harnessMeta.backend;
       if (harnessMeta.launcherId) request.launcherId = harnessMeta.launcherId;
     }
+    if (options.effort) request.effort = options.effort;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -1161,6 +1235,8 @@ class MaviStore {
       resolvedBackend === "acp"
         ? (options.launcherLabel ?? this.capabilitiesFor("acp", resolvedLauncherId)?.label ?? resolvedLauncherId)
         : null;
+    const worktree = options.worktree;
+    const branch = worktree?.branch ?? options.branch ?? null;
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
@@ -1172,11 +1248,16 @@ class MaviStore {
       mode: options.mode,
       model: options.model ?? null,
       harnessId: harnessMeta.harnessId,
+      ...(options.effort ? { effort: options.effort } : {}),
       conversationId: null,
       createdAt: now,
       lastActivityAt: now,
       seenAt: now,
       movedToTerminalAt: null,
+      ...(worktree?.parentRepo ? { parentRepo: worktree.parentRepo } : {}),
+      ...(worktree?.worktreePath ? { worktreePath: worktree.worktreePath } : {}),
+      ...(branch ? { branch } : {}),
+      ...(worktree?.ownedByMavi && target.kind === "local" ? { ownedByMavi: true } : {}),
     };
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
@@ -1220,6 +1301,7 @@ class MaviStore {
     if (backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.effort) base.effort = record.effort;
     if (acknowledged) base.acknowledged = true;
     if (harnessMeta.backend !== "claude" || record.harnessId) {
       base.harnessId = harnessMeta.harnessId;
@@ -1362,7 +1444,11 @@ class MaviStore {
     const summary = this.summaries[record.sessionId];
     if (
       summary &&
-      (summary.phase === "working" || summary.phase === "approval" || summary.phase === "rate_limited" || summary.reconnecting)
+      (summary.phase === "working" ||
+        summary.phase === "approval" ||
+        summary.phase === "rate_limited" ||
+        summary.phase === "reconnecting" ||
+        summary.reconnecting)
     ) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
       this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
@@ -1372,8 +1458,14 @@ class MaviStore {
     const shared = this.sharedContext[key] ?? [];
     const outgoing = composeWithSharedContext(text, shared);
     const inputs = toAttachmentInputs(items);
-    if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
-    else await maviClient.send(record.sessionId, outgoing);
+    const trackUpload = record.target.kind === "ssh" && inputs.length > 0;
+    if (trackUpload) this.uploading[key] = { count: inputs.length };
+    try {
+      if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
+      else await maviClient.send(record.sessionId, outgoing);
+    } finally {
+      if (trackUpload) delete this.uploading[key];
+    }
     this.#dropDelivered(key, shared);
   }
 
@@ -1551,8 +1643,11 @@ class MaviStore {
     const summary = this.summaryOf(record);
     if (summary?.phase === "rate_limited") return;
     if (summary?.reconnecting) return;
+    // Only between turns: a reconnecting or busy agent keeps the queue intact.
+    if (summary && summary.phase !== "idle" && summary.phase !== "ready") return;
     const queuedAtts = this.queuedAttachments[key] ?? [];
     this.#flushing.add(key);
+    let trackUpload = false;
     try {
       // All queued messages go as one turn, in the order they were written.
       const text = queue.filter((q) => q.trim().length > 0).join("\n\n");
@@ -1562,6 +1657,8 @@ class MaviStore {
       const shared = this.sharedContext[key] ?? [];
       const outgoing = composeWithSharedContext(text, shared);
       const inputs = toAttachmentInputs(mergedAtts);
+      trackUpload = record.target.kind === "ssh" && inputs.length > 0;
+      if (trackUpload) this.uploading[key] = { count: inputs.length };
       if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
       else await maviClient.send(record.sessionId, outgoing);
       this.#dropDelivered(key, shared);
@@ -1581,6 +1678,7 @@ class MaviStore {
         { retryable: false },
       );
     } finally {
+      if (trackUpload) delete this.uploading[key];
       this.#flushing.delete(key);
     }
   }
@@ -1614,6 +1712,86 @@ class MaviStore {
     }
     record.mode = mode;
     this.#persist();
+  }
+
+  /**
+   * Switches a Claude thread's model and/or reasoning effort in place by
+   * stopping the idle agent and relaunching it with `--resume`. Refuses before
+   * `conversation_id` is observed or while a turn or background task is active
+   * so in-flight work is never silently killed.
+   */
+  async reconfigure(
+    key: string,
+    options: { model?: string | null; effort?: EffortLevel | null; acknowledged?: boolean },
+  ): Promise<void> {
+    const record = this.record(key);
+    if (!record) throw new Error("That thread is no longer available.");
+    if (this.reconfiguring[key]) throw new Error("Already reconnecting this thread with new settings.");
+    const summary = this.summaryOf(record);
+    const harnessMeta = resolveThreadHarnessMeta(record);
+    if (harnessMeta.backend !== "claude" || (summary && summary.backend !== "claude")) {
+      throw new Error("Switching model or effort in place is supported only for Claude Code threads.");
+    }
+    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+      throw new Error("Wait for the current turn to finish or stop it before changing model or effort.");
+    }
+    if (summary && summary.background_tasks > 0) {
+      throw new Error("Wait for running background tasks to finish before changing model or effort.");
+    }
+    const conversationId = record.conversationId ?? summary?.conversation_id ?? null;
+    if (!conversationId) {
+      throw new Error("Wait for the conversation to initialize before changing model or effort.");
+    }
+    const nextModel = options.model !== undefined ? (options.model?.trim() || null) : (record.model ?? null);
+    const nextEffort: EffortLevel | null =
+      options.effort !== undefined
+        ? (options.effort && isEffortLevel(options.effort) ? options.effort : null)
+        : (record.effort ?? null);
+    if (nextModel === (record.model ?? null) && nextEffort === (record.effort ?? null)) {
+      return;
+    }
+
+    const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
+    const liveInBypass = live && record.mode === "bypass";
+    this.reconfiguring[key] = true;
+    delete this.errors[key];
+    try {
+      if (live && record.sessionId) {
+        await maviClient.stop(record.sessionId);
+        const ended = await this.waitForEnd(key, 6000);
+        if (!ended) {
+          throw new Error("The previous agent session did not stop in time. Try again in a moment.");
+        }
+      }
+      const current = this.record(key);
+      if (!current) return;
+      const request: StartRequest =
+        current.target.kind === "local"
+          ? { repoPath: current.target.root, mode: current.mode as MaviModeId }
+          : { host: current.target.host, dir: current.target.dir, mode: current.mode as MaviModeId };
+      request.resume = conversationId;
+      if (nextModel) request.model = nextModel;
+      if (nextEffort) request.effort = nextEffort;
+      if (current.harnessId) request.harnessId = harnessMeta.harnessId;
+      if (current.mode === "bypass" && (options.acknowledged ?? liveInBypass)) {
+        request.acknowledged = true;
+      }
+      request.threadKey = key;
+
+      const nextSummary = await maviClient.start(request);
+      const after = this.record(key);
+      if (!after) return;
+      after.sessionId = nextSummary.id;
+      after.conversationId = conversationId;
+      after.model = nextModel;
+      after.effort = nextEffort;
+      this.summaries[nextSummary.id] = nextSummary;
+      this.timelines[key] = emptyThread();
+      await this.#load(after);
+      this.#persist();
+    } finally {
+      delete this.reconfiguring[key];
+    }
   }
 
   async interrupt(key: string): Promise<void> {
@@ -1721,15 +1899,9 @@ class MaviStore {
     }
   }
 
-  forget(key: string): void {
-    const record = this.record(key);
-    if (record?.sessionId && this.summaries[record.sessionId]?.phase !== "ended") void maviClient.stop(record.sessionId);
-    // Forgetting a thread ends its terminal tabs too; a stop or interrupt does not.
-    if (record) {
-      childTabs.forget(key);
-      void closeThreadChildren(key).catch(() => {});
-      void maviClient.forgetCache(key).catch(() => {});
-    }
+  #dropRecord(key: string, record: ThreadRecord | undefined): void {
+    // Forgetting a thread drops its bounded disk replay cache too.
+    if (record) void maviClient.forgetCache(key).catch(() => {});
     this.records = this.records.filter((r) => r.key !== key);
     delete this.timelines[key];
     delete this.queues[key];
@@ -1740,6 +1912,8 @@ class MaviStore {
     this.#saveUnsent();
     delete this.errors[key];
     delete this.historyStatus[key];
+    delete this.reconfiguring[key];
+    delete this.uploading[key];
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
@@ -1759,6 +1933,138 @@ class MaviStore {
     }
     if (emptied) this.#persistPanes();
     this.#persist();
+  }
+
+  forget(key: string, options: ForgetThreadOptions = {}): Promise<ForgetThreadResult> {
+    const record = this.record(key);
+    const owned = options.removeWorktree ? ownedMaviWorktreeOf(record) : null;
+    if (!owned) {
+      if (record?.sessionId && this.summaries[record.sessionId]?.phase !== "ended") void maviClient.stop(record.sessionId);
+      // Forgetting a thread ends its terminal tabs too; a stop or interrupt does not.
+      if (record) {
+        childTabs.forget(key);
+        void closeThreadChildren(key).catch(() => {});
+      }
+      this.#dropRecord(key, record);
+      return Promise.resolve({
+        ok: true,
+        forgotten: true,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        notices: [],
+      });
+    }
+    return this.#forgetWithWorktree(key, record!, owned, options);
+  }
+
+  async #forgetWithWorktree(
+    key: string,
+    record: ThreadRecord,
+    owned: { readonly parentRepo: string; readonly worktreePath: string; readonly branch: string | null },
+    options: ForgetThreadOptions,
+  ): Promise<ForgetThreadResult> {
+    if (record.sessionId && this.summaries[record.sessionId]?.phase !== "ended") {
+      try {
+        await maviClient.stop(record.sessionId);
+      } catch (error) {
+        return {
+          ok: false,
+          forgotten: false,
+          worktreeRemoved: false,
+          branchDeleted: false,
+          error: `Couldn't stop the thread's agent: ${error instanceof Error ? error.message : String(error)}`,
+          notices: [],
+        };
+      }
+      const exited = await this.waitForEnd(key, 5000);
+      if (!exited) {
+        return {
+          ok: false,
+          forgotten: false,
+          worktreeRemoved: false,
+          branchDeleted: false,
+          error: "The thread's agent did not exit in time; the worktree and thread were kept.",
+          notices: [],
+        };
+      }
+    }
+
+    childTabs.forget(key);
+    await closeThreadChildren(key).catch(() => {});
+
+    const target = await repoStore.targetForPath(owned.parentRepo);
+    if (!target) {
+      return {
+        ok: false,
+        forgotten: false,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        error: `Couldn't open parent repository ${owned.parentRepo}; the worktree and thread were kept.`,
+        notices: [],
+      };
+    }
+
+    let trusted: string | null;
+    try {
+      trusted = await repoStore.trustRepo(owned.worktreePath);
+    } catch (error) {
+      return {
+        ok: false,
+        forgotten: false,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        error: error instanceof Error ? error.message : String(error),
+        notices: [],
+      };
+    }
+    if (!trusted) {
+      return {
+        ok: false,
+        forgotten: false,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        error: "Worktree removal was cancelled because the checkout is not trusted; the thread was kept.",
+        notices: [],
+      };
+    }
+
+    const force = options.forceWorktree === true;
+    const removed = await repoStore.removeWorktree(owned.worktreePath, force, target, true);
+    if (!removed.ok) {
+      const error = removed.error ?? "Couldn't remove the worktree.";
+      return {
+        ok: false,
+        forgotten: false,
+        worktreeRemoved: false,
+        branchDeleted: false,
+        dirtyBlocked: !force && isDirtyWorktreeError(error),
+        error,
+        notices: [],
+      };
+    }
+
+    const notices = [...worktreeSetupNotices(removed.output ?? {}, "remove")];
+    const stranded = get(repoStore).openTabs.find((tab) => tab.path === owned.worktreePath);
+    if (stranded) await repoStore.closeTab(stranded.id);
+
+    let branchDeleted = false;
+    if (options.deleteBranch && owned.branch?.startsWith("mavi/")) {
+      const deleted = await repoStore.deleteBranch(owned.branch, false, target, true);
+      if (deleted.ok) {
+        branchDeleted = true;
+      } else {
+        notices.push(`Branch ${owned.branch} was kept: ${deleted.error ?? "it may have unmerged commits."}`);
+      }
+    }
+
+    this.#dropRecord(key, record);
+    return {
+      ok: true,
+      forgotten: true,
+      worktreeRemoved: true,
+      branchDeleted,
+      notices,
+    };
   }
 
   /** Records that the conversation now lives in a terminal tab, or no longer does. */
@@ -1825,6 +2131,7 @@ class MaviStore {
       ...(repoPath ? { repoPath } : {}),
       ...(baseBranch ? { baseBranch } : {}),
       ...(branchName ? { branchName } : {}),
+      ...(options.attachments?.length ? { attachments: [...options.attachments] } : {}),
     };
   }
 

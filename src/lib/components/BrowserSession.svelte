@@ -66,9 +66,11 @@
   import {
     annotateSnapshotWithPicksBase64,
     buildEditManifest,
-    formatRichElementPrompt,
+    type ElementHandoffPayload,
     type PickerCaptureMode,
+    type PickerSendTarget,
   } from "../browser/elementPicker";
+  import { pickRecipient, recipientChoice, recipientDirectory, recipientLabel } from "../terminal/recipient";
   import BrowserElementPicker from "./BrowserElementPicker.svelte";
 
   let {
@@ -94,8 +96,11 @@
     onUrl?: (url: string) => void;
     /** Emits page loading and error transitions for tab/pane header status. */
     onPageState?: (state: { loading: boolean; error: string | null }) => void;
-    /** Attaches a captured viewport PNG (`@path`) to the active coding agent. */
-    onSendToAgent?: (reference: string) => void;
+    /**
+     * Routes inspected DOM elements or a viewport snapshot to the active Mavi thread or coding agent.
+     * Returns why nothing was sent (or a staging warning), or undefined on success.
+     */
+    onSendToAgent?: (payload: ElementHandoffPayload) => string | void | undefined;
   } = $props();
 
   const activeRepoPath = $derived(repoPath ?? $currentRepoPath ?? null);
@@ -118,6 +123,7 @@
   let pickSnapshotVersion = $state(0);
   let pickSyncPending = $state(false);
   let pickSnapshotBaseline: PickSnapshotBaseline | null = null;
+  let lastPickTarget = $state<PickerSendTarget | undefined>(undefined);
   let error = $state<string | null>(null);
   let externalError = $state<string | null>(null);
   /** Nothing answered at the last address (`unreachable`): Reload loads it again. */
@@ -132,6 +138,16 @@
   let opening = false;
 
   const shown = $derived(paneShown({ opened, onscreen, occluded, picking, bounds }));
+  const liveTerminalAgent = $derived.by(() => {
+    const repo = $currentRepoPath;
+    const candidates = repo
+      ? ($recipientDirectory[repo] ?? [])
+      : Object.values($recipientDirectory).flat();
+    const stickyId = repo ? ($recipientChoice[repo] ?? null) : null;
+    // Same rule TerminalPanel.sendElementHandoff applies: never a raw shell tab.
+    return pickRecipient(candidates, { checkout: repo ?? null, stickyId, allowShell: false });
+  });
+  const terminalAgentLabel = $derived(liveTerminalAgent ? recipientLabel(liveTerminalAgent) : null);
 
   /**
    * Every command to this session's pane, in order. They are separate async
@@ -484,7 +500,7 @@
     }
   }
 
-  /** Captures a native WKWebView PNG screenshot and attaches `@path` to the active agent. */
+  /** Captures a native WKWebView PNG screenshot and sends it as a typed handoff payload. */
   async function snapshotToAgent() {
     if (!opened || capturing || inspecting || !onSendToAgent) return;
     capturing = true;
@@ -492,8 +508,18 @@
     try {
       const targetRepo = requireRepoPath();
       const pngPath = await browserIpc.snapshot(tabId, targetRepo);
-      const formattedPath = /\s/.test(pngPath) ? `"${pngPath}"` : pngPath;
-      onSendToAgent(`@${formattedPath} `);
+      onSendToAgent({
+        picks: [],
+        captureMode: "annotated",
+        note: "",
+        includeStyles: false,
+        includeAncestors: false,
+        imagePath: pngPath,
+        imageBase64: null,
+        imageMimeType: "image/png",
+        imageSizeBytes: null,
+        previewDataUrl: null,
+      });
     } catch (cause) {
       if (!disposed) error = `Couldn't capture the snapshot: ${describeError(cause, "browser")}`;
     } finally {
@@ -656,20 +682,37 @@
     return fresh;
   }
 
+  function extractBase64FromDataUrl(dataUrl: string): string | null {
+    const comma = dataUrl.indexOf(",");
+    if (comma < 0) return null;
+    const raw = dataUrl.slice(comma + 1).trim();
+    return raw.length > 0 ? raw : null;
+  }
+
+  function decodedBase64Bytes(b64: string): number {
+    const trimmed = b64.trim();
+    const padding = trimmed.endsWith("==") ? 2 : trimmed.endsWith("=") ? 1 : 0;
+    return Math.max(0, Math.floor((trimmed.length * 3) / 4) - padding);
+  }
+
   async function confirmPickSend(payload: {
     picks: BrowserElementPick[];
     captureMode: PickerCaptureMode;
     note: string;
     includeStyles: boolean;
     stagedEdits?: BrowserDomEdit[];
-  }) {
-    const { picks, captureMode, note, includeStyles, stagedEdits = [] } = payload;
+    target?: PickerSendTarget;
+  }): Promise<string | void> {
+    const { picks, captureMode, note, includeStyles, stagedEdits = [], target } = payload;
     if (!onSendToAgent || picks.length === 0 || !pickPreview) return;
+    if (target) lastPickTarget = target;
     const snapshot = pickPreview;
     inspecting = true;
     error = null;
     try {
       let imagePath: string | null = null;
+      let imageBase64: string | null = null;
+      let previewDataUrl: string | null = null;
       let cropSaveError: string | null = null;
       if (captureMode !== "none") {
         imagePath = snapshot.path;
@@ -678,6 +721,8 @@
             ? await annotateSnapshotWithPicksBase64(snapshot.data_url, picks)
             : await cropSnapshotToElementBase64(snapshot.data_url, picks[0]);
         if (encoded) {
+          imageBase64 = encoded;
+          previewDataUrl = `data:image/png;base64,${encoded}`;
           try {
             const targetRepo = requireRepoPath();
             imagePath = await invoke<string>("cmd_terminal_save_clipboard_image", {
@@ -689,6 +734,9 @@
             imagePath = snapshot.path;
             cropSaveError = describeError(cause, "browser");
           }
+        } else {
+          imageBase64 = extractBase64FromDataUrl(snapshot.data_url);
+          previewDataUrl = snapshot.data_url;
         }
       }
       let editManifestPath: string | null = null;
@@ -704,13 +752,21 @@
           manifestSaveError = describeError(cause, "browser");
         }
       }
-      const prompt = formatRichElementPrompt(imagePath, picks, {
+      const handoff: ElementHandoffPayload = {
+        picks,
+        captureMode,
         note,
         includeStyles,
         includeAncestors: includeStyles,
+        imagePath,
+        imageBase64,
+        imageMimeType: captureMode !== "none" ? "image/png" : null,
+        imageSizeBytes: imageBase64 ? decodedBase64Bytes(imageBase64) : null,
+        previewDataUrl,
         editManifestPath,
         stagedEdits,
-      });
+        ...(target ? { target } : {}),
+      };
       if (!disposed) {
         cancelPickElement();
         if (manifestSaveError) {
@@ -718,7 +774,7 @@
         } else if (cropSaveError) {
           error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
         }
-        if (prompt) onSendToAgent(prompt);
+        return onSendToAgent(handoff) ?? undefined;
       }
     } catch (cause) {
       if (!disposed) {
@@ -931,6 +987,10 @@
         busy={capturing || inspecting}
         snapshotVersion={pickSnapshotVersion}
         syncPending={pickSyncPending}
+        sendTarget={lastPickTarget}
+        onSelectTarget={(next) => (lastPickTarget = next)}
+        allowTerminalTarget={Boolean(onSendToAgent)}
+        {terminalAgentLabel}
         onInspectPoint={inspectPickPoint}
         onApplyEdits={applyPickEdits}
         onResetEdits={resetPickEdits}

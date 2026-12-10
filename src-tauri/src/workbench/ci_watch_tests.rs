@@ -1483,3 +1483,94 @@ fn opt_in_playbook_emits_sanitized_proposal_honors_budget_and_never_auto_launche
     );
     assert_eq!(fake.proposals.borrow().len(), 2);
 }
+
+// --- mavi/* attempt branches ----------------------------------------------
+
+#[test]
+fn candidate_of_and_matching_watch_mavi_branches() {
+    let run = run_row(json!({
+        "id": "run-mavi-1",
+        "task_id": "task-mavi-1",
+        "head_ref": "refs/heads/mavi/fix-hooks-a1b2",
+    }));
+    let candidate = candidate_of(&run, 1_000).expect("mavi branch is a watched candidate");
+    assert!(
+        candidate.attempt,
+        "refs/heads/mavi/* must be marked as an attempt"
+    );
+    assert_eq!(candidate.branch.as_deref(), Some("mavi/fix-hooks-a1b2"));
+
+    let ci = ci_run(901, "completed", "success", "mavi/fix-hooks-a1b2");
+    let matched =
+        matching(&[candidate.clone()], &ci).expect("matching must attribute mavi/* CI runs");
+    assert_eq!(matched.run_id, "run-mavi-1");
+
+    let other_ci = ci_run(902, "completed", "success", "mavi/other-branch");
+    assert!(
+        matching(&[candidate], &other_ci).is_none(),
+        "a different mavi branch must not match"
+    );
+}
+
+#[test]
+fn a_mavi_branch_ci_finish_records_signal_and_wakes_notifications_for_trusted_repo() {
+    let world = world();
+    let _repo = world.attempt("mavi", Some("refs/heads/mavi/lifecycle-9f3a"));
+    let fake = Fake::new();
+    fake.say(listing(vec![ci_run(
+        501,
+        "in_progress",
+        "",
+        "mavi/lifecycle-9f3a",
+    )]));
+    fake.say(listing(vec![ci_run(
+        501,
+        "completed",
+        "failure",
+        "mavi/lifecycle-9f3a",
+    )]));
+
+    let mut watcher = Watcher::default();
+    let first = sweep(&mut watcher, &world, &fake);
+    assert_eq!(first.polled, 1);
+    assert_eq!(first.recorded, 0);
+
+    fake.advance(ACTIVE_POLL);
+    let second = sweep(&mut watcher, &world, &fake);
+    assert_eq!(second.polled, 1);
+    assert_eq!(second.recorded, 1);
+    assert_eq!(
+        fake.wakes.get(),
+        1,
+        "settling a mavi/* CI run must wake native notifications"
+    );
+    assert_eq!(world.native_titles(), vec![FAILED_TITLE]);
+}
+
+#[test]
+fn an_untrusted_repository_with_a_mavi_branch_is_never_polled_or_recorded() {
+    let world = world();
+    let _repo = world.attempt("mavi-untrusted", Some("refs/heads/mavi/untrusted-1234"));
+    let fake = Fake::new();
+    *fake.trusted.borrow_mut() = Ok(false);
+    fake.say(listing(vec![ci_run(
+        601,
+        "in_progress",
+        "",
+        "mavi/untrusted-1234",
+    )]));
+
+    let mut watcher = Watcher::default();
+    let report = sweep(&mut watcher, &world, &fake);
+    assert_eq!(report.polled, 0, "untrusted repo must never be polled");
+    assert_eq!(
+        report.recorded, 0,
+        "untrusted repo must never record signals"
+    );
+    assert_eq!(fake.asked.get(), 0);
+    assert_eq!(fake.wakes.get(), 0);
+    assert!(watcher
+        .repos
+        .values()
+        .all(|repo| repo.status.state == WatchState::Untrusted));
+}

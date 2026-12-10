@@ -15,7 +15,7 @@
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { harnessStore, verdictLabel } from "../../stores/harnessStore";
-  import { Loader, PanelRightOpen, ShieldCheck } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, ExternalLink, FileText, Loader, PanelRightOpen, RefreshCw, Search, ShieldCheck } from "@lucide/svelte";
   import PreReviewRail from "../PreReviewRail.svelte";
   import {
     promoteFindingToReviewComment,
@@ -34,12 +34,14 @@
   import type {
     PrMergeMethod,
     PrReviewVerdict,
+    PullRequestCheck,
     PullRequestDetail,
     PullRequestDiff,
     PullRequestFilePatch,
     PullRequestFilesPage,
     PullRequestReviewThread,
     PullRequestReviewThreads,
+    PullRequestTimelinePage,
   } from "../../github/types";
   import {
     forgeKindLabel,
@@ -64,6 +66,17 @@
     type PrReviewSession,
     type PrReviewSessionState,
   } from "../../github/prReviewSession";
+  import RunInspectorDrawer from "./RunInspectorDrawer.svelte";
+  import {
+    filterTimelineItems,
+    mergeTimelinePages,
+    prTimelineCache,
+    prTimelineCacheKey,
+    reviewVerdictLabel,
+    reviewVerdictTone,
+    timelineFilterCounts,
+    type TimelineFilter,
+  } from "../../github/runInspector";
   import {
     dispatchReviewCommentsToAgent,
     partitionReviewCommentsForAgent,
@@ -71,6 +84,7 @@
     type AddReviewCommentInput,
     type ReviewComment,
   } from "../../diff/reviewComments";
+  import { prViewedScopeKey, viewedFilesStore } from "../../diff/viewedFiles";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
@@ -84,6 +98,22 @@
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../../platform";
   import { liquidSelection } from "../../ui/transitions";
+  import { openExternal as openExternalUrl } from "../../desktop/openExternal";
+  import { relativeAge } from "../../github/remoteFilter";
+  import {
+    buildDiscussionTimeline,
+    checkStatusClass,
+    reviewStateLabel,
+    reviewStateTone,
+    shouldExpandChecksByDefault,
+    shouldExpandDiscussionByDefault,
+  } from "../../github/prOverview";
+  import RunLogModal from "./RunLogModal.svelte";
+  import {
+    dispatchPromptToAgent,
+    formatPrFeedbackForAgent,
+    selectDefaultPrFeedback,
+  } from "../../github/agentHandoff";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -100,6 +130,7 @@
     onCheckedOut,
     onWorktreeOpened,
     onBusyChange,
+    onOpenReviewDrawer,
   }: {
     repoPath: string;
     number: number;
@@ -122,6 +153,8 @@
     onWorktreeOpened?: (message: string) => void;
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
+    /** Launches the dedicated full-height PR review drawer for this pull request. */
+    onOpenReviewDrawer?: () => void;
   } = $props();
 
   const resolvedKind = $derived<ForgeKind>(forgeKind ?? "git_hub");
@@ -263,7 +296,7 @@
   const PR_FILES_PER_PAGE = 100;
   const MAX_GITHUB_PR_FILES = 3_000;
 
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "files" | "checks" | "timeline">("overview");
   let prFiles = $state<UnifiedPatchFile[]>([]);
   let filesPage = $state(0);
   let hasMoreFiles = $state(false);
@@ -276,6 +309,8 @@
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
+  /** Commit the Files tab is filtered to (`""` = the whole pull request). GitHub only. */
+  let selectedCommitSha = $state("");
   let reviewThreads = $state<PullRequestReviewThread[]>([]);
   let threadsLoading = $state(false);
   let threadsError = $state<string | null>(null);
@@ -451,9 +486,70 @@
       session.reset();
     };
   });
+  let checksOpen = $state(false);
+  let discussionOpen = $state(false);
+  let disclosureInitKey = $state("");
+  let logModalOpen = $state(false);
+  let logModalTarget = $state<{ runId: number; title: string; url: string } | null>(null);
+
+  const checks = $derived(detail?.checks ?? []);
+  const failedCheckCount = $derived(checks.filter((c) => c.status === "failure").length);
+  const discussion = $derived(buildDiscussionTimeline(detail?.comments, detail?.reviews));
+  const discussionTruncated = $derived(Boolean(detail?.comments_truncated || detail?.reviews_truncated));
+
+  function openCheckLog(check: PullRequestCheck) {
+    if (check.run_id === null) return;
+    logModalTarget = {
+      runId: check.run_id,
+      title: check.workflow_name && check.workflow_name !== check.name
+        ? `${check.workflow_name} / ${check.name}`
+        : check.name,
+      url: check.url,
+    };
+    logModalOpen = true;
+  }
+
+  let timeline = $state<PullRequestTimelinePage | null>(null);
+  let timelineLoading = $state(false);
+  let timelineLoadingMore = $state(false);
+  let timelineError = $state<string | null>(null);
+  let timelineFilter = $state<TimelineFilter>("all");
+  let timelineGuard: AsyncGuard | null = null;
+  let loadedTimelineKey = "";
+
+  let inspectedCheck = $state<PullRequestCheck | null>(null);
+
+  const failedChecksCount = $derived(
+    (detail?.checks ?? []).filter((c) => c.status === "failure").length,
+  );
+  const inFlightChecksCount = $derived(
+    (detail?.checks ?? []).filter((c) => c.status === "pending").length,
+  );
+  const passedChecksCount = $derived(
+    (detail?.checks ?? []).filter((c) => c.status === "success").length,
+  );
+  const firstFailedActionsCheck = $derived(
+    (detail?.checks ?? []).find((c) => c.status === "failure" && c.run_id !== null) ?? null,
+  );
+
+  const timelineCounts = $derived(timelineFilterCounts(timeline?.items ?? []));
+  const visibleTimelineItems = $derived(
+    filterTimelineItems(timeline?.items ?? [], timelineFilter),
+  );
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  // Viewed state is scoped per commit so ticking a file in one commit's diff
+  // does not hide it in the whole-PR view.
+  // Same key the full-height review drawer uses, so both views share ticks.
+  const viewedScopeKey = $derived(
+    prViewedScopeKey(repoPath, number, detail?.head_oid ?? "", selectedCommitSha),
+  );
+  const viewedPaths = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
+
+  function togglePrFileViewed(filePath: string, viewed: boolean) {
+    viewedFilesStore.setViewed(viewedScopeKey, filePath, viewed);
+  }
   const prCommentBatches = $derived(
     partitionReviewCommentsForAgent(prComments, { prNumber: number }),
   );
@@ -726,6 +822,40 @@
     }
   }
 
+  // Remote PR feedback (failing checks, teammate reviews with substance, and
+  // conversation comments) framed as untrusted data and bounded to the agent
+  // message limit before it reaches a terminal agent or Mavi.
+  const remoteFeedback = $derived(detail ? selectDefaultPrFeedback(detail) : null);
+  const remoteFeedbackCount = $derived(
+    (remoteFeedback?.checks?.length ?? 0) +
+      (remoteFeedback?.reviews?.length ?? 0) +
+      (remoteFeedback?.comments?.length ?? 0),
+  );
+  let sendingRemoteFeedback = $state(false);
+
+  async function sendRemoteFeedbackToAgent(target: "terminal" | "mavi") {
+    if (!remoteFeedback || remoteFeedbackCount === 0 || sendingRemoteFeedback) return;
+    sendingRemoteFeedback = true;
+    try {
+      const res = await dispatchPromptToAgent(
+        formatPrFeedbackForAgent(remoteFeedback),
+        { target, checkout: repoPath },
+        {
+          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
+          sendToMavi: (text) => composeMaviThread(text),
+        },
+      );
+      if (res.sent) {
+        const label = `${remoteFeedbackCount} feedback item${remoteFeedbackCount === 1 ? "" : "s"}`;
+        toastStore.success(
+          target === "mavi" ? `Opened Mavi composer with ${label}.` : `Sent ${label} to agent.`,
+        );
+      }
+    } finally {
+      sendingRemoteFeedback = false;
+    }
+  }
+
   async function loadFilePatch(filePath: string) {
     if (loadingFilePaths.has(filePath)) return;
     const guard = diffGuard;
@@ -775,7 +905,7 @@
   let contextNotice = $state<string | null>(null);
 
   async function loadPrFileLines(filePath: string): Promise<readonly string[] | null> {
-    const headOid = detail?.head_oid;
+    const headOid = selectedCommitSha || detail?.head_oid;
     if (!repoPath || !headOid) return null;
     contextNotice = null;
     try {
@@ -794,7 +924,8 @@
   }
 
   async function loadDiff(force = false) {
-    const key = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}`;
+    const commitSha = resolvedKind === "git_hub" ? selectedCommitSha : "";
+    const key = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}:${commitSha}`;
     if (!force && loadedDiffKey === key && filesLoaded) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
@@ -805,8 +936,9 @@
     try {
       // GitHub pages files through its REST API; other forges have no paginated
       // files endpoint, so they read the whole diff through the forge registry.
+      // A single commit has no paginated files endpoint: read its bounded diff.
       const page =
-        resolvedKind === "git_hub"
+        resolvedKind === "git_hub" && !commitSha
           ? await invoke<PullRequestFilesPage>("cmd_github_pr_files", {
               repoPath,
               number,
@@ -815,12 +947,18 @@
             })
           : null;
       const fullDiff =
-        page === null
-          ? await invoke<PullRequestDiff>(
-              "cmd_github_pr_diff",
-              remoteName ? { repoPath, number, remoteName } : { repoPath, number },
-            )
-          : null;
+        page !== null
+          ? null
+          : commitSha
+            ? await invoke<PullRequestDiff>("cmd_github_pr_commit_diff", {
+                repoPath,
+                number,
+                commitSha,
+              })
+            : await invoke<PullRequestDiff>(
+                "cmd_github_pr_diff",
+                remoteName ? { repoPath, number, remoteName } : { repoPath, number },
+              );
       if (guard.isLive()) {
         if (page) {
           prFiles = page.files.map(unifiedPatchFileFromPrEntry);
@@ -850,7 +988,11 @@
         }
       }
     } catch (error) {
-      if (guard.isLive()) diffError = describeFailureText({ verb: "load", object: `${prPrefix}${number} files` }, error);
+      if (guard.isLive()) {
+        diffError = commitSha
+          ? describeFailureText({ verb: "load", object: `commit ${shortHash(commitSha)}` }, error)
+          : describeFailureText({ verb: "load", object: `${prPrefix}${number} files` }, error);
+      }
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
@@ -910,20 +1052,87 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function selectCommit(nextSha: string) {
+    if (nextSha === selectedCommitSha) return;
+    selectedCommitSha = nextSha;
+    prFiles = [];
+    filesLoaded = false;
+    hasMoreFiles = false;
+    diffError = null;
+    loadedDiffKey = "";
+    if (activeTab === "files") void loadDiff(true);
+  }
+
+  async function loadTimeline(options: { force?: boolean; append?: boolean } = {}) {
+    const { force = false, append = false } = options;
+    const headOid = detail?.head_oid ?? "";
+    const key = prTimelineCacheKey(repoPath, number, headOid);
+    if (!append) {
+      if (!force) {
+        const cached = prTimelineCache.get(key);
+        if (cached) {
+          timeline = cached;
+          loadedTimelineKey = key;
+          timelineError = null;
+          return;
+        }
+      } else {
+        prTimelineCache.delete(key);
+      }
+    }
+    const cursor = append ? timeline?.end_cursor ?? null : null;
+    if (append && !cursor) return;
+
+    timelineGuard?.cancel();
+    const guard = createAsyncGuard();
+    timelineGuard = guard;
+    if (append) {
+      timelineLoadingMore = true;
+    } else {
+      timelineLoading = true;
+    }
+    timelineError = null;
+    try {
+      const next = await invoke<PullRequestTimelinePage>("cmd_github_pr_timeline", {
+        repoPath,
+        number,
+        cursor,
+        perPage: 30,
+      });
+      if (!guard.isLive()) return;
+      const updated = append ? mergeTimelinePages(timeline, next) : next;
+      timeline = updated;
+      loadedTimelineKey = key;
+      prTimelineCache.set(key, updated);
+    } catch (error) {
+      if (guard.isLive()) {
+        timelineError = describeFailureText({ verb: "load", object: `#${number} timeline` }, error);
+      }
+    } finally {
+      if (guard.isLive()) {
+        timelineLoading = false;
+        timelineLoadingMore = false;
+      }
+    }
+  }
+
+  function selectTab(tab: "overview" | "files" | "checks" | "timeline") {
     activeTab = tab;
     if (tab === "files") {
       void loadDiff();
       void loadReviewThreads();
       loadPendingReview();
     }
+    if (tab === "timeline") void loadTimeline();
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
     threadsGuard?.cancel();
+    timelineGuard?.cancel();
     activeTab = "overview";
+    selectedCommitSha = "";
     prFiles = [];
     filesPage = 0;
     hasMoreFiles = false;
@@ -945,9 +1154,22 @@
     loadedThreadsKey = "";
     inlineReviewSummary = "";
     inlineReviewVerdict = "comment";
+    disclosureInitKey = "";
+    checksOpen = false;
+    discussionOpen = false;
+    logModalOpen = false;
+    logModalTarget = null;
+    timeline = null;
+    timelineLoading = false;
+    timelineLoadingMore = false;
+    timelineError = null;
+    timelineFilter = "all";
+    loadedTimelineKey = "";
+    inspectedCheck = null;
     return () => {
       diffGuard?.cancel();
       threadsGuard?.cancel();
+      timelineGuard?.cancel();
     };
   });
 
@@ -958,14 +1180,40 @@
   });
 
   $effect(() => {
+    if (!detail) return;
+    const key = `${repoPath}:${number}`;
+    if (disclosureInitKey === key) return;
+    disclosureInitKey = key;
+    checksOpen = shouldExpandChecksByDefault(detail.checks);
+    discussionOpen = shouldExpandDiscussionByDefault(
+      buildDiscussionTimeline(detail.comments, detail.reviews).length,
+      Boolean(detail.comments_truncated || detail.reviews_truncated),
+    );
+  });
+
+  $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    const diffKey = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}`;
+    if (
+      selectedCommitSha &&
+      detail &&
+      !(detail.commits ?? []).some((commit) => commit.oid === selectedCommitSha)
+    ) {
+      // The selected commit left the PR (force-push): fall back to all changes;
+      // the key mismatch below reloads the whole-PR diff.
+      selectedCommitSha = "";
+    }
+    const commitSha = resolvedKind === "git_hub" ? selectedCommitSha : "";
+    const diffKey = `${repoPath}:${remoteName ?? ""}:${number}:${detail?.head_oid ?? ""}:${commitSha}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== diffKey && !diffLoading && !diffError) {
       void loadDiff();
       loadPendingReview();
     }
     if (activeTab === "files" && detail && loadedThreadsKey !== "" && loadedThreadsKey !== key && !threadsLoading && !threadsError) {
       void loadReviewThreads();
+    }
+    const tlKey = prTimelineCacheKey(repoPath, number, detail?.head_oid ?? "");
+    if (activeTab === "timeline" && detail && loadedTimelineKey !== "" && loadedTimelineKey !== tlKey && !timelineLoading && !timelineError) {
+      void loadTimeline();
     }
   });
 </script>
@@ -988,7 +1236,8 @@
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
-    <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
+    <div class="my-2 flex flex-wrap items-center justify-between gap-2">
+    <div class="gp-segmented inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
       <button
         type="button"
         role="tab"
@@ -1027,8 +1276,82 @@
           <span>Files ({detail.changed_files})</span>
         </button>
       {/if}
+      {#if resolvedKind === "git_hub"}
+        <button
+          type="button"
+          role="tab"
+          class="gp-seg-btn px-2! text-micro"
+          aria-selected={activeTab === "checks"}
+          data-active={activeTab === "checks" ? "true" : "false"}
+          data-testid="pr-tab-checks"
+          onclick={() => selectTab("checks")}
+        >
+          {#if macos && activeTab === "checks"}
+            <span
+              class="gp-liquid-selection gp-gpu"
+              aria-hidden="true"
+              in:receiveSelection={{ key: "pr-detail-view" }}
+              out:sendSelection={{ key: "pr-detail-view" }}
+            ></span>
+          {/if}
+          <span>Checks ({detail.checks?.length ?? 0})</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="gp-seg-btn px-2! text-micro"
+          aria-selected={activeTab === "timeline"}
+          data-active={activeTab === "timeline" ? "true" : "false"}
+          data-testid="pr-tab-timeline"
+          onclick={() => selectTab("timeline")}
+        >
+          {#if macos && activeTab === "timeline"}
+            <span
+              class="gp-liquid-selection gp-gpu"
+              aria-hidden="true"
+              in:receiveSelection={{ key: "pr-detail-view" }}
+              out:sendSelection={{ key: "pr-detail-view" }}
+            ></span>
+          {/if}
+          <span>Timeline{timeline ? ` (${timeline.total_count})` : ""}</span>
+        </button>
+      {/if}
+    </div>
+    {#if onOpenReviewDrawer}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="pr-detail-open-review-drawer"
+        onclick={onOpenReviewDrawer}
+      >
+        Open review drawer
+      </button>
+    {/if}
     </div>
     {#if activeTab === "files"}
+      {#if resolvedKind === "git_hub" && (detail.commits?.length ?? 0) > 0}
+        <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted">
+          <label class="flex items-center gap-1.5 min-w-0 flex-1">
+            <span class="shrink-0">Commit</span>
+            <select
+              class="gp-select min-w-0 max-w-full flex-1 font-mono text-micro"
+              aria-label="Filter pull request diff by commit"
+              data-testid="pr-commit-selector"
+              value={selectedCommitSha}
+              disabled={diffLoading}
+              onchange={(e) => selectCommit((e.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="">All changes ({detail.commits.length} commit{detail.commits.length === 1 ? "" : "s"})</option>
+              {#each detail.commits as commit (commit.oid)}
+                <option value={commit.oid}>
+                  {shortHash(commit.oid)} · {commit.message_headline || "(no commit message)"}{commit.author ? ` (${commit.author})` : ""}
+                </option>
+              {/each}
+            </select>
+          </label>
+        </div>
+      {/if}
       {#if diffLoading && !filesLoaded}
         <Skeleton variant="text" count={4} />
       {:else if diffError && !filesLoaded}
@@ -1218,8 +1541,12 @@
               maxFilesNotice={maxFilesNotice}
               truncated={diffTruncated}
               totalBytes={diffTotalBytes}
-              emptyMessage="No textual file changes in this pull request."
+              emptyMessage={selectedCommitSha
+                ? "No textual file changes in this commit."
+                : "No textual file changes in this pull request."}
               comments={prComments}
+              {viewedPaths}
+              onToggleViewed={togglePrFileViewed}
               reviewThreads={reviewThreads}
               threadBusyId={threadBusyId}
               onAddComment={addPrComment}
@@ -1290,6 +1617,220 @@
           {/if}
         </div>
       {/if}
+    {:else if activeTab === "checks"}
+      <div class="space-y-2" data-testid="pr-checks-panel">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            {#if failedChecksCount > 0}
+              <span class="gp-chip" data-tone="danger">{failedChecksCount} failed</span>
+            {/if}
+            {#if inFlightChecksCount > 0}
+              <span class="gp-chip" data-tone="accent">{inFlightChecksCount} running</span>
+            {/if}
+            {#if passedChecksCount > 0}
+              <span class="gp-chip" data-tone="ok">{passedChecksCount} passed</span>
+            {/if}
+            {#if (detail.checks?.length ?? 0) === 0}
+              <span class="text-meta text-textMuted">No status checks reported.</span>
+            {/if}
+          </div>
+          <div class="flex items-center gap-1.5">
+            {#if firstFailedActionsCheck}
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                data-testid="pr-inspect-failing-check"
+                onclick={() => (inspectedCheck = firstFailedActionsCheck)}
+              >
+                <Search size={12} />
+                <span>Inspect failing run</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="gp-icon-btn"
+              title="Refresh checks"
+              aria-label="Refresh checks"
+              onclick={() => void load()}
+            >
+              <RefreshCw size={13} />
+            </button>
+          </div>
+        </div>
+
+        {#if (detail.checks?.length ?? 0) > 0}
+          <div class="space-y-1.5">
+            {#each detail.checks as check, idx (`${check.name}:${check.job_id ?? idx}`)}
+              <div class="flex items-center justify-between gap-2 rounded-lg border border-edge bg-surface/80 px-2.5 py-2">
+                <div class="min-w-0 flex-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="font-mono text-micro shrink-0 {checkStatusClass(check.status)}">{check.status}</span>
+                    <span class="truncate font-medium text-textPrimary">{check.name}</span>
+                    {#if check.workflow_name && check.workflow_name !== check.name}
+                      <span class="text-micro text-textMuted font-mono">· {check.workflow_name}</span>
+                    {/if}
+                  </div>
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  {#if check.run_id !== null}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="pr-check-inspect-btn"
+                      onclick={() => (inspectedCheck = check)}
+                    >
+                      Inspect jobs
+                    </button>
+                  {/if}
+                  {#if check.url}
+                    <button
+                      type="button"
+                      class="gp-icon-btn"
+                      title="Open check on GitHub"
+                      aria-label={`Open check ${check.name} on GitHub`}
+                      onclick={() => void openExternalUrl(check.url)}
+                    >
+                      <ExternalLink size={13} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {:else if activeTab === "timeline"}
+      <div class="space-y-2.5" data-testid="pr-timeline-panel">
+        {#if timelineLoading && !timeline}
+          <Skeleton variant="text" count={4} />
+        {:else if timelineError && !timeline}
+          <div class="gp-notice" data-tone="danger" role="alert">
+            <span class="min-w-0 flex-1">{timelineError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline({ force: true })}>Try again</button>
+          </div>
+        {:else if timeline}
+          {#if timeline.requested_reviewers.length > 0}
+            <div class="flex flex-wrap items-center gap-1.5 rounded-lg border border-edge bg-surface/60 px-2.5 py-1.5" data-testid="pr-pending-reviewers">
+              <span class="text-micro font-medium text-textMuted">Requested reviewers:</span>
+              {#each timeline.requested_reviewers as reviewer (`${reviewer.kind}:${reviewer.name}`)}
+                <span class="gp-chip font-mono" data-tone="warn">
+                  {reviewer.kind === "team" ? `team/${reviewer.name}` : `@${reviewer.name}`}
+                </span>
+              {/each}
+            </div>
+          {/if}
+
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter timeline events">
+              {#each (["all", "reviews", "comments"] as const) as chip}
+                <button
+                  type="button"
+                  class="gp-chip cursor-pointer"
+                  data-tone={timelineFilter === chip ? "accent" : "neutral"}
+                  aria-pressed={timelineFilter === chip}
+                  data-testid={`pr-timeline-filter-${chip}`}
+                  onclick={() => (timelineFilter = chip)}
+                >
+                  {chip === "all" ? "All" : chip === "reviews" ? "Reviews" : "Comments"} ({timelineCounts[chip]})
+                </button>
+              {/each}
+            </div>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              title="Refresh timeline"
+              aria-label="Refresh timeline"
+              disabled={timelineLoading}
+              onclick={() => void loadTimeline({ force: true })}
+            >
+              <RefreshCw size={13} class={timelineLoading ? "animate-spin" : ""} />
+            </button>
+          </div>
+
+          {#if timelineError}
+            <div class="gp-notice" data-tone="danger" role="alert">
+              <span class="min-w-0 flex-1">{timelineError}</span>
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline({ force: true })}>Try again</button>
+            </div>
+          {/if}
+
+          {#if visibleTimelineItems.length === 0}
+            <div class="rounded-lg border border-edge bg-surface/50 p-3 text-meta text-textMuted">
+              {timeline.items.length === 0
+                ? "No conversation comments or reviews yet."
+                : `No ${timelineFilter} in the loaded timeline events.`}
+            </div>
+          {:else}
+            <div class="space-y-2 max-h-96 overflow-y-auto pr-1" data-testid="pr-timeline-items">
+              {#each visibleTimelineItems as item (item.id)}
+                <article class="rounded-lg border border-edge bg-surface/80 p-2.5 space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="flex flex-wrap items-center gap-1.5 text-micro">
+                      <span class="font-medium text-textPrimary font-mono">@{item.author || "ghost"}</span>
+                      {#if item.kind === "review"}
+                        <span class="gp-chip" data-tone={reviewVerdictTone(item.state)}>
+                          {reviewVerdictLabel(item.state)}
+                        </span>
+                      {:else}
+                        <span class="gp-chip" data-tone="neutral">Comment</span>
+                      {/if}
+                      {#if item.commit_oid}
+                        <span class="font-mono text-textMuted">@ {shortHash(item.commit_oid)}</span>
+                      {/if}
+                      {#if item.created_at}
+                        <span class="text-textMuted">{relativeAge(item.created_at) || item.created_at}</span>
+                      {/if}
+                      {#if item.is_minimized}
+                        <span class="gp-chip" data-tone="neutral">minimized</span>
+                      {/if}
+                    </div>
+                    {#if item.url}
+                      <button
+                        type="button"
+                        class="gp-icon-btn"
+                        title="Open on GitHub"
+                        aria-label="Open timeline entry on GitHub"
+                        onclick={() => void openExternalUrl(item.url)}
+                      >
+                        <ExternalLink size={12} />
+                      </button>
+                    {/if}
+                  </div>
+                  {#if item.body.trim()}
+                    <div class="whitespace-pre-wrap break-words text-textPrimary/90 font-sans leading-relaxed">{item.body}</div>
+                    {#if item.body_truncated}
+                      <div class="text-micro text-warn">Truncated for display; open on GitHub to read the full entry.</div>
+                    {/if}
+                  {:else if item.kind === "review"}
+                    <div class="text-micro text-textMuted italic">Submitted without a summary comment.</div>
+                  {/if}
+                </article>
+              {/each}
+            </div>
+          {/if}
+
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-micro text-textMuted">
+            <span class="font-mono">
+              Showing {timeline.items.length} of {Math.max(timeline.total_count, timeline.items.length)} event{timeline.total_count === 1 ? "" : "s"}
+            </span>
+            {#if timeline.has_next_page && timeline.end_cursor}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={timelineLoadingMore}
+                data-testid="pr-timeline-load-more"
+                onclick={() => void loadTimeline({ append: true })}
+              >
+                {timelineLoadingMore ? "Loading older events…" : "Load more"}
+              </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
     {:else}
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto font-sans">
@@ -1300,6 +1841,194 @@
       {/if}
     {:else}
       <div class="text-textMuted italic">No description.</div>
+    {/if}
+
+    {#if resolvedKind === "git_hub"}
+      {#if remoteFeedbackCount > 0}
+        <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-remote-handoff-bar">
+          <span class="gp-chip" data-tone="accent" data-testid="pr-remote-handoff-count">
+            {remoteFeedbackCount} feedback item{remoteFeedbackCount === 1 ? "" : "s"}
+          </span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={sendingRemoteFeedback}
+            data-testid="pr-remote-handoff-agent"
+            onclick={() => void sendRemoteFeedbackToAgent("terminal")}
+          >
+            Send feedback to agent
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={sendingRemoteFeedback}
+            data-testid="pr-remote-handoff-mavi"
+            onclick={() => void sendRemoteFeedbackToAgent("mavi")}
+          >
+            Send to Mavi
+          </button>
+        </div>
+      {/if}
+      <section class="rounded-lg border border-edge bg-surface/50" data-testid="pr-overview-checks">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-meta font-medium text-textPrimary hover:bg-surface/80 rounded-lg"
+          aria-expanded={checksOpen}
+          aria-controls="pr-checks-{number}"
+          onclick={() => (checksOpen = !checksOpen)}
+        >
+          <span class="flex items-center gap-1.5 min-w-0">
+            {#if checksOpen}
+              <ChevronDown size={13} class="shrink-0 text-textMuted" />
+            {:else}
+              <ChevronRight size={13} class="shrink-0 text-textMuted" />
+            {/if}
+            <span>Checks</span>
+            <span class="gp-chip" data-kind="count" data-tone="neutral">{checks.length}</span>
+            {#if failedCheckCount > 0}
+              <span class="gp-chip" data-tone="danger">{failedCheckCount} failed</span>
+            {/if}
+          </span>
+          <span class="font-mono text-micro {checkStatusClass(detail.ci_status)}">{detail.ci_status}</span>
+        </button>
+        {#if checksOpen}
+          <div id="pr-checks-{number}" class="px-2.5 pb-2 pt-1 space-y-1.5">
+            {#if checks.length === 0}
+              <div class="text-meta text-textMuted italic">No checks reported.</div>
+            {:else}
+              <div class="max-h-56 overflow-auto space-y-1">
+                {#each checks as check, i (`${check.name}:${check.url}:${i}`)}
+                  <div class="flex items-center justify-between gap-2 rounded-md border border-edge bg-background/70 px-2 py-1" data-testid="pr-check-row">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="font-mono text-micro shrink-0 {checkStatusClass(check.status)}">{check.status}</span>
+                        <span class="truncate text-textPrimary font-medium">{check.name}</span>
+                        {#if check.workflow_name && check.workflow_name !== check.name}
+                          <span class="truncate text-micro text-textMuted font-mono">· {check.workflow_name}</span>
+                        {/if}
+                      </div>
+                    </div>
+                    <div class="flex items-center gap-1 shrink-0">
+                      {#if check.status === "failure" && check.run_id !== null}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid="pr-check-view-log"
+                          onclick={() => openCheckLog(check)}
+                        >
+                          <FileText size={12} />
+                          <span>View failed log</span>
+                        </button>
+                      {:else if check.url}
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-testid="pr-check-external-link"
+                          title="Open check on GitHub"
+                          aria-label={`Open check ${check.name}`}
+                          onclick={() => void openExternalUrl(check.url)}
+                        >
+                          <ExternalLink size={12} />
+                          <span>Open</span>
+                        </button>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+              {#if detail.checks_truncated}
+                <div class="flex items-center justify-between gap-2 text-meta text-warn pt-1">
+                  <span>Showing the first {checks.length} checks; more exist on GitHub.</span>
+                  <button type="button" class="text-accent underline shrink-0" onclick={() => detail && void openExternalUrl(`${detail.url}/checks`)}>
+                    View all checks
+                  </button>
+                </div>
+              {/if}
+            {/if}
+          </div>
+        {/if}
+      </section>
+
+      <section class="rounded-lg border border-edge bg-surface/50" data-testid="pr-overview-discussion">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-meta font-medium text-textPrimary hover:bg-surface/80 rounded-lg"
+          aria-expanded={discussionOpen}
+          aria-controls="pr-discussion-{number}"
+          onclick={() => (discussionOpen = !discussionOpen)}
+        >
+          <span class="flex items-center gap-1.5 min-w-0">
+            {#if discussionOpen}
+              <ChevronDown size={13} class="shrink-0 text-textMuted" />
+            {:else}
+              <ChevronRight size={13} class="shrink-0 text-textMuted" />
+            {/if}
+            <span>Recent discussion</span>
+            <span class="gp-chip" data-kind="count" data-tone="neutral">{discussion.length}</span>
+            {#if discussionTruncated}
+              <span class="gp-chip" data-tone="warn">capped</span>
+            {/if}
+          </span>
+        </button>
+        {#if discussionOpen}
+          <div id="pr-discussion-{number}" class="px-2.5 pb-2 pt-1 space-y-2">
+            {#if discussionTruncated}
+              <div class="gp-notice flex items-center justify-between gap-2" data-tone="warn" role="status" data-testid="pr-discussion-truncated">
+                <span>Showing the most recent comments and reviews; older discussion exists on GitHub.</span>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  onclick={() => detail && void openExternalUrl(detail.url)}
+                >
+                  <ExternalLink size={12} />
+                  <span>View full thread on GitHub</span>
+                </button>
+              </div>
+            {/if}
+            {#if discussion.length === 0}
+              <div class="text-meta text-textMuted italic">No comments or reviews yet.</div>
+            {:else}
+              <div class="max-h-64 overflow-auto space-y-2">
+                {#each discussion as entry (entry.key)}
+                  <div class="rounded-md border border-edge bg-background/70 px-2.5 py-2 space-y-1" data-testid="pr-discussion-item">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-micro text-textMuted font-mono">
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="font-medium text-textPrimary">{entry.author}</span>
+                        {#if entry.kind === "review" && entry.state}
+                          <span class="gp-chip" data-tone={reviewStateTone(entry.state)}>{reviewStateLabel(entry.state)}</span>
+                        {/if}
+                        {#if relativeAge(entry.timestamp, Date.now())}
+                          <span>{relativeAge(entry.timestamp, Date.now())}</span>
+                        {/if}
+                      </div>
+                      {#if entry.url}
+                        <button
+                          type="button"
+                          class="gp-icon-btn"
+                          title="Open on GitHub"
+                          aria-label={`Open ${entry.author}'s ${entry.kind} on GitHub`}
+                          onclick={() => void openExternalUrl(entry.url)}
+                        >
+                          <ExternalLink size={12} />
+                        </button>
+                      {/if}
+                    </div>
+                    {#if entry.body.trim()}
+                      <div class="whitespace-pre-wrap break-words font-sans text-xs text-textPrimary/90 leading-relaxed">{entry.body}</div>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+      </section>
+
     {/if}
 
     {#if caps.checkout || resolvedKind === "git_hub"}
@@ -1408,3 +2137,23 @@
   {/if}
   {#if actionError}<div class="gp-notice" data-tone="danger" role="alert">{actionError}</div>{/if}
 </div>
+
+<RunLogModal
+  bind:open={logModalOpen}
+  {repoPath}
+  runId={logModalTarget?.runId ?? null}
+  title={logModalTarget?.title ?? ""}
+  url={logModalTarget?.url ?? ""}
+/>
+<RunInspectorDrawer
+  open={inspectedCheck !== null && inspectedCheck.run_id !== null}
+  {repoPath}
+  runId={inspectedCheck?.run_id ?? null}
+  initialJobId={inspectedCheck?.job_id ?? null}
+  title={inspectedCheck?.workflow_name || inspectedCheck?.name || ""}
+  subtitle={detail ? `PR #${number} · ${detail.head_ref} @ ${shortHash(detail.head_oid)}` : `PR #${number}`}
+  runUrl={inspectedCheck?.url ?? ""}
+  cacheKey={detail?.head_oid ?? ""}
+  prNumber={number}
+  onClose={() => (inspectedCheck = null)}
+/>

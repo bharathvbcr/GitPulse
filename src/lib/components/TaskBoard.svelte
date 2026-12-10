@@ -5,7 +5,7 @@
   import { createResizeObservation } from "../dom/observeResize";
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { TriangleAlert, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash, Undo2, X } from "@lucide/svelte";
+  import { TriangleAlert, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, CalendarClock, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash, Undo2, X } from "@lucide/svelte";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -64,6 +64,7 @@
   import TaskSavedViews from "./TaskSavedViews.svelte";
   import TaskSuggestPanel from "./TaskSuggestPanel.svelte";
   import TaskOrganizePanel from "./TaskOrganizePanel.svelte";
+  import TaskRoutinesPanel from "./TaskRoutinesPanel.svelte";
   import { createSuggestWatch, suggestSignature } from "../workbench/suggestFreshness";
   import WavePanel from "./WavePanel.svelte";
   import { consumeTaskOpen, taskOpenRequest } from "../workbench/taskOpen";
@@ -120,6 +121,7 @@
   const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let showCampaigns = $state(false);
+  let showRoutines = $state(false);
   let forgeImportOpen = $state(false);
   let forgeImportMounted = $state(false);
   $effect(() => {
@@ -488,6 +490,7 @@
       showCampaigns,
       showSuggest,
       showOrganize,
+      showRoutines,
       automaticStatus: $automaticUpdates.status,
     }),
   );
@@ -3388,6 +3391,19 @@
                 <button
                   type="button"
                   class="gp-menu-item manvi-menu-item"
+                  data-testid="task-routines-toggle"
+                  aria-pressed={showRoutines}
+                  disabled={!initialized}
+                  title="Scheduled (cron) and GitHub-triggered workbench routines"
+                  onclick={() => { showRoutines = !showRoutines; closeManviMenu(); }}
+                >
+                  <CalendarClock size={12} aria-hidden="true" />
+                  <span class="manvi-menu-label">Routines</span>
+                  {#if showRoutines}<span class="manvi-menu-state">On</span>{/if}
+                </button>
+                <button
+                  type="button"
+                  class="gp-menu-item manvi-menu-item"
                   data-testid="task-suggest-toggle"
                   aria-expanded={initialized && showSuggest}
                   aria-controls={initialized && showSuggest ? "task-suggest" : undefined}
@@ -3437,6 +3453,7 @@
               {/if}
             </button>
             <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
+            <button type="button" class="gp-btn" data-testid="task-routines-toggle" aria-pressed={showRoutines} aria-controls={initialized && showRoutines ? "task-routines" : undefined} disabled={!initialized} title="Scheduled (cron) and GitHub-triggered workbench routines" onclick={() => { showRoutines = !showRoutines; }}><CalendarClock size={12} />Routines</button>
             <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-expanded={initialized && showSuggest} aria-controls={initialized && showSuggest ? "task-suggest" : undefined} disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
             <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-expanded={initialized && showOrganize} aria-controls={initialized && showOrganize ? "task-organize" : undefined} disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
             {#if initialized}<AutomaticEnhancements {active} compact />{/if}
@@ -3516,6 +3533,16 @@
       <div class="px-3.5 pt-2">
         <LazyView load={loadCampaignsMatrixPanel} name="Campaigns & Best-of-N Races" props={{ active: active && showCampaigns }} />
       </div>
+    {/if}
+    {#if initialized && showRoutines}
+      <TaskRoutinesPanel
+        {repositories}
+        scopedRepositoryId={scope.kind === "repository" ? scope.id : null}
+        defaultRepoPath={repositoryPath}
+        active={active && showRoutines}
+        onOpenTask={(id) => void openTask(id)}
+        onClose={() => { showRoutines = false; }}
+      />
     {/if}
     {#if initialized && showOrganize}
       {#key organizeEpoch}

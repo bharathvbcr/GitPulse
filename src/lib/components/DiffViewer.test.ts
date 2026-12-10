@@ -248,10 +248,9 @@ describe("DiffViewer source contracts", () => {
   });
 
   it("expands downward between non-final hunks and clamps against upward expansion of the next hunk", () => {
-    // Staged working-tree diffs and branch ranges should both be eligible for expansion.
+    // Staged working-tree diffs and branch compares should both be eligible for expansion.
     expect(source).not.toContain("!(isWorkingTreeFile && isStaged)");
     expect(source).toContain("fromIndex: !targetCommitId && isWorkingTreeFile && isStaged");
-    expect(source).toContain('$repoStore.selectionKind === "range"');
 
     const raw = [
       "diff --git a/a.ts b/a.ts",

@@ -77,6 +77,8 @@ export interface TurnCheckpointList {
   entries: TurnCheckpointSummary[];
   total: number;
   truncated: boolean;
+  has_more: boolean;
+  next_offset: number;
 }
 
 export interface TurnCheckpointDiff {
@@ -87,6 +89,32 @@ export interface TurnCheckpointDiff {
   patch: string;
   truncated: boolean;
   redacted: boolean;
+}
+
+export type TurnCheckpointFileStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "copied"
+  | "typechange";
+
+export interface TurnCheckpointFileEntry {
+  path: string;
+  old_path: string | null;
+  status: TurnCheckpointFileStatus | string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export interface TurnCheckpointFileList {
+  id: string;
+  against: string | null;
+  base_commit: string;
+  commit: string;
+  files: TurnCheckpointFileEntry[];
+  truncated: boolean;
 }
 
 export interface TurnCheckpointRestore {
@@ -132,8 +160,25 @@ export interface TurnSessionGroup {
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
+  offset?: number,
 ): Promise<TurnCheckpointList> {
-  return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", { repoPath, limit });
+  const args: { repoPath: string; limit: number; offset?: number } = { repoPath, limit };
+  if (offset !== undefined && offset > 0) {
+    args.offset = offset;
+  }
+  return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", args);
+}
+
+export async function listTurnCheckpointFiles(
+  repoPath: string,
+  id: string,
+  against: string | null = null,
+): Promise<TurnCheckpointFileList> {
+  return invoke<TurnCheckpointFileList>("cmd_list_turn_checkpoint_files", {
+    repoPath,
+    id,
+    against,
+  });
 }
 
 export async function diffTurnCheckpoint(
@@ -153,6 +198,21 @@ export async function previewTurnCheckpointRestore(
     repoPath,
     worktreePath: options.worktreePath ?? null,
     checkpointRef,
+  });
+}
+
+export async function diffTurnCheckpointFile(
+  repoPath: string,
+  id: string,
+  filePath: string,
+  options: { against?: string | null; oldPath?: string | null } = {},
+): Promise<TurnCheckpointDiff> {
+  return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint_file", {
+    repoPath,
+    id,
+    against: options.against ?? null,
+    filePath,
+    oldPath: options.oldPath ?? null,
   });
 }
 

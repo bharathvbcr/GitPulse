@@ -112,6 +112,16 @@ describe("maviAgentRows", () => {
     expect(rows.find((r) => r.key === "stopped")?.costUsd).toBeCloseTo(0.12, 6);
     expect(rows.find((r) => r.key === "free")?.costUsd).toBeNull();
   });
+
+  it("shows reconnecting presence and marks the thread live", () => {
+    const [row] = maviAgentRows(
+      [record("r", { target: { kind: "ssh", host: "gpu", dir: "~/x" } })],
+      () => ({ phase: "reconnecting", touched: [] }),
+      () => "reconnecting",
+      { filter: "live", scope: null, sameRepo: same },
+    );
+    expect(row).toMatchObject({ presence: "Reconnecting…", live: true, status: "reconnecting" });
+  });
 });
 
 describe("maviHeadline", () => {

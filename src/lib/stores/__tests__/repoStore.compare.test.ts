@@ -45,23 +45,47 @@ describe("compare selection", () => {
     const state = get(store);
     expect(calls.at(-1)).toEqual({
       cmd: "cmd_get_compare_diff",
-      args: { repoPath: "/r/compare", from: "base1", to: "target1", filePath: null },
+      args: { repoPath: "/r/compare", from: "base1", to: "target1", filePath: null, mode: "two_dot" },
     });
     expect(state.selectionKind).toBe("compare");
     expect(state.selectedCommitId).toBe("target1");
     expect(state.selectedCompareBase).toBe("base1");
+    expect(state.selectedCompareMode).toBe("two_dot");
     expect(state.selectedFilePath).toBeNull();
     expect(state.selectedDiff).toBe("cmd_get_compare_diff diff");
+  });
+
+  it("supports three_dot branch comparisons and preserves mode on file narrowing", async () => {
+    const { store, calls } = makeStore(() => patch("three-dot diff"));
+    await store.openRepo("/r/compare-three-dot");
+    await store.selectCompareDiff("main", "feature", "three_dot");
+    expect(calls.at(-1)?.args).toEqual({
+      repoPath: "/r/compare-three-dot",
+      from: "main",
+      to: "feature",
+      filePath: null,
+      mode: "three_dot",
+    });
+    expect(get(store).selectedCompareMode).toBe("three_dot");
+    await store.selectCompareFileDiff("main", "feature", "src/a.ts", "three_dot");
+    expect(calls.at(-1)?.args).toMatchObject({
+      from: "main",
+      to: "feature",
+      filePath: "src/a.ts",
+      mode: "three_dot",
+    });
+    expect(get(store).selectedCompareMode).toBe("three_dot");
   });
 
   it("narrows to one file and keeps the comparison", async () => {
     const { store, calls } = makeStore(() => patch("one file"));
     await store.openRepo("/r/compare-file");
     await store.selectCompareFileDiff("base1", "target1", "src/a.ts");
-    expect(calls.at(-1)?.args).toMatchObject({ from: "base1", to: "target1", filePath: "src/a.ts" });
+    expect(calls.at(-1)?.args).toMatchObject({ from: "base1", to: "target1", filePath: "src/a.ts", mode: "two_dot" });
     const state = get(store);
     expect(state.selectionKind).toBe("compare");
     expect(state.selectedCompareBase).toBe("base1");
+    expect(state.selectedCompareMode).toBe("two_dot");
     expect(state.selectedFilePath).toBe("src/a.ts");
   });
 
@@ -71,15 +95,16 @@ describe("compare selection", () => {
     for (const [label, next] of [
       ["commit", () => store.selectCommitDiff("c1")],
       ["commit file", () => store.selectCommitFileDiff("c1", "a.ts")],
-      ["range", () => store.selectRangeDiff("main", "feat")],
       ["worktree file", () => store.selectFileDiff("a.ts")],
       ["inspect", async () => store.inspectCommitInHistory("c1")],
       ["file path", async () => store.selectFilePath("a.ts")],
     ] as const) {
       await store.selectCompareDiff("base1", "target1");
       expect(get(store).selectedCompareBase, label).toBe("base1");
+      expect(get(store).selectedCompareMode, label).toBe("two_dot");
       await next();
       expect(get(store).selectedCompareBase, label).toBeNull();
+      expect(get(store).selectedCompareMode, label).toBeNull();
       expect(get(store).selectionKind, label).not.toBe("compare");
     }
   });

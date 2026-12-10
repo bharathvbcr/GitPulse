@@ -40,7 +40,7 @@
 //! whole corpus on every call.
 
 mod antigravity;
-mod codex;
+pub(crate) mod codex;
 mod cursor;
 mod flight;
 mod lines;

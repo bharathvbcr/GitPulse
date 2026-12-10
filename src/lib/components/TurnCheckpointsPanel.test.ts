@@ -38,7 +38,7 @@ describe("TurnCheckpointsPanel", () => {
     // Ensure handleRestore catches errors into restoreError without clearing selected or diffData.
     const handleRestore = source.slice(
       source.indexOf("async function handleRestore()"),
-      source.indexOf("async function loadDiffForSelected("),
+      source.indexOf("async function loadFilesForSelected("),
     );
     expect(handleRestore).toContain("if (!repoPath || !selected || restoring) return;");
     expect(handleRestore).toContain('restoreError = describeError(err, "restore")');
@@ -84,5 +84,44 @@ describe("DiffViewer rewind undo banner wiring", () => {
     expect(diffViewerSource).toContain('data-testid="turn-rewind-undo-btn"');
     expect(diffViewerSource).toContain("onRestored: handleTurnCheckpointRestored");
     expect(diffViewerSource).toContain("repoStore.refresh(repo)");
+  });
+});
+
+describe("TurnCheckpointsPanel pagination and preview contract", () => {
+  it("loads older checkpoints with offset, deduplicates by id, and collapses long lists behind ListPreviewToggle", () => {
+    expect(source).toContain("listTurnCheckpoints(repoPath, PAGE_SIZE, listData.next_offset)");
+    expect(source).toContain("new Set(listData.entries.map((entry) => entry.id))");
+    expect(source).toContain("Load older checkpoints");
+    expect(source).toContain("<ListPreviewToggle");
+    expect(source).toContain("previewSlice(filtered, expanded, LIST_PREVIEW_ROWS)");
+    expect(source).not.toContain("Showing {listData.entries.length} of {listData.total} checkpoints.");
+  });
+});
+
+describe("TurnCheckpointsPanel per-file diff and DiffViewer handoff (#1046)", () => {
+  it("mounts TurnCheckpointsPanel from DiffViewer with onCompare alongside the rewind onRestored handler", () => {
+    const turnsIdx = diffViewerSource.indexOf("{#snippet turns()}");
+    expect(turnsIdx).toBeGreaterThan(-1);
+    const turnsSnippet = diffViewerSource.slice(turnsIdx, diffViewerSource.indexOf("{/snippet}", turnsIdx));
+    expect(turnsSnippet).toContain("onCompare: compareCommits");
+    expect(turnsSnippet).toContain("onRestored: handleTurnCheckpointRestored");
+    expect(diffViewerSource).toContain("repoStore.selectCompareDiff(base, target)");
+  });
+
+  it("uses per-file turn APIs instead of dumping the combined 256 KB patch", () => {
+    expect(source).toContain("listTurnCheckpointFiles(");
+    expect(source).toContain("diffTurnCheckpointFile(");
+    expect(source).not.toMatch(/\bdiffTurnCheckpoint\(/);
+    // Paired rename rendering in the file list
+    expect(source).toContain("file.old_path");
+    // Hunk context expansion stays wired on each per-file patch.
+    expect(source).toContain("loadFileLines={loadCheckpointFileLines}");
+  });
+
+  it("provides Open in DiffViewer handoff with a redaction-bypass warning", () => {
+    expect(source).toContain("onCompare?: (base: string, target: string) => void");
+    expect(source).toContain("onCompare(fileListData.base_commit, fileListData.commit)");
+    expect(source).toContain("Open in DiffViewer");
+    expect(source).toMatch(/without sidebar secret redaction|bypasses sidebar secret redaction/i);
   });
 });

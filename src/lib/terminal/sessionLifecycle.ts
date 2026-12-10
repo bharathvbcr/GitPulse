@@ -24,6 +24,8 @@ export type LaunchOutcome = "started" | "deferred" | "failed";
 export interface SessionTransport {
   spawn(): Promise<TerminalSpawned>;
   write(id: string, data: string, binary: boolean): Promise<void>;
+  /** Host-validated programmatic write for references/element context. */
+  writeReference?(id: string, data: string, bracketed: boolean): Promise<void>;
   resize(id: string, rows: number, cols: number): Promise<void>;
   /** `origin` is sent only when a caller named one; absent is `unspecified` (a direct close). */
   kill(id: string, origin?: KillOrigin): Promise<void>;
@@ -544,6 +546,13 @@ export function createSessionLifecycle(options: {
       return restarting;
     },
     write: (data: string, binary = false) => input?.write(data, binary) ?? false,
+    writeReference: (data: string, bracketed = false) => {
+      if (!id || !transport.writeReference) return false;
+      void transport.writeReference(id, data, bracketed).catch((error: unknown) => {
+        console.warn("Programmatic terminal reference write refused by host:", error);
+      });
+      return true;
+    },
     resize(rows: number, cols: number, cause: ResizeCause = "unknown") {
       if (!Number.isFinite(rows) || !Number.isFinite(cols) || rows < 1 || cols < 1) return;
       const nextRows = Math.min(1000, Math.round(rows));

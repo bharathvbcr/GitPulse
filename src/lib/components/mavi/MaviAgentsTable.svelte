@@ -5,9 +5,10 @@
    * treegrid on purpose: a thread is neither a PTY nor a worktree, and the
    * plane's projection is about those (see `mavi/agentsRows.ts`).
    */
-  import { MessagesSquare, Square, ArrowUpRight, LoaderCircle, Plus, CircleAlert, ShieldAlert, CircleCheck } from "@lucide/svelte";
+  import { MessagesSquare, Square, ArrowUpRight, LoaderCircle, Plus, CircleAlert, ShieldAlert, CircleCheck, GitBranch, GitPullRequest } from "@lucide/svelte";
   import type { MaviAgentRow } from "../../mavi/agentsRows";
   import { maviStore } from "../../mavi/store.svelte";
+  import { maviGitStatus } from "../../mavi/gitStatus.svelte";
   import { composeMaviThread, showMaviThread } from "../../mavi/navigate";
   import { statusTone, type ThreadStatus } from "../../mavi/threads";
   import { formatUsd } from "../../insights/spendHud";
@@ -24,6 +25,27 @@
     compact?: boolean;
     columnVisible: (key: "checkout" | "presence" | "attention" | "parallel" | "changes") => boolean;
   } = $props();
+
+  $effect(() => {
+    const repos = new Set<string>();
+    for (const row of rows) {
+      if (row.ssh) continue;
+      const repo = row.repoPath ?? row.root;
+      if (repo) repos.add(repo);
+    }
+    if (repos.size > 0) maviGitStatus.ensureRepos(repos);
+  });
+
+  function gitStatusFor(row: MaviAgentRow) {
+    if (row.ssh) return null;
+    const repo = row.repoPath ?? row.root;
+    if (!repo) return null;
+    return maviGitStatus.statusFor({
+      target: { kind: "local", root: row.root ?? repo },
+      parentRepo: row.repoPath ?? null,
+      branch: row.branch ?? null,
+    });
+  }
 
   function attentionChipTone(status: ThreadStatus): "warn" | "danger" | "ok" {
     if (status === "failed") return "danger";
@@ -65,6 +87,7 @@
       <tr>
         <th scope="col" class="px-4 py-2 font-medium">Agent</th>
         {#if columnVisible("checkout")}<th scope="col" class="px-3 py-2 font-medium">Checkout</th>{/if}
+        <th scope="col" class="px-3 py-2 font-medium">Branch / CI</th>
         {#if columnVisible("presence")}<th scope="col" class="px-3 py-2 font-medium">Presence</th>{/if}
         {#if columnVisible("attention")}<th scope="col" class="px-3 py-2 font-medium">Attention</th>{/if}
         {#if columnVisible("parallel")}<th scope="col" class="px-3 py-2 font-medium">Parallel</th>{/if}
@@ -75,6 +98,7 @@
     <tbody>
       {#each rows as row (row.key)}
         {@const tone = statusTone(row.status)}
+        {@const git = gitStatusFor(row)}
         {@const cellPad = compact ? "py-2" : "py-2.5"}
         <tr class="hover:bg-surfaceHover/60" data-testid="agents-mavi-row" data-thread={row.key}>
           <th scope="row" class="{cellPad} pl-4 pr-4 font-normal text-left align-top">
@@ -116,6 +140,35 @@
           {#if columnVisible("checkout")}
             <td class="px-3 {cellPad} align-top text-textSecondary">{row.where}</td>
           {/if}
+          <td class="px-3 {cellPad} align-top">
+            {#if git && (git.branch || git.pr || git.ci || git.degraded)}
+              <div class="flex flex-wrap items-center gap-1.5">
+                {#if git.branch}
+                  <span class="inline-flex items-center gap-1 font-mono text-textSecondary truncate max-w-44" title={`Branch: ${git.branch}`} data-testid="mavi-agents-branch">
+                    <GitBranch size={11} class="shrink-0 text-textMuted" aria-hidden="true" />
+                    <span class="truncate">{git.branch}</span>
+                  </span>
+                {/if}
+                {#if git.pr}
+                  <span class="gp-chip font-mono" data-tone={git.pr.isDraft ? "neutral" : "accent"} title={`PR #${git.pr.number}: ${git.pr.title}`} data-testid="mavi-agents-pr">
+                    <GitPullRequest size={10} aria-hidden="true" />
+                    <span>#{git.pr.number}</span>
+                  </span>
+                {/if}
+                {#if git.ci}
+                  <span class="gp-chip" data-tone={git.ci.tone} data-ci-outcome={git.ci.outcome} title={`${git.ci.workflowName}: ${git.ci.label}`} data-testid="mavi-agents-ci">
+                    {git.ci.label}
+                  </span>
+                {:else if git.degraded}
+                  <span class="gp-chip" data-tone="warn" data-github-degraded={git.degraded.kind} title={git.degraded.detail} data-testid="mavi-agents-github-degraded">
+                    {git.degraded.label}
+                  </span>
+                {/if}
+              </div>
+            {:else}
+              <span class="text-textMuted">—</span>
+            {/if}
+          </td>
           {#if columnVisible("presence")}
             <td class="px-3 {cellPad} align-top">
               {#if row.presence === "Working" || row.status === "working"}

@@ -79,7 +79,8 @@ mockIPC(async (cmd, args) => {
     case "cmd_attempt_review": return reviewRecord();
     case "cmd_attempt_review_record": reviewStatus = args.decision === "approve" ? "approved" : "unreviewed"; return reviewRecord();
     case "cmd_provenance_freshness": return { commit_sha: args.commitSha, landed_on_base: ancestry, on_base: ancestry, base_oid: args.baseBranch, merge_base: null, ahead: null, behind: null, base_relation_reason: "", verified: false };
-    case "cmd_get_range_diff": rangeCalls.push({ repoPath: args.repoPath, from: args.from, to: args.to }); return { text: "diff --git a/f.txt b/f.txt\n+new\n", truncated: rangeTruncated, truncation_reason: rangeTruncated ? "larger than the fixture reads" : null };
+    case "cmd_get_compare_diff": rangeCalls.push({ repoPath: args.repoPath, from: args.from, to: args.to, mode: args.mode }); return { text: "diff --git a/f.txt b/f.txt\n+new\n", truncated: rangeTruncated, truncation_reason: rangeTruncated ? "larger than the fixture reads" : null };
+    case "cmd_get_compare_files": return { files: [{ path: "f.txt", status_code: "M", additions: 1, deletions: 0 }] };
     case "cmd_deadbranch_scan": await parkIfHeld(`scan:${args.repoPath}`); return scanFor(args.repoPath);
     case "cmd_deadbranch_list_backups": await parkIfHeld(`backups:${args.repoPath}`); return backupsFor(args.repoPath);
     default: unexpected.push(cmd); throw new Error(`Unimplemented fixture: ${cmd}`);
@@ -456,12 +457,12 @@ const sentTo = cmd => sent.filter(s => s.cmd === cmd);
   // Earlier checks leave their persistent error toasts up, and the stack holds five.
   toastStore.clear();
   q("attempt-view-diff").click();
-  await until(() => rangeCalls.length === 1 && notices().length === 2, "the range read and its notices shown");
-  check("the range is read in the attempt's own checkout, base to head, though B was in front", () => rangeCalls[0].repoPath === ATTW && rangeCalls[0].from === "a".repeat(40) && rangeCalls[0].to === "c".repeat(40));
-  check("and that checkout is now the repository in front", () => get(repoStore).currentPath === ATTW && get(repoStore).selectionKind === "range");
+  await until(() => rangeCalls.length === 1 && notices().length === 1, "the compare read and its truncation notice shown");
+  check("the comparison is read in the attempt's own checkout, base..head in two_dot mode, though B was in front", () => rangeCalls[0].repoPath === ATTW && rangeCalls[0].from === "a".repeat(40) && rangeCalls[0].to === "c".repeat(40) && rangeCalls[0].mode === "two_dot");
+  check("and that checkout is now the repository in front", () => get(repoStore).currentPath === ATTW && get(repoStore).selectionKind === "compare" && get(repoStore).selectedCompareMode === "two_dot");
   check("the cut is said before Approve, with the reason and the whole-range scope", () => notices().some(n => /Only part of this diff is shown \(larger than the fixture reads\)/.test(n) && /all 2 files/.test(n)));
-  check("a base that is not an ancestor of head is said, not presented as the approved range", () => notices().some(n => /is not an ancestor of/.test(n) && /not the range the review covers/.test(n)));
-  check("both are also toasted where the reader lands", () => toasts().filter(t => t.startsWith("warning") && (/Only part of this diff/.test(t) || /is not an ancestor/.test(t))).length === 2);
+  check("no divergence warning is shown because two-dot matches the merge gate", () => !notices().some(n => /is not an ancestor of/.test(n)));
+  check("the truncation notice is also toasted where the reader lands", () => toasts().filter(t => t.startsWith("warning") && /Only part of this diff/.test(t)).length === 1);
   button("Approve for merge").click();
   await until(() => button("Land and clean up"), "Land offered once the review is approved");
   const mergesBeforeLand = sentTo("cmd_worktree_merge_teardown").length;

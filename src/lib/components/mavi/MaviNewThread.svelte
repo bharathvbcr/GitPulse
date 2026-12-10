@@ -44,17 +44,21 @@
   import type { MaviAttachmentDraft, MaviBackend } from "../../mavi/types";
   import { createComposerInput } from "../../mavi/composerInput.svelte";
   import { isTauri } from "../../platform";
+  import { invoke } from "../../ipc/invoke";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { agentDefaults, agentDefaultsStore, saveAgentDefaults } from "../../stores/agentDefaultsStore";
-  import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
+  import { EFFORT_LEVELS, effectiveMode, modelChoiceOf, type EffortLevel } from "../../terminal/agentDefaults";
   import { loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
   import { createDispatchController, type DispatchMode } from "../../mavi/dispatchController.svelte";
+  import type { WorktreeHooksPreview } from "../../branches/types";
   import { toastStore } from "../../stores/toastStore";
   import { displayName } from "../../repos/paths";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { hostPlatform } from "../../stores/platformStore";
   import { createTriggerComboboxIds, triggerComboboxAttrs } from "../../mavi/triggerCombobox";
+  import { isolationStore, loadIsolationState } from "../../stores/isolationStore";
+  import { isBypassProhibitedByPosture, isSshBlockedByFloor } from "../../isolation/coverage";
   import Checkbox from "../Checkbox.svelte";
   import LauncherIcon from "../LauncherIcon.svelte";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
@@ -100,6 +104,14 @@
     "Review uncommitted changes",
   ] as const;
 
+  const EFFORT_LABELS: Record<EffortLevel, string> = {
+    low: "Low",
+    medium: "Med",
+    high: "High",
+    xhigh: "XHigh",
+    max: "Max",
+  };
+
   function seededMode(): MaviModeId {
     try {
       return (effectiveMode(agentDefaults().defaults, "claude") ?? "ask") as MaviModeId;
@@ -112,6 +124,15 @@
     if (!launcher) return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, launcher).model ?? "";
+    } catch {
+      return "";
+    }
+  }
+  function seededEffortFor(id: string): EffortLevel | "" {
+    const launcher = modelCatalogLauncherFor(findHarness(id, maviStore.harnesses));
+    if (!launcher) return "";
+    try {
+      return modelChoiceOf(agentDefaults().defaults, launcher).effort ?? "";
     } catch {
       return "";
     }
@@ -192,20 +213,52 @@
   let probing = $state(false);
   let mode = $state<MaviModeId>(seededMode());
   let acknowledged = $state(false);
+  let isolationPosture = $derived($isolationStore.policy.posture);
+  let bypassDisabled = $derived(isBypassProhibitedByPosture(isolationPosture));
+  let localContainerBlocked = $derived(
+    isStructuredAgent && where === "local" && isolationPosture === "container",
+  );
+  // A verified non-Native enterprise floor refuses remote SSH threads
+  // fail-closed on the host (start, mode switch and reconnect); mirror it here.
+  let activeFloorPosture = $derived($isolationStore.floor?.min_posture ?? null);
+  let sshBlockedByFloor = $derived(isSshBlockedByFloor($isolationStore.floor));
+  $effect(() => {
+    if (sshBlockedByFloor && where === "ssh") {
+      where = "local";
+    }
+  });
+  $effect(() => {
+    if (bypassDisabled && mode === "bypass") {
+      mode = "ask";
+      acknowledged = false;
+    }
+  });
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
   // ssh with an unattended mode chosen falls back to Ask first, and drops a
   // bypass acknowledgement given for this Mac.
   // The mode picker offers only the remote modes while `where` is ssh, so the
   // one way to hold a refused mode over ssh is this move.
+  const SSH_DIR_REJECT_MSG =
+    "Directory attachments are not supported on remote SSH threads; attach individual files instead.";
+
   function chooseSsh() {
+    if (sshBlockedByFloor) return;
     where = "ssh";
     if (!MAVI_SSH_MODES.includes(mode)) {
       mode = "ask";
       acknowledged = false;
     }
+    const filtered = attachments.filter((a) => a.kind !== "directory");
+    if (filtered.length < attachments.length) {
+      attachments = filtered;
+      toastStore.warning(SSH_DIR_REJECT_MSG);
+    }
   }
   let model = $state(
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
+  );
+  let effort = $state<EffortLevel | "">(
+    untrack(() => seededEffortFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
   let applyAgyModelAsDefault = $state(true);
   let attachments = $state<MaviAttachmentDraft[]>(untrack(() => [...(initialAttachments ?? [])]));
@@ -255,10 +308,14 @@
       }
     },
     onPickAgentModel: (pickedAgent, pickedModel) => {
+      const agentChanged = pickedAgent !== agent;
       agentChosen = true;
       harnessId = pickedAgent;
       const next = findHarness(pickedAgent, maviStore.harnesses);
       model = pickedModel ?? seededModelFor(next.id);
+      if (agentChanged) {
+        effort = seededEffortFor(next.id);
+      }
       if (!next.capabilities.supportsSsh || next.terminalFallback) {
         where = "local";
       }
@@ -334,6 +391,79 @@
     dispatch.destroy();
   });
 
+  // Repository setup hooks run shell commands from a file the working tree
+  // controls, so they stay opt-in and require explicit byte-for-byte consent.
+  let runHooks = $state(false);
+  let hooksPreview = $state<WorktreeHooksPreview | null>(null);
+  let hooksError = $state<string | null>(null);
+  let hooksBusy = $state(false);
+  let hooksRequestSeq = 0;
+  /** The repository the new worktree would be created from (the dispatch selection). */
+  let hooksRepo = $derived(dispatch.selectedRepoPath || null);
+  let lastHooksRepo: string | null = untrack(() => hooksRepo);
+
+  $effect(() => {
+    const repo = hooksRepo;
+    if (repo !== lastHooksRepo) {
+      lastHooksRepo = repo;
+      hooksRequestSeq += 1;
+      runHooks = false;
+      hooksPreview = null;
+      hooksError = null;
+      hooksBusy = false;
+    }
+  });
+
+  $effect(() => {
+    if (!newWorktree) {
+      hooksRequestSeq += 1;
+      hooksPreview = null;
+      hooksError = null;
+      hooksBusy = false;
+    }
+  });
+
+  async function readHooksPreview() {
+    const repo = hooksRepo;
+    const seq = ++hooksRequestSeq;
+    hooksPreview = null;
+    hooksError = null;
+    if (!repo || !newWorktree || !runHooks) {
+      hooksBusy = false;
+      return;
+    }
+    hooksBusy = true;
+    try {
+      const preview = await invoke<WorktreeHooksPreview | null>("cmd_preview_worktree_hooks", { repoPath: repo });
+      if (seq === hooksRequestSeq && hooksRepo === repo) hooksPreview = preview;
+    } catch (err: unknown) {
+      if (seq === hooksRequestSeq && hooksRepo === repo) {
+        hooksError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (seq === hooksRequestSeq) hooksBusy = false;
+    }
+  }
+
+  async function approveHooks() {
+    const repo = hooksRepo;
+    const shown = hooksPreview;
+    if (!repo || !shown) return;
+    const seq = ++hooksRequestSeq;
+    hooksBusy = true;
+    hooksError = null;
+    try {
+      await invoke("cmd_approve_worktree_hooks", { repoPath: repo, content: shown.content });
+    } catch (err: unknown) {
+      if (seq === hooksRequestSeq && hooksRepo === repo) {
+        hooksError = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (seq === hooksRequestSeq) hooksBusy = false;
+    }
+    if (seq === hooksRequestSeq && hooksRepo === repo) await readHooksPreview();
+  }
+
   let starting = $state(false);
   let error = $state<string | null>(null);
 
@@ -342,6 +472,9 @@
     void maviStore.refreshHarnesses();
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
     void dispatch.refresh();
+    if (!$isolationStore.loaded && !$isolationStore.loading) {
+      void loadIsolationState().catch(() => {});
+    }
     if (input.text) input.fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       input.focus();
@@ -368,15 +501,23 @@
     maviPrefs.sendKey === "enter" ? "↵" : shortcutTextLabel("⌘↵", $hostPlatform.os),
   );
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
+  let hooksApprovalBlocked = $derived(
+    (where === "local" || isTerminalFallback) &&
+      newWorktree &&
+      runHooks &&
+      (hooksBusy || (hooksPreview !== null && !hooksPreview.approved)),
+  );
   let ready = $derived(
     (activeHarness.available || (where === "ssh" && supportsSsh)) &&
       (input.text.trim().length > 0 || attachments.length > 0) &&
+      !hooksApprovalBlocked &&
       (isTerminalFallback
         ? Boolean(dispatch.selectedRepoPath) && !dispatch.blockReason
-        : (mode !== "bypass" || acknowledged) &&
+        : !localContainerBlocked &&
+          (mode !== "bypass" || (!bypassDisabled && acknowledged)) &&
           (where === "local"
             ? Boolean(dispatch.selectedRepoPath) && !dispatch.blockReason
-            : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+            : !sshBlockedByFloor && host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -401,6 +542,7 @@
     agentChosen = true;
     harnessId = nextId;
     model = seededModelFor(next.id);
+    effort = seededEffortFor(next.id);
     if (!next.capabilities.supportsSsh || next.terminalFallback) {
       where = "local";
     }
@@ -465,10 +607,12 @@
     }
     try {
       const inspected = await maviClient.inspectAttachments(toInspect);
-      mergeIncomingAttachments(
-        inspected.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)),
-        skipped,
-      );
+      const rawDrafts = inspected.map((info) => attachmentDraftFromInfo(info, $currentRepoPath));
+      const drafts = where === "ssh" ? rawDrafts.filter((d) => d.kind !== "directory") : rawDrafts;
+      if (where === "ssh" && drafts.length < rawDrafts.length) {
+        toastStore.warning(SSH_DIR_REJECT_MSG);
+      }
+      mergeIncomingAttachments(drafts, skipped);
     } catch (e) {
       toastStore.warning(`Couldn't attach files: ${describeError(e, "mavi")}`);
     }
@@ -488,7 +632,13 @@
       try {
         const picked = await maviClient.pickFiles($currentRepoPath);
         if (picked.length === 0) return;
-        mergeIncomingAttachments(picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)));
+        const rawDrafts = picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath));
+        const drafts = where === "ssh" ? rawDrafts.filter((d) => d.kind !== "directory") : rawDrafts;
+        if (where === "ssh" && drafts.length < rawDrafts.length) {
+          toastStore.warning(SSH_DIR_REJECT_MSG);
+        }
+        if (drafts.length === 0) return;
+        mergeIncomingAttachments(drafts);
       } catch (e) {
         toastStore.warning(`Couldn't pick files: ${describeError(e, "mavi")}`);
       }
@@ -501,24 +651,47 @@
     attachments = attachments.filter((a) => a.id !== id);
   }
 
-  async function resolveLocalRepoPath(): Promise<string | null> {
+  interface LocalCheckout {
+    readonly path: string;
+    /** Set only when this form just created a sibling worktree, which Mavi then owns. */
+    readonly created: { readonly parentRepo: string; readonly worktreePath: string; readonly branch: string } | null;
+  }
+
+  /** The branch an already-open checkout or existing worktree has checked out, if known. */
+  function checkoutBranch(path: string): string | null {
+    const worktree = dispatch.existingWorktrees.find((wt) => wt.info.path === path);
+    if (worktree) return worktree.info.branch ?? null;
+    return dispatch.openRepos.find((repo) => repo.path === path)?.branch ?? null;
+  }
+
+  async function resolveLocalCheckout(): Promise<LocalCheckout | null> {
     if (dispatch.mode === "new") {
-      const outcome = await dispatch.provisionNewWorktree(input.text || fallbackTitleForAttachments(attachments));
+      if (runHooks && hooksPreview && !hooksPreview.approved) {
+        error = `Approve ${hooksPreview.file} or disable setup hooks before creating the worktree.`;
+        return null;
+      }
+      const outcome = await dispatch.provisionNewWorktree(input.text || fallbackTitleForAttachments(attachments), {
+        runHooks: runHooks && Boolean(hooksPreview?.approved),
+      });
       if (!outcome.ok) {
         error = outcome.error;
         return null;
       }
       for (const notice of outcome.notices) toastStore.warning(notice);
-      return outcome.path;
+      return {
+        path: outcome.path,
+        created: { parentRepo: outcome.parentRepo, worktreePath: outcome.path, branch: outcome.branch },
+      };
     }
     if (dispatch.mode === "existing") {
       if (!dispatch.selectedWorktreePath) {
         error = "Select an idle worktree first.";
         return null;
       }
-      return dispatch.selectedWorktreePath;
+      return { path: dispatch.selectedWorktreePath, created: null };
     }
-    return dispatch.selectedRepoPath || null;
+    const path = dispatch.selectedRepoPath || null;
+    return path ? { path, created: null } : null;
   }
 
   async function start() {
@@ -528,8 +701,9 @@
     try {
       const finalMessage = input.text.trim();
       if (isTerminalFallback) {
-        const repoPath = await resolveLocalRepoPath();
-        if (!repoPath) return;
+        const checkout = await resolveLocalCheckout();
+        if (!checkout) return;
+        const repoPath = checkout.path;
         if (agyModelDiffersFromDefault && applyAgyModelAsDefault) {
           await persistAgyModelDefault(model);
         }
@@ -549,9 +723,12 @@
       }
 
       let repoPath: string | null = null;
+      let createdWorktree: LocalCheckout["created"] = null;
       if (where === "local") {
-        repoPath = await resolveLocalRepoPath();
-        if (!repoPath) return;
+        const checkout = await resolveLocalCheckout();
+        if (!checkout) return;
+        repoPath = checkout.path;
+        createdWorktree = checkout.created;
       }
       const key = await maviStore.create({
         target:
@@ -565,8 +742,18 @@
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
+        effort: agent === "claude" && effort ? effort : undefined,
         firstMessage: finalMessage,
         attachments: supportsAttachments && attachments.length > 0 ? [...attachments] : undefined,
+        branch: createdWorktree?.branch ?? (where === "local" && repoPath ? checkoutBranch(repoPath) : null),
+        worktree: createdWorktree
+          ? {
+              parentRepo: createdWorktree.parentRepo,
+              worktreePath: createdWorktree.worktreePath,
+              branch: createdWorktree.branch,
+              ownedByMavi: true,
+            }
+          : undefined,
       });
       onStarted(key);
     } catch (e) {
@@ -677,6 +864,9 @@
             {/if}
             <span class="font-medium text-textPrimary">{selectedAgentLabel}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
+            {#if agent === "claude" && effort}
+              <span class="text-textMuted">· {EFFORT_LABELS[effort]}</span>
+            {/if}
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
 
@@ -846,6 +1036,45 @@
                     {/if}
                   </div>
 
+                  {#if agent === "claude"}
+                    <div class="flex flex-col gap-1.5 pt-1">
+                      <div class="flex items-center justify-between gap-2 px-1">
+                        <span class="gp-label">Reasoning effort</span>
+                        {#if effort}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-variant="ghost"
+                            data-size="sm"
+                            onclick={() => (effort = "")}
+                          >
+                            Default
+                          </button>
+                        {/if}
+                      </div>
+                      <div
+                        class="gp-segmented w-full"
+                        data-size="sm"
+                        role="group"
+                        aria-label="Reasoning effort"
+                        data-testid="mavi-start-effort-selector"
+                      >
+                        {#each EFFORT_LEVELS as level (level)}
+                          <button
+                            type="button"
+                            class="gp-seg-btn flex-1"
+                            data-active={effort === level}
+                            aria-pressed={effort === level}
+                            data-effort={level}
+                            onclick={() => (effort = effort === level ? "" : level)}
+                          >
+                            {EFFORT_LABELS[level]}
+                          </button>
+                        {/each}
+                      </div>
+                    </div>
+                  {/if}
+
                   <p class="mavi-cap-footer text-micro text-textMuted leading-snug pt-1.5">
                     {harnessCapabilitySummary(activeHarness)}
                   </p>
@@ -912,14 +1141,27 @@
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
-                    disabled={!supportsSsh}
-                    title={supportsSsh ? `Run ${selectedAgentLabel} on an SSH host` : isTerminalFallback ? `${selectedAgentLabel} sessions run locally in the terminal dock` : `${selectedAgentLabel} runs locally only`}
+                    disabled={!supportsSsh || sshBlockedByFloor}
+                    data-testid="mavi-target-ssh-btn"
+                    title={!supportsSsh
+                      ? isTerminalFallback
+                        ? `${selectedAgentLabel} sessions run locally in the terminal dock`
+                        : `${selectedAgentLabel} runs locally only`
+                      : sshBlockedByFloor
+                        ? `Remote SSH threads are blocked fail-closed by the active ${activeFloorPosture} isolation floor and require Native isolation or a future supervised backend.`
+                        : `Run ${selectedAgentLabel} on an SSH host`}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
                     <span>SSH host</span>
                   </button>
                 </div>
+
+                {#if sshBlockedByFloor}
+                  <p class="text-micro text-warn leading-snug" data-testid="mavi-ssh-floor-blocked-note">
+                    Remote SSH threads are disabled by the active <span class="font-mono">{activeFloorPosture}</span> enterprise isolation floor (requires Native isolation or a supervised backend).
+                  </p>
+                {/if}
 
                 {#if where === "local"}
                   {#if dispatch.openRepos.length > 0 || dispatch.selectedRepoPath}
@@ -957,7 +1199,10 @@
                           aria-pressed={dispatch.mode === opt.id}
                           disabled={opt.id === "current" && dispatch.currentOccupancy.busy}
                           title={opt.id === "current" && dispatch.currentOccupancy.busy ? dispatch.currentOccupancy.reason ?? "Checkout is occupied" : undefined}
-                          onclick={() => dispatch.setMode(opt.id)}
+                          onclick={() => {
+                            dispatch.setMode(opt.id);
+                            if (opt.id === "new" && runHooks) void readHooksPreview();
+                          }}
                         >
                           {opt.label}
                         </button>
@@ -1026,6 +1271,47 @@
                           {dispatch.worktreePlan.branch} → {displayName(dispatch.worktreePlan.path)}
                         </p>
                       {/if}
+                      <Checkbox
+                        label="Run setup hooks (.gitpulse/hooks)"
+                        description="Runs approved post_create commands in the new worktree."
+                        checked={runHooks}
+                        onchange={(next) => {
+                          runHooks = next;
+                          void readHooksPreview();
+                        }}
+                      />
+                      {#if runHooks}
+                        <div class="rounded-xl bg-surface p-2 text-micro text-textMuted" data-testid="mavi-worktree-hooks-consent">
+                          {#if hooksError}
+                            <p class="text-danger">{hooksError}</p>
+                          {:else if hooksBusy && !hooksPreview}
+                            <p>Reading the hooks file…</p>
+                          {:else if !hooksPreview}
+                            <p>This repository has no hooks file.</p>
+                          {:else}
+                            <p>
+                              {hooksPreview.file} runs these shell commands in the new worktree:
+                            </p>
+                            <pre class="mt-1 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-textPrimary">{hooksPreview.content}</pre>
+                            {#if hooksPreview.approved}
+                              <p class="mt-1 text-ok">Approved. Editing the file asks again.</p>
+                            {:else}
+                              <p class="mt-1 text-warn">Not approved: nothing runs until you approve exactly this text.</p>
+                              <button
+                                type="button"
+                                class="gp-btn mt-1.5"
+                                data-variant="primary"
+                                data-size="sm"
+                                data-testid="mavi-approve-hooks-btn"
+                                disabled={hooksBusy}
+                                onclick={() => void approveHooks()}
+                              >
+                                Approve these hooks
+                              </button>
+                            {/if}
+                          {/if}
+                        </div>
+                      {/if}
                     {/if}
                   {:else}
                     <p class="text-meta text-textMuted">Open a repository first.</p>
@@ -1044,6 +1330,7 @@
             place="below"
             requireBypassAck={false}
             remote={where === "ssh"}
+            {bypassDisabled}
             testId="mavi-start-mode-pill"
             onSelect={(next) => {
               openPopover = null;
@@ -1119,6 +1406,12 @@
     <p class="gp-notice text-meta w-full mx-0" data-tone="danger" role="alert">{error}</p>
   {/if}
 
+  {#if localContainerBlocked}
+    <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status" data-testid="mavi-container-posture-notice">
+      Isolation posture is set to Container. Local Mavi threads cannot launch inside a container yet — open a containerized terminal lane for this repository instead.
+    </p>
+  {/if}
+
   {#if !activeHarness.available && !(where === "ssh" && supportsSsh)}
     <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
       {activeHarness.label} is unavailable: {activeHarness.availabilityNote ?? "CLI not found on PATH."}
@@ -1135,6 +1428,18 @@
         <span class="gp-chip text-micro" data-kind="label" data-tone="neutral">SSH</span>
       </div>
       {#if supportsAttachments && attachments.some((a) => a.kind !== "image")}
+  {#if hooksApprovalBlocked && openPopover !== "target" && hooksPreview && !hooksPreview.approved}
+    <div class="gp-notice text-meta w-full mx-0 flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status">
+      <span>Setup hooks in <span class="font-mono">{hooksPreview.file}</span> require approval before starting.</span>
+      <button type="button" class="gp-btn" data-size="sm" data-variant="primary" onclick={() => togglePopover("target")}>
+        Review &amp; approve hooks
+      </button>
+    </div>
+  {/if}
+
+  {#if where === "ssh" && agent === "claude"}
+    <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
+      {#if attachments.some((a) => a.kind !== "image")}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
           Local file paths cannot be read directly on the remote SSH host; inline images still work.
         </p>
@@ -1208,7 +1513,7 @@
     </div>
   {/if}
 
-  {#if mode === "bypass" && isStructuredAgent && where === "local"}
+  {#if mode === "bypass" && isStructuredAgent && where === "local" && !bypassDisabled}
     <div class="gp-notice w-full mx-0" data-tone="danger">
       <Checkbox
         label="I understand the agent will run any command and edit any file without asking."

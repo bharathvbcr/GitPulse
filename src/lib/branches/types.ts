@@ -351,6 +351,13 @@ export interface ReflogEntry {
   timestamp: number;
 }
 
+export interface ReflogPage {
+  entries: ReflogEntry[];
+  total: number;
+  has_more: boolean;
+  next_offset: number;
+}
+
 /** One commit named in a `ResetPreview` (Rust `git_reader::PreviewCommit`). */
 export interface PreviewCommit {
   commit_id: string;

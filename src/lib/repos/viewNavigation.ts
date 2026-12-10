@@ -12,6 +12,7 @@ import { describeDestination, resolveSection } from "../views/viewRegistry";
 import { createDiffSelection } from "./diffSelection";
 import { sameRepo, type PathIdentityOptions } from "./paths";
 import type { ViewTab } from "./persist";
+import type { CompareMode } from "../diff/compareTypes";
 import type { DiffPayload, RepoSession } from "./storeTypes";
 
 export type ViewSessionPatch =
@@ -149,23 +150,11 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     });
   }
 
-  function selectRangeDiff(from: string, to: string): Promise<void> {
-    if (doorClosed("history", "diff")) return Promise.resolve();
-    return diffSelection.select({
-      read: (invoke, repoPath) =>
-        invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
-      filePath: `${from}...${to}`,
-      commitId: null,
-      isStaged: false,
-      kind: "range",
-      history: "always",
-    });
-  }
-
   function selectComparison(
     base: string,
     target: string,
     filePath: string | null,
+    mode: CompareMode = "two_dot",
   ): Promise<void> {
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
@@ -175,10 +164,12 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
           from: base,
           to: target,
           filePath,
+          mode,
         }),
       filePath,
       commitId: target,
       compareBase: base,
+      compareMode: mode,
       isStaged: false,
       kind: "compare",
       history: "always",
@@ -256,28 +247,12 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
           history: "never",
         });
       }
-      case "range": {
-        const range = session.selectedFilePath;
-        if (!range) return Promise.resolve();
-        const sep = range.indexOf("...");
-        if (sep <= 0 || sep + 3 >= range.length) return Promise.resolve();
-        const from = range.slice(0, sep);
-        const to = range.slice(sep + 3);
-        return diffSelection.select({
-          read: (invoke, repoPath) =>
-            invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
-          filePath: range,
-          commitId: null,
-          isStaged: false,
-          kind: "range",
-          history: "never",
-        });
-      }
       case "compare": {
         const base = session.selectedCompareBase;
         const target = session.selectedCommitId;
         if (!base || !target) return Promise.resolve();
         const filePath = session.selectedFilePath;
+        const mode: CompareMode = session.selectedCompareMode ?? "two_dot";
         return diffSelection.select({
           read: (invoke, repoPath) =>
             invoke<DiffPayload>("cmd_get_compare_diff", {
@@ -285,10 +260,12 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
               from: base,
               to: target,
               filePath,
+              mode,
             }),
           filePath,
           commitId: target,
           compareBase: base,
+          compareMode: mode,
           isStaged: false,
           kind: "compare",
           history: "never",
@@ -336,6 +313,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       selectedFilePath: file?.path ?? null,
       selectedCommitId: null,
       selectedCompareBase: null,
+      selectedCompareMode: null,
       selectedDiff: null,
       selectedDiffTruncated: false,
       selectedDiffTruncationReason: null,
@@ -370,6 +348,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedFilePath: filePath,
         selectedCommitId: null,
         selectedCompareBase: null,
+        selectedCompareMode: null,
         selectionKind: "file",
         selectedDiffPending: false,
         ...(filePath === null
@@ -409,11 +388,14 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     },
     selectCommitDiff,
     selectCommitFileDiff,
-    selectRangeDiff,
-    selectCompareDiff: (base: string, target: string) =>
-      selectComparison(base, target, null),
-    selectCompareFileDiff: (base: string, target: string, filePath: string) =>
-      selectComparison(base, target, filePath),
+    selectCompareDiff: (base: string, target: string, mode: CompareMode = "two_dot") =>
+      selectComparison(base, target, null, mode),
+    selectCompareFileDiff: (
+      base: string,
+      target: string,
+      filePath: string,
+      mode: CompareMode = "two_dot",
+    ) => selectComparison(base, target, filePath, mode),
     setActiveTab: (tab: ViewTab, section?: string) => {
       if (doorClosed(tab, section)) return;
       deps.bumpOpenEpoch();
@@ -488,6 +470,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedDiffPending: false,
         selectedCommitId: commitId,
         selectedCompareBase: null,
+        selectedCompareMode: null,
         selectedFilePath: null,
         selectedDiff: null,
         selectedDiffTruncated: false,

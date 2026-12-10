@@ -13,7 +13,7 @@
 //! The rules, each pinned by a test:
 //! - **What is watched.** A run that is live, or ended within
 //!   [`FINISHED_WINDOW_SECS`], whose branch is an attempt branch
-//!   (`refs/heads/gitpulse/…`). A repository is polled only while it has such a
+//!   (`refs/heads/gitpulse/…` or `refs/heads/mavi/…`). A repository is polled only while it has such a
 //!   run, and a finished CI run is attributed to an attempt only by the branch
 //!   GitHub says it ran on. Never by commit: an attempt's recorded commit is
 //!   where it started, so CI on it is the base branch's own. A signal's branch
@@ -83,7 +83,6 @@ const MAX_ATTEMPTS: u8 = 3;
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
 const RELAXED_SWEEP_PERIOD: Duration = Duration::from_secs(30);
-const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
 /// Hard size cap on `.gitpulse/ci-watch.json` (read only for trusted repos).
 const MAX_REPO_CONFIG_BYTES: usize = 64 * 1024;
 /// Bounded queue of push-triggered wake notifications waiting for the next sweep.
@@ -231,6 +230,14 @@ fn host_proposals() -> &'static Mutex<VecDeque<CiFixLaneLaunchSpec>> {
     PROPOSALS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+const ATTEMPT_PREFIXES: &[&str] = &["refs/heads/gitpulse/", "refs/heads/mavi/"];
+
+fn is_attempt_ref(head_ref: &str) -> bool {
+    ATTEMPT_PREFIXES
+        .iter()
+        .any(|prefix| head_ref.starts_with(prefix))
+}
+
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Candidate {
@@ -291,7 +298,7 @@ pub(crate) fn candidate_of(run: &Value, now: i64) -> Option<Candidate> {
     Some(Candidate {
         run_id: run["id"].as_str()?.to_owned(),
         task_id: run["task_id"].as_str()?.to_owned(),
-        attempt: head_ref.is_some_and(|name| name.starts_with(ATTEMPT_PREFIX)),
+        attempt: head_ref.is_some_and(is_attempt_ref),
         branch,
         checkout,
     })
@@ -1185,7 +1192,7 @@ pub(crate) fn attempt_in(
     branch: &str,
 ) -> Result<Option<Attempt>, WorkbenchError> {
     let head_ref = format!("refs/heads/{branch}");
-    if !head_ref.starts_with(ATTEMPT_PREFIX) {
+    if !is_attempt_ref(&head_ref) {
         return Ok(None);
     }
     let root = checkout

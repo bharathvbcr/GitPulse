@@ -29,6 +29,16 @@ pub async fn cmd_markdown_render(
     .await
 }
 
+/// Reads a sandboxed local audio or video file from a trusted repository or
+/// registered browsed folder for inline Markdown click-to-load playback.
+#[tauri::command(async)]
+pub async fn cmd_read_markdown_media(
+    repo_path: String,
+    file_path: String,
+) -> Result<crate::markdown::MarkdownMedia, IpcError> {
+    off_thread(move || crate::markdown::read_media(&repo_path, &file_path)).await
+}
+
 /// Refreshes tracked documents; watcher work yields subprocess capacity to user
 /// actions and skips uncached or idle-evicted repositories instead of cold-building.
 #[tauri::command(async)]

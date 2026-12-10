@@ -41,6 +41,8 @@ export interface DispatchWorktreeOption {
 export type ProvisionedWorktree =
   | {
       readonly ok: true;
+      /** The repository the worktree was created from. */
+      readonly parentRepo: string;
       readonly path: string;
       readonly branch: string;
       readonly startPoint: string | null;
@@ -349,7 +351,16 @@ export function createDispatchController(options: DispatchControllerOptions = {}
     customBranch = name;
   }
 
-  async function provisionNewWorktree(fallbackTitle?: string): Promise<ProvisionedWorktree> {
+  /**
+   * Creates the sibling worktree. Repository setup hooks are requested unless
+   * the caller passes `runHooks: false`; a caller that asks the person passes
+   * `runHooks: true` only after they approved the exact hooks file text
+   * (`cmd_approve_worktree_hooks`), and the backend runs only approved hooks.
+   */
+  async function provisionNewWorktree(
+    fallbackTitle?: string,
+    provisionOptions: { readonly runHooks?: boolean } = {},
+  ): Promise<ProvisionedWorktree> {
     if (!selectedRepoPath) {
       return { ok: false, error: "Select an open repository first." };
     }
@@ -368,8 +379,10 @@ export function createDispatchController(options: DispatchControllerOptions = {}
         detach: false,
         cowCaches: true,
         // The backend still runs only hooks whose exact file content was
-        // approved; unapproved hooks come back as a `hook_notice`.
-        runHooks: true,
+        // approved; unapproved hooks come back as a `hook_notice`. A caller
+        // that asked the person (MaviNewThread's hooks toggle) passes its
+        // answer; otherwise the request runs them, as agent worktrees do.
+        runHooks: provisionOptions.runHooks ?? true,
         zeroCopyDevmap: false,
         seedDevmap: true,
         sparsePaths: null,
@@ -386,6 +399,7 @@ export function createDispatchController(options: DispatchControllerOptions = {}
     const notices = worktreeSetupNotices(outcome.output ?? {}, "create");
     return {
       ok: true,
+      parentRepo: selectedRepoPath,
       path: outcome.output?.path ?? plan.path,
       branch: plan.branch,
       startPoint: startPoint || null,

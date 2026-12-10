@@ -33,6 +33,10 @@ export const LAUNCHERS: readonly { kind: LauncherKind; label: string }[] = [
   { kind: "agy", label: "Antigravity" },
 ];
 
+export function isLauncherKind(value: string): value is LauncherKind {
+  return LAUNCHERS.some((entry) => entry.kind === value);
+}
+
 /**
  * What a tab of the terminal dock can be: a process ({@link LauncherKind}) or
  * a browser session, which shows a local dev server's page in a native view
@@ -234,11 +238,15 @@ const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 export function isSessionId(value: string): boolean { return CANONICAL_UUID.test(value); }
 
 /**
- * True for canonical UUIDs or the Antigravity `--continue` sentinel produced
- * when an `agy` session ends before reporting a UUID.
+ * True for canonical UUIDs or provider fallback sentinels (`__agy_continue__`,
+ * `__codex_last__`) produced when a lazy-id session ends before reporting a UUID.
  */
 export function isResumableSessionRef(value: string, provider?: string): boolean {
-  return isSessionId(value) || (provider === "agy" && value === "__agy_continue__");
+  return (
+    isSessionId(value)
+    || (provider === "agy" && value === "__agy_continue__")
+    || (provider === "codex" && value === "__codex_last__")
+  );
 }
 
 /** The tab already showing this launch, if one is. */
@@ -591,7 +599,7 @@ export function openTab(state: TabState, launcher: TabKind, launch?: string | Ta
         tab.launchName = launchLabel;
       }
     } else {
-      if ((launcher !== "claude" && launcher !== "agy") || !isResumableSessionRef(task.resume.sessionId, launcher)) return state;
+      if ((launcher !== "claude" && launcher !== "agy" && launcher !== "codex") || !isResumableSessionRef(task.resume.sessionId, launcher)) return state;
       const suffix = task.resume.ledgerRowId ? "(reopened)" : "(resumed)";
       const launchLabel = cleanTabName(`${task.title} ${suffix}`, 120) || undefined;
       tab.resume = { ...task.resume, ...(task.runId ? { runId: task.runId } : {}) };
@@ -719,6 +727,22 @@ export function isHandoffCapableLauncher(kind: TabKind): kind is AgentLauncherKi
     kind === "grok" ||
     kind === "agy"
   );
+}
+
+/**
+ * True when a terminal session belongs in the Agents supervision model:
+ * either an agent CLI launcher (`claude`, `manvi`, `codex`, `grok`, `agy`) or
+ * an orchestrated child shell spawned/granted under a parent session
+ * (`parentSessionId` present). Human-opened standalone shells return `false`.
+ */
+export function isSupervisedAgentSession(
+  kind: TabKind | undefined,
+  parentSessionId?: string | null,
+): boolean {
+  if (kind === undefined) return false;
+  if (isHandoffCapableLauncher(kind)) return true;
+  if (kind === "browser" || kind === "file") return false;
+  return typeof parentSessionId === "string" && parentSessionId.trim().length > 0;
 }
 
 /**

@@ -525,6 +525,13 @@ pub fn parse_gitea_pr_detail(bytes: &[u8]) -> Result<PullRequestDetail, CommandE
         },
         review_decision: String::new(),
         ci_status: String::new(),
+        commits: Vec::new(),
+        checks: Vec::new(),
+        checks_truncated: false,
+        comments: Vec::new(),
+        comments_truncated: false,
+        reviews: Vec::new(),
+        reviews_truncated: false,
     })
 }
 

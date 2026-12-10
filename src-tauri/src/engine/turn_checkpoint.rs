@@ -83,7 +83,7 @@
 //!   blocks a user's commit. A second request for a worktree whose capture is
 //!   running is answered `coalesced`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -97,7 +97,7 @@ use sha2::{Digest, Sha256};
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo, validate_repo_git_safe,
+    sandbox_join, validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
@@ -125,7 +125,7 @@ pub const SCAN_BUDGET: Duration = Duration::from_secs(20);
 /// Longest label kept, in characters.
 pub const MAX_LABEL_CHARS: usize = 200;
 /// Most checkpoints one list call returns.
-pub const MAX_LIST_LIMIT: usize = 50;
+pub const MAX_LIST_LIMIT: usize = 200;
 /// Bytes of patch one diff call returns.
 pub const MAX_DIFF_BYTES: usize = 256 * 1024;
 /// Maximum file paths returned in a rewind preview payload.
@@ -1557,8 +1557,10 @@ pub struct TurnCheckpointList {
     pub entries: Vec<TurnCheckpointSummary>,
     /// All checkpoints this worktree key holds.
     pub total: usize,
-    /// True when `entries` is shorter than `total`.
+    /// True when more older checkpoints exist past this page.
     pub truncated: bool,
+    pub has_more: bool,
+    pub next_offset: usize,
 }
 
 struct Parsed {
@@ -1613,10 +1615,102 @@ fn parse_message(contents: &str) -> Parsed {
     parsed
 }
 
+struct NumstatRow {
+    old_path: Option<String>,
+    path: String,
+    additions: u64,
+    deletions: u64,
+    binary: bool,
+}
+
+fn parse_numstat_z(text: &str) -> Vec<NumstatRow> {
+    let mut rows = Vec::new();
+    // Git terminates every `-z` record with NUL; discard any trailing bytes
+    // after the last NUL so capped output cannot produce phantom partial paths.
+    let Some((complete, _)) = text.rsplit_once('\0') else {
+        return rows;
+    };
+    let mut tokens = complete.split('\0');
+    while let Some(head) = tokens.next() {
+        let head = head.trim_start_matches('\n');
+        let mut fields = head.splitn(3, '\t');
+        let Some(add_s) = fields.next() else {
+            continue;
+        };
+        let Some(del_s) = fields.next() else {
+            continue;
+        };
+        let path_field = fields.next().unwrap_or("");
+        let binary = add_s == "-" && del_s == "-";
+        let additions = add_s.parse::<u64>().unwrap_or(0);
+        let deletions = del_s.parse::<u64>().unwrap_or(0);
+        let (old_path, path) = if path_field.is_empty() {
+            match (tokens.next(), tokens.next()) {
+                (Some(old), Some(new)) if !old.is_empty() && !new.is_empty() => {
+                    (Some(old.to_string()), new.to_string())
+                }
+                _ => continue,
+            }
+        } else {
+            (None, path_field.to_string())
+        };
+        rows.push(NumstatRow {
+            old_path,
+            path,
+            additions,
+            deletions,
+            binary,
+        });
+    }
+    rows
+}
+
+fn parse_name_status_z(text: &str) -> Vec<(String, Option<String>, String)> {
+    let mut out = Vec::new();
+    let Some((complete, _)) = text.rsplit_once('\0') else {
+        return out;
+    };
+    let mut tokens = complete.split('\0');
+    while let Some(raw_status) = tokens.next() {
+        let raw_status = raw_status.trim_start_matches('\n');
+        if raw_status.is_empty() {
+            continue;
+        }
+        let code = raw_status.chars().next().unwrap_or('M');
+        let (status, old_path, path) = match code {
+            'R' | 'C' => {
+                let Some(old) = tokens.next().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let Some(new) = tokens.next().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let label = if code == 'R' { "renamed" } else { "copied" };
+                (label, Some(old.to_string()), new.to_string())
+            }
+            _ => {
+                let Some(path) = tokens.next().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let label = match code {
+                    'A' => "added",
+                    'D' => "deleted",
+                    'T' => "typechange",
+                    _ => "modified",
+                };
+                (label, None, path.to_string())
+            }
+        };
+        out.push((status.to_string(), old_path, path));
+    }
+    out
+}
+
 /// Maximum touched file paths kept per listed checkpoint summary.
 const MAX_NUMSTAT_PATHS: usize = 200;
 
-/// `(files, additions, deletions, complete, file_paths)` of `git diff --numstat base head`.
+/// `(files, additions, deletions, complete, file_paths)` of
+/// `git diff --numstat -z -M base head`.
 fn numstat(
     repo: &Path,
     base: &str,
@@ -1627,7 +1721,8 @@ fn numstat(
         &[
             "diff",
             "--numstat",
-            "--no-renames",
+            "-z",
+            "-M",
             "--no-ext-diff",
             "--no-textconv",
             base,
@@ -1637,24 +1732,17 @@ fn numstat(
         MAX_STAT_BYTES,
     )
     .map_err(|e| e.message().to_string())?;
-    let mut files = 0usize;
-    let mut additions = 0u64;
-    let mut deletions = 0u64;
-    let mut file_paths = Vec::new();
-    for line in text.lines() {
-        let mut fields = line.splitn(3, '\t');
-        let (Some(add), Some(del), Some(path)) = (fields.next(), fields.next(), fields.next())
-        else {
-            continue;
-        };
-        files += 1;
-        additions += add.parse::<u64>().unwrap_or(0);
-        deletions += del.parse::<u64>().unwrap_or(0);
-        let trimmed = path.trim();
-        if !trimmed.is_empty() && file_paths.len() < MAX_NUMSTAT_PATHS {
-            file_paths.push(trimmed.to_string());
-        }
-    }
+    let rows = parse_numstat_z(&text);
+    let files = rows.len();
+    let additions = rows.iter().map(|r| r.additions).sum();
+    let deletions = rows.iter().map(|r| r.deletions).sum();
+    let file_paths = rows
+        .iter()
+        .map(|r| r.path.trim())
+        .filter(|p| !p.is_empty())
+        .take(MAX_NUMSTAT_PATHS)
+        .map(str::to_string)
+        .collect();
     Ok((
         files,
         additions,
@@ -1666,7 +1754,16 @@ fn numstat(
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
-    list_turn_checkpoints_since_by_key(repo_path, limit, |_| None)
+    list_turn_checkpoints_window(repo_path, limit, 0, |_| None)
+}
+
+/// Lists one offset-paginated page of this worktree's checkpoints, newest first.
+pub fn list_turn_checkpoints_page(
+    repo_path: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<TurnCheckpointList, String> {
+    list_turn_checkpoints_window(repo_path, limit, offset, |_| None)
 }
 
 /// Lists up to `limit` of this worktree's checkpoints newer than the per-line
@@ -1686,6 +1783,20 @@ pub fn list_turn_checkpoints_since_by_key<F>(
 where
     F: FnOnce(&str) -> Option<u64>,
 {
+    list_turn_checkpoints_window(repo_path, limit, 0, after_stamp_for_key)
+}
+
+/// Shared body of the list entry points: skips `offset` checkpoints, then
+/// lists up to `limit`, stopping at the optional per-line watermark.
+fn list_turn_checkpoints_window<F>(
+    repo_path: &str,
+    limit: usize,
+    offset: usize,
+    after_stamp_for_key: F,
+) -> Result<TurnCheckpointList, String>
+where
+    F: FnOnce(&str) -> Option<u64>,
+{
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
@@ -1694,7 +1805,7 @@ where
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
     let after_stamp_ms = after_stamp_for_key(&line.key);
     // Newest first; one more than `limit` so the last listed has a baseline.
-    let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
+    let window: Vec<&Tip> = tips.iter().rev().skip(offset).take(limit + 1).collect();
     let mut entries = Vec::new();
     for (position, tip) in window.iter().take(limit).enumerate() {
         if let Some(after) = after_stamp_ms {
@@ -1735,9 +1846,13 @@ where
             omissions: parsed.omissions,
         });
     }
+    let next_offset = offset.min(total).saturating_add(entries.len());
+    let has_more = next_offset < total;
     Ok(TurnCheckpointList {
         key: line.key,
-        truncated: entries.len() < total,
+        truncated: has_more,
+        has_more,
+        next_offset,
         entries,
         total,
     })
@@ -1784,6 +1899,127 @@ fn resolve_checkpoint(repo: &Path, key: &str, id: &str) -> Result<String, String
     Ok(oid)
 }
 
+/// One file changed in a turn checkpoint diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFileEntry {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub binary: bool,
+}
+
+/// The changed files of one checkpoint relative to `against` (or its parent).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFileList {
+    pub id: String,
+    pub against: Option<String>,
+    pub base_commit: String,
+    pub commit: String,
+    pub files: Vec<TurnCheckpointFileEntry>,
+    pub truncated: bool,
+}
+
+fn resolve_diff_pair(
+    repo: &Path,
+    id: &str,
+    against: Option<&str>,
+) -> Result<(String, String), String> {
+    let line = resolve_line(repo)?;
+    let commit = resolve_checkpoint(repo, &line.key, id)?;
+    let base = match against {
+        Some(other) => resolve_checkpoint(repo, &line.key, other)?,
+        None => commit_tree_and_parent(repo, &commit)?
+            .1
+            .ok_or("the checkpoint has no parent commit to compare with")?,
+    };
+    Ok((base, commit))
+}
+
+fn literal_pathspec(path: &str) -> String {
+    format!(":(literal){path}")
+}
+
+/// Lists all files changed between `against` (or the checkpoint's parent commit)
+/// and checkpoint `id`, with `-M` rename detection.
+pub fn list_turn_checkpoint_files(
+    repo_path: &str,
+    id: &str,
+    against: Option<&str>,
+) -> Result<TurnCheckpointFileList, String> {
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
+    let (base, commit) = resolve_diff_pair(&repo, id, against)?;
+    let (numstat_text, numstat_cut) = git_text_capped(
+        &repo,
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base,
+            &commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    )
+    .map_err(|e| e.message().to_string())?;
+    let (status_text, status_cut) = git_text_capped(
+        &repo,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base,
+            &commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    )
+    .map_err(|e| e.message().to_string())?;
+
+    let mut status_by_path: HashMap<String, (String, Option<String>)> = HashMap::new();
+    for (status, old_path, path) in parse_name_status_z(&status_text) {
+        status_by_path.insert(path, (status, old_path));
+    }
+
+    let files = parse_numstat_z(&numstat_text)
+        .into_iter()
+        .map(|row| {
+            let (status, status_old_path) = status_by_path.remove(&row.path).unwrap_or_else(|| {
+                let fallback = if row.old_path.is_some() {
+                    "renamed".to_string()
+                } else {
+                    "modified".to_string()
+                };
+                (fallback, None)
+            });
+            TurnCheckpointFileEntry {
+                path: row.path,
+                old_path: row.old_path.or(status_old_path),
+                status,
+                additions: row.additions,
+                deletions: row.deletions,
+                binary: row.binary,
+            }
+        })
+        .collect();
+
+    Ok(TurnCheckpointFileList {
+        id: id.to_string(),
+        against: against.map(str::to_string),
+        base_commit: base,
+        commit,
+        files,
+        truncated: numstat_cut.is_some() || status_cut.is_some(),
+    })
+}
+
 /// The patch from `against` (or the checkpoint's parent commit) to the
 /// checkpoint `id`, bounded, with external diff drivers and textconv off.
 pub fn diff_turn_checkpoint(
@@ -1792,14 +2028,7 @@ pub fn diff_turn_checkpoint(
     against: Option<&str>,
 ) -> Result<TurnCheckpointDiff, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
-    let line = resolve_line(&repo)?;
-    let commit = resolve_checkpoint(&repo, &line.key, id)?;
-    let base = match against {
-        Some(other) => resolve_checkpoint(&repo, &line.key, other)?,
-        None => commit_tree_and_parent(&repo, &commit)?
-            .1
-            .ok_or("the checkpoint has no parent commit to compare with")?,
-    };
+    let (base, commit) = resolve_diff_pair(&repo, id, against)?;
     let (patch, incomplete) = git_text_capped(
         &repo,
         &[
@@ -1807,7 +2036,7 @@ pub fn diff_turn_checkpoint(
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
-            "--no-renames",
+            "-M",
             &base,
             &commit,
             "--",
@@ -1824,6 +2053,112 @@ pub fn diff_turn_checkpoint(
         redacted: redacted_patch != patch,
         patch: redacted_patch,
         truncated: incomplete.is_some(),
+    })
+}
+
+fn find_rename_source(repo: &Path, base: &str, commit: &str, file_path: &str) -> Option<String> {
+    let (text, _) = git_text_capped(
+        repo,
+        &[
+            "diff",
+            "--name-status",
+            "-z",
+            "-M",
+            "--diff-filter=R",
+            "--no-ext-diff",
+            "--no-textconv",
+            base,
+            commit,
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    )
+    .ok()?;
+    parse_name_status_z(&text)
+        .into_iter()
+        .find_map(|(_, old_path, path)| (path == file_path).then_some(old_path).flatten())
+}
+
+/// The patch for a single file from `against` (or the checkpoint's parent commit)
+/// to checkpoint `id`, bounded by [`MAX_DIFF_BYTES`], rename-aware (`-M`), and
+/// redacted via [`dc_redact::redact_secrets`].
+pub fn diff_turn_checkpoint_file(
+    repo_path: &str,
+    id: &str,
+    against: Option<&str>,
+    file_path: &str,
+    old_path: Option<&str>,
+) -> Result<TurnCheckpointDiff, String> {
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
+    let _ = sandbox_join(&repo, file_path)?;
+    if let Some(old) = old_path {
+        let _ = sandbox_join(&repo, old)?;
+    }
+    let (base, commit) = resolve_diff_pair(&repo, id, against)?;
+
+    let run_file_diff = |paths: &[String]| -> Result<(String, bool), String> {
+        let mut args: Vec<&str> = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            &base,
+            &commit,
+            "--",
+        ];
+        for spec in paths {
+            args.push(spec.as_str());
+        }
+        let (text, incomplete) =
+            git_text_capped(&repo, &args, MAX_DIFF_BYTES).map_err(|e| e.message().to_string())?;
+        Ok((text, incomplete.is_some()))
+    };
+
+    let mut pathspecs = Vec::with_capacity(2);
+    if let Some(old) = old_path.filter(|s| *s != file_path) {
+        pathspecs.push(literal_pathspec(old));
+    }
+    pathspecs.push(literal_pathspec(file_path));
+
+    let (mut patch, mut truncated) = run_file_diff(&pathspecs)?;
+
+    // If the caller omitted `old_path` and git reported a new file, check if
+    // it was actually renamed from an earlier path so `-M` can pair it.
+    if old_path.is_none() && patch.contains("\nnew file mode ") {
+        if let Some(discovered_old) = find_rename_source(&repo, &base, &commit, file_path) {
+            if discovered_old != file_path && sandbox_join(&repo, &discovered_old).is_ok() {
+                let paired_specs = vec![
+                    literal_pathspec(&discovered_old),
+                    literal_pathspec(file_path),
+                ];
+                if let Ok((paired_patch, paired_truncated)) = run_file_diff(&paired_specs) {
+                    patch = paired_patch;
+                    truncated = paired_truncated;
+                }
+            }
+        }
+    }
+
+    // Drop any incomplete trailing line when capped at MAX_DIFF_BYTES so a
+    // secret straddling the cutoff cannot leak an unredacted prefix fragment.
+    if truncated {
+        if let Some(last_nl) = patch.rfind('\n') {
+            patch.truncate(last_nl + 1);
+        } else {
+            patch.clear();
+        }
+    }
+
+    let redacted_patch = dc_redact::redact_secrets(&patch);
+    Ok(TurnCheckpointDiff {
+        id: id.to_string(),
+        against: against.map(str::to_string),
+        base_commit: base,
+        commit,
+        redacted: redacted_patch != patch,
+        patch: redacted_patch,
+        truncated,
     })
 }
 

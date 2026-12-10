@@ -226,6 +226,7 @@ fn reconnect_slow_interval_records_trouble_recovers_and_clears_trouble() {
         },
         Default::default(),
         Default::default(),
+        Default::default(),
         |_| Err("host still offline".into()),
     );
 
@@ -277,6 +278,7 @@ fn reconnect_slow_loop_exits_promptly_when_leaving() {
             idle_exit: None,
             log_dir: None,
         },
+        Default::default(),
         Default::default(),
         Default::default(),
         |_| Err("host offline".into()),

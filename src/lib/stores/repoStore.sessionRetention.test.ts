@@ -89,15 +89,9 @@ function makeInvoke(
           truncated: false,
           truncation_reason: null,
         } satisfies DiffPayload;
-      case "cmd_get_range_diff":
-        return {
-          text: `range diff ${String(args.from)}..${String(args.to)}`,
-          truncated: false,
-          truncation_reason: null,
-        } satisfies DiffPayload;
       case "cmd_get_compare_diff":
         return {
-          text: `compare diff ${String(args.from)}..${String(args.to)}:${String(args.filePath ?? "")}`,
+          text: `compare diff ${String(args.from)}${args.mode === "three_dot" ? "..." : ".."}${String(args.to)}:${String(args.filePath ?? "")}`,
           truncated: false,
           truncation_reason: null,
         } satisfies DiffPayload;
@@ -240,7 +234,7 @@ describe("repoStore LRU session retention and idle shedding", () => {
     ).toBe(true);
   });
 
-  it("refetches commit, commit-file, range, and compare diff selections after trimming", async () => {
+  it("refetches commit, commit-file, three-dot compare, and compare diff selections after trimming", async () => {
     const { invoke, calls } = makeInvoke();
     const store = createRepoStore(makeDeps(invoke, 1));
 
@@ -256,8 +250,8 @@ describe("repoStore LRU session retention and idle shedding", () => {
 
     await store.openRepo("/work/repo-range");
     const rangeTabId = get(store).activeTabId!;
-    await store.selectRangeDiff("v1", "v2");
-    expect(get(store).selectedDiff).toBe("range diff v1..v2");
+    await store.selectCompareDiff("v1", "v2", "three_dot");
+    expect(get(store).selectedDiff).toBe("compare diff v1...v2:");
 
     await store.openRepo("/work/repo-compare");
     const compareTabId = get(store).activeTabId!;
@@ -277,7 +271,7 @@ describe("repoStore LRU session retention and idle shedding", () => {
     );
 
     await store.activateTab(rangeTabId);
-    await vi.waitFor(() => expect(get(store).selectedDiff).toBe("range diff v1..v2"));
+    await vi.waitFor(() => expect(get(store).selectedDiff).toBe("compare diff v1...v2:"));
 
     await store.activateTab(compareTabId);
     await vi.waitFor(() =>

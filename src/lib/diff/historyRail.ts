@@ -19,6 +19,7 @@
 import type { GraphRenderConfig } from "../canvas/GraphRenderer";
 import type { Density } from "../ui/appearance/density";
 import { resolveRowHeight, rowHeightFor } from "../ui/density";
+import type { CompareMode } from "./compareTypes";
 
 export type RailTab = "files" | "history" | "turns";
 
@@ -139,9 +140,53 @@ export function resolveRowAction(
   return { kind: "compare", base: armedBase, target: commitId };
 }
 
-/** `abc1234..def5678`, the comparison as git would spell it. */
-export function compareLabel(base: string, target: string): string {
-  return `${base.slice(0, 7)}..${target.slice(0, 7)}`;
+export interface CompareBranchRef {
+  name: string;
+  tip_commit_id: string;
+  is_current?: boolean;
+  is_remote?: boolean;
+}
+
+const HEX_OID = /^[0-9a-f]{12,64}$/i;
+
+function formatCompareRef(ref: string): string {
+  return HEX_OID.test(ref) ? ref.slice(0, 7) : ref;
+}
+
+function compareEndpointLabel(
+  ref: string,
+  branches?: readonly CompareBranchRef[],
+): string {
+  if (branches && branches.length > 0 && HEX_OID.test(ref)) {
+    let best: CompareBranchRef | null = null;
+    for (const branch of branches) {
+      if (!branch.tip_commit_id || !sameCommit(branch.tip_commit_id, ref)) continue;
+      if (branch.is_current && !branch.is_remote) {
+        best = branch;
+        break;
+      }
+      if (!best || (best.is_remote && !branch.is_remote)) {
+        best = branch;
+      }
+    }
+    if (best) return best.name;
+  }
+  return formatCompareRef(ref);
+}
+
+/**
+ * `abc1234..def5678`, `main..feature` or `main...feat`, the comparison as git
+ * would spell it. Commit OIDs that are a known branch tip are shown by the
+ * branch name when `branches` is given.
+ */
+export function compareLabel(
+  base: string,
+  target: string,
+  mode: CompareMode = "two_dot",
+  branches?: readonly CompareBranchRef[],
+): string {
+  const sep = mode === "three_dot" ? "..." : "..";
+  return `${compareEndpointLabel(base, branches)}${sep}${compareEndpointLabel(target, branches)}`;
 }
 
 /**

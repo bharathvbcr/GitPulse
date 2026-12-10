@@ -35,7 +35,14 @@ export interface HarnessDescriptor {
 }
 
 /** The host's phase for a thread (`Phase` in session.rs). */
-export type MaviPhase = "ready" | "idle" | "working" | "approval" | "rate_limited" | "ended";
+export type MaviPhase =
+  | "ready"
+  | "idle"
+  | "working"
+  | "approval"
+  | "rate_limited"
+  | "reconnecting"
+  | "ended";
 
 /** Host-owned rate-limit cooldown metadata (`MaviRateLimit` in session.rs). */
 export interface MaviRateLimit {
@@ -69,6 +76,7 @@ export interface MaviSummary {
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;
+  readonly effort?: string | null;
   readonly phase: MaviPhase;
   readonly conversation_id: string | null;
   readonly pending: number;
@@ -204,7 +212,32 @@ export type ToolStatus = "running" | "ok" | "error" | "denied" | "interrupted";
 
 export type ApprovalState = "open" | "allowed" | "denied" | "void";
 
-export type MaviAttachmentKind = "image" | "file" | "directory";
+export type MaviAttachmentKind = "image" | "file" | "directory" | "element_context";
+
+export interface MaviElementPickContext {
+  readonly selector: string;
+  readonly shortSelector?: string | null;
+  readonly tag: string;
+  readonly url?: string | null;
+  readonly text?: string | null;
+  readonly testId?: string | null;
+  readonly role?: string | null;
+  readonly accessibleName?: string | null;
+  readonly width?: number | null;
+  readonly height?: number | null;
+  readonly inShadowDom?: boolean | null;
+  readonly shadowHost?: string | null;
+  readonly inIframe?: boolean | null;
+  readonly frameUrl?: string | null;
+  readonly ancestors?: readonly string[];
+  readonly styles?: readonly string[];
+}
+
+export interface MaviElementContext {
+  readonly url?: string | null;
+  readonly note?: string | null;
+  readonly picks: readonly MaviElementPickContext[];
+}
 
 export interface MaviAttachmentInput {
   readonly path?: string | null;
@@ -213,6 +246,7 @@ export interface MaviAttachmentInput {
   readonly mimeType?: string | null;
   readonly dataBase64?: string | null;
   readonly sizeBytes?: number | null;
+  readonly elementContext?: MaviElementContext | null;
 }
 
 export interface MaviAttachmentInfo {
@@ -223,6 +257,7 @@ export interface MaviAttachmentInfo {
   readonly sizeBytes: number | null;
   readonly previewDataUrl?: string | null;
   readonly warning?: string | null;
+  readonly elementContext?: MaviElementContext | null;
 }
 
 export interface MaviAttachmentDraft {
@@ -236,6 +271,7 @@ export interface MaviAttachmentDraft {
   readonly previewDataUrl?: string | null;
   readonly dataBase64?: string | null;
   readonly warning?: string | null;
+  readonly elementContext?: MaviElementContext | null;
 }
 
 export interface UserItem {

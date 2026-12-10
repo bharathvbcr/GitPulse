@@ -44,11 +44,10 @@ pub(super) fn judge(
 ) -> Value {
     let refuse = |reason: &str| json!({"ok":true,"resumable":false,"reason":reason});
     let provider = run["provider"].as_str().unwrap_or_default();
-    if provider != "claude" && provider != "agy" {
-        return refuse(
-            "Only a Claude Code or Antigravity conversation can be resumed from Waylode.",
-        );
-    }
+    let Some(adapter) = super::provider_recovery::lookup(provider).filter(|a| a.supports_resume())
+    else {
+        return refuse("This provider's conversations cannot be resumed from Waylode.");
+    };
     let state = run["state"].as_str().unwrap_or_default();
     if matches!(state, "prepared" | "starting" | "running" | "unresolved") {
         return refuse("The attempt has not ended; open its terminal instead.");
@@ -66,21 +65,12 @@ pub(super) fn judge(
             .or_else(|| run["id"].as_str()),
     }
     .filter(|id| is_canonical_uuid(id));
-    let (found_reason, absent_reason, session_missing_reason) = if provider == "agy" {
-        (
-            "Antigravity saved this conversation.",
-            "Antigravity has no saved conversation for this attempt.",
-            "This attempt has no Antigravity session id to resume.",
-        )
-    } else {
-        (
-            "Claude Code saved this conversation.",
-            "Claude Code has no saved conversation for this attempt.",
-            "This attempt has no Claude Code session id to resume.",
-        )
-    };
+    let display = adapter.display_name();
+    let found_reason = format!("{display} saved this conversation.");
+    let absent_reason = format!("{display} has no saved conversation for this attempt.");
+    let session_missing_reason = format!("This attempt has no {display} session id to resume.");
     let Some(session) = session else {
-        return refuse(session_missing_reason);
+        return refuse(&session_missing_reason);
     };
     if !checkout_exists {
         return refuse("The checkout this conversation ran in no longer exists.");
@@ -95,7 +85,7 @@ pub(super) fn judge(
             "permission_mode": run["permission_mode"],
             "reason": found_reason,
         }),
-        Transcript::Absent => refuse(absent_reason),
+        Transcript::Absent => refuse(&absent_reason),
         Transcript::Unknown(why) => json!({
             "ok": true,
             "resumable": false,
@@ -970,27 +960,28 @@ pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTran
         let shown: String = bad.chars().take(64).collect();
         return Err(format!("{shown:?} is not a valid session id."));
     }
-    let configs = claude_config_dirs();
-    let agy_homes = antigravity_homes();
+    let ctx = super::provider_recovery::TranscriptProbeContext::collect();
     Ok(session_ids
         .iter()
         .map(|session| {
-            let claude_res = search_claude_configs(&configs, session);
-            let found = match claude_res {
-                Transcript::Found => Transcript::Found,
-                _ if agy_homes.is_empty() => claude_res,
-                _ => match search_antigravity_homes(&agy_homes, session) {
-                    Transcript::Found => Transcript::Found,
-                    Transcript::Absent => claude_res,
-                    agy_unknown @ Transcript::Unknown(_) => {
-                        if matches!(claude_res, Transcript::Absent) {
-                            agy_unknown
-                        } else {
-                            claude_res
+            let mut found = Transcript::Absent;
+            for adapter in super::provider_recovery::all_adapters() {
+                if !adapter.supports_resume() {
+                    continue;
+                }
+                match adapter.probe_transcript_with_context(&ctx, session) {
+                    Transcript::Found => {
+                        found = Transcript::Found;
+                        break;
+                    }
+                    Transcript::Absent => {}
+                    unknown @ Transcript::Unknown(_) => {
+                        if matches!(found, Transcript::Absent) {
+                            found = unknown;
                         }
                     }
-                },
-            };
+                }
+            }
             answer(session, found)
         })
         .collect())
@@ -1010,9 +1001,9 @@ fn answer(session: &str, found: Transcript) -> ConversationTranscript {
 }
 
 /// Checks whether `provider` exposes an on-disk transcript locator that can
-/// prove a conversation exists before offering or running `--resume`.
+/// prove a conversation exists before offering or running resume.
 pub fn has_transcript_locator(provider: &str) -> bool {
-    matches!(provider.trim(), "claude" | "agy" | "antigravity")
+    super::provider_recovery::supports_resume(provider)
 }
 
 /// Result of verifying whether a recorded session can be resumed right now.
@@ -1038,14 +1029,15 @@ pub(crate) fn check_session_resumability_with(
             reason: Some("not restorable".into()),
         };
     }
-    if !has_transcript_locator(provider) {
+    let Some(adapter) = super::provider_recovery::lookup(provider).filter(|a| a.supports_resume())
+    else {
         return ProviderResumability {
             resumable: false,
             reason: Some(format!(
                 "Provider {provider} has no transcript locator; sessions cannot be resumed."
             )),
         };
-    }
+    };
     let sid = session_id.map(str::trim).filter(|s| !s.is_empty());
     let Some(sid) = sid else {
         return ProviderResumability {
@@ -1055,7 +1047,7 @@ pub(crate) fn check_session_resumability_with(
             )),
         };
     };
-    if provider == "agy" && sid == super::terminal_command::AGY_CONTINUE_SENTINEL {
+    if adapter.is_fallback_sentinel(sid) {
         if !cwd.is_dir() {
             return ProviderResumability {
                 resumable: false,
@@ -1070,7 +1062,7 @@ pub(crate) fn check_session_resumability_with(
             reason: None,
         };
     }
-    if !is_canonical_uuid(sid) {
+    if !adapter.is_valid_native_id(sid) {
         return ProviderResumability {
             resumable: false,
             reason: Some(format!(
@@ -1106,19 +1098,16 @@ pub(crate) fn check_session_resumability_with(
 }
 
 /// Checks whether a recorded session is resumable using live transcript
-/// discovery for `provider` (`claude` or `agy`).
+/// discovery via [`super::provider_recovery`].
 pub fn check_session_resumability(
     provider: &str,
     session_id: Option<&str>,
     cwd: &Path,
 ) -> ProviderResumability {
     check_session_resumability_with(provider, session_id, cwd, |prov, sid| {
-        if prov == "agy" || prov == "antigravity" {
-            let homes = antigravity_homes();
-            search_antigravity_homes(&homes, sid)
-        } else {
-            let configs = claude_config_dirs();
-            search_claude_configs(&configs, sid)
+        match super::provider_recovery::lookup(prov) {
+            Some(adapter) if adapter.supports_resume() => adapter.probe_transcript(sid),
+            _ => Transcript::Absent,
         }
     })
 }
@@ -1128,14 +1117,11 @@ pub(crate) fn has_saved_transcript(provider: &str, session: &str) -> bool {
     if !is_canonical_uuid(session) {
         return false;
     }
-    if provider == "agy" || provider == "antigravity" {
-        let homes = antigravity_homes();
-        matches!(search_antigravity_homes(&homes, session), Transcript::Found)
-    } else if provider == "claude" {
-        let configs = claude_config_dirs();
-        matches!(search_claude_configs(&configs, session), Transcript::Found)
-    } else {
-        false
+    match super::provider_recovery::lookup(provider) {
+        Some(adapter) if adapter.supports_resume() => {
+            matches!(adapter.probe_transcript(session), Transcript::Found)
+        }
+        _ => false,
     }
 }
 
@@ -1276,15 +1262,14 @@ pub(super) fn find(state: &WorkbenchState, input: &str) -> Result<Value, Workben
             }
         }
     }
-    Ok(judge(&run, checkout_exists, |session| {
-        if provider == "agy" {
-            let homes = antigravity_homes();
-            search_antigravity_homes(&homes, session)
-        } else {
-            let configs = claude_config_dirs();
-            search_claude_configs(&configs, session)
-        }
-    }))
+    Ok(judge(
+        &run,
+        checkout_exists,
+        |session| match super::provider_recovery::lookup(&provider) {
+            Some(adapter) if adapter.supports_resume() => adapter.probe_transcript(session),
+            _ => Transcript::Absent,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -1334,7 +1319,7 @@ mod tests {
     fn nothing_is_offered_without_evidence_of_a_conversation() {
         let never = |_: &str| -> Transcript { panic!("must not look") };
         let cases: Vec<(serde_json::Value, bool)> = vec![
-            (json!({"provider": "codex"}), true),
+            (json!({"provider": "grok"}), true),
             (json!({"state": "running"}), true),
             (json!({"state": "unresolved"}), true),
             (json!({"started_at": null, "process_id": null}), true),
@@ -1610,7 +1595,7 @@ mod tests {
     #[test]
     fn provider_without_transcript_locator_and_shells_are_not_resumable_with_reasons() {
         let cwd = tempfile::tempdir().unwrap();
-        for provider in ["codex", "grok", "manvi"] {
+        for provider in ["grok", "manvi", "cursor"] {
             let status =
                 super::check_session_resumability_with(provider, Some(ID), cwd.path(), |_, _| {
                     unreachable!("locator should not be called")
@@ -1625,6 +1610,24 @@ mod tests {
                 status.reason
             );
         }
+
+        let codex_found =
+            super::check_session_resumability_with("codex", Some(ID), cwd.path(), |prov, sid| {
+                assert_eq!(prov, "codex");
+                assert_eq!(sid, ID);
+                Transcript::Found
+            });
+        assert!(codex_found.resumable);
+        assert_eq!(codex_found.reason, None);
+
+        let codex_last = super::check_session_resumability_with(
+            "codex",
+            Some(super::super::terminal_command::CODEX_LAST_SENTINEL),
+            cwd.path(),
+            |_, _| unreachable!("fallback sentinel skips transcript probe"),
+        );
+        assert!(codex_last.resumable);
+        assert_eq!(codex_last.reason, None);
 
         let shell = super::check_session_resumability_with("shell", None, cwd.path(), |_, _| {
             unreachable!("shell should not query transcript")

@@ -1,10 +1,13 @@
 <script lang="ts" module>
+  import type { OwnedMaviWorktree } from "../../mavi/threads";
+
   /** What the page's end-agent dialog needs about the thread a pane asks to end. */
   export interface EndRequest {
     key: string;
     title: string;
     working: boolean;
     hasActivity: boolean;
+    ownedWorktree: OwnedMaviWorktree | null;
   }
 </script>
 
@@ -23,6 +26,8 @@
   import {
     ArrowRightLeft,
     Columns2,
+    GitBranch,
+    GitPullRequest,
     Laptop,
     MessagesSquare,
     PanelLeftClose,
@@ -55,6 +60,7 @@
   import { MAX_MAVI_PANES, maviStore, type MaviComposeRequest } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import { harnessIconKind } from "../../mavi/harnesses";
+  import type { EffortLevel } from "../../terminal/agentDefaults";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -70,7 +76,9 @@
   } from "../../mavi/approvalGuard";
   import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, backendLabel, statusTone, targetLabel } from "../../mavi/threads";
+  import { STATUS_LABEL, backendLabel, ownedMaviWorktreeOf, statusTone, targetLabel } from "../../mavi/threads";
+  import { maviGitStatus } from "../../mavi/gitStatus.svelte";
+  import { threadRepoPath } from "../../mavi/gitStatus";
   import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { formatUsd } from "../../insights/spendHud";
   import { LAYERS } from "../../ui/layers";
@@ -187,7 +195,7 @@
     initialBranchName = request.branchName;
     initialAgent = undefined;
     initialModel = undefined;
-    handoffAttachments = undefined;
+    handoffAttachments = request.attachments?.length ? [...request.attachments] : undefined;
     pendingHandoff = null;
     composing = true;
   }
@@ -286,7 +294,13 @@
       hasChanges ||
       (summary?.turns ?? 0) > 0 ||
       (summary?.touched.length ?? 0) > 0;
-    onRequestEnd({ key: record.key, title: record.title, working, hasActivity });
+    onRequestEnd({
+      key: record.key,
+      title: record.title,
+      working,
+      hasActivity,
+      ownedWorktree: ownedMaviWorktreeOf(record),
+    });
   }
 
   function handleSlashAction(actionId: string) {
@@ -319,9 +333,18 @@
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
-  function confirmHandoff() {
+  async function confirmHandoff() {
     if (!pendingHandoff) return;
     const chosen = pendingHandoff;
+    if (chosen.agent === "claude" && record && isClaudeThread) {
+      try {
+        await maviStore.reconfigure(record.key, { model: chosen.model ?? null });
+        pendingHandoff = null;
+      } catch (e) {
+        toastStore.warning(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
     const draft = record ? (maviStore.drafts[record.key] ?? "").trim() : "";
     composeId += 1;
     prefill = draft;
@@ -334,6 +357,11 @@
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
     composing = true;
+  }
+
+  async function reconfigureThread(next: { model: string | null; effort: EffortLevel | null }) {
+    if (!record) return;
+    await maviStore.reconfigure(record.key, next);
   }
 
   function mergeDraftAttachments(key: string, incoming: readonly MaviAttachmentDraft[], preSkipped = 0) {
@@ -360,15 +388,30 @@
     return rec?.target.kind === "local" ? rec.target.root : $currentRepoPath;
   }
 
+  const SSH_DIR_REJECT_MSG =
+    "Directory attachments are not supported on remote SSH threads; attach individual files instead.";
+
+  function filterSshDirectories(key: string, items: readonly MaviAttachmentDraft[]): MaviAttachmentDraft[] {
+    const rec = maviStore.record(key);
+    if (rec?.target.kind !== "ssh") return [...items];
+    const allowed = items.filter((item) => item.kind !== "directory");
+    if (allowed.length < items.length) {
+      toastStore.warning(SSH_DIR_REJECT_MSG);
+    }
+    return allowed;
+  }
+
   async function pickFilesForThread(key: string) {
     try {
       const picked = await maviClient.pickFiles(root ?? $currentRepoPath);
       if (picked.length === 0) return;
       const targetRoot = targetRootFor(key);
-      mergeDraftAttachments(
+      const drafts = filterSshDirectories(
         key,
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
+      if (drafts.length === 0) return;
+      mergeDraftAttachments(key, drafts);
     } catch (e) {
       toastStore.warning(`Couldn't pick files: ${describeError(e, "mavi")}`);
     }
@@ -387,11 +430,11 @@
     try {
       const inspected = await maviClient.inspectAttachments(toInspect);
       const targetRoot = targetRootFor(key);
-      mergeDraftAttachments(
+      const drafts = filterSshDirectories(
         key,
         inspected.map((info) => attachmentDraftFromInfo(info, targetRoot)),
-        skipped,
       );
+      mergeDraftAttachments(key, drafts, skipped);
     } catch (e) {
       toastStore.warning(`Couldn't attach files: ${describeError(e, "mavi")}`);
     }
@@ -499,9 +542,36 @@
   let working = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let rateLimited = $derived(summary?.phase === "rate_limited");
   let rateLimit = $derived(rateLimited ? (summary?.rate_limit ?? null) : null);
+  let reconnecting = $derived(summary?.phase === "reconnecting" || !!summary?.reconnecting);
   let running = $derived(!!summary && summary.phase !== "ended");
+  let isClaudeThread = $derived((activeHarness ? activeHarness.id === "claude" : true) && (!summary || summary.backend === "claude"));
+  let reconfiguring = $derived(record ? !!maviStore.reconfiguring[record.key] : false);
+  let reconfigureBlockedReason = $derived.by(() => {
+    if (!record) return null;
+    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+      return "Wait for this turn to finish or stop it first before changing model or effort.";
+    }
+    if (summary && summary.background_tasks > 0) {
+      return "Wait for running background tasks to finish before changing model or effort.";
+    }
+    if (!record.conversationId && !summary?.conversation_id) {
+      return "Wait for the conversation to initialize before changing model or effort.";
+    }
+    return null;
+  });
+  let uploading = $derived(record ? maviStore.uploading[record.key] ?? null : null);
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
+  let fallbackBranch = $derived(
+    root && $currentRepoPath && root.replace(/[\\/]+$/, "") === $currentRepoPath.replace(/[\\/]+$/, "")
+      ? $repoStore.currentBranch || null
+      : null,
+  );
+  let gitStatus = $derived(record ? maviGitStatus.statusFor(record, fallbackBranch) : null);
+  $effect(() => {
+    const repo = threadRepoPath(record);
+    if (repo) maviGitStatus.ensureRepos([repo]);
+  });
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
   let canSummarizeEnded = $derived(
@@ -718,7 +788,46 @@
             {/if}
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
+            {#if gitStatus?.branch}
+              <span class="inline-flex items-center gap-1 font-mono text-textSecondary truncate max-w-44" title={`Branch: ${gitStatus.branch}`} data-testid="mavi-pane-branch">
+                <GitBranch size={10} class="shrink-0 text-textMuted" aria-hidden="true" />
+                <span class="truncate">{gitStatus.branch}</span>
+              </span>
+            {/if}
+            {#if gitStatus?.pr}
+              <span
+                class="gp-chip shrink-0 font-mono"
+                data-tone={gitStatus.pr.isDraft ? "neutral" : "accent"}
+                title={`PR #${gitStatus.pr.number}: ${gitStatus.pr.title}`}
+                data-testid="mavi-pane-pr"
+              >
+                <GitPullRequest size={10} aria-hidden="true" />
+                <span>#{gitStatus.pr.number}</span>
+              </span>
+            {/if}
+            {#if gitStatus?.ci}
+              <span
+                class="gp-chip shrink-0"
+                data-tone={gitStatus.ci.tone}
+                data-ci-outcome={gitStatus.ci.outcome}
+                title={`${gitStatus.ci.workflowName}: ${gitStatus.ci.label}`}
+                data-testid="mavi-pane-ci"
+              >
+                {gitStatus.ci.label}
+              </span>
+            {:else if gitStatus?.degraded}
+              <span
+                class="gp-chip shrink-0"
+                data-tone="warn"
+                data-github-degraded={gitStatus.degraded.kind}
+                title={gitStatus.degraded.detail}
+                data-testid="mavi-pane-github-degraded"
+              >
+                {gitStatus.degraded.label}
+              </span>
+            {/if}
             {#if thread?.model}<span>· {thread.model}</span>{/if}
+            {#if record.effort}<span>· {record.effort}</span>{/if}
             {#if displayCost > 0}<span>· {formatUsd(displayCost)}</span>{/if}
             {#if contextHeader}
               <span class:text-warn={isHighContext(telemetry)} data-testid="mavi-pane-context" title="Context window usage">
@@ -954,6 +1063,20 @@
           />
         </div>
       {/if}
+      {#if reconnecting}
+        <div class="mavi-lane">
+          <p class="mavi-status-banner gp-notice text-meta" data-tone="warn" data-testid="mavi-reconnecting-banner" role="status">
+            SSH connection interrupted — reconnecting… Messages you send will queue until the connection is restored.
+          </p>
+        </div>
+      {/if}
+      {#if uploading && record.target.kind === "ssh"}
+        <div class="mavi-lane">
+          <p class="mavi-status-banner gp-notice text-meta" data-tone="info" data-testid="mavi-uploading-banner" role="status">
+            Uploading {uploading.count === 1 ? "1 attachment" : `${uploading.count} attachments`} to {record.target.host}…
+          </p>
+        </div>
+      {/if}
       {#if thread}
         <MaviProgress {thread} {working} {root} />
       {/if}
@@ -973,6 +1096,8 @@
             bind:this={composerRef}
             {working}
             {rateLimited}
+            {reconnecting}
+            uploadingCount={uploading?.count ?? 0}
             queue={maviStore.queues[record.key] ?? []}
             queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
             pendingApprovals={offScreenApprovals}
@@ -990,6 +1115,12 @@
             modeSwitchDisabledReason={liveModeSwitchDisabledReason}
             ungated={!!summary && (summary.backend !== "claude" || summary.command_gated === false)}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
+            model={record.model}
+            detectedModel={thread?.model ?? null}
+            effort={record.effort ?? null}
+            {reconfiguring}
+            {reconfigureBlockedReason}
+            onReconfigure={isClaudeThread ? reconfigureThread : undefined}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
@@ -1151,5 +1282,9 @@
   .mavi-drop-overlay {
     border: 2px dashed rgb(var(--c-accent) / 0.65);
     background: rgb(var(--c-accent) / 0.08);
+  }
+  .mavi-status-banner {
+    margin: 6px 0 2px;
+    padding: 6px 10px;
   }
 </style>

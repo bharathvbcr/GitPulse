@@ -137,7 +137,7 @@ export type Scope = { kind: "global" } | { kind: "workspace" | "repository"; id:
  * it is the host watcher's alone: `WorkbenchState::request` refuses it from here with `host_only`, because a CI
  * result is the host's observation of GitHub or of a local run and a renderer must not be able to write one.
  */
-export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.decide" | "notifications.settings.get" | "notifications.settings.put" | "notifications.delivery.get" | "notifications.ack" | "notifications.native.pending" | "notifications.native.status" | "notifications.native.authorize" | "attention.list" | "attention.get" | "attention.update" | "signals.record" | EnhancementMutation | "runs.prepare_managed" | "runs.prepare_mavi" | "runs.launch_managed" | "runs.stop_managed" | "runs.prepare_terminal" | "runs.bind_thread" | "runs.bind_terminal_thread" | "runs.bind_mavi_thread" | "runs.get" | "runs.list" | "runs.live_snapshot" | "runs.cancel" | "runs.release" | "runs.conversation" | "runs.send_to_agent" | "runs.checkout_identity" | "workspaces.list" | "workspaces.get" | "workspaces.put" | "workspaces.delete" | "repositories.list" | "repositories.get" | "repositories.put" | "items.list" | "items.get" | "items.brief.get" | "items.put" | "items.delete" | "items.restore" | "items.merge" | "items.lineage" | "items.history" | "events.list" | "enhancements.complete" | "verifications.status" | "verifications.run" | "verifications.board" | "enhancements.get" | "enhancements.list" | "enhancements.configuration" | "enhancements.wake" | "enhancements.worker" | "automation.get" | "automation.put" | "automation.list" | "tasks.suggest" | "tasks.organize";
+export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.decide" | "notifications.settings.get" | "notifications.settings.put" | "notifications.delivery.get" | "notifications.ack" | "notifications.native.pending" | "notifications.native.status" | "notifications.native.authorize" | "attention.list" | "attention.get" | "attention.update" | "signals.record" | EnhancementMutation | "runs.prepare_managed" | "runs.prepare_mavi" | "runs.launch_managed" | "runs.stop_managed" | "runs.prepare_terminal" | "runs.bind_thread" | "runs.bind_terminal_thread" | "runs.bind_mavi_thread" | "runs.get" | "runs.list" | "runs.live_snapshot" | "runs.cancel" | "runs.release" | "runs.conversation" | "runs.send_to_agent" | "runs.checkout_identity" | "workspaces.list" | "workspaces.get" | "workspaces.put" | "workspaces.delete" | "repositories.list" | "repositories.get" | "repositories.put" | "items.list" | "items.get" | "items.brief.get" | "items.put" | "items.delete" | "items.restore" | "items.merge" | "items.lineage" | "items.history" | "events.list" | "enhancements.complete" | "verifications.status" | "verifications.run" | "verifications.board" | "enhancements.get" | "enhancements.list" | "enhancements.configuration" | "enhancements.wake" | "enhancements.worker" | "automation.get" | "automation.put" | "automation.list" | "tasks.suggest" | "tasks.organize" | "routines.list" | "routines.get" | "routines.put" | "routines.delete" | "routines.runs.list" | "routines.runs.get" | "routines.run_now" | "routines.status";
 
 export interface WorkbenchError {
   readonly code: string;
@@ -156,15 +156,19 @@ export const ATTENTION_TITLES = {
   // `run_` kind because every reader holds the closed set run|enhancement|decision and requires the prefix.
   run_ci_passed: "Coding agent branch passed CI", run_ci_failed: "Coding agent branch failed CI",
   run_ci_cancelled: "Coding agent branch CI was canceled",
+  run_routine_completed: "Routine run completed",
+  run_routine_failed: "Routine run failed",
+  run_routine_skipped: "Routine run skipped",
 } as const;
-/** Where a CI result was observed. */
-export const CI_SOURCES = ["github", "gitlab", "bitbucket", "ci_local"] as const;
+/** Where a CI or routine result was observed. */
+export const CI_SOURCES = ["github", "gitlab", "bitbucket", "ci_local", "routine"] as const;
 /**
- * The facts a CI notice carries (dc-store `signals.record`). `conclusion` is the source's own word, `url` is null
+ * The facts a signal notice carries (dc-store `signals.record`). `conclusion` is the source's own word, `url` is null
  * when the source gave none, and nothing here is output: the run's log never reaches the inbox.
  */
 export interface AttentionSignal {
-  source: (typeof CI_SOURCES)[number]; external_id: string; kind: "ci_passed" | "ci_failed" | "ci_cancelled";
+  source: (typeof CI_SOURCES)[number]; external_id: string;
+  kind: "ci_passed" | "ci_failed" | "ci_cancelled" | "routine_completed" | "routine_failed" | "routine_skipped";
   conclusion: string; workflow: string; branch: string; url: string | null; head_sha: string;
 }
 export interface Attention extends RecordVersion {
@@ -186,7 +190,14 @@ export interface UnreadAttention extends RecordVersion {
 }
 export type AttentionRow = Attention | UnreadAttention;
 export const UNREADABLE_TITLE = "A notice this version of Waylode cannot read";
-const SIGNAL_KIND_OF = { run_ci_passed: "ci_passed", run_ci_failed: "ci_failed", run_ci_cancelled: "ci_cancelled" } as const;
+const SIGNAL_KIND_OF = {
+  run_ci_passed: "ci_passed",
+  run_ci_failed: "ci_failed",
+  run_ci_cancelled: "ci_cancelled",
+  run_routine_completed: "routine_completed",
+  run_routine_failed: "routine_failed",
+  run_routine_skipped: "routine_skipped",
+} as const;
 function attentionSignal(value: unknown, kind: keyof typeof SIGNAL_KIND_OF): AttentionSignal {
   const raw = object(value), source = CI_SOURCES.find((s) => s === raw.source);
   const externalID = text(raw.external_id), conclusion = text(raw.conclusion), workflow = text(raw.workflow), branch = text(raw.branch);
@@ -211,7 +222,7 @@ export function attention(value: unknown): Attention {
       ![taskID, targetID].every((id) => /^[A-Za-z0-9_-]{1,128}$/.test(id)) || raw.title !== ATTENTION_TITLES[kind]) return invalid();
   // The CI kinds carry their facts and no other kind does: a signal on a run notice, or none on a CI one, is a
   // store this reader does not understand, and is refused like any other mismatch.
-  const ci = kind === "run_ci_passed" || kind === "run_ci_failed" || kind === "run_ci_cancelled" ? kind : null;
+  const ci = Object.hasOwn(SIGNAL_KIND_OF, kind) ? (kind as keyof typeof SIGNAL_KIND_OF) : null;
   if ((ci === null) !== (raw.signal === undefined)) return invalid();
   const signal = ci === null ? undefined : attentionSignal(raw.signal, ci);
   return { ...base, source_sequence: sequence, task_id: taskID, task_revision: taskRevision, target_type: target,
@@ -834,7 +845,7 @@ export async function releaseTaskRun(id: string): Promise<RunRelease> {
   if (run.id !== id || (raw.released && (run.state !== "exited" || !run.outcome_uncertain))) return invalid();
   return { released: raw.released, reason: text(raw.reason), run };
 }
-export const RESUMABLE_PROVIDERS = ["claude", "agy"] as const;
+export const RESUMABLE_PROVIDERS = ["claude", "agy", "codex"] as const;
 export type ResumableProvider = (typeof RESUMABLE_PROVIDERS)[number];
 export type RunConversation =
   | { resumable: true; provider?: ResumableProvider; sessionId: string; cwd: string; mode: PermissionMode; reason: string }
@@ -1427,4 +1438,187 @@ export function taskOrganization(value: unknown): TaskOrganization {
 }
 export async function organizeTasks(params: OrganizeParams = {}): Promise<TaskOrganization> {
   return taskOrganization(await request("tasks.organize", { ...params }));
+}
+
+export const ROUTINE_TRIGGER_KINDS = ["schedule", "github_pr", "github_ci_failure"] as const;
+export type RoutineTriggerKind = (typeof ROUTINE_TRIGGER_KINDS)[number];
+export const SCHEDULE_PRESETS = ["hourly", "daily", "weekdays", "weekly", "custom"] as const;
+export type SchedulePreset = (typeof SCHEDULE_PRESETS)[number];
+export const ROUTINE_RUN_STATUSES = ["queued", "running", "completed", "failed", "skipped"] as const;
+export type RoutineRunStatus = (typeof ROUTINE_RUN_STATUSES)[number];
+
+/** Recurring workbench routine definition persisted in `work_routines` (schema 18). */
+export interface Routine extends RecordVersion {
+  name: string;
+  repository_id: string;
+  repo_path: string;
+  prompt: string;
+  provider: ManagedProvider;
+  permission_mode: Exclude<PermissionMode, "bypass">;
+  trigger_kind: RoutineTriggerKind;
+  schedule_preset: SchedulePreset | null;
+  cron_expr: string | null;
+  github_base_branch: string | null;
+  github_author: string | null;
+  github_labels: string[];
+  catch_up: boolean;
+  enabled: boolean;
+  next_run_at: number | null;
+  last_run_at: number | null;
+  last_status: string | null;
+  last_reason: string | null;
+  created_at: number;
+}
+
+/** Input payload for creating or updating a routine via `routines.put`. */
+export interface RoutineWrite {
+  id: string;
+  request_id: string;
+  expected_revision: number;
+  name: string;
+  repository_id: string;
+  repo_path: string;
+  prompt: string;
+  provider: ManagedProvider;
+  permission_mode: Exclude<PermissionMode, "bypass">;
+  trigger_kind: RoutineTriggerKind;
+  schedule_preset?: SchedulePreset | null;
+  cron_expr?: string | null;
+  github_base_branch?: string | null;
+  github_author?: string | null;
+  github_labels?: string[];
+  catch_up: boolean;
+  enabled: boolean;
+}
+
+/** Durable routine execution history row persisted in `work_routine_runs` (schema 18). */
+export interface RoutineRun extends RecordVersion {
+  routine_id: string;
+  repository_id: string;
+  task_id: string | null;
+  run_id: string | null;
+  event_key: string | null;
+  trigger_source: "schedule" | "github_pr" | "github_ci_failure" | "manual";
+  event_id: string | null;
+  status: RoutineRunStatus;
+  reason: string;
+  scheduled_for: number | null;
+  skipped_intervals: number;
+  started_at: number;
+  finished_at: number | null;
+}
+
+/** Live host trust and RateGovernor status for a routine (`routines.status`). */
+export interface RoutineRuntimeStatus {
+  id: string;
+  trusted: boolean;
+  trust_reason: string;
+  provider_backoff_ms: number;
+  provider_in_flight: number;
+  provider_cap: number;
+}
+
+function nullableInteger(value: unknown): number | null {
+  return value === null || value === undefined ? null : integer(value);
+}
+
+/** Decodes one `Routine` record from `dc-store`. */
+export function decodeRoutine(value: unknown): Routine {
+  const raw = object(value);
+  const base = version(raw);
+  const trigger = ROUTINE_TRIGGER_KINDS.find((k) => k === raw.trigger_kind);
+  const provider = asAgentProvider(text(raw.provider));
+  const mode = PERMISSION_MODES.find((m) => m === raw.permission_mode && m !== "bypass") as Exclude<PermissionMode, "bypass"> | undefined;
+  const presetRaw = nullableText(raw.schedule_preset);
+  const preset = presetRaw === null ? null : SCHEDULE_PRESETS.find((p) => p === presetRaw) ?? invalid();
+  if (!trigger || !provider || !supportsManaged(provider) || !mode) return invalid();
+  return {
+    ...base,
+    name: text(raw.name),
+    repository_id: text(raw.repository_id),
+    repo_path: text(raw.repo_path),
+    prompt: text(raw.prompt),
+    provider,
+    permission_mode: mode,
+    trigger_kind: trigger,
+    schedule_preset: preset,
+    cron_expr: nullableText(raw.cron_expr),
+    github_base_branch: nullableText(raw.github_base_branch),
+    github_author: nullableText(raw.github_author),
+    github_labels: strings(raw.github_labels),
+    catch_up: boolean(raw.catch_up),
+    enabled: boolean(raw.enabled),
+    next_run_at: nullableInteger(raw.next_run_at),
+    last_run_at: nullableInteger(raw.last_run_at),
+    last_status: nullableText(raw.last_status),
+    last_reason: nullableText(raw.last_reason),
+    created_at: integer(raw.created_at),
+  };
+}
+
+/** Decodes one `RoutineRun` history record from `dc-store`. */
+export function decodeRoutineRun(value: unknown): RoutineRun {
+  const raw = object(value);
+  const base = version(raw);
+  const status = ROUTINE_RUN_STATUSES.find((s) => s === raw.status);
+  const source = (["schedule", "github_pr", "github_ci_failure", "manual"] as const).find((s) => s === raw.trigger_source);
+  if (!status || !source) return invalid();
+  return {
+    ...base,
+    routine_id: text(raw.routine_id),
+    repository_id: text(raw.repository_id),
+    task_id: nullableText(raw.task_id),
+    run_id: nullableText(raw.run_id),
+    event_key: nullableText(raw.event_key),
+    trigger_source: source,
+    event_id: nullableText(raw.event_id),
+    status,
+    reason: text(raw.reason),
+    scheduled_for: nullableInteger(raw.scheduled_for),
+    skipped_intervals: integer(raw.skipped_intervals),
+    started_at: integer(raw.started_at),
+    finished_at: nullableInteger(raw.finished_at),
+  };
+}
+
+export async function listRoutines(repositoryId?: string): Promise<Page<Routine>> {
+  return page(
+    await request("routines.list", { limit: 100, ...(repositoryId ? { repository_id: repositoryId } : {}) }),
+    decodeRoutine,
+  );
+}
+
+export async function putRoutine(input: RoutineWrite): Promise<Routine> {
+  return record(await request("routines.put", { ...input }), decodeRoutine);
+}
+
+export async function deleteRoutine(id: string, expectedRevision: number): Promise<void> {
+  await request("routines.delete", { id, expected_revision: expectedRevision, request_id: newID() });
+}
+
+export async function listRoutineRuns(routineId?: string, limit = 25): Promise<Page<RoutineRun>> {
+  return page(
+    await request("routines.runs.list", { limit, ...(routineId ? { routine_id: routineId } : {}) }),
+    decodeRoutineRun,
+  );
+}
+
+export async function runRoutineNow(id: string): Promise<RoutineRun> {
+  return record(await request("routines.run_now", { id }), decodeRoutineRun);
+}
+
+export async function getRoutinesStatus(): Promise<RoutineRuntimeStatus[]> {
+  const raw = object(await request("routines.status", {}));
+  if (raw.ok !== true || !Array.isArray(raw.items)) return invalid();
+  return raw.items.map((entry) => {
+    const item = object(entry);
+    return {
+      id: text(item.id),
+      trusted: boolean(item.trusted),
+      trust_reason: text(item.trust_reason),
+      provider_backoff_ms: integer(item.provider_backoff_ms),
+      provider_in_flight: integer(item.provider_in_flight),
+      provider_cap: integer(item.provider_cap),
+    };
+  });
 }

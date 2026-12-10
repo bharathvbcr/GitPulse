@@ -411,4 +411,12 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(sendFn).toContain("} catch (error) {");
     expect(sendFn).toContain("sendingTarget = null;");
   });
+
+  it("wires viewedFilesStore + commit selector in PullRequestDetail", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain("viewedFilesStore");
+    expect(prSource).toContain('data-testid="pr-commit-selector"');
+    expect(prSource).toContain('"cmd_github_pr_commit_diff"');
+    expect(prSource).toContain("viewedScopeKey");
+  });
 });

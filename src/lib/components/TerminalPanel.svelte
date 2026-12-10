@@ -2,6 +2,9 @@
   import { composeMaviThread, showMaviThread } from "../mavi/navigate";
   import { continueInMavi } from "../mavi/handoff";
   import { MAVI_MODES } from "../mavi/client";
+  import { buildElementHandoffDrafts, MAX_MAVI_ATTACHMENTS } from "../mavi/attachments";
+  import { maviStore } from "../mavi/store.svelte";
+  import { formatRichElementPrompt, type ElementHandoffPayload } from "../browser/elementPicker";
   import { onDestroy, onMount, tick, untrack, type Snippet } from "svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
@@ -198,13 +201,25 @@
   import {
     agentEvents,
     consumePendingChildSpawns,
+    validSupervisionEvent,
     type TerminalAgentTouchedFilePayload,
     type TerminalChildClosedPayload,
     type TerminalChildSpawnedPayload,
     type TerminalOpenFileRequestPayload,
+    type TerminalSupervisionEventPayload,
   } from "../terminal/agentEvents";
   import type { AgentOscStatus } from "../terminal/commandBlocks";
-  import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
+  import {
+    gatePostureBadge,
+    isolationReducedBadge,
+    ledgerEventToCommandEntry,
+    mergeCommandEntries,
+    oscAttentionLabel,
+    oscStatusBadge,
+    supervisionEventToCommandEntry,
+    type DockAgentCommandEntry,
+  } from "../terminal/dockAgents";
+  import type { LedgerEvent } from "../ledger/types";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
   import type { CollisionRisk } from "../insights/types";
@@ -283,6 +298,7 @@
     initialState,
     launcherLabel,
     isHandoffCapableLauncher,
+    isSupervisedAgentSession,
     openAttachedChildTab,
     openCheckoutTab,
     openTab,
@@ -497,6 +513,7 @@
       onChildClosed: handleChildClosed,
       onOpenFile: handleAgentOpenFile,
       onTouchedFile: handleAgentTouchedFile,
+      onSupervisionEvent: handleSupervisionEvent,
     });
     const unsubSessionLedger = subscribeSessionLedger();
     if (repoPath) {
@@ -529,6 +546,15 @@
                 name: listing.name ?? undefined,
                 split: false,
               });
+            }
+          })
+          .catch(() => {});
+        void invoke<unknown[]>("cmd_terminal_supervision_replay", { afterSeq: 0 })
+          .then((raw) => {
+            if (!Array.isArray(raw) || repoPath !== panelRepo) return;
+            for (const entry of raw) {
+              const parsed = validSupervisionEvent(entry);
+              if (parsed) handleSupervisionEvent(parsed);
             }
           })
           .catch(() => {});
@@ -1887,42 +1913,202 @@
     return `Checkout: ${label.repository}${label.checkout ? ` · ${label.checkout}` : ""}${currentBranch ? ` (${currentBranch})` : ""}\n${repoPath}`;
   });
 
+  interface SupervisedChildState {
+    childSessionId: string;
+    parentSessionId: string;
+    repoPath: string;
+    launcher: TabKind;
+    title: string | null;
+    childAlias: string | null;
+    cwd: string | null;
+    currentCommand: string | null;
+    recentCommands: DockAgentCommandEntry[];
+    ended: boolean;
+    exitCode: number | null;
+    lastActivityAt: number;
+    dismissed: boolean;
+  }
+
+  let supervisionBySessionId = $state<Record<string, SupervisedChildState>>({});
+  const supervisionLedgerLoaded = new Set<string>();
+
+  function normalizeSupervisedLauncher(raw: string | null | undefined): TabKind {
+    switch (raw) {
+      case "claude":
+      case "manvi":
+      case "codex":
+      case "grok":
+      case "agy":
+      case "shell":
+        return raw;
+      default:
+        return "shell";
+    }
+  }
+
+  function handleSupervisionEvent(event: TerminalSupervisionEventPayload) {
+    if (!repoPath || !sameRepo(event.repo_path, repoPath, pathOpts)) return;
+    const prev = supervisionBySessionId[event.child_session_id];
+    const cmdEntry = supervisionEventToCommandEntry(event);
+    const nextCommands = cmdEntry
+      ? mergeCommandEntries(prev?.recentCommands ?? [], [cmdEntry])
+      : (prev?.recentCommands ?? []);
+    const isEnd = event.kind === "exit" || event.kind === "close";
+    let currentCommand = prev?.currentCommand ?? null;
+    if (event.kind === "command") {
+      currentCommand = event.outcome === "ok" && event.gate_verdict?.decision !== "denied"
+        ? (event.command ?? null)
+        : null;
+    } else if (event.kind === "command_result" || isEnd) {
+      currentCommand = null;
+    }
+    const nextState: SupervisedChildState = {
+      childSessionId: event.child_session_id,
+      parentSessionId: event.parent_session_id || prev?.parentSessionId || "",
+      repoPath: event.repo_path || prev?.repoPath || repoPath,
+      launcher: normalizeSupervisedLauncher(event.launcher ?? prev?.launcher),
+      title: event.title ?? prev?.title ?? null,
+      childAlias: event.child_alias ?? prev?.childAlias ?? null,
+      cwd: event.cwd ?? prev?.cwd ?? null,
+      currentCommand,
+      recentCommands: nextCommands,
+      ended: isEnd ? true : event.kind === "spawn" ? false : (prev?.ended ?? false),
+      exitCode: typeof event.exit_code === "number" ? event.exit_code : (prev?.exitCode ?? null),
+      lastActivityAt: Math.max(event.ts_ms || Date.now(), prev?.lastActivityAt ?? 0),
+      dismissed: event.kind === "spawn" ? false : (prev?.dismissed ?? false),
+    };
+    supervisionBySessionId = {
+      ...supervisionBySessionId,
+      [event.child_session_id]: nextState,
+    };
+  }
+
+  async function loadSupervisedChildCommands(backendSessionId: string, targetRepo: string | null) {
+    if (!isTauri() || !backendSessionId) return;
+    const effectiveRepo = targetRepo?.trim() || repoPath;
+    if (!effectiveRepo) return;
+    if (supervisionLedgerLoaded.has(backendSessionId)) return;
+    supervisionLedgerLoaded.add(backendSessionId);
+    try {
+      const rows = await invoke<LedgerEvent[]>("cmd_ledger_tail", {
+        repoPath: effectiveRepo,
+        cursor: 0,
+        limit: 50,
+        newest: true,
+        sessionIds: [backendSessionId],
+        action: "session.command",
+      });
+      if (!Array.isArray(rows) || rows.length === 0) return;
+      const entries = rows
+        .map((row) => ledgerEventToCommandEntry(row))
+        .filter((entry): entry is DockAgentCommandEntry => entry !== null);
+      if (entries.length === 0) return;
+      const prev = supervisionBySessionId[backendSessionId];
+      supervisionBySessionId = {
+        ...supervisionBySessionId,
+        [backendSessionId]: {
+          childSessionId: backendSessionId,
+          parentSessionId: prev?.parentSessionId ?? "",
+          repoPath: prev?.repoPath ?? effectiveRepo,
+          launcher: prev?.launcher ?? "shell",
+          title: prev?.title ?? null,
+          childAlias: prev?.childAlias ?? null,
+          cwd: prev?.cwd ?? null,
+          currentCommand: prev?.currentCommand ?? null,
+          recentCommands: mergeCommandEntries(prev?.recentCommands ?? [], entries),
+          ended: prev?.ended ?? false,
+          exitCode: prev?.exitCode ?? null,
+          lastActivityAt: prev?.lastActivityAt ?? entries[0]?.tsMs ?? Date.now(),
+          dismissed: prev?.dismissed ?? false,
+        },
+      };
+    } catch {
+      supervisionLedgerLoaded.delete(backendSessionId);
+    }
+  }
+
+  async function interruptSupervisedChild(row: DockAgentRow) {
+    if (!isTauri()) return;
+    const backendId = row.sessionId ?? backendSessionIdByTabId[row.id];
+    if (!backendId) return;
+    try {
+      await invoke("cmd_terminal_write", { sessionId: backendId, data: "\x03" });
+    } catch (error) {
+      toastStore.error(`Could not interrupt ${row.title}: ${String(error)}`);
+    }
+  }
+
+  async function closeSupervisedChild(row: DockAgentRow) {
+    const matchingTab = tabState.tabs.find(
+      (tab) =>
+        tab.id === row.id ||
+        (row.sessionId &&
+          (backendSessionIdByTabId[tab.id] === row.sessionId ||
+            tab.attachSessionId === row.sessionId)),
+    );
+    if (matchingTab) {
+      await requestClose(matchingTab.id, "tab_close");
+      return;
+    }
+    const backendId = row.sessionId ?? (row.id.startsWith("supervision:") ? row.id.slice("supervision:".length) : null);
+    if (!backendId) return;
+    const prev = supervisionBySessionId[backendId];
+    if (prev) {
+      supervisionBySessionId = {
+        ...supervisionBySessionId,
+        [backendId]: { ...prev, dismissed: true },
+      };
+    }
+    if (isTauri() && !row.ended) {
+      try {
+        await invoke("cmd_terminal_kill", { sessionId: backendId, origin: "tab_close" });
+      } catch {
+        /* already exited */
+      }
+    }
+  }
+
   // The Agents lens. Agents are a view over the same tabs the strip shows —
-  // never a second list of sessions — so a row here selects a strip tab.
-  const agentRowsHere = $derived.by<DockAgentRow[]>(() =>
-    tabState.tabs
-      .filter((tab) => isHandoffCapableLauncher(tab.launcher))
+  // never a second list of sessions — plus recently completed orchestrated
+  // child shells hydrated from the supervision replay buffer.
+  const agentRowsHere = $derived.by<DockAgentRow[]>(() => {
+    const representedBackendIds = new Set<string>();
+    const tabRows: DockAgentRow[] = tabState.tabs
+      .filter((tab) => isSupervisedAgentSession(tab.launcher, tab.parentSessionId))
       .map((tab) => {
         const agentStatus = effectiveAgentStatuses[tab.id];
         const display = tabDisplayTitle(tab, agentStatus, tabBrowserStates[tab.id]);
-        const backendId = backendSessionIdByTabId[tab.id];
+        const backendId = backendSessionIdByTabId[tab.id] ?? tab.attachSessionId ?? null;
+        if (backendId) representedBackendIds.add(backendId);
+        const sup = backendId ? supervisionBySessionId[backendId] : undefined;
         const act = backendId ? $sessionActivity.get(backendId) : undefined;
         const actStatus = activityToAgentStatus(act);
         const tabStatus = tabStatuses[tab.id];
+        const ended = tabStatus === "exited" || Boolean(sup?.ended);
         const attention =
-          tabStatus === "error"
+          tabStatus === "error" || (ended && typeof sup?.exitCode === "number" && sup.exitCode !== 0)
             ? "Failed"
             : (backendId ? activityAttentionLabel(act) : null) ?? oscAttentionLabel(agentStatus);
         const done =
           !attention &&
-          tabStatus !== "exited" &&
-          (agentStatus?.state === "done" || actStatus?.state === "done");
+          ((!ended && (agentStatus?.state === "done" || actStatus?.state === "done")) ||
+            (ended && sup?.exitCode === 0));
         const fullyIdle = Boolean(act?.fullyIdle && !act?.dirtyPrompt) || agentStatus?.state === "idle";
         const running =
-          (tabStatus === "running" || tabStatus === "starting") &&
+          !ended &&
+          (tabStatus === "running" || tabStatus === "starting" || Boolean(sup?.currentCommand)) &&
           !attention &&
           !done &&
-          !fullyIdle;
+          (!fullyIdle || Boolean(sup?.currentCommand));
         const oscBadge = oscStatusBadge(agentStatus);
-        const status =
-          tabStatus === "exited"
-            ? { label: "Ended", cls: "text-textMuted" }
-            : oscBadge ??
-              (done
-                ? { label: "Done", cls: "text-ok" }
-                : running
-                  ? { label: "Running", cls: "text-accent" }
-                  : null);
+        const status = ended
+          ? { label: "Ended", cls: "text-textMuted" }
+          : oscBadge ??
+            (done
+              ? { label: "Done", cls: "text-ok" }
+              : running
+                ? { label: "Running", cls: "text-accent" }
+                : null);
         return {
           id: tab.id,
           launcher: tab.launcher,
@@ -1939,18 +2125,63 @@
           done,
           attentionDetail: act?.attention?.detail ?? (attention ? (agentStatus?.detail ?? null) : null),
           sessionId: backendId ?? null,
-          lastActivityAt: backendId ? sessionActivity.getLastOutputAt(backendId) : null,
-          parentSessionId: tab.parentSessionId ?? null,
-          childAlias: tab.childAlias ?? null,
+          lastActivityAt:
+            Math.max((backendId ? sessionActivity.getLastOutputAt(backendId) : null) ?? 0, sup?.lastActivityAt ?? 0) ||
+            null,
+          parentSessionId: tab.parentSessionId ?? sup?.parentSessionId ?? null,
+          childAlias: tab.childAlias ?? sup?.childAlias ?? null,
+          currentCommand: sup?.currentCommand ?? null,
+          exitCode: sup?.exitCode ?? null,
+          recentCommands: sup?.recentCommands ?? [],
+          ended,
           isolation: tabIsolation[tab.id] ?? null,
         };
-      }),
-  );
+      });
+
+    // Hydrate recently completed (or headless-spawned) orchestrated child shells
+    // from the supervision replay buffer when they no longer have an open tab.
+    const replayedRows: DockAgentRow[] = [];
+    for (const sup of Object.values(supervisionBySessionId)) {
+      if (sup.dismissed || !sup.parentSessionId) continue;
+      if (!repoPath || !sameRepo(sup.repoPath, repoPath, pathOpts)) continue;
+      if (representedBackendIds.has(sup.childSessionId)) continue;
+      const failed = typeof sup.exitCode === "number" && sup.exitCode !== 0;
+      const done = sup.ended && !failed;
+      const running = !sup.ended && Boolean(sup.currentCommand);
+      replayedRows.push({
+        id: `supervision:${sup.childSessionId}`,
+        launcher: sup.launcher,
+        title: sup.title ?? sup.childAlias ?? launcherLabel(sup.launcher),
+        detail: sup.cwd ?? null,
+        status: sup.ended
+          ? { label: failed ? "Failed" : "Ended", cls: failed ? "text-danger" : "text-textMuted" }
+          : running
+            ? { label: "Running", cls: "text-accent" }
+            : { label: "Idle", cls: "text-textMuted" },
+        attention: failed ? "Failed" : null,
+        disabled: sup.ended,
+        repoPath: sup.repoPath || repoPath || null,
+        repoName: checkoutInfo?.label.repository ?? (repoPath ? displayName(repoPath) : null),
+        checkout: checkoutInfo?.label.checkout ?? checkoutInfo?.currentBranch ?? null,
+        running,
+        done,
+        lastActivityAt: sup.lastActivityAt || null,
+        sessionId: sup.childSessionId,
+        parentSessionId: sup.parentSessionId,
+        childAlias: sup.childAlias,
+        currentCommand: sup.currentCommand,
+        exitCode: sup.exitCode,
+        recentCommands: sup.recentCommands,
+        ended: sup.ended,
+      });
+    }
+    return [...tabRows, ...replayedRows];
+  });
   const agentSessionsElsewhere = $derived(
     $terminalSessions.filter(
       (session) =>
         session.launcher !== undefined &&
-        isHandoffCapableLauncher(session.launcher) &&
+        isSupervisedAgentSession(session.launcher, session.parentSessionId) &&
         !sessionRow(session, repoPath, checkouts, pathOpts).here,
     ),
   );
@@ -4804,6 +5035,144 @@
       stickyId: (repoPath ? $recipientChoice[repoPath] : null) ?? null,
     });
     return picked ? tabState.tabs.find((tab) => tab.id === picked.id) : undefined;
+  }
+
+  /** Live Claude Mavi threads eligible to receive structured element_context + PNG attachments. */
+  function maviRecipientCandidates(): RecipientCandidate[] {
+    const out: RecipientCandidate[] = [];
+    for (const record of maviStore.records) {
+      const summary = maviStore.summaryOf(record);
+      if (!summary || summary.phase === "ended" || summary.backend !== "claude") continue;
+      out.push({
+        id: record.key,
+        kind: "mavi",
+        launcher: "mavi",
+        checkout: record.target.kind === "local" ? record.target.root : "",
+        live: true,
+        visible: maviStore.viewing && maviStore.panes.some((pane) => pane.key === record.key),
+        name: record.title,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Opens the new-thread form with the picked elements staged as attachments
+   * (screenshot plus element_context), for the picker's "New Mavi thread"
+   * target. Like a staged thread draft, nothing is submitted until the person
+   * sends it.
+   */
+  function composeElementHandoffThread(payload: ElementHandoffPayload): string | undefined {
+    const { drafts, warning } = buildElementHandoffDrafts(payload, { isSsh: false, root: repoPath ?? null });
+    if (drafts.length === 0) {
+      sessionError = warning ?? "There is nothing to attach to a new Mavi thread.";
+      return sessionError;
+    }
+    const kept = drafts.slice(0, MAX_MAVI_ATTACHMENTS);
+    const dropped = drafts.length - kept.length;
+    const manifestPath = payload.editManifestPath?.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, "").trim();
+    const message = manifestPath
+      ? [payload.note.trim(), `Staged edit manifest: ${manifestPath}`].filter(Boolean).join("\n")
+      : payload.note.trim();
+    composeMaviThread(message, { attachments: kept, ...(repoPath ? { repoPath } : {}) });
+    const warnings: string[] = [];
+    if (warning) warnings.push(warning);
+    if (dropped > 0) warnings.push(`Attached up to ${MAX_MAVI_ATTACHMENTS} items (${dropped} skipped).`);
+    if (warnings.length > 0) sessionError = warnings.join(" ");
+    return warnings.length > 0 ? warnings.join(" ") : undefined;
+  }
+
+  /**
+   * Routes a typed browser element handoff (or viewport snapshot) to the best
+   * live Mavi thread or terminal agent tab. Never auto-submits a Mavi turn,
+   * never writes a newline to a terminal PTY, and never falls back silently to
+   * a raw shell tab.
+   */
+  function sendElementHandoff(payload: ElementHandoffPayload): string | undefined {
+    const target = payload.target;
+    if (target?.kind === "mavi_new") return composeElementHandoffThread(payload);
+
+    let chosen: RecipientCandidate | null;
+    if (target?.kind === "mavi_thread") {
+      // The person picked this thread in the picker's target selector.
+      chosen = maviRecipientCandidates().find((c) => c.id === target.key) ?? null;
+      if (!chosen) {
+        sessionError = "That Mavi thread is no longer available. Choose another target.";
+        return sessionError;
+      }
+    } else {
+      const candidates =
+        target?.kind === "terminal"
+          ? recipientCandidates()
+          : [...maviRecipientCandidates(), ...recipientCandidates()];
+      chosen = pickRecipient(candidates, {
+        checkout: repoPath ?? null,
+        stickyId: (repoPath ? $recipientChoice[repoPath] : null) ?? null,
+        allowShell: false,
+      });
+      if (!chosen) {
+        sessionError =
+          target?.kind === "terminal"
+            ? "No live terminal agent tab is open. Start Claude, Codex, Grok, or Antigravity, or choose a Mavi thread."
+            : "Open a Mavi thread or terminal agent tab first to send inspected elements.";
+        return sessionError;
+      }
+    }
+
+    if (chosen.kind === "mavi" || chosen.launcher === "mavi") {
+      const record = maviStore.record(chosen.id);
+      if (!record) {
+        sessionError = "That Mavi thread is no longer available.";
+        return sessionError;
+      }
+      const isSsh = record.target.kind === "ssh";
+      const targetRoot = record.target.kind === "local" ? record.target.root : null;
+      const { drafts, warning } = buildElementHandoffDrafts(payload, { isSsh, root: targetRoot });
+      if (drafts.length === 0) {
+        sessionError = warning ?? "There is nothing to attach to that Mavi thread.";
+        return sessionError;
+      }
+      // Mavi element context carries picks only; point the thread at the
+      // staged-edit manifest so live-preview edits are not silently dropped.
+      const manifestPath = payload.editManifestPath?.replace(/[\r\n\x00-\x1f\x7f-\x9f]+/g, "").trim();
+      const maviNote = manifestPath
+        ? [payload.note.trim(), `Staged edit manifest: ${manifestPath}`].filter(Boolean).join("\n")
+        : payload.note;
+      const { dropped } = maviStore.stageElementContext(record.key, drafts, maviNote);
+      const warnings: string[] = [];
+      if (warning) warnings.push(warning);
+      if (dropped > 0) warnings.push(`Attached up to ${MAX_MAVI_ATTACHMENTS} items (${dropped} skipped).`);
+      if (warnings.length > 0) sessionError = warnings.join(" ");
+      showMaviThread(record.key);
+      return warnings.length > 0 ? warnings.join(" ") : undefined;
+    }
+
+    const tab = tabState.tabs.find((t) => t.id === chosen.id);
+    if (!tab) {
+      sessionError = "That agent tab is no longer available.";
+      return sessionError;
+    }
+    const prompt =
+      payload.picks.length > 0
+        ? formatRichElementPrompt(payload.imagePath, payload.picks, {
+            note: payload.note,
+            includeStyles: payload.includeStyles,
+            includeAncestors: payload.includeAncestors,
+            editManifestPath: payload.editManifestPath ?? null,
+            stagedEdits: payload.stagedEdits ?? [],
+          })
+        : payload.imagePath
+          ? `@${/\s/.test(payload.imagePath) ? `"${payload.imagePath}"` : payload.imagePath} `
+          : "";
+    if (!prompt) {
+      sessionError = "There is nothing to send to the agent.";
+      return sessionError;
+    }
+    selectTab(tab.id);
+    const outcome = sessions[tab.id]?.insertChecked(prompt, { focus: true });
+    const refusal = outcome === undefined ? "That session is not ready for input yet." : outcome;
+    if (refusal !== null) sessionError = refusal;
+    return refusal ?? undefined;
   }
 
   /**
@@ -9125,7 +9494,7 @@
                 if (prev?.loading === pageState.loading && prev?.error === pageState.error) return;
                 tabBrowserStates = { ...tabBrowserStates, [tab.id]: pageState };
               }}
-              onSendToAgent={sendReferenceToAgent}
+              onSendToAgent={sendElementHandoff}
             />
             {:else if tab.launcher === "file"}
             <TerminalFilePane
@@ -9398,6 +9767,9 @@
         onGoTo={goToAgentSession}
         onLaunch={launchAgent}
         onToggleFollow={() => { if (followAgent) stopFollowing(); else startFollowing(); }}
+        onInterruptChild={interruptSupervisedChild}
+        onCloseChild={closeSupervisedChild}
+        onLoadChildCommands={loadSupervisedChildCommands}
       />
     </div>
   {/if}

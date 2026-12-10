@@ -49,6 +49,8 @@ export interface IsolationStoreState {
   devcontainerAudit: DevcontainerAudit | null;
   egressLog: EgressAuditEntry[];
   lastReconcileSummary: string | null;
+  /** True once `loadIsolationState` has fetched the effective policy at least once. */
+  loaded: boolean;
   loading: boolean;
   saving: boolean;
   probing: boolean;
@@ -67,6 +69,7 @@ const INITIAL_STATE: IsolationStoreState = {
   devcontainerAudit: null,
   egressLog: [],
   lastReconcileSummary: null,
+  loaded: false,
   loading: false,
   saving: false,
   probing: false,
@@ -105,6 +108,7 @@ export async function loadIsolationState(repoPath?: string | null): Promise<void
       orgId: enforced.org_id ?? null,
       violations: enforced.violations ?? [],
       backends,
+      loaded: true,
       loading: false,
     }));
     if (repoPath && repoPath.trim().length > 0) {

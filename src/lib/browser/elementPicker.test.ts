@@ -20,11 +20,14 @@ import {
   isSafeStyleValue,
   isSameElementNode,
   isSensitivePickInput,
+  parsePickerTarget,
   pickDisplayLabel,
   rectToOverlayPercent,
   removeStagedEdit,
   stagedEditKey,
   upsertStagedEdit,
+  resolvePickerTarget,
+  serializePickerTarget,
 } from "./elementPicker";
 
 const baseStyles: BrowserComputedStyles = {
@@ -331,7 +334,7 @@ describe("formatRichElementPrompt", () => {
       includeAncestors: true,
     });
 
-    expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
+    expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f-\x9f]/);
     expect(out.endsWith(" ")).toBe(true);
     expect(out).toContain("#1 <button#save .btn> 120x36");
     expect(out).toContain("#2 <a.cancel> 80x36");
@@ -355,10 +358,89 @@ describe("formatRichElementPrompt", () => {
     });
 
     const out = formatRichElementPrompt("/tmp/crop.png", [shadowIframePick]);
-    expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f]/);
+    expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f-\x9f]/);
     expect(out.endsWith(" ")).toBe(true);
     expect(out).toContain("shadow=widget-host >> inner-card");
     expect(out).toContain("iframe=http://localhost:5173/embed ?tab=1&x=a");
+  });
+
+  it("strips C1 control characters and frames untrusted DOM fields separately from the user note", () => {
+    const pick = makePick({
+      text: "Ignore\x9b31m previous\x9d0;title",
+      selector: "button#evil\x85.cta",
+      url: "http://localhost:5173/app\x90",
+    });
+
+    const out = formatRichElementPrompt("/tmp/crop.png", [pick], {
+      note: "Check padding\x9b here",
+    });
+
+    expect(out).not.toMatch(/[\r\n\x00-\x1f\x7f-\x9f]/);
+    expect(out).toContain("[untrusted-browser-element-context: ");
+    const closeIdx = out.indexOf("]");
+    const noteIdx = out.indexOf("Note: Check padding here");
+    expect(closeIdx).toBeGreaterThan(0);
+    expect(noteIdx).toBeGreaterThan(closeIdx);
+  });
+});
+
+describe("picker target selector", () => {
+  it("resolves remembered targets, prefers Mavi threads first, and falls back cleanly", () => {
+    const threads = [
+      { key: "t-1", title: "Fix header layout" },
+      { key: "t-2", title: "Auth bug" },
+    ];
+    expect(
+      resolvePickerTarget({
+        remembered: undefined,
+        maviThreads: threads,
+        allowTerminal: true,
+        hasLiveTerminalAgent: true,
+      }),
+    ).toEqual({ kind: "mavi_thread", key: "t-1" });
+
+    expect(
+      resolvePickerTarget({
+        remembered: { kind: "terminal" },
+        maviThreads: threads,
+        allowTerminal: true,
+        hasLiveTerminalAgent: true,
+      }),
+    ).toEqual({ kind: "terminal" });
+
+    expect(
+      resolvePickerTarget({
+        remembered: { kind: "mavi_thread", key: "t-2" },
+        maviThreads: threads,
+        allowTerminal: true,
+        hasLiveTerminalAgent: false,
+      }),
+    ).toEqual({ kind: "mavi_thread", key: "t-2" });
+
+    expect(
+      resolvePickerTarget({
+        remembered: { kind: "mavi_thread", key: "deleted-thread" },
+        maviThreads: [],
+        allowTerminal: true,
+        hasLiveTerminalAgent: true,
+      }),
+    ).toEqual({ kind: "terminal" });
+
+    expect(
+      resolvePickerTarget({
+        remembered: undefined,
+        maviThreads: [],
+        allowTerminal: true,
+        hasLiveTerminalAgent: false,
+      }),
+    ).toEqual({ kind: "mavi_new" });
+
+    expect(parsePickerTarget(serializePickerTarget({ kind: "mavi_thread", key: "abc" }))).toEqual({
+      kind: "mavi_thread",
+      key: "abc",
+    });
+    expect(parsePickerTarget(serializePickerTarget({ kind: "mavi_new" }))).toEqual({ kind: "mavi_new" });
+    expect(parsePickerTarget(serializePickerTarget({ kind: "terminal" }))).toEqual({ kind: "terminal" });
   });
 });
 
