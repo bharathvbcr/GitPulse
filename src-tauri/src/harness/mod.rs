@@ -1430,7 +1430,7 @@ fn segment_glob_matches_ascii_ci(pat: &[u8], lit: &[u8]) -> bool {
                     li += 1;
                 }
                 b => {
-                    if li >= lit.len() || b.to_ascii_lowercase() != lit[li].to_ascii_lowercase() {
+                    if li >= lit.len() || !b.eq_ignore_ascii_case(&lit[li]) {
                         return false;
                     }
                     pi += 1;
