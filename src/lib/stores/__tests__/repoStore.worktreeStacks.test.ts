@@ -210,7 +210,7 @@ describe("a family learned after the first open", () => {
     expect(get(store).openTabs.find((t) => t.path === wt("a"))?.group).toBe("devtools");
   });
 
-  it("restores the whole strip, families included, before the first git read — and reads the active tab first", async () => {
+  it("presents and reads the active tab first, then reconciles the full strip with families and hydrates background tabs", async () => {
     const storage = memoryStorage();
     const deps = (invoke: InvokeFn) => ({
       invoke,
@@ -248,12 +248,15 @@ describe("a family learned after the first open", () => {
     );
     await store.restoreWorkspace();
     expect(atFirstRead).not.toBeNull();
-    expect(atFirstRead!.paths).toEqual([wt("a"), OTHER, MAIN]);
-    expect(atFirstRead!.families[0]).toBeTruthy();
-    expect(atFirstRead!.families[0]).toBe(atFirstRead!.families[2]);
     expect(reads[0]).toBe(MAIN);
+    expect(atFirstRead!.paths).toEqual([MAIN]);
+    const restoredTabs = get(store).openTabs;
+    expect(restoredTabs.map((t) => t.path)).toEqual([wt("a"), OTHER, MAIN]);
+    expect(restoredTabs[0].family).toBeTruthy();
+    expect(restoredTabs[0].family).toBe(restoredTabs[2].family);
+    expect(restoredTabs.find((t) => t.isActive)?.path).toBe(MAIN);
+    await store.whenBackgroundHydrated();
     expect(new Set(reads)).toEqual(new Set([MAIN, wt("a"), OTHER]));
-    expect(get(store).openTabs.find((t) => t.isActive)?.path).toBe(MAIN);
   });
 
   it("asks once per hydrate and never loops when the backend reports no family at all", async () => {

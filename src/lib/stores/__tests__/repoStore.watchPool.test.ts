@@ -204,8 +204,15 @@ describe("restoring more repositories than the watch pool", () => {
     const native = backend();
     const store = makeStore(native.invoke, storage);
     await store.restoreWorkspace();
+    // Immediate readiness: full tab strip registered, active tab already live,
+    // and parked tabs already settled before background hydration finishes.
     expect(get(store).openTabs).toHaveLength(total);
     expect(get(store).currentPath).toBe(repo(60));
+    expect(watchOf(store, repo(60))).toBe("watching");
+    expect(native.log[0]).toBe(`watch ${repo(60)}`);
+    expect(native.reads[0]).toBe(repo(60));
+
+    await store.whenBackgroundHydrated();
     expect(native.watched.size).toBe(WATCH_POOL_SIZE);
     expect(native.log.filter((line) => line.startsWith("watch "))).toHaveLength(WATCH_POOL_SIZE);
     // The active repository is the first one watched and the first one read.
@@ -222,6 +229,230 @@ describe("restoring more repositories than the watch pool", () => {
       expect(tab.countsKnown).toBe(false);
     }
   });
+
+  it("presents the active tab immediately and resolves restoreWorkspace independent of background hydration latency for 100 and 500 tabs", async () => {
+    async function measureRestoreWithBlockedBackground(count: number) {
+      const storage = memoryStorage();
+      const activePath = repo(Math.floor(count / 2));
+      savePersistedWorkspace(storage, {
+        version: WORKSPACE_VERSION,
+        tabs: Array.from({ length: count }, (_, i) => ({
+          path: repo(i),
+          pinned: false,
+          viewTab: "work" as const,
+          terminalOpen: false,
+          searchQuery: "",
+          selectedBranch: null,
+        })),
+        activePath,
+        recents: [],
+        lastClosed: [],
+      });
+      const native = backend();
+      const bgGates: Array<() => void> = [];
+      let activeActivatedAt: number | null = null;
+      const invoke: InvokeFn = async (cmd, args) => {
+        const path = String(args?.repoPath ?? "");
+        if (path !== activePath && (cmd === "cmd_watch_repo" || cmd === "cmd_get_status")) {
+          await new Promise<void>((resolve) => bgGates.push(resolve));
+        }
+        return native.invoke(cmd, args);
+      };
+      const store = makeStore(invoke, storage);
+      const start = performance.now();
+      const stop = store.subscribe((state) => {
+        if (activeActivatedAt === null && state.currentPath === activePath && !state.isLoading) {
+          activeActivatedAt = performance.now() - start;
+        }
+      });
+      await store.restoreWorkspace();
+      const restoreResolvedMs = performance.now() - start;
+      stop();
+
+      // Active tab is already live and restoreWorkspace resolved while
+      // background hydrations are still completely blocked.
+      expect(get(store).currentPath).toBe(activePath);
+      expect(get(store).openTabs).toHaveLength(count);
+      expect(watchOf(store, activePath)).toBe("watching");
+      expect(native.log[0]).toBe(`watch ${activePath}`);
+      expect(native.reads[0]).toBe(activePath);
+      expect(bgGates.length).toBeGreaterThan(0);
+
+      // Drain background gates and verify final pool state via completion handle.
+      let settled = false;
+      const bgDone = store.whenBackgroundHydrated().then(() => {
+        settled = true;
+      });
+      for (let round = 0; round < 500 && !settled; round += 1) {
+        while (bgGates.length > 0) bgGates.shift()!();
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      await bgDone;
+      expect(native.watched.size).toBe(WATCH_POOL_SIZE);
+      expect(new Set(native.reads).size).toBe(WATCH_POOL_SIZE);
+      return { activeActivatedAt: activeActivatedAt ?? restoreResolvedMs, restoreResolvedMs };
+    }
+
+    const r100 = await measureRestoreWithBlockedBackground(100);
+    const r500 = await measureRestoreWithBlockedBackground(500);
+    // Neither 100 nor 500 tabs ever waited on the blocked background hydrations.
+    expect(r100.activeActivatedAt).toBeLessThan(1000);
+    expect(r500.activeActivatedAt).toBeLessThan(1000);
+    expect(r500.restoreResolvedMs).toBeLessThan(5000);
+  });
+
+  it("cancels stale background hydration cleanly with zero leaked native watches when tabs are closed mid-hydration", async () => {
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      tabs: Array.from({ length: 40 }, (_, i) => ({
+        path: repo(i),
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      activePath: repo(0),
+      recents: [],
+      lastClosed: [],
+    });
+    const native = backend();
+    const bgGates: Array<() => void> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      const path = String(args?.repoPath ?? "");
+      if (path !== repo(0) && cmd === "cmd_watch_repo") {
+        await new Promise<void>((resolve) => bgGates.push(resolve));
+      }
+      return native.invoke(cmd, args);
+    };
+    const store = makeStore(invoke, storage);
+    await store.restoreWorkspace();
+
+    // Close several background tabs (both in-flight and queued) while detached hydration is blocked.
+    const toClose = [repo(1), repo(2), repo(5), repo(10)];
+    const closePromises = toClose.map((path) => {
+      const id = get(store).openTabs.find((tab) => tab.path === path)!.id;
+      return store.closeTab(id);
+    });
+
+    // Release all gated watches so close + background hydration finish.
+    let settled = false;
+    const allDone = Promise.all([...closePromises, store.whenBackgroundHydrated()]).then(() => {
+      settled = true;
+    });
+    for (let round = 0; round < 500 && !settled; round += 1) {
+      while (bgGates.length > 0) bgGates.shift()!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    await allDone;
+
+    for (const closedPath of toClose) {
+      expect(get(store).openTabs.some((tab) => tab.path === closedPath)).toBe(false);
+      expect(native.watched.has(closedPath)).toBe(false);
+    }
+    expect(native.watched.size).toBeLessThanOrEqual(WATCH_POOL_SIZE);
+  });
+
+  it("supersedes stale background hydration cleanly with zero leaked native watches when re-restoring", async () => {
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      tabs: Array.from({ length: 30 }, (_, i) => ({
+        path: `/first/r${i}`,
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      activePath: "/first/r0",
+      recents: [],
+      lastClosed: [],
+    });
+    const native = backend();
+    const firstGates: Array<() => void> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      const path = String(args?.repoPath ?? "");
+      if (path.startsWith("/first/") && path !== "/first/r0" && cmd === "cmd_watch_repo") {
+        await new Promise<void>((resolve) => firstGates.push(resolve));
+      }
+      return native.invoke(cmd, args);
+    };
+    const store = makeStore(invoke, storage);
+    await store.restoreWorkspace();
+    const firstBg = store.whenBackgroundHydrated();
+
+    // Replace persisted workspace with a completely different set of tabs and re-restore
+    // while the first restore's detached background hydration is still in flight.
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      tabs: Array.from({ length: 30 }, (_, i) => ({
+        path: `/second/s${i}`,
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      activePath: "/second/s0",
+      recents: [],
+      lastClosed: [],
+    });
+    await store.restoreWorkspace();
+    const secondBg = store.whenBackgroundHydrated();
+
+    // Drain any in-flight first-restore gates.
+    let settled = false;
+    const allDone = Promise.all([firstBg, secondBg]).then(() => {
+      settled = true;
+    });
+    for (let round = 0; round < 500 && !settled; round += 1) {
+      while (firstGates.length > 0) firstGates.shift()!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    await allDone;
+
+    // Zero native watches leaked from the superseded first workspace.
+    for (const watchedPath of native.watched) {
+      expect(watchedPath.startsWith("/second/")).toBe(true);
+    }
+    expect(native.watched.size).toBe(WATCH_POOL_SIZE);
+  });
+
+  it("deduplicates aliases against the active tab while preserving exact persisted order", async () => {
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      tabs: [
+        { path: "/code/left", pinned: false, viewTab: "work", terminalOpen: false, searchQuery: "", selectedBranch: null },
+        { path: "/symlink/mid", pinned: false, viewTab: "work", terminalOpen: false, searchQuery: "", selectedBranch: null },
+        { path: "/code/mid", pinned: true, viewTab: "history", terminalOpen: false, searchQuery: "", selectedBranch: null },
+        { path: "/code/right", pinned: false, viewTab: "work", terminalOpen: false, searchQuery: "", selectedBranch: null },
+      ],
+      activePath: "/code/mid",
+      recents: [],
+      lastClosed: [],
+    });
+    const native = backend();
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_resolve_repo" && args?.repoPath === "/symlink/mid") {
+        return { path: "/code/mid", name: "mid", is_bare: false, common_dir: "/code/mid/.git" } as never;
+      }
+      return native.invoke(cmd, args);
+    };
+    const store = makeStore(invoke, storage);
+    await store.restoreWorkspace();
+    await store.whenBackgroundHydrated();
+
+    expect(get(store).openTabs.map((tab) => tab.path)).toEqual([
+      "/code/left",
+      "/code/mid",
+      "/code/right",
+    ]);
+    expect(get(store).currentPath).toBe("/code/mid");
+    expect(get(store).activeTab).toBe("history");
+  });
 });
 
 describe("a restore that replaces live sessions", () => {
@@ -236,8 +467,10 @@ describe("a restore that replaces live sessions", () => {
     const store = makeStore(native.invoke, storage);
     for (let i = 0; i < WATCH_POOL_SIZE; i += 1) await store.openRepo(repo(i));
     await store.restoreWorkspace();
+    await store.whenBackgroundHydrated();
     const live = get(store).openTabs.filter((tab) => tab.watch === "watching");
     expect(live).toHaveLength(WATCH_POOL_SIZE);
+    expect(native.watched.size).toBe(WATCH_POOL_SIZE);
   });
 });
 
@@ -259,6 +492,7 @@ describe("restore cost does not grow with the workspace", () => {
     let publishes = 0;
     const stop = store.subscribe(() => { publishes += 1; });
     await store.restoreWorkspace();
+    await store.whenBackgroundHydrated();
     stop();
     return { store, native, publishes };
   }

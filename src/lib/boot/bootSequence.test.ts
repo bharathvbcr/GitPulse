@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import { get, writable } from "svelte/store";
 import { runBootSequence, type BootStepDeps, type BootStepName } from "./bootSequence";
 import { createListenerTracker } from "../dom/listenerTracker";
+import { createRepoStore, type InvokeFn } from "../stores/repoStore";
+import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } from "../repos/persist";
+import { WATCH_POOL_SIZE } from "../repos/watchPool";
 
 /**
  * Recording fakes: every dep appends to a shared call log so ordering and
@@ -244,5 +248,124 @@ describe("runBootSequence", () => {
     live.dispose();
     expect(h2.log).toContain("unsub-native-shell");
     expect(h2.log).toContain("unlisten-repo-changed");
+  });
+
+  it("completes open-pending and registers repo-changed-listen immediately while detached background hydration is still blocked", async () => {
+    const storage = memoryStorage();
+    const savedCount = 40;
+    const savedActive = "/code/r20";
+    const externalRepo = "/code/external-intent";
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      tabs: Array.from({ length: savedCount }, (_, i) => ({
+        path: `/code/r${i}`,
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      activePath: savedActive,
+      recents: [],
+      lastClosed: [],
+    });
+
+    const watched = new Set<string>();
+    const bgGates: Array<() => void> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      const path = String(args?.repoPath ?? "");
+      if (
+        path !== savedActive &&
+        path !== externalRepo &&
+        (cmd === "cmd_watch_repo" || cmd === "cmd_get_status")
+      ) {
+        await new Promise<void>((resolve) => bgGates.push(resolve));
+      }
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return { path, name: path.split("/").pop(), is_bare: false, common_dir: `${path}/.git` } as never;
+        case "cmd_watch_repo":
+          watched.add(path);
+          return path as never;
+        case "cmd_unwatch_repo":
+          watched.delete(path);
+          return undefined as never;
+        case "cmd_get_status":
+        case "cmd_list_branches":
+          return [] as never;
+        case "cmd_list_tags":
+          return { tags: [], truncated: false } as never;
+        case "cmd_repo_operation":
+          return null as never;
+        case "cmd_stash_list":
+          return { entries: [], truncated: false } as never;
+        case "cmd_branch_stats":
+          return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false } as never;
+        default:
+          return undefined as never;
+      }
+    };
+
+    const store = createRepoStore({
+      invoke,
+      storage,
+      caseInsensitive: true,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+    });
+
+    const h = createHarness({
+      takePendingOpen: async () => {
+        h.log.push("take-pending-open");
+        return externalRepo;
+      },
+      restoreWorkspace: async () => {
+        h.log.push("restore-workspace");
+        await store.restoreWorkspace();
+      },
+      openRepo: async (path) => {
+        h.log.push(`open-repo:${path}`);
+        await store.openRepo(path);
+      },
+    });
+
+    await runBootSequence(h.deps, [...RECENTS], {} as never);
+
+    // Boot finished (including open-pending and repo-changed-listen) while
+    // detached background hydrations are still blocked on bgGates.
+    expect(h.log).toEqual([
+      "subscribe-native-shell",
+      "track",
+      "take-pending-open",
+      "restore-workspace",
+      `open-repo:${externalRepo}`,
+      "sync-recent-menu:[/repos/alpha|/repos/beta]",
+      "listen-repo-changed",
+      "track",
+    ]);
+    expect(bgGates.length).toBeGreaterThan(0);
+    expect(get(store).currentPath).toBe(externalRepo);
+    expect(get(store).openTabs).toHaveLength(savedCount + 1);
+
+    // Drain background hydrations and verify open-pending is never clobbered
+    // and the watch pool budget is strictly respected.
+    let settled = false;
+    const bgDone = store.whenBackgroundHydrated().then(() => {
+      settled = true;
+    });
+    for (let round = 0; round < 500 && !settled; round += 1) {
+      while (bgGates.length > 0) bgGates.shift()!();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    await bgDone;
+
+    expect(get(store).currentPath).toBe(externalRepo);
+    expect(watched.size).toBeLessThanOrEqual(WATCH_POOL_SIZE);
+    expect(watched.has(externalRepo)).toBe(true);
   });
 });
