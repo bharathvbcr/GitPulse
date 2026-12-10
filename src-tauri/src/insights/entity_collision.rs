@@ -50,8 +50,8 @@ pub struct EntityCollisionVerdict {
     pub contended_lines: Vec<(u64, u64)>,
     /// Set when the head_sha check failed for every party that failed. Never
     /// inferred from `reason`, which carries user-chosen worktree names and
-    /// source text. Not part of the wire shape.
-    #[serde(skip)]
+    /// source text.
+    #[serde(default)]
     pub stale: bool,
 }
 
@@ -2730,6 +2730,46 @@ class C:
             "the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly",
             the_join_over_256_symbols_and_4000_hunks_stays_cheap_and_scales_linearly,
         );
+    }
+
+    #[test]
+    fn entity_collision_verdict_serializes_stale_flag_and_defaults_on_deserialize() {
+        let stale_verdict = EntityCollisionVerdict {
+            path: "src/lib.rs".into(),
+            kind: EntityCollisionKind::FileLevel,
+            reason: "indexed generation head_sha aaa is not the requested bbb".into(),
+            shared_symbols: Vec::new(),
+            contended_lines: Vec::new(),
+            stale: true,
+        };
+        let stale_json = serde_json::to_value(&stale_verdict).expect("serialize stale verdict");
+        assert_eq!(stale_json["stale"], serde_json::json!(true));
+        let roundtrip: EntityCollisionVerdict =
+            serde_json::from_value(stale_json).expect("deserialize stale verdict");
+        assert!(roundtrip.stale);
+        assert!(roundtrip.index_stale());
+
+        let fresh_verdict = EntityCollisionVerdict {
+            path: "src/lib.rs".into(),
+            kind: EntityCollisionKind::DisjointSymbols,
+            reason: "distinct symbols".into(),
+            shared_symbols: Vec::new(),
+            contended_lines: Vec::new(),
+            stale: false,
+        };
+        let fresh_json = serde_json::to_value(&fresh_verdict).expect("serialize fresh verdict");
+        assert_eq!(fresh_json["stale"], serde_json::json!(false));
+
+        // Wire compatibility: older payloads omitting `stale` deserialize as `false`.
+        let legacy: EntityCollisionVerdict = serde_json::from_value(serde_json::json!({
+            "path": "src/lib.rs",
+            "kind": "file_level",
+            "reason": "no store",
+            "shared_symbols": []
+        }))
+        .expect("deserialize legacy verdict without stale field");
+        assert!(!legacy.stale);
+        assert!(!legacy.index_stale());
     }
 
     mod adv_w6_entity_tests;
