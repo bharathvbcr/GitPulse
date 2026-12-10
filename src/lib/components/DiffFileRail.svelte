@@ -20,7 +20,7 @@
    * snippet). One tab at a time owns the whole height, so the column never
    * holds two scrollers competing for one wheel event.
    */
-  import type { Snippet } from "svelte";
+  import { onDestroy, type Snippet } from "svelte";
   import {
     Check,
     ChevronDown,
@@ -40,11 +40,20 @@
   import { churnLabel, truncationNote, type FileRail, type RailEntry } from "../diff/fileRail";
   import {
     activeRowIndex,
+    assembleTreeRailRows,
     buildRailRows,
     filterNote,
+    filterRailEntries,
+    prepareTreeRailEntries,
+    type PreparedTreeRailEntries,
     type RailMode,
     type RailRow,
+    type RailRowsResult,
   } from "../diff/railRows";
+  import {
+    createFileTreeWorkerClient,
+    FILE_TREE_WORKER_THRESHOLD,
+  } from "../files/fileTreeWorkerClient";
   import type { RailTab } from "../diff/historyRail";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
@@ -146,13 +155,64 @@
       ? rail.entries.filter((entry) => !viewedPaths.has(entry.path))
       : rail.entries,
   );
-  const result = $derived(
-    buildRailRows({
-      entries: visibleEntries,
-      mode,
-      query,
-      isCollapsed: (dir) => collapsed.has(dir),
-    }),
+  const treeWorker = createFileTreeWorkerClient();
+  onDestroy(() => treeWorker.terminate());
+
+  const filteredEntries = $derived(filterRailEntries(visibleEntries, query));
+  const useTreeWorker = $derived(
+    mode === "tree" && filteredEntries.length >= FILE_TREE_WORKER_THRESHOLD,
+  );
+  const syncResult = $derived<RailRowsResult | null>(
+    useTreeWorker
+      ? null
+      : buildRailRows({
+          entries: visibleEntries,
+          mode,
+          query,
+          isCollapsed: (dir) => collapsed.has(dir),
+        }),
+  );
+  const preparedTree = $derived<PreparedTreeRailEntries | null>(
+    useTreeWorker ? prepareTreeRailEntries(filteredEntries) : null,
+  );
+  let asyncResult = $state<RailRowsResult | null>(null);
+  /** Plain `let` (never $state) so tracking does not create a self-dependency. */
+  let lastPreparedTree: PreparedTreeRailEntries | null = null;
+  let lastSyncResult: RailRowsResult = { rows: [], matched: 0, total: 0 };
+
+  $effect(() => {
+    if (syncResult) {
+      lastSyncResult = syncResult;
+      treeWorker.cancelPending();
+      lastPreparedTree = null;
+      if (syncResult.matched === 0) {
+        asyncResult = null;
+      }
+      return;
+    }
+    const prepared = preparedTree;
+    if (!prepared) return;
+    const collapsedDirs = [...collapsed];
+    const total = visibleEntries.length;
+    const matched = filteredEntries.length;
+    const needsBuild = prepared !== lastPreparedTree;
+    if (needsBuild) lastPreparedTree = prepared;
+    const request = needsBuild
+      ? treeWorker.buildAndFlatten(prepared.validPaths, collapsedDirs)
+      : treeWorker.flatten(collapsedDirs);
+    void request.then((flat) => {
+      if (flat !== null) {
+        asyncResult = {
+          rows: assembleTreeRailRows(flat, prepared),
+          matched,
+          total,
+        };
+      }
+    });
+  });
+
+  const result = $derived<RailRowsResult>(
+    syncResult ?? asyncResult ?? lastSyncResult,
   );
   const rows = $derived(result.rows);
   const activeIndex = $derived(
