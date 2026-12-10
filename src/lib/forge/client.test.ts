@@ -7,14 +7,19 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
+  deleteForgeCredential,
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  getForgeCredentialStatus,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
+  isCredentialAuthError,
   loadForgeContext,
   postForgeNote,
+  saveForgeCredential,
+  type ForgeCredentialStatus,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -113,5 +118,61 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
+  });
+
+  it("invokes forge credential status, save, and delete with exact Rust arg names", async () => {
+    const savedStatus: ForgeCredentialStatus = {
+      provider: "git_lab",
+      host: "gitlab.com",
+      target_label: "GitLab (gitlab.com)",
+      saved: true,
+      source: "keychain",
+    };
+
+    invokeMock.mockResolvedValueOnce(savedStatus);
+    expect(await getForgeCredentialStatus("git_lab", "  gitlab.com  ")).toEqual(savedStatus);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_credential_status", {
+      provider: "git_lab",
+      host: "gitlab.com",
+    });
+
+    invokeMock.mockResolvedValueOnce(savedStatus);
+    await saveForgeCredential("jira", "https://acme.atlassian.net", "jira-secret-token");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_credential_save", {
+      provider: "jira",
+      host: "https://acme.atlassian.net",
+      token: "jira-secret-token",
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      provider: "linear",
+      host: "linear",
+      target_label: "Linear",
+      saved: false,
+      source: "none",
+    });
+    await deleteForgeCredential("linear", "   ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_credential_delete", {
+      provider: "linear",
+      host: null,
+    });
+  });
+
+  it("detects HTTP 401/403 and missing-token errors for drawer auto-expand", () => {
+    expect(
+      isCredentialAuthError(
+        "GitLab authentication required for gitlab.com (HTTP 401). Store a token in Keychain or set GITLAB_TOKEN.",
+      ),
+    ).toBe(true);
+    expect(isCredentialAuthError("Jira REST v3 search returned HTTP 403")).toBe(true);
+    expect(
+      isCredentialAuthError(
+        "Linear import requires a token in Keychain or LINEAR_API_KEY environment variable",
+      ),
+    ).toBe(true);
+    expect(isCredentialAuthError("Request unauthorized")).toBe(true);
+    expect(isCredentialAuthError("Forge network request failed or timed out")).toBe(false);
+    expect(isCredentialAuthError("GitLab API returned HTTP 404 for acme/app")).toBe(false);
+    expect(isCredentialAuthError(null)).toBe(false);
   });
 });

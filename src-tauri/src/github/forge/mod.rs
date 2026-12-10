@@ -596,6 +596,216 @@ pub(crate) fn lookup_forge_token(
     None
 }
 
+/// Forge or issue tracker provider whose access token is managed in the OS keychain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeCredentialProvider {
+    GitLab,
+    Bitbucket,
+    Linear,
+    Jira,
+}
+
+impl ForgeCredentialProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GitLab => "GitLab",
+            Self::Bitbucket => "Bitbucket",
+            Self::Linear => "Linear",
+            Self::Jira => "Jira",
+        }
+    }
+
+    pub fn service(self) -> &'static str {
+        match self {
+            Self::GitLab => gitlab::GITLAB_KEYCHAIN_SERVICE,
+            Self::Bitbucket => bitbucket::BITBUCKET_KEYCHAIN_SERVICE,
+            Self::Linear => trackers::LINEAR_KEYCHAIN_SERVICE,
+            Self::Jira => trackers::JIRA_KEYCHAIN_SERVICE,
+        }
+    }
+
+    pub fn env_vars(self) -> &'static [&'static str] {
+        match self {
+            Self::GitLab => &["GITLAB_TOKEN", "GL_TOKEN"],
+            Self::Bitbucket => &["BITBUCKET_TOKEN", "BITBUCKET_APP_PASSWORD"],
+            Self::Linear => &["LINEAR_API_KEY"],
+            Self::Jira => &["JIRA_API_TOKEN"],
+        }
+    }
+}
+
+/// Where a forge or tracker credential was found (never the secret itself).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgeCredentialSource {
+    Keychain,
+    Env,
+    None,
+}
+
+/// Non-secret credential status exposed to the webview for the inline token drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCredentialStatus {
+    pub provider: ForgeCredentialProvider,
+    pub host: String,
+    pub target_label: String,
+    pub saved: bool,
+    pub source: ForgeCredentialSource,
+}
+
+fn normalize_credential_host(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let host = if trimmed.contains("://") {
+        Url::parse(trimmed).ok()?.host_str()?.to_ascii_lowercase()
+    } else {
+        trimmed
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    if is_valid_forge_host(&host) {
+        Some(host)
+    } else {
+        None
+    }
+}
+
+fn resolve_credential_account(
+    provider: ForgeCredentialProvider,
+    host: Option<&str>,
+) -> Result<(String, String), CommandError> {
+    match provider {
+        ForgeCredentialProvider::Linear => Ok(("linear".to_string(), "Linear".to_string())),
+        ForgeCredentialProvider::GitLab => {
+            let resolved = match host.map(str::trim).filter(|h| !h.is_empty()) {
+                Some(_) => normalize_credential_host(host)
+                    .ok_or_else(|| CommandError::from("Enter a valid GitLab host name."))?,
+                None => "gitlab.com".to_string(),
+            };
+            let label = format!("GitLab ({resolved})");
+            Ok((resolved, label))
+        }
+        ForgeCredentialProvider::Bitbucket => {
+            let resolved = match host.map(str::trim).filter(|h| !h.is_empty()) {
+                Some(_) => normalize_credential_host(host)
+                    .ok_or_else(|| CommandError::from("Enter a valid Bitbucket host name."))?,
+                None => "bitbucket.org".to_string(),
+            };
+            let label = format!("Bitbucket ({resolved})");
+            Ok((resolved, label))
+        }
+        ForgeCredentialProvider::Jira => {
+            let resolved = normalize_credential_host(host)
+                .ok_or_else(|| CommandError::from("Enter a valid Jira site URL or host."))?;
+            let label = format!("Jira ({resolved})");
+            Ok((resolved, label))
+        }
+    }
+}
+
+fn has_valid_env_token(env_vars: &[&str]) -> bool {
+    env_vars.iter().any(|var| {
+        std::env::var(var)
+            .ok()
+            .map(Zeroizing::new)
+            .is_some_and(|val| validate_forge_token(&val).is_ok())
+    })
+}
+
+/// Checks non-secret credential status for a forge or tracker provider and optional host.
+pub fn credential_status(
+    provider: ForgeCredentialProvider,
+    host: Option<&str>,
+) -> Result<ForgeCredentialStatus, CommandError> {
+    let env_present = has_valid_env_token(provider.env_vars());
+    let (account, target_label) = match resolve_credential_account(provider, host) {
+        Ok(pair) => pair,
+        Err(_) => {
+            let source = if env_present {
+                ForgeCredentialSource::Env
+            } else {
+                ForgeCredentialSource::None
+            };
+            return Ok(ForgeCredentialStatus {
+                provider,
+                host: String::new(),
+                target_label: provider.label().to_string(),
+                saved: env_present,
+                source,
+            });
+        }
+    };
+
+    let in_keychain = keychain::exists(provider.service(), &account).unwrap_or(false);
+    let source = if in_keychain {
+        ForgeCredentialSource::Keychain
+    } else if env_present {
+        ForgeCredentialSource::Env
+    } else {
+        ForgeCredentialSource::None
+    };
+
+    Ok(ForgeCredentialStatus {
+        provider,
+        host: account,
+        target_label,
+        saved: source != ForgeCredentialSource::None,
+        source,
+    })
+}
+
+/// Validates and saves a forge or tracker access token in the OS keychain, returning
+/// the updated non-secret status.
+pub fn save_credential(
+    provider: ForgeCredentialProvider,
+    host: Option<&str>,
+    raw_token: &str,
+) -> Result<ForgeCredentialStatus, CommandError> {
+    let (account, target_label) = resolve_credential_account(provider, host)?;
+    let clean = Zeroizing::new(
+        validate_forge_token(raw_token)
+            .map_err(CommandError::from)?
+            .to_string(),
+    );
+    keychain::save(provider.service(), &account, clean.as_str()).map_err(CommandError::from)?;
+    Ok(ForgeCredentialStatus {
+        provider,
+        host: account,
+        target_label,
+        saved: true,
+        source: ForgeCredentialSource::Keychain,
+    })
+}
+
+/// Removes a forge or tracker access token from the OS keychain, returning the updated
+/// non-secret status (which reflects any fallback environment variable if set).
+pub fn delete_credential(
+    provider: ForgeCredentialProvider,
+    host: Option<&str>,
+) -> Result<ForgeCredentialStatus, CommandError> {
+    let (account, target_label) = resolve_credential_account(provider, host)?;
+    keychain::delete(provider.service(), &account).map_err(CommandError::from)?;
+    let env_present = has_valid_env_token(provider.env_vars());
+    let source = if env_present {
+        ForgeCredentialSource::Env
+    } else {
+        ForgeCredentialSource::None
+    };
+    Ok(ForgeCredentialStatus {
+        provider,
+        host: account,
+        target_label,
+        saved: env_present,
+        source,
+    })
+}
+
 /// Bounded HTTP request helper reusing `reqwest` with no redirects, no proxy, strict timeouts,
 /// and a hard response-body cap. TLS is the relay's rustls config (ring provider, OS roots,
 /// verification never disabled), so the forge client and the relay share one TLS stack.
@@ -764,5 +974,102 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn validate_forge_token_rejects_empty_oversized_and_control_chars() {
+        assert_eq!(
+            validate_forge_token("  glpat-abc123  ").unwrap(),
+            "glpat-abc123"
+        );
+        assert!(validate_forge_token("").is_err());
+        assert!(validate_forge_token("   \t  ").is_err());
+        assert!(validate_forge_token(&"x".repeat(MAX_TOKEN_LEN + 1)).is_err());
+        assert!(validate_forge_token("tok\nwith\nnewline").is_err());
+        assert!(validate_forge_token("tok\0null").is_err());
+    }
+
+    #[test]
+    fn credential_provider_maps_existing_service_keys_and_hosts() {
+        assert_eq!(
+            ForgeCredentialProvider::GitLab.service(),
+            "com.gitpulse.desktop.forge.gitlab"
+        );
+        assert_eq!(
+            ForgeCredentialProvider::Bitbucket.service(),
+            "com.gitpulse.desktop.forge.bitbucket"
+        );
+        assert_eq!(
+            ForgeCredentialProvider::Linear.service(),
+            "com.gitpulse.desktop.tracker.linear"
+        );
+        assert_eq!(
+            ForgeCredentialProvider::Jira.service(),
+            "com.gitpulse.desktop.tracker.jira"
+        );
+
+        assert_eq!(
+            resolve_credential_account(ForgeCredentialProvider::GitLab, None).unwrap(),
+            ("gitlab.com".to_string(), "GitLab (gitlab.com)".to_string())
+        );
+        assert_eq!(
+            resolve_credential_account(
+                ForgeCredentialProvider::GitLab,
+                Some("https://Git.Corp.Example/team")
+            )
+            .unwrap(),
+            (
+                "git.corp.example".to_string(),
+                "GitLab (git.corp.example)".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_credential_account(ForgeCredentialProvider::Bitbucket, None).unwrap(),
+            (
+                "bitbucket.org".to_string(),
+                "Bitbucket (bitbucket.org)".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_credential_account(ForgeCredentialProvider::Linear, Some("ignored.example"))
+                .unwrap(),
+            ("linear".to_string(), "Linear".to_string())
+        );
+        assert_eq!(
+            resolve_credential_account(
+                ForgeCredentialProvider::Jira,
+                Some("https://ACME.atlassian.net/jira")
+            )
+            .unwrap(),
+            (
+                "acme.atlassian.net".to_string(),
+                "Jira (acme.atlassian.net)".to_string()
+            )
+        );
+        assert!(resolve_credential_account(ForgeCredentialProvider::Jira, None).is_err());
+        assert!(resolve_credential_account(ForgeCredentialProvider::Jira, Some("   ")).is_err());
+        assert!(
+            resolve_credential_account(ForgeCredentialProvider::GitLab, Some("bad host:8080"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn credential_status_serialization_never_contains_secret_fields() {
+        let status = ForgeCredentialStatus {
+            provider: ForgeCredentialProvider::GitLab,
+            host: "gitlab.com".to_string(),
+            target_label: "GitLab (gitlab.com)".to_string(),
+            saved: true,
+            source: ForgeCredentialSource::Keychain,
+        };
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json["provider"], "git_lab");
+        assert_eq!(json["host"], "gitlab.com");
+        assert_eq!(json["target_label"], "GitLab (gitlab.com)");
+        assert_eq!(json["saved"], true);
+        assert_eq!(json["source"], "keychain");
+        assert!(json.get("token").is_none());
+        assert!(json.get("secret").is_none());
     }
 }

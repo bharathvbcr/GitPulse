@@ -21,6 +21,21 @@ export interface ForgeNoteReceipt {
 
 export type TrackerKind = "linear" | "jira";
 
+/** Mirrors Rust `ForgeCredentialProvider` (`#[serde(rename_all = "snake_case")]`). */
+export type ForgeCredentialProvider = "git_lab" | "bitbucket" | "linear" | "jira";
+
+/** Mirrors Rust `ForgeCredentialSource` (`#[serde(rename_all = "snake_case")]`). */
+export type ForgeCredentialSource = "keychain" | "env" | "none";
+
+/** Mirrors Rust `ForgeCredentialStatus`. Never includes secret material. */
+export interface ForgeCredentialStatus {
+  provider: ForgeCredentialProvider;
+  host: string;
+  target_label: string;
+  saved: boolean;
+  source: ForgeCredentialSource;
+}
+
 export interface WorkbenchOutboxSeed {
   op: string;
   state: string;
@@ -103,6 +118,58 @@ export function importJiraIssues(params: {
     email: params.email?.trim() ? params.email.trim() : null,
     limit: params.limit ?? 20,
   });
+}
+
+function normalizeHostParam(host?: string | null): string | null {
+  const trimmed = host?.trim();
+  return trimmed ? trimmed : null;
+}
+
+/** Query non-secret OS keychain / environment credential status for a forge or tracker. */
+export function getForgeCredentialStatus(
+  provider: ForgeCredentialProvider,
+  host?: string | null,
+): Promise<ForgeCredentialStatus> {
+  return invoke<ForgeCredentialStatus>("cmd_forge_credential_status", {
+    provider,
+    host: normalizeHostParam(host),
+  });
+}
+
+/** Validate and save a forge or tracker token in the OS keychain without returning the secret. */
+export function saveForgeCredential(
+  provider: ForgeCredentialProvider,
+  host: string | null | undefined,
+  token: string,
+): Promise<ForgeCredentialStatus> {
+  return invoke<ForgeCredentialStatus>("cmd_forge_credential_save", {
+    provider,
+    host: normalizeHostParam(host),
+    token,
+  });
+}
+
+/** Remove a stored forge or tracker token from the OS keychain. */
+export function deleteForgeCredential(
+  provider: ForgeCredentialProvider,
+  host?: string | null,
+): Promise<ForgeCredentialStatus> {
+  return invoke<ForgeCredentialStatus>("cmd_forge_credential_delete", {
+    provider,
+    host: normalizeHostParam(host),
+  });
+}
+
+const AUTH_ERROR_PATTERN =
+  /\bHTTP\s*40[13]\b|\b40[13]\b|authentication required|requires a token|missing[\w\s-]*token|unauthorized|forbidden/i;
+
+/**
+ * Returns true when an error message from a forge or tracker request indicates
+ * an authentication failure (HTTP 401/403) or a missing token.
+ */
+export function isCredentialAuthError(message: string | null | undefined): boolean {
+  if (!message) return false;
+  return AUTH_ERROR_PATTERN.test(message);
 }
 
 export function mapImportedStatusToWorkbench(raw: string): TaskStatus {
