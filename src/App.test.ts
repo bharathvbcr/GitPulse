@@ -572,6 +572,16 @@ describe("title-bar overflow", () => {
     expect(gate).toContain("!(isPromptOpen() && blockedWhilePrompting(event.id))");
     expect(gate.indexOf("blockedWhilePrompting")).toBeLessThan(gate.indexOf("canDispatchMenuEvent("));
   });
+
+  it("keeps visited work and history panes mounted behind hidden/inert and resets them on repo switch", () => {
+    expect(source).toContain('data-persistent-pane="work"');
+    expect(source).toContain('data-persistent-pane="history"');
+    expect(source).toContain("hidden={!workActive}");
+    expect(source).toContain("inert={viewCoveredByTerminal || !workActive}");
+    expect(source).toContain("hidden={!historyActive}");
+    expect(source).toContain("inert={viewCoveredByTerminal || !historyActive}");
+    expect(source).toContain("symbolNavigationStore.clearForRepoChange(repo)");
+  });
 });
 
 describe("App accessibility landmarks and skip link", () => {

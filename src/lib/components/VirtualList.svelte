@@ -121,10 +121,13 @@
     });
   });
 
-  // Honor an externally written scroll position (split-pane sync). The guard
+  // Honor an externally written scroll position (split-pane sync) and re-apply
+  // when a hidden tab pane becomes visible again (`viewportHeight` 0 -> >0),
+  // since `display: none` resets DOM `scrollTop` to 0 in browsers. The guard
   // breaks the feedback loop with our own scroll events.
   $effect(() => {
     const el = scroller;
+    void viewportHeight;
     if (el && Math.abs(el.scrollTop - scrollTop) > 0.5) {
       el.scrollTop = scrollTop;
     }

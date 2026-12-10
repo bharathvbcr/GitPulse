@@ -15,6 +15,7 @@
     type UnifiedFileStatus,
   } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import { extractIdentifierFromPointerEvent } from "../codeintel/inlineNavigation";
 
   interface Props {
     patch: string;
@@ -26,6 +27,7 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    onSymbolClick?: (symbolName: string, context: { filePath: string; lineNumber: number }) => void;
   }
 
   let {
@@ -38,7 +40,17 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    onSymbolClick,
   }: Props = $props();
+
+  function handlePatchLineClick(event: MouseEvent, filePath: string, lineNumber: number): void {
+    if (!onSymbolClick || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+    const ident = extractIdentifierFromPointerEvent(event);
+    if (!ident) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onSymbolClick(ident.name, { filePath, lineNumber });
+  }
 
   let draftAnchor = $state<{
     filePath: string;
@@ -372,15 +384,16 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">
-                          {#if line.kind === "meta"}
-                            {line.text}
-                          {:else}
-                            {#each tokensForLine(file.path, line) as token}
-                              <span class={tokenClass(token.type)}>{token.text}</span>
-                            {/each}
-                          {/if}
-                        </span>
+                        <!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. -->
+                        <!-- svelte-ignore a11y_no_static_element_interactions -->
+                        <!-- svelte-ignore a11y_click_events_have_key_events -->
+                        <span
+                          class="px-1.5 flex-1 {onSymbolClick && line.kind !== 'meta' ? 'cursor-text' : ''}"
+                          data-diff-line-text
+                          onclick={(e) => {
+                            if (line.kind !== "meta") handlePatchLineClick(e, file.path, lineNum);
+                          }}
+                        >{#if line.kind === "meta"}{line.text}{:else}{#each tokensForLine(file.path, line) as token}<span class={tokenClass(token.type)}>{token.text}</span>{/each}{/if}</span>
                       </div>
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">

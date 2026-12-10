@@ -54,4 +54,11 @@ describe("UnifiedPatchView", () => {
     expect(source).toContain("highlightDiffSides(backendLang, fileLines)");
     expect(source).toContain("resolveLineTokens(line.text, detectLanguageFromPath(filePath), { documentTokens })");
   });
+
+  it("wires Cmd/Ctrl+click symbol jump via shared pointer-coordinate extractor", () => {
+    expect(source).toContain("extractIdentifierFromPointerEvent");
+    expect(source).toContain("onSymbolClick");
+    expect(source).toContain("data-diff-line-text");
+    expect(source).toContain("handlePatchLineClick");
+  });
 });

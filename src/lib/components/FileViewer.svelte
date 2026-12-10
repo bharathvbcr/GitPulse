@@ -6,7 +6,7 @@
   import type { FileSidePane } from "../files/filePaneLayout";
   import { livePulsePref } from "../files/livePulsePref";
   import { consumePin, pinRequest } from "../files/pinRequests";
-  import { requestTreeReveal, revealRequest, treeRevealRequest } from "../files/revealRequests";
+  import { REVEAL_TTL_MS, requestTreeReveal, revealRequest, treeRevealRequest } from "../files/revealRequests";
   import { overwriteNote } from "../files/overwriteNote";
   import { draftPaths } from "../files/openDocuments";
   import { loadPersistedEditorTabs, savePersistedEditorTabs } from "../files/editorTabPersist";
@@ -42,21 +42,28 @@
   import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import {
-    PanelLeftClose,
-    PanelLeftOpen,
-    FileText,
+    Activity,
+    TriangleAlert,
+    ArrowLeft,
+    ChevronRight,
+    Columns2,
     Copy,
     ExternalLink,
     FileCodeCorner,
-    ChevronRight,
-    X,
-    Layers,
+    FileText,
     GitCommitHorizontal,
+    Layers,
+    PanelLeftClose,
+    PanelLeftOpen,
+    RefreshCw,
     ShieldAlert,
-    Activity,
-    Columns2,
+    X,
     CircleX,
   } from "@lucide/svelte";
+  import { symbolNavigationStore, type SymbolNavigationOrigin } from "../stores/symbolNavigationStore";
+  import { toastStore } from "../stores/toastStore";
+  import { refreshDevmap } from "../codeintel/client";
+  import { isStaleSourceFreshness } from "../codeintel/inlineNavigation";
   import { describeError } from "../ui/copy/describeFailure";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { copyText } from "../desktop/clipboard";
@@ -496,6 +503,48 @@
     repoStore.setActiveTab("history", "diff");
   }
 
+  const navOrigin = $derived(
+    $symbolNavigationStore.stack.length > 0 && $symbolNavigationStore.repoPath === $currentRepoPath
+      ? $symbolNavigationStore.stack[$symbolNavigationStore.stack.length - 1]
+      : null,
+  );
+  const navOriginStale = $derived(isStaleSourceFreshness(navOrigin?.sourceFreshness));
+  let refreshingDevmap = $state(false);
+
+  function formatOriginLocation(origin: SymbolNavigationOrigin): string {
+    const baseName = origin.filePath.split("/").pop() || origin.filePath || "diff";
+    const loc = origin.lineNumber && origin.lineNumber > 0 ? `${baseName}:${origin.lineNumber}` : baseName;
+    if (origin.prContext) {
+      return `PR #${origin.prContext.prNumber} · ${loc}`;
+    }
+    return loc;
+  }
+
+  function returnToDiffOrigin() {
+    const origin = symbolNavigationStore.pop();
+    if (!origin) return;
+    repoStore.setActiveTab(origin.tab, origin.section ?? undefined);
+  }
+
+  async function handleRefreshDevmapFromBar() {
+    const repo = $currentRepoPath;
+    if (!repo || refreshingDevmap) return;
+    refreshingDevmap = true;
+    try {
+      const outcome = await refreshDevmap(repo);
+      if (outcome.ok) {
+        symbolNavigationStore.markFresh();
+        toastStore.success("DevMap index refreshed.");
+      } else {
+        toastStore.error(outcome.error || "Failed to refresh DevMap index.");
+      }
+    } catch (err) {
+      toastStore.error(err instanceof Error ? err.message : "Failed to refresh DevMap index.");
+    } finally {
+      refreshingDevmap = false;
+    }
+  }
+
   // A request to search made from elsewhere (the command palette) must be
   // able to see its own result: bring the column up for it. Visibility is
   // tracked, not peeked: the request usually lands before this component has
@@ -603,7 +652,12 @@
       fileViewRoot.closest("[inert]") ||
       !isSurfaceShortcutVisible(fileViewRoot)
     ) return;
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey) {
+    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === "ArrowLeft" && navOrigin) {
+      if (isSurfaceShortcutEligible(fileViewRoot, e.target)) {
+        e.preventDefault();
+        returnToDiffOrigin();
+      }
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey) {
       e.preventDefault();
       toggleSidePane("explorer");
     } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "d") {
@@ -710,6 +764,30 @@
         persistTabs(hydratedRepo);
       } else {
         tabState = activateEditorTab(tabState, storeSelected);
+      }
+    });
+  });
+
+  // Open/activate the target file for a symbol jump without mutating
+  // `repoStore.selectedFilePath`, so a hidden DiffViewer keeps its active diff
+  // and scroll position intact. Leaves `consumeReveal` to CodeViewer.
+  let lastHandledRevealAt = 0;
+  $effect(() => {
+    const req = $revealRequest;
+    const repo = activeRoot;
+    if (!req || !repo || isBrowseFolder) return;
+    if (req.at <= lastHandledRevealAt) return;
+    if (Date.now() - req.at > REVEAL_TTL_MS) return;
+    lastHandledRevealAt = req.at;
+    untrack(() => {
+      if (!tabState.tabs.some((t) => t.path === req.path)) {
+        tabState = openPreview(tabState, req.path, isDirtyHere);
+        persistTabs(hydratedRepo);
+      } else {
+        tabState = activateEditorTab(tabState, req.path);
+      }
+      if ($explorerLens.lens === "blame") {
+        setEditorLens("edit");
       }
     });
   });
@@ -896,6 +974,56 @@
     and Left/Right/Home/End move between them, which is what `role="tab"`
     already promised a keyboard user.
   -->
+  {#if navOrigin}
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 bg-surface gp-section-edge shrink-0 text-xs"
+      data-testid="file-diff-return-bar"
+    >
+      <div class="flex items-center gap-2 min-w-0">
+        <button
+          type="button"
+          onclick={returnToDiffOrigin}
+          class="gp-btn flex items-center gap-1.5 shrink-0"
+          data-variant="primary"
+          data-size="sm"
+          data-testid="back-to-diff-btn"
+          title="Return to diff location (Alt+Left)"
+        >
+          <ArrowLeft size={13} />
+          <span>{navOrigin.prContext ? "Back to PR Diff" : "Back to Diff"}</span>
+        </button>
+        <span class="text-meta text-textMuted truncate" title={navOrigin.filePath}>
+          From <span class="font-mono text-textPrimary">{formatOriginLocation(navOrigin)}</span>
+        </span>
+        <kbd class="px-1.5 py-0.5 text-micro font-mono bg-background text-textMuted border border-edge rounded shrink-0">
+          Alt+Left
+        </kbd>
+      </div>
+      {#if navOriginStale}
+        <div class="flex items-center gap-1.5 shrink-0" data-testid="file-stale-devmap-notice" role="status">
+          <span
+            class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-warn/10 text-warn border border-warn/35 text-micro font-medium"
+            title={navOrigin.staleReason || "DevMap index is behind the working tree"}
+          >
+            <TriangleAlert size={12} class="shrink-0" />
+            <span>DevMap behind worktree</span>
+          </span>
+          <button
+            type="button"
+            onclick={() => void handleRefreshDevmapFromBar()}
+            disabled={refreshingDevmap}
+            class="gp-btn flex items-center gap-1.5 shrink-0"
+            data-size="sm"
+            data-testid="file-refresh-devmap-btn"
+          >
+            <RefreshCw size={12} class={refreshingDevmap ? "animate-spin" : ""} />
+            <span>{refreshingDevmap ? "Refreshing…" : "Refresh DevMap"}</span>
+          </button>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   <!-- The Code page's own bar sits on the page's ground, like the window's
        header rows: no band fill and no edge line under it. -->
   <div class="flex items-center px-1.5 shrink-0 h-9 gap-1.5" data-file-view-bar>

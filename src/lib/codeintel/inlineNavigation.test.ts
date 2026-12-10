@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   extractIdentifierAt,
+  extractIdentifierFromPointerEvent,
+  isStaleSourceFreshness,
   loadFileSymbolIntelligence,
   pickIdentifierOnLine,
   resolveSymbolDefinition,
+  resolveSymbolDefinitionResult,
 } from "./inlineNavigation";
 
 const mocks = vi.hoisted(() => ({
@@ -149,5 +152,132 @@ describe("inlineNavigation", () => {
     expect(intel.byStartLine.get(12)?.callerCount).toBe(4);
     expect(intel.byStartLine.get(12)?.calleeCount).toBe(2);
     expect(intel.byStartLine.get(12)?.calleesWalkIncomplete).toBe(true);
+  });
+
+  it("returns structured unavailable status preserving backend reason and freshness", async () => {
+    mocks.searchSymbols.mockResolvedValue({
+      available: false,
+      reason: "DevMap database not found; run devmap build",
+      source_freshness: { fresh: null, reason: "no index" },
+      items: [],
+      total: 0,
+      shown: 0,
+      truncated: false,
+    });
+
+    const result = await resolveSymbolDefinitionResult("/repo", "buildStackPlan");
+    expect(result).toEqual({
+      status: "unavailable",
+      symbolName: "buildStackPlan",
+      reason: "DevMap database not found; run devmap build",
+      source_freshness: { fresh: null, reason: "no index" },
+    });
+  });
+
+  it("returns structured resolved and not_found statuses with stale freshness metadata", async () => {
+    mocks.searchSymbols.mockResolvedValueOnce({
+      available: true,
+      reason: null,
+      source_freshness: { fresh: false, reason: "worktree has uncommitted edits" },
+      items: [
+        {
+          symbol_name: "resolveSymbolDefinition",
+          file_path: "src/lib/codeintel/inlineNavigation.ts",
+          kind: "function",
+          span_start_line: 167,
+          span_end_line: 230,
+          source_span: "",
+          score: 100,
+        },
+      ],
+      total: 1,
+      shown: 1,
+      truncated: false,
+    });
+
+    const resolved = await resolveSymbolDefinitionResult("/repo", "resolveSymbolDefinition");
+    expect(resolved.status).toBe("resolved");
+    if (resolved.status === "resolved") {
+      expect(resolved.definition.line).toBe(167);
+      expect(isStaleSourceFreshness(resolved.source_freshness)).toBe(true);
+    }
+
+    mocks.searchSymbols.mockResolvedValueOnce({
+      available: true,
+      reason: null,
+      source_freshness: { fresh: true },
+      items: [],
+      total: 0,
+      shown: 0,
+      truncated: false,
+    });
+
+    const missing = await resolveSymbolDefinitionResult("/repo", "doesNotExist");
+    expect(missing).toEqual({
+      status: "not_found",
+      symbolName: "doesNotExist",
+      reason: null,
+      source_freshness: { fresh: true },
+    });
+    expect(isStaleSourceFreshness(missing.source_freshness)).toBe(false);
+  });
+
+  it("extracts exact clicked identifier via caretPositionFromPoint and rejects keywords/punctuation", () => {
+    const lineText = "  const result = computeScore(alpha, beta);";
+    const textNode = {
+      nodeType: 3,
+      textContent: lineText,
+      childNodes: [],
+    } as unknown as Node;
+
+    const makeDoc = (offset: number) =>
+      ({
+        caretPositionFromPoint: () => ({ offsetNode: textNode, offset }),
+      }) as unknown as Document;
+
+    // Click on "beta" (offset 38) -> resolves "beta", not column 1
+    expect(
+      extractIdentifierFromPointerEvent(
+        { clientX: 120, clientY: 10, currentTarget: null, target: null },
+        lineText,
+        makeDoc(38),
+      ),
+    ).toEqual({ name: "beta", startCol: 38, endCol: 41 });
+
+    // Click on keyword "const" (offset 4) -> null
+    expect(
+      extractIdentifierFromPointerEvent(
+        { clientX: 20, clientY: 10, currentTarget: null, target: null },
+        lineText,
+        makeDoc(4),
+      ),
+    ).toBeNull();
+
+    // Click on punctuation "(" (offset 29) -> null (Wait: offset 29 is '(' right after 'computeScore' so idx-1 is 'e'; test ',' + space at offset 36)
+    expect(
+      extractIdentifierFromPointerEvent(
+        { clientX: 80, clientY: 10, currentTarget: null, target: null },
+        lineText,
+        makeDoc(36),
+      ),
+    ).toBeNull();
+
+    // When caret APIs are absent, multi-token lines never fall back to column 1
+    expect(
+      extractIdentifierFromPointerEvent(
+        { clientX: 10, clientY: 10, currentTarget: null, target: null },
+        lineText,
+        {} as Document,
+      ),
+    ).toBeNull();
+
+    // Bare single identifier token still resolves when caret APIs are absent
+    expect(
+      extractIdentifierFromPointerEvent(
+        { clientX: 10, clientY: 10, currentTarget: null, target: null },
+        "computeScore",
+        {} as Document,
+      ),
+    ).toEqual({ name: "computeScore", startCol: 1, endCol: 12 });
   });
 });
