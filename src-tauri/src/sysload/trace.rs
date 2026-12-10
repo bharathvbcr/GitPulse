@@ -580,12 +580,21 @@ pub fn read_ring(path: &Path) -> Result<Vec<TraceRecord>, TraceError> {
     read_ring_from(&file).map(|(_, records)| records)
 }
 
+/// Maximum interval between `sync_all()` flushes when calm `Clear` records are
+/// appended continuously.
+const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+
 /// The appender: held by the one sampler that holds the snapshot election.
 pub struct TraceWriter {
     file: File,
     path: PathBuf,
     capacity: u32,
     next_seq: u64,
+    last_tier: Option<Tier>,
+    last_sync: Instant,
+    dirty: bool,
+    #[cfg(test)]
+    sync_count: u64,
 }
 
 impl TraceWriter {
@@ -618,6 +627,11 @@ impl TraceWriter {
                         path,
                         capacity,
                         next_seq,
+                        last_tier: None,
+                        last_sync: Instant::now(),
+                        dirty: false,
+                        #[cfg(test)]
+                        sync_count: 0,
                     });
                 }
                 Ok((header, _)) if header.boot_id != boot_id => {
@@ -649,6 +663,11 @@ impl TraceWriter {
             path,
             capacity,
             next_seq: 1,
+            last_tier: None,
+            last_sync: Instant::now(),
+            dirty: false,
+            #[cfg(test)]
+            sync_count: 0,
         })
     }
 
@@ -684,17 +703,60 @@ impl TraceWriter {
         self.next_seq
     }
 
-    /// Writes `record` into its slot and `fsync`s. The record is whole or its
-    /// checksum fails; there is no second write to keep in step with it.
+    /// Number of `sync_all()` calls executed by `append` or `flush`.
+    #[cfg(test)]
+    pub(super) fn sync_count(&self) -> u64 {
+        self.sync_count
+    }
+
+    /// Backdates `last_sync` so unit tests can exercise the periodic 60 s sync
+    /// without sleeping.
+    #[cfg(test)]
+    pub(super) fn backdate_last_sync(&mut self, ago: Duration) {
+        self.last_sync = Instant::now() - ago;
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        self.file
+            .sync_all()
+            .map_err(|e| format!("could not sync {}: {e}", self.path.display()))?;
+        self.dirty = false;
+        self.last_sync = Instant::now();
+        #[cfg(test)]
+        {
+            self.sync_count += 1;
+        }
+        Ok(())
+    }
+
+    /// Flushes any unsynced calm writes to disk.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if self.dirty {
+            self.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Writes `record` into its slot. The record is whole or its checksum
+    /// fails; there is no second write to keep in step with it. `sync_all()`
+    /// runs only on non-`Clear` governor tiers, tier transitions, ring
+    /// rotation, or after [`SYNC_INTERVAL`] (60 s) so calm idle ticks avoid
+    /// unnecessary disk flushes.
     pub fn append(&mut self, record: &TraceRecord) -> Result<(), String> {
         let seq = self.next_seq;
         let slot = (seq - 1) % u64::from(self.capacity);
         let at = HEADER_LEN as u64 + slot * RECORD_LEN as u64;
         write_at(&self.file, &encode_record(seq, record), at)
             .map_err(|e| format!("could not write {}: {e}", self.path.display()))?;
-        self.file
-            .sync_all()
-            .map_err(|e| format!("could not sync {}: {e}", self.path.display()))?;
+        self.dirty = true;
+        let non_clear = record.tier.is_some_and(|t| t != Tier::Clear);
+        let tier_changed = self.last_tier.is_some() && self.last_tier != record.tier;
+        let wrapped = seq > 1 && slot == 0;
+        let periodic_due = self.last_sync.elapsed() >= SYNC_INTERVAL;
+        if non_clear || tier_changed || wrapped || periodic_due {
+            self.sync()?;
+        }
+        self.last_tier = record.tier;
         self.next_seq = seq + 1;
         Ok(())
     }
@@ -704,11 +766,18 @@ impl TraceWriter {
 /// test something that blocks.
 pub trait TraceSink: Send {
     fn append(&mut self, record: &TraceRecord) -> Result<(), String>;
+    fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 impl TraceSink for TraceWriter {
     fn append(&mut self, record: &TraceRecord) -> Result<(), String> {
         TraceWriter::append(self, record)
+    }
+
+    fn flush(&mut self) -> Result<(), String> {
+        TraceWriter::flush(self)
     }
 }
 
@@ -929,6 +998,10 @@ fn feed_loop(shared: &Arc<FeedShared>, opener: &TraceOpener, dir: &Path, boot_id
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         let Some(mut record) = state.slot.take() else {
+            drop(state);
+            if let Err(why) = sink.flush() {
+                shared.lock().problem = Some(format!("trace: {why}"));
+            }
             return;
         };
         let carried = std::mem::take(&mut state.dropped_unwritten);

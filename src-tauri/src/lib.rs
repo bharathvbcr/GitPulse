@@ -151,6 +151,58 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
 
+/// Verdict summary key used to suppress redundant `host-load-pulse` IPC when
+/// the main window is hidden or hibernated.
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PulseEmitKey {
+    enabled: bool,
+    pressure: sysload::PressureInput,
+    admit: bool,
+    shed_background: bool,
+    shed_reactive: bool,
+    binding: Option<sysload::Binding>,
+    notice: bool,
+    overridden: bool,
+}
+
+#[cfg(feature = "gui")]
+impl PulseEmitKey {
+    fn of(pulse: &sysload::HostLoadPulse) -> Self {
+        Self {
+            enabled: pulse.enabled,
+            pressure: pulse.pressure,
+            admit: pulse.governor.admit,
+            shed_background: pulse.governor.shed_background,
+            shed_reactive: pulse.governor.shed_reactive,
+            binding: pulse.governor.binding,
+            notice: pulse.governor.notice,
+            overridden: pulse.governor.overridden,
+        }
+    }
+}
+
+/// Returns whether `host-load-pulse` should be emitted to the WebView.
+/// Always emits while visible; while hidden or hibernated, emits only on a
+/// refusal notice or a verdict change.
+#[cfg(feature = "gui")]
+fn should_emit_host_load_pulse(
+    hidden_or_hibernated: bool,
+    last: &mut Option<PulseEmitKey>,
+    pulse: &sysload::HostLoadPulse,
+) -> bool {
+    let key = PulseEmitKey::of(pulse);
+    if !hidden_or_hibernated {
+        *last = Some(key);
+        return true;
+    }
+    if pulse.governor.notice || *last != Some(key) {
+        *last = Some(key);
+        return true;
+    }
+    false
+}
+
 /// Starts the app's host-load sampler, emitting each tick's pulse as
 /// `host-load-pulse`. A platform with no sensor, or no config directory,
 /// logs why and runs without one; Health then reports the sensor dead.
@@ -167,10 +219,20 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     options.profile_choice = Box::new(|| tool_config::host_load_settings().profile);
     options.thresholds = Box::new(|| tool_config::host_load_settings().thresholds);
     let emitter = app.clone();
+    let last_emitted = std::sync::Mutex::new(None);
     options.on_tick = Some(Box::new(move |pulse| {
         harness::steward::notify_pulse(&pulse);
-        if let Err(error) = emitter.emit("host-load-pulse", pulse) {
-            log::debug!(target: "host_load", "pulse not delivered: {error}");
+        let hidden_or_hibernated = sysload::is_main_window_hidden_or_hibernated();
+        let should_emit = {
+            let mut guard = last_emitted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            should_emit_host_load_pulse(hidden_or_hibernated, &mut guard, &pulse)
+        };
+        if should_emit {
+            if let Err(error) = emitter.emit("host-load-pulse", pulse) {
+                log::debug!(target: "host_load", "pulse not delivered: {error}");
+            }
         }
     }));
     match sysload::start_app(options) {
@@ -635,6 +697,8 @@ pub fn run() {
                 }
                 if is_background && !skip_main_on_bg {
                     workbench::external_changes::note_main_window_on_screen(false);
+                    sysload::set_main_window_visible(false);
+                    sysload::set_main_window_focused(false);
                     #[cfg(target_os = "macos")]
                     {
                         let _ = app
@@ -664,6 +728,21 @@ pub fn run() {
             desktop::handle_menu_event(app, event.id().as_ref());
         })
         .on_window_event(|window, event| {
+            if window.label() == "main" {
+                match event {
+                    tauri::WindowEvent::Focused(focused) => {
+                        sysload::set_main_window_focused(*focused);
+                        if *focused {
+                            sysload::set_main_window_visible(true);
+                        }
+                    }
+                    tauri::WindowEvent::Destroyed => {
+                        sysload::set_main_window_visible(false);
+                        sysload::set_main_window_focused(false);
+                    }
+                    _ => {}
+                }
+            }
             desktop::handle_window_event(window, event);
         })
         // A reload replaces the page that acknowledged terminal output while
@@ -1158,4 +1237,72 @@ pub fn run() {
             }
             desktop::handle_run_event(app, &event);
         });
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod pulse_gate_tests {
+    use super::*;
+
+    fn sample_pulse(
+        admit: bool,
+        notice: bool,
+        pressure: sysload::PressureInput,
+    ) -> sysload::HostLoadPulse {
+        sysload::HostLoadPulse {
+            state: sysload::SensorState::Fresh,
+            pressure,
+            level: Some(sysload::Level::Normal),
+            age_ms: Some(100),
+            enabled: true,
+            compressor_thrash: false,
+            role: sysload::Role::Writer,
+            governor: sysload::GovernorPulse {
+                admit,
+                shed_background: !admit,
+                shed_reactive: false,
+                binding: (!admit).then_some(sysload::Binding::MemoryPressure),
+                refusing_for_s: (!admit).then_some(60),
+                notice,
+                overridden: false,
+                largest_foreign: None,
+            },
+            snapshot_seq: Some(1),
+            power: None,
+            thermal: None,
+            load_per_core: Some(0.5),
+            cpu_pct: Some(10.0),
+            gpu_pct: None,
+            mem_used_bytes: None,
+            mem_total_bytes: None,
+            swap_used_bytes: None,
+            thermal_temp_c: None,
+            disk_free_bytes: None,
+            disk_total_bytes: None,
+            disk_write_rate: None,
+            disk_fill_rate: None,
+        }
+    }
+
+    #[test]
+    fn should_emit_host_load_pulse_gates_calm_hidden_ticks_but_allows_notice_and_verdict_changes() {
+        let mut last = None;
+        let calm = sample_pulse(true, false, sysload::PressureInput::Normal);
+
+        // Visible: always emits even when identical.
+        assert!(should_emit_host_load_pulse(false, &mut last, &calm));
+        assert!(should_emit_host_load_pulse(false, &mut last, &calm));
+
+        // Hidden/hibernated with unchanged calm verdict: suppressed.
+        assert!(!should_emit_host_load_pulse(true, &mut last, &calm));
+
+        // Hidden/hibernated with verdict change: emitted once, then suppressed while unchanged.
+        let refusing = sample_pulse(false, false, sysload::PressureInput::Critical);
+        assert!(should_emit_host_load_pulse(true, &mut last, &refusing));
+        assert!(!should_emit_host_load_pulse(true, &mut last, &refusing));
+
+        // Hidden/hibernated with refusal notice: always emitted.
+        let notice = sample_pulse(false, true, sysload::PressureInput::Critical);
+        assert!(should_emit_host_load_pulse(true, &mut last, &notice));
+        assert!(should_emit_host_load_pulse(true, &mut last, &notice));
+    }
 }

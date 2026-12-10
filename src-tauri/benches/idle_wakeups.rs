@@ -274,14 +274,21 @@ mod imp {
         };
         let sampler_dir = temp.path().join("sampler");
         std::fs::create_dir_all(&sampler_dir).expect("sampler dir");
-        let idle_host_load = || -> Sample {
-            let handle = waylode_lib::sysload::start(waylode_lib::sysload::SamplerOptions::new(
-                sampler_dir.clone(),
-            ))
-            .unwrap_or_else(|error| panic!("host-load sampler: {error}"));
+        let idle_host_load = |hidden: bool, hibernated: bool| -> Sample {
+            let mut options = waylode_lib::sysload::SamplerOptions::new(sampler_dir.clone());
+            options.window_hidden = Box::new(move || hidden);
+            options.hibernated = Box::new(move || hibernated);
+            options.awake_active = Box::new(|| false);
+            options.active_work = Box::new(|_| false);
+            let handle = waylode_lib::sysload::start_app(options)
+                .unwrap_or_else(|error| panic!("host-load sampler: {error}"));
             // The first tick (full process scan, writer election) settles first.
-            std::thread::sleep(Duration::from_millis(3000));
+            let settle_deadline = Instant::now() + Duration::from_secs(5);
+            while handle.status().is_none() && Instant::now() < settle_deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
             assert!(handle.status().is_some(), "the sampler never ticked");
+            std::thread::sleep(Duration::from_millis(300));
             let (before, started) = (counters(), Instant::now());
             std::thread::sleep(window);
             let (elapsed, after) = (started.elapsed(), counters());
@@ -290,6 +297,27 @@ mod imp {
             let secs = elapsed.as_secs_f64();
             Sample::default()
                 .counter("sampler", 1)
+                .metric(NAMES.0, after.0.saturating_sub(before.0) as f64 / secs)
+                .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
+                .elapsed(elapsed)
+        };
+        let pressure_dir = temp.path().join("pressure");
+        std::fs::create_dir_all(&pressure_dir).expect("pressure dir");
+        let idle_pressure = |hibernated: bool| -> Sample {
+            let looped = waylode_lib::desktop::pressure::bench_seam::IdleLoop::start(
+                pressure_dir.clone(),
+                true,
+                hibernated,
+            )
+            .unwrap_or_else(|error| panic!("desktop pressure loop: {error}"));
+            std::thread::sleep(Duration::from_millis(300));
+            let (before, started, polls) = (counters(), Instant::now(), looped.polls());
+            std::thread::sleep(window);
+            let (elapsed, after, polls) = (started.elapsed(), counters(), looped.polls() - polls);
+            looped.stop();
+            let secs = elapsed.as_secs_f64();
+            Sample::default()
+                .counter("polls", polls)
                 .metric(NAMES.0, after.0.saturating_sub(before.0) as f64 / secs)
                 .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
                 .elapsed(elapsed)
@@ -371,7 +399,30 @@ mod imp {
         #[cfg(target_os = "macos")]
         cases.push(Case::new("idle mailbox", idle_mailbox).ungated());
         cases.push(Case::new("idle alerts bridge", idle_alerts_bridge).ungated());
-        cases.push(Case::new("idle host-load sampler", idle_host_load).ungated());
+        cases.push(
+            Case::new("idle host-load app (hidden)", move || {
+                idle_host_load(true, false)
+            })
+            .ungated(),
+        );
+        cases.push(
+            Case::new("idle host-load app (hibernated)", move || {
+                idle_host_load(true, true)
+            })
+            .ungated(),
+        );
+        cases.push(
+            Case::new("idle desktop pressure (hidden)", move || {
+                idle_pressure(false)
+            })
+            .ungated(),
+        );
+        cases.push(
+            Case::new("idle desktop pressure (hibernated)", move || {
+                idle_pressure(true)
+            })
+            .ungated(),
+        );
         for n in [8usize, 24] {
             cases.push(Case::new(format!("idle {n} watches"), move || idle_watches(n)).ungated());
         }

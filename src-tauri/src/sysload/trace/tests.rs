@@ -713,3 +713,102 @@ fn an_older_build_still_validates_and_places_a_disk_filling_record() {
         Some(Binding::LowDisk)
     );
 }
+
+#[test]
+fn calm_clear_appends_skip_sync_all_and_flush_on_non_clear_transition_wrap_interval_and_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut writer = TraceWriter::open_with_capacity(dir.path(), 7, 4).unwrap();
+    let clear = |t| TraceRecord {
+        tier: Some(Tier::Clear),
+        ..rec(t)
+    };
+    let elevated = |t| TraceRecord {
+        tier: Some(Tier::Elevated),
+        ..rec(t)
+    };
+
+    // Calm 10 s idle ticks: zero sync_all() calls.
+    writer.append(&clear(1)).unwrap();
+    writer.append(&clear(2)).unwrap();
+    assert_eq!(
+        writer.sync_count(),
+        0,
+        "calm Clear ticks must not call sync_all()"
+    );
+
+    // Non-Clear tier syncs immediately.
+    writer.append(&elevated(3)).unwrap();
+    assert_eq!(writer.sync_count(), 1, "non-Clear tier must sync");
+
+    // Transition back to Clear syncs once.
+    writer.append(&clear(4)).unwrap();
+    assert_eq!(
+        writer.sync_count(),
+        2,
+        "tier transition Elevated -> Clear must sync"
+    );
+
+    // Ring wrap/rotation (seq 5 -> slot 0 of capacity 4) syncs even when Clear.
+    writer.append(&clear(5)).unwrap();
+    assert_eq!(writer.sync_count(), 3, "ring wrap must sync");
+
+    // Calm record right after wrap does not sync.
+    writer.append(&clear(6)).unwrap();
+    assert_eq!(
+        writer.sync_count(),
+        3,
+        "calm post-wrap record must not sync"
+    );
+
+    // Periodic 60 s interval triggers a sync.
+    writer.backdate_last_sync(Duration::from_secs(61));
+    writer.append(&clear(7)).unwrap();
+    assert_eq!(writer.sync_count(), 4, "periodic 60 s interval must sync");
+
+    // Explicit flush on dirty calm write syncs, and clean flush is a no-op.
+    writer.append(&clear(8)).unwrap();
+    assert_eq!(writer.sync_count(), 4);
+    writer.flush().unwrap();
+    assert_eq!(writer.sync_count(), 5);
+    writer.flush().unwrap();
+    assert_eq!(writer.sync_count(), 5);
+}
+
+#[test]
+fn trace_feed_stop_flushes_unsynced_calm_records() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingFlushSink {
+        flushes: Arc<AtomicUsize>,
+    }
+    impl TraceSink for CountingFlushSink {
+        fn append(&mut self, _record: &TraceRecord) -> Result<(), String> {
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), String> {
+            self.flushes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let flushes = Arc::new(AtomicUsize::new(0));
+    let flushes_clone = flushes.clone();
+    let opener: TraceOpener = Arc::new(move |_, _| {
+        Ok(Box::new(CountingFlushSink {
+            flushes: flushes_clone.clone(),
+        }) as Box<dyn TraceSink>)
+    });
+    let mut feed = TraceFeed::start(opener, dir.path().to_path_buf(), 1).unwrap();
+    assert!(feed.offer(TraceRecord {
+        tier: Some(Tier::Clear),
+        ..rec(1)
+    }));
+    assert!(feed.stop(STOP_WAIT));
+    assert_eq!(
+        flushes.load(Ordering::SeqCst),
+        1,
+        "TraceFeed::stop must flush the sink before exiting"
+    );
+}
