@@ -31,7 +31,7 @@ describe("ManviConnection capability truth", () => {
 
   it("does not claim the embedded sidecar exposes native agent tools", () => {
     expect(source).toContain("policy and local-model planes only");
-    expect(source).toContain("No autonomous PTY or app-control API");
+    expect(source).toContain("No autonomous interactive terminal or app-control API");
   });
 
   it("describes the scoped runner from the current permission state", () => {

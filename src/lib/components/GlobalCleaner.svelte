@@ -218,7 +218,7 @@
         {/if}
         {#if inventory.sqlite_stores?.length}
           <div class="space-y-1" data-testid="sqlite-stores">
-            <strong>Per-repository SQLite stores (.devcouncil)</strong>
+            <strong>Per-repository local index stores (.devcouncil)</strong>
             <p class="text-textMuted">Maintained automatically on daily scheduled hygiene passes via incremental vacuum, companion-table retention, and atomic FTS index rebuilds.</p>
             {#each inventory.sqlite_stores as item (item.path)}<p class="py-1"><span class="text-textMuted">{item.store}</span> <span class="font-mono break-all">{item.path}</span><span class="block text-textMuted" data-testid="sqlite-store-size">{item.error ? item.error : `${humanBytes(item.bytes)} total · ${humanBytes(item.reclaimable_bytes)} reclaimable (${item.freelist_pages.toLocaleString()} / ${item.page_count.toLocaleString()} free pages)`}</span></p>{/each}
           </div>

@@ -149,7 +149,7 @@
           <div class="min-w-0">
             <div class="text-xs font-medium text-textPrimary">
               {p.label} <span class="font-mono text-micro text-textMuted">({p.id})</span>
-              <span class="gp-chip ml-1" data-tone="neutral">{p.mode}</span>
+              <span class="gp-chip ml-1" data-tone="neutral">{p.mode === "terminal" ? "Interactive terminal" : p.mode}</span>
             </div>
             <div class="text-micro font-mono text-textMuted truncate">{p.binary} {p.args.join(" ")}</div>
           </div>
@@ -176,7 +176,7 @@
     <input type="text" class="gp-field" placeholder="Binary (e.g. opencode)" bind:value={draftBinary} aria-label="Launcher binary" data-testid="launcher-binary-input" />
     <input type="text" class="gp-field" placeholder="Args (space-separated)" bind:value={draftArgs} aria-label="Launcher args" />
     <select class="gp-select" bind:value={draftMode} aria-label="Launcher mode">
-      <option value="terminal">Terminal PTY</option>
+      <option value="terminal">Interactive terminal</option>
       <option value="acp">ACP stdio JSON-RPC</option>
     </select>
     <div class="flex items-center gap-2">

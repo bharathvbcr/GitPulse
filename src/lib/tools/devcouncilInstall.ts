@@ -199,7 +199,7 @@ export const DEVCOUNCIL_NEXT_STEPS: QuickCheckCommand[] = [
   {
     label: "Index a repository",
     command: "devmap build --manifest",
-    detail: "Builds the SQLite code map and its overview file.",
+    detail: "Builds the local code map and its overview file.",
   },
   {
     label: "Preview agent MCP wiring",

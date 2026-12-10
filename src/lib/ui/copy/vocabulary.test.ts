@@ -73,6 +73,14 @@ const EXAMPLES: Record<string, { hit: string[]; miss: string[] }> = {
     hit: ["Build resolved ODB tree", "Resolved ODB tree"],
     miss: ["Build resolved tree", "odb", "adobe"],
   },
+  PTY: {
+    hit: ["Terminal PTY", "Open a new PTY", "Close all PTYs", "pty session"],
+    miss: ["Interactive terminal", "empty", "cryptic"],
+  },
+  SQLite: {
+    hit: ["Symbol-level SQLite code map", "Stored in sqlite"],
+    miss: ["Symbol-level code map", "local index"],
+  },
   please: { hit: ["Please wait", "Wait, please."], miss: ["pleasure", "displease"] },
   "exclamation mark": {
     hit: ["Done!", "Saved! ", 'Welcome!"', "Nice (really)! Yes"],
@@ -104,8 +112,10 @@ describe("BANNED_UI_TERMS contract", () => {
         "ODB",
         "Options",
         "Oops",
+        "PTY",
         "Preferences",
         "Pure-ODB",
+        "SQLite",
         "attempt",
         "code graph",
         "codeintel",

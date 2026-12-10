@@ -108,6 +108,22 @@ export const GLOSSARY: readonly GlossaryEntry[] = [
     say: "Settings",
     never: ["Preferences", "Options"],
   },
+  {
+    concept: "Git object database snapshot",
+    say: "snapshot",
+    never: ["ODB"],
+  },
+  {
+    concept: "Terminal session",
+    say: "interactive terminal",
+    never: ["PTY"],
+  },
+  {
+    concept: "Local database storage",
+    say: "local index",
+    never: ["SQLite"],
+    note: "Drop the storage engine name from user-visible copy.",
+  },
 ];
 
 /** One action verb with its single meaning. */
@@ -384,6 +400,18 @@ export const BANNED_UI_TERMS: readonly BannedTerm[] = [
     pattern: /\bODB\b/,
     use: "Plain-language storage term (for example, resolved tree)",
     note: "Case-sensitive acronym for Git's object database; hide behind plain copy or Technical details.",
+  },
+  {
+    term: "PTY",
+    pattern: /\bPTYs?\b/i,
+    use: "interactive terminal",
+    note: "Internal pseudo-terminal abbreviation.",
+  },
+  {
+    term: "SQLite",
+    pattern: /\bSQLite\b/i,
+    use: "local index (or drop the storage engine name)",
+    note: "Implementation detail of local storage.",
   },
 ];
 
