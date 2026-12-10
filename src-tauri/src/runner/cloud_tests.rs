@@ -759,3 +759,20 @@ fn an_unpriced_instance_type_needs_the_callers_estimate() {
     asked.estimated_hourly_cents = 81;
     assert_eq!(fx.prov().hourly_cents(&asked), Ok(81));
 }
+
+#[test]
+fn cloud_vms_config_deserializes_when_instance_type_omitted() {
+    let payload = serde_json::json!({
+        "version": 1,
+        "provider": "aws",
+        "region": "us-east-1",
+        "profile": "dev",
+        "owner_tag": "solo",
+        "monthly_budget_cap_cents": 5000,
+        "idle_destroy_after_s": 1800
+    });
+    let cfg: CloudConfig =
+        serde_json::from_value(payload).expect("omitted instance_type must deserialize to None");
+    assert_eq!(cfg.instance_type, None);
+    assert_eq!(cfg.region, "us-east-1");
+}

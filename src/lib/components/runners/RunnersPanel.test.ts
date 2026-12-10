@@ -46,4 +46,9 @@ describe("RunnersPanel", () => {
     expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
     expect(source).not.toContain("vmHourlyCents.trim()");
   });
+
+  it("sends undefined rather than null for an empty optional instance_type", () => {
+    expect(source).toContain("instance_type: cfgInstanceType.trim() || undefined");
+    expect(source).not.toContain("instance_type: cfgInstanceType.trim() || null");
+  });
 });

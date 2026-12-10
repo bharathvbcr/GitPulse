@@ -1,6 +1,9 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { invoke } from "../ipc/invoke";
+  import { getTask } from "../workbench/client";
+  import { appendTaskTrailers, extractLinkedIssueNumber } from "../workbench/taskTrailers";
   import {
     harnessStore,
     aiReadiness,
@@ -235,7 +238,7 @@
    * (or could not read) and commits past it.
    */
   async function handleCommit(forceQuick = false, allowSecrets = false) {
-    const message = commitMessage.trim();
+    let message = commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
     if (!message) return;
@@ -245,6 +248,18 @@
     commitError = null;
     isCommitting = true;
     try {
+      const activeRepo = $currentRepoPath;
+      if (activeRepo) {
+        const boundTaskId = await invoke<string | null>("cmd_worktree_task", {
+          repoPath: activeRepo,
+          worktreePath: activeRepo,
+        }).catch(() => null);
+        if (boundTaskId) {
+          const boundTask = await getTask(boundTaskId).catch(() => null);
+          const issueNumber = boundTask ? extractLinkedIssueNumber(boundTask) : null;
+          message = appendTaskTrailers(message, { taskId: boundTaskId, issueNumber }) || message;
+        }
+      }
       await finishCommit(
         useQuick
           ? await repoStore.quickCommit(message, allowSecrets)

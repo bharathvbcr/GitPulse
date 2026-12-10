@@ -1687,8 +1687,8 @@
                       <span class="agent-name-text">{thread.from_agent}</span>
                     </span>
                     {#if isMobileOriginated(thread.from_agent)}
-                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="mobile-origin-badge" title="Sent from Graft Mobile on phone">
-                        Phone · Graft Mobile
+                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="mobile-origin-badge" title="Sent from Waylode Mobile on phone">
+                        Phone · Waylode Mobile
                       </span>
                     {/if}
                   </div>
@@ -1727,7 +1727,7 @@
               <span class="gp-chip" data-tone={STATUS_TONE[selectedThread.status] ?? "neutral"} data-kind="label">{selectedThread.status}</span>
               {#if isMobileOriginated(selectedThread.from_agent)}
                 <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="detail-mobile-origin-badge">
-                  Phone · Graft Mobile
+                  Phone · Waylode Mobile
                 </span>
               {/if}
               <span class="agent-route">
@@ -2096,8 +2096,8 @@
                       <span class="font-medium">{msg.from_agent}</span>
                     {/if}
                     {#if isMobileOriginated(msg.from_agent)}
-                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="timeline-mobile-origin-badge" title="Sent from Graft Mobile on phone">
-                        Phone · Graft Mobile
+                      <span class="gp-chip" data-tone="accent" data-kind="label" data-testid="timeline-mobile-origin-badge" title="Sent from Waylode Mobile on phone">
+                        Phone · Waylode Mobile
                       </span>
                     {/if}
                   </div>
