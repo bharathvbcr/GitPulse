@@ -400,7 +400,7 @@ pub(super) fn brief_line(report: &SensorReport, snapshot: Option<&Snapshot>) -> 
 }
 
 fn is_heavy_lane_exempt() -> bool {
-    std::env::var_os("MAC_HEAVY_LABEL").is_some_and(|label| !label.is_empty())
+    super::heavy_lane::is_heavy_lane_exempt()
 }
 
 /// Active Manvi steward critical slowdown record for `cwd`, unless this call

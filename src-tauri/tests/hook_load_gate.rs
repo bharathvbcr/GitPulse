@@ -510,3 +510,162 @@ fn a_session_with_only_the_launch_variable_is_not_called_lease_gated() {
         "a launched session with no recorded PATH line is not verified: {out}"
     );
 }
+
+#[test]
+fn untrusted_mac_heavy_and_unbacked_label_are_denied_under_steward_slowdown() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let world = World::new();
+    std::fs::write(
+        &world.config,
+        r#"{"version":1,"manvi_steward":{"enabled":true,"slow_critical":true}}"#,
+    )
+    .unwrap();
+    let repo = world.home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&repo)
+        .status_locked()
+        .unwrap()
+        .success());
+    let common_dir = repo.join(".git").canonicalize().unwrap();
+
+    // Write an active Manvi steward critical slowdown lease owned by this
+    // live test process.
+    let steward_dir = config_dir(&world.home).join("steward");
+    std::fs::create_dir_all(&steward_dir).unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let me = std::process::id();
+    let my_start = waylode_lib::sysload::process_start_us(me).expect("live process start_us");
+    let active_json = steward_dir.join("active.json");
+    let lease = serde_json::json!({
+        "version": 2,
+        "issued_at_ms": now_ms,
+        "expires_at_ms": now_ms + 60_000,
+        "pace_ms": 200,
+        "tier": "severe",
+        "binding": "swap",
+        "reason": "critical host pressure",
+        "repositories": [common_dir.to_string_lossy()],
+        "writer_pid": me,
+        "writer_start_us": my_start,
+    });
+    std::fs::write(&active_json, serde_json::to_vec(&lease).unwrap()).unwrap();
+    std::fs::set_permissions(&active_json, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let run_gate = |command: &str, label: Option<&str>| -> (Option<i32>, String) {
+        let payload = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": command },
+            "cwd": repo,
+            "session_id": SESSION,
+            "tool_use_id": "t1",
+            "permission_mode": "bypassPermissions",
+        })
+        .to_string();
+        let mut cmd = Command::new(HOOK);
+        cmd.arg("command-gate")
+            .env(waylode_lib::logging::LOG_DIR_ENV, &world.logs)
+            .env("HOME", &world.home)
+            .env("TMPDIR", &world.tmp)
+            .env("XDG_CONFIG_HOME", world.home.join(".config"))
+            .env("GITPULSE_TOOL_CONFIG", &world.config)
+            .env("GITPULSE_MANVI_BIN", world.home.join("no-such-manvi"))
+            .env("WAYLODE_MANVI_STEWARD", "1")
+            .env_remove("MAC_HEAVY_LABEL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(value) = label {
+            cmd.env("MAC_HEAVY_LABEL", value);
+        }
+        let mut child = cmd.spawn_locked().expect("spawn waylode-hook");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+        )
+    };
+
+    // Control + all three bypass vectors must be denied.
+    for (desc, command, label) in [
+        ("control", "cargo test", None),
+        (
+            "sh /tmp/mac_heavy.sh",
+            "sh /tmp/mac_heavy.sh cargo test",
+            None,
+        ),
+        ("/tmp/mac_heavy.sh", "/tmp/mac_heavy.sh cargo test", None),
+        (
+            "unverified MAC_HEAVY_LABEL",
+            "cargo test",
+            Some("unverified"),
+        ),
+    ] {
+        let (code, stdout) = run_gate(command, label);
+        assert_eq!(code, Some(0), "{desc}: {stdout}");
+        let out = parsed(&stdout);
+        assert_eq!(
+            out["hookSpecificOutput"]["permissionDecision"], "deny",
+            "{desc} must be denied: {out}"
+        );
+    }
+
+    // With a verified active heavy-lane lock owned by this ancestor process,
+    // a matching MAC_HEAVY_LABEL is legitimately exempt.
+    let heavy_dir = config_dir(&world.home).join("heavy-lane");
+    std::fs::create_dir_all(&heavy_dir).unwrap();
+    let lock_path = heavy_dir.join("active.json");
+    let lock = serde_json::json!({
+        "version": 1,
+        "label": "verified-lane",
+        "holder_pid": me,
+        "holder_start_us": my_start,
+    });
+    std::fs::write(&lock_path, serde_json::to_vec(&lock).unwrap()).unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (code, stdout) = run_gate("cargo test", Some("verified-lane"));
+    assert_eq!(code, Some(0));
+    let out = parsed(&stdout);
+    assert!(
+        out.get("hookSpecificOutput").is_none() && !stdout.contains("deny"),
+        "verified ancestor lock with matching label should not be refused: {out}"
+    );
+
+    // Mismatched label must still be denied even while a lock exists.
+    let (code, stdout) = run_gate("cargo test", Some("wrong-lane"));
+    assert_eq!(code, Some(0));
+    let out = parsed(&stdout);
+    assert_eq!(
+        out["hookSpecificOutput"]["permissionDecision"], "deny",
+        "mismatched MAC_HEAVY_LABEL must be denied: {out}"
+    );
+
+    // A verified canonical trusted wrapper path (`<config>/heavy-lane/mac_heavy.sh`)
+    // is exempt for the command it wraps, even with MAC_HEAVY_LABEL unset.
+    let trusted_wrapper = heavy_dir.join("mac_heavy.sh");
+    std::fs::write(&trusted_wrapper, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    std::fs::set_permissions(&trusted_wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (code, stdout) = run_gate(&format!("{} cargo test", trusted_wrapper.display()), None);
+    assert_eq!(code, Some(0));
+    let out = parsed(&stdout);
+    assert!(
+        out["hookSpecificOutput"]
+            .get("permissionDecision")
+            .is_none()
+            && !stdout.contains("deny"),
+        "trusted canonical wrapper should not be refused as heavy: {out}"
+    );
+}

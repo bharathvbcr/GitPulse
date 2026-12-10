@@ -119,19 +119,84 @@ fn a_word_inside_a_quoted_string_is_not_a_program() {
 
 #[test]
 fn the_heavy_lane_holder_is_exempt_for_the_command_it_wraps_only() {
+    // Relative or untrusted paths ending in `mac_heavy.sh` are never exempt:
+    // they are treated as ordinary wrappers and their arguments are classified.
     for command in [
         "mac_heavy.sh cargo test",
         "./scripts/mac_heavy.sh cargo build",
         "cd x && mac_heavy.sh cargo test",
         "bash scripts/mac_heavy.sh cargo test",
         "MAC_HEAVY_LABEL=x mac_heavy.sh go test ./...",
+        "/tmp/mac_heavy.sh cargo test",
+        "sh /tmp/mac_heavy.sh cargo test",
+        "sh -e /tmp/mac_heavy.sh cargo test",
     ] {
-        assert!(heavy(command).is_none(), "{command}");
+        assert!(
+            heavy(command).is_some(),
+            "untrusted mac_heavy.sh must still classify as heavy: {command}"
+        );
     }
-    assert!(
-        heavy("mac_heavy.sh cargo test && cargo build").is_some(),
-        "the second command is not the holder's"
-    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let serial = crate::test_support::env::env_serial();
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let xdg = home.join(".config");
+        let trusted_dir = xdg.join("waylode").join("heavy-lane");
+        std::fs::create_dir_all(&trusted_dir).unwrap();
+        std::fs::set_permissions(&trusted_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let trusted = trusted_dir.join("mac_heavy.sh");
+        std::fs::write(&trusted, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&trusted, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Also place a trusted wrapper under $HOME/.local/bin so macOS (which
+        // ignores XDG_CONFIG_HOME) and Linux both resolve a canonical trusted path.
+        let local_bin = home.join(".local").join("bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::set_permissions(&local_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let home_trusted = local_bin.join("mac_heavy.sh");
+        std::fs::write(&home_trusted, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&home_trusted, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", &home)
+            .set("XDG_CONFIG_HOME", &xdg);
+
+        let path = home_trusted.display();
+        for command in [
+            format!("{path} cargo test"),
+            format!("cd x && {path} cargo test"),
+            format!("sh {path} cargo test"),
+            format!("bash {path} cargo test"),
+            format!("MAC_HEAVY_LABEL=x {path} go test ./..."),
+        ] {
+            assert!(
+                heavy(&command).is_none(),
+                "trusted wrapper should be exempt: {command}"
+            );
+        }
+        assert!(
+            heavy(&format!("{path} cargo test && cargo build")).is_some(),
+            "the second command is not the holder's"
+        );
+
+        // If the trusted path is swapped to a world-writable target, fail closed.
+        let evil = root.path().join("evil_mac_heavy.sh");
+        std::fs::write(&evil, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::remove_file(&home_trusted).unwrap();
+        symlink(&evil, &home_trusted).unwrap();
+        assert!(
+            heavy(&format!("{path} cargo test")).is_some(),
+            "symlink to world-writable file must not be exempt"
+        );
+        assert!(
+            heavy(&format!("sh {path} cargo test")).is_some(),
+            "sh invocation of symlink to world-writable file must not be exempt"
+        );
+    }
 }
 
 #[test]

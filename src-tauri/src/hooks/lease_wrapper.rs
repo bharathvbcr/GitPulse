@@ -1030,7 +1030,7 @@ fn run(program: &str, args: &[OsString]) -> i32 {
         .unwrap_or_default();
     let nested = crate::env_compat::var_os_compat(HELD_ENV, LEGACY_HELD_ENV).is_some()
         || std::env::var_os(SHIM_HELD_ENV).is_some();
-    let booked = std::env::var_os("MAC_HEAVY_LABEL").is_some_and(|v| !v.is_empty());
+    let booked = super::heavy_lane::is_heavy_lane_exempt();
     let settings = crate::tool_config::host_load_leases();
     let is_leased = is_leased_command(program, &words);
     let steward_active = is_leased
