@@ -7,6 +7,8 @@
 //! Windows uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Waylode`,
 //! and Linux uses `~/.config/autostart/Waylode.desktop`.
 
+pub mod lifecycle;
+
 use std::path::Path;
 #[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;

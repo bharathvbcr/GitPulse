@@ -19,5 +19,5 @@ pub mod identity_migration;
 #[cfg(target_os = "macos")]
 #[path = "desktop/instance.rs"]
 pub mod instance;
-#[path = "desktop/launch_agent.rs"]
+#[path = "desktop/launch_agent/mod.rs"]
 pub mod launch_agent;

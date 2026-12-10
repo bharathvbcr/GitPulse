@@ -28,7 +28,7 @@ use super::sleep_guard::{SleepGuardError, SleepGuarding};
 use super::store::{
     awake_dir, clear_state, load_state, quarantine_unreadable_session, save_state, StoreError,
 };
-use crate::desktop::launch_agent::Registration;
+use crate::desktop::launch_agent::{lifecycle, Registration};
 use crate::ipc_error::CommandError;
 use crate::sysload::{HostSample, Power, Reading, Sensor, Thermal};
 use std::path::{Path, PathBuf};
@@ -52,8 +52,21 @@ pub const EXIT_FAILED: i32 = 1;
 /// BSD `EX_TEMPFAIL`: recovery lock is held by a live session or in-flight command.
 pub const EXIT_LOCK_BUSY: i32 = 75;
 
-#[cfg(any(target_os = "macos", test))]
-const MAX_PLIST_BYTES: u64 = 16 * 1024;
+/// Declarative LaunchAgent specification for the Keep Awake backstop.
+const SPEC: lifecycle::LaunchAgentSpec = lifecycle::LaunchAgentSpec {
+    label: LABEL,
+    owner_marker: OWNER,
+    legacy_labels: &[],
+    legacy_owner_markers: &[],
+    program_arg: BACKSTOP_ARG,
+    start_interval_secs: 60,
+    feature_name: "Keep Awake backstop",
+    service_label_name: "Keep Awake backstop",
+    unsupported_bundle_msg:
+        "Keep Awake backstop LaunchAgent requires an installed macOS application bundle",
+    unsupported_os_msg: "Keep Awake LaunchAgent backstop is supported only on macOS.",
+    foreign_owner_msg: "Existing LaunchAgent is not owned by Waylode Keep Awake; preserved it",
+};
 
 /// Status of the LaunchAgent backstop registration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -62,188 +75,24 @@ pub struct BackstopAgentStatus {
     pub current: bool,
 }
 
-#[cfg(target_os = "macos")]
-fn app_executable(path: &Path) -> Result<&str, CommandError> {
-    let text = path.to_str().ok_or("Application path is not UTF-8")?;
-    if !path.is_absolute()
-        || text.len() > 4096
-        || text.chars().any(char::is_control)
-        || crate::desktop::launch_agent::is_translocated(path)
-        || !path.parent().is_some_and(|p| p.ends_with("Contents/MacOS"))
-        || !path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .is_some_and(|p| p.extension().is_some_and(|e| e == "app"))
-    {
-        return Err(
-            "Keep Awake backstop LaunchAgent requires an installed macOS application bundle".into(),
-        );
-    }
-    crate::storage::hygiene::tree::no_symlinks(path)?;
-    if !std::fs::metadata(path)
-        .map_err(|e| e.to_string())?
-        .is_file()
-    {
-        return Err("Application executable is not a regular file".into());
-    }
-    Ok(text)
-}
-
 /// Builds the `launchd` property list XML for `dev.vbcr.waylode.awake.plist`.
 pub fn plist_document(executable: &str) -> String {
-    let escaped = executable
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;");
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         {OWNER}\n\
-         <plist version=\"1.0\"><dict>\n\
-         <key>Label</key><string>{LABEL}</string>\n\
-         <key>ProgramArguments</key><array><string>{escaped}</string><string>{BACKSTOP_ARG}</string></array>\n\
-         <key>StartInterval</key><integer>60</integer>\n\
-         <key>RunAtLoad</key><true/>\n\
-         <key>ProcessType</key><string>Background</string>\n\
-         </dict></plist>\n"
-    )
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn owned(path: &Path) -> Result<bool, CommandError> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.to_string().into()),
-        Ok(meta) => {
-            if !meta.is_file() || meta.len() > MAX_PLIST_BYTES {
-                return Err("Keep Awake LaunchAgent is not a bounded regular file".into());
-            }
-            crate::storage::hygiene::tree::no_symlinks(path)?;
-            use std::io::Read;
-            let mut text = String::new();
-            std::fs::File::open(path)
-                .map_err(|e| e.to_string())?
-                .take(MAX_PLIST_BYTES + 1)
-                .read_to_string(&mut text)
-                .map_err(|e| e.to_string())?;
-            if text.len() as u64 > MAX_PLIST_BYTES
-                || !text.contains(OWNER)
-                || !text.contains(&format!("<string>{LABEL}</string>"))
-            {
-                return Err(
-                    "Existing LaunchAgent is not owned by Waylode Keep Awake; preserved it".into(),
-                );
-            }
-            Ok(true)
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn plist_location() -> Result<PathBuf, CommandError> {
-    let home = std::env::var_os("HOME").ok_or("Home directory unavailable")?;
-    let home = PathBuf::from(home);
-    if !home.is_absolute() {
-        return Err("Home directory must be absolute".into());
-    }
-    crate::storage::hygiene::tree::no_symlinks(&home)?;
-    Ok(home.join("Library/LaunchAgents").join(PLIST_FILENAME))
-}
-
-#[cfg(target_os = "macos")]
-fn launchctl(args: &[&str]) -> Result<bool, CommandError> {
-    let output = crate::engine::process::capture_command(
-        "/bin/launchctl",
-        args,
-        None,
-        std::time::Duration::from_secs(5),
-        &[],
-    )?;
-    if output.success {
-        return Ok(true);
-    }
-    if args.first() == Some(&"print") && output.stderr_text().contains("Could not find service") {
-        return Ok(false);
-    }
-    Err(format!(
-        "launchctl failed: {}",
-        output.stderr_text().chars().take(1024).collect::<String>()
-    )
-    .into())
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn configure_at(
-    path: &Path,
-    document: Option<&str>,
-    domain: &str,
-    mut launch: impl FnMut(&[&str]) -> Result<bool, CommandError>,
-) -> Result<(), CommandError> {
-    let exists = owned(path)?;
-    if !exists && document.is_none() {
-        return Ok(());
-    }
-    let parent = path.parent().ok_or("Missing LaunchAgent directory")?;
-    for ancestor in parent.ancestors() {
-        if ancestor.try_exists().map_err(|e| e.to_string())? {
-            crate::storage::hygiene::tree::no_symlinks(ancestor)?;
-            break;
-        }
-    }
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    crate::storage::hygiene::tree::no_symlinks(parent)?;
-
-    let target = format!("{domain}/{LABEL}");
-    if launch(&["print", &target])? {
-        if !exists {
-            return Err(
-                "A foreign service uses the Keep Awake backstop label; preserved it".into(),
-            );
-        }
-        if !launch(&["bootout", &target])? {
-            return Err("Keep Awake backstop LaunchAgent could not be stopped".into());
-        }
-    }
-    if let Some(document) = document {
-        devmap_query::write_atomic(path, document.as_bytes()).map_err(|e| e.to_string())?;
-        if !launch(&[
-            "bootstrap",
-            domain,
-            path.to_str().ok_or("Invalid LaunchAgent path")?,
-        ])? {
-            return Err("Keep Awake backstop LaunchAgent could not be loaded".into());
-        }
-    } else {
-        if !owned(path)? {
-            return Err("Keep Awake backstop LaunchAgent changed during removal".into());
-        }
-        std::fs::remove_file(path).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    lifecycle::plist_document(&SPEC, executable)
 }
 
 /// Whether the running executable is eligible to register the macOS LaunchAgent backstop.
 pub fn supported() -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        std::env::current_exe().is_ok_and(|p| app_executable(&p).is_ok())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
+    lifecycle::supported(&SPEC)
 }
 
 /// Inspects whether the LaunchAgent backstop is installed and points at the current executable.
 pub fn status() -> BackstopAgentStatus {
     #[cfg(target_os = "macos")]
     {
-        let Ok(path) = plist_location() else {
+        let Ok(path) = lifecycle::plist_location(SPEC.label) else {
             return BackstopAgentStatus::default();
         };
-        let Ok(is_ours) = owned(&path) else {
+        let Ok(is_ours) = lifecycle::owned(&SPEC, &path) else {
             return BackstopAgentStatus {
                 installed: path.exists(),
                 current: false,
@@ -269,58 +118,12 @@ pub fn status() -> BackstopAgentStatus {
 
 /// Installs/loads (`enable = true`) or unloads/removes (`enable = false`) the LaunchAgent backstop.
 pub fn configure(enable: bool) -> Result<(), CommandError> {
-    #[cfg(target_os = "macos")]
-    {
-        let path = plist_location()?;
-        let executable = std::env::current_exe().map_err(|e| e.to_string())?;
-        let document = if enable {
-            Some(plist_document(app_executable(&executable)?))
-        } else {
-            None
-        };
-        // SAFETY: `geteuid` has no preconditions.
-        let domain = format!("gui/{}", unsafe { libc::geteuid() });
-        configure_at(&path, document.as_deref(), &domain, launchctl)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if enable {
-            Err("Keep Awake LaunchAgent backstop is supported only on macOS.".into())
-        } else {
-            Ok(())
-        }
-    }
+    lifecycle::configure(&SPEC, enable)
 }
 
 /// Refreshes an already-installed backstop LaunchAgent if the app moved on disk.
-#[cfg(target_os = "macos")]
 pub fn refresh_if_stale() -> Result<Registration, CommandError> {
-    let path = plist_location()?;
-    if !owned(&path)? {
-        return Ok(Registration::Absent);
-    }
-    let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    let found = crate::desktop::launch_agent::inspect(&path, &current)?;
-    if let Registration::Stale { registered } = &found {
-        if crate::desktop::launch_agent::is_translocated(&current) {
-            return Err(format!(
-                "the Keep Awake backstop LaunchAgent starts {registered:?}, but this copy runs from a translocated path; move Waylode to Applications and reopen it"
-            )
-            .into());
-        }
-        configure(true).map_err(|error| {
-            format!(
-                "the Keep Awake backstop LaunchAgent starts {registered:?} and could not be re-registered: {}",
-                error.message()
-            )
-        })?;
-    }
-    Ok(found)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn refresh_if_stale() -> Result<Registration, CommandError> {
-    Ok(Registration::Absent)
+    lifecycle::refresh_if_stale(&SPEC)
 }
 
 // ============================================================================
@@ -952,16 +755,26 @@ mod tests {
     }
 
     #[test]
-    fn plist_matches_launch_agent_invariants_and_escapes_xml() {
+    fn backstop_spec_contract_and_translocation_rejection() {
         let xml = plist_document("/Applications/Waylode & Co.app/Contents/MacOS/waylode");
-        assert!(xml.contains(OWNER));
-        assert!(xml.contains("<string>dev.vbcr.waylode.awake</string>"));
-        assert!(xml.contains("<string>--awake-backstop</string>"));
-        assert!(xml.contains("<key>StartInterval</key><integer>60</integer>"));
-        assert!(xml.contains("<key>RunAtLoad</key><true/>"));
-        assert!(xml.contains("<key>ProcessType</key><string>Background</string>"));
-        assert!(xml.contains("Waylode &amp; Co.app"));
-        assert!(!xml.contains("KeepAlive"));
+        assert_eq!(
+            xml,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!-- Waylode awake backstop v1 -->\n\
+             <plist version=\"1.0\"><dict>\n\
+             <key>Label</key><string>dev.vbcr.waylode.awake</string>\n\
+             <key>ProgramArguments</key><array><string>/Applications/Waylode &amp; Co.app/Contents/MacOS/waylode</string><string>--awake-backstop</string></array>\n\
+             <key>StartInterval</key><integer>60</integer>\n\
+             <key>RunAtLoad</key><true/>\n\
+             <key>ProcessType</key><string>Background</string>\n\
+             </dict></plist>\n"
+        );
+        assert_eq!(PLIST_FILENAME, format!("{LABEL}.plist"));
+        assert!(lifecycle::app_executable(
+            &SPEC,
+            Path::new("/private/var/folders/xx/AppTranslocation/UUID/d/Waylode.app/Contents/MacOS/waylode"),
+        )
+        .is_err());
 
         #[cfg(target_os = "macos")]
         {
@@ -974,35 +787,6 @@ mod tests {
                 .unwrap()
                 .success());
         }
-    }
-
-    #[test]
-    fn configure_at_preserves_foreign_and_registers_owned_plist() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = crate::engine::process::canonicalize_plain(dir.path()).unwrap();
-        let path = root.join("LaunchAgents").join(PLIST_FILENAME);
-        let mut calls = Vec::new();
-        configure_at(&path, Some(&plist_document("app")), "gui/1", |args| {
-            calls.push(args[0].to_string());
-            Ok(args[0] != "print")
-        })
-        .unwrap();
-        assert_eq!(calls, ["print", "bootstrap"]);
-        assert!(owned(&path).unwrap());
-
-        // Uninstall removes the plist cleanly.
-        let mut remove_calls = Vec::new();
-        configure_at(&path, None, "gui/1", |args| {
-            remove_calls.push(args[0].to_string());
-            Ok(true)
-        })
-        .unwrap();
-        assert_eq!(remove_calls, ["print", "bootout"]);
-        assert!(!path.exists());
-
-        let foreign = root.join("LaunchAgents").join("foreign.plist");
-        std::fs::write(&foreign, "foreign").unwrap();
-        assert!(owned(&foreign).is_err());
     }
 
     #[cfg(unix)]
