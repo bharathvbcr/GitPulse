@@ -175,8 +175,8 @@ pub const LEDGER_MAX_LIMIT: u32 = 1_000;
 pub const LEDGER_FILTER_MAX_BYTES: usize = 4_096;
 /// Ceiling on `waylode_active_changes`, matching what the backend enforces.
 pub const CHANGES_MAX_LIMIT: u32 = 500;
-/// Ceiling on the code-intelligence token budget.
-pub const BUDGET_MAX: u32 = 200_000;
+/// Ceiling on the code-intelligence token budget, matching `devmap_query::MAX_TOKEN_BUDGET`.
+pub const BUDGET_MAX: u32 = 100_000;
 /// Longest `repo_path` / symbol argument accepted. Well past any real path,
 /// short enough that a megabyte of `A`s is refused before it reaches git.
 pub(crate) const MAX_ARG_CHARS: u32 = 4_096;
@@ -612,7 +612,11 @@ pub(crate) fn path_spec(description: &'static str) -> Spec {
 }
 
 pub(crate) fn budget_spec() -> Spec {
-    Spec::int("Maximum tokens of results", 1, u64::from(BUDGET_MAX))
+    Spec::int(
+        "Maximum tokens of results (default 2000)",
+        1,
+        u64::from(BUDGET_MAX),
+    )
 }
 
 /// A task named the way the board names it: its `task_id` or its `item_id`.
