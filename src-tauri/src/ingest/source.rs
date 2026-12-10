@@ -97,6 +97,13 @@ pub(super) trait RecordParser {
     fn finish(&mut self, _give_up: bool) -> Parsed {
         Parsed::nothing()
     }
+
+    /// Serialized non-secret parser context at the current read position, to be
+    /// stored with the cursor and passed back to [`TranscriptSource::open`] on
+    /// the next incremental resume. `None` for sources that need no saved state.
+    fn state(&self) -> Option<String> {
+        None
+    }
 }
 
 /// One agent's transcripts.
@@ -142,12 +149,20 @@ pub(super) trait TranscriptSource: Sync {
 
     /// A parser for the file at `path`, to be fed the lines from byte `start`.
     ///
-    /// A parser that must replay the file's start to read what follows spends
-    /// `budget`, the bytes this pass may still replay across all its files.
-    /// `None` defers the file: its start cannot be replayed within what is left,
-    /// so the pass reads none of it, moves no cursor, and counts it; the next
-    /// pass has a full budget.
-    fn open(&self, path: &Path, start: u64, budget: &mut u64) -> Option<Box<dyn RecordParser>>;
+    /// When `saved_state` is present (and valid for this source), the parser
+    /// restores its context directly without replaying from byte 0 or spending
+    /// `budget`. A parser that must replay the file's start to read what
+    /// follows spends `budget`, the bytes this pass may still replay across all
+    /// its files. `None` defers the file: its start cannot be replayed within
+    /// what is left, so the pass reads none of it, moves no cursor, and counts
+    /// it; the next pass has a full budget.
+    fn open(
+        &self,
+        path: &Path,
+        start: u64,
+        saved_state: Option<&str>,
+        budget: &mut u64,
+    ) -> Option<Box<dyn RecordParser>>;
 }
 
 /// Claude config directories whose transcripts one pass reads. Each root has
@@ -247,7 +262,13 @@ impl TranscriptSource for ClaudeSource {
         false
     }
 
-    fn open(&self, path: &Path, _start: u64, _budget: &mut u64) -> Option<Box<dyn RecordParser>> {
+    fn open(
+        &self,
+        path: &Path,
+        _start: u64,
+        _saved_state: Option<&str>,
+        _budget: &mut u64,
+    ) -> Option<Box<dyn RecordParser>> {
         Some(Box::new(ClaudeParser(transcript::Reader::for_path(path))))
     }
 }

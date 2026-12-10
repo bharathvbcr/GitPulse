@@ -45,7 +45,7 @@
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::source::{Parsed, RecordParser, SourceRoot, SourceRoots, TranscriptSource};
 use super::transcript::ToolCall;
@@ -66,6 +66,11 @@ const RESUME_FILE_BYTES: u64 = 128 << 20;
 /// The longest single line read on a resume (the `session_meta` line carries the
 /// whole system prompt).
 const RESUME_LINE_BYTES: u64 = 8 << 20;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static RECOVER_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 pub(super) struct CodexSource;
 
@@ -109,17 +114,28 @@ impl TranscriptSource for CodexSource {
         true
     }
 
-    fn open(&self, path: &Path, start: u64, budget: &mut u64) -> Option<Box<dyn RecordParser>> {
+    fn open(
+        &self,
+        path: &Path,
+        start: u64,
+        saved_state: Option<&str>,
+        budget: &mut u64,
+    ) -> Option<Box<dyn RecordParser>> {
         let mut parser = CodexParser::default();
-        if start > RESUME_FILE_BYTES {
-            // Never replayable: what follows is counted, not placed.
-            parser.lost = true;
-        } else if start > 0 {
-            if start > *budget {
-                return None;
+        if start > 0 {
+            if let Some(restored) = saved_state.and_then(CodexParser::from_state) {
+                return Some(Box::new(restored));
             }
-            *budget -= start;
-            parser.recover(path, start);
+            if start > RESUME_FILE_BYTES {
+                // Never replayable: what follows is counted, not placed.
+                parser.lost = true;
+            } else {
+                if start > *budget {
+                    return None;
+                }
+                *budget -= start;
+                parser.recover(path, start);
+            }
         }
         Some(Box::new(parser))
     }
@@ -162,6 +178,16 @@ struct CodexParser {
     version: String,
     /// A resume could not recover the context it needs (the rollout's start was
     /// not read in full), so no call after it can be placed.
+    lost: bool,
+}
+
+/// Non-secret protocol metadata persisted in `transcript_cursors.parser_state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexParserState {
+    thread: String,
+    cwd: String,
+    version: String,
     lost: bool,
 }
 
@@ -226,6 +252,16 @@ impl RecordParser for CodexParser {
             _ => Parsed::skipped(),
         }
     }
+
+    fn state(&self) -> Option<String> {
+        serde_json::to_string(&CodexParserState {
+            thread: self.thread.clone(),
+            cwd: self.cwd.clone(),
+            version: self.version.clone(),
+            lost: self.lost,
+        })
+        .ok()
+    }
 }
 
 fn parse_value(line: &str) -> Option<serde_json::Value> {
@@ -233,6 +269,19 @@ fn parse_value(line: &str) -> Option<serde_json::Value> {
 }
 
 impl CodexParser {
+    /// Restores parser context from a previously persisted `parser_state` JSON
+    /// payload. Returns `None` when the text is malformed so the caller falls
+    /// back to [`CodexParser::recover`].
+    fn from_state(raw: &str) -> Option<Self> {
+        let state: CodexParserState = serde_json::from_str(raw).ok()?;
+        Some(Self {
+            thread: state.thread,
+            cwd: state.cwd,
+            version: state.version,
+            lost: state.lost,
+        })
+    }
+
     /// Replays the context lines of the first `start` bytes, which a resumed read
     /// does not see: `session_meta` names the thread, and each `turn_context`
     /// moves the directory, so the one in force at `start` is the last before it.
@@ -242,6 +291,8 @@ impl CodexParser {
     /// is a context line: then the context is `lost`, as it is when the file
     /// cannot be read up to `start`.
     fn recover(&mut self, path: &Path, start: u64) {
+        #[cfg(test)]
+        RECOVER_CALLS.with(|calls| calls.set(calls.get() + 1));
         use std::io::{BufRead, Read};
         let Ok(file) = std::fs::File::open(path) else {
             self.lost = true;
