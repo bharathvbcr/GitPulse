@@ -818,3 +818,50 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
     .unwrap();
     assert!(!checkout_only.verified);
 }
+
+#[cfg(unix)]
+#[test]
+fn active_commit_hooks_ignores_waylode_managed_hooks_dir_but_detects_repo_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+
+    let cfg_dir = tempfile::tempdir().unwrap();
+    let fake_bin = cfg_dir.path().join("waylode-hook");
+    std::fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    let managed = crate::hooks::git_hooks::ensure_hooks_dir(cfg_dir.path(), &fake_bin).unwrap();
+
+    // Point repo's core.hooksPath to Waylode's managed hooks directory and
+    // register it via WAYLODE_MANAGED_HOOKS_DIR.
+    git(
+        repo,
+        &["config", "core.hooksPath", managed.to_str().unwrap()],
+    );
+    let prev = std::env::var_os(crate::hooks::git_hooks::MANAGED_HOOKS_DIR_ENV);
+    std::env::set_var(crate::hooks::git_hooks::MANAGED_HOOKS_DIR_ENV, &managed);
+
+    let hooks_clean = crate::engine::merge_tree::active_commit_hooks(repo, &mut allow_all).unwrap();
+    assert!(
+        hooks_clean.is_empty(),
+        "Waylode's managed hooks dir must not falsely trigger CommitHooks, got: {hooks_clean:?}"
+    );
+
+    // Installing a real repository hook in .git/hooks/pre-commit must still be detected.
+    let repo_hook = repo.join(".git").join("hooks").join("pre-commit");
+    std::fs::write(&repo_hook, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&repo_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let hooks_with_user =
+        crate::engine::merge_tree::active_commit_hooks(repo, &mut allow_all).unwrap();
+    assert!(
+        hooks_with_user.iter().any(|h| h == "pre-commit"),
+        "real repo pre-commit hook must still be detected, got: {hooks_with_user:?}"
+    );
+
+    match prev {
+        Some(v) => std::env::set_var(crate::hooks::git_hooks::MANAGED_HOOKS_DIR_ENV, v),
+        None => std::env::remove_var(crate::hooks::git_hooks::MANAGED_HOOKS_DIR_ENV),
+    }
+}

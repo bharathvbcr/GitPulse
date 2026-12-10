@@ -228,6 +228,42 @@ fn install_lease_links() {
     }
 }
 
+/// Installs `<config>/git-hooks/{pre-commit,pre-push}` pointing at the
+/// `waylode-hook` binary beside this executable so Waylode-spawned terminals
+/// enforce `dc-redact` secret scanning on raw `git commit` and `git push`.
+#[cfg(feature = "gui")]
+fn install_managed_git_hooks() {
+    let Some(config) = tool_config::default_config_dir() else {
+        log::warn!(target: "hook", "no per-user config directory; managed git hooks not installed");
+        return;
+    };
+    let hook = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        #[cfg(windows)]
+        let (primary_name, legacy_name) = ("waylode-hook.exe", "gitpulse-hook.exe");
+        #[cfg(not(windows))]
+        let (primary_name, legacy_name) = ("waylode-hook", "gitpulse-hook");
+        let primary = dir.join(primary_name);
+        if primary.exists() {
+            Some(primary)
+        } else {
+            let legacy = dir.join(legacy_name);
+            if legacy.exists() {
+                Some(legacy)
+            } else {
+                Some(primary)
+            }
+        }
+    });
+    let Some(hook) = hook else {
+        log::warn!(target: "hook", "cannot locate waylode-hook; managed git hooks not installed");
+        return;
+    };
+    if let Err(error) = hooks::git_hooks::ensure_hooks_dir(&config, &hook) {
+        log::warn!(target: "hook", "managed git hooks not installed: {error}");
+    }
+}
+
 #[cfg(feature = "gui")]
 fn prompt_blocked_profile_migration(reason: &str) -> bool {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -568,6 +604,13 @@ pub fn run() {
                 supervisor::spawn_once("lease-links", "build lease links", install_lease_links)
             {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
+            }
+            if let Err(error) = supervisor::spawn_once(
+                "managed-git-hooks",
+                "managed git hooks",
+                install_managed_git_hooks,
+            ) {
+                log::warn!(target: "hook", "managed git hooks not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
             workbench::agy_plugin::apply_from_settings();

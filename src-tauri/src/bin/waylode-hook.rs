@@ -53,6 +53,29 @@ fn main() {
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
+    // Managed Git hooks (`waylode-hook git-hook pre-commit|pre-push`) enforce
+    // `leak_scan` and fail closed (exit 1) on any error or panic, and use
+    // `RangeLimits::DEFAULT` rather than the 8-second agent hook deadline.
+    if std::env::args().nth(1).as_deref() == Some(hooks::git_hooks::SUBCOMMAND) {
+        waylode_lib::logging::init();
+        waylode_lib::logging::install_panic_hook();
+        let _ = waylode_lib::procguard::install_signal_handlers();
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let code =
+            std::panic::catch_unwind(|| hooks::git_hooks::run_cli(&args)).unwrap_or_else(|_| {
+                log::error!(target: "hook", "waylode-hook git-hook panicked; failing closed");
+                emit_stderr(
+                    "waylode-hook git-hook: internal error while scanning; refusing operation.\n"
+                        .to_string(),
+                );
+                1
+            });
+        let sweep = waylode_lib::procguard::reap_all(waylode_lib::procguard::CHILD_GRACE);
+        if !sweep.is_complete() {
+            log::warn!(target: "hook", "{}", sweep.describe());
+        }
+        waylode_lib::procguard::exit(code);
+    }
     // The one deadline for the whole process starts here, before anything that
     // can block, so every later wait is cut to what the host's timeout leaves.
     hooks::start_deadline();

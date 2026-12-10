@@ -195,6 +195,9 @@ pub enum LandError {
     CommitHooks {
         hooks: Vec<String>,
     },
+    SecretScanBlocked {
+        message: String,
+    },
     Rejected {
         message: String,
     },
@@ -214,6 +217,7 @@ impl std::fmt::Display for LandError {
             | Self::PermissionDenied { message }
             | Self::InvalidArgument { message }
             | Self::Held { message, .. }
+            | Self::SecretScanBlocked { message }
             | Self::Rejected { message }
             | Self::CasExhausted { message }
             | Self::Failed { message } => f.write_str(message),
@@ -1205,6 +1209,25 @@ impl LandQueueRegistry {
                     StepResult::AlreadyLanded {
                         landed_oid: req.source_oid.clone(),
                         reverted_by: None,
+                    },
+                ));
+                continue;
+            }
+
+            // Enforce the dc-redact secret gate over every commit reachable from
+            // `source_oid` and not reachable from the published target tip before
+            // `commit-tree` or fast-forward CAS ref updates. Isolates offending
+            // lanes (`tip_independent: true`) so clean lanes in the same batch land.
+            if let Err(err) =
+                crate::leak_scan::range::guard_land(repo, target_branch, &req.source_oid, tip)
+            {
+                steps.push((
+                    orig_idx,
+                    StepResult::Fail {
+                        err: LandError::SecretScanBlocked {
+                            message: err.into_message(),
+                        },
+                        tip_independent: true,
                     },
                 ));
                 continue;
@@ -4517,5 +4540,69 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn batch_landing_rejects_secret_branch_and_lands_clean_branch() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Clean branch
+        git(repo, &["checkout", "-q", "-b", "clean-lane", &base]);
+        std::fs::write(repo.join("clean.txt"), "safe code\n").unwrap();
+        git(repo, &["add", "clean.txt"]);
+        git(repo, &["commit", "-q", "-m", "clean change"]);
+        let clean_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        // Secret-bearing branch (committed with --no-verify, simulating bypass)
+        git(repo, &["checkout", "-q", "-b", "secret-lane", &base]);
+        let secret = format!("ghp_{}", "abcdef1234567890abcdef1234567890abcd");
+        std::fs::write(repo.join("leaked.txt"), format!("API_KEY=\"{secret}\"\n")).unwrap();
+        git(repo, &["add", "leaked.txt"]);
+        git(
+            repo,
+            &["commit", "-q", "--no-verify", "-m", "bypassed secret"],
+        );
+        let secret_oid = git(repo, &["rev-parse", "HEAD"]);
+
+        git(repo, &["checkout", "-q", "main"]);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let outcomes = registry.submit_batch(vec![
+            LandRequest::new(repo, "clean-lane", "main", &clean_oid),
+            LandRequest::new(repo, "secret-lane", "main", &secret_oid),
+        ]);
+
+        assert_eq!(outcomes.len(), 2);
+        assert!(
+            outcomes[0].is_ok(),
+            "clean branch must land cleanly, got: {:?}",
+            outcomes[0]
+        );
+        match &outcomes[1] {
+            Err(LandError::SecretScanBlocked { message }) => {
+                assert!(
+                    message.contains("Landing blocked by the secret scan"),
+                    "unexpected message: {message}"
+                );
+                assert!(
+                    message.contains("leaked.txt:1"),
+                    "unexpected message: {message}"
+                );
+                assert!(
+                    !message.contains(&secret),
+                    "refusal must never echo raw secret: {message}"
+                );
+            }
+            other => panic!("expected LandError::SecretScanBlocked, got: {other:?}"),
+        }
+
+        // Clean file landed on main; leaked file did NOT land on main.
+        let main_tip = git(repo, &["rev-parse", "refs/heads/main"]);
+        assert_ne!(main_tip, base);
+        let main_tree = git(repo, &["ls-tree", "--name-only", &main_tip]);
+        assert!(main_tree.contains("clean.txt"), "{main_tree}");
+        assert!(!main_tree.contains("leaked.txt"), "{main_tree}");
     }
 }

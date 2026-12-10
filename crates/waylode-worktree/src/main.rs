@@ -2334,6 +2334,9 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                                 waylode_lib::engine::land_queue::LandError::CommitHooks {
                                     ..
                                 } => ("commit_hooks", Vec::new()),
+                                waylode_lib::engine::land_queue::LandError::SecretScanBlocked {
+                                    ..
+                                } => ("secret_scan_blocked", Vec::new()),
                                 waylode_lib::engine::land_queue::LandError::Rejected { .. } => {
                                     ("rejected", Vec::new())
                                 }

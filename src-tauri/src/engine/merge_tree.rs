@@ -240,6 +240,7 @@ pub(crate) fn prepare_with_message(
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<String, IntegrateFailure> {
     refuse_partial_clone(repo).map_err(refused)?;
+    crate::leak_scan::range::guard_land(repo, target, branch_sha, target_sha).map_err(refused)?;
     let fast_forward = is_ancestor(repo, target_sha, branch_sha)?;
     // A squash always records a commit, and a non-fast-forward records a merge
     // commit. Both need an identity before any object is written, matching the
@@ -898,22 +899,36 @@ pub(crate) fn active_commit_hooks_with(
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<Vec<String>, CommandError> {
     let spelled = git_text(repo, &["rev-parse", "--git-path", "hooks"])?;
-    let dir = repo.join(spelled.trim());
+    let raw_dir = repo.join(spelled.trim());
+    let managed_override = crate::hooks::git_hooks::is_managed_hooks_dir(&raw_dir);
+    let dir = if managed_override {
+        let chain_env = std::env::var(crate::hooks::git_hooks::CHAIN_HOOKS_PATH_ENV).ok();
+        crate::hooks::git_hooks::underlying_hooks_dir(repo, chain_env.as_deref(), Some(&raw_dir))
+    } else {
+        Some(raw_dir)
+    };
     let mut active: Vec<String> = Vec::new();
     for name in COMMIT_HOOKS {
-        match std::fs::metadata(dir.join(name)) {
-            Ok(meta) if meta.is_file() && is_executable(&meta) => active.push(name.to_string()),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(CommandError::plain(format!(
+        if let Some(dir) = dir.as_deref() {
+            match std::fs::metadata(dir.join(name)) {
+                Ok(meta) if meta.is_file() && is_executable(&meta) => active.push(name.to_string()),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(CommandError::plain(format!(
                     "The hook {name} in {} could not be checked ({error}), so nothing was merged.",
                     dir.display()
                 )))
+                }
             }
         }
         if hook_list {
-            if let Some(found) = listed_hook(repo, name, gate)? {
+            let override_hooks_path = if managed_override {
+                Some(dir.as_deref().and_then(|d| d.to_str()).unwrap_or(""))
+            } else {
+                None
+            };
+            if let Some(found) = listed_hook(repo, name, override_hooks_path, gate)? {
                 if !active.iter().any(|seen| seen.starts_with(name)) {
                     active.push(found);
                 }
@@ -929,11 +944,19 @@ pub(crate) fn active_commit_hooks_with(
 fn listed_hook(
     repo: &Path,
     event: &str,
+    override_hooks_path: Option<&str>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<Option<String>, CommandError> {
-    let args = ["hook", "list", event];
-    gate(&args)?;
-    let run = match git_captured(repo, &args) {
+    let config_pair;
+    let args_vec: Vec<&str> = match override_hooks_path {
+        Some(path) => {
+            config_pair = format!("core.hooksPath={path}");
+            vec!["-c", &config_pair, "hook", "list", event]
+        }
+        None => vec!["hook", "list", event],
+    };
+    gate(&args_vec)?;
+    let run = match git_captured(repo, &args_vec) {
         Ok(run) => run,
         Err(error) => {
             return Ok(Some(format!(

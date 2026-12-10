@@ -543,6 +543,9 @@ fn land_error_parts(
             Vec::new(),
             Some(crate::engine::merge_tree::HeldReason::CommitHooks),
         ),
+        LandError::SecretScanBlocked { message } => {
+            ("secret_scan_blocked", message, Vec::new(), None)
+        }
         LandError::Rejected { message } => ("rejected", message, Vec::new(), None),
         LandError::CasExhausted { message } => ("cas_exhausted", message, Vec::new(), None),
         LandError::Canceled => (

@@ -45,11 +45,16 @@
 //! scan, plus [`super::staged`]'s blob budgets. Each bound reached is a
 //! counted skip, and a skip refuses the push like a finding does.
 //!
-//! **Not covered.** Commit messages and tag messages; a push GitPulse does
-//! not run (a shell or an agent's `git push`, the console's argv); and a ref
-//! that moves between this scan and the push, which sends what the ref then
-//! holds. Missing objects are not fetched from a promisor remote: a commit
-//! whose objects are not all here fails the scan.
+//! **Covered.** Commits pushed through Waylode's `GitWriter`, raw `git push`
+//! commands run inside Waylode-spawned terminals via Waylode's managed
+//! `pre-push` hook (`waylode-hook git-hook pre-push`), and ODB branch/batch
+//! landings through `land_queue` and `merge_tree` (`guard_land`).
+//!
+//! **Not covered.** Commit messages and tag messages; raw `git push` commands
+//! run in external terminals that Waylode did not spawn (unless configured to
+//! use Waylode's hooks); and a ref that moves between this scan and the push,
+//! which sends what the ref then holds. Missing objects are not fetched from a
+//! promisor remote: a commit whose objects are not all here fails the scan.
 
 use super::staged::{refusal, scan_blobs, Gate, Policy, ScanFailure};
 use super::{
@@ -746,6 +751,57 @@ pub fn guard_push_within(
         }
         Ok(scan) => Err(refusal(Gate::Push, Some(&scan.tally), None)),
         Err(failure) => Err(refusal(Gate::Push, None, Some(&failure))),
+    }
+}
+
+/// The ODB landing gate. Scans every commit reachable from `source_oid` and
+/// not reachable from `target_sha` using [`RangeLimits::DEFAULT`] and always
+/// enforces (`Policy::Enforce` — no human override is exposed to batch or ODB
+/// landing paths).
+pub fn guard_land(
+    repo: &Path,
+    target_branch: &str,
+    source_oid: &str,
+    target_sha: &str,
+) -> Result<(), CommandError> {
+    guard_land_within(
+        repo,
+        target_branch,
+        source_oid,
+        target_sha,
+        RangeLimits::DEFAULT,
+    )
+}
+
+/// [`guard_land`] within `limits` rather than the default ones.
+pub fn guard_land_within(
+    repo: &Path,
+    target_branch: &str,
+    source_oid: &str,
+    target_sha: &str,
+    limits: RangeLimits,
+) -> Result<(), CommandError> {
+    let range = PushRange {
+        remote: format!("land:{target_branch}"),
+        include: vec![source_oid.to_string()],
+        exclude: vec![target_sha.to_string()],
+        non_commits: Vec::new(),
+    };
+    match scan_range(repo, &range, limits) {
+        Ok(scan) if scan.tally.is_clean() => {
+            log::info!(
+                target: "leak_scan",
+                "landing onto {target_branch} scanned clean by {ENGINE}: {} commits, {} inputs, {} lines, {} bytes in {} ms",
+                scan.commits_scanned,
+                scan.tally.inputs_scanned,
+                scan.tally.lines_scanned,
+                scan.tally.bytes_scanned,
+                scan.duration_ms
+            );
+            Ok(())
+        }
+        Ok(scan) => Err(refusal(Gate::Land, Some(&scan.tally), None)),
+        Err(failure) => Err(refusal(Gate::Land, None, Some(&failure))),
     }
 }
 

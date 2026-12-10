@@ -15,7 +15,7 @@ use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, BlobLines, Paired, RawEntry,
     SkipReason, Tally, ENGINE,
 };
-use crate::engine::git_cli::{git, git_observed, git_with_stdin};
+use crate::engine::git_cli::{git, git_observed, git_with_index, git_with_stdin};
 use crate::engine::process::{
     OutputStream, ProcessObserver, DEFAULT_TIMEOUT, MAX_DRAINED_OUTPUT_BYTES,
 };
@@ -80,13 +80,28 @@ fn diff_args<'a>(extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
 /// empty. Pass the exact pathspec strings the commit itself is given, so the
 /// scan and the commit cannot select different files.
 pub fn scan_staged(repo: &Path, pathspec: &[String]) -> Result<StagedScan, ScanFailure> {
+    scan_staged_with_index(repo, pathspec, None)
+}
+
+/// Like [`scan_staged`], optionally reading a caller-supplied index file
+/// (`GIT_INDEX_FILE` during a Git `pre-commit` hook such as `git commit -a`
+/// or `git commit <file>`).
+pub fn scan_staged_with_index(
+    repo: &Path,
+    pathspec: &[String],
+    index_file: Option<&Path>,
+) -> Result<StagedScan, ScanFailure> {
     let started = Instant::now();
-    let raw = git(repo, &diff_args(&["--raw", "-z", "--no-abbrev"], pathspec))
+    let run_diff = |args: &[&str]| match index_file {
+        Some(index) => git_with_index(repo, index, args, &[]),
+        None => git(repo, args),
+    };
+    let raw = run_diff(&diff_args(&["--raw", "-z", "--no-abbrev"], pathspec))
         .map_err(|_| ScanFailure("git could not list the staged changes".into()))?;
     let entries = parse_raw(&raw).ok_or_else(|| {
         ScanFailure("the staged-change listing was not in the expected form".into())
     })?;
-    let patch = git(repo, &diff_args(&["-p", "-U0"], pathspec))
+    let patch = run_diff(&diff_args(&["-p", "-U0"], pathspec))
         .map_err(|_| ScanFailure("git could not produce the staged diff".into()))?;
     let sections = parse_patch(&patch).map_err(|e| ScanFailure(e.describe().into()))?;
     // Both listings come from one diff queue; `pair_sections` is the one place
@@ -285,6 +300,16 @@ const NAMED_IN_MESSAGE: usize = 5;
 /// The commit gate. `Ok` means the staged changes were scanned and are clean,
 /// or a person overrode the gate.
 pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<(), CommandError> {
+    guard_commit_with_index(repo, pathspec, None, policy)
+}
+
+/// Like [`guard_commit`], optionally scanning an explicit `GIT_INDEX_FILE`.
+pub fn guard_commit_with_index(
+    repo: &Path,
+    pathspec: &[String],
+    index_file: Option<&Path>,
+    policy: Policy,
+) -> Result<(), CommandError> {
     if policy == Policy::HumanOverride {
         log::warn!(
             target: "leak_scan",
@@ -292,7 +317,7 @@ pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<
         );
         return Ok(());
     }
-    match scan_staged(repo, pathspec) {
+    match scan_staged_with_index(repo, pathspec, index_file) {
         Ok(scan) if scan.tally.is_clean() => {
             log::info!(
                 target: "leak_scan",
@@ -324,6 +349,9 @@ pub enum Gate {
     /// A push of the commits the remote does not have
     /// ([`super::range::guard_push`]).
     Push,
+    /// An ODB worktree/batch landing onto a target branch
+    /// ([`super::range::guard_land`]).
+    Land,
 }
 
 impl Gate {
@@ -342,6 +370,13 @@ impl Gate {
                 unread: "The commits this push would send could not be scanned",
                 remedy: "Each of these is in a commit the push would send, and a later commit that deletes it does not take it out of history: rewrite the commits that added it (an interactive rebase, for example) before pushing.",
                 inputs: "input the push would send",
+            },
+            Self::Land => GateWording {
+                name: "land",
+                stopped: "Landing blocked by the secret scan. Nothing was landed.",
+                unread: "The commits this landing would integrate could not be scanned",
+                remedy: "Each of these is in a commit the branch would land, and a later commit that deletes it does not take it out of history: rewrite the commits that added it before landing.",
+                inputs: "input the branch would land",
             },
         }
     }

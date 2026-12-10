@@ -3110,13 +3110,22 @@ impl SessionWatcher {
 static SESSION_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn normalize_task_environment(cmd: &mut CommandBuilder, cwd: &std::path::Path) {
+    let hooks_dir = crate::hooks::git_hooks::default_usable_hooks_dir();
+    normalize_task_environment_with_hooks_dir(cmd, cwd, hooks_dir.as_deref());
+}
+
+fn normalize_task_environment_with_hooks_dir(
+    cmd: &mut CommandBuilder,
+    cwd: &std::path::Path,
+    hooks_dir: Option<&std::path::Path>,
+) {
     // Apply only to an explicitly task-linked launch. No user shell/global
     // settings are rewritten, and credentials remain inherited by the provider.
-    let names: Vec<String> = cmd
+    let prior_env: Vec<(String, String)> = cmd
         .iter_full_env_as_str()
-        .map(|(key, _)| key.to_owned())
+        .map(|(key, val)| (key.to_owned(), val.to_owned()))
         .collect();
-    for name in names {
+    for (name, _) in &prior_env {
         if matches!(
             name.as_str(),
             "GIT_DIR"
@@ -3142,6 +3151,35 @@ fn normalize_task_environment(cmd: &mut CommandBuilder, cwd: &std::path::Path) {
     }
     cmd.env("DEVCOUNCIL_ROOT", cwd);
     cmd.env("PWD", cwd);
+    inject_managed_git_hooks_env(cmd, cwd, &prior_env, hooks_dir);
+}
+
+fn inject_managed_git_hooks_env(
+    cmd: &mut CommandBuilder,
+    cwd: &std::path::Path,
+    prior_env: &[(String, String)],
+    hooks_dir: Option<&std::path::Path>,
+) {
+    let Some(hooks_dir) = hooks_dir else {
+        return;
+    };
+    if !cwd.is_dir() {
+        return;
+    }
+    let prior_hooks_path =
+        crate::hooks::git_hooks::discover_prior_hooks_path(cwd, prior_env, hooks_dir);
+    let existing_count: usize = cmd
+        .get_env("GIT_CONFIG_COUNT")
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    cmd.env("GIT_CONFIG_COUNT", (existing_count + 1).to_string());
+    cmd.env(format!("GIT_CONFIG_KEY_{existing_count}"), "core.hooksPath");
+    cmd.env(format!("GIT_CONFIG_VALUE_{existing_count}"), hooks_dir);
+    match prior_hooks_path {
+        Some(prior) => cmd.env(crate::hooks::git_hooks::CHAIN_HOOKS_PATH_ENV, prior),
+        None => cmd.env_remove(crate::hooks::git_hooks::CHAIN_HOOKS_PATH_ENV),
+    }
 }
 
 #[cfg(test)]
@@ -3214,6 +3252,41 @@ fn task_environment_replaces_root_overrides_but_preserves_auth_and_parent_settin
         ordinary.get_env("DEVCOUNCIL_ROOT"),
         Some(OsStr::new("fixture-parent-root"))
     );
+}
+
+#[cfg(test)]
+#[test]
+fn task_environment_injects_managed_git_hooks_and_records_prior_hooks_path() {
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let managed = temp.path().join("managed-hooks");
+    std::fs::create_dir_all(&managed).unwrap();
+
+    let mut command = CommandBuilder::new("codex");
+    command.env_clear();
+    command.env("GIT_CONFIG_COUNT", "1");
+    command.env("GIT_CONFIG_KEY_0", "core.hooksPath");
+    command.env("GIT_CONFIG_VALUE_0", "/custom/team-hooks");
+    command.env("HOME", "/home/tester");
+
+    normalize_task_environment_with_hooks_dir(&mut command, &repo, Some(&managed));
+
+    assert_eq!(command.get_env("GIT_CONFIG_COUNT"), Some(OsStr::new("1")));
+    assert_eq!(
+        command.get_env("GIT_CONFIG_KEY_0"),
+        Some(OsStr::new("core.hooksPath"))
+    );
+    assert_eq!(
+        command.get_env("GIT_CONFIG_VALUE_0"),
+        Some(managed.as_os_str())
+    );
+    assert_eq!(
+        command.get_env(crate::hooks::git_hooks::CHAIN_HOOKS_PATH_ENV),
+        Some(OsStr::new("/custom/team-hooks"))
+    );
+    assert_eq!(command.get_env("HOME"), Some(OsStr::new("/home/tester")));
 }
 
 /// Whether a read error from the PTY master means the session's side closed.
@@ -5391,6 +5464,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     }
     if run_id.is_some() {
         normalize_task_environment(&mut cmd, &repo);
+    } else if container_lane.is_none() {
+        let prior_env: Vec<(String, String)> = cmd
+            .iter_full_env_as_str()
+            .map(|(key, val)| (key.to_owned(), val.to_owned()))
+            .collect();
+        let hooks_dir = crate::hooks::git_hooks::default_usable_hooks_dir();
+        inject_managed_git_hooks_env(&mut cmd, &repo, &prior_env, hooks_dir.as_deref());
     }
 
     // The shared child handle serializes termination with reaping. The reader
