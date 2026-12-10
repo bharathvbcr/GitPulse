@@ -5,11 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import {
-  readCliSchema,
-  readVendoredSchema,
-  versionToken,
-} from "./check-vendor-schema.mjs";
+import { readVendoredSchema } from "./check-vendor-schema.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = path.join(REPO, "scripts", "check-vendor-schema.mjs");
@@ -42,93 +38,25 @@ function runScript(args: string[], pathEnv: string) {
 // The fake devmap is a shell script with no extension, which Windows cannot spawn.
 const FAKE_BIN_UNSUPPORTED = process.platform === "win32";
 
-describe("check-vendor-schema", () => {
-  test("readVendoredSchema reads CURRENT_SCHEMA_VERSION from vendored devmap-store", () => {
+describe("check-vendor-schema (dc-parity wrapper)", () => {
+  test("readVendoredSchema reads CURRENT_SCHEMA_VERSION via dc-parity", () => {
     const v = readVendoredSchema();
     expect(Number.isInteger(v)).toBe(true);
     expect(v).toBeGreaterThan(0);
   });
 
-  test("versionToken parses standalone tokens and rejects glued or conflicting tokens", () => {
-    expect(
-      versionToken("devmap 0.9 (store schema 29, extract schema 102, stack lease format 2)", "extract schema"),
-    ).toBe(102);
-    expect(
-      versionToken("devmap 0.9 (store schema 29, extract schema 102, stack lease format 2)", "stack lease format"),
-    ).toBe(2);
-    expect(versionToken("/tmp/extract schema 102/bin", "extract schema")).toBeNull();
-    expect(versionToken("stack lease format 2a", "stack lease format")).toBeNull();
-    expect(versionToken("extract schema 100, extract schema 102", "extract schema")).toBeNull();
-    expect(versionToken("extract schema 102, extract schema 102", "extract schema")).toBe(102);
-  });
-
-  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema prefers doctor --json and augments extract/lease from --version", () => {
-    const { bin } = makeFakeDevmap(`
-if [ "$1" = "doctor" ]; then
-  echo '{"expected_schema_version": 29, "code_graph_schema_version": 4, "version": "0.9.1"}'
-  exit 0
-fi
-if [ "$1" = "--version" ]; then
-  echo 'devmap 0.9.1 (store schema 29, extract schema 102, stack lease format 2)'
-  exit 0
-fi
-exit 1
-`);
-    const cli = readCliSchema(bin);
-    expect(cli.available).toBe(true);
-    expect(cli.expected).toBe(29);
-    expect(cli.extract).toBe(102);
-    expect(cli.lease).toBe(2);
-    expect(cli.source).toBe("doctor");
-  });
-
-  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema falls back to --version when doctor fails", () => {
-    const { bin } = makeFakeDevmap(`
-if [ "$1" = "doctor" ]; then
-  exit 2
-fi
-if [ "$1" = "--version" ]; then
-  echo 'devmap 0.8.0 (store schema 27, extract schema 99)'
-  exit 0
-fi
-exit 1
-`);
-    const cli = readCliSchema(bin);
-    expect(cli.available).toBe(true);
-    expect(cli.expected).toBe(27);
-    expect(cli.extract).toBe(99);
-    expect(cli.lease).toBeNull();
-    expect(cli.source).toBe("version");
-  });
-
-  test("readCliSchema reports unavailable when the binary is missing", () => {
-    const missing = readCliSchema("/nonexistent/path/to/devmap-missing");
-    expect(missing.available).toBe(false);
-  });
-
-  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema reports unavailable when the output is unparseable", () => {
-    const { bin } = makeFakeDevmap(`
-if [ "$1" = "--version" ]; then
-  echo 'devmap unknown'
-  exit 0
-fi
-exit 1
-`);
-    const bad = readCliSchema(bin);
-    expect(bad.available).toBe(false);
-    expect(bad.reason).toContain("could not parse schema");
-  });
-
-  test.skipIf(FAKE_BIN_UNSUPPORTED)("CLI exits 0 on schema match and 1 on schema mismatch", () => {
-    const vendored = readVendoredSchema();
+  test.skipIf(FAKE_BIN_UNSUPPORTED)("CLI exits 0 when store, extract, and lease match and 1 when any of them disagree", () => {
+    const probe = runScript(["--allow-missing-cli", "--json"], "");
+    expect(probe.status).toBe(0);
+    const { store, extract, lease } = JSON.parse(probe.stdout).vendored_schemas;
 
     const matching = makeFakeDevmap(`
 if [ "$1" = "doctor" ]; then
-  echo '{"expected_schema_version": ${vendored}, "version": "test"}'
+  echo '{"expected_schema_version": ${store}, "version": "test"}'
   exit 0
 fi
 if [ "$1" = "--version" ]; then
-  echo 'devmap test (store schema ${vendored})'
+  echo 'devmap test (store schema ${store}, extract schema ${extract}, stack lease format ${lease})'
   exit 0
 fi
 exit 1
@@ -137,26 +65,58 @@ exit 1
     expect(okRun.status).toBe(0);
     const okJson = JSON.parse(okRun.stdout);
     expect(okJson.ok).toBe(true);
-    expect(okJson.vendored).toBe(vendored);
-    expect(okJson.cli.expected).toBe(vendored);
+    expect(okJson.vendored).toBe(store);
+    expect(okJson.cli.expected).toBe(store);
+    expect(okJson.cli.extract).toBe(extract);
+    expect(okJson.cli.lease).toBe(lease);
 
-    const mismatch = makeFakeDevmap(`
+    // Store mismatch -> exit 1
+    const storeMismatch = makeFakeDevmap(`
 if [ "$1" = "doctor" ]; then
-  echo '{"expected_schema_version": ${vendored + 1}, "version": "future"}'
+  echo '{"expected_schema_version": ${store + 1}, "version": "future"}'
   exit 0
 fi
 if [ "$1" = "--version" ]; then
-  echo 'devmap future (store schema ${vendored + 1})'
+  echo 'devmap future (store schema ${store + 1}, extract schema ${extract}, stack lease format ${lease})'
   exit 0
 fi
 exit 1
 `);
-    const failRun = runScript(["--json"], `${mismatch.dir}:/usr/bin:/bin`);
-    expect(failRun.status).toBe(1);
-    const failJson = JSON.parse(failRun.stdout);
-    expect(failJson.ok).toBe(false);
-    expect(failJson.vendored).toBe(vendored);
-    expect(failJson.cli.expected).toBe(vendored + 1);
+    const storeFail = runScript(["--json"], `${storeMismatch.dir}:/usr/bin:/bin`);
+    expect(storeFail.status).toBe(1);
+    expect(JSON.parse(storeFail.stdout).ok).toBe(false);
+
+    // Extract mismatch -> exit 1
+    const extractMismatch = makeFakeDevmap(`
+if [ "$1" = "doctor" ]; then
+  echo '{"expected_schema_version": ${store}, "version": "future"}'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  echo 'devmap future (store schema ${store}, extract schema ${extract + 1}, stack lease format ${lease})'
+  exit 0
+fi
+exit 1
+`);
+    const extractFail = runScript(["--json"], `${extractMismatch.dir}:/usr/bin:/bin`);
+    expect(extractFail.status).toBe(1);
+    expect(JSON.parse(extractFail.stdout).ok).toBe(false);
+
+    // Lease mismatch -> exit 1
+    const leaseMismatch = makeFakeDevmap(`
+if [ "$1" = "doctor" ]; then
+  echo '{"expected_schema_version": ${store}, "version": "future"}'
+  exit 0
+fi
+if [ "$1" = "--version" ]; then
+  echo 'devmap future (store schema ${store}, extract schema ${extract}, stack lease format ${lease + 1})'
+  exit 0
+fi
+exit 1
+`);
+    const leaseFail = runScript(["--json"], `${leaseMismatch.dir}:/usr/bin:/bin`);
+    expect(leaseFail.status).toBe(1);
+    expect(JSON.parse(leaseFail.stdout).ok).toBe(false);
   });
 
   test("CLI enforces --allow-missing-cli and rejects unknown flags", () => {

@@ -1,36 +1,25 @@
 #!/usr/bin/env node
 /**
- * Fail when the linked / installed schema versions disagree.
+ * Fail when the vendored DevMap schemas (store, extract, lease) disagree with
+ * the installed `devmap` CLI.
  *
- * GitPulse vendors `devmap-store` and reads maps the CLI built. A silent drift
- * between those two is exactly how the panel went dead at schema 11 vs 19.
- * This check makes that a CI failure instead of a blank HealthPanel.
+ * Thin wrapper around DevCouncil's compiled `dc-parity --vendor-check` binary.
+ * Zero JavaScript regex parsing of Rust source files lives here.
  *
- * When `devmap` is not on PATH the CLI half is reported as unavailable — never
- * as a pass. A check that could not run must not look like one that ran clean.
- *
- * Exit: 0 match · 1 mismatch or unavailable CLI when required · 2 usage error.
+ * Exit: 0 match · 1 mismatch or unavailable CLI when required · 2 usage / error.
  */
-import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveDcParity } from "./dc-parity-runner.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SCHEMA_RS = path.join(
-  REPO,
-  "src-tauri",
-  "vendored",
-  "devmap-store",
-  "src",
-  "schema.rs",
-);
 
 function usage() {
   return formatUsage({
     name: "check-vendor-schema",
-    summary: "Pin vendored CURRENT_SCHEMA_VERSION against the installed devmap CLI.",
+    summary: "Pin vendored DevMap schemas (store, extract, lease) against the installed devmap CLI via dc-parity.",
     flags: [
       { flag: "--allow-missing-cli", description: "Pass when `devmap` is not installed (CI without the CLI)" },
       { flag: "--json", description: "Machine-readable output" },
@@ -40,99 +29,30 @@ function usage() {
   });
 }
 
-export function readVendoredSchema() {
-  if (!existsSync(SCHEMA_RS)) {
-    throw new Error(`missing ${SCHEMA_RS}; run bun run vendor`);
-  }
-  const text = readFileSync(SCHEMA_RS, "utf8");
-  const match = /pub const CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*(\d+)/.exec(text);
-  if (!match) {
-    throw new Error(`CURRENT_SCHEMA_VERSION not found in ${SCHEMA_RS}`);
-  }
-  return Number(match[1]);
-}
-
 /**
- * The number a `--version` line prints after `label` (`extract schema N`,
- * `stack lease format N`), or null. The token must stand alone: not glued to a
- * path or word on its left, and ended by whitespace, `,`, `;`, `)` or the end
- * of the line, so `format 2a` and a phrase inside a path are not read. Two
- * occurrences that disagree say nothing, rather than letting the first win.
+ * Reads the vendored `CURRENT_SCHEMA_VERSION` via `dc-parity --vendor-check`.
  *
- * @param {string} line
- * @param {string} label
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {number}
  */
-export function versionToken(line, label) {
-  const found = new Set(
-    [...line.matchAll(new RegExp(String.raw`(?<![\w./\\~-])${label} (\d+)(?=$|[\s,;)])`, "gi"))].map((match) => Number(match[1])),
+export function readVendoredSchema(env = process.env) {
+  const located = resolveDcParity(env);
+  if ("error" in located) {
+    throw new Error(located.error);
+  }
+  const run = spawnSync(
+    located.bin,
+    ["--vendor-check", "--allow-missing-cli", "--json", "--waylode", REPO],
+    { cwd: REPO, encoding: "utf8", env, timeout: 30_000 },
   );
-  return found.size === 1 ? [...found][0] : null;
-}
-
-const leaseFormat = (/** @type {string} */ line) => versionToken(line, "stack lease format");
-const extractSchema = (/** @type {string} */ line) => versionToken(line, "extract schema");
-
-/** @param {string} [bin] the devmap to ask; PATH's by default */
-export function readCliSchema(bin = "devmap") {
-  // Prefer `devmap doctor --json` (binary-declared expected_schema_version).
-  // Fall back to `--version` prose only when doctor is absent (older installs).
-  const doctor = spawnSync(bin, ["doctor", "--json"], {
-    encoding: "utf8",
-    cwd: REPO,
-    timeout: 30_000,
-  });
-  if (!doctor.error && doctor.status === 0) {
-    try {
-      const parsed = JSON.parse((doctor.stdout || "").trim().split("\n").pop() || "");
-      if (typeof parsed.expected_schema_version === "number") {
-        // doctor does not name the extraction schema; the --version line may.
-        const line = spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 15_000 });
-        const extract = line.status === 0 ? extractSchema(line.stdout || "") : null;
-        return {
-          available: true,
-          extract,
-          lease: line.status === 0 ? leaseFormat(line.stdout || "") : null,
-          expected: parsed.expected_schema_version,
-          versionLine: `doctor expected_schema_version ${parsed.expected_schema_version} (code_graph ${parsed.code_graph_schema_version ?? "?"}, version ${parsed.version ?? "?"})`,
-          source: "doctor",
-        };
-      }
-    } catch (e) {
-      // Fall through to --version scrape.
-    }
+  if (run.error) {
+    throw new Error(`dc-parity failed: ${run.error.message}`);
   }
-
-  const which = spawnSync(bin, ["--version"], { encoding: "utf8" });
-  if (which.error || which.status !== 0) {
-    return {
-      available: false,
-      reason: which.stderr?.trim() || which.error?.message || "devmap not found",
-    };
+  const parsed = JSON.parse((run.stdout || "").trim());
+  if (typeof parsed.vendored !== "number" || parsed.vendored <= 0) {
+    throw new Error(parsed.error || "dc-parity returned no vendored schema number");
   }
-  const versionLine = (which.stdout || "").trim();
-  const fromVersion = /store schema (\d+)/i.exec(versionLine);
-  // Optional: printed only by a devmap that names its extraction schema.
-  const extract = extractSchema(versionLine);
-  let expected = fromVersion ? Number(fromVersion[1]) : null;
-  try {
-    const status = execFileSync(bin, ["status", "--json", "--progress", "never"], {
-      encoding: "utf8",
-      cwd: REPO,
-      timeout: 30_000,
-    });
-    const parsed = JSON.parse(status);
-    if (typeof parsed.expected_schema_version === "number") {
-      expected = parsed.expected_schema_version;
-    } else if (typeof parsed.schema_version === "number" && expected == null) {
-      expected = parsed.schema_version;
-    }
-  } catch {
-    // status may fail with no store; the --version line is still authoritative for the binary.
-  }
-  if (expected == null) {
-    return { available: false, reason: `could not parse schema from: ${versionLine}` };
-  }
-  return { available: true, expected, versionLine, source: "version", extract, lease: leaseFormat(versionLine) };
+  return parsed.vendored;
 }
 
 /** @param {string[]} argv */
@@ -152,47 +72,34 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
 
-  let vendored;
-  try {
-    vendored = readVendoredSchema();
-  } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+  const located = resolveDcParity(process.env);
+  if ("error" in located) {
+    if (asJson) console.log(JSON.stringify({ ok: false, error: located.error }));
+    else console.error(`FAIL: ${located.error}`);
+    return 2;
+  }
+
+  const args = ["--vendor-check", "--waylode", REPO];
+  if (allowMissing) args.push("--allow-missing-cli");
+  if (asJson) args.push("--json");
+
+  const run = spawnSync(located.bin, args, {
+    cwd: REPO,
+    encoding: "utf8",
+    env: process.env,
+    timeout: 60_000,
+  });
+
+  if (run.error) {
+    const msg = `dc-parity failed: ${run.error.message}`;
     if (asJson) console.log(JSON.stringify({ ok: false, error: msg }));
     else console.error(`FAIL: ${msg}`);
     return 2;
   }
 
-  const cli = readCliSchema();
-  const result = {
-    ok: false,
-    vendored,
-    cli,
-  };
-
-  if (!cli.available) {
-    result.ok = allowMissing;
-    if (asJson) console.log(JSON.stringify(result));
-    else if (allowMissing) {
-      console.log(`OK: vendored schema ${vendored}; CLI unavailable (${cli.reason}) — allowed`);
-    } else {
-      console.error(`FAIL: vendored schema ${vendored}; CLI unavailable (${cli.reason})`);
-      console.error("Install `devmap` or pass --allow-missing-cli");
-    }
-    return result.ok ? 0 : 1;
-  }
-
-  result.ok = cli.expected === vendored;
-  if (asJson) {
-    console.log(JSON.stringify(result));
-  } else if (result.ok) {
-    console.log(`OK: vendored schema ${vendored} matches CLI (${cli.versionLine})`);
-  } else {
-    console.error(
-      `FAIL: vendored schema ${vendored} != CLI expected ${cli.expected} (${cli.versionLine})`,
-    );
-    console.error("Re-vendor from DevCouncil: GITPULSE_DEVCOUNCIL_ROOT=… bun run vendor");
-  }
-  return result.ok ? 0 : 1;
+  if (run.stdout) process.stdout.write(run.stdout);
+  if (run.stderr) process.stderr.write(run.stderr);
+  return run.status ?? 2;
 }
 
 if (import.meta.url === `file://${process.argv[1]}` || process.argv[1]?.endsWith("check-vendor-schema.mjs")) {
