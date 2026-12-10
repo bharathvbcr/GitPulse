@@ -586,6 +586,10 @@ export function buildMenuState(
   allow("stash", mutable && changes > 0);
   allow("stash-pop", mutable && !repo.stashFailed && repo.stashEntries.length > 0);
   allow("quick-commit", mutable && changes > 0);
+  allow("export-commit-patch", loaded);
+  allow("export-diff-patch", worktree && changes > 0);
+  allow("apply-patch", mutable);
+  allow("apply-mailbox", mutable);
   allow("stage-all", worktree && repo.statuses.some(hasUnstagedChanges));
   allow("unstage-all", worktree && repo.statuses.some((file) => file.is_staged));
   for (const action of ["continue", "abort", "skip"] as const) {

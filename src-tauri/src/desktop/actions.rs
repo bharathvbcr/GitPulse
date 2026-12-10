@@ -62,6 +62,10 @@ pub const STASH: &str = "stash";
 pub const STASH_POP: &str = "stash-pop";
 pub const QUICK_COMMIT: &str = "quick-commit";
 pub const REBASE: &str = "rebase";
+pub const EXPORT_COMMIT_PATCH: &str = "export-commit-patch";
+pub const EXPORT_DIFF_PATCH: &str = "export-diff-patch";
+pub const APPLY_PATCH: &str = "apply-patch";
+pub const APPLY_MAILBOX: &str = "apply-mailbox";
 pub const PALETTE: &str = "palette";
 pub const FOCUS_FILTER: &str = "focus-filter";
 pub const OPEN_RECENT: &str = "open-recent";
@@ -191,6 +195,10 @@ pub enum NativeAction {
     StashPop,
     QuickCommit,
     Rebase,
+    ExportCommitPatch,
+    ExportDiffPatch,
+    ApplyPatch,
+    ApplyMailbox,
     Palette,
     FocusFilter,
     OpenRecent(String),
@@ -275,6 +283,10 @@ impl NativeAction {
             STASH_POP => Self::StashPop,
             QUICK_COMMIT => Self::QuickCommit,
             REBASE => Self::Rebase,
+            EXPORT_COMMIT_PATCH => Self::ExportCommitPatch,
+            EXPORT_DIFF_PATCH => Self::ExportDiffPatch,
+            APPLY_PATCH => Self::ApplyPatch,
+            APPLY_MAILBOX => Self::ApplyMailbox,
             PALETTE => Self::Palette,
             FOCUS_FILTER => Self::FocusFilter,
             CLOSE_TAB => Self::CloseTab,
@@ -350,6 +362,10 @@ impl NativeAction {
             Self::StashPop => STASH_POP,
             Self::QuickCommit => QUICK_COMMIT,
             Self::Rebase => REBASE,
+            Self::ExportCommitPatch => EXPORT_COMMIT_PATCH,
+            Self::ExportDiffPatch => EXPORT_DIFF_PATCH,
+            Self::ApplyPatch => APPLY_PATCH,
+            Self::ApplyMailbox => APPLY_MAILBOX,
             Self::Palette => PALETTE,
             Self::FocusFilter => FOCUS_FILTER,
             Self::OpenRecent(_) => OPEN_RECENT,

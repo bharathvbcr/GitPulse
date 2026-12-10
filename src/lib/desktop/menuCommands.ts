@@ -129,6 +129,24 @@ export function createMenuCommands(deps: MenuCommandDeps = defaultMenuCommandDep
       if (!name || name === branch || !stillCurrent(state, "rename-branch")) return;
       await outcome(() => deps.repo.renameBranch(branch, name), `Renamed branch to ${name}`);
     }),
+    // The native Repository menu's patch items open the merged Patch Drawer
+    // (#978) preset to the matching tab, source and apply mode.
+    exportCommitPatch: () => run("export-commit-patch", async (state) => {
+      if (!state.currentPath) return;
+      openPatchDrawer({ tab: "export", commitId: state.selectedCommitId, source: "single_commit" });
+    }),
+    exportDiffPatch: () => run("export-diff-patch", async (state) => {
+      if (!state.currentPath) return;
+      openPatchDrawer({ tab: "export", source: "working_tree" });
+    }),
+    applyPatch: () => run("apply-patch", async (state) => {
+      if (!state.currentPath) return;
+      openPatchDrawer({ tab: "apply", applyMode: "working_tree" });
+    }),
+    applyMailbox: () => run("apply-mailbox", async (state) => {
+      if (!state.currentPath) return;
+      openPatchDrawer({ tab: "apply", applyMode: "mailbox" });
+    }),
     operationContinue: operate("continue"), operationAbort: operate("abort"), operationSkip: operate("skip"),
     openPatchDrawer: (tab?: PatchDrawerTab) => run("patch-drawer", async (state) => {
       openPatchDrawer({ tab: tab ?? "export", commitId: state.selectedCommitId });

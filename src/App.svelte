@@ -207,6 +207,7 @@
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
   const loadPatchDrawer = () => import("./lib/components/PatchDrawer.svelte");
+  import type { PatchApplyMode, PatchDrawerOpenDetail, PatchExportSource } from "./lib/patches/types";
   // Opened from the first-run card, the tools panels and the palette, never
   // at startup; it renders nothing until `onboardingStore.wizard.open`.
   const loadSetupWizard = () => import("./lib/components/onboarding/SetupWizard.svelte");
@@ -324,6 +325,8 @@
   let isPatchDrawerOpen = $state(false);
   let patchDrawerTab = $state<"export" | "apply">("export");
   let patchDrawerCommitId = $state<string | null>(null);
+  let patchDrawerSource = $state<PatchExportSource | null>(null);
+  let patchDrawerApplyMode = $state<PatchApplyMode | null>(null);
 
   // One latch per overlay: false until the first open, true forever after.
   // Unmounting on close would cut the exit transition and re-fetch nothing
@@ -346,9 +349,11 @@
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
   function openPatchDrawerEvent(event: Event) {
-    const detail = (event as CustomEvent<{ tab?: "export" | "apply"; commitId?: string | null }>).detail;
+    const detail = (event as CustomEvent<PatchDrawerOpenDetail>).detail;
     patchDrawerTab = detail?.tab === "apply" ? "apply" : "export";
     patchDrawerCommitId = typeof detail?.commitId === "string" && detail.commitId.length > 0 ? detail.commitId : null;
+    patchDrawerSource = detail?.source ?? null;
+    patchDrawerApplyMode = detail?.applyMode ?? null;
     isPatchDrawerOpen = true;
   }
 
@@ -2430,7 +2435,7 @@
       />
     {/if}
     {#if patchDrawerMounted}
-      <LazyMount load={loadPatchDrawer} name="Patches" props={{ isOpen: isPatchDrawerOpen, initialTab: patchDrawerTab, initialCommitId: patchDrawerCommitId, onClose: () => (isPatchDrawerOpen = false) }} />
+      <LazyMount load={loadPatchDrawer} name="Patches" props={{ isOpen: isPatchDrawerOpen, initialTab: patchDrawerTab, initialCommitId: patchDrawerCommitId, initialSource: patchDrawerSource, initialApplyMode: patchDrawerApplyMode, onClose: () => (isPatchDrawerOpen = false) }} />
     {/if}
     <LeaderHud />
     <Tooltip />
