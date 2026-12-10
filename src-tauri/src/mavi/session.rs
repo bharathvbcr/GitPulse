@@ -121,6 +121,9 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// True while a transient SSH transport drop is actively reconnecting.
+    #[serde(default)]
+    pub reconnecting: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -226,6 +229,8 @@ pub(crate) struct Session {
     /// The conversation this session was started to resume, for the
     /// one-process-per-conversation check before its `init` line arrives.
     pub resumed: Option<String>,
+    /// The page's stable thread key (used as the disk replay cache key).
+    thread_key: Mutex<Option<String>>,
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
@@ -326,6 +331,7 @@ impl Session {
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resumed,
+            thread_key: Mutex::new(None),
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
@@ -467,6 +473,7 @@ impl Session {
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exited: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             resumed,
+            thread_key: Mutex::new(None),
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
@@ -729,6 +736,76 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            reconnecting: core.reconnecting,
+        }
+    }
+
+    pub(crate) fn set_thread_key(&self, key: Option<String>) {
+        *self.thread_key.lock().unwrap_or_else(|p| p.into_inner()) = key
+            .map(|k| k.trim().to_owned())
+            .filter(|k| super::cache::valid_thread_key(k));
+    }
+
+    /// Snapshots the session's replay ring to `<config dir>/mavi-cache/<thread_key>.jsonl`.
+    pub(crate) fn persist_cache(&self) {
+        let Some(key) = self
+            .thread_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let (conversation_id, turns, entries) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let entries: Vec<MaviEntry> = core.ring.iter().cloned().collect();
+            (core.conversation_id.clone(), core.turns, entries)
+        };
+        if let Err(err) =
+            super::cache::save_snapshot(&key, conversation_id.as_deref(), turns, &entries)
+        {
+            log::warn!(target: "mavi", "Could not persist Mavi replay cache for {key}: {err}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persist_cache_in(&self, dir: &std::path::Path) -> Result<(), String> {
+        let Some(key) = self
+            .thread_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        else {
+            return Ok(());
+        };
+        let (conversation_id, turns, entries) = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            let entries: Vec<MaviEntry> = core.ring.iter().cloned().collect();
+            (core.conversation_id.clone(), core.turns, entries)
+        };
+        super::cache::save_snapshot_in(
+            dir,
+            &key,
+            conversation_id.as_deref(),
+            turns,
+            &entries,
+            super::cache::MAX_THREAD_CACHE_BYTES,
+            super::cache::MAX_CACHED_THREADS,
+            super::cache::MAX_TOTAL_CACHE_BYTES,
+        )
+    }
+
+    fn drain_processor(&self) {
+        let sender = self
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(tx) = sender {
+            let (taken_tx, taken_rx) = mpsc::channel();
+            if tx.send(Msg::Drained(taken_tx)).is_ok() {
+                let _ = taken_rx.recv_timeout(Duration::from_millis(500));
+            }
         }
     }
 
@@ -1352,6 +1429,7 @@ impl Session {
                     // turn's files) are pushed and emitted by their sender.
                     self.events.lock().unwrap_or_else(|p| p.into_inner()).take();
                     self.flush(&mut batch, &mut status_dirty);
+                    self.persist_cache();
                     break;
                 }
                 Some(Msg::Drained(taken)) => {
@@ -1413,8 +1491,11 @@ impl Session {
         let prepared = wire::prepare(line);
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         core.last_activity_ms = now_ms();
-        core.reconnecting = false;
         let mut dirty = false;
+        if core.reconnecting {
+            core.reconnecting = false;
+            dirty = true;
+        }
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
@@ -1664,6 +1745,11 @@ impl Session {
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
                 self.note("mavi_turn_files", files);
             }
+            let me = Arc::clone(self);
+            let _ = crate::supervisor::spawn_one_of_many("mavi-cache", SUBSYSTEM, move || {
+                me.drain_processor();
+                me.persist_cache();
+            });
             return;
         };
         let target = self.target.clone();
@@ -1687,6 +1773,8 @@ impl Session {
                 }
             }
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
+            me.drain_processor();
+            me.persist_cache();
         });
     }
 }
@@ -2260,6 +2348,147 @@ read hold
             lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
         });
         assert_eq!(session.summary().phase, MaviPhase::Ended);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_reconnect_emits_reconnecting_summary_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("reconnecting-flag.txt");
+        let marker_first = marker.clone();
+        let make_cmd = move |conv_id: Option<&str>, _mode: &str| -> Result<Command, String> {
+            let marker_path = marker_first.to_string_lossy().into_owned();
+            let conv = conv_id.unwrap_or("none").to_owned();
+            let script = format!(
+                r#"
+count=$(wc -l < "{marker_path}" 2>/dev/null || echo 0)
+count=$((count + 1))
+echo "attempt:$count conv:{conv}" >> "{marker_path}"
+if [ "$count" -eq 1 ]; then
+  read first
+  echo '{{"type":"system","subtype":"init","session_id":"1d235a3d-03cf-44a9-ad04-effb59321456","tools":[]}}'
+  echo 'Connection closed by remote host' >&2
+  exit 255
+fi
+read hold
+"#
+            );
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &script]).current_dir(dir.path());
+            Ok(cmd)
+        };
+        let initial = make_cmd(None, "ask").unwrap();
+        let (emit, seen) = collector();
+        let policy = ReconnectPolicy {
+            delays: vec![Duration::from_millis(20)],
+            factory: Arc::new(make_cmd),
+        };
+        let session = Session::spawn_with_reconnect(
+            "ssh-reconnecting-flag".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+
+        assert!(!session.summary().reconnecting);
+        session.send("hello before drop").unwrap();
+
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_reconnected")
+        });
+
+        let saw_reconnecting_true = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(n, v)| *n == STATUS_EVENT && v["reconnecting"].as_bool() == Some(true));
+        assert!(
+            saw_reconnecting_true,
+            "expected STATUS_EVENT with reconnecting=true during SSH flap"
+        );
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || !session.summary().reconnecting
+        ));
+
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
+        assert!(!session.summary().reconnecting);
+        assert_eq!(session.summary().phase, MaviPhase::Ended);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_cache_in_round_trips_turn_files_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "read hold"]).current_dir(dir.path());
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "mavi-cache-rt".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.set_thread_key(Some("thread-roundtrip".into()));
+        session.note(
+            "mavi_user",
+            json!({
+                "turn": 1,
+                "text": "token ghp_0123456789abcdefghijklmnopqrstuvwxyz",
+                "at": 100
+            }),
+        );
+        session.note(
+            "mavi_turn_files",
+            json!({
+                "turn": 1,
+                "available": true,
+                "partial": false,
+                "moved": [{ "path": "src/lib.rs", "code": " M" }]
+            }),
+        );
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_turn_files")
+        });
+
+        session.persist_cache_in(dir.path()).unwrap();
+
+        let loaded = super::super::cache::load_history_in(dir.path(), "thread-roundtrip", None)
+            .expect("expected cached history to load");
+        assert!(loaded
+            .lines
+            .iter()
+            .any(|l| l.contains("mavi_turn_files") && l.contains("src/lib.rs")));
+        assert!(
+            loaded
+                .lines
+                .iter()
+                .all(|l| !l.contains("ghp_0123456789abcdefghijklmnopqrstuvwxyz")),
+            "credentials must be redacted before writing replay cache"
+        );
+
+        session.stop();
+        wait_for(&seen, |s| {
+            lines_of(s).iter().any(|l| l["type"] == "mavi_exit")
+        });
     }
 
     #[cfg(unix)]

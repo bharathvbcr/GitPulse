@@ -10,6 +10,7 @@ const host = vi.hoisted(() => ({
 
 vi.mock("./client", () => ({
   MAVI_MODES: [],
+  MAVI_SSH_MODES: ["inspect", "ask", "edit"],
   onMaviEvents: async () => () => {},
   onMaviStatus: async () => () => {},
   maviClient: {
@@ -31,8 +32,11 @@ vi.mock("./client", () => ({
       exit: null,
       exit_ok: true,
       last_turn: null,
+      reconnecting: false,
     })),
     events: vi.fn(async () => ({ entries: [], next_seq: 1, summary: null })),
+    cachedEvents: vi.fn(async () => []),
+    forgetCache: vi.fn(async () => {}),
     send: vi.fn(async () => 1),
     answer: vi.fn(async () => {}),
     interrupt: vi.fn(async () => {}),

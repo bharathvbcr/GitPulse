@@ -103,6 +103,70 @@ describe("replay without deltas", () => {
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "again", turn: 2 }), 4);
     expect(state.items).toHaveLength(1);
   });
+
+  it("voids open approval cards, clears streaming indicators, and renders notices on SSH reconnect", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "deploy", turn: 1 }), 1);
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "message_start", message: { id: "m1" } },
+      }),
+      2,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      }),
+      3,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Working..." } },
+      }),
+      4,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "assistant",
+        message: { id: "m1", content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "ls" } }] },
+      }),
+      5,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "control_request",
+        request_id: "r1",
+        request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "t1", input: { command: "ls" } },
+      }),
+      6,
+    );
+    expect(openApprovals(state)).toHaveLength(1);
+    expect(state.items.some((i) => i.kind === "assistant" && i.streaming)).toBe(true);
+
+    applyLine(state, JSON.stringify({ type: "mavi_reconnecting", attempt: 1, max: 3 }), 7);
+    expect(openApprovals(state)).toHaveLength(0);
+    const bash = tools(state).find((t) => t.id === "t1")!;
+    expect(bash.approval?.state).toBe("void");
+    expect(bash.status).toBe("interrupted");
+    expect(state.items.some((i) => i.kind === "assistant" && i.streaming)).toBe(false);
+    expect(state.activity).toBeNull();
+    expect(
+      state.items.some((i) => i.kind === "notice" && i.tone === "warn" && i.text.includes("reconnecting (attempt 1 of 3)")),
+    ).toBe(true);
+
+    applyLine(state, JSON.stringify({ type: "mavi_reconnected", attempt: 2 }), 8);
+    expect(
+      state.items.some((i) => i.kind === "notice" && i.tone === "info" && i.text.includes("SSH connection restored after 2 attempts")),
+    ).toBe(true);
+  });
 });
 
 describe("approvals and live changes", () => {

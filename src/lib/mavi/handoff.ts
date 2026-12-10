@@ -27,27 +27,14 @@ import { repoStore } from "../stores/repoStore";
 import { maviStore } from "./store.svelte";
 import { maviClient, type MaviModeId } from "./client";
 import type { ThreadRecord } from "./threads";
+import { terminalHolding } from "./terminalGuard";
+
+export { terminalHolding };
 
 /** The host's own bound on live threads (`MAX_LIVE` in src-tauri/src/mavi/mod.rs). */
 export const MAX_LIVE_THREADS = 12;
 
 export type HandoffResult = { ok: true; note?: string } | { ok: false; reason: string };
-
-/** The terminal tab running `conversationId`, if one is live. */
-export function terminalHolding(
-  conversationId: string,
-  records: readonly TerminalSessionRecord[] = get(terminalSessions),
-  byTerminal: (ptyId: string) => { sessionId: string } | undefined = (id) => hostedClaude.byTerminal(id),
-): TerminalSessionRecord | null {
-  const id = conversationId.toLowerCase();
-  for (const record of runningAgents(records)) {
-    if (record.launcher !== "claude" || !record.sessionId) continue;
-    // An ended tab keeps its record (and session id) until it is closed.
-    if (record.status === "exited" || record.status === "error") continue;
-    if (byTerminal(record.sessionId)?.sessionId?.toLowerCase() === id) return record;
-  }
-  return null;
-}
 
 /** Whether "Continue in terminal" can be offered now, and why not when it cannot. */
 export function canContinueInTerminal(record: ThreadRecord): HandoffResult {
