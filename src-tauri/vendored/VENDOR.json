@@ -875,6 +875,33 @@
         "src/rename.rs": "3864ef82dcaca7c2b4271c52a865a93342543fce1ba043a611d89b887b35b1ec",
         "src/search.rs": "d98ad7b98f7176d7116993b51a8f54f38d53153ea8bff41ccc51693872529c5c"
       }
+    },
+    {
+      "name": "mcp-negotiation",
+      "origin": {
+        "repo": "devcouncil",
+        "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
+        "path": "rust/mcp-negotiation",
+        "commit": "8f7a172435a5c0f83a95c1815da6ca38d0342c4d"
+      },
+      "omitted": [
+        "tests/",
+        "[dev-dependencies]"
+      ],
+      "rewrites": [
+        "package.version = \"0.2.5\"",
+        "package.edition = \"2021\"",
+        "package.rust-version = \"1.100\"",
+        "package.license = \"MIT OR Apache-2.0\"",
+        "package.repository = \"https://github.com/bharathvbcr/DevCouncil\"",
+        "dependencies.serde from the workspace",
+        "dependencies.serde_json from the workspace",
+        "inlined [lints] from the workspace"
+      ],
+      "files": {
+        "Cargo.toml": "46fb4b14ce4ea37d3432e31018d1bfa6db8c2e0bc77e4570a9178bd9f2b620d4",
+        "src/lib.rs": "81d20cceb4c941bce6c5b2c8079f93e18c4dc978ef5660d5dca544718f3b97b0"
+      }
     }
   ],
   "contracts": {

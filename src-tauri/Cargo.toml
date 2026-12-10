@@ -184,6 +184,11 @@ dc-glob = { path = "vendored/dc-glob" }
 # never takes an execution lease.
 dc-store = { path = "vendored/dc-store" }
 
+# Shared dual-era MCP protocol negotiation (version lists, `_meta` validation,
+# era classification, and `initialize` negotiation) owned by DevCouncil so
+# waylode-mcp and devmap-serve cannot drift apart.
+mcp-negotiation = { path = "vendored/mcp-negotiation" }
+
 # Code-graph queries, answered in-process against DevCouncil's persisted map.
 #
 # `default-features = false` turns off devmap's parsing frontend: GitPulse

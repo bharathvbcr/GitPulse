@@ -121,8 +121,9 @@ pub(crate) fn read_caller_env<T>(read: impl FnOnce() -> T) -> T {
     read()
 }
 
-/// MCP 2.0 / 2026-07-28. The only modern version this build speaks.
-pub const PROTOCOL_VERSION: &str = "2026-07-28";
+/// MCP 2.0 / 2026-07-28. Owned by [`mcp_negotiation`] so Waylode and DevMap
+/// cannot drift apart on protocol versions.
+pub const PROTOCOL_VERSION: &str = mcp_negotiation::LATEST_MODERN_VERSION;
 pub const SERVER_NAME: &str = "waylode-mcp";
 
 /// Opt-in environment flag to advertise deprecated `gitpulse_*` tool aliases
@@ -146,12 +147,11 @@ pub(crate) fn suppress_devmap_tools() -> bool {
     crate::env_compat::is_truthy_compat(NO_DEVMAP_ENV, LEGACY_NO_DEVMAP_ENV)
 }
 
-/// Legacy handshake-based revisions this binary still answers, newest first.
-/// The first is what an `initialize` for any version not listed here is answered
-/// with: the lifecycle spec says the server "MUST respond with another protocol
-/// version it supports. This SHOULD be the *latest* version supported by the
-/// server", and it is the client's job to disconnect if it cannot use it.
-pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// Legacy handshake-based revisions this binary answers, ordered oldest to
+/// newest (matching [`mcp_negotiation::HANDSHAKE_PROTOCOL_VERSIONS`]).
+/// An `initialize` asking for any unlisted or absent revision is counter-offered
+/// [`mcp_negotiation::LATEST_HANDSHAKE_VERSION`].
+pub const LEGACY_VERSIONS: &[&str] = mcp_negotiation::HANDSHAKE_PROTOCOL_VERSIONS;
 
 /// Largest single JSON-RPC message, in either direction, matching the harness
 /// sidecar's frame cap. The one owner of the figure: the transport refuses to
@@ -5932,7 +5932,7 @@ fn discover_result(modern: bool) -> Value {
         envelope(
             modern,
             json!({
-                "supportedVersions": [PROTOCOL_VERSION],
+                "supportedVersions": mcp_negotiation::MODERN_PROTOCOL_VERSIONS,
                 "capabilities": capabilities(),
                 "instructions": "Waylode control plane (95 canonical tools by default: 80 waylode_* + 15 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Use `devmap_*` for code-graph queries (search, impact with optional `layers: true`, dependencies, trace, dead symbols, neighbors, explore, affected tests, clones, preview, status, ask_evidence, doc_drift) and `devmap_blast` / `devmap_suspects` (or `waylode_codeintel_blast` / `waylode_codeintel_suspects`) for Git-integrated analysis; other upstream `devmap_*` tools return an in-band error naming their `devmap` CLI fallback. Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_forge_snapshot, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_browser_session_list, waylode_browser_session_inspect, waylode_browser_session_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_list_refs, waylode_codeintel_suspects, waylode_codeintel_blast, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_cache_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_browser_patch, waylode_browser_close, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
@@ -10069,49 +10069,13 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
     }))
 }
 
-fn meta_object(params: &Value) -> Option<&Value> {
-    params.get("_meta")
-}
-
-fn requested_version(params: &Value) -> Option<&str> {
-    meta_object(params)?
-        .get("io.modelcontextprotocol/protocolVersion")?
-        .as_str()
-}
-
-fn has_client_capabilities(params: &Value) -> bool {
-    meta_object(params)
-        .and_then(|m| m.get("io.modelcontextprotocol/clientCapabilities"))
-        .is_some()
-}
-
-fn is_modern_request(params: &Value) -> bool {
-    requested_version(params).is_some()
-}
-
-fn unsupported_version(id: Value, requested: &str) -> JsonRpcResponse {
+fn invalid_params(id: Value, message: impl Into<String>) -> JsonRpcResponse {
     err(
         id,
-        -32022,
-        "Unsupported protocol version",
-        Some(json!({
-            "supported": [PROTOCOL_VERSION],
-            "requested": requested
-        })),
-    )
-}
-
-fn missing_meta(id: Value, field: &str) -> JsonRpcResponse {
-    err(
-        id,
-        -32602,
-        format!("Invalid params: missing _meta.{field}"),
+        mcp_negotiation::codes::INVALID_PARAMS as i32,
+        message,
         None,
     )
-}
-
-fn invalid_params(id: Value, message: impl Into<String>) -> JsonRpcResponse {
-    err(id, -32602, message, None)
 }
 
 /// A request that cleared every header check and is ready to be executed.
@@ -10251,70 +10215,76 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
         ));
     }
 
-    let modern = is_modern_request(&req.params);
-    if modern {
-        let version = requested_version(&req.params).unwrap_or("");
-        if version != PROTOCOL_VERSION {
-            return Accepted::Answered(unsupported_version(id, version));
+    let decision = match mcp_negotiation::decide_request(&req.method, Some(&req.params)) {
+        Ok(decision) => decision,
+        Err(refusal) => {
+            return Accepted::Answered(err(id, refusal.code as i32, refusal.message, refusal.data));
         }
-        if !has_client_capabilities(&req.params) {
-            return Accepted::Answered(missing_meta(
-                id,
-                "io.modelcontextprotocol/clientCapabilities",
-            ));
-        }
-        *era = Era::Modern;
-        if req.method == "initialize" {
-            return Accepted::Answered(err(
-                id,
-                -32601,
-                format!(
-                    "'initialize' is not a method of {PROTOCOL_VERSION}: that revision replaced \
-the handshake with per-request metadata. Use 'server/discover' to learn what this server \
-supports. To handshake instead, send 'initialize' without a per-request \
-_meta.io.modelcontextprotocol/protocolVersion."
-                ),
-                None,
-            ));
-        }
-    } else if req.method == "initialize" {
-        *era = Era::Legacy;
-        // An absent version asks for nothing in particular, so it gets the same
-        // answer as an unknown one rather than being assumed to mean the oldest.
-        let requested = req.params["protocolVersion"].as_str().unwrap_or("");
-        let protocol_version = if LEGACY_VERSIONS.contains(&requested) {
-            requested
-        } else if requested == PROTOCOL_VERSION {
-            // A modern client that still sends initialize: answer the handshake
-            // they asked for so they are not stuck, and name the modern version.
-            PROTOCOL_VERSION
-        } else {
-            LEGACY_VERSIONS[0]
-        };
-        return Accepted::Answered(ok(
-            id,
-            json!({
-                "protocolVersion": protocol_version,
-                "capabilities": capabilities(),
-                "serverInfo": server_info()
-            }),
-        ));
-    } else if *era != Era::Legacy
-        && req.method != "notifications/initialized"
-        && req.method != "server/discover"
-    {
-        // Modern clients must send _meta on every request except stateless
-        // `server/discover`. A dual-era process that already answered
-        // `initialize` may receive legacy calls without it.
-        return Accepted::Answered(missing_meta(id, "io.modelcontextprotocol/protocolVersion"));
-    }
+    };
 
-    Accepted::Ready(Ready {
-        id,
-        modern: modern || *era == Era::Modern,
-        method: req.method,
-        params: req.params,
-    })
+    match decision {
+        mcp_negotiation::RequestDecision::Initialize { protocol_version } => {
+            *era = Era::Legacy;
+            Accepted::Answered(ok(
+                id,
+                json!({
+                    "protocolVersion": protocol_version,
+                    "capabilities": capabilities(),
+                    "serverInfo": server_info()
+                }),
+            ))
+        }
+        mcp_negotiation::RequestDecision::Discover { era: req_era } => {
+            // `server/discover` is the stateless probe modern clients send before
+            // any other request (often without `_meta`). Preserve the legacy
+            // envelope-less shape when a legacy session calls it after `initialize`.
+            let modern = req_era == mcp_negotiation::ProtocolEra::Modern || *era != Era::Legacy;
+            if req_era == mcp_negotiation::ProtocolEra::Modern {
+                *era = Era::Modern;
+            }
+            Accepted::Ready(Ready {
+                id,
+                modern,
+                method: req.method,
+                params: req.params,
+            })
+        }
+        mcp_negotiation::RequestDecision::Dispatch {
+            era: mcp_negotiation::ProtocolEra::Modern,
+        } => {
+            *era = Era::Modern;
+            Accepted::Ready(Ready {
+                id,
+                modern: true,
+                method: req.method,
+                params: req.params,
+            })
+        }
+        mcp_negotiation::RequestDecision::Dispatch {
+            era: mcp_negotiation::ProtocolEra::Handshake,
+        } => {
+            if *era != Era::Legacy && req.method != "notifications/initialized" {
+                // Modern clients must send `_meta` on every request other than
+                // stateless `server/discover`. A dual-era process that already
+                // answered `initialize` may receive legacy calls without it.
+                return Accepted::Answered(err(
+                    id,
+                    mcp_negotiation::codes::INVALID_PARAMS as i32,
+                    format!(
+                        "Invalid params: missing _meta.{}",
+                        mcp_negotiation::META_PROTOCOL_VERSION
+                    ),
+                    None,
+                ));
+            }
+            Accepted::Ready(Ready {
+                id,
+                modern: false,
+                method: req.method,
+                params: req.params,
+            })
+        }
+    }
 }
 
 /// Execute an accepted request. This is the half that reads git and SQLite, so
@@ -10335,6 +10305,8 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
     match method.as_str() {
         "server/discover" => ok(id, discover_result(modern)),
         "notifications/initialized" => ok(id, envelope(modern, json!({}))),
+        // Answered in both eras: `{}` in legacy sessions and `{ resultType: "complete", _meta }`
+        // in modern requests, matching DevMap and DevCouncil (`negotiation.v1.json`).
         "ping" => ok(id, envelope(modern, json!({}))),
         "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
             Ok(result) => ok(id, result),
@@ -10853,10 +10825,15 @@ mod tests {
     #[test]
     fn an_unlisted_requested_version_is_answered_with_the_newest_supported() {
         assert!(
-            LEGACY_VERSIONS.windows(2).all(|pair| pair[0] > pair[1]),
-            "LEGACY_VERSIONS must be newest first: {LEGACY_VERSIONS:?}"
+            LEGACY_VERSIONS.windows(2).all(|pair| pair[0] < pair[1]),
+            "LEGACY_VERSIONS must be oldest first (matching mcp_negotiation::HANDSHAKE_PROTOCOL_VERSIONS): {LEGACY_VERSIONS:?}"
         );
-        for requested in [json!("2024-01-01"), json!("1999-01-01"), json!(null)] {
+        for requested in [
+            json!("2024-01-01"),
+            json!("1999-01-01"),
+            json!(PROTOCOL_VERSION),
+            json!(null),
+        ] {
             let mut era = Era::Unknown;
             let resp = process_request(
                 request(
@@ -10869,11 +10846,11 @@ mod tests {
             .expect("answered");
             assert_eq!(
                 resp.result.unwrap()["protocolVersion"],
-                LEGACY_VERSIONS[0],
+                mcp_negotiation::LATEST_HANDSHAKE_VERSION,
                 "requested {requested}"
             );
         }
-        // A listed version is still answered with itself.
+        // Every listed handshake revision (including 2025-03-26 and 2025-06-18) is honoured.
         for version in LEGACY_VERSIONS {
             let mut era = Era::Unknown;
             let resp = process_request(
@@ -10921,18 +10898,18 @@ mod tests {
     fn ping_answers_both_legacy_and_modern_clients() {
         let mut era = Era::Unknown;
         process_request(request("initialize", Some(json!(0)), json!({})), &mut era);
-        let legacy = process_request(request("ping", Some(json!(1)), json!({})), &mut era)
+        let legacy_ping = process_request(request("ping", Some(json!(1)), json!({})), &mut era)
             .expect("answered");
-        assert!(legacy.error.is_none());
-        let legacy_result = legacy.result.expect("legacy ping result");
-        assert!(legacy_result.get("resultType").is_none());
+        assert!(legacy_ping.error.is_none());
+        assert_eq!(legacy_ping.result.unwrap(), json!({}));
 
-        let modern = call("ping", json!({ "_meta": modern_meta() }));
-        assert!(modern.error.is_none());
-        let modern_result = modern.result.expect("modern ping result");
-        assert_eq!(modern_result["resultType"], "complete");
+        // Modern ping is served statelessly with the modern envelope.
+        let resp = call("ping", json!({ "_meta": modern_meta() }));
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let result = resp.result.expect("result");
+        assert_eq!(result["resultType"], "complete");
         assert_eq!(
-            modern_result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
             SERVER_NAME
         );
     }
@@ -10955,6 +10932,121 @@ mod tests {
         let resp = call("initialize", json!({ "_meta": modern_meta() }));
         assert!(resp.result.is_none());
         assert_eq!(resp.error.expect("error")["code"], -32601);
+    }
+
+    #[test]
+    fn waylode_maps_every_mcp_negotiation_v1_conformance_case() {
+        // 1-3: Legacy revisions (oldest, middle, newest) are honoured and latch Era::Legacy.
+        for version in ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"] {
+            let mut era = Era::Unknown;
+            let resp = process_request(
+                request(
+                    "initialize",
+                    Some(json!(1)),
+                    json!({ "protocolVersion": version, "capabilities": {} }),
+                ),
+                &mut era,
+            )
+            .expect("answered");
+            assert_eq!(era, Era::Legacy);
+            assert_eq!(resp.result.unwrap()["protocolVersion"], version);
+        }
+
+        // 4-5: Unknown or absent protocolVersion is counter-offered 2025-11-25.
+        for params in [
+            json!({ "protocolVersion": "1999-01-01", "capabilities": {} }),
+            json!({}),
+        ] {
+            let mut era = Era::Unknown;
+            let resp = process_request(request("initialize", Some(json!(1)), params), &mut era)
+                .expect("answered");
+            assert_eq!(era, Era::Legacy);
+            assert_eq!(resp.result.unwrap()["protocolVersion"], "2025-11-25");
+        }
+
+        // 6: Stateless server/discover without _meta lists 2026-07-28.
+        let discover = call("server/discover", json!({}));
+        assert!(discover.error.is_none(), "{:?}", discover.error);
+        assert_eq!(
+            discover.result.unwrap()["supportedVersions"][0],
+            "2026-07-28"
+        );
+
+        // 7: Modern request with unsupported revision is refused with -32022 + supported/requested.
+        let unsupported = call(
+            "tools/list",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "1900-01-01",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        let err = unsupported.error.expect("error");
+        assert_eq!(err["code"], -32022);
+        assert_eq!(err["data"]["supported"][0], "2026-07-28");
+        assert_eq!(err["data"]["requested"], "1900-01-01");
+
+        // 8: Modern request missing clientCapabilities is malformed (-32602).
+        let missing_caps = call(
+            "tools/list",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28"
+                }
+            }),
+        );
+        assert_eq!(missing_caps.error.expect("error")["code"], -32602);
+
+        // 8b: Modern request with non-string protocolVersion is malformed (-32602).
+        let bad_type = call(
+            "tools/list",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": 20260728,
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(bad_type.error.expect("error")["code"], -32602);
+
+        // 9: initialize under a modern envelope is Method not found (-32601).
+        let modern_init = call(
+            "initialize",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(modern_init.error.expect("error")["code"], -32601);
+
+        // 10: Modern tools/list is served statelessly with resultType: complete.
+        let modern_list = call(
+            "tools/list",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert!(modern_list.error.is_none());
+        assert_eq!(modern_list.result.unwrap()["resultType"], "complete");
+
+        // 11: Modern ping is served statelessly with resultType: complete.
+        let modern_ping = call(
+            "ping",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        );
+        assert!(modern_ping.error.is_none());
+        assert_eq!(modern_ping.result.unwrap()["resultType"], "complete");
     }
 
     #[test]
