@@ -47,7 +47,7 @@
     buildDevcouncilInstallCommand,
     buildManviInstallCommand,
   } from "../../tools/devcouncilInstall";
-  import AgentConnectPanel from "../AgentConnectPanel.svelte";
+  import AgentSetupHub from "../AgentSetupHub.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
@@ -827,7 +827,7 @@
           </div>
 
         {:else if $wizard.step === "connect"}
-          <AgentConnectPanel />
+          <AgentSetupHub />
 
         {:else}
           {#if outcome === "passed"}

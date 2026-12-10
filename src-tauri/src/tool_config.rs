@@ -540,6 +540,50 @@ impl Default for SessionAlertSettings {
     }
 }
 
+/// Explicit preferences managed by the Agent Setup Hub orchestrator.
+///
+/// Decoupled from [`SessionAlertSettings`] so toggling notification flags never
+/// enables, disables, or deletes `~/.gemini/config/plugins/waylode`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentHubSettings {
+    /// Explicit user override for Antigravity managed plugin sync.
+    /// `None` means the default (enabled) until toggled in Agent Setup Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_plugin_enabled: Option<bool>,
+}
+
+impl AgentHubSettings {
+    pub fn is_default(&self) -> bool {
+        self.antigravity_plugin_enabled.is_none()
+    }
+
+    pub fn effective_antigravity_plugin_enabled(&self) -> bool {
+        self.antigravity_plugin_enabled.unwrap_or(true)
+    }
+
+    pub fn from_stored(raw: serde_json::Value) -> Self {
+        let mut settings = Self::default();
+        if let Some(object) = raw.as_object() {
+            if let Some(val) = object
+                .get("antigravity_plugin_enabled")
+                .and_then(|v| v.as_bool())
+            {
+                settings.antigravity_plugin_enabled = Some(val);
+            }
+        }
+        settings
+    }
+}
+
+fn lenient_agent_hub<'de, D>(deserializer: D) -> Result<AgentHubSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(AgentHubSettings::from_stored(
+        serde_json::Value::deserialize(deserializer)?,
+    ))
+}
+
 impl SessionAlertSettings {
     pub fn validate(&self) -> Result<(), String> {
         let bound = |m: Option<u16>| m.is_none_or(|m| m <= 1439);
@@ -1961,6 +2005,12 @@ pub struct ToolConfig {
     /// parsing of the rest of `tools.json` on an older build.
     #[serde(default, deserialize_with = "lenient_session_alerts")]
     pub session_alerts: SessionAlertSettings,
+    #[serde(
+        default,
+        deserialize_with = "lenient_agent_hub",
+        skip_serializing_if = "AgentHubSettings::is_default"
+    )]
+    pub agent_hub: AgentHubSettings,
     /// Absent in a `tools.json` written before this existed; the default is
     /// "no stored default", which leaves every CLI on its own.
     ///
@@ -2222,6 +2272,7 @@ impl Default for ToolConfig {
             manvi: ToolPaths::default(),
             onboarding: OnboardingState::default(),
             session_alerts: SessionAlertSettings::default(),
+            agent_hub: AgentHubSettings::default(),
             agent_defaults: StoredAgentPermissions::default(),
             agent_launch: StoredAgentLaunch::default(),
             lappi: LappiSettings::default(),
@@ -3959,6 +4010,17 @@ pub fn set_session_alerts(next: SessionAlertSettings) -> Result<(), String> {
     next.validate()?;
     update(|cfg| {
         cfg.session_alerts = next;
+        Ok(())
+    })
+}
+
+pub fn agent_hub_settings() -> AgentHubSettings {
+    load().map(|cfg| cfg.agent_hub).unwrap_or_default()
+}
+
+pub fn set_antigravity_plugin_enabled(enabled: bool) -> Result<(), String> {
+    update(|cfg| {
+        cfg.agent_hub.antigravity_plugin_enabled = Some(enabled);
         Ok(())
     })
 }

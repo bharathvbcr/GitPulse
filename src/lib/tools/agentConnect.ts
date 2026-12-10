@@ -6,7 +6,6 @@
  * that consent, and the self-contained prompt a user can paste into their own
  * agent instead of clicking Connect.
  */
-import { invoke } from "../ipc/invoke";
 import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
 export type ConnectActionKind = "link" | "register";
@@ -56,14 +55,6 @@ export interface ConnectResult {
 export interface ConnectOutcome {
   results: ConnectResult[];
   plan: ConnectPlan;
-}
-
-export function getAgentConnectPlan(): Promise<ConnectPlan> {
-  return invoke<ConnectPlan>("cmd_agent_connect_plan");
-}
-
-export function applyAgentConnect(): Promise<ConnectOutcome> {
-  return invoke<ConnectOutcome>("cmd_agent_connect_apply");
 }
 
 /** Applying is only offered when something would change. */

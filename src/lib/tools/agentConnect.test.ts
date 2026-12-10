@@ -7,14 +7,12 @@ const invoke = vi.fn();
 vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
 import {
-  applyAgentConnect,
   buildSetupPrompt,
   CLAUDE_PLUGIN_INSTALL,
   CLAUDE_PLUGIN_MARKETPLACE_ADD,
   canConnect,
   connectConfirmText,
   connectSummary,
-  getAgentConnectPlan,
   type ConnectAction,
   type ConnectPlan,
 } from "./agentConnect";
@@ -76,18 +74,6 @@ function plan(over: Partial<ConnectPlan> = {}): ConnectPlan {
 }
 
 beforeEach(() => invoke.mockReset());
-
-describe("connect client", () => {
-  it("plans and applies through the two backend commands", async () => {
-    invoke.mockResolvedValueOnce(plan()).mockResolvedValueOnce({ results: [], plan: plan() });
-    await getAgentConnectPlan();
-    await applyAgentConnect();
-    expect(invoke.mock.calls.map((c) => c[0])).toEqual([
-      "cmd_agent_connect_plan",
-      "cmd_agent_connect_apply",
-    ]);
-  });
-});
 
 describe("setup prompt", () => {
   it("names the absolute bundled paths, what to register and how to verify across hosts", () => {
@@ -209,24 +195,24 @@ describe("connect UI wiring", () => {
   const read = (rel: string) => readFileSync(join(here, "..", rel), "utf8");
 
   it("asks through the in-app dialog before applying, and offers the prompt", () => {
-    const panel = read("components/AgentConnectPanel.svelte");
-    expect(panel).toContain("await askConfirm(");
-    expect(panel).not.toContain("window.confirm");
-    expect(panel).toContain("Copy setup prompt");
-    expect(panel).toContain("buildSetupPrompt(plan");
+    const hub = read("components/AgentSetupHub.svelte");
+    expect(hub).toContain("await askConfirm(");
+    expect(hub).not.toContain("window.confirm");
+    expect(hub).toContain("Copy setup prompt");
+    expect(hub).toContain("buildHubSetupPrompt(scan");
   });
 
   it("is reachable from Settings, the first-run card and the wizard's done step", () => {
-    expect(read("components/SettingsModal.svelte")).toContain("<AgentConnectPanel");
+    expect(read("components/SettingsModal.svelte")).toContain("<AgentSetupHub");
     expect(read("../App.svelte")).toContain('openSetupWizard("devmap", "connect")');
     const wizard = read("components/onboarding/SetupWizard.svelte");
-    expect(wizard).toContain("<AgentConnectPanel");
+    expect(wizard).toContain("<AgentSetupHub");
     expect(wizard).toMatch(/Connect your agent[\s\S]*Done/);
   });
 
   it("is registered on both sides of the IPC seam", () => {
     const lib = readFileSync(join(here, "../../../src-tauri/src/lib.rs"), "utf8");
-    expect(lib).toContain("cmd_agent_connect_plan,");
-    expect(lib).toContain("cmd_agent_connect_apply,");
+    expect(lib).toContain("cmd_agent_hub_scan,");
+    expect(lib).toContain("cmd_agent_hub_reconcile,");
   });
 });

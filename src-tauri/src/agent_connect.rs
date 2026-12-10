@@ -22,6 +22,10 @@
 //! through the repository-trust guard. Every child is bounded with
 //! [`process::run_bounded_capped`], as the tool installer's probes are.
 
+// Legacy `build_plan`/`apply` helpers remain covered by `agent_connect_tests.rs`
+// while `crate::agent_orchestrator` drives production scan/reconcile IPC.
+#![allow(dead_code)]
+
 use crate::devmap::{host_cli_program, probe_host_clis_with, IntegrationHost};
 use crate::engine::process;
 use serde::Serialize;
@@ -74,7 +78,7 @@ pub struct ConnectAction {
 
 /// The agent's own CLI lines, for the paste-into-your-agent prompt. Built here
 /// so the prompt and the Connect button can never disagree on the argv.
-#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AgentCommand {
     pub agent: String,
     pub label: String,
@@ -276,7 +280,7 @@ impl AgentCliExt for IntegrationHost {
 const CLAUDE_PROFILE_NOTE: &str = "Connect runs `claude` with its default profile; if you start \
      Claude Code with CLAUDE_CONFIG_DIR, use Copy setup prompt from that session instead.";
 
-fn shell_quote(arg: &str) -> String {
+pub(crate) fn shell_quote(arg: &str) -> String {
     if arg.is_empty() {
         return "''".to_string();
     }
@@ -290,7 +294,7 @@ fn shell_quote(arg: &str) -> String {
     }
 }
 
-fn shell_words(program: &str, args: &[String]) -> String {
+pub(crate) fn shell_words(program: &str, args: &[String]) -> String {
     let mut line = program.to_string();
     for arg in args {
         line.push(' ');
@@ -299,7 +303,7 @@ fn shell_words(program: &str, args: &[String]) -> String {
     line
 }
 
-fn cap(text: &str) -> String {
+pub(crate) fn cap(text: &str) -> String {
     let text = text.trim();
     if text.chars().count() <= MESSAGE_CAP {
         return text.to_string();
@@ -317,7 +321,7 @@ const PATH_NOTE: &str = "The MCP registration uses the full path and works eithe
 
 /// Whether `path` lies inside an ephemeral OS mount (macOS App Translocation or
 /// Linux AppImage `/tmp/.mount_*` FUSE mount).
-fn is_ephemeral_mount(path: &Path) -> bool {
+pub(crate) fn is_ephemeral_mount(path: &Path) -> bool {
     crate::desktop::launch_agent::is_ephemeral_mount(path)
 }
 
@@ -329,7 +333,7 @@ fn link_dest_name(name: &str) -> String {
     }
 }
 
-fn link_path(home: &Path, name: &str) -> PathBuf {
+pub(crate) fn link_path(home: &Path, name: &str) -> PathBuf {
     home.join(".local").join("bin").join(link_dest_name(name))
 }
 
@@ -343,7 +347,10 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// What a link at `dest` to `source` is now, without touching anything, plus
 /// the line that would repoint a link Connect leaves alone.
-fn inspect_link(dest: &Path, source: &Path) -> (ConnectActionState, String, Vec<String>) {
+pub(crate) fn inspect_link(
+    dest: &Path,
+    source: &Path,
+) -> (ConnectActionState, String, Vec<String>) {
     let (state, detail) = inspect_link_state(dest, source);
     let repoint = state == ConnectActionState::Blocked
         && std::fs::symlink_metadata(dest).is_ok_and(|m| m.file_type().is_symlink());
@@ -452,7 +459,7 @@ fn inspect_link_state(dest: &Path, source: &Path) -> (ConnectActionState, String
     }
 }
 
-enum Registration {
+pub(crate) enum Registration {
     Absent,
     /// Registered with this app's command; `scope` as for `Different`.
     Current {
@@ -521,7 +528,7 @@ fn devmap_integrate_shell_line(host: &str, command: &str, apply: bool) -> String
 }
 
 /// Whether an enabled Claude Code plugin already provides the server.
-enum PluginServer {
+pub(crate) enum PluginServer {
     None,
     /// The providing modern Waylode plugin's id, e.g. `waylode@waylode`.
     Provided(String),
@@ -536,7 +543,7 @@ enum PluginServer {
 
 /// Reads `claude plugin list --json` (no server is started, unlike
 /// `claude mcp list`).
-fn claude_plugin_list(
+pub(crate) fn claude_plugin_list(
     program: &str,
     runner: &dyn CliRunner,
 ) -> Result<Vec<serde_json::Value>, String> {
@@ -555,7 +562,7 @@ fn claude_plugin_list(
 /// provides. Distinguishes modern Waylode (`waylode@waylode` / `waylode-mcp`)
 /// from legacy GitPulse (`gitpulse@gitpulse` / `gitpulse-mcp`) so a stale
 /// legacy plugin is flagged for migration instead of reported `Done`.
-fn claude_plugin_server_from_list(plugins: &[serde_json::Value]) -> PluginServer {
+pub(crate) fn claude_plugin_server_from_list(plugins: &[serde_json::Value]) -> PluginServer {
     let is_legacy_entry = |id: &str, servers: &serde_json::Map<String, serde_json::Value>| {
         id.starts_with("gitpulse@")
             || servers.iter().any(|(name, server)| {
@@ -649,7 +656,7 @@ fn has_local_devmap_binary(env: &ConnectEnv) -> bool {
         || env.home.join(".local").join("bin").join(bin_name).is_file()
 }
 
-fn has_coinstalled_devmap(
+pub(crate) fn has_coinstalled_devmap(
     env: &ConnectEnv,
     agent: Agent,
     program: &str,
@@ -674,7 +681,9 @@ fn has_coinstalled_devmap(
         .is_ok_and(|run| run.success)
 }
 
-fn json_servers_have_devmap(servers: &serde_json::Map<String, serde_json::Value>) -> bool {
+pub(crate) fn json_servers_have_devmap(
+    servers: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
     servers.iter().any(|(name, server)| {
         name == "devmap"
             || server
@@ -731,7 +740,7 @@ fn write_mcp_json_root(path: &Path, root: &serde_json::Value) -> Result<(), Stri
 
 /// The `mcpServers` object of an MCP JSON config, or `None` when the file is
 /// missing, unreadable or malformed (the register path reports those).
-fn json_file_servers(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
+pub(crate) fn json_file_servers(path: &Path) -> Option<serde_json::Map<String, serde_json::Value>> {
     read_mcp_json_root(path)
         .ok()
         .flatten()
@@ -740,7 +749,7 @@ fn json_file_servers(path: &Path) -> Option<serde_json::Map<String, serde_json::
 
 /// Whether standalone devmap mcp is co-installed for Cursor: a local devmap
 /// binary, or a devmap server in `~/.cursor/mcp.json`.
-fn cursor_has_devmap(env: &ConnectEnv, cursor_mcp: &Path) -> bool {
+pub(crate) fn cursor_has_devmap(env: &ConnectEnv, cursor_mcp: &Path) -> bool {
     has_local_devmap_binary(env)
         || json_file_servers(cursor_mcp)
             .as_ref()
@@ -953,7 +962,7 @@ fn codex_command(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-fn registration_for(
+pub(crate) fn registration_for(
     agent: Agent,
     server_name: &str,
     program: &str,
@@ -997,7 +1006,7 @@ fn registration_for(
     }
 }
 
-fn is_legacy_mcp_command(command: &str) -> bool {
+pub(crate) fn is_legacy_mcp_command(command: &str) -> bool {
     let name = Path::new(command)
         .file_name()
         .and_then(|n| n.to_str())
@@ -1142,7 +1151,7 @@ fn write_json_atomic(
 /// the entry also gets `WAYLODE_MCP_NO_DEVMAP=1`, merged into the env the
 /// existing entry had, because standalone devmap mcp is co-installed and
 /// Waylode's own devmap_* tools would duplicate it.
-fn upsert_mcp_server_in_json(
+pub(crate) fn upsert_mcp_server_in_json(
     path: &Path,
     server_name: &str,
     command: &str,
@@ -1192,7 +1201,7 @@ fn upsert_mcp_server_in_json(
     write_json_atomic(path, &root)
 }
 
-fn remove_mcp_server_from_json(path: &Path, server_name: &str) -> Result<(), String> {
+pub(crate) fn remove_mcp_server_from_json(path: &Path, server_name: &str) -> Result<(), String> {
     let mut root = read_json_object_for_write(path)?;
     let Some(servers) = root.get_mut("mcpServers").and_then(|v| v.as_object_mut()) else {
         return Ok(());
@@ -2336,7 +2345,7 @@ pub(crate) fn hard_link_or_copy(source: &Path, dest: &Path) -> Result<(), String
     }
 }
 
-fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
+pub(crate) fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
@@ -2583,60 +2592,6 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
             }
         }
     }
-}
-
-/// The plan for this machine and this running app.
-pub fn plan_for_this_app() -> ConnectPlan {
-    with_real_env(build_plan)
-}
-
-/// Applies the plan for this machine and this running app.
-pub fn apply_for_this_app() -> ConnectOutcome {
-    with_real_env(apply)
-}
-
-fn with_real_env<T>(f: impl FnOnce(&ConnectEnv) -> T) -> T {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    #[cfg(unix)]
-    let (mcp, hook) = (
-        crate::insights::bundled_binary_compat(
-            "WAYLODE_MCP_PATH",
-            "GITPULSE_MCP_PATH",
-            "waylode-mcp",
-        ),
-        crate::insights::bundled_binary_compat(
-            "WAYLODE_HOOK_PATH",
-            "GITPULSE_HOOK_PATH",
-            "waylode-hook",
-        ),
-    );
-    #[cfg(not(unix))]
-    let (mcp, hook) = (
-        Err::<PathBuf, String>("connecting an agent is not available on this platform yet".into()),
-        Err::<PathBuf, String>("connecting an agent is not available on this platform yet".into()),
-    );
-    let find = |name: &str| process::find_external_tool(name);
-    let cargo_bin = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home.join(".cargo"))
-        .join("bin");
-    let antigravity_home = std::env::var_os("ANTIGRAVITY_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let env = ConnectEnv {
-        home,
-        antigravity_home,
-        cargo_bin,
-        mcp,
-        hook,
-        find_tool: &find,
-        runner: &BoundedCliRunner,
-    };
-    f(&env)
 }
 
 #[cfg(test)]

@@ -48,18 +48,22 @@ pub async fn cmd_mcp_info() -> Result<crate::insights::McpInfo, IpcError> {
     off_thread(|| Ok(crate::insights::mcp_info())).await
 }
 
-/// What connecting an installed agent to the GitPulse MCP server would do.
-/// Read-only: it stats `~/.local/bin` and asks each agent CLI `mcp get`.
+/// Declarative read-only scan across all 6 coding agent launchers (Claude Code,
+/// Antigravity, Cursor, Codex, OpenCode, Grok) plus login-shell PATH probe.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_plan() -> Result<crate::agent_connect::ConnectPlan, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::plan_for_this_app())).await
+pub async fn cmd_agent_hub_scan(
+    repo_path: Option<String>,
+) -> Result<crate::agent_orchestrator::AgentHubScan, IpcError> {
+    off_thread(move || Ok(crate::agent_orchestrator::scan_for_this_app(repo_path))).await
 }
 
-/// Applies the connect plan after the user confirmed the one shown. Rebuilds
-/// the plan itself, so only what is true now is written.
+/// Applies only the user-confirmed agent IDs and layers from Agent Setup Hub,
+/// resolving duplicate plugin + bare MCP entries in one atomic pass.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_apply() -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::apply_for_this_app())).await
+pub async fn cmd_agent_hub_reconcile(
+    request: crate::agent_orchestrator::AgentHubReconcileRequest,
+) -> Result<crate::agent_orchestrator::AgentHubReconcileOutcome, IpcError> {
+    off_thread(move || Ok(crate::agent_orchestrator::reconcile_for_this_app(request))).await
 }
 
 /// Probe whether `devmap` / `manvi` are installed, which path answered, and
@@ -252,9 +256,9 @@ pub async fn cmd_session_alerts_save(
         crate::tool_config::set_session_alerts(settings)?;
         // Applied here rather than at the next launch: turning the bridge off
         // has to actually remove the socket, or "off" would mean "still bound,
-        // ignoring you".
+        // ignoring you". Antigravity plugin sync is controlled exclusively by
+        // the Antigravity adapter in `agent_orchestrator`, never by notification flags.
         crate::alerts::bridge::apply(bridge);
-        crate::workbench::agy_plugin::apply_from_settings();
         Ok(SessionAlertsView {
             settings: crate::tool_config::session_alerts(),
             status: crate::alerts::status(),
