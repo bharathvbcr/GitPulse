@@ -44,6 +44,12 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import {
+    formatClockTime,
+    formatCountdown,
+    providerDisplayName,
+    rateGovernorStore,
+  } from "../../stores/rateGovernorStore.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import {
     MAX_MAVI_ATTACHMENTS,
@@ -453,6 +459,9 @@
   let running = $derived(!!summary && summary.phase !== "ended");
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
+  let queuedRecovery = $derived(
+    rateGovernorStore.queuedItemForSession(summary?.id ?? record?.sessionId),
+  );
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
   let canSummarizeEnded = $derived(
@@ -613,6 +622,18 @@
                 {STATUS_LABEL[status]}
               </span>
             {/if}
+            {#if queuedRecovery}
+              <button
+                type="button"
+                class="gp-chip shrink-0 font-mono tabular-nums cursor-pointer"
+                data-tone="warn"
+                data-testid="mavi-pane-queued-badge"
+                title="Open Recovery Queue"
+                onclick={() => rateGovernorStore.openDrawer()}
+              >
+                Queued #{queuedRecovery.rank}
+              </button>
+            {/if}
           </div>
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
@@ -704,6 +725,68 @@
         {@render headerExtra?.()}
       </div>
     </header>
+
+    {#if queuedRecovery && !showNew}
+      {@const remaining = rateGovernorStore.remainingForItemMs(queuedRecovery.item)}
+      {@const busy = rateGovernorStore.busySessions.has(queuedRecovery.item.sessionId)}
+      <div
+        class="mx-3 mt-2 px-3 py-2 rounded-lg border border-warn/35 bg-warn/10 flex flex-wrap items-center justify-between gap-2 text-xs"
+        role="status"
+        data-testid="mavi-rate-limit-banner"
+      >
+        <div class="min-w-0 flex-1 space-y-0.5">
+          <div class="font-medium text-textPrimary flex items-center gap-1.5">
+            <span class="h-1.5 w-1.5 rounded-full bg-warn animate-pulse shrink-0" aria-hidden="true"></span>
+            <span>Paused by shared {providerDisplayName(queuedRecovery.provider.provider)} quota governor</span>
+          </div>
+          <div class="text-micro text-textMuted font-mono tabular-nums">
+            {#if queuedRecovery.item.status === "resuming"}
+              Resuming now…
+            {:else if queuedRecovery.item.status === "paused"}
+              Auto-resume paused · Queue #{queuedRecovery.rank}
+            {:else}
+              Auto-resume in {formatCountdown(remaining)}
+              {#if queuedRecovery.provider.resetAtMs}
+                ({formatClockTime(queuedRecovery.provider.resetAtMs)})
+              {/if}
+              · Queue #{queuedRecovery.rank}
+            {/if}
+          </div>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={busy || queuedRecovery.item.status === "resuming"}
+            onclick={() => void rateGovernorStore.resumeNow(queuedRecovery.item.sessionId)}
+          >
+            <Play size={10} aria-hidden="true" />
+            <span>Resume now</span>
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            onclick={() => rateGovernorStore.openDrawer()}
+          >
+            Queue
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            disabled={busy}
+            onclick={() => void rateGovernorStore.skipSession(queuedRecovery.item.sessionId)}
+          >
+            Cancel
+          </button>
+        </div>
+      </div>
+    {/if}
 
     {#if showNew}
       <div class="flex-1 overflow-y-auto flex justify-center items-start mavi-new-wrap">

@@ -323,6 +323,11 @@
   import { AlertCircle, AlertTriangle, Check, Clipboard, Columns, Copy, Eye, FileCode, LoaderCircle, RotateCw, Search, ChevronUp, ChevronDown, X, Minus, Plus, ArrowDownToLine, ExternalLink, FileText, Send, Terminal } from "@lucide/svelte";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
+  import {
+    formatCountdown,
+    providerDisplayName,
+    rateGovernorStore,
+  } from "../stores/rateGovernorStore.svelte";
   import { harnessStore } from "../stores/harnessStore";
   import { themeStore } from "../stores/themeStore";
   import { describeError } from "../ui/copy/describeFailure";
@@ -636,7 +641,8 @@
    * Empty until `started`, and deliberately not defaulted to the tab id: a
    * wrong id would tell the notifier that some other session is on screen.
    */
-  let nativeSessionId = "";
+  let nativeSessionId = $state("");
+  let queuedRecovery = $derived(rateGovernorStore.queuedItemForSession(nativeSessionId));
   let activePtyId = $state("");
   let peerAutoWake = $state(untrack(() => Boolean(initialAutoWake)));
   let peerInboxPending = $state(false);
@@ -4059,6 +4065,53 @@
       submit={submitPrompt}
       onLeave={() => term?.focus()}
     />
+  {/if}
+  {#if queuedRecovery && !exited}
+    {@const remaining = rateGovernorStore.remainingForItemMs(queuedRecovery.item)}
+    {@const busy = rateGovernorStore.busySessions.has(queuedRecovery.item.sessionId)}
+    <div
+      class="shrink-0 flex items-center justify-between gap-2 px-3 py-1 border-t border-warn/35 bg-warn/10 text-micro"
+      role="status"
+      data-testid="terminal-rate-limit-banner"
+    >
+      <div class="flex items-center gap-1.5 min-w-0">
+        <span class="h-1.5 w-1.5 rounded-full bg-warn animate-pulse shrink-0" aria-hidden="true"></span>
+        <span class="font-medium text-textPrimary truncate">
+          {providerDisplayName(queuedRecovery.provider.provider)} limit · Queue #{queuedRecovery.rank}
+        </span>
+        <span class="font-mono tabular-nums text-textMuted whitespace-nowrap">
+          {#if queuedRecovery.item.status === "resuming"}
+            Resuming…
+          {:else if queuedRecovery.item.status === "paused"}
+            Paused
+          {:else}
+            Resumes in {formatCountdown(remaining)}
+          {/if}
+        </span>
+      </div>
+      <div class="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={busy || queuedRecovery.item.status === "resuming"}
+          onclick={() => void rateGovernorStore.resumeNow(queuedRecovery.item.sessionId)}
+        >
+          Resume now
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          disabled={busy}
+          onclick={() => void rateGovernorStore.skipSession(queuedRecovery.item.sessionId)}
+        >
+          Skip
+        </button>
+      </div>
+    </div>
   {/if}
   {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost"}
     <!-- One fixed-height status row: spawn/error/exited/info content swaps

@@ -586,6 +586,7 @@ pub fn run() {
             }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
+            workbench::rate_governor::attach_tauri_recovery(app.handle().clone());
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }
@@ -691,6 +692,12 @@ pub fn run() {
             workbench::cmd_workbench_relink_repository,
             workbench::cmd_workbench_launch_terminal,
             workbench::cmd_inbox_decompose_task,
+            workbench::rate_governor::cmd_rate_governor_snapshot,
+            workbench::rate_governor::cmd_rate_governor_resume_now,
+            workbench::rate_governor::cmd_rate_governor_skip_session,
+            workbench::rate_governor::cmd_rate_governor_set_session_auto_resume,
+            workbench::rate_governor::cmd_rate_governor_set_provider_auto_resume,
+            workbench::rate_governor::cmd_rate_governor_reorder_session,
             host_platform::cmd_host_platform,
             native_rendering::cmd_native_rendering_apply,
             browser::commands::cmd_browser_open,

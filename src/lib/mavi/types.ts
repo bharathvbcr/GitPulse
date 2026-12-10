@@ -35,6 +35,8 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  /** Wall-clock Unix ms when the provider quota window resets, if rate-limited. */
+  readonly rate_limited_until_ms?: number | null;
 }
 
 export interface MaviEntry {

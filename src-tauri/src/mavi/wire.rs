@@ -87,6 +87,13 @@ pub(crate) enum Signal {
     StatusPermissionMode(String),
     /// The agent's `system/init`, carrying its conversation id.
     Init { session_id: String },
+    /// The agent reported a provider usage/rate limit (`type: rate_limit_event`).
+    RateLimit {
+        status: String,
+        reset_at_ms: Option<u64>,
+        retry_after_secs: Option<u64>,
+        message: Option<String>,
+    },
     /// Nothing for the host to do.
     None,
 }
@@ -210,9 +217,95 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
                 None => Signal::None,
             }
         }
+        "rate_limit_event" => classify_rate_limit_event(&value),
         _ => Signal::None,
     };
     (signal, Some(value))
+}
+
+fn parse_reset_timestamp_ms(val: &Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        if n == 0 {
+            return None;
+        }
+        return Some(if n < 10_000_000_000 {
+            n.saturating_mul(1_000)
+        } else {
+            n
+        });
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f > 0.0 {
+            let n = f.round() as u64;
+            return Some(if n < 10_000_000_000 {
+                n.saturating_mul(1_000)
+            } else {
+                n
+            });
+        }
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(n) = s.trim().parse::<u64>() {
+            return Some(if n < 10_000_000_000 {
+                n.saturating_mul(1_000)
+            } else {
+                n
+            });
+        }
+        return crate::workbench::rate_governor::extract_iso8601_ms(s);
+    }
+    None
+}
+
+fn classify_rate_limit_event(value: &Value) -> Signal {
+    let info = value.get("rate_limit_info").unwrap_or(value);
+    let status = info
+        .get("status")
+        .or_else(|| value.get("status"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if matches!(status, "allowed" | "allowed_warning") {
+        return Signal::None;
+    }
+    let reset_at_ms = info
+        .get("resetsAt")
+        .or_else(|| info.get("resets_at"))
+        .or_else(|| info.get("resetAt"))
+        .or_else(|| info.get("reset_at"))
+        .or_else(|| value.get("resetsAt"))
+        .or_else(|| value.get("reset_at"))
+        .and_then(parse_reset_timestamp_ms);
+    let retry_after_secs = info
+        .get("retryAfter")
+        .or_else(|| info.get("retry_after"))
+        .or_else(|| value.get("retryAfter"))
+        .or_else(|| value.get("retry_after"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_f64().map(|f| f.max(0.0).round() as u64))
+        });
+    let message = info
+        .get("message")
+        .or_else(|| value.get("message"))
+        .or_else(|| value.pointer("/error/message"))
+        .or_else(|| value.get("error"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_control_error);
+    if status.is_empty() && reset_at_ms.is_none() && retry_after_secs.is_none() && message.is_none()
+    {
+        return Signal::None;
+    }
+    Signal::RateLimit {
+        status: if status.is_empty() {
+            "rejected".to_owned()
+        } else {
+            status.to_owned()
+        },
+        reset_at_ms,
+        retry_after_secs,
+        message,
+    }
 }
 
 /// A line no longer than [`MAX_LINE_BYTES`], or a marker in its place.
@@ -1996,5 +2089,37 @@ mod tests {
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
         );
+    }
+
+    #[test]
+    fn classifies_rate_limit_event_and_ignores_allowed_warnings() {
+        // Allowed / warning statuses do not trigger cooldown.
+        assert_eq!(
+            classify(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#).0,
+            Signal::None
+        );
+        assert_eq!(
+            classify(
+                r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning"}}"#
+            )
+            .0,
+            Signal::None
+        );
+
+        // Rejected status with Unix seconds reset_at converts to ms.
+        let rejected = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1765320000,"message":"Claude 5-hour limit reached"}}"#;
+        match classify(rejected).0 {
+            Signal::RateLimit {
+                status,
+                reset_at_ms,
+                message,
+                ..
+            } => {
+                assert_eq!(status, "rejected");
+                assert_eq!(reset_at_ms, Some(1_765_320_000_000));
+                assert_eq!(message.as_deref(), Some("Claude 5-hour limit reached"));
+            }
+            other => panic!("expected Signal::RateLimit, got {other:?}"),
+        }
     }
 }

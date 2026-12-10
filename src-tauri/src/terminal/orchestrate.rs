@@ -933,6 +933,7 @@ struct OrchestratedRecord {
     blocks: Option<CommandBlockRecorder>,
     telemetry: SharedSessionTelemetry,
     rate_permit: Option<crate::workbench::rate_governor::RatePermit>,
+    last_rate_limit_detected_ms: Option<u64>,
     /// What the session is, minted at spawn ([`OrchestrationRegistry::bind_identity`]).
     /// Absent for a session restored from the terminal host, which carries no
     /// identity until the ledger does (spec 004 T-15).
@@ -1025,63 +1026,175 @@ impl Drop for OrchestrationRegistry {
     }
 }
 
+/// Strips ANSI CSI/OSC escape sequences so rate-limit banners in raw PTY
+/// output streams can be parsed cleanly.
+fn strip_ansi_escapes(bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if ch == '\r' || ch == '\n' || !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+const TERMINAL_RATE_LIMIT_DEBOUNCE_MS: u64 = 5_000;
+
+struct PendingTerminalRateLimit {
+    session_id: String,
+    launcher: String,
+    label: String,
+    subtitle: Option<String>,
+    plain_text: String,
+    reset_at_ms: Option<u64>,
+    reason: String,
+    prompt_idle: bool,
+}
+
 /// Applies one batch of a session's output to its screen, block recorder and
 /// (for a host session) telemetry scanner. Holds the registry lock for that
 /// one batch only (`BATCH_BYTES`), so a reader waits behind at most one.
 fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &Batch) {
-    let mut guard = inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // A reset since the batch was taken means a screen rebuilt from a replay
-    // already covers these bytes.
-    if !feed.is_current(batch) {
-        return;
-    }
-    if let Some(record) = guard.sessions.get_mut(&batch.session) {
-        let (rows, cols) = (record.rows, record.cols);
-        if record.parser.is_some() {
-            if batch.resync {
-                // Bytes were dropped (or a parse failed) ahead of this batch:
-                // the old screen may be inside an escape sequence they opened,
-                // so it is replaced rather than fed across the gap.
-                record.parser = Some(vt100::Parser::new(
-                    nz_u16(rows),
-                    nz_u16(cols),
-                    PARSER_SCROLLBACK_ROWS,
-                ));
+    let mut pending_rate_limit: Option<PendingTerminalRateLimit> = None;
+    {
+        let mut guard = inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // A reset since the batch was taken means a screen rebuilt from a replay
+        // already covers these bytes.
+        if !feed.is_current(batch) {
+            return;
+        }
+        if let Some(record) = guard.sessions.get_mut(&batch.session) {
+            let (rows, cols) = (record.rows, record.cols);
+            if record.parser.is_some() {
+                if batch.resync {
+                    // Bytes were dropped (or a parse failed) ahead of this batch:
+                    // the old screen may be inside an escape sequence they opened,
+                    // so it is replaced rather than fed across the gap.
+                    record.parser = Some(vt100::Parser::new(
+                        nz_u16(rows),
+                        nz_u16(cols),
+                        PARSER_SCROLLBACK_ROWS,
+                    ));
+                    if let Some(blocks) = record.blocks.as_mut() {
+                        blocks.resync();
+                    }
+                    if record.host_scanner.is_some() {
+                        record.host_scanner = Some(host_scanner());
+                    }
+                }
+                if let Some(parser) = record.parser.as_mut() {
+                    parser.process(&batch.bytes);
+                }
                 if let Some(blocks) = record.blocks.as_mut() {
-                    blocks.resync();
+                    blocks.feed(&batch.bytes, cols);
                 }
-                if record.host_scanner.is_some() {
-                    record.host_scanner = Some(host_scanner());
+                record.observed_bytes = record
+                    .observed_bytes
+                    .saturating_add(batch.dropped_before)
+                    .saturating_add(batch.bytes.len() as u64);
+                if !batch.bytes.is_empty() {
+                    let now_ms = clock_ms();
+                    if let Ok(mut tel) = record.telemetry.0.lock() {
+                        tel.last_output_ms = now_ms;
+                    }
+                    if !record.ended && matches!(record.launcher.as_str(), "claude" | "codex") {
+                        let debounced = record.last_rate_limit_detected_ms.is_some_and(|prev| {
+                            now_ms.saturating_sub(prev) < TERMINAL_RATE_LIMIT_DEBOUNCE_MS
+                        });
+                        if !debounced {
+                            let plain = strip_ansi_escapes(&batch.bytes);
+                            if let Some(sig) = crate::workbench::rate_governor::RateGovernor::parse_rate_limit_signal(&plain, now_ms) {
+                                record.last_rate_limit_detected_ms = Some(now_ms);
+                                let label = record
+                                    .title
+                                    .clone()
+                                    .or_else(|| record.name.clone())
+                                    .unwrap_or_else(|| format!("{}-cli", record.launcher));
+                                let subtitle = Path::new(&record.cwd)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(str::to_owned);
+                                let prompt_idle = !record.human_dirty_prompt
+                                    && record
+                                        .parser
+                                        .as_ref()
+                                        .is_none_or(|p| !p.screen().alternate_screen());
+                                pending_rate_limit = Some(PendingTerminalRateLimit {
+                                    session_id: batch.session.clone(),
+                                    launcher: record.launcher.clone(),
+                                    label,
+                                    subtitle,
+                                    plain_text: plain,
+                                    reset_at_ms: sig.reset_at_ms,
+                                    reason: sig.reason,
+                                    prompt_idle,
+                                });
+                            }
+                        }
+                    }
                 }
-            }
-            if let Some(parser) = record.parser.as_mut() {
-                parser.process(&batch.bytes);
-            }
-            if let Some(blocks) = record.blocks.as_mut() {
-                blocks.feed(&batch.bytes, cols);
-            }
-            record.observed_bytes = record
-                .observed_bytes
-                .saturating_add(batch.dropped_before)
-                .saturating_add(batch.bytes.len() as u64);
-            if !batch.bytes.is_empty() {
-                if let Ok(mut tel) = record.telemetry.0.lock() {
-                    tel.last_output_ms = clock_ms();
-                }
-            }
-            #[cfg(unix)]
-            {
-                if batch.scan {
-                    if let Some(scanner) = record.host_scanner.as_mut() {
-                        apply_scanner_telemetry(scanner, &record.telemetry, &batch.bytes);
+                #[cfg(unix)]
+                {
+                    if batch.scan {
+                        if let Some(scanner) = record.host_scanner.as_mut() {
+                            apply_scanner_telemetry(scanner, &record.telemetry, &batch.bytes);
+                        }
                     }
                 }
             }
         }
+        feed.applied(batch);
     }
-    feed.applied(batch);
+    // Strictly outside `RegistryInner` lock to prevent any lock ordering issues
+    // with `acquire_agent_launch_permit` or UI/PTY reader threads.
+    if let Some(hit) = pending_rate_limit {
+        let gov = crate::workbench::rate_governor::RateGovernor::shared();
+        let _ = record_agent_output_rate_limit(&hit.launcher, &hit.plain_text, gov);
+        let fallback_reset = hit.reset_at_ms.or_else(|| {
+            Some(crate::workbench::rate_governor::now_unix_ms().saturating_add(60_000))
+        });
+        gov.enqueue_recovery(crate::workbench::rate_governor::EnqueueRecoveryRequest {
+            session_id: hit.session_id,
+            provider: hit.launcher,
+            kind: crate::workbench::rate_governor::RecoverySessionKind::Terminal,
+            label: hit.label,
+            subtitle: hit.subtitle,
+            reset_at_ms: fallback_reset,
+            prompt_idle: hit.prompt_idle,
+            reason: Some(hit.reason),
+        });
+    }
 }
 
 fn run_screen_worker(inner: &Mutex<RegistryInner>, changed: &Condvar, feed: &ScreenFeed) {
@@ -1273,6 +1386,7 @@ impl OrchestrationRegistry {
                 blocks,
                 telemetry,
                 rate_permit: None,
+                last_rate_limit_detected_ms: None,
                 posture: None,
                 isolation_posture: crate::isolation::policy::IsolationPosture::Native,
             },
@@ -1460,6 +1574,7 @@ impl OrchestrationRegistry {
                     blocks: track_screen.then(CommandBlockRecorder::default),
                     telemetry,
                     rate_permit: None,
+                    last_rate_limit_detected_ms: None,
                     posture: None,
                     isolation_posture: snap.isolation_posture,
                 },
@@ -1693,6 +1808,7 @@ impl OrchestrationRegistry {
             .collect();
         drop(inner);
         drop(released_permit);
+        crate::workbench::rate_governor::RateGovernor::shared().remove_session(session_id);
         if let Some(launcher) = succeeded_launcher {
             crate::workbench::rate_governor::RateGovernor::shared().record_success(&launcher);
         }
@@ -3848,7 +3964,6 @@ fn acquire_agent_launch_permit(
         .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn record_agent_output_rate_limit(
     launcher: &str,
     text: &str,
@@ -3857,8 +3972,93 @@ fn record_agent_output_rate_limit(
     if launcher == "shell" {
         return None;
     }
-    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text)?;
-    Some(governor.record_rate_limit(launcher, (!hint.is_zero()).then_some(hint)))
+    let now_ms = crate::workbench::rate_governor::now_unix_ms();
+    let signal =
+        crate::workbench::rate_governor::RateGovernor::parse_rate_limit_signal(text, now_ms)?;
+    if let Some(reset_at_ms) = signal.reset_at_ms {
+        governor.record_quota_reset(launcher, reset_at_ms, Some(signal.reason));
+    }
+    let hint = signal.retry_after.filter(|d| !d.is_zero());
+    Some(governor.record_rate_limit(launcher, hint))
+}
+
+/// Pure safety guard for PTY continuation injection: rejects ended sessions,
+/// fullscreen TUIs / pagers (alternate screen), dirty human prompts, and
+/// mismatched foreground processes.
+pub(crate) fn check_terminal_resume_guard(
+    ended: bool,
+    in_alternate_screen: bool,
+    human_dirty_prompt: bool,
+    observed_foreground_agent: Option<&str>,
+    observed_process_name: Option<&str>,
+    expected_provider: &str,
+) -> Result<(), String> {
+    if ended {
+        return Err("Skipped PTY resume: terminal session has already ended.".into());
+    }
+    if in_alternate_screen {
+        return Err(
+            "Skipped PTY resume: terminal is running a fullscreen TUI or pager (alternate screen)."
+                .into(),
+        );
+    }
+    if human_dirty_prompt {
+        return Err(
+            "Skipped PTY resume: unsent human input is present in the terminal prompt.".into(),
+        );
+    }
+    let expected =
+        crate::workbench::rate_governor::RateGovernor::canonical_provider(expected_provider);
+    let actual = observed_foreground_agent
+        .map(crate::workbench::rate_governor::RateGovernor::canonical_provider);
+    if actual.as_deref() != Some(expected.as_str()) {
+        let found = actual
+            .as_deref()
+            .or(observed_process_name)
+            .unwrap_or("shell");
+        return Err(format!(
+            "Skipped PTY resume: foreground process is no longer {expected} (found {found})."
+        ));
+    }
+    Ok(())
+}
+
+/// Injects a safe continuation command into a rate-limited Claude Code or Codex
+/// terminal session only when all foreground & screen-mode guards pass.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
+pub(crate) fn resume_rate_limited_terminal(
+    state: &TerminalSessions,
+    session_id: &str,
+    expected_provider: &str,
+) -> Result<(), String> {
+    let (ended, in_alt_screen, human_dirty) = {
+        let inner = state.orchestration.lock();
+        let Some(record) = inner.sessions.get(session_id) else {
+            return Err(format!(
+                "Terminal session '{session_id}' is no longer tracked."
+            ));
+        };
+        let alt = record
+            .parser
+            .as_ref()
+            .is_some_and(|p| p.screen().alternate_screen());
+        (record.ended, alt, record.human_dirty_prompt)
+    };
+    let ctx = super::session_context(state, session_id)?;
+    check_terminal_resume_guard(
+        ended,
+        in_alt_screen,
+        human_dirty,
+        ctx.agent.as_deref(),
+        ctx.process.as_deref(),
+        expected_provider,
+    )?;
+    super::write_input_with_origin(
+        state,
+        session_id,
+        b"continue\r",
+        super::InputOrigin::Orchestrator,
+    )
 }
 
 fn spawn_child_internal(
@@ -10349,5 +10549,66 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    #[test]
+    fn terminal_resume_guard_blocks_unsafe_pty_states_and_allows_idle_matching_agent() {
+        assert!(check_terminal_resume_guard(
+            true,
+            false,
+            false,
+            Some("claude"),
+            Some("claude"),
+            "claude",
+        )
+        .is_err());
+
+        assert!(check_terminal_resume_guard(
+            false,
+            true,
+            false,
+            Some("claude"),
+            Some("claude"),
+            "claude",
+        )
+        .is_err());
+
+        assert!(check_terminal_resume_guard(
+            false,
+            false,
+            true,
+            Some("claude"),
+            Some("claude"),
+            "claude",
+        )
+        .is_err());
+
+        assert!(
+            check_terminal_resume_guard(false, false, false, None, Some("vim"), "claude",).is_err()
+        );
+
+        assert!(check_terminal_resume_guard(
+            false,
+            false,
+            false,
+            Some("codex"),
+            Some("codex"),
+            "claude",
+        )
+        .is_err());
+
+        assert!(check_terminal_resume_guard(
+            false,
+            false,
+            false,
+            Some("claude"),
+            Some("node"),
+            "claude",
+        )
+        .is_ok());
+
+        let clean =
+            strip_ansi_escapes(b"\x1b[33mYou've hit your usage limit.\x1b[0m Resets in 12m");
+        assert!(clean.contains("You've hit your usage limit. Resets in 12m"));
     }
 }

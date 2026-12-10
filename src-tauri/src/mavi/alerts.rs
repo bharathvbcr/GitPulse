@@ -46,6 +46,8 @@ pub(crate) enum Standing {
 }
 
 fn standing_of(summary: &MaviSummary, questions_only: bool) -> Standing {
+    let queued_for_recovery = summary.rate_limited_until_ms.is_some()
+        || crate::workbench::rate_governor::RateGovernor::shared().is_session_queued(&summary.id);
     match summary.phase {
         MaviPhase::Ended if summary.exit_ok => Standing::Ended,
         MaviPhase::Ended => Standing::Failed,
@@ -54,6 +56,7 @@ fn standing_of(summary: &MaviSummary, questions_only: bool) -> Standing {
         MaviPhase::Idle => match summary.last_turn.as_deref() {
             Some("ok") if summary.background_tasks > 0 => Standing::Waiting,
             Some("ok") => Standing::Done,
+            Some("failed") if queued_for_recovery => Standing::Quiet,
             Some("failed") => Standing::Failed,
             // An interrupt is something the person did, not news for them.
             _ => Standing::Quiet,
@@ -199,6 +202,7 @@ mod tests {
             exit: None,
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
+            rate_limited_until_ms: None,
         }
     }
 
@@ -392,5 +396,22 @@ mod tests {
 
     fn notice_place(summary: &MaviSummary) -> Option<String> {
         super::notice(summary, "error").and_then(|notice| notice.place)
+    }
+
+    #[test]
+    fn suppresses_failure_alert_while_queued_in_rate_governor_and_alerts_on_failure() {
+        let mut s = summary(MaviPhase::Idle, 0, Some("failed"), false);
+        s.id = "mavi-rate-limit-alert-test".into();
+        s.rate_limited_until_ms = Some(9_999_999_999_000);
+        // While queued / rate-limited, a failed turn is suppressed (Quiet).
+        let (tracker, ev) = step(Tracker::default(), &s, false, 1);
+        assert_eq!(tracker.standing, Standing::Quiet);
+        assert!(ev.is_none());
+
+        // Once recovery fails and clears rate_limited_until_ms, alert emits "error".
+        s.rate_limited_until_ms = None;
+        let (tracker2, ev2) = step(tracker, &s, false, 2);
+        assert_eq!(tracker2.standing, Standing::Failed);
+        assert_eq!(ev2, Some("error"));
     }
 }

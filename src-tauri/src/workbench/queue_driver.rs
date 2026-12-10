@@ -1069,4 +1069,20 @@ mod tests {
         assert!(shared_cd >= Duration::from_millis(1));
         record_queue_success(shared_provider);
     }
+
+    #[test]
+    fn queue_driver_respects_wall_clock_quota_reset_window_without_deadlocking_other_providers() {
+        use super::super::rate_governor::{now_unix_ms, RateGovernorConfig};
+
+        let gov = RateGovernor::new(RateGovernorConfig::default().with_provider_cap("claude", 2));
+        let reset_at = now_unix_ms() + 120_000;
+        gov.record_quota_reset("claude", reset_at, Some("Claude usage limit".into()));
+
+        // Claude queue dispatch is rejected with rate_limited while reset window is active.
+        let err = governed_concurrency_limit(Some(2), &gov, "claude").unwrap_err();
+        assert_eq!(err.code, "rate_limited");
+
+        // Unrelated provider (codex) is NOT blocked by Claude's reset window.
+        assert!(governed_concurrency_limit(Some(2), &gov, "codex").is_ok());
+    }
 }

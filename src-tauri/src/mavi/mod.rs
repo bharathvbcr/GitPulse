@@ -118,6 +118,17 @@ impl MaviState {
             .cloned()
             .collect()
     }
+
+    pub(crate) fn resume_rate_limited(&self, session_id: &str) -> Result<(), String> {
+        let session = self.get(session_id).map_err(|e| e.message().to_owned())?;
+        session.resume_from_rate_limit()
+    }
+
+    pub(crate) fn notify_rate_limit_failed(&self, session_id: &str, reason: &str) {
+        if let Ok(session) = self.get(session_id) {
+            session.notify_recovery_failed(reason);
+        }
+    }
 }
 
 /// Stops every agent. Called when the app exits, so no agent outlives it:
