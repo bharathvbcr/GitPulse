@@ -41,6 +41,7 @@
 
 mod codex;
 mod flight;
+mod host_index;
 mod lines;
 mod pass;
 mod source;
@@ -1810,6 +1811,11 @@ impl CatchUp {
         self.departed_overflow = transcripts.departed_overflow;
         self.family_unresolved = transcripts.family_unresolved;
         self.family_unresolved_cycles = transcripts.family_unresolved_cycles;
+        for from in &transcripts.reanchored_from {
+            if !self.reanchored_from.contains(from) {
+                self.reanchored_from.push(from.clone());
+            }
+        }
         self.truncated = self.truncated || transcripts.truncated;
         if !self.error.is_empty() {
             // The reflog's own error stands, and the transcript pass's is named
@@ -1917,6 +1923,40 @@ impl CatchUp {
     }
 }
 
+/// A single host-level transcript scan shared across all repositories in one
+/// `wayloded` cycle so global Claude/Codex roots are walked and parsed once.
+pub struct HostCycle(std::sync::Arc<pass::HostScan>);
+
+/// Performs one host-level scan over global transcript roots and updates the
+/// profile-scoped host transcript index. Returns `None` if the profile config
+/// directory is unavailable.
+pub fn scan_host_transcripts() -> Option<HostCycle> {
+    let budget = Budget::within(CATCH_UP_DEADLINE);
+    let mut expired = |_out: &CatchUp| budget.expired();
+    pass::scan_host_corpus(&mut expired).map(|scan| HostCycle(std::sync::Arc::new(scan)))
+}
+
+/// Replays one checkout into the shared repository ledger using a pre-scanned
+/// [`HostCycle`] so global transcript roots are not walked again per repository.
+pub fn catch_up_into_with_host(
+    ledger_repo: &str,
+    worktree_path: &str,
+    host: Option<&HostCycle>,
+) -> CatchUp {
+    let (ledger_repo, worktree_path) = (ledger_repo.to_string(), worktree_path.to_string());
+    let host = host.map(|h| std::sync::Arc::clone(&h.0));
+    flight::bounded(CATCH_UP_DEADLINE, move |budget, progress| {
+        catch_up_with_host(
+            &ledger_repo,
+            &worktree_path,
+            host.as_deref(),
+            false,
+            budget,
+            progress,
+        )
+    })
+}
+
 /// Runs both replays for a repository.
 pub fn catch_up(repo_path: &str) -> CatchUp {
     catch_up_into(repo_path, repo_path)
@@ -1973,7 +2013,14 @@ fn catch_up_through(gate: &flight::Gate, repo_path: &str) -> CatchUp {
     gate.run(repo_path, CATCH_UP_DEADLINE, move |budget, progress| {
         progress.enter(Phase::Resolving);
         match ledger::bindings::repository_address(&repo) {
-            Ok(address) => catch_up_with(&address.anchor, &address.worktree, budget, progress),
+            Ok(address) => catch_up_with_host(
+                &address.anchor,
+                &address.worktree,
+                None,
+                true,
+                budget,
+                progress,
+            ),
             Err(error) => CatchUp {
                 error: format!("the repository could not be resolved: {error}"),
                 ..CatchUp::default()
@@ -2061,6 +2108,17 @@ fn catch_up_with(
     budget: &Budget,
     progress: &Progress,
 ) -> CatchUp {
+    catch_up_with_host(ledger_repo, worktree_path, None, false, budget, progress)
+}
+
+fn catch_up_with_host(
+    ledger_repo: &str,
+    worktree_path: &str,
+    host: Option<&pass::HostScan>,
+    coalesce_host: bool,
+    budget: &Budget,
+    progress: &Progress,
+) -> CatchUp {
     let Some(_serial) = serialize(ledger_repo, budget) else {
         return CatchUp {
             truncated: true,
@@ -2079,6 +2137,14 @@ fn catch_up_with(
         MAX_REFLOG_WORKTREES,
         budget,
     );
+    if !reflogs.total.reanchored_from.is_empty() {
+        if let Err(e) = pass::reanchor_host_watermarks(&reflogs.total.reanchored_from, ledger_repo)
+        {
+            reflogs.total.add_error(format!(
+                "host transcript watermarks could not be re-anchored: {e}"
+            ));
+        }
+    }
     progress.publish(&reflogs.total);
     if budget.expired() {
         settle_default_ref(ledger_repo, &family, budget, &mut reflogs);
@@ -2109,10 +2175,23 @@ fn catch_up_with(
         budget.expired()
     };
     let streak_key = format!("{ledger_repo}\n{worktree_path}");
+    let coalesced = if host.is_none() && coalesce_host {
+        pass::coalesced_host_scan(&mut expired)
+    } else {
+        None
+    };
+    let active_host = host.or(coalesced.as_deref());
     let transcripts = match &family {
         Ok(siblings) => {
             unresolved_streak(&streak_key, false);
-            pass::ingest_family_until(ledger_repo, worktree_path, siblings, &mut expired)
+            pass::ingest_family_with_host(
+                ledger_repo,
+                worktree_path,
+                siblings,
+                true,
+                active_host,
+                &mut expired,
+            )
         }
         // The family could not be listed because git was not started (shed
         // under load), which says nothing about the family: the pass is cut
@@ -2147,7 +2226,18 @@ fn catch_up_with(
         }
         // Not a Git checkout: there is no family to resolve, and the worktree is
         // the whole of it.
-        Err(_) => pass::ingest_unresolved_family_until(ledger_repo, worktree_path, &mut expired),
+        Err(_) => {
+            let mut out = pass::ingest_family_with_host(
+                ledger_repo,
+                worktree_path,
+                &[],
+                false,
+                active_host,
+                &mut expired,
+            );
+            out.family_unresolved = true;
+            out
+        }
     };
     // The default branch, when this pass did not know it, is looked up and read
     // only now, so its lookup cannot spend the transcripts' share. The lookup
@@ -3284,6 +3374,8 @@ mod config_dir_tests;
 mod event_time_tests;
 #[cfg(test)]
 mod family_tests;
+#[cfg(test)]
+mod host_index_tests;
 #[cfg(test)]
 mod od1_adv_tests;
 #[cfg(test)]

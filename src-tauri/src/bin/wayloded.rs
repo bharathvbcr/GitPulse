@@ -379,7 +379,12 @@ fn guarded_cycle(
     }
 }
 
+#[cfg(test)]
 fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
+    run_cycle_with_host(repo, cycle, None)
+}
+
+fn run_cycle_with_host(repo: &str, cycle: u64, host: Option<&ingest::HostCycle>) -> CycleReport {
     let started = Instant::now();
 
     // Validated before anything is opened. `ledger::status` *creates*
@@ -424,7 +429,7 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
     // After the catch-up, not before: catching up is what opens (and so can
     // create or fail to open) the ledger, so a status read first described the
     // state the cycle was about to change.
-    let caught = ingest::catch_up_into(&address.anchor, &address.worktree);
+    let caught = ingest::catch_up_into_with_host(&address.anchor, &address.worktree, host);
     let status = ledger::status(&address.anchor);
     CycleReport {
         repo: repo.to_string(),
@@ -540,8 +545,14 @@ fn main() {
             let mut cycle = 0u64;
             loop {
                 cycle += 1;
+                // Walk global Claude/Codex transcript roots once per cycle and
+                // update the shared host index, then dispatch only matching
+                // calls to each repository in this cycle.
+                let host_cycle = ingest::scan_host_transcripts();
                 for repo in &config.repos {
-                    let report = guarded_cycle(repo, cycle, run_cycle);
+                    let report = guarded_cycle(repo, cycle, |r, c| {
+                        run_cycle_with_host(r, c, host_cycle.as_ref())
+                    });
                     match serde_json::to_string(&report) {
                         Ok(line) => write_output(format!("{line}\n").as_bytes()),
                         // Serialising our own struct cannot fail, but a panic

@@ -97,6 +97,17 @@ pub(super) trait RecordParser {
     fn finish(&mut self, _give_up: bool) -> Parsed {
         Parsed::nothing()
     }
+
+    /// Serialized non-secret parser state at the current offset, used by the
+    /// host transcript index to resume incrementally without replaying from 0.
+    fn save_state(&self) -> Option<String> {
+        None
+    }
+
+    /// The parser's current working directory, if tracked across lines.
+    fn observed_cwd(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// One agent's transcripts.
@@ -148,6 +159,20 @@ pub(super) trait TranscriptSource: Sync {
     /// so the pass reads none of it, moves no cursor, and counts it; the next
     /// pass has a full budget.
     fn open(&self, path: &Path, start: u64, budget: &mut u64) -> Option<Box<dyn RecordParser>>;
+
+    /// Like [`TranscriptSource::open`], restoring serialized parser state from
+    /// the host index when available so incremental resumes run in constant time
+    /// without replaying the prefix or spending `budget`.
+    fn open_with_state(
+        &self,
+        path: &Path,
+        start: u64,
+        saved_state: Option<&str>,
+        budget: &mut u64,
+    ) -> Option<Box<dyn RecordParser>> {
+        let _ = saved_state;
+        self.open(path, start, budget)
+    }
 }
 
 /// Claude config directories whose transcripts one pass reads. Each root has
