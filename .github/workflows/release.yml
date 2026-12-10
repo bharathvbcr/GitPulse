@@ -1017,6 +1017,8 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     env:
       GH_REPO: ${{ github.repository }}
       RELEASE_COMMIT: ${{ needs.preflight.outputs.commit }}
@@ -1081,6 +1083,76 @@ jobs:
           RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
           RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
         run: node scripts/release-state.mjs attest
+
+      - name: Prepare Attestation Subjects
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SBOM_SPDX: ${{ runner.temp }}/sbom.spdx.json
+          RELEASE_SBOM_CARGO: ${{ runner.temp }}/sbom.cargo.cdx.json
+          ATTESTATION_SUBJECTS: ${{ runner.temp }}/attestation-subjects.txt
+          INSTALLER_SUBJECTS: ${{ runner.temp }}/installer-subjects.txt
+        run: |
+          node --input-type=module - <<'NODE'
+          import { spawnSync } from "node:child_process";
+          import { createHash } from "node:crypto";
+          import { readFileSync, writeFileSync } from "node:fs";
+          import { parseTag, supplementNames } from "./scripts/check-release-assets.mjs";
+
+          const parsed = parseTag(process.env.RELEASE_TAG ?? "");
+          if (!parsed.ok) throw new Error(`Invalid RELEASE_TAG: ${process.env.RELEASE_TAG ?? ""}`);
+          const names = supplementNames(parsed.version);
+          const supplements = new Set(Object.values(names));
+          const repo = process.env.GH_REPO;
+          const releaseId = process.env.RELEASE_ID;
+          const res = spawnSync("gh", ["api", `repos/${repo}/releases/${releaseId}`], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+          if (res.status !== 0) throw new Error(`Failed to fetch draft release ${releaseId}: ${res.stderr}`);
+          const release = JSON.parse(res.stdout);
+          const assets = Array.isArray(release.assets) ? release.assets : [];
+          const byName = new Map();
+          const allLines = [];
+          const installerLines = [];
+          for (const asset of [...assets].sort((a, b) => String(a.name).localeCompare(String(b.name)))) {
+            const name = String(asset.name ?? "");
+            const match = /^sha256:([0-9a-f]{64})$/.exec(String(asset.digest ?? ""));
+            if (!name || !match) throw new Error(`Release asset ${name || "<unnamed>"} is missing a valid sha256 digest`);
+            const hex = match[1];
+            byName.set(name, hex);
+            allLines.push(`${hex}  ${name}`);
+            if (!supplements.has(name)) installerLines.push(`${hex}  ${name}`);
+          }
+          const sha256File = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
+          if (byName.get(names.spdx) !== sha256File(process.env.RELEASE_SBOM_SPDX)) {
+            throw new Error(`Uploaded ${names.spdx} digest does not match local SBOM`);
+          }
+          if (byName.get(names.cargo) !== sha256File(process.env.RELEASE_SBOM_CARGO)) {
+            throw new Error(`Uploaded ${names.cargo} digest does not match local SBOM`);
+          }
+          if (!byName.has(names.checksums)) {
+            throw new Error(`Draft release is missing ${names.checksums}`);
+          }
+          if (installerLines.length === 0) {
+            throw new Error("Draft release contains no installer assets to attest");
+          }
+          writeFileSync(process.env.ATTESTATION_SUBJECTS, `${allLines.join("\n")}\n`, "utf8");
+          writeFileSync(process.env.INSTALLER_SUBJECTS, `${installerLines.join("\n")}\n`, "utf8");
+          NODE
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: ${{ runner.temp }}/attestation-subjects.txt
+
+      - name: Attest SPDX SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-checksums: ${{ runner.temp }}/installer-subjects.txt
+          sbom-path: ${{ runner.temp }}/sbom.spdx.json
+
+      - name: Attest CycloneDX SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-checksums: ${{ runner.temp }}/installer-subjects.txt
+          sbom-path: ${{ runner.temp }}/sbom.cargo.cdx.json
 
   verify:
     name: Verify Release Completeness

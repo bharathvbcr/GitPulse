@@ -246,7 +246,23 @@ before `verify`. It adds three assets, which the exact-asset manifest
   lines are hashed locally and must equal GitHub's digest after upload, or the
   stage fails. A rerun replaces only these three files.
 
-Check a download with `sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`.
+After `node scripts/release-state.mjs attest` succeeds, the `attest` job records
+GitHub Artifact Attestations in the GitHub Attestations API without adding extra
+files to the release asset list:
+
+- `actions/attest-build-provenance` records SLSA Build Level 2 provenance for
+  every release installer, `Waylode_<v>_SHA256SUMS.txt`, and both SBOM files.
+- `actions/attest-sbom` links both `Waylode_<v>_sbom.spdx.json` and
+  `Waylode_<v>_sbom.cargo.cdx.json` to the release installers.
+
+Verify downloaded release artifacts with `gh attestation verify` alongside
+`sha256sum -c`:
+
+```sh
+gh attestation verify Waylode_<v>_SHA256SUMS.txt --repo bharathvbcr/GitPulse
+gh attestation verify <downloaded-installer> --repo bharathvbcr/GitPulse
+sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt
+```
 
 ### ARM release targets — decided yes
 
