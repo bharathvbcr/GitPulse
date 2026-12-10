@@ -368,6 +368,83 @@ export type ControlPlaneEvent =
       request_id: string;
     }
   | {
+      type: "pty_attach";
+      session_key: string;
+      rows: number;
+      cols: number;
+      history_offset?: number;
+      history_limit?: number;
+    }
+  | {
+      type: "pty_detach";
+      session_key: string;
+    }
+  | {
+      type: "pty_resize";
+      session_key: string;
+      rows: number;
+      cols: number;
+    }
+  | {
+      type: "pty_screen_snapshot";
+      session_key: string;
+      snapshot_seq: number;
+      rows: number;
+      cols: number;
+      cursor_row: number;
+      cursor_col: number;
+      cursor_visible: boolean;
+      lines: Array<{
+        spans: Array<{
+          text: string;
+          fg?: string;
+          bg?: string;
+          bold?: boolean;
+          italic?: boolean;
+          underline?: boolean;
+          inverse?: boolean;
+        }>;
+      }>;
+      history_lines?: Array<{
+        spans: Array<{
+          text: string;
+          fg?: string;
+          bg?: string;
+          bold?: boolean;
+          italic?: boolean;
+          underline?: boolean;
+          inverse?: boolean;
+        }>;
+      }>;
+      total_history_lines?: number;
+      has_more_history?: boolean;
+      history_only?: boolean;
+    }
+  | {
+      type: "pty_screen_diff";
+      session_key: string;
+      base_snapshot_seq: number;
+      diff_seq: number;
+      cursor_row: number;
+      cursor_col: number;
+      cursor_visible: boolean;
+      changed_rows: Array<{
+        row: number;
+        line: {
+          spans: Array<{
+            text: string;
+            fg?: string;
+            bg?: string;
+            bold?: boolean;
+            italic?: boolean;
+            underline?: boolean;
+            inverse?: boolean;
+          }>;
+        };
+      }>;
+      dropped_diffs?: number;
+    }
+  | {
       type: "pty_output";
       session_key: string;
       chunk_seq: number;
@@ -378,6 +455,7 @@ export type ControlPlaneEvent =
       session_key: string;
       consent_grant_id: string;
       data_b64: string;
+      step_up: SignedApprovalDecision;
     }
   | {
       type: "revocation_list_update";

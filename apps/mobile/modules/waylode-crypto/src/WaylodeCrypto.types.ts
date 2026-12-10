@@ -162,6 +162,18 @@ export interface BiometricStepUpResult {
   readonly error_message?: string;
 }
 
+export interface NativePtySignRequest {
+  readonly host_id: string;
+  readonly session_key: string;
+  readonly consent_grant_id: string;
+  readonly payload_b64: string;
+  readonly expected_payload_sha256: string;
+  readonly preview_text: string;
+  readonly repo_label?: string;
+  /** Unix timestamp in seconds matching Desktop consent expiry. */
+  readonly expires_at: number;
+}
+
 export interface NativeWaylodeCryptoBinding {
   ensureDeviceKeys(): Promise<DevicePublicKeys>;
   hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
@@ -192,6 +204,7 @@ export interface NativeWaylodeCryptoBinding {
   presentSteeringConfirmSheet(
     request: NativeSteeringSheetRequest,
   ): Promise<NativeSteeringSheetOutcome>;
+  signPtyInputPayload?(request: NativePtySignRequest): Promise<NativeApprovalSheetOutcome>;
   signDenyDecision(request: DenyOnlySignRequest): Promise<SignedApprovalDecision>;
   verifyApprovalDecision(params: VerifyApprovalDecisionParams): Promise<ApprovalDecisionKind>;
   authenticateBiometricStepUp(reason: string): Promise<BiometricStepUpResult>;

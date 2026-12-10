@@ -546,6 +546,51 @@ pub struct SignedRevocationList {
     pub identity_sig_b64: String,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Compact styled text span within a host-rendered VT100 terminal line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyStyledSpan {
+    /// UTF-8 text run sharing identical cell styling.
+    pub text: String,
+    /// Optional foreground color (`"#rrggbb"` or ANSI palette index `"ansi:N"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<String>,
+    /// Optional background color (`"#rrggbb"` or ANSI palette index `"ansi:N"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<String>,
+    /// Bold attribute (omitted when false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    /// Italic attribute (omitted when false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+    /// Underline attribute (omitted when false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
+    /// Inverse video attribute (omitted when false).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inverse: bool,
+}
+
+/// One host-rendered VT100 terminal line composed of coalesced styled spans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyScreenLine {
+    /// Ordered styled spans for this row.
+    pub spans: Vec<PtyStyledSpan>,
+}
+
+/// Single modified row in an incremental [`ControlPlaneEvent::PtyScreenDiff`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyRowDiff {
+    /// 0-indexed row within the visible viewport.
+    pub row: u16,
+    /// Updated styled line content for `row`.
+    pub line: PtyScreenLine,
+}
+
 /// Inner E2EE control-plane event / RPC envelope carried inside Noise `IK` ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -630,6 +675,86 @@ pub enum ControlPlaneEvent {
         /// Client-generated correlation identifier.
         request_id: String,
     },
+    /// Attach mobile viewport to a host VT100 terminal session (or request an earlier history page).
+    PtyAttach {
+        /// Target session key.
+        session_key: String,
+        /// Mobile viewport height in terminal rows.
+        rows: u16,
+        /// Mobile viewport width in terminal columns.
+        cols: u16,
+        /// Optional scrollback offset (lines above the live viewport) for history pagination.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_offset: Option<u32>,
+        /// Optional maximum number of scrollback lines to return in this page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        history_limit: Option<u16>,
+    },
+    /// Detach mobile viewport and immediately tear down host-side VT100 emulator state.
+    PtyDetach {
+        /// Target session key.
+        session_key: String,
+    },
+    /// Resize the host VT100 emulator and underlying `waylode-ptyd` session viewport.
+    PtyResize {
+        /// Target session key.
+        session_key: String,
+        /// New viewport height in rows.
+        rows: u16,
+        /// New viewport width in columns.
+        cols: u16,
+    },
+    /// Authoritative host-rendered VT100 screen snapshot (`FrameClass::Pty`, `<= 16 KiB`).
+    PtyScreenSnapshot {
+        /// Target session key.
+        session_key: String,
+        /// Monotonic snapshot sequence number for this attached session.
+        snapshot_seq: u64,
+        /// Viewport rows represented in `lines`.
+        rows: u16,
+        /// Viewport columns represented in `lines`.
+        cols: u16,
+        /// 0-indexed cursor row.
+        cursor_row: u16,
+        /// 0-indexed cursor column.
+        cursor_col: u16,
+        /// Whether the terminal cursor should be shown.
+        cursor_visible: bool,
+        /// Rendered visible screen rows (top to bottom).
+        lines: Vec<PtyScreenLine>,
+        /// Optional earlier scrollback lines (oldest first) returned when history was requested.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        history_lines: Vec<PtyScreenLine>,
+        /// Total scrollback lines currently buffered by the host VT100 parser.
+        #[serde(default)]
+        total_history_lines: u32,
+        /// True when additional earlier scrollback lines are available.
+        #[serde(default)]
+        has_more_history: bool,
+        /// True when this frame carries only a paginated scrollback slice and should prepend rather than replace the live screen.
+        #[serde(default)]
+        history_only: bool,
+    },
+    /// Incremental host-rendered VT100 row diff (`FrameClass::Pty`, `<= 16 KiB`, lossy under backpressure).
+    PtyScreenDiff {
+        /// Target session key.
+        session_key: String,
+        /// Snapshot sequence number this diff applies to.
+        base_snapshot_seq: u64,
+        /// Monotonic diff sequence number since `base_snapshot_seq`.
+        diff_seq: u64,
+        /// 0-indexed cursor row.
+        cursor_row: u16,
+        /// 0-indexed cursor column.
+        cursor_col: u16,
+        /// Whether the terminal cursor should be shown.
+        cursor_visible: bool,
+        /// Only the rows that changed since the previous emitted frame.
+        changed_rows: Vec<PtyRowDiff>,
+        /// Count of stale intermediate diffs dropped under backpressure before this frame.
+        #[serde(default)]
+        dropped_diffs: u64,
+    },
     /// Read-only PTY output chunk (`FrameClass::Pty`, never buffered).
     PtyOutput {
         /// Target session key.
@@ -639,11 +764,8 @@ pub enum ControlPlaneEvent {
         /// Standard base64-encoded UTF-8/VT100 bytes.
         data_b64: String,
     },
-    /// Opt-in PTY keyboard input (Opus P0-7: requires Desktop-granted time-boxed consent + step-up).
-    ///
-    /// Accepted residual risk (Opus review #23): individual `pty_input` keystrokes within
-    /// an active Desktop-granted consent window are authenticated by the Noise `IK` tunnel
-    /// rather than signed per keystroke by the hardware P-256 key.
+    /// Opt-in PTY command/signal input (Opus P0-7: requires Desktop-granted time-boxed consent
+    /// AND per-payload hardware P-256 `SignedApprovalDecision` verified by `PtyInputGate`).
     PtyInput {
         /// Target session key.
         session_key: String,
@@ -651,6 +773,9 @@ pub enum ControlPlaneEvent {
         consent_grant_id: String,
         /// Standard base64-encoded input bytes.
         data_b64: String,
+        /// Per-payload hardware P-256 authorization (`ticket_id == consent_grant_id`,
+        /// `input_sha256 == sha256(payload)`, `decision == allow_once`).
+        step_up: SignedApprovalDecision,
     },
     /// Updated IdentityKey-signed revocation list pushed over the tunnel.
     RevocationListUpdate {
@@ -667,4 +792,139 @@ pub enum ControlPlaneEvent {
         /// Echoed ping timestamp in ms.
         ts_ms: i64,
     },
+}
+
+#[cfg(test)]
+mod pty_wire_tests {
+    use super::*;
+
+    #[test]
+    fn pty_snapshot_diff_and_control_events_round_trip() {
+        let attach = ControlPlaneEvent::PtyAttach {
+            session_key: "claude:repo:1".into(),
+            rows: 24,
+            cols: 80,
+            history_offset: Some(40),
+            history_limit: Some(20),
+        };
+        let attach_json = serde_json::to_string(&attach).unwrap();
+        assert!(attach_json.contains(r#""type":"pty_attach""#));
+        assert_eq!(
+            serde_json::from_str::<ControlPlaneEvent>(&attach_json).unwrap(),
+            attach
+        );
+
+        let detach = ControlPlaneEvent::PtyDetach {
+            session_key: "claude:repo:1".into(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ControlPlaneEvent>(&serde_json::to_string(&detach).unwrap())
+                .unwrap(),
+            detach
+        );
+
+        let resize = ControlPlaneEvent::PtyResize {
+            session_key: "claude:repo:1".into(),
+            rows: 30,
+            cols: 100,
+        };
+        assert_eq!(
+            serde_json::from_str::<ControlPlaneEvent>(&serde_json::to_string(&resize).unwrap())
+                .unwrap(),
+            resize
+        );
+
+        let snapshot = ControlPlaneEvent::PtyScreenSnapshot {
+            session_key: "claude:repo:1".into(),
+            snapshot_seq: 3,
+            rows: 24,
+            cols: 80,
+            cursor_row: 1,
+            cursor_col: 12,
+            cursor_visible: true,
+            lines: vec![PtyScreenLine {
+                spans: vec![PtyStyledSpan {
+                    text: "ok".into(),
+                    fg: Some("ansi:2".into()),
+                    bg: None,
+                    bold: true,
+                    italic: false,
+                    underline: false,
+                    inverse: false,
+                }],
+            }],
+            history_lines: vec![],
+            total_history_lines: 42,
+            has_more_history: true,
+            history_only: false,
+        };
+        let snap_json = serde_json::to_string(&snapshot).unwrap();
+        assert!(snap_json.contains(r#""type":"pty_screen_snapshot""#));
+        assert!(
+            !snap_json.contains(r#""italic""#),
+            "default false style flags should be omitted for compact frames"
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlPlaneEvent>(&snap_json).unwrap(),
+            snapshot
+        );
+
+        let diff = ControlPlaneEvent::PtyScreenDiff {
+            session_key: "claude:repo:1".into(),
+            base_snapshot_seq: 3,
+            diff_seq: 1,
+            cursor_row: 2,
+            cursor_col: 0,
+            cursor_visible: true,
+            changed_rows: vec![PtyRowDiff {
+                row: 1,
+                line: PtyScreenLine {
+                    spans: vec![PtyStyledSpan {
+                        text: "FAILED".into(),
+                        fg: Some("#ff5555".into()),
+                        bg: None,
+                        bold: true,
+                        italic: false,
+                        underline: false,
+                        inverse: false,
+                    }],
+                },
+            }],
+            dropped_diffs: 2,
+        };
+        assert_eq!(
+            serde_json::from_str::<ControlPlaneEvent>(&serde_json::to_string(&diff).unwrap())
+                .unwrap(),
+            diff
+        );
+    }
+
+    #[test]
+    fn pty_input_requires_signed_approval_decision() {
+        // Unsigned PtyInput must fail closed at deserialization.
+        let unsigned = r#"{"type":"pty_input","session_key":"s1","consent_grant_id":"ptyc_1","data_b64":"bHMK"}"#;
+        assert!(serde_json::from_str::<ControlPlaneEvent>(unsigned).is_err());
+
+        let signed = ControlPlaneEvent::PtyInput {
+            session_key: "s1".into(),
+            consent_grant_id: "ptyc_1".into(),
+            data_b64: "bHMK".into(),
+            step_up: SignedApprovalDecision {
+                host_id: "host-1".into(),
+                ticket_id: "ptyc_1".into(),
+                input_sha256: "a".repeat(64),
+                decision: ApprovalDecisionKind::AllowOnce,
+                nonce: "n-1".into(),
+                issued_at: 1_700_000_000,
+                expires_at: 1_700_000_060,
+                device_id: "mob-1".into(),
+                sig_p256_der_b64: "MEUCIQ==".into(),
+            },
+        };
+        let json = serde_json::to_string(&signed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ControlPlaneEvent>(&json).unwrap(),
+            signed
+        );
+    }
 }
