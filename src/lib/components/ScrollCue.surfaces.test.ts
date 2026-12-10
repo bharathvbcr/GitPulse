@@ -27,6 +27,7 @@ describe("overflow arrows on chrome scrollers", () => {
     ["lib/components/files/FileTreePanel.svelte", 'axis="x"'],
     ["lib/components/files/MarkDevViewer.svelte", 'axis="x"'],
     ["lib/components/files/MediaViewer.svelte", 'axis="x"'],
+    ["lib/components/files/MarkupPreviewShell.svelte", 'axis="x"'],
     ["lib/components/files/HtmlPreviewViewer.svelte", 'axis="x"'],
     ["lib/components/files/SvgPreviewViewer.svelte", 'axis="x"'],
     ["lib/components/ViewBar.svelte", 'axis="x"'],
