@@ -216,8 +216,8 @@ export function buildContainerScript(opts, display) {
       return [
         "set -euo pipefail",
         ensureDist,
-        "cargo test --manifest-path src-tauri/Cargo.toml --locked --test gtk_runtime --no-run",
-        `with-display ${display} cargo test --manifest-path src-tauri/Cargo.toml --locked --test gtk_runtime -- --nocapture`,
+        "cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --test gtk_runtime --no-run",
+        `with-display ${display} cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --test gtk_runtime -- --nocapture`,
       ].join("\n");
 
     case "webview": {
@@ -227,7 +227,7 @@ export function buildContainerScript(opts, display) {
       return [
         "set -euo pipefail",
         ensureDist,
-        "cargo build --manifest-path src-tauri/Cargo.toml --locked --example webview_regressions",
+        "cargo build --manifest-path src-tauri/Cargo.toml --locked --features gui-test --example webview_regressions",
         // Stage frontend sources onto native Linux tmpfs so Vite + Tailwind never
         // crawl thousands of files across macOS -> Linux VirtioFS (~80x faster).
         "rm -rf /tmp/gp-web && mkdir -p /tmp/gp-web/src-tauri",
@@ -252,7 +252,7 @@ export function buildContainerScript(opts, display) {
         "set -euo pipefail",
         ensureDist,
         "cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check",
-        "cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings",
+        "cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --features gui-test -- -D warnings",
       ].join("\n");
 
     case "rust-test": {
@@ -269,7 +269,7 @@ export function buildContainerScript(opts, display) {
         // The private-group live test cannot run as root (the image's default user),
         // so it is required only where it can: a non-root user must exercise it.
         'if [ "$(id -u)" != 0 ]; then export WAYLODE_REQUIRE_PRIVATE_GROUP_TEST=1; fi',
-        `with-display ${display} cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast ${extra.join(" ")}`.trim(),
+        `with-display ${display} cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --features gui-test --profile ci --no-fail-fast ${extra.join(" ")}`.trim(),
       ].join("\n");
     }
 

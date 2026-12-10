@@ -54,10 +54,10 @@ describe("linux-podman harness", () => {
 
   it("generates accurate X11 and Wayland commands for gtk-runtime, webview, e2e, and sharded rust-test", () => {
     const gtk = buildContainerScript(parseArgs(["gtk-runtime"]), "wayland");
-    expect(gtk).toContain("with-display wayland cargo test --manifest-path src-tauri/Cargo.toml --locked --test gtk_runtime");
+    expect(gtk).toContain("with-display wayland cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --test gtk_runtime");
 
     const webview = buildContainerScript(parseArgs(["webview", "--harness", "terminal"]), "x11");
-    expect(webview).toContain("cargo build --manifest-path src-tauri/Cargo.toml --locked --example webview_regressions");
+    expect(webview).toContain("cargo build --manifest-path src-tauri/Cargo.toml --locked --features gui-test --example webview_regressions");
     expect(webview).toContain("/workspace/public");
     expect(webview).toContain("ln -s /workspace/src-tauri/src /tmp/gp-web/src-tauri/src");
     expect(webview).toContain("WEBKIT_DISABLE_DMABUF_RENDERER=");
@@ -96,7 +96,11 @@ describe("linux-podman harness", () => {
     const nextestVersion = /cargo-nextest@(\d+\.\d+\.\d+)/.exec(ci)?.[1];
     const devmapRev = /^\s*DEVMAP_REV:\s*([0-9a-f]{40})\b/m.exec(ci)?.[1];
     const manviRev = /^\s*MANVI_REV:\s*([0-9a-f]{40})\b/m.exec(ci)?.[1];
-    expect(cf).toContain("FROM ubuntu:22.04");
+    expect(cf).toContain("FROM ubuntu:22.04 AS headless");
+    expect(cf).toContain("FROM headless AS desktop");
+    const headlessStage = cf.slice(cf.indexOf("FROM ubuntu:22.04 AS headless"), cf.indexOf("FROM headless AS desktop"));
+    expect(headlessStage).not.toContain("libgtk-3-dev");
+    expect(headlessStage).not.toContain("libwebkit2gtk-4.1-dev");
     expect(cf).toContain(`ARG BUN_VERSION=${bunVersion}`);
     expect(nextestVersion).toBeTruthy();
     expect(cf).toContain(`ARG NEXTEST_VERSION=${nextestVersion}`);

@@ -725,7 +725,7 @@ mod tests {
 }
 
 /// The popover's life: what it is told while hidden, and when its webview goes.
-#[cfg(test)]
+#[cfg(all(test, feature = "gui-test"))]
 mod lifecycle_tests {
     use super::*;
     use std::sync::Arc;

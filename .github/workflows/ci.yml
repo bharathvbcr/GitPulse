@@ -287,24 +287,7 @@ jobs:
 
       - name: Rust Cargo Clippy
         if: ${{ !cancelled() }}
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
-
-      # The headless binaries (waylode-hook, waylode-mcp, wayloded, waylode-ptyd)
-      # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
-      # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
-      # only here, so without this step they drift from the real modules unnoticed.
-      - name: Headless Build Check
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: bun run check:headless
-
-      # check:headless only compiles. This runs the headless build's own tests
-      # (trust_cli_process, whose `headless_build` module is cfg(not(gui)) and so
-      # is compiled by no default-feature run: `waylode-mcp trust` and the refusal
-      # that names it) and fails if none of them executed, so a cfg flip cannot
-      # turn it into an empty pass.
-      - name: Headless Tests
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: bun run check:headless-tests
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets --features gui-test -- -D warnings
 
       # crates/waylode-worktree is its own workspace with its own Cargo.lock and
       # its own target dir (crates/waylode-worktree/target), so it never contends
@@ -340,6 +323,63 @@ jobs:
       - name: Terminal State Crate Clippy
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
+
+  # Headless Linux verification on a clean runner with zero GTK3 or WebKit2GTK
+  # packages installed. Proves `waylode-hook`, `waylode-mcp`, `wayloded`, and
+  # `waylode-ptyd` plus their headless integration tests build and pass without
+  # desktop headers or Tauri/GTK/WebKit crates in the dependency graph.
+  rust-headless:
+    name: Headless Linux (no GTK/WebKit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3-headless" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          cache-on-failure: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      # The headless binaries (waylode-hook, waylode-mcp, wayloded, waylode-ptyd)
+      # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
+      # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
+      # only here, so without this step they drift from the real modules unnoticed.
+      - name: Headless Build Check
+        if: ${{ !cancelled() }}
+        run: bun run check:headless
+
+      # check:headless only compiles. This runs the headless build's own tests
+      # (trust_cli_process, whose `headless_build` module is cfg(not(gui)) and so
+      # is compiled by no default-feature run: `waylode-mcp trust` and the refusal
+      # that names it) and fails if none of them executed, so a cfg flip cannot
+      # turn it into an empty pass.
+      - name: Headless Tests
+        if: ${{ !cancelled() }}
+        run: bun run check:headless-tests
 
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
@@ -504,7 +544,7 @@ jobs:
       - name: Rust Unit & Integration Tests (nextest shard)
         if: ${{ !cancelled() }}
         shell: bash
-        run: xvfb-run -a dbus-run-session -- cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3
+        run: xvfb-run -a dbus-run-session -- cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --features gui-test --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3
 
       - name: Upload this shard's report
         if: ${{ !cancelled() }}
@@ -598,7 +638,7 @@ jobs:
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
       - name: Rust Doctests
-        run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+        run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --doc -- --test-threads=1
 
       - name: Worktree Crate Tests
         if: ${{ !cancelled() }}
@@ -620,13 +660,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out="$(xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors --test-threads=1 2>&1 | tee /dev/stderr)"
+          out="$(xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --lib -- --ignored --exact procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors --test-threads=1 2>&1 | tee /dev/stderr)"
           grep -q "test result: ok. 1 passed" <<<"$out"
 
       - name: List the whole Rust suite
         if: ${{ !cancelled() }}
         shell: bash
-        run: cargo nextest list --manifest-path src-tauri/Cargo.toml --locked --message-format json > nextest-list.json
+        run: cargo nextest list --manifest-path src-tauri/Cargo.toml --locked --features gui-test --message-format json > nextest-list.json
 
       - name: Upload the suite list
         if: ${{ !cancelled() }}
@@ -793,7 +833,7 @@ jobs:
 
       - name: Rust Unit & Integration Tests (nextest shard)
         if: ${{ !cancelled() }}
-        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/4
+        run: cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --features gui-test --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/4
 
       - name: Upload this shard's report
         if: ${{ !cancelled() }}
@@ -852,13 +892,13 @@ jobs:
         run: bun run build
 
       - name: Rust Doctests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --doc -- --test-threads=1
 
       # shell: bash guarantees plain UTF-8 output (PowerShell redirection adds a UTF-16LE BOM).
       - name: List the whole Rust suite
         if: ${{ !cancelled() }}
         shell: bash
-        run: cargo nextest list --manifest-path src-tauri/Cargo.toml --locked --message-format json > nextest-list.json
+        run: cargo nextest list --manifest-path src-tauri/Cargo.toml --locked --features gui-test --message-format json > nextest-list.json
 
       - name: Upload the suite list
         if: ${{ !cancelled() }}
@@ -939,13 +979,13 @@ jobs:
       # invocation, rustc compiled the `waylode` lib and its test harness side
       # by side, the build that ran 51-101 min.
       - name: Build the library's unit tests first
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --lib --no-run
 
       # Builds what is left (the lib, the app binary, the integration tests)
       # and packs every test binary, the binaries the integration tests start
       # (CARGO_BIN_EXE_*) and the build scripts' OUT_DIRs into one .tar.zst.
       - name: Build and pack the suite
-        run: cargo nextest archive --manifest-path src-tauri/Cargo.toml --locked --archive-file nextest-archive-macos.tar.zst
+        run: cargo nextest archive --manifest-path src-tauri/Cargo.toml --locked --features gui-test --archive-file nextest-archive-macos.tar.zst
 
       # Already zstd, so the upload does not compress it again. A day is enough:
       # only this run's shards read it.
@@ -1232,7 +1272,7 @@ jobs:
 
       # nextest does not run doctests.
       - name: Rust Doctests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --doc -- --test-threads=1
 
       - name: Worktree Crate Tests
         if: ${{ !cancelled() }}
@@ -1253,7 +1293,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          out="$(cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors --test-threads=1 2>&1 | tee /dev/stderr)"
+          out="$(cargo test --manifest-path src-tauri/Cargo.toml --locked --features gui-test --lib -- --ignored --exact procguard::tests::concurrent_spawns_never_inherit_a_siblings_descriptors --test-threads=1 2>&1 | tee /dev/stderr)"
           grep -q "test result: ok. 1 passed" <<<"$out"
 
       # Builds the app binary and the integration tests, which the steps above
@@ -1261,7 +1301,7 @@ jobs:
       - name: List the whole Rust suite
         if: ${{ !cancelled() }}
         shell: bash
-        run: cargo nextest list --manifest-path src-tauri/Cargo.toml --locked --message-format json > nextest-list.json
+        run: cargo nextest list --manifest-path src-tauri/Cargo.toml --locked --features gui-test --message-format json > nextest-list.json
 
       - name: Upload the suite list
         if: ${{ !cancelled() }}

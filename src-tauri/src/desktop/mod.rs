@@ -1919,7 +1919,7 @@ pub fn cmd_exit_request_answer(app: AppHandle, answer: exit::ExitAnswer) {
     exit::answer(&app, answer);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gui-test"))]
 mod tests {
     use super::*;
 

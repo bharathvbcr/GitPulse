@@ -941,7 +941,7 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
 }
 
 /// Synchronous helper used by tests to run prepare + destroy in one step.
-#[cfg(test)]
+#[cfg(all(test, feature = "gui-test"))]
 fn hibernate_main<R: Runtime>(
     app: &AppHandle<R>,
     snapshot: HibernationSnapshot,
@@ -1082,6 +1082,7 @@ pub fn cmd_idle_memory_status(app: AppHandle) -> Result<IdleMemoryStatus, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "gui-test")]
     use crate::desktop::{route_exit_requested, DesktopState};
 
     #[test]
@@ -1240,6 +1241,7 @@ mod tests {
         assert!(!valid.overlaps_monitor(2000, 0, 1920, 1080));
     }
 
+    #[cfg(feature = "gui-test")]
     #[test]
     fn route_exit_requested_prevents_exit_while_hibernating_or_hibernated() {
         let app = tauri::test::mock_builder()
@@ -1279,6 +1281,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gui-test")]
     #[test]
     fn hibernate_main_refuses_when_tray_absent_or_window_visible() {
         let app = tauri::test::mock_builder()
@@ -1349,6 +1352,7 @@ mod tests {
         assert_eq!(read_boot_tray_hint_from(&path), None);
     }
 
+    #[cfg(feature = "gui-test")]
     #[test]
     fn reveal_main_while_hibernated_window_still_destroying_defers_wake_instead_of_setting_visible()
     {
@@ -1379,6 +1383,7 @@ mod tests {
         assert!(desktop.hibernation.take_wake_after_destroy());
     }
 
+    #[cfg(feature = "gui-test")]
     #[test]
     fn destroyed_main_window_never_stays_visible_unless_waking() {
         let app = tauri::test::mock_builder()
@@ -1417,6 +1422,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gui-test")]
     #[test]
     fn reveal_main_from_hibernated_absent_leaves_waking_until_finish_wake() {
         let app = tauri::test::mock_builder()

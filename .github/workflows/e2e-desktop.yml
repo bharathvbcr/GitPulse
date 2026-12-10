@@ -133,7 +133,7 @@ jobs:
       - name: Build Desktop App, Terminal Host, and Test Helpers
         run: |
           cargo build --manifest-path src-tauri/Cargo.toml --locked \
-            --features tauri/custom-protocol \
+            --features tauri/custom-protocol,gui-test \
             --bin waylode --bin waylode-ptyd \
             --example webview_regressions --example e2e_seed_trust
 
@@ -144,7 +144,7 @@ jobs:
       - name: Native Webview Runner Unit Tests
         run: |
           cargo test --manifest-path src-tauri/Cargo.toml --locked \
-            --features tauri/custom-protocol \
+            --features tauri/custom-protocol,gui-test \
             --example webview_regressions
 
       - name: Native GTK/WebKit Runtime Smoke (X11)
@@ -158,7 +158,7 @@ jobs:
           export WEBKIT_DISABLE_DMABUF_RENDERER=1
           export LIBGL_ALWAYS_SOFTWARE=1
           xvfb-run -a -s "-screen 0 1440x960x24" dbus-run-session -- \
-            cargo test --manifest-path src-tauri/Cargo.toml --locked --features tauri/custom-protocol --test gtk_runtime -- --nocapture
+            cargo test --manifest-path src-tauri/Cargo.toml --locked --features tauri/custom-protocol,gui-test --test gtk_runtime -- --nocapture
 
       - name: Native GTK/WebKit Runtime Smoke (Headless Wayland)
         if: ${{ !cancelled() }}
@@ -207,7 +207,7 @@ jobs:
             exit 1
           fi
           dbus-run-session -- \
-            cargo test --manifest-path src-tauri/Cargo.toml --locked --features tauri/custom-protocol --test gtk_runtime -- --nocapture
+            cargo test --manifest-path src-tauri/Cargo.toml --locked --features tauri/custom-protocol,gui-test --test gtk_runtime -- --nocapture
 
       - name: Native WebKitGTK UI Regressions (X11)
         if: ${{ !cancelled() }}
@@ -536,14 +536,14 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --manifest-path src-tauri/Cargo.toml --locked \
-            --features tauri/custom-protocol \
+            --features tauri/custom-protocol,gui-test \
             --bin waylode --bin waylode-ptyd \
             --example webview_regressions --example e2e_seed_trust
 
       - name: Native Windows WebView2 Runtime Smoke
         if: ${{ !cancelled() }}
         shell: bash
-        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --features tauri/custom-protocol --test windows_runtime -- --nocapture --test-threads=1
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --features tauri/custom-protocol,gui-test --test windows_runtime -- --nocapture --test-threads=1
 
       # The windows-latest image starts with client-area animation off and a
       # 1024x768 screen. WebView2 then matches prefers-reduced-motion: reduce, so

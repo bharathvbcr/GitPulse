@@ -106,8 +106,8 @@ export function shardProblems(ci: string, nextest: string): string[] {
   const macBuild = jobText(ci, "rust-build-macos");
   const macShards = jobText(ci, "rust-test-macos");
   if (!macBuild) problems.push("ci.yml has no `rust-build-macos` job to build the macOS suite once");
-  const preBuild = macBuild.search(/\n\s+run: cargo test --manifest-path src-tauri\/Cargo\.toml --locked --lib --no-run\n/);
-  const archive = macBuild.search(/\n\s+run: cargo nextest archive --manifest-path src-tauri\/Cargo\.toml --locked --archive-file nextest-archive-macos\.tar\.zst\n/);
+  const preBuild = macBuild.search(/\n\s+run: cargo test --manifest-path src-tauri\/Cargo\.toml --locked --features gui-test --lib --no-run\n/);
+  const archive = macBuild.search(/\n\s+run: cargo nextest archive --manifest-path src-tauri\/Cargo\.toml --locked --features gui-test --archive-file nextest-archive-macos\.tar\.zst\n/);
   if (archive < 0) problems.push("rust-build-macos: no step packs the suite into nextest-archive-macos.tar.zst");
   if (preBuild < 0 || (archive >= 0 && preBuild > archive)) {
     problems.push("rust-build-macos: no step builds the library's unit tests before the archive, which then builds the lib and its test harness side by side");
@@ -315,7 +315,7 @@ describe("ci shards contract", () => {
       has(broken(/\n      - name: Build the library's unit tests first\n        run: [^\n]*\n/, "\n"), "no step builds the library's unit tests");
     });
     it("a pre-build that runs tests instead of only building", () => {
-      has(broken("--locked --lib --no-run", "--locked --lib"), "lost `--test-threads=1`");
+      has(broken("--locked --features gui-test --lib --no-run", "--locked --features gui-test --lib"), "lost `--test-threads=1`");
     });
     it("a macOS shard that starts before the suite is built", () => {
       has(broken("    needs: rust-build-macos\n", ""), "does not need rust-build-macos");

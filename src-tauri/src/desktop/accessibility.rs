@@ -304,7 +304,7 @@ mod tests {
     /// The change path end to end: the observer is installed, the very
     /// notification AppKit posts when a display option changes is posted by
     /// hand, and a webview-visible event with a fresh `seq` comes out.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "gui-test"))]
     #[test]
     fn a_display_option_change_is_emitted_to_the_webviews() {
         use objc2::msg_send;
