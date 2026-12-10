@@ -411,6 +411,7 @@
   );
   let missingPipelines = $derived.by<MissingCoveragePipeline[]>(() =>
     familyViews
+      .filter((view) => !view.found)
       .map((view) => view.pipeline)
       .filter((pipeline): pipeline is MissingCoveragePipeline => pipeline !== null),
   );
@@ -428,6 +429,9 @@
    */
   let noCoverageFiles = $derived(((report as CoverageReport | null)?.files.length ?? -1) === 0);
   let stripFamilies = $derived(noCoverageFiles ? [] : unfoundViews);
+  let regenerableFoundViews = $derived(
+    noCoverageFiles ? [] : foundViews.filter((view) => view.pipeline !== null),
+  );
   /** The family whose pipeline is running, so only its button says "Running…". */
   let activeFamily = $state<string | null>(null);
   /**
@@ -1176,7 +1180,7 @@
 
   async function runCoverageFamily(familyName: string) {
     if (runningMissing || runningAll || anyScriptRunning || issueSubmitting) return;
-    const pipeline = missingPipelines.find((item) => item.family === familyName);
+    const pipeline = familyViews.find((view) => view.family === familyName)?.pipeline ?? null;
     if (!pipeline) return;
     runningMissing = true;
     const guard = beginOps();
@@ -1696,7 +1700,7 @@
           <span
             class="shrink-0 text-faint"
             title={foundViews.map((view) => `${view.status.languages.join(", ")} (${view.family}): ${view.status.expected_paths.join(", ")}`).join("\n")}
-          >{foundViews.length} other {foundViews.length === 1 ? "report" : "reports"} found</span>
+          >{foundViews.length} {stripFamilies.length > 0 ? "other " : ""}{foundViews.length === 1 ? "report" : "reports"} found</span>
         {/if}
         {#if report.truncated}
           <!-- "scan capped" alone leaves the reader to assume the numbers on
@@ -1826,6 +1830,28 @@
           </div>
         </div>
       {/each}
+      {#if regenerableFoundViews.length > 0}
+        <div class="flex items-center gap-1.5 shrink-0 ml-auto">
+          {#each regenerableFoundViews as view (view.family)}
+            <button
+              type="button"
+              data-coverage-regenerate={view.family}
+              class="gp-btn shrink-0"
+              data-size="sm"
+              title={view.durationHint || `Regenerate ${view.label} coverage with Manvi`}
+              disabled={runControlsDisabled}
+              onclick={() => void runCoverageFamily(view.family)}
+            >
+              {#if activeFamily === view.family}
+                <LoaderCircle size={11} class="animate-spin" />
+                Running…
+              {:else}
+                Regenerate {view.label}
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
     <ScrollCue target={languageStrip} axis="x" />
     </div>
@@ -2070,7 +2096,7 @@
                   </div>
                 {:else}
                   <p class="text-meta text-textMuted">
-                    Then runs: {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{" "}{/each}
+                    {setup.length > 0 ? "Then runs:" : "Runs:"} {#each view.pipeline.steps.filter((step) => step.kind === "generate") as step (step.command)}<code class="font-mono text-textPrimary/80">{step.command}</code>{" "}{/each}
                   </p>
                 {/if}
                 {#if view.durationHint}

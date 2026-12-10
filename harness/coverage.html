@@ -18,7 +18,7 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
       const totals = { lines_found: 10, lines_hit: 7, percentage: 70 };
       const overall = { lines_found: 16, lines_hit: 10, percentage: 62.5 };
       const report = (measured) => ({
-        families: [{ family: "javascript", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov", "istanbul"], expected_paths: ["coverage/lcov.info", "coverage/coverage-final.json"], found: measured, suggested_commands: ["npm run coverage"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" }],
+        families: [{ family: "javascript", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov", "istanbul"], expected_paths: ["coverage/lcov.info", "coverage/coverage-final.json"], found: measured, suggested_commands: ["npm run coverage"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "", command_mode: "first_success" }],
         files: measured ? [
           { path: "src/example.ts", language: "TypeScript", color_hex: "#3178c6", ...totals },
           { path: "lib/rust.rs", language: "Rust", color_hex: "#d76", lines_found: 4, lines_hit: 1, percentage: 25 },

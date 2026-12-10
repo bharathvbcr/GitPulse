@@ -1,5 +1,5 @@
 import { formatCoveragePercent } from "./format";
-import { coverageCommandsAreCumulative } from "./scripts";
+import { coverageCommandMode } from "./scripts";
 import { observedTotal } from "../scan/limits";
 import { boundAgentPrompt, clipUtf8, safeText } from "../terminal/agentPromptText";
 import type {
@@ -290,7 +290,7 @@ export function formatCoverageReport(
         parts.push(`setup ${setup.map((cmd) => `\`${cmd}\``).join(" then ")}`);
       }
       if (commands.length > 0) {
-        const separator = coverageCommandsAreCumulative(family.family) ? " then " : " or ";
+        const separator = coverageCommandMode(family) === "all" ? " then " : " or ";
         parts.push(`run ${commands.map((cmd) => `\`${cmd}\``).join(separator)}`);
       }
       if (duration) parts.push(duration);
