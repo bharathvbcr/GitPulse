@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams } from "expo-router";
 import { WebView } from "react-native-webview";
 import { WaylodeCrypto } from "@waylode/crypto";
 import { isPtyInputUnlocked } from "@/client/ControlPlaneClient";
 import { PtyAccessoryBar } from "@/components/PtyAccessoryBar";
 import { useControlPlane } from "@/state/ControlPlaneContext";
-import { colors, radii, spacing } from "@/theme/tokens";
+import { colors, spacing } from "@/theme/tokens";
+import { Button, ScreenLayout } from "@/ui";
 
 /**
  * Quarantined xterm-compatible terminal viewport HTML.
@@ -122,7 +123,7 @@ export default function PtyDrawerScreen() {
       : 0;
 
   return (
-    <View style={styles.screen}>
+    <ScreenLayout scroll={false} keyboardAvoiding={false} edges={["left", "right"]}>
       {/* Opus P0-7 Read-Only / Consent Status Banner */}
       <View style={[styles.banner, inputUnlocked ? styles.bannerUnlocked : styles.bannerLocked]}>
         <Text style={styles.bannerTitle}>
@@ -139,17 +140,22 @@ export default function PtyDrawerScreen() {
         </Text>
 
         {grant && remainingSec > 0 && !inputUnlocked && (
-          <Pressable style={styles.unlockBtn} onPress={handleBiometricUnlock}>
-            <Text style={styles.unlockBtnText}>Biometric Step-Up to Unlock Input</Text>
-          </Pressable>
+          <Button
+            variant="warning"
+            fullWidth
+            style={styles.actionBtn}
+            label="Biometric Step-Up to Unlock Input"
+            onPress={handleBiometricUnlock}
+          />
         )}
         {inputUnlocked && (
-          <Pressable
-            style={styles.relockBtn}
+          <Button
+            variant="secondary"
+            fullWidth
+            style={styles.actionBtn}
+            label="Lock Back to Read-Only"
             onPress={() => setBiometricAttestedAtMs(null)}
-          >
-            <Text style={styles.unlockBtnText}>Lock Back to Read-Only</Text>
-          </Pressable>
+          />
         )}
         {stepUpError && <Text style={styles.error}>{stepUpError}</Text>}
       </View>
@@ -172,12 +178,11 @@ export default function PtyDrawerScreen() {
           sendPtyInput(decodedKey, encodeUtf8ToBase64(seq), biometricAttestedAtMs);
         }}
       />
-    </View>
+    </ScreenLayout>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
   banner: {
     padding: spacing.md,
     borderBottomWidth: 1,
@@ -186,21 +191,7 @@ const styles = StyleSheet.create({
   bannerUnlocked: { backgroundColor: colors.warningBg, borderBottomColor: colors.warning },
   bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 12 },
   bannerBody: { color: colors.textMuted, fontSize: 12, marginTop: 4, lineHeight: 17 },
-  unlockBtn: {
-    marginTop: spacing.sm,
-    backgroundColor: colors.warning,
-    paddingVertical: spacing.sm,
-    borderRadius: radii.sm,
-    alignItems: "center",
-  },
-  relockBtn: {
-    marginTop: spacing.sm,
-    backgroundColor: colors.surfaceElevated,
-    paddingVertical: spacing.sm,
-    borderRadius: radii.sm,
-    alignItems: "center",
-  },
-  unlockBtnText: { color: colors.bg, fontWeight: "800", fontSize: 13 },
-  error: { color: colors.danger, fontSize: 12, marginTop: spacing.xs },
+  actionBtn: { marginTop: spacing.sm },
+  error: { color: colors.dangerText, fontSize: 12, marginTop: spacing.xs },
   webview: { flex: 1, backgroundColor: "#020617" },
 });

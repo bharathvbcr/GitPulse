@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
+import { StyleSheet, Text, TextInput, View } from "react-native";
 import type {
   SessionSnapshot,
   SteeringConfirmResp,
@@ -7,6 +7,7 @@ import type {
 } from "../protocol/types";
 import { useControlPlane } from "../state/ControlPlaneContext";
 import { colors, radii, spacing } from "../theme/tokens";
+import { Button, MonoText } from "../ui";
 
 function makeRequestId(): string {
   return `steer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -86,20 +87,20 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
           if (preview) setPreview(null);
         }}
         placeholder={`Steer ${session.harness} session...`}
-        placeholderTextColor={colors.textDim}
+        placeholderTextColor={colors.textMuted}
         multiline
       />
 
       {!preview ? (
-        <Pressable
-          style={[styles.primaryBtn, (!draft.trim() || busy) && styles.disabled]}
+        <Button
+          variant="primary"
+          fullWidth
+          style={styles.primaryBtn}
+          label={busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
           onPress={handlePreview}
           disabled={!draft.trim() || busy}
-        >
-          <Text style={styles.btnText}>
-            {busy ? "Checking route..." : "Step 1: Preview Delivery Route"}
-          </Text>
-        </Pressable>
+          loading={busy}
+        />
       ) : (
         <View style={styles.previewCard}>
           <Text style={styles.previewTitle}>
@@ -113,17 +114,26 @@ export function SteeringBar({ session }: { session: SessionSnapshot }) {
             </Text>
           )}
           {preview.warning && <Text style={styles.warning}>{preview.warning}</Text>}
-          <Text style={styles.reqId}>Idempotent ID: {preview.request_id}</Text>
+          <MonoText style={styles.reqId} numberOfLines={1} ellipsizeMode="middle">
+            Idempotent ID: {preview.request_id}
+          </MonoText>
 
           <View style={styles.confirmRow}>
-            <Pressable style={styles.cancelBtn} onPress={() => setPreview(null)} disabled={busy}>
-              <Text style={styles.btnText}>Edit</Text>
-            </Pressable>
-            <Pressable style={styles.confirmBtn} onPress={handleConfirm} disabled={busy}>
-              <Text style={styles.btnText}>
-                {busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
-              </Text>
-            </Pressable>
+            <Button
+              variant="secondary"
+              style={styles.cancelBtn}
+              label="Edit"
+              onPress={() => setPreview(null)}
+              disabled={busy}
+            />
+            <Button
+              variant="success"
+              style={styles.confirmBtn}
+              label={busy ? "Signing..." : "Step 2: Biometric Sign & Send"}
+              onPress={handleConfirm}
+              disabled={busy}
+              loading={busy}
+            />
           </View>
         </View>
       )}
@@ -147,13 +157,14 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     borderRadius: radii.md,
     padding: spacing.md,
-    marginTop: spacing.md,
+    marginTop: spacing.xs,
   },
   label: {
     fontSize: 12,
     fontWeight: "800",
     color: colors.textMuted,
     textTransform: "uppercase",
+    letterSpacing: 0.4,
     marginBottom: spacing.sm,
   },
   input: {
@@ -162,30 +173,19 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     borderRadius: radii.sm,
     color: colors.text,
-    padding: spacing.sm,
-    minHeight: 68,
+    padding: spacing.md,
+    minHeight: 84,
+    textAlignVertical: "top",
     fontSize: 14,
   },
   primaryBtn: {
-    marginTop: spacing.sm,
-    backgroundColor: colors.accent,
-    paddingVertical: spacing.md,
-    borderRadius: radii.sm,
-    alignItems: "center",
-  },
-  disabled: {
-    opacity: 0.45,
-  },
-  btnText: {
-    color: colors.text,
-    fontWeight: "700",
-    fontSize: 14,
+    marginTop: spacing.md,
   },
   previewCard: {
-    marginTop: spacing.sm,
+    marginTop: spacing.md,
     backgroundColor: colors.surfaceElevated,
     borderRadius: radii.sm,
-    padding: spacing.sm,
+    padding: spacing.md,
     borderWidth: 1,
     borderColor: colors.accent,
   },
@@ -201,28 +201,20 @@ const styles = StyleSheet.create({
   },
   reqId: {
     marginTop: spacing.xs,
-    fontFamily: "Courier",
     fontSize: 11,
-    color: colors.textDim,
+    color: colors.textMuted,
   },
   confirmRow: {
     flexDirection: "row",
+    flexWrap: "wrap",
     gap: spacing.sm,
-    marginTop: spacing.sm,
+    marginTop: spacing.md,
   },
   cancelBtn: {
     flex: 1,
-    backgroundColor: colors.border,
-    paddingVertical: spacing.sm,
-    borderRadius: radii.sm,
-    alignItems: "center",
   },
   confirmBtn: {
     flex: 2,
-    backgroundColor: colors.success,
-    paddingVertical: spacing.sm,
-    borderRadius: radii.sm,
-    alignItems: "center",
   },
   receipt: {
     marginTop: spacing.sm,
@@ -237,7 +229,7 @@ const styles = StyleSheet.create({
   },
   error: {
     marginTop: spacing.xs,
-    color: colors.danger,
+    color: colors.dangerText,
     fontSize: 12,
   },
 });
