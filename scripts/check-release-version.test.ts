@@ -8,6 +8,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   BETA_BUNDLE_TARGETS,
   CRATE_NAME,
+  STABLE_BUNDLE_TARGETS,
   discoverPluginPackages,
   msiVersion,
   parseCargoLockVersion,
@@ -279,16 +280,14 @@ describe("release version gate", () => {
     expect(stdout).toMatch(/\.claude-plugin\/marketplace\.json \(waylode\) = "0\.4\.1"/);
   });
 
-  it("reports MSI and bundle-target violations even when another manifest disagrees", async () => {
-    const dir = await scratchTree("drift-plus-wix", {
+  it("reports bundle-target violations even when another manifest disagrees", async () => {
+    const dir = await scratchTree("drift-plus-targets", {
       tauri: "0.4.2-beta.1",
-      wix: "0.4.2.99",
       targets: "all",
     });
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(1);
     expect(stdout).toMatch(/manifest versions disagree/);
-    expect(stdout).toMatch(/needs bundle\.windows\.wix\.version = "0\.4\.2\.1"/);
     expect(stdout).toMatch(/needs bundle\.targets/);
   });
 
@@ -398,7 +397,7 @@ describe("release version gate", () => {
     expect(suffixed.stdout).toMatch(/must be v<major>\.<minor>\.<patch> or v<major>\.<minor>\.<patch>-beta\.<n>/);
   });
 
-  it("passes a beta tree whose MSI version and bundle targets match the beta rules", async () => {
+  it("passes a beta tree whose bundle targets match the beta rules (without needing wix.version)", async () => {
     const beta = "0.2.0-beta.3";
     const dir = await scratchTree("beta", {
       pkg: beta,
@@ -408,7 +407,6 @@ describe("release version gate", () => {
       plugin: beta,
       pluginClaude: beta,
       pluginCodex: beta,
-      wix: "0.2.0.3",
       targets: BETA_BUNDLE_TARGETS,
     });
     const { code, stdout } = await runScript(["--root", dir, "--tag", "v0.2.0-beta.3"]);
@@ -416,29 +414,7 @@ describe("release version gate", () => {
     expect(stdout).toMatch(/agree on 0\.2\.0-beta\.3 and match tag v0\.2\.0-beta\.3/);
   });
 
-  it("fails a beta whose MSI version is missing or names another beta", async () => {
-    // Tauri's MSI bundler refuses a -beta.N app version, so a missing or stale
-    // override would only surface as a failed Windows leg mid-release.
-    const beta = "0.2.0-beta.3";
-    const all = {
-      pkg: beta,
-      tauri: beta,
-      cargoToml: beta,
-      cargoLock: beta,
-      plugin: beta,
-      pluginClaude: beta,
-      pluginCodex: beta,
-      targets: BETA_BUNDLE_TARGETS,
-    };
-    const missing = await runScript(["--root", await scratchTree("beta-no-wix", all)]);
-    expect(missing.code).toBe(1);
-    expect(missing.stdout).toMatch(/beta 0\.2\.0-beta\.3 needs bundle\.windows\.wix\.version = "0\.2\.0\.3".*found null/);
-    const stale = await runScript(["--root", await scratchTree("beta-stale-wix", { ...all, wix: "0.2.0.2" })]);
-    expect(stale.code).toBe(1);
-    expect(stale.stdout).toMatch(/found "0\.2\.0\.2"/);
-  });
-
-  it("fails a beta whose bundle.targets is 'all' or includes 'rpm', and a stable left on beta targets", async () => {
+  it("fails a beta whose bundle.targets is 'all', includes 'rpm' or 'msi', and a stable left on beta targets or 'all'", async () => {
     const beta = "0.2.0-beta.3";
     const betaBase = {
       pkg: beta,
@@ -448,7 +424,6 @@ describe("release version gate", () => {
       plugin: beta,
       pluginClaude: beta,
       pluginCodex: beta,
-      wix: "0.2.0.3",
     };
     const allTargets = await runScript(["--root", await scratchTree("beta-all-targets", { ...betaBase, targets: "all" })]);
     expect(allTargets.code).toBe(1);
@@ -456,16 +431,16 @@ describe("release version gate", () => {
     const withRpm = await runScript(["--root", await scratchTree("beta-rpm-targets", { ...betaBase, targets: [...BETA_BUNDLE_TARGETS, "rpm"] })]);
     expect(withRpm.code).toBe(1);
     expect(withRpm.stdout).toMatch(/RPM/);
+    const withMsi = await runScript(["--root", await scratchTree("beta-msi-targets", { ...betaBase, targets: [...BETA_BUNDLE_TARGETS, "msi"] })]);
+    expect(withMsi.code).toBe(1);
     const stableBetaTargets = await runScript(["--root", await scratchTree("stable-beta-targets", { targets: BETA_BUNDLE_TARGETS })]);
     expect(stableBetaTargets.code).toBe(1);
-    expect(stableBetaTargets.stdout).toMatch(/stable 0\.4\.2 must set bundle\.targets = "all"/);
-  });
-
-  it("fails a stable release that still carries a beta's MSI version", async () => {
-    const dir = await scratchTree("stable-wix", { wix: "0.4.2.1", targets: "all" });
-    const { code, stdout } = await runScript(["--root", dir]);
-    expect(code).toBe(1);
-    expect(stdout).toMatch(/stable 0\.4\.2 must not set bundle\.windows\.wix\.version/);
+    expect(stableBetaTargets.stdout).toMatch(/stable 0\.4\.2 must set bundle\.targets/);
+    const stableAllTargets = await runScript(["--root", await scratchTree("stable-all-targets", { targets: "all" })]);
+    expect(stableAllTargets.code).toBe(1);
+    expect(stableAllTargets.stdout).toMatch(/stable 0\.4\.2 must set bundle\.targets/);
+    const stableValid = await runScript(["--root", await scratchTree("stable-valid-targets", { targets: STABLE_BUNDLE_TARGETS })]);
+    expect(stableValid.code).toBe(0);
   });
 
   it("fails a manifest version that is neither release shape, even with no tag", async () => {

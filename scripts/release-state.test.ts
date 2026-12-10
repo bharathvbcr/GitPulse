@@ -595,7 +595,7 @@ describe("remote release lifecycle", () => {
   });
   it.each([
     ["a digest that is not GitHub's", {corrupt: "Waylode_1.2.3_amd64.deb"}, /does not match GitHub's SHA-256/],
-    ["a short download", {short: "Waylode_1.2.3_x64_en-US.msi"}, /downloaded \d+ bytes, expected \d+/],
+    ["a short download", {short: "Waylode_1.2.3_x64-setup.exe"}, /downloaded \d+ bytes, expected \d+/],
     ["a download that fails", {fail: "Waylode_1.2.3_universal.app.tar.gz"}, /download refused/],
   ])("refuses %s before opening anything or writing notes", (_label, fault, expected) => {
     const {run, patches} = fixture();
@@ -618,7 +618,7 @@ describe("remote release lifecycle", () => {
       },
     };
     const request = {...finalize, ...slow, now: () => clock, bundleBudgetMs: 700_000};
-    expect(() => runReleaseStage(request, run)).toThrow("bundle check budget exhausted after 4 of 7 bundles");
+    expect(() => runReleaseStage(request, run)).toThrow("bundle check budget exhausted after 4 of 5 bundles");
     // 700 s: three full 120 s caps, then the 4th gets the 100 s left, and the 5th starts with none.
     expect(timeouts).toEqual([120_000, 120_000, 120_000, 100_000]);
     expect(patches).toHaveLength(0);
@@ -631,7 +631,7 @@ describe("remote release lifecycle", () => {
     const deps = bundleDeps();
     const killed = {...deps, fetchAsset: () => { clock += 130_000; throw new Error("Download of x failed: spawnSync gh ETIMEDOUT"); }};
     expect(() => runReleaseStage({...finalize, ...killed, now: () => clock, bundleBudgetMs: 130_000}, run))
-      .toThrow("bundle check budget exhausted after 0 of 7 bundles");
+      .toThrow("bundle check budget exhausted after 0 of 5 bundles");
   });
   it("hands the same budget to the inspection, and surfaces its exhaustion as a refusal", () => {
     let clock = 0;
@@ -922,7 +922,7 @@ describe("attest stage", () => {
     runReleaseStage(attest, spy);
     const lines = manifest.trimEnd().split("\n");
     expect(lines).toHaveLength(expectedInstallerNames("1.2.3").length + 2);
-    expect(lines).toContain(`${stubDigest("Waylode_1.2.3_arm64_en-US.msi").slice("sha256:".length)}  Waylode_1.2.3_arm64_en-US.msi`);
+    expect(lines).toContain(`${stubDigest("Waylode_1.2.3_arm64-setup.exe").slice("sha256:".length)}  Waylode_1.2.3_arm64-setup.exe`);
     expect(lines).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
     expect(lines).toContain(`${sha(sboms.cargo)}  ${names.cargo}`);
     expect(lines.every(line => /^[a-f0-9]{64} {2}Waylode[-_]1\.2\.3[-_]/.test(line))).toBe(true);
@@ -946,7 +946,7 @@ describe("attest stage", () => {
     expect(() => parseChecksumsManifest(`${hexA}  a\n${hexB}  a\n`)).toThrow(/duplicate entry/);
 
     const fullDraft = draft();
-    expect(verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")}).size).toBe(14);
+    expect(verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")}).size).toBe(12);
     // Reversed line order fails canonical format check.
     const reversed = `${canonicalSumsBytes.toString("utf8").trimEnd().split("\n").reverse().join("\n")}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: reversed})).toThrow(/canonical sorted format/);

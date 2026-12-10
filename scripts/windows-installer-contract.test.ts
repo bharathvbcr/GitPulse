@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -6,22 +5,6 @@ import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TAURI_CONF_PATH = path.join(REPO_ROOT, "src-tauri", "tauri.conf.json");
-
-/**
- * Compute RFC 4122 UUIDv5 (DNS namespace) matching tauri-bundler's WiX
- * UpgradeCode derivation (`Uuid::new_v5(&Uuid::NAMESPACE_DNS, format!("{product_name}.exe.app.x64").as_bytes())`).
- */
-function tauriWixUpgradeCodeV5(productName: string): string {
-  // RFC 4122 DNS namespace UUID: 6ba7b810-9dad-11d1-80b4-00c04fd430c8
-  const dnsNs = Buffer.from("6ba7b8109dad11d180b400c04fd430c8", "hex");
-  const name = Buffer.from(`${productName}.exe.app.x64`, "utf8");
-  const digest = createHash("sha1").update(dnsNs).update(name).digest();
-  const bytes = Buffer.from(digest.subarray(0, 16));
-  bytes[6] = (bytes[6] & 0x0f) | 0x50; // version 5
-  bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant RFC 4122
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
-}
 
 describe("Windows installer upgrade continuity", () => {
   const tauriConf = JSON.parse(readFileSync(TAURI_CONF_PATH, "utf8")) as {
@@ -31,20 +14,23 @@ describe("Windows installer upgrade continuity", () => {
     bundle: {
       longDescription?: string;
       resources?: Record<string, string>;
+      targets?: string | string[];
       windows?: {
         wix?: { version?: string; upgradeCode?: string };
-        nsis?: { installerHooks?: string };
+        nsis?: { installerHooks?: string; installMode?: string };
       };
     };
   };
 
-  it("pins bundle.windows.wix.upgradeCode to legacy GitPulse UUIDv5 GUID", () => {
-    const legacyGitPulseUpgradeCode = tauriWixUpgradeCodeV5("GitPulse");
-    expect(legacyGitPulseUpgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
-    expect(tauriConf.bundle.windows?.wix?.upgradeCode).toBe(legacyGitPulseUpgradeCode);
+  it("ships only NSIS on Windows with installMode both and no WiX/MSI config", () => {
+    expect(tauriConf.bundle.windows?.wix).toBeUndefined();
+    expect(tauriConf.bundle.windows?.nsis?.installMode).toBe("both");
+    expect(Array.isArray(tauriConf.bundle.targets)).toBe(true);
+    expect(tauriConf.bundle.targets).toContain("nsis");
+    expect(tauriConf.bundle.targets).not.toContain("msi");
   });
 
-  it("configures Waylode product identity and NSIS pre-install cleanup hook", () => {
+  it("configures Waylode product identity and NSIS pre-install, migration, and uninstall hooks", () => {
     expect(tauriConf.productName).toBe("Waylode");
     expect(tauriConf.mainBinaryName).toBe("waylode");
     expect(tauriConf.identifier).toBe("dev.vbcr.waylode");
@@ -57,34 +43,80 @@ describe("Windows installer upgrade continuity", () => {
     expect(existsSync(hookPath)).toBe(true);
     const hookText = readFileSync(hookPath, "utf8");
     expect(hookText).toContain("!macro NSIS_HOOK_PREINSTALL");
+    expect(hookText).toContain("!macro NSIS_HOOK_PREUNINSTALL");
+    expect(hookText).toContain("!macro NSIS_HOOK_POSTUNINSTALL");
     expect(hookText).toContain("Uninstall\\GitPulse");
     expect(hookText).toContain("Software\\vbcr\\GitPulse");
     expect(hookText).toContain("Software\\gitpulse\\GitPulse");
+
+    // Helper daemons (wayloded, waylode-mcp, waylode-ptyd) must be stopped in
+    // both pre-install and pre-uninstall hooks.
+    expect(hookText).toContain("wayloded.exe");
+    expect(hookText).toContain("waylode-mcp.exe");
+    expect(hookText).toContain("waylode-ptyd.exe");
+    const preInstallStart = hookText.indexOf("!macro NSIS_HOOK_PREINSTALL");
+    const preUninstallStart = hookText.indexOf("!macro NSIS_HOOK_PREUNINSTALL");
+    const postUninstallStart = hookText.indexOf("!macro NSIS_HOOK_POSTUNINSTALL");
+    expect(preInstallStart).toBeGreaterThan(-1);
+    expect(preUninstallStart).toBeGreaterThan(preInstallStart);
+    expect(postUninstallStart).toBeGreaterThan(preUninstallStart);
+
+    const preInstallBody = hookText.slice(preInstallStart, preUninstallStart);
+    const preUninstallBody = hookText.slice(preUninstallStart, postUninstallStart);
+    const postUninstallBody = hookText.slice(postUninstallStart);
+
+    expect(preInstallBody).toContain("!insertmacro WAYLODE_STOP_HELPERS");
+    expect(preUninstallBody).toContain("!insertmacro WAYLODE_STOP_HELPERS");
+
+    // Post-uninstall must clean up Waylode autostart entries from HKCU without
+    // deleting user profile directories (%APPDATA%\Waylode or %APPDATA%\GitPulse).
+    expect(postUninstallBody).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "Waylode"',
+    );
+    expect(postUninstallBody).toContain(
+      'DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run" "Waylode"',
+    );
+    expect(hookText).not.toMatch(/RMDir\s+.*(?:APPDATA|Waylode)/i);
+
     // Autostart Run\GitPulse must respect Windows StartupApproved\Run disabled
     // state (odd leading byte) and migrate enabled entries to Run\Waylode
     // before the legacy uninstaller runs.
-    const readRun = hookText.indexOf('ReadRegStr $R3 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"');
-    const checkApproved = hookText.indexOf("advapi32::RegGetValueW");
-    const oddByteCheck = hookText.indexOf("IntOp $R5 $R8 & 1");
-    const guardEnabled = hookText.indexOf("${If} $R5 == 0");
-    const writeRun = hookText.indexOf(
+    const readRun = preInstallBody.indexOf('ReadRegStr $R3 HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"');
+    const checkApproved = preInstallBody.indexOf("advapi32::RegGetValueW");
+    const oddByteCheck = preInstallBody.indexOf("IntOp $R5 $R8 & 1");
+    const guardEnabled = preInstallBody.indexOf("${If} $R5 == 0");
+    const writeRun = preInstallBody.indexOf(
       'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "Waylode" \'"$INSTDIR\\waylode.exe" --background\'',
     );
-    const deleteRun = hookText.indexOf('DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"');
-    const initRc = hookText.indexOf('StrCpy $R2 "1"');
-    const clearErrors = hookText.indexOf("\n        ClearErrors\n");
-    const execUninst = hookText.indexOf('ExecWait \'"$R1\\uninstall.exe"');
-    const checkNoErrors = hookText.indexOf("${IfNot} ${Errors}");
+    const deleteRun = preInstallBody.indexOf('DeleteRegValue HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Run" "GitPulse"');
+    const initRc = preInstallBody.indexOf('StrCpy $R2 "1"');
+    const clearErrors = preInstallBody.indexOf("\n        ClearErrors\n", initRc);
+    const execUninst = preInstallBody.indexOf('ExecWait \'"$R1\\uninstall.exe"');
+    const checkNoErrors = preInstallBody.indexOf("${IfNot} ${Errors}", execUninst);
     expect(readRun).toBeGreaterThan(-1);
     expect(checkApproved).toBeGreaterThan(readRun);
     expect(oddByteCheck).toBeGreaterThan(checkApproved);
     expect(guardEnabled).toBeGreaterThan(oddByteCheck);
     expect(writeRun).toBeGreaterThan(guardEnabled);
     expect(deleteRun).toBeGreaterThan(writeRun);
-    expect(hookText).toContain("${If} $R1 != \"\"");
+    expect(preInstallBody).toContain("${If} $R1 != \"\"");
     expect(initRc).toBeGreaterThan(deleteRun);
     expect(clearErrors).toBeGreaterThan(initRc);
     expect(execUninst).toBeGreaterThan(clearErrors);
     expect(checkNoErrors).toBeGreaterThan(execUninst);
+
+    // Must honor $R0 UninstallString even when manufacturer keys are absent.
+    expect(preInstallBody).toContain("StrCpy $R8 $R0");
+    expect(preInstallBody).toContain('ExecWait \'"$R8" /S\' $R2');
+
+    // Must detect and remove legacy GitPulse and Waylode MSI installations in
+    // both HKCU and HKLM via msiexec /x, handling UAC elevation for HKLM.
+    expect(preInstallBody).toContain("!insertmacro WAYLODE_UNINSTALL_MSI HKCU");
+    expect(preInstallBody).toContain("!insertmacro WAYLODE_UNINSTALL_MSI HKLM");
+    expect(hookText).toContain('"WindowsInstaller"');
+    expect(hookText).toContain('$R3 == "Waylode"');
+    expect(hookText).toContain('$R3 == "GitPulse"');
+    expect(hookText).toContain('msiexec.exe" /x $R1');
+    expect(hookText).toContain('ExecShellWait "runas" "$SYSDIR\\msiexec.exe"');
   });
 });

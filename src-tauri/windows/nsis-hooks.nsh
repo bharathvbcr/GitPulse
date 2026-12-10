@@ -1,13 +1,91 @@
-; NSIS pre-install hook for Waylode.
-; Cleans up a prior GitPulse NSIS (-setup.exe) installation before installing
-; Waylode so Add/Remove Programs does not retain a duplicate "GitPulse" entry.
-; Covers both pre-rename bundle identifiers:
-;   - dev.vbcr.gitpulse     (MANUFACTURER=vbcr     -> HKCU\Software\vbcr\GitPulse)
-;   - com.gitpulse.desktop  (MANUFACTURER=gitpulse -> HKCU\Software\gitpulse\GitPulse)
-; Preserves launch-at-login by migrating HKCU\...\Run\GitPulse -> Run\Waylode
-; before invoking the legacy uninstaller (which would otherwise delete it).
-; User profile data (%APPDATA%\GitPulse) and WebView2 data (%LOCALAPPDATA%\dev.vbcr.gitpulse)
-; are preserved for Waylode's first-run migration.
+; NSIS lifecycle hooks for Waylode.
+; - Pre-install: stops running helper daemons, migrates HKCU\...\Run\GitPulse ->
+;   Run\Waylode, removes prior GitPulse NSIS installs (honoring UninstallString
+;   even when manufacturer keys are absent), and cleanly removes legacy GitPulse
+;   or Waylode MSI installations in HKCU/HKLM via msiexec /x.
+; - Pre-uninstall: stops running helper daemons before files are removed.
+; - Post-uninstall: removes HKCU Run\Waylode and StartupApproved\Run\Waylode.
+; User profile data (%APPDATA%\GitPulse, %APPDATA%\Waylode) and WebView2 data
+; (%LOCALAPPDATA%\dev.vbcr.gitpulse) are preserved across migrations and default
+; uninstalls.
+
+!macro WAYLODE_STOP_HELPERS
+  Push $R0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM wayloded.exe'
+  Pop $R0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM waylode-mcp.exe'
+  Pop $R0
+  nsExec::Exec '"$SYSDIR\taskkill.exe" /F /IM waylode-ptyd.exe'
+  Pop $R0
+  Pop $R0
+!macroend
+
+!macro WAYLODE_UNINSTALL_MSI ROOT
+  Push $R0
+  Push $R1
+  Push $R2
+  Push $R3
+  Push $R4
+  Push $R5
+  Push $R6
+
+  StrCpy $R0 0
+  ${Do}
+    EnumRegKey $R1 ${ROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall" $R0
+    ${If} $R1 == ""
+      ${ExitDo}
+    ${EndIf}
+
+    ReadRegDWORD $R2 ${ROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\$R1" "WindowsInstaller"
+    ${If} $R2 == 1
+      ReadRegStr $R3 ${ROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\$R1" "DisplayName"
+      ${If} $R3 == "Waylode"
+      ${OrIf} $R3 == "GitPulse"
+        StrCpy $R4 "1"
+        ClearErrors
+!if "${ROOT}" == "HKLM"
+        ; Handle UAC elevation gracefully when removing a per-machine HKLM MSI.
+        UserInfo::GetAccountType
+        Pop $R5
+        ${If} $R5 == "Admin"
+          ExecWait '"$SYSDIR\msiexec.exe" /x $R1 /qn /norestart' $R4
+        ${Else}
+          ExecShellWait "runas" "$SYSDIR\msiexec.exe" '/x $R1 /qn /norestart'
+          ${IfNot} ${Errors}
+            StrCpy $R4 "0"
+          ${EndIf}
+        ${EndIf}
+!else
+        ExecWait '"$SYSDIR\msiexec.exe" /x $R1 /qn /norestart' $R4
+!endif
+        ; Only treat removal as complete when msiexec succeeded (0, 3010, or 1641)
+        ; and removed its own Uninstall registry key; never delete registry keys
+        ; manually if msiexec fails or UAC elevation is cancelled.
+        ${IfNot} ${Errors}
+          ${If} $R4 == "0"
+          ${OrIf} $R4 == "3010"
+          ${OrIf} $R4 == "1641"
+            ReadRegStr $R6 ${ROOT} "Software\Microsoft\Windows\CurrentVersion\Uninstall\$R1" "DisplayName"
+            ${If} $R6 == ""
+              ; Subkey was removed by msiexec, so subsequent keys shifted down by 1.
+              ${Continue}
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+
+    IntOp $R0 $R0 + 1
+  ${Loop}
+
+  Pop $R6
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+!macroend
 
 !macro NSIS_HOOK_PREINSTALL
   Push $R0
@@ -20,6 +98,9 @@
   Push $R7
   Push $R8
   Push $R9
+
+  ; Stop running helper daemons so binaries are not locked during upgrade or migration.
+  !insertmacro WAYLODE_STOP_HELPERS
 
   ; Migrate Windows autostart BEFORE running the legacy uninstaller (which deletes Run\GitPulse).
   ; Respect Windows 10/11 StartupApproved\Run disabled state (odd first byte of REG_BINARY)
@@ -95,8 +176,38 @@
         DeleteRegKey HKCU "Software\gitpulse\GitPulse"
         DeleteRegKey /ifempty HKCU "Software\gitpulse"
       ${EndIf}
+    ${Else}
+      ; Manufacturer keys are absent: honor $R0 UninstallString directly.
+      StrCpy $R8 $R0
+      StrCpy $R9 $R8 1
+      ${If} $R9 == '"'
+        StrCpy $R8 $R8 "" 1
+        StrCpy $R9 $R8 1 -1
+        ${If} $R9 == '"'
+          StrCpy $R8 $R8 -1
+        ${EndIf}
+      ${EndIf}
+
+      ${If} ${FileExists} "$R8"
+        StrCpy $R2 "1"
+        ClearErrors
+        ExecWait '"$R8" /S' $R2
+      ${Else}
+        ClearErrors
+        StrCpy $R2 "0"
+      ${EndIf}
+
+      ${IfNot} ${Errors}
+      ${AndIf} $R2 == "0"
+        DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\GitPulse"
+      ${EndIf}
     ${EndIf}
   ${EndIf}
+
+  ; Detect and remove legacy GitPulse and Waylode MSI installations in HKCU and HKLM
+  ; so migrating from MSI to NSIS leaves a single Add/Remove Programs entry.
+  !insertmacro WAYLODE_UNINSTALL_MSI HKCU
+  !insertmacro WAYLODE_UNINSTALL_MSI HKLM
 
   Pop $R9
   Pop $R8
@@ -108,4 +219,15 @@
   Pop $R2
   Pop $R1
   Pop $R0
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ; Stop helper daemons before deleting installed files.
+  !insertmacro WAYLODE_STOP_HELPERS
+!macroend
+
+!macro NSIS_HOOK_POSTUNINSTALL
+  ; Clean up Waylode autostart registry entries while preserving %APPDATA%\Waylode.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Waylode"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Waylode"
 !macroend

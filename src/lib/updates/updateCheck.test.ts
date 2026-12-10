@@ -210,11 +210,18 @@ describe("isBetaVersion, checksums, and install guidance", () => {
         result({ installMethod: "linux_rpm", recommendedAsset: null }),
       )?.title,
     ).toContain("stable-only");
-    expect(
-      describeInstallGuidance(
-        result({ installMethod: "windows_installer", recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }),
-      )?.steps,
-    ).toContain("upgrade in place");
+    const winGuidance = describeInstallGuidance(
+      result({ installMethod: "windows_installer", recommendedAsset: "Waylode_1.2.3_x64-setup.exe" }),
+    );
+    expect(winGuidance?.steps).toContain("Waylode_1.2.3_x64-setup.exe");
+    expect(winGuidance?.steps).toContain("in place");
+    expect(winGuidance?.steps).not.toContain(".msi");
+    const winFallback = describeInstallGuidance(
+      result({ installMethod: "windows_installer", recommendedAsset: null }),
+    );
+    expect(winFallback?.steps).toContain("-setup.exe");
+    expect(winFallback?.steps).toContain("in place");
+    expect(winFallback?.steps).not.toContain(".msi");
     expect(
       describeInstallGuidance(result({ installMethod: "dev_build", recommendedAsset: null }))
         ?.steps,

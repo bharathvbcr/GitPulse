@@ -63,12 +63,9 @@
       "signingIdentity": "-"
     },
     "windows": {
-      "wix": {
-        "version": "0.2.0.2",
-        "upgradeCode": "b6ba8858-9476-58c2-a749-8f985b9a9d0a"
-      },
       "nsis": {
-        "installerHooks": "windows/nsis-hooks.nsh"
+        "installerHooks": "windows/nsis-hooks.nsh",
+        "installMode": "both"
       }
     },
     "targets": [
@@ -76,8 +73,7 @@
       "dmg",
       "deb",
       "appimage",
-      "nsis",
-      "msi"
+      "nsis"
     ],
     "icon": [
       "icons/32x32.png",

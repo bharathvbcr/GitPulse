@@ -135,13 +135,23 @@ describe("release asset completeness contract", () => {
     // x64 or universal asset may hide in either list.
     const result = inspectReleaseAssets({ tag: "v0.0.3", json: payload });
     expect(result.invalid).toBe(false);
-    expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
+    // The historical v0.0.3 fixture predates the ARM legs, the attest stage,
+    // and the consolidation off .msi onto NSIS-only Windows installers.
+    expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([
+      "unexpected: Waylode_0.0.3_x64_en-US.msi",
+    ]);
     const supplements = Object.values(supplementNames("0.0.3"));
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
-    expect(arm).toHaveLength(5);
-    expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...supplements].sort());
-    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
+    expect(arm).toHaveLength(4);
+    expect(
+      result.violations
+        .filter((violation) => violation.startsWith("missing: "))
+        .map((violation) => violation.slice("missing: ".length))
+        .sort(),
+    ).toEqual([...arm, ...supplements].sort());
+    expect(result.actual.filter((name) => !name.endsWith(".msi"))).toEqual(
+      expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)),
+    );
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -165,10 +175,10 @@ describe("release asset completeness contract", () => {
     const payload = JSON.parse(
       readFileSync(new URL("./fixtures/gh-release-view.json", import.meta.url), "utf8"),
     ) as { assets: Array<{ name: string }> };
-    payload.assets = payload.assets.filter((asset) => !asset.name.endsWith(".msi"));
+    payload.assets = payload.assets.filter((asset) => !asset.name.endsWith("-setup.exe"));
     const result = inspectReleaseAssets({ tag: "v0.0.2", json: JSON.stringify(payload) });
     expect(result.ok).toBe(false);
-    expect(result.violations.join(" ")).toContain(".msi");
+    expect(result.violations.join(" ")).toContain("-setup.exe");
   });
 });
 
@@ -234,10 +244,10 @@ describe("a beta ships no rpm", () => {
   const beta = "0.2.0-beta.1";
   const rpms = (names: string[]) => names.filter((name) => name.endsWith(".rpm"));
 
-  it("expects ten installers and no rpm for a beta, twelve with both rpms for a stable release", () => {
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+  it("expects eight installers and no rpm for a beta, ten with both rpms for a stable release", () => {
+    expect(expectedInstallerNames(beta)).toHaveLength(8);
     expect(rpms(expectedInstallerNames(beta))).toEqual([]);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(10);
     expect(rpms(expectedInstallerNames("0.2.0"))).toEqual(["Waylode-0.2.0-1.aarch64.rpm", "Waylode-0.2.0-1.x86_64.rpm"]);
     // Only the rpms differ: every other installer is the same set by name.
     const stableWithoutRpm = expectedInstallerNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
@@ -256,7 +266,7 @@ describe("a beta ships no rpm", () => {
     // Built from the stable set minus its rpms, not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
     const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    expect(betaDraft).toHaveLength(11);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -278,11 +288,11 @@ describe("a beta ships no rpm", () => {
     expect(() => bundleArgs("solaris", beta)).toThrow(/unknown release platform/);
   });
 
-  it("opens the same seven installers for a beta and says no rpm was expected", () => {
+  it("opens the same five installers for a beta and says no rpm was expected", () => {
     expect(bundleSpecs(beta).map((spec) => spec.asset.replace(beta, "1.2.3")).sort())
       .toEqual(bundleSpecs("1.2.3").map((spec) => spec.asset).sort());
     const result = inspectBundleContents({ version: beta, binaries: BINS, files: {} });
-    expect(result.coverage).toBe("opened 0 of 10 installers; AppImage and dmg are not opened");
+    expect(result.coverage).toBe("opened 0 of 8 installers; AppImage and dmg are not opened");
   });
 
   it("prints a runner's bundle args at tauri.conf.json's version from the CLI", async () => {
@@ -304,7 +314,6 @@ describe("local bundle names", () => {
     "/w/src-tauri/target/release/bundle/appimage/Waylode_1.5.0_aarch64.AppImage",
   ];
   const windowsArm = [
-    "D:\\a\\Waylode\\src-tauri\\target\\release\\bundle\\msi\\Waylode_1.5.0_arm64_en-US.msi",
     "D:\\a\\Waylode\\src-tauri\\target\\release\\bundle\\nsis\\Waylode_1.5.0_arm64-setup.exe",
   ];
 
@@ -328,9 +337,9 @@ describe("local bundle names", () => {
 
   it("accepts a beta Linux ARM build with .deb and .AppImage only, and rejects .rpm", () => {
     const beta = "0.2.0-beta.1";
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+    expect(expectedInstallerNames(beta)).toHaveLength(8);
     expect(expectedInstallerNames(beta).some((name) => name.endsWith(".rpm"))).toBe(false);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(10);
     const betaLinuxArm = [
       `/w/bundle/deb/Waylode_${beta}_arm64.deb`,
       `/w/bundle/appimage/Waylode_${beta}_aarch64.AppImage`,
@@ -356,8 +365,15 @@ describe("local bundle names", () => {
     const paths = PLATFORM_INSTALLERS["windows-11-arm"](config.version).map((name) => `C:\\b\\${name}`);
     const ok = await execFileAsync(process.execPath, [scriptPath, "--bundles", JSON.stringify(paths), "--platform", "windows-11-arm"]);
     expect(ok.stdout).toContain("OK: windows-11-arm bundled exactly");
-    await expect(execFileAsync(process.execPath, [scriptPath, "--bundles", JSON.stringify(paths.slice(1)), "--platform", "windows-11-arm"]))
-      .rejects.toMatchObject({ code: 1 });
+    await expect(
+      execFileAsync(process.execPath, [
+        scriptPath,
+        "--bundles",
+        JSON.stringify([...paths, `C:\\b\\Waylode_${config.version}_arm64_en-US.msi`]),
+        "--platform",
+        "windows-11-arm",
+      ]),
+    ).rejects.toMatchObject({ code: 1 });
     await expect(execFileAsync(process.execPath, [scriptPath, "--bundles", "[]", "--platform", "macos-latest", "--tag", "v1.0.0"]))
       .rejects.toMatchObject({ code: 2 });
   });
@@ -557,8 +573,6 @@ const check = (made: Awaited<ReturnType<typeof bundles>>, binaries = BINS, extra
 const MAC = `Waylode_${VERSION}_universal.app.tar.gz`;
 const DEB = `Waylode_${VERSION}_amd64.deb`;
 const DEB_ARM = `Waylode_${VERSION}_arm64.deb`;
-const MSI = `Waylode_${VERSION}_x64_en-US.msi`;
-const MSI_ARM = `Waylode_${VERSION}_arm64_en-US.msi`;
 const NSIS = `Waylode_${VERSION}_x64-setup.exe`;
 const NSIS_ARM = `Waylode_${VERSION}_arm64-setup.exe`;
 const macTar = (...entries: Buffer[]) => gzipSync(tarball(...entries));
@@ -710,22 +724,22 @@ describe("one time budget for the bundle check", () => {
     const made = await bundles();
     let now = 0;
     const granted: number[] = [];
-    const result = inspectBundleContents({
+    // The tar bundle and two debs need no 7z; NSIS x64 takes 300 ms of 500,
+    // leaving 200 ms for NSIS arm64 — so set budget to 250 ms to exhaust before arm64.
+    const result2 = inspectBundleContents({
       version: VERSION, binaries: BINS, files: made.files,
-      budget: createBudget({ totalMs: 500, now: () => now }),
+      budget: createBudget({ totalMs: 250, now: () => now }),
       extract: (archive, outDir, options) => {
         granted.push(options.budget?.callTimeout(120_000) ?? -1);
         now += 300;
         made.extract(archive, outDir);
       },
     });
-    // The two tar bundles and the first deb need no 7z; NSIS and MSI x64 take
-    // 300 ms each of the 500, so the third Windows installer finds nothing left.
-    expect(granted).toEqual([500, 200]);
-    expect(result.ok).toBe(false);
-    expect(result.invalid).toBe(true);
-    expect(result.opened).toHaveLength(5);
-    expect(result.violations).toEqual(["bundle check budget exhausted after 5 of 7 bundles"]);
+    expect(granted).toEqual([250]);
+    expect(result2.ok).toBe(false);
+    expect(result2.invalid).toBe(true);
+    expect(result2.opened).toHaveLength(4);
+    expect(result2.violations).toEqual(["bundle check budget exhausted after 4 of 5 bundles"]);
   });
 
   it("calls a 7z killed by a budget-clamped timeout the budget running out, not an unreadable installer", async () => {
@@ -734,31 +748,30 @@ describe("one time budget for the bundle check", () => {
       version: VERSION, binaries: BINS, files: made.files,
       extract: () => { throw new BudgetExhausted(); },
     });
-    expect(result.violations).toEqual(["bundle check budget exhausted after 3 of 7 bundles"]);
+    expect(result.violations).toEqual(["bundle check budget exhausted after 3 of 5 bundles"]);
   });
 });
 
 describe("bundle contents", () => {
-  it("opens exactly the seven bundled installers, derived from the release matrix", () => {
+  it("opens exactly the five bundled installers, derived from the release matrix", () => {
     const specs = bundleSpecs(VERSION);
-    expect(specs.map((spec) => spec.asset).sort()).toEqual([MAC, DEB, DEB_ARM, MSI, MSI_ARM, NSIS, NSIS_ARM].sort());
+    expect(specs.map((spec) => spec.asset).sort()).toEqual([MAC, DEB, DEB_ARM, NSIS, NSIS_ARM].sort());
     for (const spec of specs) expect(expectedInstallerNames(VERSION)).toContain(spec.asset);
-    expect(specs.filter((spec) => spec.arch === "arm64")).toHaveLength(3);
+    expect(specs.filter((spec) => spec.arch === "arm64")).toHaveLength(2);
   });
 
   it("passes when every installer holds every binary, and states what was not opened", async () => {
     const result = check(await bundles());
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
-    expect(result.opened).toHaveLength(7);
-    expect(result.coverage).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
+    expect(result.opened).toHaveLength(5);
+    expect(result.coverage).toBe("opened 5 of 10 installers; AppImage, dmg and rpm are not opened");
   });
 
   it("names the binary and the installer when one is missing from each format", async () => {
     const made = await bundles({
       [MAC]: macTar(...allMacBins("waylode-hook")),
       [DEB]: debOf("data.tar.gz", gzipSync(tarball(...BINS.filter((bin) => bin !== "waylode-hook").map((bin) => tarEntry(`./usr/bin/${bin}`, elf(0x3e)))))),
-      [MSI]: Object.fromEntries(BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)])),
       [NSIS_ARM]: Object.fromEntries(BINS.filter((bin) => bin !== "waylode-hook").map((bin) => [`${bin}.exe`, pe(0xaa64)])),
     });
     const result = check(made);
@@ -767,14 +780,13 @@ describe("bundle contents", () => {
     expect(result.violations).toEqual([
       `${MAC}: missing: waylode-hook`,
       `${DEB}: missing: waylode-hook`,
-      `${MSI}: missing: waylode-hook`,
       `${NSIS_ARM}: missing: waylode-hook`,
     ]);
   });
 
   it("requires a sixth [[bin]] the moment one is declared", async () => {
     const result = check(await bundles(), [...BINS, "waylode-newtool"]);
-    expect(result.violations).toHaveLength(7);
+    expect(result.violations).toHaveLength(5);
     expect(result.violations.every((violation) => violation.endsWith(": missing: waylode-newtool"))).toBe(true);
   });
 
@@ -784,7 +796,7 @@ describe("bundle contents", () => {
     const result = inspectBundleContents({ version: VERSION, binaries: BINS, files: rest, extract: made.extract });
     expect(result.ok).toBe(false);
     expect(result.violations).toEqual([`missing: ${DEB} was not provided for inspection`]);
-    expect(result.opened).toHaveLength(6);
+    expect(result.opened).toHaveLength(4);
   });
 
   describe("architecture", () => {
@@ -812,14 +824,14 @@ describe("bundle contents", () => {
       expect(notElf.violations).toEqual([`${DEB}: wrong-arch: wayloded`]);
     });
 
-    it("fails an x64 PE in an arm64 installer and an arm64 PE in an x64 one, in MSI and NSIS", async () => {
-      const layout = (machine: number, msi: boolean, bad: number) => Object.fromEntries(BINS.map((bin) =>
-        [msi ? (bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`) : `${bin}.exe`, pe(bin === "wayloded" ? bad : machine)]));
+    it("fails an x64 PE in an arm64 NSIS installer and an arm64 PE in an x64 one", async () => {
+      const layout = (machine: number, bad: number) => Object.fromEntries(BINS.map((bin) =>
+        [`${bin}.exe`, pe(bin === "wayloded" ? bad : machine)]));
       const result = check(await bundles({
-        [MSI_ARM]: layout(0xaa64, true, 0x8664), [NSIS_ARM]: layout(0xaa64, false, 0x8664),
-        [MSI]: layout(0x8664, true, 0xaa64), [NSIS]: layout(0x8664, false, 0xaa64),
+        [NSIS_ARM]: layout(0xaa64, 0x8664),
+        [NSIS]: layout(0x8664, 0xaa64),
       }));
-      expect(result.violations).toEqual([NSIS, MSI, NSIS_ARM, MSI_ARM].map((asset) => `${asset}: wrong-arch: wayloded`));
+      expect(result.violations).toEqual([NSIS, NSIS_ARM].map((asset) => `${asset}: wrong-arch: wayloded`));
     });
   });
 
@@ -944,23 +956,23 @@ describe("bundle contents", () => {
   });
 
   describe("windows installers", () => {
-    const msiLayout = (change: (layout: Extracted) => void) => {
-      const layout: Extracted = Object.fromEntries(BINS.map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)]));
+    const nsisLayout = (change: (layout: Extracted) => void) => {
+      const layout: Extracted = Object.fromEntries(BINS.map((bin) => [`${bin}.exe`, pe(0x8664)]));
       change(layout);
       return layout;
     };
 
-    it("fails a symlink, a hardlink, an empty file and a duplicate", async () => {
+    it("fails a symlink, a hardlink, an empty file, a duplicate, and a non-PE", async () => {
       const cases: [string, (layout: Extracted) => void][] = [
-        ["symlink", (layout) => { layout.Bin_waylode_hook = { symlink: "Path" }; }],
-        ["hardlink", (layout) => { delete layout.Bin_waylode_hook; layout.Spare = pe(0x8664); layout.Bin_waylode_hook = { hardlink: "Spare" }; }],
-        ["empty", (layout) => { layout.Bin_waylode_hook = Buffer.alloc(0); }],
-        ["duplicate", (layout) => { layout.Bin_waylode_hook_1 = pe(0x8664); }],
-        ["wrong-arch", (layout) => { layout.Bin_waylode_hook = Buffer.from("MZ not a pe"); }],
+        ["symlink", (layout) => { layout["waylode-hook.exe"] = { symlink: "waylode.exe" }; }],
+        ["hardlink", (layout) => { delete layout["waylode-hook.exe"]; layout["spare.exe"] = pe(0x8664); layout["waylode-hook.exe"] = { hardlink: "spare.exe" }; }],
+        ["empty", (layout) => { layout["waylode-hook.exe"] = Buffer.alloc(0); }],
+        ["duplicate", (layout) => { layout["waylode-hook_1.exe"] = pe(0x8664); }],
+        ["wrong-arch", (layout) => { layout["waylode-hook.exe"] = Buffer.from("MZ not a pe"); }],
       ];
       for (const [violation, change] of cases) {
-        const result = check(await bundles({ [MSI]: msiLayout(change) }));
-        expect(result.violations, violation).toEqual([`${MSI}: ${violation}: waylode-hook`]);
+        const result = check(await bundles({ [NSIS]: nsisLayout(change) }));
+        expect(result.violations, violation).toEqual([`${NSIS}: ${violation}: waylode-hook`]);
       }
     });
 
@@ -978,7 +990,7 @@ describe("bundle contents", () => {
       const result = inspectBundleContents({ version: VERSION, binaries: BINS, files: made.files, extract: () => { throw missing; } });
       expect(result.ok).toBe(false);
       expect(result.invalid).toBe(true);
-      expect(result.violations).toHaveLength(4);
+      expect(result.violations).toHaveLength(2);
       expect(result.violations[0]).toContain("cannot be opened: spawn 7z ENOENT");
     });
   });
@@ -1009,9 +1021,7 @@ describe("bundle contents", () => {
       ]);
     });
 
-    it("fails .deb, NSIS, and MSI (including WiX PathFile_I* source-map JSON payloads), while passing benign MSI resources", async () => {
-      const wixMapId = "PathFile_I0123456789abcdef0123456789abcdef";
-      const wixBenignId = "PathFile_Ifedcba9876543210fedcba9876543210";
+    it("fails .deb and NSIS when .map files or sourceMappingURL comments are present", async () => {
       const result = check(await bundles({
         [DEB]: debOf("data.tar.gz", gzipSync(tarball(
           ...BINS.map((bin) => tarEntry(`./usr/bin/${bin}`, elf(0x3e))),
@@ -1022,12 +1032,6 @@ describe("bundle contents", () => {
           "plugin/leak.js.map": Buffer.from("{}"),
           "plugin/app.js": Buffer.from("export {};\n//# sourceMappingURL=app.js.map\n"),
         },
-        [MSI]: {
-          ...Object.fromEntries(BINS.map((bin) => [bin === "waylode" ? "Path" : `Bin_${bin.replaceAll("-", "_")}`, pe(0x8664)])),
-          "leak.js.map": Buffer.from("{}"),
-          [wixMapId]: Buffer.from(JSON.stringify({ version: 3, sources: ["src/App.svelte"], mappings: "AAAA" })),
-          [wixBenignId]: Buffer.from(JSON.stringify({ name: "waylode", version: "1.99.0" })),
-        },
       }));
       expect(result.ok).toBe(false);
       expect(result.invalid).toBe(false);
@@ -1035,8 +1039,6 @@ describe("bundle contents", () => {
         `${DEB}: sourcemap: usr/lib/waylode/leak.js.map`,
         `${NSIS}: sourcemap-ref: plugin/app.js`,
         `${NSIS}: sourcemap: plugin/leak.js.map`,
-        `${MSI}: sourcemap: ${wixMapId}`,
-        `${MSI}: sourcemap: leak.js.map`,
       ]);
     });
   });
@@ -1048,11 +1050,11 @@ describe("bundle contents", () => {
     const noSevenZip = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
     expect(noSevenZip.code).toBe(2);
     expect(String(noSevenZip.stderr)).toContain("7z could not run");
-    for (const asset of [MSI, MSI_ARM, NSIS, NSIS_ARM]) await rm(path.join(made.dir, asset));
+    for (const asset of [NSIS, NSIS_ARM]) await rm(path.join(made.dir, asset));
     const absent = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
     expect(absent.code).toBe(1);
-    expect(String(absent.stderr)).toContain(`missing: ${MSI} was not provided`);
-    expect(String(absent.stdout)).toContain("opened 3 of 12 installers");
+    expect(String(absent.stderr)).toContain(`missing: ${NSIS} was not provided`);
+    expect(String(absent.stdout)).toContain("opened 3 of 10 installers");
   });
 });
 
@@ -1117,7 +1119,7 @@ describe("bundle contents: adversarial bundles", () => {
 
     it.each([
       ["NSIS", NSIS, "$PLUGINSDIR"],
-      ["MSI", MSI, "somewhere/else"],
+      ["NSIS arm64", NSIS_ARM, "somewhere/else"],
     ])("fails %s when waylode-hook is found only inside a subdirectory", async (_label, asset, dir) => {
       const result = await runWindows(windowsExtract((bin, id) => (bin === "waylode-hook" ? `${dir}/${id}` : id)));
       expect(result.ok).toBe(false);

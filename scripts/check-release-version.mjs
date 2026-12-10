@@ -85,8 +85,7 @@ export function defaultSources(root) {
  */
 const RELEASE_VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.([1-9]\d{0,4}))?$/;
 
-/** The largest MSI major and minor (one byte each) and build field. */
-const MSI_MAJOR_MINOR_MAX = 255;
+/** The largest beta field value (matches 16-bit unsigned limit). */
 const MSI_FIELD_MAX = 65535;
 
 /**
@@ -160,14 +159,22 @@ export function parseTag(tag) {
  * permits `-` for pre-releases), while `tauri-bundler`'s RPM packager passes
  * `config.version` straight through with no version override and rejects `-`
  * in RPM `Version:`. Skipping `rpm` keeps `-beta.N` building `.deb` and
- * `.AppImage` on Linux; stable `X.Y.Z` restores `"all"`.
+ * `.AppImage` on Linux; Windows ships NSIS (`-setup.exe`) only.
  */
-export const BETA_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "deb", "appimage", "nsis", "msi"]);
+export const BETA_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "deb", "appimage", "nsis"]);
+
+/**
+ * The Tauri bundle targets a stable release must carry in `bundle.targets`:
+ * every supported format across macOS, Linux (including `.rpm`), and Windows
+ * NSIS (no `.msi`).
+ */
+export const STABLE_BUNDLE_TARGETS = Object.freeze(["app", "dmg", "deb", "rpm", "appimage", "nsis"]);
 
 /**
  * The bundle target rules the app version and `bundle.targets` must meet
  * together. Checked on every run so a beta cannot build with `"rpm"` or `"all"`,
- * and a stable release cannot accidentally ship without `.rpm`.
+ * a stable release cannot accidentally ship without `.rpm`, and neither channel
+ * re-enables `"msi"`.
  *
  * @param {string} version the agreed app version
  * @param {string} tauriConfPath
@@ -199,48 +206,35 @@ export function checkBundleTargets(version, tauriConfPath) {
     }
     return [];
   }
-  if (hasTargets && targets !== "all") {
-    return [
-      `stable ${version} must set bundle.targets = "all" in src-tauri/tauri.conf.json (found ${JSON.stringify(targets)})`,
-    ];
+  if (hasTargets) {
+    const expected = [...STABLE_BUNDLE_TARGETS].sort();
+    const valid =
+      Array.isArray(targets)
+      && targets.every((t) => typeof t === "string")
+      && new Set(targets).size === targets.length
+      && JSON.stringify([...targets].sort()) === JSON.stringify(expected);
+    if (!valid) {
+      return [
+        `stable ${version} must set bundle.targets = ${JSON.stringify([...STABLE_BUNDLE_TARGETS])} in src-tauri/tauri.conf.json (found ${JSON.stringify(targets)})`,
+      ];
+    }
   }
   return [];
 }
 
 /**
- * The MSI rules the app version and `bundle.windows.wix.version` must meet
- * together. Checked on every run, not only for tags: a stale override would
- * otherwise surface as a failed Windows leg ninety minutes into a release.
+ * Validates that the agreed app version matches the canonical release version
+ * shape (`<major>.<minor>.<patch>` or `<major>.<minor>.<patch>-beta.<n>`).
  *
  * @param {string} version the agreed app version
- * @param {string} tauriConfPath
  * @returns {string[]} violations
  */
-export function checkMsiVersion(version, tauriConfPath) {
+export function checkReleaseVersionShape(version) {
   const parsed = parseReleaseVersion(version);
   if (!parsed) {
     return [`version ${JSON.stringify(version)} is neither <major>.<minor>.<patch> nor <major>.<minor>.<patch>-beta.<n>`];
   }
-  /** @type {string[]} */
-  const violations = [];
-  if (parsed.major > MSI_MAJOR_MINOR_MAX || parsed.minor > MSI_MAJOR_MINOR_MAX || parsed.patch > MSI_FIELD_MAX) {
-    violations.push(`version ${version} cannot be an MSI version (major and minor at most ${MSI_MAJOR_MINOR_MAX}, patch at most ${MSI_FIELD_MAX})`);
-  }
-  let wix;
-  try {
-    const conf = /** @type {{ bundle?: { windows?: { wix?: { version?: unknown } | null } | null } }} */ (readJson(tauriConfPath));
-    wix = conf.bundle?.windows?.wix?.version ?? null;
-  } catch {
-    // The version collection above already reports an unreadable tauri.conf.json.
-    return violations;
-  }
-  const expected = msiVersion(version);
-  if (expected === null && wix !== null) {
-    violations.push(`stable ${version} must not set bundle.windows.wix.version (found ${JSON.stringify(wix)}); the MSI takes the app version`);
-  } else if (expected !== null && wix !== expected) {
-    violations.push(`beta ${version} needs bundle.windows.wix.version = ${JSON.stringify(expected)} in src-tauri/tauri.conf.json (found ${JSON.stringify(wix)}): the MSI bundler refuses a -beta.N version`);
-  }
-  return violations;
+  return [];
 }
 
 /**
@@ -675,15 +669,15 @@ export function runVersionCheck({ sources, tag }) {
   }
 
   const tauriEntry = readable.find((entry) => entry.label === "src-tauri/tauri.conf.json");
-  const msiTargetVersion =
+  const targetVersion =
     distinct.length === 1 && typeof distinct[0] === "string"
       ? distinct[0]
       : typeof tauriEntry?.version === "string"
         ? tauriEntry.version
         : null;
-  if (msiTargetVersion !== null) {
-    violations.push(...checkMsiVersion(msiTargetVersion, sources.tauriConfPath));
-    violations.push(...checkBundleTargets(msiTargetVersion, sources.tauriConfPath));
+  if (targetVersion !== null) {
+    violations.push(...checkReleaseVersionShape(targetVersion));
+    violations.push(...checkBundleTargets(targetVersion, sources.tauriConfPath));
   }
 
   violations.push(...checkInternalCrateLocks(sources));
