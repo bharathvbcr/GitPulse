@@ -41,8 +41,9 @@
 
 use std::ops::Range;
 
+use super::extensions::SyntaxExtensions;
 use super::model::{ParseResult, MAX_DOCUMENT_BYTES};
-use super::parse::{parse_checked, ParseError};
+use super::parse::{parse_checked_with_extensions, ParseError};
 
 /// What a [`Document::replace`] actually did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,27 +63,48 @@ pub enum Reparse {
 pub struct Document {
     text: String,
     result: ParseResult,
+    extensions: SyntaxExtensions,
 }
 
 impl Document {
-    /// Creates a known-bounded document, parsing it in full.
+    /// Creates a known-bounded document, parsing it in full with the default
+    /// [`SyntaxExtensions::obsidian_vault`] dialect.
     ///
     /// Untrusted input must use [`Document::try_from_str`]. This compatibility
     /// entry point panics on rejection rather than manufacturing an empty
     /// document that callers could mistake for a successful parse.
     pub fn new(text: impl Into<String>) -> Self {
+        Self::new_with_extensions(text, SyntaxExtensions::obsidian_vault())
+    }
+
+    /// Creates a known-bounded document parsed with custom [`SyntaxExtensions`].
+    pub fn new_with_extensions(text: impl Into<String>, extensions: SyntaxExtensions) -> Self {
         let text = text.into();
-        let result = parse_checked(&text).expect("Markdown source exceeds the parser contract");
-        Self { text, result }
+        let result = parse_checked_with_extensions(&text, extensions)
+            .expect("Markdown source exceeds the parser contract");
+        Self {
+            text,
+            result,
+            extensions,
+        }
     }
 
     /// Creates a document from untrusted text without allocating its owned
     /// copy until the parser has accepted the complete input.
     pub fn try_from_str(text: &str) -> Result<Self, ParseError> {
-        let result = parse_checked(text)?;
+        Self::try_from_str_with_extensions(text, SyntaxExtensions::obsidian_vault())
+    }
+
+    /// Creates a document from untrusted text using custom [`SyntaxExtensions`].
+    pub fn try_from_str_with_extensions(
+        text: &str,
+        extensions: SyntaxExtensions,
+    ) -> Result<Self, ParseError> {
+        let result = parse_checked_with_extensions(text, extensions)?;
         Ok(Self {
             text: text.to_owned(),
             result,
+            extensions,
         })
     }
 
@@ -92,6 +114,11 @@ impl Document {
 
     pub fn result(&self) -> &ParseResult {
         &self.result
+    }
+
+    /// The syntax extension flags used to parse and incrementally reparse this document.
+    pub fn extensions(&self) -> SyntaxExtensions {
+        self.extensions
     }
 
     /// UTF-16 length of the text, so a caller mirroring this document (an
@@ -160,7 +187,7 @@ impl Document {
             // intact instead of committing text with a stale parse.
             let mut candidate = self.text.clone();
             candidate.replace_range(range, replacement);
-            let Ok(parsed) = parse_checked(&candidate) else {
+            let Ok(parsed) = parse_checked_with_extensions(&candidate, self.extensions) else {
                 return Reparse::Rejected;
             };
             self.text = candidate;
@@ -367,4 +394,52 @@ fn is_plain_prose(text: &str) -> bool {
     text.lines().all(|line| {
         !line.starts_with(' ') && !line.starts_with('\t') && line.chars().all(is_inert_char)
     })
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+    use crate::model::SpanKind;
+
+    #[test]
+    fn incremental_edits_preserve_custom_extensions() {
+        let custom = SyntaxExtensions::strict_gfm() | SyntaxExtensions::HIGHLIGHTS;
+        let mut doc =
+            Document::try_from_str_with_extensions("Hello ==world== #tag", custom).unwrap();
+        assert_eq!(doc.extensions(), custom);
+        assert!(doc
+            .result()
+            .spans
+            .iter()
+            .any(|s| s.kind == SpanKind::Highlight as u16));
+        assert!(!doc
+            .result()
+            .spans
+            .iter()
+            .any(|s| s.kind == SpanKind::Tag as u16));
+
+        // Trigger a full reparse by inserting an Obsidian comment and tag.
+        let len = doc.text().len();
+        let kind = doc.replace(len..len, " %%hidden%% #extra ==more==");
+        assert_eq!(kind, Reparse::Full);
+        assert_eq!(doc.extensions(), custom);
+        assert_eq!(
+            doc.result()
+                .spans
+                .iter()
+                .filter(|s| s.kind == SpanKind::Highlight as u16)
+                .count(),
+            2
+        );
+        assert!(!doc
+            .result()
+            .spans
+            .iter()
+            .any(|s| s.kind == SpanKind::Comment as u16));
+        assert!(!doc
+            .result()
+            .spans
+            .iter()
+            .any(|s| s.kind == SpanKind::Tag as u16));
+    }
 }
