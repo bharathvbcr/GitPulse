@@ -1,16 +1,14 @@
 /**
  * Every way into Mavi from elsewhere in the app goes through here, so a
  * toast, the palette, the dock and the Live pulse column all land the same
- * way: the repository surface, the Mavi view, and the thread (or the new
- * thread form, prefilled).
+ * way: the unified Agents hub in Conversations mode, and the thread (or the
+ * new thread form, prefilled).
  */
-import { interfaceStore } from "../stores/interfaceStore";
-import { repoStore } from "../stores/repoStore";
+import { openAgentsConversations } from "../agents/mode";
 import { maviStore } from "./store.svelte";
 
 export function showMaviThread(key: string): Promise<void> {
-  interfaceStore.setGlobalSurface("repository");
-  repoStore.setActiveTab("mavi");
+  openAgentsConversations({ preserveScope: true });
   return maviStore.open(key);
 }
 
@@ -28,7 +26,6 @@ export async function showMaviSession(sessionId: string): Promise<boolean> {
 
 /** Opens the new-thread form, with `message` as the start of the first message. */
 export function composeMaviThread(message = "", options: { newWorktree?: boolean } = {}): void {
-  interfaceStore.setGlobalSurface("repository");
-  repoStore.setActiveTab("mavi");
+  openAgentsConversations({ preserveScope: true });
   maviStore.requestCompose(message, options);
 }

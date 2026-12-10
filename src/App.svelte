@@ -153,7 +153,7 @@
   const loadTaskBoard = () => import("./lib/components/TaskBoard.svelte");
   const loadCodeView = () => import("./lib/components/CodeView.svelte");
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
-  const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
+  import { openAgentsConversations } from "./lib/agents/mode";
   const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
   const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
 
@@ -1124,9 +1124,8 @@
           case "view.work":
           case "view.code":
           case "view.history":
-          case "view.insights":
-          case "view.mavi": {
-            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+          case "view.insights": {
+            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights";
             if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
               e.preventDefault();
               interfaceStore.setGlobalSurface("repository");
@@ -1135,6 +1134,13 @@
             }
             break;
           }
+          case "view.mavi":
+            if (!surfaceDisabled("agents", disabledFeatures)) {
+              e.preventDefault();
+              openAgentsConversations();
+              return;
+            }
+            break;
           case "search.find":
             if (
               !isImeComposition(e) &&
@@ -1960,8 +1966,6 @@
                   loadGitHub={loadGitHubPanel}
                   loadStack={loadCodeStackViewer}
                 />
-              {:else if $repoStore.activeTab === "mavi"}
-                <LazyView load={loadMaviView} name="Mavi" />
               {:else if $repoStore.activeTab === "code"}
                 <LazyView
                   load={loadCodeView}

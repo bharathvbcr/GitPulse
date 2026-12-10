@@ -192,21 +192,21 @@ Report what succeeded, what could not run, exact paths of installed binaries, an
 
 </details>
 
-## Five views, one workspace
+## Four views, one workspace
 
-Waylode has 5 application views on `main` (4 in beta.1, which has no Mavi) with 11 specialized sections at HEAD. Each view keeps related sections together.
+Waylode has 4 application views with 11 specialized sections at HEAD. Each view keeps related sections together.
 
 | View | What you do here | Sections |
 | --- | --- | --- |
-| **Work** | Track work in flight, resolve conflicts, organize tasks | Overview · Remote · Tasks |
-| **Mavi** *(`main`, not in beta.1)* | Work with a Claude Code agent as a conversation, here or on an SSH host: approve each tool call against the change it proposes, and review what every turn changed | One pane: threads · conversation · changes |
+| **Work** | Track work in flight, resolve conflicts, organize repository tasks | Overview · Remote · Repo Tasks |
 | **Code** | Browse, search and blame files, explore structure | Explorer (with Search and Blame toggles) · Map |
 | **History** | Follow commits, review changes, find recovery points | Graph (commits, HEAD moves — the reflog — or regression suspects) · Diff |
 | **Insights** | Inspect activity, coverage, dependencies, secrets, and disk usage | Pulse · Coverage · Health · Storage |
 
 Graph's three lists and Diff share the selected commit; Explorer and Blame share the selected
 file; Overview embeds branch stack hierarchy. **Fleet** compares repositories across the workspace (up to 1,000 open repository tabs, with at most 24 repositories watched at once and 24 recent repositories remembered),
-**Tasks** opens global and saved-workspace boards with swimlanes and WIP limits, and the **Dock** stays available across views.
+**Agents** consolidates agent Overview, Conversations, and Inbox across repositories,
+**All Tasks** opens global and saved-workspace boards with swimlanes and WIP limits, and the **Dock** stays available across views.
 
 ## From a change to the next step
 
@@ -308,7 +308,7 @@ for code intelligence. Modules can be updated independently.
 flowchart TB
     subgraph Frontend["Svelte 5 Frontend (Runes & TS)"]
         direction LR
-        Views["5 Views · 11 Sections<br/>(Work, Mavi, Code, History, Insights)"]
+        Views["4 Views · 11 Sections<br/>(Work, Code, History, Insights)"]
         Canvas["GPU HTML5 Canvas<br/>Commit Graph"]
         TerminalDock["PTY Dock<br/>(portable-pty)"]
     end

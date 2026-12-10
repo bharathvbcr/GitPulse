@@ -24,8 +24,8 @@ describe("the unknown pill says why", () => {
     expect(known.why).toBe("");
   });
 
-  it("shows the cause in the pill's own tooltip", () => {
-    expect(source("../components/ViewBar.svelte")).toContain("${agents.why}");
+  it("does not duplicate the Row 1 Agents tab with a ViewBar Agents pill", () => {
+    expect(source("../components/ViewBar.svelte")).not.toContain('data-testid="viewbar-agents"');
   });
 });
 

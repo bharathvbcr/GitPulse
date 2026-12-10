@@ -35,11 +35,13 @@
     LayoutList,
     ListChecks,
     Loader2,
+    MessagesSquare,
     Play,
     RefreshCw,
     Rows3,
     Search,
     ShieldAlert,
+    Square,
     SquareTerminal,
     X,
   } from "@lucide/svelte";
@@ -78,11 +80,14 @@
   import { gapGroupTitle, gapsBlockReading, groupGaps, type GapNote } from "../agents/gapGroups";
   import { agentKindLabel } from "../work/agentWorktree";
   import { agentsRepositoryScope, setAgentsRepositoryScope } from "../agents/scope";
+  import { agentsHubMode, setAgentsHubMode } from "../agents/mode";
   import { inboxFocusRequest, takeInboxFocus } from "../agents/inboxFocus";
   import { displayName, sameRepo } from "../repos/paths";
   import { maviStore } from "../mavi/store.svelte";
-  import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
-  import MaviAgentsTable from "./mavi/MaviAgentsTable.svelte";
+  import { maviAgentRows, maviHeadline, type MaviAgentRow } from "../mavi/agentsRows";
+  import { showMaviThread } from "../mavi/navigate";
+  import type { ThreadStatus } from "../mavi/threads";
+  import MaviView from "./mavi/MaviView.svelte";
   import { createRegisteredRepositories, repositoryPaths, taskProbeFromBoard } from "../agents/tasks";
   import {
     AGENT_COLUMNS,
@@ -131,11 +136,16 @@
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
   const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
-  let activeView = $state<"plane" | "inbox">("plane");
+  const activeView = $derived($agentsHubMode);
+  let conversationsMounted = $state(false);
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
   let peerBusCounts = $state<{ peers: number; handoffs: number }>({ peers: 0, handoffs: 0 });
+
+  $effect(() => {
+    if (activeView === "conversations") conversationsMounted = true;
+  });
 
   $effect(() => {
     const repo = activeRepoPath;
@@ -164,7 +174,7 @@
     setAgentsRepositoryScope(req.repoPath ?? null);
     focusedInboxThreadKey = req.threadKey;
     inboxFocusSeq = req.seq;
-    activeView = "inbox";
+    setAgentsHubMode("inbox");
   });
 
   // The one mapping the header shares (`repoAttention.ts`): unknown stays
@@ -203,6 +213,9 @@
   let columnMenuOpen = $state(false);
   let columnsAnchor = $state<HTMLElement | null>(null);
   let columnsToggleBtn = $state<HTMLButtonElement | null>(null);
+  let scopeMenuOpen = $state(false);
+  let scopeAnchor = $state<HTMLElement | null>(null);
+  let scopeToggleBtn = $state<HTMLButtonElement | null>(null);
   let trayCollapsed = $state(false);
 
   const scoped = $derived(scopeToRepository(plane.roots, $agentsRepositoryScope, pathOpts));
@@ -213,6 +226,18 @@
   const visibleRowCount = $derived(countAgentRows(visible));
   const entries = $derived(flattenAgentTree(visible, collapsed));
   const scopeLabel = $derived($agentsRepositoryScope ? displayName($agentsRepositoryScope) : "");
+  const scopeOptions = $derived.by(() => {
+    const items: { path: string; label: string }[] = [];
+    for (const tab of $repoStore.openTabs) {
+      if (!tab.path) continue;
+      if (items.some((entry) => sameRepo(entry.path, tab.path, pathOpts))) continue;
+      items.push({ path: tab.path, label: tab.label || displayName(tab.path) });
+    }
+    if ($agentsRepositoryScope && !items.some((entry) => sameRepo(entry.path, $agentsRepositoryScope, pathOpts))) {
+      items.unshift({ path: $agentsRepositoryScope, label: displayName($agentsRepositoryScope) });
+    }
+    return items;
+  });
   // Mavi threads are agents too: listed under the plane's rows, in its
   // columns, under the same filter and scope, and counted in the headline.
   const rawMaviRows = $derived(
@@ -257,40 +282,53 @@
 
   type NavItem =
     | { kind: "group"; id: string; group: AgentRepoGroup; expanded: boolean; posInSet: number; setSize: number }
-    | { kind: "row"; id: string; entry: AgentTreeEntry; level: number; groupKey: string | null };
+    | { kind: "row"; id: string; entry: AgentTreeEntry; level: number; groupKey: string | null }
+    | { kind: "mavi"; id: string; row: MaviAgentRow; posInSet: number; setSize: number };
 
   const navItems = $derived.by((): NavItem[] => {
-    if (!effectiveGrouped) {
-      return entries.map((entry) => ({
-        kind: "row",
-        id: entry.row.id,
-        entry,
-        level: entry.level,
-        groupKey: null,
-      }));
-    }
     const items: NavItem[] = [];
-    repoGroups.forEach((group, groupIndex) => {
-      const expanded = !collapsedRepos.has(group.key);
-      items.push({
-        kind: "group",
-        id: `repo-group:${group.key}`,
-        group,
-        expanded,
-        posInSet: groupIndex + 1,
-        setSize: repoGroups.length,
-      });
-      if (expanded) {
-        for (const entry of flattenAgentTree(group.roots, collapsed)) {
-          items.push({
-            kind: "row",
-            id: entry.row.id,
-            entry,
-            level: entry.level + 1,
-            groupKey: group.key,
-          });
-        }
+    if (!effectiveGrouped) {
+      for (const entry of entries) {
+        items.push({
+          kind: "row",
+          id: entry.row.id,
+          entry,
+          level: entry.level,
+          groupKey: null,
+        });
       }
+    } else {
+      repoGroups.forEach((group, groupIndex) => {
+        const expanded = !collapsedRepos.has(group.key);
+        items.push({
+          kind: "group",
+          id: `repo-group:${group.key}`,
+          group,
+          expanded,
+          posInSet: groupIndex + 1,
+          setSize: repoGroups.length,
+        });
+        if (expanded) {
+          for (const entry of flattenAgentTree(group.roots, collapsed)) {
+            items.push({
+              kind: "row",
+              id: entry.row.id,
+              entry,
+              level: entry.level + 1,
+              groupKey: group.key,
+            });
+          }
+        }
+      });
+    }
+    maviRows.forEach((row, index) => {
+      items.push({
+        kind: "mavi",
+        id: `mavi:${row.key}`,
+        row,
+        posInSet: index + 1,
+        setSize: maviRows.length,
+      });
     });
     return items;
   });
@@ -616,8 +654,53 @@
     return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
   }
 
+  function maviAttentionTone(status: ThreadStatus): "warn" | "danger" | "ok" {
+    if (status === "failed") return "danger";
+    if (status === "needs_you") return "warn";
+    return "ok";
+  }
+
+  async function endMaviThread(row: MaviAgentRow) {
+    try {
+      await maviStore.stop(row.key);
+    } catch (error) {
+      toastStore.warning(`Couldn't end “${row.title}”: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  function onMaviRowKey(event: KeyboardEvent, row: MaviAgentRow, index: number) {
+    if (event.target !== event.currentTarget || event.altKey || event.ctrlKey || event.metaKey) return;
+    switch (event.key) {
+      case "ArrowDown":
+        void focusNav(index + 1);
+        break;
+      case "ArrowUp":
+        void focusNav(index - 1);
+        break;
+      case "Home":
+        void focusNav(0);
+        break;
+      case "End":
+        void focusNav(navItems.length - 1);
+        break;
+      case "Enter":
+        void showMaviThread(row.key);
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+  }
+
   function onWindowKey(event: KeyboardEvent) {
-    if (!showing || activeView !== "plane") return;
+    if (!showing) return;
+    if (scopeMenuOpen && event.key === "Escape") {
+      scopeMenuOpen = false;
+      event.preventDefault();
+      scopeToggleBtn?.focus();
+      return;
+    }
+    if (activeView !== "overview") return;
     if (columnMenuOpen && event.key === "Escape") {
       columnMenuOpen = false;
       event.preventDefault();
@@ -631,9 +714,11 @@
   }
 
   function onWindowPointerDown(event: PointerEvent) {
-    if (!columnMenuOpen) return;
-    if (columnsAnchor && event.target instanceof Node && !columnsAnchor.contains(event.target)) {
+    if (columnMenuOpen && columnsAnchor && event.target instanceof Node && !columnsAnchor.contains(event.target)) {
       columnMenuOpen = false;
+    }
+    if (scopeMenuOpen && scopeAnchor && event.target instanceof Node && !scopeAnchor.contains(event.target)) {
+      scopeMenuOpen = false;
     }
   }
 
@@ -781,34 +866,119 @@
        Board/List. -->
   <PageHeader title="Agents" level={1} description={headline} descriptionTestId="agents-headline">
     {#snippet actions()}
-      <div class="gp-segmented" class:gp-liquid-tabs={macos} role="group" aria-label="Agents view">
+      <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Agents mode">
         <button
           type="button"
+          role="tab"
           class="gp-seg-btn inline-flex items-center gap-1.5"
-          data-active={activeView === "plane"}
-          aria-pressed={activeView === "plane"}
-          onclick={() => (activeView = "plane")}
-          data-testid="agents-view-mode-plane"
+          data-active={activeView === "overview"}
+          aria-selected={activeView === "overview"}
+          onclick={() => setAgentsHubMode("overview")}
+          data-testid="agents-view-mode-overview"
         >
-          <LayoutList size={12} />
-          <span>Plane</span>
+          <LayoutList size={12} aria-hidden="true" />
+          <span>Overview</span>
         </button>
         <button
           type="button"
+          role="tab"
+          class="gp-seg-btn inline-flex items-center gap-1.5"
+          data-active={activeView === "conversations"}
+          aria-selected={activeView === "conversations"}
+          onclick={() => setAgentsHubMode("conversations")}
+          data-testid="agents-view-mode-conversations"
+        >
+          <MessagesSquare size={12} aria-hidden="true" />
+          <span>Conversations</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           class="gp-seg-btn inline-flex items-center gap-1.5"
           data-active={activeView === "inbox"}
-          aria-pressed={activeView === "inbox"}
-          onclick={() => (activeView = "inbox")}
+          aria-selected={activeView === "inbox"}
+          onclick={() => setAgentsHubMode("inbox")}
           data-testid="agents-view-mode-inbox"
         >
-          <Inbox size={12} />
+          <Inbox size={12} aria-hidden="true" />
           <span>Inbox</span>
           {#if peerBusCounts.peers + peerBusCounts.handoffs > 0}
             <span class="gp-chip" data-kind="count" data-size="inline" data-tone="neutral">
-              {peerBusCounts.peers}/{peerBusCounts.handoffs}
+              {peerBusCounts.peers + peerBusCounts.handoffs}
             </span>
           {/if}
         </button>
+      </div>
+      <div class="relative shrink-0" bind:this={scopeAnchor}>
+        <button
+          bind:this={scopeToggleBtn}
+          type="button"
+          class="gp-btn inline-flex items-center gap-1.5"
+          data-size="sm"
+          data-testid="agents-scope-dropdown"
+          aria-haspopup="menu"
+          aria-expanded={scopeMenuOpen}
+          aria-label="Filter by repository: {scopeLabel || 'All repositories'}"
+          title="Filter agents and conversations by repository"
+          onclick={() => (scopeMenuOpen = !scopeMenuOpen)}
+        >
+          {#if $agentsRepositoryScope && scopeLabel}
+            <RepoLogo path={$agentsRepositoryScope} name={scopeLabel} size={12} />
+            <span class="max-w-36 truncate" data-width-cap="repository scope trigger label">{scopeLabel}</span>
+          {:else}
+            <span>All repositories</span>
+          {/if}
+          <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
+        </button>
+        {#if scopeMenuOpen}
+          <div
+            class="absolute right-0 top-full mt-1 gp-menu gp-pop p-1 w-56 flex flex-col gap-0.5"
+            style="z-index: {LAYERS.MENU}"
+            role="menu"
+            aria-label="Repository scope"
+            data-testid="agents-scope-menu"
+          >
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={!$agentsRepositoryScope}
+              class="gp-menu-item justify-between"
+              onclick={() => {
+                setAgentsRepositoryScope(null);
+                scopeMenuOpen = false;
+              }}
+            >
+              <span>All repositories</span>
+              {#if !$agentsRepositoryScope}
+                <Check size={12} class="text-accent shrink-0" aria-hidden="true" />
+              {/if}
+            </button>
+            {#if scopeOptions.length > 0}
+              <span class="gp-menu-sep" aria-hidden="true"></span>
+              {#each scopeOptions as repo (repo.path)}
+                {@const selected = Boolean($agentsRepositoryScope && sameRepo($agentsRepositoryScope, repo.path, pathOpts))}
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={selected}
+                  class="gp-menu-item justify-between"
+                  onclick={() => {
+                    setAgentsRepositoryScope(repo.path);
+                    scopeMenuOpen = false;
+                  }}
+                >
+                  <span class="flex items-center gap-1.5 min-w-0">
+                    <RepoLogo path={repo.path} name={repo.label} size={14} />
+                    <span class="truncate">{repo.label}</span>
+                  </span>
+                  {#if selected}
+                    <Check size={12} class="text-accent shrink-0" aria-hidden="true" />
+                  {/if}
+                </button>
+              {/each}
+            {/if}
+          </div>
+        {/if}
       </div>
         <button
           type="button"
@@ -836,10 +1006,9 @@
     {/snippet}
   </PageHeader>
 
-  <!-- Filters and columns act on the plane's table, so they live with it: the
-       Inbox has neither, and showing them there offered controls that did
-       nothing. Each group is labelled rather than told apart by a divider. -->
-  {#if activeView === "plane"}
+  <!-- Filters and columns act on the Overview table, so they live with it:
+       Conversations and Inbox have neither. -->
+  {#if activeView === "overview"}
     <div class="shrink-0 min-w-0 flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3.5 py-2" data-testid="agents-toolbar">
       {#if scopeLabel && $agentsRepositoryScope}
         <span class="gp-chip" data-tone="accent" data-kind="removable" data-testid="agents-scope">
@@ -1032,8 +1201,20 @@
     </div>
   {/if}
 
+  {#if conversationsMounted || activeView === "conversations"}
+    <!-- Kept mounted once opened so switching between Overview and Conversations
+         preserves live conversation threads and pane state without restarting. -->
+    <div
+      class="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col"
+      class:hidden={activeView !== "conversations"}
+      data-testid="agents-conversations-container"
+    >
+      <MaviView repoScope={$agentsRepositoryScope} />
+    </div>
+  {/if}
+
   {#if activeView === "inbox"}
-    <!-- No inset: the Inbox spans the pane like the Plane's table does. -->
+    <!-- No inset: the Inbox spans the pane like the Overview table does. -->
     <div class="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col" data-testid="agents-inbox-container">
       <AgentInbox
         repoPath={activeRepoPath}
@@ -1043,7 +1224,7 @@
         onopenTask={openInboxTask}
       />
     </div>
-  {:else}
+  {:else if activeView === "overview"}
     {#if noteGroups.length > 0}
       <!-- One card, above the table so a hidden column never hides it. A
            failure every repository shares is one line naming them all. -->
@@ -1232,14 +1413,15 @@
 
   <div class="gp-page">
     {#if visible.length === 0 && maviRows.length > 0}
-      <!-- Mavi threads below are agent work, so no "nothing here" state; an
-           unread or failed plane still says so rather than looking quiet. -->
+      <!-- Conversation rows render inside the unified table below; an unread
+           or failed plane still reports its gap notice above the table. -->
       {#if plane.gaps.some((gap) => gap.kind === "failed" || gap.kind === "skipped")}
         <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Sessions couldn't be read. The notes above are the reason, not an empty workspace.</div></div>
       {:else if plane.gaps.length > 0 || scanning}
         <div class="gp-page-body"><div class="gp-notice" data-tone="unknown" role="status">Still reading. A note above says what has not come back, and an empty list is not a quiet workspace.</div></div>
       {/if}
-    {:else if visible.length === 0}
+    {/if}
+    {#if visible.length === 0 && maviRows.length === 0}
       <div class="gp-page-body" data-testid="agents-empty">
         {#if searchQuery.trim() !== ""}
           <EmptyState
@@ -1301,7 +1483,7 @@
           <EmptyState compact icon={Bot} title="No agent work yet" hint="No agent checkouts, terminals or task runs in the open repositories. A checkout appears when its path is an agent worktree. A terminal appears when this window started it." />
         {/if}
       </div>
-    {:else if visible.length > 0}
+    {:else}
       <!-- A table whose rows nest is a treegrid (ARIA authoring practices); the
            rows carry their level and open state, and the arrow keys move through
            them (harness/agents.html drives them). -->
@@ -1404,7 +1586,7 @@
                   </div>
                 </td>
               </tr>
-            {:else}
+            {:else if item.kind === "row"}
             {@const entry = item.entry}
             {@const row = entry.row}
             {@const under = rollupSummary(row)}
@@ -1614,13 +1796,117 @@
                 </td>
               {/if}
             </tr>
+            {:else if item.kind === "mavi"}
+              {@const maviRow = item.row}
+              <tr
+                class="hover:bg-surfaceHover/60 focus-visible:outline-2 focus-visible:outline-accent"
+                data-testid="agents-mavi-row"
+                data-thread={maviRow.key}
+                data-row-id={item.id}
+                aria-level={1}
+                aria-posinset={item.posInSet}
+                aria-setsize={item.setSize}
+                tabindex={item.id === activeId ? 0 : -1}
+                onfocus={(event) => {
+                  if (event.target === event.currentTarget) focusedId = item.id;
+                }}
+                onkeydown={(event) => onMaviRowKey(event, maviRow, index)}
+              >
+                <th scope="row" class="py-2 pl-4 pr-4 font-normal text-left align-top">
+                  <span class="flex items-start gap-1.5">
+                    <LauncherIcon kind="claude" size={14} class="mt-0.5 shrink-0" />
+                    <span class="min-w-0">
+                      <span class="flex items-center gap-1.5 font-medium text-textPrimary">
+                        <span class="truncate">{maviRow.title}</span>
+                      </span>
+                      <span class="mt-0.5 flex items-center gap-1.5 text-textMuted min-w-0">
+                        <span class="shrink-0">Mavi thread{maviRow.ssh ? " · SSH host" : ""}</span>
+                        {#if maviRow.where && (!columnVisible("checkout") || !$agentsRepositoryScope)}
+                          <span aria-hidden="true">·</span>
+                          {#if maviRow.root}
+                            <RepoLogo path={maviRow.root} name={maviRow.where} size={14} />
+                          {/if}
+                          <span class="truncate">{maviRow.where}</span>
+                        {/if}
+                      </span>
+                      <span class="mt-1 flex flex-wrap gap-1" data-testid="agents-row-actions">
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-action="open-thread"
+                          aria-label="Open thread {maviRow.title}"
+                          title="Open this conversation in Conversations"
+                          onclick={() => void showMaviThread(maviRow.key)}
+                        >
+                          <MessagesSquare size={11} aria-hidden="true" />
+                          <span>Open thread</span>
+                        </button>
+                        {#if maviRow.live}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-action="end-thread"
+                            aria-label="End thread {maviRow.title}"
+                            title="End this thread's agent; the conversation can be resumed"
+                            onclick={() => void endMaviThread(maviRow)}
+                          >
+                            <Square size={11} aria-hidden="true" />
+                            <span>End</span>
+                          </button>
+                        {/if}
+                      </span>
+                    </span>
+                  </span>
+                </th>
+                {#if columnVisible("checkout")}
+                  <td class="px-3 py-2 align-top text-textSecondary">{maviRow.where}</td>
+                {/if}
+                {#if columnVisible("presence")}
+                  <td class="px-3 py-2 align-top" title={maviRow.presence}>
+                    {#if maviRow.presence === "Working" || maviRow.status === "working"}
+                      <span class="inline-flex items-center gap-1.5 text-accent font-medium" data-testid="mavi-running-indicator">
+                        <Loader2 size={11} class="gp-agent-spinner animate-spin shrink-0" aria-hidden="true" />
+                        <span>Working</span>
+                      </span>
+                    {:else}
+                      <span class="text-textSecondary">Conversation</span>
+                    {/if}
+                  </td>
+                {/if}
+                {#if columnVisible("attention")}
+                  <td class="px-3 py-2 align-top">
+                    {#if maviRow.attention}
+                      {@const attTone = maviAttentionTone(maviRow.status)}
+                      <span class="gp-chip font-medium" data-tone={attTone}>
+                        {#if attTone === "danger"}
+                          <AlertCircle size={11} aria-hidden="true" />
+                        {:else if attTone === "warn"}
+                          <ShieldAlert size={11} aria-hidden="true" />
+                        {:else}
+                          <CheckCircle2 size={11} aria-hidden="true" />
+                        {/if}
+                        <span>{maviRow.attention}</span>
+                      </span>
+                    {:else}
+                      <span class="text-textMuted">—</span>
+                    {/if}
+                  </td>
+                {/if}
+                {#if columnVisible("parallel")}
+                  <td class="px-3 py-2 align-top tabular-nums" title="Mavi runs one thread per worktree">1</td>
+                {/if}
+                {#if columnVisible("changes")}
+                  <td class="px-3 py-2 align-top tabular-nums {maviRow.edited === null ? 'text-textMuted' : 'text-textSecondary'}" title="Files the agent edited with its own tools">
+                    {maviRow.edited === null ? "Not read" : `${maviRow.edited} edited`}
+                  </td>
+                {/if}
+              </tr>
             {/if}
           {/each}
         </tbody>
       </table>
-    {/if}
-    {#if maviRows.length > 0}
-      <MaviAgentsTable rows={maviRows} {compact} {columnVisible} />
     {/if}
   </div>
   {/if}

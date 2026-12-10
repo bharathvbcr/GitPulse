@@ -12,7 +12,7 @@ Before opening your first repository:
    For ad-hoc beta builds you choose to trust, clear quarantine with
    `xattr -dr com.apple.quarantine /Applications/Waylode.app`.
 2. **Take the 9-step interactive walkthrough:** It opens automatically on first launch
-   and covers repository trust, all 5 views, **Fleet**, **Agents**, the **Terminal Dock**,
+   and covers repository trust, all 4 views, **Fleet**, **Agents**, the **Terminal Dock**,
    the shared task board, connecting agents, privacy & permissions, and `⌘K` power tips.
    Replay or jump to any chapter anytime via **Help → Guided Walkthrough…** or
    **Settings → Appearance → Guided walkthrough**.

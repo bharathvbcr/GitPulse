@@ -1798,8 +1798,8 @@
       {@render surfaceTab({
         id: "tasks",
         open: tasksOpen,
-        label: "Tasks",
-        title: "Tasks — global, workspace and repository Kanban boards",
+        label: "All Tasks",
+        title: "All Tasks — global, workspace and repository Kanban boards",
         icon: ListChecks,
         onselect: () => interfaceStore.setTasksOpen(true),
         onclose: () => interfaceStore.setTasksOpen(false),

@@ -169,6 +169,7 @@ export function featureReasonForItem(
   if (surface !== undefined) return surfaceDisabled(surface, disabled) ? DISABLED_REASON : undefined;
   if (itemId === "terminal-dock") return elementHidden("terminal", disabled) ? HIDDEN_REASON : undefined;
   const [head, next] = itemId.split(":");
+  if (head === "mavi") return surfaceDisabled("agents", disabled) ? DISABLED_REASON : undefined;
   const view = REGISTERED_VIEWS.find((entry) => entry.id === head);
   if (!view) return undefined;
   if (viewDisabled(view.id, disabled)) return DISABLED_REASON;

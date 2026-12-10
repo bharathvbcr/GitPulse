@@ -69,10 +69,14 @@ describe("viewRegistry", () => {
   it("keeps declaration order stable, because it is the header order", () => {
     expect(REGISTERED_VIEWS.map((view) => view.id)).toEqual([
       "work",
-      "mavi",
       "code",
       "history",
       "insights",
     ] satisfies ViewTab[]);
+  });
+
+  it("labels Work -> tasks as Repo Tasks to distinguish from global All Tasks", () => {
+    const tasksSection = VIEW_REGISTRY.work.sections?.find((s) => s.id === "tasks");
+    expect(tasksSection?.label).toBe("Repo Tasks");
   });
 });
