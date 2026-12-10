@@ -19,6 +19,7 @@
   import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
+  import { canDispatchGitUndo } from "./lib/ui/shortcutGuards";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
   import { preflightProblem } from "./lib/repos/gitPreflight";
   import { harnessStore } from "./lib/stores/harnessStore";
@@ -81,6 +82,8 @@
   // The action table imports the palette's stores and icons; loading it on first
   // use keeps it out of the entry chunk (lazyChunks.test.ts).
   const loadActionRegistry = () => import("./lib/palette/actionRegistry");
+  const loadOpUndoStore = () => import("./lib/ops/opUndoStore");
+  let loadedOpUndoStore: (typeof import("./lib/ops/opUndoStore"))["opUndoStore"] | null = null;
 
   /** Runs a registered action through its spec 005 gate, loading the action table on first use. */
   function runGatedAction(id: RegisteredActionId) {
@@ -425,13 +428,22 @@
   // looked away had nothing to report and nothing to copy. Diagnostics already
   // captures uncaught errors, rejections and console output; a store error is
   // the same class of event and belongs in the same log.
+  function repoErrorRecoveryAction() {
+    const repo = $repoStore.currentPath;
+    const store = repo ? loadedOpUndoStore : null;
+    if (repo && store?.latestRestorable(repo)) {
+      return { label: "Review undo", onClick: () => { interfaceStore.setGlobalSurface("repository"); store.openReview(repo); } };
+    }
+    return { label: "Diagnostics", onClick: () => { isDiagnosticsOpen = true; } };
+  }
+
   const repoError = $derived($repoStore.error);
   $effect(() => {
     const err = repoError;
     if (err) {
       untrack(() => {
         mirrorUserFacingError("repo:operation", err);
-        toastStore.error(err);
+        toastStore.error(err, repoErrorRecoveryAction(), 0);
         repoStore.setError(null);
       });
     }
@@ -795,6 +807,9 @@
     };
     window.addEventListener("gitpulse:diagnostics", openDiagnostics);
     track(() => window.removeEventListener("gitpulse:diagnostics", openDiagnostics));
+    void loadOpUndoStore().then(({ opUndoStore }) => {
+      loadedOpUndoStore = opUndoStore;
+    });
 
     // Every feature assumes a git it can drive. Say so once, plainly, rather
     // than letting the first command fail with "no such program" or an
@@ -905,11 +920,34 @@
       }
     };
 
-    const dispatchKeyAction = (action: string, fromLeader = false): boolean => {
+    const dispatchKeyAction = (action: string, fromLeader = false, event?: KeyboardEvent): boolean => {
       switch (action) {
         case "focus.toggle":
           focusModeStore.toggle();
           return true;
+        case "git.undo": {
+          const repo = $repoStore.currentPath;
+          if (!repo || !canDispatchGitUndo({
+            globalSurface: get(interfaceStore).globalSurface,
+            hasRepo: true,
+            defaultPrevented: !fromLeader && Boolean(event?.defaultPrevented),
+            target: fromLeader ? null : event?.target,
+          })) return false;
+          void loadOpUndoStore().then(({ opUndoStore }) => {
+            loadedOpUndoStore = opUndoStore;
+            opUndoStore.triggerUndoOrReflog(repo, () => {
+              toastStore.info("No restorable Git snapshots yet.", {
+                label: "Open Reflog",
+                onClick: () => {
+                  interfaceStore.setGlobalSurface("repository");
+                  repoStore.setActiveTab("history", "graph");
+                  repoStore.setHistoryList("moves");
+                },
+              });
+            });
+          });
+          return true;
+        }
         case "agent.next":
         case "agent.prev": {
           const nextKey = stepMaviThreadKey(
@@ -1156,7 +1194,7 @@
           // `resolveKeymap` above owns these chords (Settings overrides and
           // feature gates, palette toggle included); answering them here too
           // would bypass a hidden feature or a rebinding.
-        } else if (dispatchKeyAction(keymapHit.action)) {
+        } else if (dispatchKeyAction(keymapHit.action, false, e)) {
           e.preventDefault();
           return;
         }

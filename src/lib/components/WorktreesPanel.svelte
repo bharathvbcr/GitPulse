@@ -15,7 +15,8 @@
   import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import { worktreeSetupNotices, type WorktreeHooksPreview, type WorktreeInfo, type WorktreeRouteInfo } from "../branches/types";
-  import { toastStore } from "../stores/toastStore";
+  import { toastStore, type ToastAction } from "../stores/toastStore";
+  import { interfaceStore } from "../stores/interfaceStore";
   import type { TaskScope, TaskView } from "../tasks/types";
   import { loadWorktreeTasks } from "../tasks/bindings";
   import { loadTaskScopes } from "../tasks/scopes";
@@ -417,16 +418,62 @@
     }
   }
 
+  let loadedOpUndoStore: (typeof import("../ops/opUndoStore"))["opUndoStore"] | null = null;
+  $effect(() => {
+    if (loadedOpUndoStore) return;
+    void import("../ops/opUndoStore").then(({ opUndoStore }) => {
+      loadedOpUndoStore = opUndoStore;
+    });
+  });
+
+  const diagnosticsToastAction: ToastAction = {
+    label: "Diagnostics",
+    onClick: () => {
+      window.dispatchEvent(new CustomEvent("gitpulse:diagnostics"));
+    },
+  };
+
+  function retryRepoAction(repoPath: string): ToastAction {
+    return {
+      label: "Retry",
+      onClick: () => {
+        void repoStore.openRepo(repoPath);
+      },
+    };
+  }
+
+  function recoveryActionForRepo(repoPath: string | null | undefined, retry?: () => void): ToastAction {
+    const store = loadedOpUndoStore;
+    if (repoPath && store?.latestRestorable(repoPath)) {
+      return {
+        label: "Review undo",
+        onClick: () => {
+          interfaceStore.setGlobalSurface("repository");
+          store.openReview(repoPath);
+        },
+      };
+    }
+    if (retry) {
+      return {
+        label: "Retry",
+        onClick: () => {
+          retry();
+        },
+      };
+    }
+    return diagnosticsToastAction;
+  }
+
   /**
    * Says why a mutation did not run or did not finish. A refusal (the
    * repository changed) is a toast; any other failure is the panel's inline
    * error, once: the store was told the panel reports it (`handled`), so it is
    * not also an error banner.
    */
-  function showFailure(outcome: MutationOutcome, what: string, epoch: number) {
+  function showFailure(outcome: MutationOutcome, what: string, epoch: number, action?: ToastAction) {
     if (outcome.ok) return;
     if (outcome.refused) {
-      reportFailure(outcome, what);
+      reportFailure(outcome, what, action ?? diagnosticsToastAction);
       return;
     }
     const message = reportPanelError("worktrees", outcome.cause ?? outcome.error);
@@ -434,7 +481,7 @@
     // would be dropped with the old rows, and the store was told not to file a
     // banner, so a toast is the only place the failure can still be said.
     if (tabScope.isCurrent(epoch)) error = message;
-    else toastStore.error(`${what}: ${message}`);
+    else toastStore.error(`${what}: ${message}`, action ?? recoveryActionForRepo($currentRepoPath), 0);
   }
 
   async function toggleLock(wt: WorktreeInfo) {
@@ -564,8 +611,9 @@
     // The trust prompt can sit open while the reader goes elsewhere: the
     // removal runs only in the repository whose row was confirmed, and says so
     // when that is no longer in front.
+    const retryRepo = retryRepoAction(target.path);
     if (!repoStore.targetIsActive(target)) {
-      toastStore.error("Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.");
+      toastStore.error("Couldn't remove the worktree. The repository changed while it was waiting; nothing was run.", retryRepo, 0);
       return;
     }
     const outcome = await repoStore.removeWorktree(targetPath, force, target, true);
@@ -622,8 +670,9 @@
         return showFailure({ ok: false, cause, error: describeError(cause, "worktrees") }, "Couldn't fork the worktree", epoch);
       }
       if (!trusted) return;
+      const retryRepo = retryRepoAction(target.path);
       if (!repoStore.targetIsActive(target)) {
-        toastStore.error("Couldn't fork the worktree. The repository changed while it was waiting; nothing was run.");
+        toastStore.error("Couldn't fork the worktree. The repository changed while it was waiting; nothing was run.", retryRepo, 0);
         return;
       }
       const outcome = await repoStore.addWorktree(
@@ -758,8 +807,9 @@
       // The trust prompt can sit open while the reader goes elsewhere. The
       // merge is the destructive one: it runs only in the repository whose
       // row was confirmed, and says so when that is no longer in front.
+      const retryRepo = retryRepoAction(target.path);
       if (!repoStore.targetIsActive(target)) {
-        toastStore.error("Couldn't merge the worktree. The repository changed while it was waiting; nothing was run.");
+        toastStore.error("Couldn't merge the worktree. The repository changed while it was waiting; nothing was run.", retryRepo, 0);
         return;
       }
       const outcome = await repoStore.worktreeMergeTeardown(
@@ -889,8 +939,9 @@
         const trusted = await repoStore.trustRepo(lane.worktree_path);
         if (!trusted) return;
       }
+      const retryRepo = retryRepoAction(target.path);
       if (!repoStore.targetIsActive(target)) {
-        toastStore.error("Repository changed while confirming batch merge; nothing was run.");
+        toastStore.error("Repository changed while confirming batch merge; nothing was run.", retryRepo, 0);
         return;
       }
       const res = await invoke<WorktreeMergeBatchResult>("cmd_worktree_merge_batch", {
@@ -920,7 +971,7 @@
     } catch (err: unknown) {
       const msg = reportPanelError("worktrees", err);
       if (tabScope.isCurrent(epoch)) error = msg;
-      else toastStore.error(`Land Queue failed: ${msg}`);
+      else toastStore.error(`Land Queue failed: ${msg}`, recoveryActionForRepo(target.path), 0);
     } finally {
       if (tabScope.isCurrent(epoch)) batchBusy = false;
     }

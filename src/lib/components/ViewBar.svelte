@@ -128,10 +128,11 @@
     interfaceStore.setAgentsOpen(true);
   }
 
-  // The glance is its own chunk, loaded once the row is up: everything it
-  // shows arrives after the first paint anyway, and the entry chunk has no
-  // room for it (vite.config.ts MAX_PRODUCTION_CHUNK_BYTES).
+  // The glance and undo popover are their own chunks, loaded once the row is
+  // up: everything they show arrives after the first paint anyway, and the
+  // entry chunk has no room for them (vite.config.ts MAX_PRODUCTION_CHUNK_BYTES).
   let Glance = $state<(typeof import("./ViewBarGlance.svelte"))["default"] | null>(null);
+  let OpUndo = $state<(typeof import("./OpUndoPopover.svelte"))["default"] | null>(null);
   onMount(() => {
     import("./ViewBarGlance.svelte").then(
       (module) => {
@@ -140,6 +141,14 @@
       (error: unknown) => {
         // Only the glance is missing; every fact it shows has its own home.
         diagnostics.error("viewbar:glance", error);
+      },
+    );
+    import("./OpUndoPopover.svelte").then(
+      (module) => {
+        OpUndo = module.default;
+      },
+      (error: unknown) => {
+        diagnostics.error("viewbar:undo", error);
       },
     );
   });
@@ -293,13 +302,18 @@
       </button>
     {/if}
 
+    {#if OpUndo}<OpUndo />{/if}
+
     <button
       type="button"
       class="gp-icon-btn shrink-0"
       data-testid="viewbar-refresh"
       title="Refresh status"
       aria-label="Refresh status"
-      onclick={() => repoStore.refresh()}
+      onclick={() => {
+        void repoStore.refresh();
+        if (repoPath) void import("../ops/opUndoStore").then(({ opUndoStore }) => opUndoStore.load(repoPath));
+      }}
     >
       <RefreshCw size={14} class={$repoStore.isLoading ? "animate-spin motion-reduce:animate-none" : ""} aria-hidden="true" />
     </button>

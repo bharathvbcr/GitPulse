@@ -5,19 +5,17 @@
   // Survives the per-tab remount so revisiting the reflog view renders the
   // last-known table instantly; the fetch then refreshes it in place.
   const reflogCache = createRepoPanelCache<ReflogEntry[]>();
-  const opCache = createRepoPanelCache<OpSnapshotSummary[]>();
 </script>
 
 <script lang="ts">
   import type { ReflogEntry } from "../branches/types";
-  import type {
-    OpRefEntry,
-    OpSnapshotList,
-    OpSnapshotSummary,
-    OpUndoOutcome,
-    OpUndoPlan,
-  } from "../ops/model";
-  import type { Guarded } from "../stores/harnessStore";
+  import type { OpSnapshotSummary } from "../ops/model";
+  import {
+    EMPTY_REPO_OP_UNDO_STATE,
+    changedRefCount,
+    diffRefStatus,
+    opUndoStore,
+  } from "../ops/opUndoStore";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
@@ -43,7 +41,6 @@
   ];
 
   const REFLOG_ENTRY_LIMIT = 200;
-  const OP_LIST_LIMIT = 50;
 
   let mode: ReflogMode = $state("reflog");
   let entries: ReflogEntry[] = $state([]);
@@ -53,16 +50,23 @@
   /** The entry last selected here; several entries can name one commit. */
   let selectedSelector = $state<string | null>(null);
 
-  let opEntries: OpSnapshotSummary[] = $state([]);
-  let opTotal = $state(0);
-  let opLoading = $state(false);
-  let opErrorMsg = $state<string | null>(null);
-  let opInflight: AsyncGuard | null = null;
-  let reviewingOp: OpSnapshotSummary | null = $state(null);
+  let repoOpState = $derived(
+    $currentRepoPath
+      ? ($opUndoStore.byRepo[$currentRepoPath] ?? EMPTY_REPO_OP_UNDO_STATE)
+      : EMPTY_REPO_OP_UNDO_STATE,
+  );
+  let opEntries = $derived(repoOpState.entries);
+  let opTotal = $derived(repoOpState.total);
+  let opLoading = $derived(repoOpState.loading);
+  let opErrorMsg = $derived(repoOpState.error);
+  let undoing = $derived(repoOpState.undoing);
+  let undoError = $derived(repoOpState.undoError);
+  let undoSuccess = $derived(repoOpState.undoSuccess);
+  let reviewingSeq = $state<number | null>(null);
+  let reviewingOp = $derived(
+    reviewingSeq === null ? null : (opEntries.find((item) => item.seq === reviewingSeq) ?? null),
+  );
   let confirmDirty = $state(false);
-  let undoing = $state(false);
-  let undoError = $state<string | null>(null);
-  let undoSuccess = $state<string | null>(null);
 
   // History's commit filter sits above this list, as it does above the graph.
   // It narrows the entries already loaded (up to REFLOG_ENTRY_LIMIT); the
@@ -85,112 +89,50 @@
   // also a suspect is the recovery point worth reading first.
   let marks = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
 
-  function diffRefStatus(entry: OpRefEntry): "unchanged" | "deleted" | "moved" {
-    if (entry.current_oid === entry.oid) return "unchanged";
-    if (entry.current_oid === null) return "deleted";
-    return "moved";
-  }
-
-  function changedRefCount(snap: OpSnapshotSummary): number {
-    return snap.refs.filter((r) => r.current_oid !== r.oid).length;
-  }
-
   async function loadOps() {
     const repo = $repoStore.currentPath;
     if (!repo) return;
-    opInflight?.cancel();
-    const guard = createAsyncGuard();
-    opInflight = guard;
-    opLoading = true;
-    opErrorMsg = null;
-    try {
-      const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", {
-        repoPath: repo,
-        limit: OP_LIST_LIMIT,
-      });
-      if (!guard.isLive()) return;
-      opEntries = list.entries;
-      opTotal = list.total;
-      opCache.set(repo, list.entries);
-      if (reviewingOp) {
-        const refreshed = list.entries.find((item) => item.seq === reviewingOp?.seq) ?? null;
-        reviewingOp = refreshed;
-      }
-    } catch (err) {
-      if (!guard.isLive()) return;
-      const reported = reportPanelError("reflog", err);
-      opErrorMsg = `${describeFailure({ verb: "load", object: "agent operations" }, err).headline} ${reported}`;
-      opEntries = [];
-      opTotal = 0;
-    } finally {
-      if (guard.isLive()) opLoading = false;
-    }
+    await opUndoStore.load(repo);
   }
 
   function selectMode(next: ReflogMode) {
     if (mode === next) return;
     mode = next;
     if (next === "ops") {
-      const repo = $repoStore.currentPath;
-      if (repo) {
-        const cached = opCache.get(repo);
-        if (cached) opEntries = cached;
-        void loadOps();
-      }
+      void loadOps();
     }
   }
 
   function beginReviewUndo(snap: OpSnapshotSummary) {
-    if (reviewingOp?.seq === snap.seq) {
-      reviewingOp = null;
+    const repo = $repoStore.currentPath;
+    if (reviewingSeq === snap.seq) {
+      reviewingSeq = null;
       confirmDirty = false;
-      undoError = null;
+      if (repo) opUndoStore.clearUndoFeedback(repo);
       return;
     }
-    reviewingOp = snap;
+    reviewingSeq = snap.seq;
     confirmDirty = false;
-    undoError = null;
-    undoSuccess = null;
+    if (repo) opUndoStore.clearUndoFeedback(repo);
   }
 
   function cancelReviewUndo() {
-    reviewingOp = null;
+    const repo = $repoStore.currentPath;
+    reviewingSeq = null;
     confirmDirty = false;
-    undoError = null;
+    if (repo) opUndoStore.clearUndoFeedback(repo);
   }
 
   async function confirmUndo() {
     const repo = $repoStore.currentPath;
     const snap = reviewingOp;
     if (!repo || !snap || undoing) return;
-    undoing = true;
-    undoError = null;
-    undoSuccess = null;
-    const plan: OpUndoPlan = {
-      seq: snap.seq,
-      expected_refs: snap.refs.map((r) => ({
-        refname: r.refname,
-        expected_oid: r.current_oid,
-      })),
-      confirm_dirty: confirmDirty,
-    };
-    try {
-      const result = await invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot", {
-        repoPath: repo,
-        plan,
-      });
-      if ($repoStore.currentPath !== repo) return;
-      const outcome = result.output;
-      undoSuccess = `Restored ${plural(outcome.restored_refs, "reference", "references")} from snapshot #${outcome.seq}.`;
-      reviewingOp = null;
+    const res = await opUndoStore.undo(repo, snap, confirmDirty);
+    if ($repoStore.currentPath !== repo) return;
+    if (res.ok) {
+      reviewingSeq = null;
       confirmDirty = false;
-      await Promise.all([loadOps(), load(), repoStore.refresh(repo)]);
-    } catch (err) {
-      if ($repoStore.currentPath !== repo) return;
-      const reported = reportPanelError("reflog", err);
-      undoError = `${describeFailure({ verb: "restore", object: "this snapshot" }, err).headline} ${reported}`;
-    } finally {
-      undoing = false;
+      await Promise.all([load(), repoStore.refresh(repo)]);
     }
   }
 
@@ -263,7 +205,6 @@
   $effect(() => {
     return () => {
       inflight?.cancel();
-      opInflight?.cancel();
     };
   });
 
@@ -275,18 +216,11 @@
     return untrack(() => {
       if (!repo) {
         inflight?.cancel();
-        opInflight?.cancel();
         entries = [];
         errorMsg = null;
         loading = false;
-        opEntries = [];
-        opTotal = 0;
-        opErrorMsg = null;
-        opLoading = false;
-        reviewingOp = null;
+        reviewingSeq = null;
         confirmDirty = false;
-        undoError = null;
-        undoSuccess = null;
         return undefined;
       }
       // Hydrate last-known entries synchronously so a revisit renders
@@ -295,16 +229,15 @@
       if (cached) entries = cached;
       void load();
       const started = inflight;
+      reviewingSeq = null;
+      confirmDirty = false;
       if (mode === "ops") {
-        const cachedOps = opCache.get(repo);
-        if (cachedOps) opEntries = cachedOps;
         void loadOps();
       }
       return () => {
         if (inflight === started) {
           started?.cancel();
         }
-        opInflight?.cancel();
       };
     });
   });

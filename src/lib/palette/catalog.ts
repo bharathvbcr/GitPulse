@@ -1,5 +1,5 @@
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, RotateCcw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -31,6 +31,7 @@ import { sendToAgentFromPage } from "../terminal/sendFromPage";
 import { openInPreferredEditor } from "../desktop/openInEditor";
 import { checkUpdatesFromMenu } from "../desktop/menuCommands";
 import { toastStore } from "../stores/toastStore";
+import { opUndoStore } from "../ops/opUndoStore";
 
 /** The most Mavi threads the palette lists by name. */
 const MAX_PALETTE_THREADS = 12;
@@ -358,6 +359,33 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     // now (no line selected, nothing in the tray, no open file) rather than hidden.
     ...agentSendCommands(state, unavailable, checkOrigin),
     { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: "⌘R", disabledReason: unavailable, action: () => repoStore.refresh() },
+    {
+      id: "git:undo-last",
+      label: "Undo last Git operation",
+      description: (() => {
+        const snap = opUndoStore.latestRestorable(state.currentPath);
+        return snap
+          ? `Review and restore pre-op snapshot #${snap.seq} (${snap.command})`
+          : "Review the latest restorable Git snapshot, or open Reflog when none exist.";
+      })(),
+      keywords: "undo revert restore snapshot reflog rollback git",
+      category: "Git actions",
+      icon: RotateCcw,
+      shortcut: "⌘Z",
+      closeBefore: true,
+      disabledReason: unavailable,
+      action: () => {
+        const repo = state.currentPath;
+        if (!repo) return;
+        interfaceStore.setGlobalSurface("repository");
+        if (opUndoStore.latestRestorable(repo)) {
+          opUndoStore.openReview(repo);
+        } else {
+          repoStore.setActiveTab("history", "graph");
+          repoStore.setHistoryList("moves");
+        }
+      },
+    },
     { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: "⌘Enter", closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
     { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, closeBefore: true, disabledReason: worktree, action: async () => {
       const name = await askText({ title: "Create branch", message: "New branch name", placeholder: "feat/name", confirmLabel: "Create" });
