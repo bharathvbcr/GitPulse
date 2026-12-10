@@ -30,6 +30,7 @@
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
+  import { viewedFilesStore } from "../../diff/viewedFiles";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
@@ -178,9 +179,15 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let selectedCommitSha = $state("");
+  let diffLayoutMode = $state<"unified" | "split">("unified");
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const viewedScopeKey = $derived(
+    `pr:${repoPath}:${number}:${detail?.head_oid ?? ""}:${selectedCommitSha || "all"}`,
+  );
+  const viewedPaths = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -188,6 +195,10 @@
 
   function removePrComment(id: string) {
     reviewCommentsStore.remove(reviewScopeKey, id);
+  }
+
+  function togglePrFileViewed(filePath: string, viewed: boolean) {
+    viewedFilesStore.setViewed(viewedScopeKey, filePath, viewed);
   }
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
@@ -215,7 +226,8 @@
   }
 
   async function loadDiff(force = false) {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    const commitSha = selectedCommitSha;
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}:${commitSha}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
@@ -223,16 +235,35 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const next = commitSha
+        ? await invoke<PullRequestDiff>("cmd_github_pr_commit_diff", {
+            repoPath,
+            number,
+            commitSha,
+          })
+        : await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
       if (guard.isLive()) {
         diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}:${commitSha}`;
       }
     } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+      if (guard.isLive()) {
+        diffError = commitSha
+          ? failure("load", `commit ${shortHash(commitSha)}`, error)
+          : failure("load", `#${number} files`, error);
+      }
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
+  }
+
+  function selectCommit(nextSha: string) {
+    if (nextSha === selectedCommitSha) return;
+    selectedCommitSha = nextSha;
+    diff = null;
+    diffError = null;
+    loadedDiffKey = "";
+    if (activeTab === "files") void loadDiff(true);
   }
 
   function selectTab(tab: "overview" | "files") {
@@ -244,6 +275,7 @@
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
     activeTab = "overview";
+    selectedCommitSha = "";
     diff = null;
     diffLoading = false;
     diffError = null;
@@ -254,7 +286,16 @@
   });
 
   $effect(() => {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (
+      selectedCommitSha &&
+      detail &&
+      !detail.commits.some((commit) => commit.oid === selectedCommitSha)
+    ) {
+      selectedCommitSha = "";
+      diff = null;
+      loadedDiffKey = "";
+    }
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}:${selectedCommitSha}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
     }
@@ -318,6 +359,28 @@
       </button>
     </div>
     {#if activeTab === "files"}
+      {#if detail.commits.length > 0}
+        <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted">
+          <label class="flex items-center gap-1.5 min-w-0 flex-1">
+            <span class="shrink-0">Commit</span>
+            <select
+              class="gp-select min-w-0 max-w-full flex-1 font-mono text-micro"
+              aria-label="Filter pull request diff by commit"
+              data-testid="pr-commit-selector"
+              value={selectedCommitSha}
+              disabled={diffLoading}
+              onchange={(e) => selectCommit((e.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="">All changes ({detail.commits.length} commit{detail.commits.length === 1 ? "" : "s"})</option>
+              {#each detail.commits as commit (commit.oid)}
+                <option value={commit.oid}>
+                  {shortHash(commit.oid)} · {commit.message_headline || "(no commit message)"}{commit.author ? ` (${commit.author})` : ""}
+                </option>
+              {/each}
+            </select>
+          </label>
+        </div>
+      {/if}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -367,10 +430,16 @@
           patch={diff.patch}
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
+          emptyMessage={selectedCommitSha
+            ? "No textual file changes in this commit."
+            : "No textual file changes in this pull request."}
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          viewedPaths={viewedPaths}
+          onToggleViewed={togglePrFileViewed}
+          layoutMode={diffLayoutMode}
+          onLayoutModeChange={(next) => (diffLayoutMode = next)}
         />
       {/if}
     {:else}

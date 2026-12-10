@@ -84,4 +84,36 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("renders anchored comments in split mode and wires viewedFilesStore + commit selector in PullRequestDetail", () => {
+    reviewCommentsStore.add({
+      scopeKey: "pr:/repo#42",
+      filePath: "src/auth.ts",
+      startLine: 11,
+      endLine: 11,
+      side: "new",
+      snippet: "if (!ok) throw new Error('bad');",
+      note: "Keep inline comment visible in split mode",
+    });
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        layoutMode: "split",
+        comments: reviewCommentsStore.forScope("pr:/repo#42"),
+        onAddComment: () => {},
+        onRemoveComment: () => {},
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-split-view"');
+    expect(body).toContain('data-testid="unified-line-comment-btn"');
+    expect(body).toContain("Keep inline comment visible in split mode");
+
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain("viewedFilesStore");
+    expect(prSource).toContain('data-testid="pr-commit-selector"');
+    expect(prSource).toContain('"cmd_github_pr_commit_diff"');
+    expect(prSource).toContain("viewedScopeKey");
+  });
 });

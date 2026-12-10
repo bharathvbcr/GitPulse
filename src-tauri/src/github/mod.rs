@@ -1718,7 +1718,21 @@ fn capture_gh_api(
     endpoint: &str,
     timeout: Duration,
 ) -> Result<CapturedOutput, CommandError> {
+    capture_gh_api_with_headers(remote, endpoint, &[], timeout)
+}
+
+/// Runs one read-only `gh api` call with optional `-H` headers, pinned to this remote's host.
+fn capture_gh_api_with_headers(
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    headers: &[&str],
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
     let mut args: Vec<String> = vec!["api".to_string(), endpoint.to_string()];
+    for header in headers {
+        args.push("-H".to_string());
+        args.push((*header).to_string());
+    }
     args.extend(api_host_flags(remote));
     capture_gh_args(&args, timeout)
 }
@@ -2795,6 +2809,15 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One commit on a pull request, from `gh pr view --json commits`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCommit {
+    pub oid: String,
+    pub message_headline: String,
+    pub author: String,
+    pub committed_at: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,10 +2846,32 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    #[serde(default)]
+    pub commits: Vec<PullRequestCommit>,
 }
 
 /// How much of a pull request's description the detail view carries.
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Default, Deserialize)]
+struct GhCommitAuthor {
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GhPullRequestCommit {
+    #[serde(default)]
+    oid: String,
+    #[serde(rename = "messageHeadline", default)]
+    message_headline: String,
+    #[serde(rename = "committedDate", default)]
+    committed_date: String,
+    #[serde(default)]
+    authors: Vec<GhCommitAuthor>,
+}
 
 #[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
@@ -2859,6 +2904,8 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(default)]
+    commits: Vec<GhPullRequestCommit>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,7 +2917,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,commits",
     ]
 }
 
@@ -2888,6 +2935,34 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let commits = pr
+        .commits
+        .into_iter()
+        .filter(|c| !c.oid.trim().is_empty())
+        .map(|c| {
+            let author = c
+                .authors
+                .into_iter()
+                .find_map(|a| {
+                    let login = a.login.trim();
+                    if !login.is_empty() {
+                        return Some(login.to_string());
+                    }
+                    let name = a.name.trim();
+                    if !name.is_empty() {
+                        return Some(name.to_string());
+                    }
+                    None
+                })
+                .unwrap_or_default();
+            PullRequestCommit {
+                oid: c.oid.trim().to_string(),
+                message_headline: sanitize_gh_title(&c.message_headline),
+                author,
+                committed_at: c.committed_date,
+            }
+        })
+        .collect();
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2907,6 +2982,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        commits,
     })
 }
 
@@ -2995,6 +3071,51 @@ pub fn fetch_pull_request_diff(
     )?;
     let patch = String::from_utf8_lossy(&stdout);
     Ok(parse_pr_diff(number, &patch))
+}
+
+/// Validates a Git commit SHA (7..=40 ASCII hex characters) and builds the
+/// REST API endpoint path for fetching its unified diff.
+pub fn pr_commit_diff_endpoint(
+    remote: &GitHubRepoRef,
+    commit_sha: &str,
+) -> Result<String, CommandError> {
+    let sha = commit_sha.trim();
+    if !(7..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid commit SHA".into());
+    }
+    Ok(format!(
+        "repos/{}/{}/commits/{sha}",
+        remote.owner, remote.name
+    ))
+}
+
+/// Fetches the unified diff for one commit on a pull request via `gh api`
+/// using the GitHub REST commit diff media type. Read-only.
+pub fn fetch_pull_request_commit_diff(
+    repo_path: &str,
+    number: u64,
+    commit_sha: &str,
+) -> Result<PullRequestDiff, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let endpoint = pr_commit_diff_endpoint(&remote, commit_sha)?;
+    let out = capture_gh_api_with_headers(
+        &remote,
+        &endpoint,
+        &["Accept: application/vnd.github.v3.diff"],
+        Duration::from_secs(45),
+    )?;
+    if !out.success {
+        return Err(gh_api_error_message(&out).into());
+    }
+    Ok(parse_pr_diff(number, &out.stdout_text()))
 }
 
 /// What a review says.
@@ -6430,5 +6551,64 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_pr_view_extracts_commits_and_commit_diff_endpoint_validates_sha() {
+        let json = serde_json::json!({
+            "number": 12,
+            "title": "Split review",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/12",
+            "isDraft": false,
+            "author": {"login": "ada"},
+            "headRefName": "feat/split",
+            "baseRefName": "main",
+            "headRefOid": "a".repeat(40),
+            "body": "",
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 2,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": null,
+            "statusCheckRollup": [],
+            "commits": [
+                {
+                    "oid": "1234567890abcdef1234567890abcdef12345678",
+                    "messageHeadline": "Add split view",
+                    "committedDate": "2026-12-01T10:00:00Z",
+                    "authors": [{"login": "ada", "name": "Ada Lovelace"}]
+                },
+                {
+                    "oid": "abcdef1234567",
+                    "messageHeadline": "Add tests",
+                    "committedDate": "2026-12-01T11:00:00Z",
+                    "authors": [{"login": "", "name": "Grace Hopper"}]
+                }
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.commits.len(), 2);
+        assert_eq!(
+            detail.commits[0].oid,
+            "1234567890abcdef1234567890abcdef12345678"
+        );
+        assert_eq!(detail.commits[0].message_headline, "Add split view");
+        assert_eq!(detail.commits[0].author, "ada");
+        assert_eq!(detail.commits[1].author, "Grace Hopper");
+
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "gitpulse".into(),
+        };
+        assert_eq!(
+            pr_commit_diff_endpoint(&remote, "1234567890abcdef").unwrap(),
+            "repos/acme/gitpulse/commits/1234567890abcdef"
+        );
+        assert!(pr_commit_diff_endpoint(&remote, "short").is_err());
+        assert!(pr_commit_diff_endpoint(&remote, "../etc/passwd").is_err());
+        assert!(pr_commit_diff_endpoint(&remote, "zzzzzzzz").is_err());
     }
 }
