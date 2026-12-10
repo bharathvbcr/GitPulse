@@ -2605,6 +2605,14 @@ pub fn run_command_gate(input: &HookInput) -> HookOutput {
     command_gate_call(input, |job| within_budget(BUDGET, job))
 }
 
+/// Refusal returned by [`gate_child_command`] when policy denies or asks on
+/// an orchestrated child command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ChildCommandRefusal {
+    pub decision: &'static str,
+    pub reason: String,
+}
+
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
 /// initial `command`, or `send` input line) using the exact same [`signal_guard`]
 /// and [`command_gate_with`] path as interactive `PreToolUse` hooks, with bypass
@@ -2612,7 +2620,10 @@ pub fn run_command_gate(input: &HookInput) -> HookOutput {
 /// has no interactive approval prompt; any `system_message` notice (such as an
 /// absent harness or warning rung) is returned so callers surface non-checks
 /// honestly rather than reporting them as clean passes.
-pub(crate) fn gate_child_command(cwd: &str, command: &str) -> Result<Option<String>, String> {
+pub(crate) fn gate_child_command(
+    cwd: &str,
+    command: &str,
+) -> Result<Option<String>, ChildCommandRefusal> {
     let input = HookInput {
         hook_event_name: PRE_TOOL_USE.to_string(),
         cwd: cwd.to_string(),
@@ -2622,10 +2633,12 @@ pub(crate) fn gate_child_command(cwd: &str, command: &str) -> Result<Option<Stri
     };
     let output = run_command_gate(&input);
     if let Some(specific) = &output.hook_specific_output {
-        if matches!(
-            specific.permission_decision,
-            Some(PermissionDecision::Deny | PermissionDecision::Ask)
-        ) {
+        let decision = match specific.permission_decision {
+            Some(PermissionDecision::Deny) => Some("deny"),
+            Some(PermissionDecision::Ask) => Some("ask"),
+            _ => None,
+        };
+        if let Some(decision) = decision {
             let base = specific
                 .permission_decision_reason
                 .as_deref()
@@ -2642,7 +2655,7 @@ pub(crate) fn gate_child_command(cwd: &str, command: &str) -> Result<Option<Stri
                 None if !base.is_empty() => base.to_string(),
                 None => "command refused by GitPulse policy".to_string(),
             };
-            return Err(reason);
+            return Err(ChildCommandRefusal { decision, reason });
         }
     }
     Ok(output
