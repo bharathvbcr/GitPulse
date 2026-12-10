@@ -30,9 +30,10 @@
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
-  import { toRows } from "../../mavi/rows";
+  import { toRows, type Row } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
+  import { buildVariableOffsets, clampVariableScrollTop, computeVariableWindow } from "../../dom/virtualWindow";
   import {
     JUMP_TIMEOUT_MS,
     createScrollPinState,
@@ -71,6 +72,7 @@
     onOpenAttachment,
     onRegenerateSummary,
     onDismissSummary,
+    onMountedApprovalsChange,
   }: {
     thread: ThreadState;
     root: string | null;
@@ -90,7 +92,11 @@
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
+    onMountedApprovalsChange?: (requestIds: string) => void;
   } = $props();
+
+  const DEFAULT_VIEWPORT_HEIGHT = 800;
+  const OVERSCAN = 8;
 
   let scroller: HTMLDivElement | undefined = $state();
   let lane: HTMLDivElement | undefined = $state();
@@ -102,6 +108,72 @@
   let totals = $derived(allTurnTotals(thread, root));
   let showLatestPill = $derived(shouldShowLatestPill(pin));
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
+
+  /** Measured outer height (including row margin) per `row.key`. */
+  const measuredHeights = new Map<string, number>();
+  let heightsVersion = $state(0);
+  let viewportHeight = $state(0);
+  let virtualScrollTop = $state(0);
+  let hasMeasuredScroll = false;
+
+  function estimateRowHeight(row: Row): number {
+    if (row.kind === "tools") return 48;
+    if (row.kind === "approval" || row.kind === "question") return 140;
+    switch (row.item.kind) {
+      case "user":
+        return 56;
+      case "assistant":
+        return 72;
+      case "thinking":
+        return 28;
+      case "notice":
+        return 40;
+      case "turn_end":
+        return 36;
+    }
+  }
+
+  let offsets = $derived.by(() => {
+    void heightsVersion;
+    return buildVariableOffsets(
+      rows.length,
+      (i) => {
+        const row = rows[i]!;
+        return measuredHeights.get(row.key) ?? estimateRowHeight(row);
+      },
+      56,
+    );
+  });
+
+  let totalRowHeight = $derived(offsets[rows.length] ?? 0);
+  let effectiveViewport = $derived(viewportHeight > 0 ? viewportHeight : DEFAULT_VIEWPORT_HEIGHT);
+  let effectiveScrollTop = $derived.by(() => {
+    const raw = !hasMeasuredScroll && pin.pinned ? Math.max(0, totalRowHeight - effectiveViewport) : virtualScrollTop;
+    return clampVariableScrollTop(raw, totalRowHeight, effectiveViewport);
+  });
+  let win = $derived(computeVariableWindow(offsets, effectiveScrollTop, effectiveViewport, OVERSCAN));
+  let visibleRows = $derived(rows.slice(win.start, win.end));
+
+  let mountedApprovalIds = $derived(
+    visibleRows
+      .filter((r): r is Extract<Row, { kind: "approval" }> => r.kind === "approval")
+      .map((r) => r.tool.approval?.requestId ?? "")
+      .join(","),
+  );
+
+  $effect(() => {
+    onMountedApprovalsChange?.(mountedApprovalIds);
+  });
+
+  // Prune stale height measurements after `TRIM_CHUNK` eviction drops old rows.
+  $effect(() => {
+    const count = rows.length;
+    if (measuredHeights.size <= count + 500) return;
+    const liveKeys = new Set(rows.map((r) => r.key));
+    for (const key of measuredHeights.keys()) {
+      if (!liveKeys.has(key)) measuredHeights.delete(key);
+    }
+  });
 
   /** Changes whenever the visible tail grows: a new row, more streamed text, or session summary state. */
   let tailKey = $derived.by(() => {
@@ -115,6 +187,152 @@
   let initialSettlingUntil = untrack(() => autoScroll) ? performance.now() + 1200 : 0;
   let prevAutoScroll = untrack(() => autoScroll);
   let jumpTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Single-frame coalescing for layout reads (`readMetrics`) and auto-scroll snaps.
+  let frameHandle: { kind: "raf"; id: number } | { kind: "timeout"; id: ReturnType<typeof setTimeout> } | null = null;
+  let pendingScroll = false;
+  let pendingScrollNow = 0;
+  let pendingFollow = false;
+  let pendingSync = false;
+  let pendingHeightBump = false;
+  let pendingAnchorDelta = 0;
+
+  function cancelFrame() {
+    if (!frameHandle) return;
+    if (frameHandle.kind === "raf") {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(frameHandle.id);
+    } else {
+      clearTimeout(frameHandle.id);
+    }
+    frameHandle = null;
+  }
+
+  function scheduleFrame() {
+    if (frameHandle !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      const id = requestAnimationFrame(() => {
+        frameHandle = null;
+        flushFrame();
+      });
+      frameHandle = { kind: "raf", id };
+    } else {
+      const id = setTimeout(() => {
+        frameHandle = null;
+        flushFrame();
+      }, 16);
+      frameHandle = { kind: "timeout", id };
+    }
+  }
+
+  function flushFrame() {
+    const doScroll = pendingScroll;
+    const scrollNow = pendingScrollNow;
+    const doFollow = pendingFollow;
+    const doSync = pendingSync;
+    const doHeightBump = pendingHeightBump;
+    const anchorDelta = pendingAnchorDelta;
+
+    pendingScroll = false;
+    pendingScrollNow = 0;
+    pendingFollow = false;
+    pendingSync = false;
+    pendingHeightBump = false;
+    pendingAnchorDelta = 0;
+
+    if (doHeightBump) heightsVersion += 1;
+    if (!scroller) return;
+
+    if (anchorDelta !== 0 && !pin.pinned && !pin.jumping && !pin.pointerActive) {
+      scroller.scrollTop = Math.max(0, scroller.scrollTop + anchorDelta);
+    }
+
+    // One layout read per animation frame per pane.
+    const metrics = readMetrics(scroller);
+    hasMeasuredScroll = true;
+    if (metrics.clientHeight > 0 && metrics.clientHeight !== viewportHeight) {
+      viewportHeight = metrics.clientHeight;
+    }
+    virtualScrollTop = metrics.scrollTop;
+
+    if (doScroll) {
+      const now = scrollNow || performance.now();
+      pin = reduceScroll(pin, metrics, now, autoScroll);
+      if (!pin.pinned) initialSettlingUntil = 0;
+      if (pin.jumping) {
+        scheduleJumpTimer(pin.jumpExpiresAt - now);
+      } else {
+        clearJumpTimer();
+      }
+    }
+
+    if (doFollow) {
+      if (!pin.pinned || !autoScroll || pin.pointerActive || pin.jumping) {
+        pin = syncMetrics(pin, metrics, autoScroll);
+        return;
+      }
+      const targetTop = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
+      if (Math.abs(metrics.scrollTop - targetTop) <= 1) {
+        pin = syncMetrics(pin, metrics, autoScroll);
+        return;
+      }
+      pin = markProgrammaticScroll(pin, targetTop, performance.now(), metrics);
+      scroller.scrollTop = targetTop;
+      virtualScrollTop = targetTop;
+      return;
+    }
+
+    if (doSync || anchorDelta !== 0) {
+      pin = syncMetrics(pin, metrics, autoScroll);
+    }
+  }
+
+  const rowObserver =
+    typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver((entries) => {
+          let dirty = false;
+          let anchorDelta = 0;
+          const rowIndexByKey = new Map<string, number>();
+          for (let i = win.start; i < win.end; i++) {
+            const row = rows[i];
+            if (row) rowIndexByKey.set(row.key, i);
+          }
+          for (const entry of entries) {
+            const el = entry.target as HTMLElement;
+            const key = el.dataset.rowKey;
+            if (!key) continue;
+            const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+            if (!Number.isFinite(height) || height <= 0) continue;
+            const prev = measuredHeights.get(key);
+            if (prev !== undefined && Math.abs(prev - height) <= 0.5) continue;
+            const idx = rowIndexByKey.get(key);
+            const baseline = prev ?? (idx !== undefined && rows[idx] ? estimateRowHeight(rows[idx]!) : 56);
+            measuredHeights.set(key, height);
+            dirty = true;
+            if (!pin.pinned && !pin.jumping && !pin.pointerActive && idx !== undefined) {
+              const rowTop = offsets[idx] ?? 0;
+              if (rowTop < virtualScrollTop) anchorDelta += height - baseline;
+            }
+          }
+          if (dirty) {
+            pendingHeightBump = true;
+            if (anchorDelta !== 0) pendingAnchorDelta += anchorDelta;
+            scheduleFrame();
+          }
+        });
+
+  function measureRow(node: HTMLElement, key: string) {
+    node.dataset.rowKey = key;
+    rowObserver?.observe(node);
+    return {
+      update(nextKey: string) {
+        node.dataset.rowKey = nextKey;
+      },
+      destroy() {
+        rowObserver?.unobserve(node);
+      },
+    };
+  }
 
   function clearJumpTimer() {
     if (jumpTimer !== undefined) {
@@ -131,7 +349,11 @@
     }, Math.max(16, delayMs));
   }
 
-  onDestroy(clearJumpTimer);
+  onDestroy(() => {
+    clearJumpTimer();
+    cancelFrame();
+    rowObserver?.disconnect();
+  });
 
   function readMetrics(el: HTMLElement): ScrollMetrics {
     return {
@@ -143,19 +365,17 @@
 
   function onScroll() {
     if (!scroller) return;
-    const now = performance.now();
-    pin = reduceScroll(pin, readMetrics(scroller), now, autoScroll);
-    if (!pin.pinned) initialSettlingUntil = 0;
-    if (pin.jumping) {
-      scheduleJumpTimer(pin.jumpExpiresAt - now);
-    } else {
-      clearJumpTimer();
-    }
+    pendingScroll = true;
+    pendingScrollNow = performance.now();
+    scheduleFrame();
   }
 
   function onScrollEnd() {
     if (!scroller) return;
-    pin = reduceScrollEnd(pin, readMetrics(scroller), autoScroll);
+    const metrics = readMetrics(scroller);
+    hasMeasuredScroll = true;
+    virtualScrollTop = metrics.scrollTop;
+    pin = reduceScrollEnd(pin, metrics, autoScroll);
     if (!pin.pinned) initialSettlingUntil = 0;
     clearJumpTimer();
   }
@@ -180,22 +400,35 @@
     pin = reducePointerEnd(pin, scroller ? readMetrics(scroller) : null, performance.now(), autoScroll);
   }
 
-  async function toBottom() {
+  function requestToBottom() {
+    pendingFollow = true;
+    scheduleFrame();
+  }
+
+  function requestSyncMetrics() {
+    pendingSync = true;
+    scheduleFrame();
+  }
+
+  /** Scrolls a virtualized approval card into view and focuses it. */
+  export async function scrollToApproval(requestId: string): Promise<void> {
+    if (!scroller) return;
+    const idx = rows.findIndex((r) => r.kind === "approval" && r.tool.approval?.requestId === requestId);
+    if (idx < 0) return;
+    const rowTop = offsets[idx] ?? 0;
+    const rowHeight = (offsets[idx + 1] ?? rowTop + 140) - rowTop;
+    const targetTop = Math.max(0, rowTop - Math.max(0, (effectiveViewport - rowHeight) / 2));
+    pin = reduceUserIntent(pin, { kind: "key", key: "PageUp" }, performance.now());
+    scroller.scrollTop = targetTop;
+    hasMeasuredScroll = true;
+    virtualScrollTop = targetTop;
     await tick();
     if (!scroller) return;
-    // Re-check after tick: user may have scrolled up, grabbed the scrollbar, or disabled autoScroll.
-    if (!pin.pinned || !autoScroll || pin.pointerActive || pin.jumping) {
-      pin = syncMetrics(pin, readMetrics(scroller), autoScroll);
-      return;
-    }
-    const metrics = readMetrics(scroller);
-    const targetTop = Math.max(0, metrics.scrollHeight - metrics.clientHeight);
-    if (Math.abs(scroller.scrollTop - targetTop) <= 1) {
-      pin = syncMetrics(pin, metrics, autoScroll);
-      return;
-    }
-    pin = markProgrammaticScroll(pin, targetTop, performance.now(), metrics);
-    scroller.scrollTop = targetTop;
+    const selector = `.mavi-approval[data-request="${typeof CSS !== "undefined" && CSS.escape ? CSS.escape(requestId) : requestId}"]`;
+    const el = scroller.querySelector<HTMLElement>(selector);
+    el?.scrollIntoView({ block: "center", behavior: "smooth" });
+    el?.focus({ preventScroll: true });
+    requestSyncMetrics();
   }
 
   $effect(() => {
@@ -204,7 +437,7 @@
     prevAutoScroll = nextAutoScroll;
     untrack(() => {
       pin = setAutoScroll(pin, nextAutoScroll, scroller ? readMetrics(scroller) : undefined);
-      if (nextAutoScroll && pin.pinned && !pin.pointerActive) void toBottom();
+      if (nextAutoScroll && pin.pinned && !pin.pointerActive) requestToBottom();
     });
   });
 
@@ -216,11 +449,9 @@
     lastTailGrowthAt = performance.now();
     untrack(() => {
       if (shouldFollow && pin.pinned && !pin.pointerActive && !pin.jumping) {
-        void toBottom();
+        requestToBottom();
       } else {
-        void tick().then(() => {
-          if (scroller) pin = syncMetrics(pin, readMetrics(scroller), shouldFollow);
-        });
+        requestSyncMetrics();
       }
     });
   });
@@ -234,9 +465,9 @@
     if (!pin.pinned) initialSettlingUntil = 0;
     const tailRecentlyGrew = now - lastTailGrowthAt < 300 || now < initialSettlingUntil;
     if (shouldAutoScrollOnResize(pin, autoScroll, working, tailRecentlyGrew)) {
-      void toBottom();
+      requestToBottom();
     } else {
-      pin = syncMetrics(pin, readMetrics(scroller), autoScroll);
+      requestSyncMetrics();
     }
   }
 
@@ -244,6 +475,14 @@
     if (!lane || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(handleLaneResize);
     observer.observe(lane);
+    return () => observer.disconnect();
+  });
+
+  $effect(() => {
+    if (!scroller || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => requestSyncMetrics());
+    observer.observe(scroller);
+    requestSyncMetrics();
     return () => observer.disconnect();
   });
 
@@ -312,7 +551,11 @@
       {#if rows.length === 0}
         <p class="text-xs text-textMuted py-8 text-center">The conversation starts with your first message.</p>
       {/if}
-      {#each rows as row (row.key)}
+      {#if win.topPadding > 0}
+        <div class="mavi-virtual-spacer" aria-hidden="true" style:height="{win.topPadding}px"></div>
+      {/if}
+      {#each visibleRows as row (row.key)}
+        <div class="mavi-virtual-item" use:measureRow={row.key}>
         {#if row.kind === "tools"}
           <div class="mavi-row">
             <MaviToolGroup
@@ -456,7 +699,11 @@
             {/if}
           </div>
         {/if}
+        </div>
       {/each}
+      {#if win.bottomPadding > 0}
+        <div class="mavi-virtual-spacer" aria-hidden="true" style:height="{win.bottomPadding}px"></div>
+      {/if}
       {#if working && thread.items[thread.items.length - 1]?.kind !== "tool"}
         <div class="mavi-row">
           <span class="gp-chip" data-tone="accent" role="status">
@@ -500,6 +747,13 @@
     max-width: var(--mavi-lane-max, 52rem);
     margin: 0 auto;
     padding: 16px 20px 40px;
+  }
+  .mavi-virtual-item {
+    display: flow-root;
+  }
+  .mavi-virtual-spacer {
+    width: 100%;
+    pointer-events: none;
   }
   .mavi-row {
     margin-top: var(--mavi-row-gap, 10px);

@@ -463,3 +463,148 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("O(1) reducer lookup across TRIM_CHUNK eviction", () => {
+  it("evicts trimmed tools from the index while keeping retained tools and approvals O(1) reachable", () => {
+    const state = emptyThread();
+    // Create an early tool that will be evicted once MAX_ITEMS is exceeded.
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "start", turn: 1 }));
+    applyLine(state, JSON.stringify({
+      type: "assistant",
+      message: { id: "m0", content: [{ type: "tool_use", id: "early-tool", name: "Bash", input: { command: "echo 1" } }] },
+    }));
+    applyLine(state, JSON.stringify({
+      type: "control_request",
+      request_id: "early-req",
+      request: { subtype: "can_use_tool", tool_name: "Bash", tool_use_id: "early-tool", input: { command: "echo 1" } },
+    }));
+
+    // Push enough notices to trigger TRIM_CHUNK eviction past MAX_ITEMS.
+    for (let i = 0; i < MAX_ITEMS + 50; i++) {
+      applyLine(state, JSON.stringify({ type: "mavi_truncated", bytes: i + 1 }));
+    }
+    expect(state.items.length).toBeLessThanOrEqual(MAX_ITEMS);
+    expect(state.items.some((i) => i.kind === "tool" && i.id === "early-tool")).toBe(false);
+
+    // An approval answer for the evicted request must be a clean no-op.
+    applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "early-req", decision: "allow" }));
+
+    // A tool_result for the evicted id should create a fresh placeholder tool rather than mutating an evicted one.
+    applyLine(state, JSON.stringify({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "early-tool", content: "late", is_error: false }] },
+    }));
+    expect(state.items.at(-1)).toMatchObject({ kind: "tool", id: "early-tool", result: "late", status: "ok" });
+
+    // A retained tool and its approval still resolve and update cleanly in O(1).
+    applyLine(state, JSON.stringify({
+      type: "assistant",
+      message: { id: "m-late", content: [{ type: "tool_use", id: "late-tool", name: "Edit", input: { file_path: "/repo/a.ts" } }] },
+    }));
+    applyLine(state, JSON.stringify({
+      type: "control_request",
+      request_id: "late-req",
+      request: { subtype: "can_use_tool", tool_name: "Edit", tool_use_id: "late-tool", input: { file_path: "/repo/a.ts" } },
+    }));
+    applyLine(state, JSON.stringify({ type: "mavi_answered", request_id: "late-req", decision: "allow" }));
+    applyLine(state, JSON.stringify({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "late-tool", content: "ok", is_error: false }] },
+    }));
+    const retained = state.items.find((i): i is ToolItem => i.kind === "tool" && i.id === "late-tool");
+    expect(retained?.approval?.state).toBe("allowed");
+    expect(retained?.status).toBe("ok");
+  });
+});
+
+describe("incremental toRows and allTurnTotals caching", () => {
+  it("reuses finalized prefix Row instances during active-tail streaming and skips trim() while thinking streams", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "first", turn: 1 }));
+    applyLine(state, JSON.stringify({
+      type: "assistant",
+      message: { id: "m1", content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "/repo/a.ts" } }] },
+    }));
+    applyLine(state, JSON.stringify({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "t1", content: "ok", is_error: false }] },
+    }));
+    applyLine(state, JSON.stringify({
+      type: "assistant",
+      message: { id: "m1b", content: [{ type: "text", text: "Done turn 1." }] },
+    }));
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.01 }));
+
+    // Turn 2 starts streaming a thinking block.
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "second", turn: 2 }));
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "message_start", message: { id: "m2" } } }));
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "thinking" } } }));
+
+    const before = toRows(state.items, "/repo");
+    // Stream thinking deltas (still whitespace-only, streaming: true) and verify prefix rows keep identity.
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "   " } } }));
+    const during = toRows(state.items, "/repo");
+
+    expect(during[0]).toBe(before[0]);
+    expect(during[1]).toBe(before[1]);
+    expect(during[2]).toBe(before[2]);
+    // Streaming thinking row is kept even when whitespace-only.
+    const lastDuring = during.at(-1);
+    expect(lastDuring?.kind).toBe("item");
+    if (lastDuring?.kind === "item") {
+      expect(lastDuring.item.kind).toBe("thinking");
+    }
+
+    // Once thinking finishes empty, it folds out cleanly.
+    applyLine(state, JSON.stringify({ type: "stream_event", event: { type: "content_block_stop", index: 0 } }));
+    const afterStop = toRows(state.items, "/repo");
+    expect(afterStop[0]).toBe(before[0]);
+    const lastAfterStop = afterStop.at(-1);
+    expect(lastAfterStop?.kind).toBe("item");
+    if (lastAfterStop?.kind === "item") {
+      expect(lastAfterStop.item.kind).toBe("user");
+    }
+  });
+
+  it("caches finalized turn totals and updates incrementally on active-turn edits and late mavi_turn_files", () => {
+    const state = emptyThread();
+    // Turn 1: finalized edit on a.ts
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "t1", turn: 1 }));
+    applyLine(state, JSON.stringify({
+      type: "assistant",
+      message: { id: "m1", content: [{ type: "tool_use", id: "e1", name: "Edit", input: { file_path: "/repo/a.ts", old_string: "a", new_string: "b" } }] },
+    }));
+    applyLine(state, JSON.stringify({
+      type: "user",
+      message: { content: [{ type: "tool_result", tool_use_id: "e1", content: "ok", is_error: false }] },
+      tool_use_result: { structuredPatch: [{ oldStart: 1, oldLines: 1, newStart: 1, newLines: 1, lines: ["-a", "+b"] }] },
+    }));
+    applyLine(state, JSON.stringify({ type: "result", subtype: "success", total_cost_usd: 0.01 }));
+
+    // Turn 2 starts so Turn 1 becomes eligible for finalized caching.
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "t2", turn: 2 }));
+    const firstPass = allTurnTotals(state, "/repo");
+    const turn1Before = firstPass.get(1);
+    expect(turn1Before).toEqual({ files: 1, added: 1, removed: 1 });
+
+    // Active turn 2 edit arrives; turn 1's cached TurnTotals object is reused.
+    applyLine(state, JSON.stringify({
+      type: "assistant",
+      message: { id: "m2", content: [{ type: "tool_use", id: "e2", name: "Write", input: { file_path: "/repo/c.ts", content: "x\ny\n" } }] },
+    }));
+    const secondPass = allTurnTotals(state, "/repo");
+    expect(secondPass.get(1)).toBe(turn1Before);
+    expect(secondPass.get(2)).toEqual({ files: 1, added: 2, removed: 0 });
+
+    // Late mavi_turn_files arrives for finalized turn 1: updates turn 1 file count incrementally.
+    applyLine(state, JSON.stringify({
+      type: "mavi_turn_files",
+      turn: 1,
+      available: true,
+      partial: false,
+      moved: [{ path: "generated.txt", code: "??" }],
+    }));
+    const thirdPass = allTurnTotals(state, "/repo");
+    expect(thirdPass.get(1)).toEqual({ files: 2, added: 1, removed: 1 });
+  });
+});

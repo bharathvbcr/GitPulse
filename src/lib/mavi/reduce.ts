@@ -88,6 +88,12 @@ interface Scratch {
    * turns from 1 again; this keeps them after the ones already shown.
    */
   turnBase: number;
+  /** O(1) lookup for tools by id, kept in sync with `state.items` across trims. */
+  tools: Map<string, ToolItem>;
+  /** O(1) lookup for timeline items by `${kind}:${id}`, kept in sync across trims. */
+  itemsByKey: Map<string, TimelineItem>;
+  /** O(1) lookup for tool approvals by `requestId`, kept in sync across trims. */
+  approvalsByRequestId: Map<string, ToolItem>;
 }
 
 interface Stream {
@@ -109,10 +115,42 @@ function streamOf(s: Scratch, parent: string | null): Stream {
   return stream;
 }
 
+function itemKey(kind: TimelineItem["kind"], id: string): string {
+  return `${kind}:${id}`;
+}
+
+function indexItem(s: Scratch, item: TimelineItem): void {
+  s.itemsByKey.set(itemKey(item.kind, item.id), item);
+  if (item.kind === "tool") {
+    s.tools.set(item.id, item);
+    if (item.approval?.requestId) s.approvalsByRequestId.set(item.approval.requestId, item);
+  }
+}
+
+function unindexItem(s: Scratch, item: TimelineItem): void {
+  const key = itemKey(item.kind, item.id);
+  if (s.itemsByKey.get(key) === item) s.itemsByKey.delete(key);
+  if (item.kind === "tool") {
+    if (s.tools.get(item.id) === item) s.tools.delete(item.id);
+    const reqId = item.approval?.requestId;
+    if (reqId && s.approvalsByRequestId.get(reqId) === item) s.approvalsByRequestId.delete(reqId);
+  }
+}
+
 function scratchOf(state: ThreadState): Scratch {
   let s = scratch.get(state);
   if (!s) {
-    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0 };
+    s = {
+      streams: new Map(),
+      summary: null,
+      costBefore: state.costUsd,
+      nextId: state.items.length,
+      turnBase: 0,
+      tools: new Map(),
+      itemsByKey: new Map(),
+      approvalsByRequestId: new Map(),
+    };
+    for (const item of state.items) indexItem(s, item);
     scratch.set(state, s);
   }
   return s;
@@ -122,8 +160,13 @@ function scratchOf(state: ThreadState): Scratch {
 const TRIM_CHUNK = 200;
 
 function push(state: ThreadState, item: TimelineItem): void {
+  const s = scratchOf(state);
   state.items.push(item);
-  if (state.items.length > MAX_ITEMS) state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
+  indexItem(s, item);
+  if (state.items.length > MAX_ITEMS) {
+    const removed = state.items.splice(0, state.items.length - MAX_ITEMS + TRIM_CHUNK);
+    for (const old of removed) unindexItem(s, old);
+  }
 }
 
 /** A number for an item id that is unique within the thread. */
@@ -155,15 +198,13 @@ function find<T extends TimelineItem["kind"]>(
   kind: T,
   id: string,
 ): Extract<TimelineItem, { kind: T }> | undefined {
-  for (let i = state.items.length - 1; i >= 0; i--) {
-    const item = state.items[i]!;
-    if (item.kind === kind && item.id === id) return item as Extract<TimelineItem, { kind: T }>;
-  }
-  return undefined;
+  const s = scratchOf(state);
+  if (kind === "tool") return s.tools.get(id) as Extract<TimelineItem, { kind: T }> | undefined;
+  return s.itemsByKey.get(itemKey(kind, id)) as Extract<TimelineItem, { kind: T }> | undefined;
 }
 
 function toolById(state: ThreadState, id: string): ToolItem | undefined {
-  return find(state, "tool", id);
+  return scratchOf(state).tools.get(id);
 }
 
 function newTool(state: ThreadState, id: string, name: string, input: Json, parentId: string | null): ToolItem {
@@ -396,23 +437,26 @@ function onControlRequest(state: ThreadState, line: Json): void {
   const input = hidden ? {} : sent;
   const tool = toolById(state, toolId) ?? newTool(state, toolId, str(request.tool_name) ?? "tool", input, null);
   if (Object.keys(tool.input).length === 0) tool.input = input;
+  const previousReqId = tool.approval?.requestId;
+  const s = scratchOf(state);
+  if (previousReqId && s.approvalsByRequestId.get(previousReqId) === tool) {
+    s.approvalsByRequestId.delete(previousReqId);
+  }
   tool.approval = {
     requestId,
     state: "open",
     reason: str(request.description) ?? str(request.decision_reason),
     ...(hidden ? { hiddenBytes: num(sent.bytes) ?? 0 } : {}),
   };
+  s.approvalsByRequestId.set(requestId, tool);
 }
 
 function onControlCancel(state: ThreadState, line: Json): void {
   const requestId = str(line.request_id);
   if (!requestId) return;
-  for (let i = state.items.length - 1; i >= 0; i--) {
-    const item = state.items[i]!;
-    if (item.kind === "tool" && item.approval?.requestId === requestId && item.approval.state === "open") {
-      item.approval.state = "void";
-      return;
-    }
+  const tool = scratchOf(state).approvalsByRequestId.get(requestId);
+  if (tool && tool.approval?.requestId === requestId && tool.approval.state === "open") {
+    tool.approval.state = "void";
   }
 }
 
@@ -554,10 +598,10 @@ function onMavi(state: ThreadState, line: Json): void {
     }
     case "mavi_answered": {
       const requestId = str(line.request_id);
-      for (const item of state.items) {
-        if (item.kind === "tool" && item.approval?.requestId === requestId) {
-          item.approval.state = line.decision === "allow" ? "allowed" : "denied";
-        }
+      if (!requestId) break;
+      const tool = scratchOf(state).approvalsByRequestId.get(requestId);
+      if (tool && tool.approval?.requestId === requestId) {
+        tool.approval.state = line.decision === "allow" ? "allowed" : "denied";
       }
       break;
     }
