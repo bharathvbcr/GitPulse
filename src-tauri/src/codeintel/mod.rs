@@ -1336,6 +1336,9 @@ pub struct NameQueryOptions {
     /// callees, as the standalone `devmap mcp` tool does. The app's panel
     /// reads the identities alone.
     pub neighborhood: bool,
+    /// `search` only: run BM25 semantic/concept search instead of exact symbol
+    /// name matching.
+    pub semantic: bool,
 }
 
 impl NameQueryOptions {
@@ -1604,7 +1607,17 @@ pub fn search_with(
         max_depth: 10,
     };
 
-    match engine.search_filtered(req, filter.as_ref()) {
+    let search_res = if options.semantic {
+        let scope = match filter.as_ref().map(|f| f.symbol_scope()).transpose() {
+            Ok(scope) => scope.flatten(),
+            Err(e) => return CodeintelResponse::unavailable(e.to_string()),
+        };
+        let kinds = filter.as_ref().map(|f| f.kinds()).unwrap_or(&[]);
+        engine.search_semantic_filtered(query, req.token_budget, scope.as_ref(), kinds)
+    } else {
+        engine.search_filtered(req, filter.as_ref())
+    };
+    match search_res {
         Ok(res) => {
             let mut out = from_engine(res, |hit| {
                 let mut source_span = hit.source_span;
@@ -2032,6 +2045,56 @@ pub fn trace_between(
         WalkBounds::default(),
         None,
     )
+}
+
+/// Outgoing call trace from one origin symbol, narrowed to a named resolution
+/// rung. Used when `devmap_trace` is called without `to`.
+pub fn trace_at_rung(
+    repo_path: &str,
+    from: &str,
+    token_budget: Option<u32>,
+    min_rung: Option<&str>,
+    bounds: WalkBounds,
+    cancel: Option<Cancel>,
+) -> CodeintelResponse<CodeintelEdge> {
+    if let Err(e) = require_argument("from", from) {
+        return CodeintelResponse::unavailable(e);
+    }
+    let rung = match parse_min_rung(min_rung) {
+        Ok(r) => r,
+        Err(e) => return CodeintelResponse::unavailable(e),
+    };
+    let (min_confidence, max_depth) = match bounds.resolve() {
+        Ok(b) => b,
+        Err(e) => return CodeintelResponse::unavailable(e),
+    };
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
+        Err(e) => return CodeintelResponse::unavailable(e.into_message()),
+    };
+    let mut engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
+    if let Some(cancel) = cancel {
+        engine = engine.with_cancel(cancel);
+    }
+    let req = Request {
+        query: from.to_string(),
+        token_budget: token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET),
+        min_confidence,
+        max_depth,
+    };
+
+    match engine.trace(req) {
+        Ok(mut res) => {
+            if rung.is_some() {
+                let (kept, histogram) =
+                    devmap_query::rung::narrow(std::mem::take(&mut res.items), rung);
+                res.items = kept;
+                res.rungs = Some(histogram);
+            }
+            from_engine(res, map_edge)
+        }
+        Err(e) => CodeintelResponse::unavailable(format!("Trace failed: {e}")),
+    }
 }
 
 /// Trace narrowed to a named resolution rung.
@@ -3327,6 +3390,34 @@ pub struct CodeintelClones {
 
 /// Duplicate-code groups with coverage honesty.
 pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
+    clones_filtered(repo_path, token_budget, None, None, None)
+}
+
+/// Duplicate-code groups with optional kind, minimum AST node count, and path
+/// prefix filters.
+pub fn clones_filtered(
+    repo_path: &str,
+    token_budget: Option<u32>,
+    kind: Option<&str>,
+    min_nodes: Option<u32>,
+    path: Option<&str>,
+) -> CodeintelClones {
+    let wanted = match kind {
+        Some(raw) => match devmap_query::parse_clone_kind(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                let msg = format!("Unknown clone kind `{raw}` (expected `exact` or `structural`)");
+                return CodeintelClones {
+                    available: false,
+                    reason: Some(msg.clone()),
+                    groups: CodeintelResponse::unavailable(msg),
+                    signed_symbols: 0,
+                    unsigned_symbols: 0,
+                };
+            }
+        },
+        None => None,
+    };
     let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
         Ok(s) => s,
         Err(e) => {
@@ -3341,7 +3432,7 @@ pub fn clones(repo_path: &str, token_budget: Option<u32>) -> CodeintelClones {
     };
     let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    match engine.clones(budget, None, 0, None) {
+    match engine.clones(budget, wanted, min_nodes.unwrap_or(0), path) {
         Ok(report) => {
             let groups = from_engine(report.groups, |g| CodeintelCloneGroup {
                 size: g.members.len(),

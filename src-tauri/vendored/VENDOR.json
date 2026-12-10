@@ -447,6 +447,34 @@
       }
     },
     {
+      "name": "devmap-mcp-contract",
+      "origin": {
+        "repo": "devcouncil",
+        "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
+        "path": "rust/devmap-mcp-contract",
+        "commit": "370e0391192b071af3c54313ee34efba2a8f7e82"
+      },
+      "omitted": [
+        "tests/",
+        "[dev-dependencies]"
+      ],
+      "rewrites": [
+        "package.version = \"0.2.5\"",
+        "package.edition = \"2021\"",
+        "package.rust-version = \"1.100\"",
+        "package.license = \"MIT OR Apache-2.0\"",
+        "package.repository = \"https://github.com/bharathvbcr/DevCouncil\"",
+        "inlined [lints] from the workspace",
+        "dependencies.serde from the workspace",
+        "dependencies.serde_json from the workspace"
+      ],
+      "files": {
+        "Cargo.toml": "857ba86b4bc257dbe0e41eb61bd1250e65e7e1838131c63d6762ab49e778ffd5",
+        "src/lib.rs": "e3ace9c6886fc05d9c1c79789f45a6f0fd917c82a067b4ddedc662f74d470d7f",
+        "src/schemas.json": "760864e87df7e05f65ff4ebfb5392d37fe3444dd02c133453d4e3c9eed0e11b1"
+      }
+    },
+    {
       "name": "devmap-query",
       "origin": {
         "repo": "devcouncil",

@@ -177,6 +177,7 @@ dc-store = { path = "vendored/dc-store" }
 # Linked rather than reached through the devmap daemon: the query engine is a
 # library call, and the socket, the daemon lifecycle and its 30-minute idle
 # self-retirement are all things not to have.
+devmap-mcp-contract = { path = "vendored/devmap-mcp-contract" }
 devmap-query = { path = "vendored/devmap-query", default-features = false }
 devmap-store = { path = "vendored/devmap-store", default-features = false }
 devmap-resolve = { path = "vendored/devmap-resolve", default-features = false }

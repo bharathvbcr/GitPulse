@@ -105,6 +105,24 @@
         "minimum": 1,
         "type": "integer"
       },
+      "kind": {
+        "description": "Filter by symbol kind (e.g. function, method) (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Minimum AST node count to include (default 0)",
+        "maximum": 100000,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "path": {
+        "description": "Filter by file path prefix (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
@@ -284,6 +302,10 @@
         "minimum": 1,
         "type": "integer"
       },
+      "layers": {
+        "description": "Return blast radius grouped by hop layer instead of flat edges",
+        "type": "boolean"
+      },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
         "maximum": 1.0,
@@ -336,6 +358,12 @@
         "minimum": 0.0,
         "type": "number"
       },
+      "min_rung": {
+        "description": "Optional minimum resolution rung (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
@@ -379,6 +407,12 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "min_confidence": {
+        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -459,6 +493,10 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "semantic": {
+        "description": "Enable BM25 semantic/concept search instead of exact symbol name matching",
+        "type": "boolean"
       }
     },
     "required": [
@@ -522,7 +560,7 @@
         "type": "string"
       },
       "to": {
-        "description": "Destination symbol or file (at most 4096 characters)",
+        "description": "Optional destination symbol or file; if provided, finds the shortest path from origin to destination (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -530,8 +568,7 @@
     },
     "required": [
       "repo_path",
-      "from",
-      "to"
+      "from"
     ],
     "type": "object"
   },
