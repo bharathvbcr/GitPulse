@@ -55,6 +55,32 @@ export interface TurnCheckpointDiff {
   redacted: boolean;
 }
 
+export type TurnCheckpointFileStatus =
+  | "added"
+  | "modified"
+  | "deleted"
+  | "renamed"
+  | "copied"
+  | "typechange";
+
+export interface TurnCheckpointFileEntry {
+  path: string;
+  old_path: string | null;
+  status: TurnCheckpointFileStatus | string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export interface TurnCheckpointFileList {
+  id: string;
+  against: string | null;
+  base_commit: string;
+  commit: string;
+  files: TurnCheckpointFileEntry[];
+  truncated: boolean;
+}
+
 export interface TurnCheckpointRestore {
   checkpoint_ref: string;
   commit: string;
@@ -74,12 +100,39 @@ export async function listTurnCheckpoints(
   return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", { repoPath, limit });
 }
 
+export async function listTurnCheckpointFiles(
+  repoPath: string,
+  id: string,
+  against: string | null = null,
+): Promise<TurnCheckpointFileList> {
+  return invoke<TurnCheckpointFileList>("cmd_list_turn_checkpoint_files", {
+    repoPath,
+    id,
+    against,
+  });
+}
+
 export async function diffTurnCheckpoint(
   repoPath: string,
   id: string,
   against: string | null = null,
 ): Promise<TurnCheckpointDiff> {
   return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint", { repoPath, id, against });
+}
+
+export async function diffTurnCheckpointFile(
+  repoPath: string,
+  id: string,
+  filePath: string,
+  options: { against?: string | null; oldPath?: string | null } = {},
+): Promise<TurnCheckpointDiff> {
+  return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint_file", {
+    repoPath,
+    id,
+    against: options.against ?? null,
+    filePath,
+    oldPath: options.oldPath ?? null,
+  });
 }
 
 export async function restoreTurnCheckpoint(
@@ -93,6 +146,64 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+function rawErrorMessage(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object") {
+    const rec = err as { message?: unknown; error?: unknown };
+    if (typeof rec.message === "string") return rec.message;
+    if (typeof rec.error === "string") return rec.error;
+  }
+  return "";
+}
+
+/**
+ * True when `cmd_restore_turn_checkpoint` refused because the worktree has
+ * uncommitted edits and requires explicit `force: true` confirmation.
+ */
+export function isDirtyWorktreeRestoreError(err: unknown): boolean {
+  const msg = rawErrorMessage(err).toLowerCase();
+  return (
+    msg.includes("force=true") ||
+    msg.includes("uncommitted changes") ||
+    msg.includes("became dirty before restore")
+  );
+}
+
+export type TurnRestoreState =
+  | { phase: "idle" }
+  | { phase: "confirm" }
+  | { phase: "restoring"; forced: boolean }
+  | { phase: "confirm-dirty"; message: string }
+  | { phase: "success"; result: TurnCheckpointRestore }
+  | { phase: "error"; message: string };
+
+/**
+ * Runs one restore attempt and returns the next UI confirmation state.
+ * Always called with `force = false` on the initial confirmation; only a
+ * subsequent confirmation from `confirm-dirty` may pass `force = true`.
+ */
+export async function executeTurnRestoreAttempt(
+  repoPath: string,
+  checkpointRef: string,
+  force: boolean,
+  formatError: (err: unknown) => string,
+  restoreFn: typeof restoreTurnCheckpoint = restoreTurnCheckpoint,
+): Promise<TurnRestoreState> {
+  try {
+    const result = await restoreFn(repoPath, checkpointRef, { force });
+    return { phase: "success", result };
+  } catch (err) {
+    if (!force && isDirtyWorktreeRestoreError(err)) {
+      return {
+        phase: "confirm-dirty",
+        message:
+          "Working tree has uncommitted changes. Force overwrite to replace tracked files with this checkpoint?",
+      };
+    }
+    return { phase: "error", message: formatError(err) };
+  }
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {

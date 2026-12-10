@@ -8,13 +8,18 @@ vi.mock("../ipc/invoke", () => ({ invoke }));
 
 import {
   diffTurnCheckpoint,
+  diffTurnCheckpointFile,
+  executeTurnRestoreAttempt,
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  isDirtyWorktreeRestoreError,
+  listTurnCheckpointFiles,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
   totalOmittedFiles,
   type Omissions,
+  type TurnCheckpointRestore,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
 
@@ -80,6 +85,124 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("calls per-file list and diff commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await listTurnCheckpointFiles("/tmp/repo", "turn-002", "turn-001");
+    await diffTurnCheckpointFile("/tmp/repo", "turn-002", "src/new.ts", {
+      against: "turn-001",
+      oldPath: "src/old.ts",
+    });
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_list_turn_checkpoint_files",
+        { repoPath: "/tmp/repo", id: "turn-002", against: "turn-001" },
+      ],
+      [
+        "cmd_diff_turn_checkpoint_file",
+        {
+          repoPath: "/tmp/repo",
+          id: "turn-002",
+          against: "turn-001",
+          filePath: "src/new.ts",
+          oldPath: "src/old.ts",
+        },
+      ],
+    ]);
+  });
+});
+
+describe("turn checkpoint restore state transitions", () => {
+  const sampleRestore: TurnCheckpointRestore = {
+    checkpoint_ref: "refs/gitpulse/turns/key/001",
+    commit: "abcdef123456",
+    tree: "123456abcdef",
+    branch: "main",
+    head_before: "111111",
+    head_after: "111111",
+    op_snapshot_ref: "refs/gitpulse/ops/00000001",
+    op_snapshot_seq: 1,
+    forced: false,
+  };
+
+  it("detects dirty-worktree restore refusals", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError({
+        message: "working tree became dirty before restore; pass force=true to overwrite",
+      }),
+    ).toBe(true);
+    expect(isDirtyWorktreeRestoreError("cannot restore checkpoint while a rebase is in progress")).toBe(
+      false,
+    );
+  });
+
+  it("succeeds directly on a clean worktree with force: false", async () => {
+    const restoreFn = vi.fn().mockResolvedValue(sampleRestore);
+    const state = await executeTurnRestoreAttempt(
+      "/tmp/repo",
+      sampleRestore.checkpoint_ref,
+      false,
+      String,
+      restoreFn,
+    );
+    expect(restoreFn).toHaveBeenCalledWith("/tmp/repo", sampleRestore.checkpoint_ref, { force: false });
+    expect(state).toEqual({ phase: "success", result: sampleRestore });
+  });
+
+  it("prompts for force confirmation on a dirty worktree before retrying with force: true", async () => {
+    const restoreFn = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
+      )
+      .mockResolvedValueOnce({ ...sampleRestore, forced: true });
+
+    const first = await executeTurnRestoreAttempt(
+      "/tmp/repo",
+      sampleRestore.checkpoint_ref,
+      false,
+      (e) => (e instanceof Error ? e.message : String(e)),
+      restoreFn,
+    );
+    expect(restoreFn).toHaveBeenNthCalledWith(1, "/tmp/repo", sampleRestore.checkpoint_ref, {
+      force: false,
+    });
+    expect(first.phase).toBe("confirm-dirty");
+
+    const retry = await executeTurnRestoreAttempt(
+      "/tmp/repo",
+      sampleRestore.checkpoint_ref,
+      true,
+      (e) => (e instanceof Error ? e.message : String(e)),
+      restoreFn,
+    );
+    expect(restoreFn).toHaveBeenNthCalledWith(2, "/tmp/repo", sampleRestore.checkpoint_ref, {
+      force: true,
+    });
+    expect(retry).toEqual({ phase: "success", result: { ...sampleRestore, forced: true } });
+  });
+
+  it("surfaces non-dirty errors without entering confirm-dirty", async () => {
+    const restoreFn = vi
+      .fn()
+      .mockRejectedValue(new Error("cannot restore checkpoint while a rebase is in progress"));
+    const state = await executeTurnRestoreAttempt(
+      "/tmp/repo",
+      sampleRestore.checkpoint_ref,
+      false,
+      (e) => (e instanceof Error ? e.message : String(e)),
+      restoreFn,
+    );
+    expect(state).toEqual({
+      phase: "error",
+      message: "cannot restore checkpoint while a rebase is in progress",
+    });
   });
 });
 

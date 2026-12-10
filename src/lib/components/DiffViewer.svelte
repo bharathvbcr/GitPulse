@@ -1959,6 +1959,11 @@
     void repoStore.selectCompareDiff(base, target);
   }
 
+  /** Refreshes repository status and diffs after restoring a turn checkpoint. */
+  function refreshAfterTurnRestore(): void {
+    void repoStore.refresh($repoStore.currentPath ?? undefined, "all");
+  }
+
   /** Leaves a comparison for its newer commit on its own. */
   function exitCompare(): void {
     const target = currentCommitId;
@@ -2904,7 +2909,11 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{
+              repoPath: $repoStore.currentPath,
+              onCompare: compareCommits,
+              onRestored: refreshAfterTurnRestore,
+            }}
           />
         {/snippet}
       </DiffFileRail>

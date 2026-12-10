@@ -1,26 +1,45 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import {
+    ArrowLeft,
+    ChevronDown,
+    ChevronRight,
+    ExternalLink,
+    Filter,
+    History,
+    RefreshCw,
+    RotateCcw,
+    ShieldAlert,
+  } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
-    diffTurnCheckpoint,
+    diffTurnCheckpointFile,
+    executeTurnRestoreAttempt,
     filterTurnCheckpoints,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    listTurnCheckpointFiles,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
     totalOmittedFiles,
     type TurnCheckpointDiff,
+    type TurnCheckpointFileEntry,
+    type TurnCheckpointFileList,
     type TurnCheckpointList,
+    type TurnCheckpointRestore,
     type TurnCheckpointSummary,
+    type TurnRestoreState,
   } from "../diff/turnCheckpoints";
 
   interface Props {
     repoPath: string | null;
+    onCompare?: (base: string, target: string) => void;
+    onRestored?: (result: TurnCheckpointRestore) => void | Promise<void>;
   }
 
-  let { repoPath }: Props = $props();
+  let { repoPath, onCompare, onRestored }: Props = $props();
 
   let listData = $state<TurnCheckpointList | null>(null);
   let loading = $state(false);
@@ -29,14 +48,37 @@
 
   let selected = $state<TurnCheckpointSummary | null>(null);
   let againstPrevious = $state(false);
-  let diffData = $state<TurnCheckpointDiff | null>(null);
-  let diffLoading = $state(false);
-  let diffError = $state<string | null>(null);
+  let fileListData = $state<TurnCheckpointFileList | null>(null);
+  let filesLoading = $state(false);
+  let filesError = $state<string | null>(null);
+  let fileFilter = $state("");
+
+  interface FilePatchState {
+    loading: boolean;
+    diff: TurnCheckpointDiff | null;
+    error: string | null;
+  }
+
+  let expandedFiles = $state<Record<string, boolean>>({});
+  let filePatches = $state<Record<string, FilePatchState>>({});
+  let restoreState = $state<TurnRestoreState>({ phase: "idle" });
 
   let listGuard: AsyncGuard | null = null;
-  let diffGuard: AsyncGuard | null = null;
+  let filesGuard: AsyncGuard | null = null;
+  let filePatchGuards = new Map<string, AsyncGuard>();
 
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
+
+  const filteredFiles = $derived.by(() => {
+    const entries = fileListData?.files ?? [];
+    const needle = fileFilter.trim().toLowerCase();
+    if (!needle) return entries;
+    return entries.filter(
+      (file) =>
+        file.path.toLowerCase().includes(needle) ||
+        (file.old_path?.toLowerCase().includes(needle) ?? false),
+    );
+  });
 
   function previousIdFor(turnId: string): string | null {
     if (!listData) return null;
@@ -46,6 +88,51 @@
   }
 
   const previousTurnId = $derived(selected ? previousIdFor(selected.id) : null);
+
+  function cancelFilePatchGuards() {
+    for (const guard of filePatchGuards.values()) guard.cancel();
+    filePatchGuards.clear();
+  }
+
+  function resetFileState() {
+    cancelFilePatchGuards();
+    fileListData = null;
+    filesError = null;
+    fileFilter = "";
+    expandedFiles = {};
+    filePatches = {};
+  }
+
+  function statusCodeFor(status: string): string {
+    switch (status) {
+      case "added":
+        return "A";
+      case "deleted":
+        return "D";
+      case "renamed":
+        return "R";
+      case "copied":
+        return "C";
+      case "typechange":
+        return "T";
+      default:
+        return "M";
+    }
+  }
+
+  function statusToneFor(status: string): string {
+    switch (status) {
+      case "added":
+        return "ok";
+      case "deleted":
+        return "danger";
+      case "renamed":
+      case "copied":
+        return "accent";
+      default:
+        return "neutral";
+    }
+  }
 
   async function refresh() {
     if (!repoPath) {
@@ -63,7 +150,8 @@
         listData = next;
         if (selected && !next.entries.some((entry) => entry.id === selected?.id)) {
           selected = null;
-          diffData = null;
+          resetFileState();
+          restoreState = { phase: "idle" };
         }
       }
     } catch (err) {
@@ -73,28 +161,99 @@
     }
   }
 
-  async function loadDiffForSelected(comparePrev: boolean) {
+  async function loadFilesForSelected(comparePrev: boolean) {
     if (!repoPath || !selected) return;
     const prevId = previousIdFor(selected.id);
     const against = comparePrev ? prevId : null;
     if (against === null && selected.parent === null) {
-      diffLoading = false;
-      diffData = null;
-      diffError = null;
+      filesLoading = false;
+      resetFileState();
       return;
     }
-    diffGuard?.cancel();
+    filesGuard?.cancel();
+    resetFileState();
     const guard = createAsyncGuard();
-    diffGuard = guard;
-    diffLoading = true;
-    diffError = null;
+    filesGuard = guard;
+    filesLoading = true;
     try {
-      const next = await diffTurnCheckpoint(repoPath, selected.id, against);
-      if (guard.isLive()) diffData = next;
+      const next = await listTurnCheckpointFiles(repoPath, selected.id, against);
+      if (guard.isLive()) fileListData = next;
     } catch (err) {
-      if (guard.isLive()) diffError = describeError(err, "diff");
+      if (guard.isLive()) filesError = describeError(err, "diff");
     } finally {
-      if (guard.isLive()) diffLoading = false;
+      if (guard.isLive()) filesLoading = false;
+    }
+  }
+
+  async function loadPatchForFile(file: TurnCheckpointFileEntry) {
+    if (!repoPath || !selected) return;
+    const prevId = previousIdFor(selected.id);
+    const against = againstPrevious ? prevId : null;
+    const key = file.path;
+
+    filePatchGuards.get(key)?.cancel();
+    const guard = createAsyncGuard();
+    filePatchGuards.set(key, guard);
+
+    filePatches = {
+      ...filePatches,
+      [key]: { loading: true, diff: filePatches[key]?.diff ?? null, error: null },
+    };
+
+    try {
+      const diff = await diffTurnCheckpointFile(repoPath, selected.id, file.path, {
+        against,
+        oldPath: file.old_path,
+      });
+      if (guard.isLive()) {
+        filePatches = { ...filePatches, [key]: { loading: false, diff, error: null } };
+      }
+    } catch (err) {
+      if (guard.isLive()) {
+        filePatches = {
+          ...filePatches,
+          [key]: { loading: false, diff: null, error: describeError(err, "diff") },
+        };
+      }
+    }
+  }
+
+  function toggleFile(file: TurnCheckpointFileEntry) {
+    const key = file.path;
+    const nextOpen = !expandedFiles[key];
+    expandedFiles = { ...expandedFiles, [key]: nextOpen };
+    if (nextOpen && !filePatches[key]?.diff && !filePatches[key]?.loading) {
+      void loadPatchForFile(file);
+    }
+  }
+
+  function openInDiffViewer() {
+    if (!onCompare || !fileListData) return;
+    onCompare(fileListData.base_commit, fileListData.commit);
+  }
+
+  function requestRestore() {
+    restoreState = { phase: "confirm" };
+  }
+
+  function cancelRestore() {
+    restoreState = { phase: "idle" };
+  }
+
+  async function confirmRestore(force: boolean) {
+    if (!repoPath || !selected) return;
+    restoreState = { phase: "restoring", forced: force };
+    const next = await executeTurnRestoreAttempt(
+      repoPath,
+      selected.ref_name,
+      force,
+      (err) => describeError(err, "history"),
+      restoreTurnCheckpoint,
+    );
+    restoreState = next;
+    if (next.phase === "success") {
+      await onRestored?.(next.result);
+      void refresh();
     }
   }
 
@@ -102,25 +261,25 @@
     selected = entry;
     const hasPrev = previousIdFor(entry.id) !== null;
     againstPrevious = hasPrev;
-    diffData = null;
-    diffError = null;
+    restoreState = { phase: "idle" };
+    resetFileState();
     if (!hasPrev && entry.parent === null) {
-      diffLoading = false;
+      filesLoading = false;
       return;
     }
-    void loadDiffForSelected(hasPrev);
+    void loadFilesForSelected(hasPrev);
   }
 
   function backToList() {
-    diffGuard?.cancel();
+    filesGuard?.cancel();
+    resetFileState();
+    restoreState = { phase: "idle" };
     selected = null;
-    diffData = null;
-    diffError = null;
   }
 
   function setCompareMode(comparePrev: boolean) {
     againstPrevious = comparePrev;
-    void loadDiffForSelected(comparePrev);
+    void loadFilesForSelected(comparePrev);
   }
 
   $effect(() => {
@@ -130,7 +289,8 @@
     void refresh();
     return () => {
       listGuard?.cancel();
-      diffGuard?.cancel();
+      filesGuard?.cancel();
+      cancelFilePatchGuards();
     };
   });
 
@@ -140,7 +300,11 @@
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        backToList();
+        if (restoreState.phase === "confirm" || restoreState.phase === "confirm-dirty") {
+          cancelRestore();
+        } else {
+          backToList();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -158,8 +322,8 @@
         <span>Turns</span>
       </button>
       <span class="font-mono text-micro text-textMuted truncate">
-        {#if diffData}
-          {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
+        {#if fileListData}
+          {shortHash(fileListData.base_commit)} → {shortHash(fileListData.commit)}
         {:else}
           {shortHash(selected.commit)}
         {/if}
@@ -184,6 +348,105 @@
           </span>
         </div>
       </div>
+
+      <div class="space-y-1">
+        <div class="flex flex-wrap items-center gap-1.5">
+          {#if onCompare && fileListData}
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              title="Open base..commit in full-width DiffViewer (bypasses sidebar secret redaction)"
+              onclick={openInDiffViewer}
+            >
+              <ExternalLink size={11} />
+              <span>Open in DiffViewer</span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="gp-btn text-micro!"
+            data-size="sm"
+            disabled={restoreState.phase === "restoring"}
+            onclick={requestRestore}
+          >
+            <RotateCcw size={11} />
+            <span>Restore checkpoint</span>
+          </button>
+        </div>
+        {#if onCompare && fileListData}
+          <div class="text-micro text-textMuted">
+            Full-width DiffViewer compare mode shows raw Git diffs without sidebar secret redaction.
+          </div>
+        {/if}
+      </div>
+
+      {#if restoreState.phase === "confirm"}
+        <div
+          class="rounded border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro space-y-1.5"
+          role="alertdialog"
+          aria-label="Confirm checkpoint restore"
+        >
+          <div class="font-medium text-text">Restore tracked files to this checkpoint?</div>
+          <div class="text-textMuted">
+            Keeps <code>HEAD</code> on its current branch and records an undoable op snapshot before changing files.
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              onclick={() => void confirmRestore(false)}
+            >
+              Confirm restore
+            </button>
+            <button type="button" class="gp-btn text-micro!" data-size="sm" onclick={cancelRestore}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      {:else if restoreState.phase === "restoring"}
+        <div class="rounded border border-border/65 px-2.5 py-2 text-micro text-textMuted">
+          Restoring checkpoint…
+        </div>
+      {:else if restoreState.phase === "confirm-dirty"}
+        <div
+          class="rounded border border-danger/65 bg-danger/10 px-2.5 py-2 text-micro space-y-1.5"
+          role="alertdialog"
+          aria-label="Confirm force restore over uncommitted changes"
+        >
+          <div class="font-medium text-text">Uncommitted changes detected</div>
+          <div class="text-textMuted">{restoreState.message}</div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              data-tone="danger"
+              onclick={() => void confirmRestore(true)}
+            >
+              Force overwrite &amp; restore
+            </button>
+            <button type="button" class="gp-btn text-micro!" data-size="sm" onclick={cancelRestore}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      {:else if restoreState.phase === "success"}
+        <div class="rounded border border-ok/35 bg-ok/10 px-2.5 py-2 text-micro space-y-1" role="status">
+          <div class="font-medium text-text">Checkpoint restored</div>
+          <div class="text-textMuted break-all">
+            Undo snapshot: <code class="font-mono">{restoreState.result.op_snapshot_ref}</code>
+          </div>
+        </div>
+      {:else if restoreState.phase === "error"}
+        <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
+          <div>{restoreState.message}</div>
+          <button type="button" class="gp-btn text-micro!" data-size="sm" onclick={cancelRestore}>
+            Dismiss
+          </button>
+        </div>
+      {/if}
 
       {#if previousTurnId && selected.parent !== null}
         <div class="gp-segmented p-0.5! inline-flex" role="group" aria-label="Diff base">
@@ -221,26 +484,125 @@
       {/if}
 
       {#if !previousTurnId && selected.parent === null}
-        <div class="rounded border border-border px-2.5 py-2 text-micro text-textMuted">
+        <div class="rounded border border-border/65 px-2.5 py-2 text-micro text-textMuted">
           Initial checkpoint has no parent commit or earlier turn to diff against.
         </div>
-      {:else if diffLoading}
-        <div class="py-3 text-micro text-textMuted">Loading turn diff…</div>
-      {:else if diffError}
+      {:else if filesLoading}
+        <div class="py-3 text-micro text-textMuted">Loading changed files…</div>
+      {:else if filesError}
         <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
-          <div>{diffError}</div>
-          <button type="button" class="gp-btn" data-size="sm" onclick={() => void loadDiffForSelected(againstPrevious)}>
+          <div>{filesError}</div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            onclick={() => void loadFilesForSelected(againstPrevious)}
+          >
             Try again
           </button>
         </div>
-      {:else if diffData}
-        <UnifiedPatchView
-          patch={diffData.patch}
-          truncated={diffData.truncated}
-          redacted={diffData.redacted}
-          defaultExpandLimit={4}
-          emptyMessage="No textual diff recorded for this turn."
-        />
+      {:else if fileListData}
+        {#if fileListData.truncated}
+          <div class="rounded border border-warn/35 bg-warn/10 px-2 py-1.5 text-micro text-textMuted">
+            Changed file list was truncated at the capture limit.
+          </div>
+        {/if}
+
+        {#if fileListData.files.length === 0}
+          <div class="rounded border border-border/65 px-2.5 py-2 text-micro text-textMuted">
+            No files changed in this turn.
+          </div>
+        {:else}
+          <div class="flex items-center justify-between gap-2 text-micro font-mono text-textMuted">
+            <span>
+              {fileListData.files.length} {fileListData.files.length === 1 ? "file" : "files"}
+            </span>
+            <span>Click a file to load its redacted patch</span>
+          </div>
+
+          {#if fileListData.files.length > 5}
+            <div class="flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
+              <Filter size={11} class="shrink-0 text-textMuted" />
+              <input
+                bind:value={fileFilter}
+                type="text"
+                placeholder="Filter changed files…"
+                aria-label="Filter changed files"
+                class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
+              />
+            </div>
+          {/if}
+
+          <div class="space-y-1">
+            {#each filteredFiles as file (file.path)}
+              {@const isOpen = Boolean(expandedFiles[file.path])}
+              {@const patchState = filePatches[file.path]}
+              <div class="rounded border border-border/65 bg-background/60 overflow-hidden">
+                <button
+                  type="button"
+                  class="w-full flex items-center gap-1.5 px-2 py-1.5 text-left hover:bg-background transition-colors"
+                  aria-expanded={isOpen}
+                  onclick={() => toggleFile(file)}
+                >
+                  {#if isOpen}
+                    <ChevronDown size={11} class="shrink-0 text-textMuted" />
+                  {:else}
+                    <ChevronRight size={11} class="shrink-0 text-textMuted" />
+                  {/if}
+                  <span class="gp-chip shrink-0 font-mono" data-tone={statusToneFor(file.status)}>
+                    {statusCodeFor(file.status)}
+                  </span>
+                  <span
+                    class="min-w-0 flex-1 truncate font-mono text-micro text-text"
+                    title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}
+                  >
+                    {#if file.old_path}
+                      <span class="text-textMuted">{file.old_path} → </span>{file.path}
+                    {:else}
+                      {file.path}
+                    {/if}
+                  </span>
+                  <span class="shrink-0 font-mono text-micro text-textMuted">
+                    {#if file.binary}
+                      bin
+                    {:else}
+                      <span class="text-ok">+{file.additions}</span>
+                      <span class="text-danger">−{file.deletions}</span>
+                    {/if}
+                  </span>
+                </button>
+
+                {#if isOpen}
+                  <div class="bg-background/40 px-2 pb-2 pt-1">
+                    {#if patchState?.loading}
+                      <div class="py-1 text-micro text-textMuted">Loading file diff…</div>
+                    {:else if patchState?.error}
+                      <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
+                        <div>{patchState.error}</div>
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          onclick={() => void loadPatchForFile(file)}
+                        >
+                          Try again
+                        </button>
+                      </div>
+                    {:else if patchState?.diff}
+                      <UnifiedPatchView
+                        patch={patchState.diff.patch}
+                        truncated={patchState.diff.truncated}
+                        redacted={patchState.diff.redacted}
+                        defaultExpandLimit={1}
+                        emptyMessage="No textual diff recorded for this file."
+                      />
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
       {/if}
     </div>
   {:else}
