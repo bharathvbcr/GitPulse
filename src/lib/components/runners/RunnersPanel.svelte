@@ -26,6 +26,7 @@
     addRunner,
     bringBackRunnerSession,
     cleanupRunnerSession,
+    cloudVmProvisionReadiness,
     createProvisionedVm,
     formatCentsUsd,
     formatRunnerBytes,
@@ -106,8 +107,10 @@
   let cfgRegion = $state("us-east-1");
   let cfgProfile = $state("");
   let cfgOwnerTag = $state("solo");
+  let cfgIdentityFile = $state("");
   let cfgInstanceType = $state("t3.large");
   let cfgIdleSeconds = $state("3600");
+  const cloudReadiness = $derived(cloudVmProvisionReadiness(budget));
 
   // Provision VM form
   let vmAlias = $state("");
@@ -143,7 +146,8 @@
         cfgRegion = nextCfg.region || "us-east-1";
         cfgProfile = nextCfg.profile || "";
         cfgOwnerTag = nextCfg.owner_tag || "solo";
-        cfgInstanceType = nextCfg.instance_type ?? "t3.large";
+        cfgIdentityFile = nextCfg.identity_file ?? "";
+        cfgInstanceType = nextCfg.configured ? (nextCfg.instance_type ?? "") : (nextCfg.instance_type ?? "t3.large");
         cfgIdleSeconds = String(nextCfg.idle_destroy_after_s ?? 3600);
         budgetCapDollars = String(Math.round((nextCfg.monthly_budget_cap_cents || nextBudget.monthly_cap_cents || 5000) / 100));
       }
@@ -383,7 +387,8 @@
       profile: cfgProfile.trim(),
       owner_tag: cfgOwnerTag.trim() || "solo",
       monthly_budget_cap_cents: capCents,
-      instance_type: cfgInstanceType.trim() || null,
+      identity_file: cfgIdentityFile.trim(),
+      instance_type: cfgInstanceType.trim(),
       idle_destroy_after_s: idle.value,
     };
     busyId = "save-cloud-cfg";
@@ -391,6 +396,8 @@
     notice = null;
     try {
       cloudConfig = await saveCloudVmsConfig(input);
+      cfgIdentityFile = cloudConfig.identity_file ?? "";
+      cfgInstanceType = cloudConfig.instance_type ?? "";
       budget = await setProvisionBudget(capCents);
       notice = `Saved BYOK AWS cloud-vms.json (${cloudConfig.region}, cap ${formatCentsUsd(capCents)}/mo).`;
     } catch (err) {
@@ -694,6 +701,23 @@
       </h4>
 
       {#if budget}
+        <div
+          class="gp-notice text-meta flex flex-col gap-0.5"
+          data-tone={cloudReadiness.tone}
+          role="status"
+          data-testid="cloud-helper-status"
+        >
+          <div class="font-medium">{cloudReadiness.summary}</div>
+          {#if cloudReadiness.detail}
+            <div class="text-micro opacity-90">{cloudReadiness.detail}</div>
+          {/if}
+          {#if !budget.helper_available}
+            <div class="text-micro opacity-80">
+              You can still review and save <code class="font-mono">cloud-vms.json</code> below; click Refresh after installing the helper.
+            </div>
+          {/if}
+        </div>
+
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
             <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
@@ -725,6 +749,14 @@
           <input type="number" min="1" class="gp-field" placeholder="Monthly cap ($)" bind:value={budgetCapDollars} aria-label="Monthly budget cap USD" />
           <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={cfgIdleSeconds} aria-label="Idle destroy seconds" />
         </div>
+        <input
+          type="text"
+          class="gp-field font-mono text-micro"
+          placeholder="SSH identity file path (e.g. /Users/you/.ssh/id_ed25519)"
+          bind:value={cfgIdentityFile}
+          aria-label="SSH identity file path"
+          data-testid="cloud-identity-file-input"
+        />
         <div class="flex justify-end">
           <button type="submit" class="gp-btn" data-size="sm" disabled={busyId === "save-cloud-cfg"} data-testid="cloud-config-save">
             Save Cloud VM config
@@ -759,7 +791,8 @@
             class="gp-btn"
             data-variant="primary"
             data-size="sm"
-            disabled={!vmAlias.trim() || !vmLabel.trim() || busyId === "provision-vm"}
+            disabled={!cloudReadiness.ready || !vmAlias.trim() || !vmLabel.trim() || busyId === "provision-vm"}
+            title={!cloudReadiness.ready ? cloudReadiness.summary : undefined}
             data-testid="provision-create-btn"
           >
             <Cpu size={11} />

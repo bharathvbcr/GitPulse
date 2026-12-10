@@ -1274,7 +1274,11 @@ impl RunnerService {
         format!("${:.2}/hr", (cents as f64) / 100.0)
     }
 
-    fn budget_view(file: &RunnersFile) -> ProvisionBudgetView {
+    fn budget_view_with(
+        file: &RunnersFile,
+        helper: Option<PathBuf>,
+        config_result: Result<Option<provision::CloudVmsConfig>, String>,
+    ) -> ProvisionBudgetView {
         let cap = file.provision_budget.as_ref();
         let monthly_cap_cents = cap.map_or(0, |c| c.monthly_cap_cents);
         let current_spend_cents = cap.map_or(0, |c| c.current_spend_cents);
@@ -1305,20 +1309,43 @@ impl RunnerService {
                 })
             })
             .collect();
+        let helper_available = helper.is_some();
+        let helper_path = helper.map(|p| p.to_string_lossy().into_owned());
+        let helper_guidance = (!helper_available).then(super::cloud::helper_guidance);
+        let (identity_file_configured, public_key_ready, public_key_problem) = match config_result {
+            Ok(Some(cfg)) => super::cloud::check_public_key_readiness(cfg.identity_file.as_deref()),
+            Ok(None) => super::cloud::check_public_key_readiness(None),
+            Err(problem) => (false, false, Some(problem)),
+        };
         ProvisionBudgetView {
             cap_set,
             monthly_cap_cents,
             current_spend_cents,
             remaining_cents,
             vms,
+            helper_available,
+            helper_path,
+            helper_guidance,
+            identity_file_configured,
+            public_key_ready,
+            public_key_problem,
         }
+    }
+
+    fn budget_view(&self, file: &RunnersFile) -> ProvisionBudgetView {
+        let helper = super::cloud::resolve_helper_here();
+        let config_result = match self.cloud_vms_config_dir() {
+            Ok(dir) => provision::load_cloud_vms_config_in_dir(&dir),
+            Err(_) => Ok(None),
+        };
+        Self::budget_view_with(file, helper, config_result)
     }
 
     /// Reads the Cloud VM monthly budget status and provisioned VM list.
     pub fn provision_budget_status(&self) -> Result<ProvisionBudgetView, RunnerError> {
         self.gate_cloud_vms()?;
         let file = self.load()?;
-        Ok(Self::budget_view(&file))
+        Ok(self.budget_view(&file))
     }
 
     fn cloud_vms_config_dir(&self) -> Result<PathBuf, RunnerError> {
@@ -1397,7 +1424,7 @@ impl RunnerService {
                 current_spend_cents,
                 hard_stop: Some(true),
             });
-            Ok(Self::budget_view(file))
+            Ok(self.budget_view(file))
         })?;
         Ok(view)
     }
@@ -4119,4 +4146,151 @@ fn classify_git_transport(message: &str) -> RunnerRefusal {
             ssh::stderr_tail(message.as_bytes())
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_service(dir: &Path) -> RunnerService {
+        RunnerService::new(Deps {
+            state_path: Some(dir.join("runners.json")),
+            ssh: SshEnv {
+                ssh: PathBuf::from("/usr/bin/false"),
+                config_file: Some(dir.join("ssh_config")),
+                known_hosts_file: None,
+                control_dir: None,
+            },
+            multiplexing_note: None,
+            confirm: Arc::new(|_, _| false),
+            clock: Arc::new(|| 1_700_000_000_000),
+            max_bundle_bytes: 1024 * 1024,
+            provisioner: None,
+            tokens: Arc::new(mac_signin::NoTokens),
+        })
+    }
+
+    #[test]
+    fn budget_view_reports_helper_status_guidance_and_public_key_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = RunnersFile::default();
+
+        // Missing helper and missing cloud-vms.json.
+        let missing = RunnerService::budget_view_with(&file, None, Ok(None));
+        assert!(!missing.helper_available);
+        assert!(missing.helper_path.is_none());
+        let guidance = missing.helper_guidance.as_deref().unwrap_or("");
+        assert!(guidance.contains(super::super::cloud::HELPER_NAME));
+        assert!(guidance.contains(super::super::cloud::HELPER_ENV));
+        assert!(!missing.identity_file_configured);
+        assert!(!missing.public_key_ready);
+        assert!(missing.public_key_problem.is_some());
+
+        // Helper present, identity_file set, but .pub file missing.
+        let key_path = dir.path().join("id_ed25519");
+        let cfg = provision::CloudVmsConfig {
+            version: 1,
+            provider: "aws".into(),
+            region: "us-east-1".into(),
+            profile: Some("byok".into()),
+            owner_tag: "solo".into(),
+            monthly_budget_cap_cents: 5000,
+            identity_file: Some(key_path.to_string_lossy().into_owned()),
+            user: None,
+            arch: None,
+            subnet_id: None,
+            security_group_ids: Vec::new(),
+            instance_type: Some("t3.large".into()),
+            idle_destroy_after_s: Some(3600),
+            max_lifetime_s: None,
+        };
+        let helper_path = dir.path().join("gitpulse-cloud");
+        let missing_pub = RunnerService::budget_view_with(
+            &file,
+            Some(helper_path.clone()),
+            Ok(Some(cfg.clone())),
+        );
+        assert!(missing_pub.helper_available);
+        assert_eq!(
+            missing_pub.helper_path.as_deref(),
+            Some(helper_path.to_string_lossy().as_ref())
+        );
+        assert!(missing_pub.helper_guidance.is_none());
+        assert!(missing_pub.identity_file_configured);
+        assert!(!missing_pub.public_key_ready);
+        assert!(missing_pub
+            .public_key_problem
+            .as_deref()
+            .is_some_and(|p| p.contains(".pub")));
+
+        // Writing a readable .pub key marks public_key_ready = true.
+        std::fs::write(
+            format!("{}.pub", key_path.display()),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample user@host\n",
+        )
+        .unwrap();
+        let ready = RunnerService::budget_view_with(&file, Some(helper_path), Ok(Some(cfg)));
+        assert!(ready.helper_available);
+        assert!(ready.identity_file_configured);
+        assert!(ready.public_key_ready);
+        assert!(ready.public_key_problem.is_none());
+    }
+
+    #[test]
+    fn save_cloud_vms_config_preserves_manual_fields_and_updates_readiness() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = test_service(dir.path());
+        let key_path = dir.path().join("id_ed25519");
+        std::fs::write(
+            format!("{}.pub", key_path.display()),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample user@host\n",
+        )
+        .unwrap();
+
+        // Seed cloud-vms.json with manual fields.
+        svc.save_cloud_vms_config(provision::CloudVmsConfigInput {
+            provider: "aws".into(),
+            region: "us-east-1".into(),
+            profile: "byok".into(),
+            owner_tag: "solo".into(),
+            monthly_budget_cap_cents: 5000,
+            identity_file: Some(key_path.to_string_lossy().into_owned()),
+            user: Some("ubuntu".into()),
+            arch: Some("x86_64".into()),
+            subnet_id: Some("subnet-0123456789abcdef0".into()),
+            security_group_ids: vec!["sg-0123456789abcdef0".into()],
+            instance_type: Some("t3.large".into()),
+            idle_destroy_after_s: Some(3600),
+            max_lifetime_s: Some(14_400),
+        })
+        .unwrap();
+
+        // Subsequent UI save omitting manual fields keeps them intact.
+        let saved = svc
+            .save_cloud_vms_config(provision::CloudVmsConfigInput {
+                provider: "aws".into(),
+                region: "eu-west-1".into(),
+                profile: "byok-eu".into(),
+                owner_tag: "solo".into(),
+                monthly_budget_cap_cents: 7500,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(saved.region, "eu-west-1");
+        assert_eq!(saved.monthly_budget_cap_cents, 7500);
+        assert_eq!(
+            saved.identity_file.as_deref(),
+            Some(key_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(saved.user.as_deref(), Some("ubuntu"));
+        assert_eq!(saved.arch.as_deref(), Some("x86_64"));
+        assert_eq!(saved.subnet_id.as_deref(), Some("subnet-0123456789abcdef0"));
+        assert_eq!(saved.security_group_ids, vec!["sg-0123456789abcdef0"]);
+        assert_eq!(saved.max_lifetime_s, Some(14_400));
+
+        let status = svc.provision_budget_status().unwrap();
+        assert!(status.identity_file_configured);
+        assert!(status.public_key_ready);
+        assert!(status.public_key_problem.is_none());
+    }
 }

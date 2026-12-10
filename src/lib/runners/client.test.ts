@@ -9,6 +9,7 @@ import {
   addRunner,
   bringBackRunnerSession,
   cleanupRunnerSession,
+  cloudVmProvisionReadiness,
   createProvisionedVm,
   formatCentsUsd,
   formatRunnerBytes,
@@ -193,9 +194,57 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       profile: "byok",
       owner_tag: "solo",
       monthly_budget_cap_cents: 5000,
+      identity_file: "/Users/dev/.ssh/id_ed25519",
     };
     await saveCloudVmsConfig(config);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_save_cloud_vms_config", { config });
+  });
+
+  it("computes Cloud VM provision readiness from helper and public key state", () => {
+    const base = {
+      cap_set: true,
+      monthly_cap_cents: 5000,
+      current_spend_cents: 0,
+      remaining_cents: 5000,
+      vms: [],
+      helper_available: false,
+      helper_path: null,
+      helper_guidance: "Install gitpulse-cloud beside the executable or set WAYLODE_CLOUD_PATH.",
+      identity_file_configured: false,
+      public_key_ready: false,
+      public_key_problem: "Configure an SSH identity_file path in cloud-vms.json.",
+    };
+
+    expect(cloudVmProvisionReadiness(null).ready).toBe(false);
+
+    const missingHelper = cloudVmProvisionReadiness(base);
+    expect(missingHelper.ready).toBe(false);
+    expect(missingHelper.tone).toBe("warn");
+    expect(missingHelper.summary).toContain("gitpulse-cloud");
+    expect(missingHelper.detail).toContain("WAYLODE_CLOUD_PATH");
+
+    const missingKey = cloudVmProvisionReadiness({
+      ...base,
+      helper_available: true,
+      helper_path: "/usr/local/bin/gitpulse-cloud",
+      helper_guidance: null,
+    });
+    expect(missingKey.ready).toBe(false);
+    expect(missingKey.tone).toBe("warn");
+    expect(missingKey.detail).toContain("identity_file");
+
+    const ready = cloudVmProvisionReadiness({
+      ...base,
+      helper_available: true,
+      helper_path: "/usr/local/bin/gitpulse-cloud",
+      helper_guidance: null,
+      identity_file_configured: true,
+      public_key_ready: true,
+      public_key_problem: null,
+    });
+    expect(ready.ready).toBe(true);
+    expect(ready.tone).toBe("ok");
+    expect(ready.detail).toContain("/usr/local/bin/gitpulse-cloud");
   });
   it("approves hosts and folders and the Mac sign-in with the exact Rust param names", async () => {
     invokeMock.mockResolvedValue({});

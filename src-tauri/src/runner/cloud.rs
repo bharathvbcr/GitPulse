@@ -369,6 +369,14 @@ pub(crate) fn resolve_helper_here() -> Option<PathBuf> {
     )
 }
 
+/// User-facing guidance explaining how to supply the optional `gitpulse-cloud`
+/// helper binary when it is not installed.
+pub(crate) fn helper_guidance() -> String {
+    format!(
+        "Install the optional {HELPER_NAME} helper beside the Waylode executable or set {HELPER_ENV} to its path."
+    )
+}
+
 #[cfg(unix)]
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
@@ -632,7 +640,7 @@ impl CloudProvisioner {
     }
 }
 
-fn read_public_key(identity_file: &str) -> Result<String, String> {
+pub(crate) fn read_public_key(identity_file: &str) -> Result<String, String> {
     let path = format!("{identity_file}.pub");
     let file = std::fs::File::open(&path)
         .map_err(|e| format!("The public key {path} could not be opened ({}).", e.kind()))?;
@@ -645,6 +653,27 @@ fn read_public_key(identity_file: &str) -> Result<String, String> {
         .find(|line| !line.is_empty())
         .map(str::to_string)
         .ok_or_else(|| format!("The public key {path} is empty."))
+}
+
+/// Verifies whether `identity_file` is configured and its matching `.pub` file
+/// is readable without ever returning key material.
+pub(crate) fn check_public_key_readiness(
+    identity_file: Option<&str>,
+) -> (bool, bool, Option<String>) {
+    let Some(trimmed) = identity_file.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (
+            false,
+            false,
+            Some(
+                "Configure an SSH identity_file path in cloud-vms.json before provisioning a Cloud VM."
+                    .to_string(),
+            ),
+        );
+    };
+    match read_public_key(trimmed) {
+        Ok(_) => (true, true, None),
+        Err(problem) => (true, false, Some(problem)),
+    }
 }
 
 /// A fresh EC2 `ClientToken`: a retry of the same call reuses it, a new
