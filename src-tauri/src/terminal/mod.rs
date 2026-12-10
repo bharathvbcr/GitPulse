@@ -295,6 +295,11 @@ pub const SHED_NOTICE: &str = "Terminal output was skipped while this window was
 /// shedding no longer costs the process, only skipped output.
 pub const DEFAULT_OUTPUT_STALL: Duration = Duration::from_secs(30);
 
+/// How long an attached session must stay quiet before its output ring
+/// compacts `VecDeque` capacity back toward 64 KiB.
+#[cfg(unix)]
+const RING_IDLE_SHRINK_MS: u64 = 30_000;
+
 /// Output at least this large, read and still dry, is the front of a stream
 /// rather than an echo or a prompt, and is worth a short wait for more. Below
 /// it the reader sends at once: a typed character must not pay for batching.
@@ -6279,6 +6284,15 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if !closing && readiness.take_exit_hint() && child_has_exited(&thread_child)
                         {
                             break;
+                        }
+                        if !output_flow.is_detached()
+                            && clock_ms().saturating_sub(last_output_ms.load(Ordering::Relaxed))
+                                >= RING_IDLE_SHRINK_MS
+                        {
+                            thread_ring
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .shrink_if_idle();
                         }
                         // thread_master owns reader_fd until this thread exits.
                         // The kernel wakes this thread for output or for the

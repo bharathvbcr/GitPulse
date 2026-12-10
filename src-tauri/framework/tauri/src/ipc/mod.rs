@@ -36,7 +36,10 @@ pub use authority::{
 };
 #[cfg(feature = "dynamic-acl")]
 pub use capability_builder::{CapabilityBuilder, RuntimeCapability};
-pub use channel::{Channel, JavaScriptChannelId};
+pub use channel::{
+  Channel, DEFAULT_RAW_DIRECT_EXECUTE_THRESHOLD, JavaScriptChannelId,
+  raw_direct_execute_threshold, set_raw_direct_execute_threshold,
+};
 pub use command::{CommandArg, CommandItem, private};
 
 /// A closure that is run every time Tauri receives a message it doesn't explicitly handle.

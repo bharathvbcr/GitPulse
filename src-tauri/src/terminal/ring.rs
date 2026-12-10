@@ -25,6 +25,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// Bytes a ring keeps.
 pub const RING_BYTES: usize = OUTPUT_WINDOW;
 
+/// Target `VecDeque` capacity an attached, quiet session compacts back toward.
+pub(super) const RING_IDLE_TARGET_BYTES: usize = 64 * 1024;
+
 /// Somewhere a session's every output chunk is also copied, before it is
 /// routed and whatever the route: the terminal host's durable transcript
 /// (`host::transcripts`). The ring is the one place that sees all of a
@@ -141,7 +144,7 @@ impl Ring {
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self {
             mark: Arc::default(),
-            bytes: VecDeque::with_capacity(capacity.min(64 * 1024)),
+            bytes: VecDeque::with_capacity(capacity.min(RING_IDLE_TARGET_BYTES)),
             capacity,
             written: 0,
             detached_at: None,
@@ -190,8 +193,40 @@ impl Ring {
         Replay {
             bytes: self.bytes.iter().copied().collect(),
             lost_while_detached: produced.saturating_sub(self.bytes.len() as u64),
-            complete: self.written <= self.capacity as u64,
+            complete: self.written == self.bytes.len() as u64,
         }
+    }
+
+    /// Compacts `VecDeque` capacity back toward [`RING_IDLE_TARGET_BYTES`] when
+    /// an attached session stays quiet, keeping the newest bytes for replay.
+    /// Does nothing while detached so unseen output is never discarded.
+    pub(super) fn shrink_if_idle(&mut self) -> bool {
+        if self.detached_at.is_some() {
+            return false;
+        }
+        let target = self.capacity.min(RING_IDLE_TARGET_BYTES);
+        if self.bytes.capacity() <= target {
+            return false;
+        }
+        let drop_oldest = self.bytes.len().saturating_sub(target);
+        if drop_oldest > 0 {
+            self.bytes.drain(..drop_oldest);
+        }
+        self.bytes.shrink_to(target);
+        true
+    }
+
+    /// Read-only copy of the ring's buffered bytes without mutating attach state
+    /// (used for lazy in-process screen hydration on non-Unix targets).
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(super) fn snapshot_bytes(&self) -> Vec<u8> {
+        self.bytes.iter().copied().collect()
+    }
+
+    /// Current allocated capacity of the underlying buffer (for tests).
+    #[cfg(test)]
+    pub(super) fn allocated_capacity(&self) -> usize {
+        self.bytes.capacity()
     }
 
     /// Every byte ever appended, kept or not.
@@ -324,5 +359,42 @@ mod tests {
         assert_eq!(RING_BYTES, OUTPUT_WINDOW);
         assert!(lost_notice(3 * 1024 * 1024).contains("3.0 MiB"));
         assert!(lost_notice(2048).contains("2 KiB"));
+    }
+
+    #[test]
+    fn idle_shrink_compacts_attached_ring_and_preserves_replay_correctness() {
+        let mut ring = Ring::with_capacity(RING_BYTES);
+        // Fill past the 64 KiB idle target to force VecDeque capacity growth.
+        let burst: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+        ring.push(&burst);
+        let peak_cap = ring.allocated_capacity();
+        assert!(
+            peak_cap >= 256 * 1024,
+            "expected ring capacity to grow for 256 KiB burst, got {peak_cap}"
+        );
+
+        // While detached, idle shrink must not discard unseen output.
+        ring.detached();
+        assert!(!ring.shrink_if_idle());
+        assert_eq!(ring.allocated_capacity(), peak_cap);
+
+        // Once attached and quiet, idle shrink compacts back toward 64 KiB
+        // while keeping the newest tail bytes in order.
+        let _ = ring.attached();
+        assert!(ring.shrink_if_idle());
+        assert!(
+            ring.allocated_capacity() <= RING_IDLE_TARGET_BYTES * 2,
+            "expected ring capacity to compact toward 64 KiB, got {}",
+            ring.allocated_capacity()
+        );
+        // A second shrink when already compacted is a no-op (or already at target).
+        let replay = ring.attached();
+        assert_eq!(replay.bytes.len(), RING_IDLE_TARGET_BYTES);
+        assert_eq!(replay.bytes, &burst[burst.len() - RING_IDLE_TARGET_BYTES..]);
+        assert!(
+            !replay.complete,
+            "dropped oldest bytes during idle compaction"
+        );
+        assert_eq!(replay.lost_while_detached, 0);
     }
 }
