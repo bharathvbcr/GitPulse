@@ -1,6 +1,7 @@
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse } from "svelte/compiler";
 import { describe, expect, it } from "vitest";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -69,5 +70,173 @@ describe("segmented-control semantics", () => {
     expect(text).toContain('aria-label="After-image opacity"');
     expect(text).toContain('alt={`Before version of ${filePath}`}');
     expect(text).toContain('alt={`After version of ${filePath}`}');
+  });
+});
+
+interface AstAttribute {
+  type: string;
+  name?: string;
+  value?: unknown;
+}
+
+interface AstNode {
+  type: string;
+  name?: string;
+  start?: number;
+  end?: number;
+  raw?: string;
+  attributes?: AstAttribute[];
+  [key: string]: unknown;
+}
+
+function listSvelteFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...listSvelteFiles(fullPath));
+    } else if (entry.name.endsWith(".svelte")) {
+      results.push(fullPath);
+    }
+  }
+  return results.sort();
+}
+
+function getAttr(node: AstNode, name: string): AstAttribute | undefined {
+  return node.attributes?.find((attr) => attr.type === "Attribute" && attr.name === name);
+}
+
+function attrText(attr: AstAttribute | undefined, text: string): string | null {
+  if (!attr) return null;
+  if (attr.value === true) return "";
+  if (Array.isArray(attr.value)) {
+    return attr.value
+      .map((part: AstNode) =>
+        part.type === "Text"
+          ? (part.raw ?? "")
+          : text.slice(part.start ?? 0, part.end ?? 0),
+      )
+      .join("");
+  }
+  if (attr.value && typeof attr.value === "object") {
+    const expr = attr.value as AstNode;
+    return text.slice(expr.start ?? 0, expr.end ?? 0);
+  }
+  return null;
+}
+
+function normalizeExpr(raw: string | null): string | null {
+  if (raw == null) return null;
+  let value = raw.trim();
+  if (value.startsWith("{") && value.endsWith("}")) {
+    value = value.slice(1, -1).trim();
+  }
+  return value || null;
+}
+
+function hasLabelContent(node: AstNode): boolean {
+  if (node.type === "Text" && (node.raw ?? "").trim().length > 0) return true;
+  if (node.type === "ExpressionTag") return true;
+  if (
+    node.type === "RegularElement" &&
+    (node.name === "input" || node.name === "select" || node.name === "textarea")
+  ) {
+    return false;
+  }
+  for (const [key, val] of Object.entries(node)) {
+    if (key === "attributes") continue;
+    if (Array.isArray(val) && val.some((child) => child && typeof child === "object" && "type" in child && hasLabelContent(child as AstNode))) {
+      return true;
+    }
+    if (val && typeof val === "object" && "type" in val && hasLabelContent(val as AstNode)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+describe("form-control accessible-name contract", () => {
+  it("gives every visible <input>, <select>, and <textarea> in src/lib/components a programmatic accessible name", () => {
+    const violations: string[] = [];
+
+    for (const file of listSvelteFiles(here)) {
+      const rel = relative(here, file).replaceAll("\\", "/");
+      const text = readFileSync(file, "utf8");
+      const ast = parse(text, { modern: true }) as unknown as { fragment: AstNode };
+
+      const labelForTargets = new Set<string>();
+      const collectLabels = (node: AstNode) => {
+        if (node.type === "RegularElement" && node.name === "label") {
+          const target = normalizeExpr(attrText(getAttr(node, "for"), text));
+          if (target) labelForTargets.add(target);
+        }
+        for (const val of Object.values(node)) {
+          if (Array.isArray(val)) {
+            for (const child of val) {
+              if (child && typeof child === "object" && "type" in child) {
+                collectLabels(child as AstNode);
+              }
+            }
+          } else if (val && typeof val === "object" && "type" in val) {
+            collectLabels(val as AstNode);
+          }
+        }
+      };
+      collectLabels(ast.fragment);
+
+      const visit = (node: AstNode, wrappingLabel: AstNode | null) => {
+        const nextLabel =
+          node.type === "RegularElement" && node.name === "label" ? node : wrappingLabel;
+
+        if (
+          node.type === "RegularElement" &&
+          (node.name === "input" || node.name === "select" || node.name === "textarea")
+        ) {
+          const typeValue = attrText(getAttr(node, "type"), text)?.trim();
+          const ariaHidden = normalizeExpr(attrText(getAttr(node, "aria-hidden"), text));
+          if (!(node.name === "input" && typeValue === "hidden") && ariaHidden !== "true") {
+            const ariaLabel = attrText(getAttr(node, "aria-label"), text)?.trim();
+            const ariaLabelledby = attrText(getAttr(node, "aria-labelledby"), text)?.trim();
+            const idValue = normalizeExpr(attrText(getAttr(node, "id"), text));
+            const hasForLabel = idValue !== null && labelForTargets.has(idValue);
+            const hasWrappingLabel = wrappingLabel !== null && hasLabelContent(wrappingLabel);
+
+            if (!ariaLabel && !ariaLabelledby && !hasForLabel && !hasWrappingLabel) {
+              const line = text.slice(0, node.start ?? 0).split("\n").length;
+              violations.push(`${rel}:${line} <${node.name}> is missing an accessible name`);
+            }
+          }
+        }
+
+        for (const val of Object.values(node)) {
+          if (Array.isArray(val)) {
+            for (const child of val) {
+              if (child && typeof child === "object" && "type" in child) {
+                visit(child as AstNode, nextLabel);
+              }
+            }
+          } else if (val && typeof val === "object" && "type" in val) {
+            visit(val as AstNode, nextLabel);
+          }
+        }
+      };
+      visit(ast.fragment, null);
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it("pairs TerminalSettingsSection controls with semantic <label for> elements and aria-valuetext", () => {
+    const text = source("settings/TerminalSettingsSection.svelte");
+    expect(text).toContain("$props.id()");
+    expect(text).toContain("for={`${uid}-launcher`}");
+    expect(text).toContain("id={`${uid}-launcher`}");
+    expect(text).toContain("for={`${uid}-font-size`}");
+    expect(text).toContain("id={`${uid}-font-size`}");
+    expect(text).toContain("aria-valuetext={`${$interfaceStore.terminalFontSize}px`}");
+    expect(text).toContain("for={`${uid}-shell-scrollback`}");
+    expect(text).toContain("id={`${uid}-shell-scrollback`}");
+    expect(text).toContain("for={`${uid}-agent-scrollback`}");
+    expect(text).toContain("id={`${uid}-agent-scrollback`}");
   });
 });

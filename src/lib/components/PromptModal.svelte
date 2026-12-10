@@ -98,6 +98,7 @@
             bind:value
             type="text"
             placeholder={options.mode === "text" ? options.placeholder ?? "" : ""}
+            aria-label={options.title || "Prompt input"}
             class="gp-field w-full"
             aria-invalid={problem ? "true" : undefined}
             oninput={() => {

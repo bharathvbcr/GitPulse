@@ -20,6 +20,7 @@
    * three share one lazily loaded chunk.
    */
   let { part }: { part: "dock" | "type" | "input" } = $props();
+  const uid = $props.id();
 
   const DOCK_POSITIONS: readonly { value: TerminalDockPosition; label: string; title: string }[] = [
     { value: "bottom", label: "Bottom", title: "Dock beneath the active workspace pane" },
@@ -44,10 +45,11 @@
     </div>
     <div class="flex items-center justify-between gap-4">
       <div>
-        <div class="text-xs font-medium text-textPrimary">Default new tab</div>
+        <label for={`${uid}-launcher`} class="block text-xs font-medium text-textPrimary">Default new tab</label>
         <p class="text-micro text-textMuted">Session type started by + and {shortcutTextLabel("⌃`", $hostPlatform.os)} when empty.</p>
       </div>
       <select
+        id={`${uid}-launcher`}
         class="gp-select text-xs"
         value={$interfaceStore.terminalLauncher}
         onchange={(e) => interfaceStore.setTerminalLauncher((e.currentTarget as HTMLSelectElement).value as any)}
@@ -62,23 +64,26 @@
   <section class="gp-card p-4 flex flex-col gap-3">
     <h3 class="gp-label">Typography &amp; Buffer</h3>
     <div class="flex items-center justify-between gap-4">
-      <div class="text-xs font-medium text-textPrimary">
+      <label for={`${uid}-font-size`} class="text-xs font-medium text-textPrimary">
         Terminal font size ({$interfaceStore.terminalFontSize}px)
-      </div>
+      </label>
       <input
+        id={`${uid}-font-size`}
         type="range"
         min={TERMINAL_FONT_MIN}
         max={TERMINAL_FONT_MAX}
         step={1}
         value={$interfaceStore.terminalFontSize}
+        aria-valuetext={`${$interfaceStore.terminalFontSize}px`}
         oninput={(e) => interfaceStore.setTerminalFontSize(Number((e.currentTarget as HTMLInputElement).value))}
       />
     </div>
     <div class="flex items-center justify-between gap-4">
-      <div class="text-xs font-medium text-textPrimary">
+      <label for={`${uid}-shell-scrollback`} class="text-xs font-medium text-textPrimary">
         Shell scrollback ({$interfaceStore.terminalScrollback} rows)
-      </div>
+      </label>
       <input
+        id={`${uid}-shell-scrollback`}
         type="number"
         class="gp-field text-xs w-28"
         data-size="sm"
@@ -90,10 +95,11 @@
       />
     </div>
     <div class="flex items-center justify-between gap-4">
-      <div class="text-xs font-medium text-textPrimary">
+      <label for={`${uid}-agent-scrollback`} class="text-xs font-medium text-textPrimary">
         Agent session scrollback ({$interfaceStore.terminalAgentScrollback} rows)
-      </div>
+      </label>
       <input
+        id={`${uid}-agent-scrollback`}
         type="number"
         class="gp-field text-xs w-28"
         data-size="sm"

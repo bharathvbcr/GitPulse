@@ -1355,6 +1355,7 @@
         bind:value={query}
         oninput={(e) => applyFilter(e.currentTarget.value)}
         placeholder="Filter branches…"
+        aria-label="Filter branches"
         class="w-full bg-transparent text-xs text-textPrimary placeholder:text-faint focus:outline-hidden"
       />
       {#if query}

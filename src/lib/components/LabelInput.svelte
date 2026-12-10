@@ -58,6 +58,7 @@
     value={draft}
     {disabled}
     {placeholder}
+    aria-label={placeholder || "Add a label"}
     maxlength={maxlength}
     oninput={(event) => { draft = event.currentTarget.value; }}
     onkeydown={onKeydown}
