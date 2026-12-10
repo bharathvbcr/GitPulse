@@ -406,22 +406,17 @@
   let ROW_HEIGHT = $derived(
     scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)),
   );
-  /**
-   * How many diff lines may be wrapped at once.
-   *
-   * Wrapping makes rows variable-height, and variable-height rows cannot be
-   * windowed against a fixed `rowHeight` — that is what produced overlapping
-   * rows whose first and last wrapped segments were clipped away, hiding code
-   * rather than reflowing it. So a wrapped diff renders in full, and the cap
-   * is what keeps "renders in full" from meaning a hundred thousand rows.
-   *
-   * Diffs read closely enough to want wrapping are small; a diff larger than
-   * this is being skimmed, and skimming works better unwrapped anyway.
-   */
-  const WRAP_MAX_LINES = 4_000;
   const OVERSCAN = 20;
   /** Beyond this, even the light parse stops being worth its memory. */
   const MAX_RENDER_LINES = 300_000;
+  /**
+   * How many diff lines may be wrapped at once.
+   *
+   * VirtualList now supports variable-height virtualization via `variableHeight`,
+   * so wrapped diffs stay windowed all the way up to `MAX_RENDER_LINES` without
+   * falling back to mounting every row in normal flow.
+   */
+  const WRAP_MAX_LINES = MAX_RENDER_LINES;
   /**
    * Syntax highlighting is per visible row, but the tokenizer still has to
    * run over every row that scrolls past. Past this the diff is being
@@ -3006,7 +3001,8 @@
           <VirtualList
             items={lines}
             rowHeight={ROW_HEIGHT}
-            virtualize={!wrapping}
+            virtualize={true}
+            variableHeight={wrapping}
             overscan={OVERSCAN}
             contentWidth={!wrapping}
             bind:scrollTop={unifiedScroll}
@@ -3023,7 +3019,8 @@
           <VirtualList
             items={splitRows}
             rowHeight={ROW_HEIGHT}
-            virtualize={!wrapping}
+            virtualize={true}
+            variableHeight={wrapping}
             overscan={OVERSCAN}
             contentWidth={!wrapping}
             bind:scrollTop={splitScroll}
