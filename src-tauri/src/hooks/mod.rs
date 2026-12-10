@@ -2835,13 +2835,28 @@ pub fn run_command_gate(input: &HookInput) -> HookOutput {
 }
 
 /// Judges a command an orchestrated child terminal is about to run (`spawn`
-/// initial `command`, or `send` input line) using the exact same [`signal_guard`]
-/// and [`command_gate_with`] path as interactive `PreToolUse` hooks, with bypass
-/// disabled. Both `Deny` and `Ask` refuse here because a background PTY write
-/// has no interactive approval prompt; any `system_message` notice (such as an
-/// absent harness or warning rung) is returned so callers surface non-checks
-/// honestly rather than reporting them as clean passes.
-pub(crate) fn gate_child_command(cwd: &str, command: &str) -> Result<Option<String>, String> {
+/// initial `command`, `exec`, or `send` input line) using the exact same
+/// [`signal_guard`] and [`command_gate_with`] path as interactive `PreToolUse`
+/// hooks, with bypass disabled, plus application-layer worktree boundary checks
+/// against `authorized_worktree_root`. Both `Deny` and `Ask` refuse here
+/// because a background PTY write has no interactive approval prompt; any
+/// `system_message` notice (such as an absent harness or warning rung) is
+/// returned so callers surface non-checks honestly rather than reporting them
+/// as clean passes.
+///
+/// Security note: under [`crate::isolation::policy::IsolationPosture::Native`],
+/// application-layer command gating catches direct out-of-worktree navigation
+/// (`cd`/`pushd`) and file/redirection arguments, and stops multi-step drift
+/// across turns, but it cannot prevent a single obfuscated or subshell command
+/// (e.g. dynamic variable expansion, `eval`, or interpreter scripts) from
+/// writing outside the worktree. Enable `Contained` or `Container` isolation
+/// posture when OS-level filesystem containment is required.
+pub(crate) fn gate_child_command(
+    cwd: &str,
+    authorized_worktree_root: &std::path::Path,
+    command: &str,
+) -> Result<Option<String>, String> {
+    worktree_command_guard::check(cwd, authorized_worktree_root, command)?;
     let input = HookInput {
         hook_event_name: PRE_TOOL_USE.to_string(),
         cwd: cwd.to_string(),
@@ -2878,6 +2893,341 @@ pub(crate) fn gate_child_command(cwd: &str, command: &str) -> Result<Option<Stri
         .system_message
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty()))
+}
+
+/// Application-layer worktree boundary guard for child shell commands.
+///
+/// Verifies that the shell's `cwd` is inside `authorized_worktree_root` and
+/// rejects shell navigation (`cd`, `pushd`), file arguments, `--flag=path`
+/// options, and redirections that resolve outside `authorized_worktree_root`.
+///
+/// Limitation: application-layer inspection cannot prevent a single obfuscated
+/// or subshell command from writing outside the worktree when the host runs
+/// under `IsolationPosture::Native`; use `Contained` or `Container` posture
+/// for OS-enforced filesystem isolation.
+mod worktree_command_guard {
+    use std::path::{Component, Path, PathBuf};
+
+    use super::ref_guard::{is_env_assignment, split_segments_and_substitutions, tokenize_segment};
+
+    const MAX_RECURSION_DEPTH: usize = 8;
+
+    fn is_safe_virtual_device(raw: &str) -> bool {
+        matches!(
+            raw,
+            "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/stdin" | "/dev/zero"
+        )
+    }
+
+    fn is_url_like(raw: &str) -> bool {
+        raw.contains("://") || raw.starts_with("git@")
+    }
+
+    fn normalize_lexical(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            match comp {
+                Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+                Component::RootDir => out.push(comp.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !out.pop() {
+                        out.push(comp.as_os_str());
+                    }
+                }
+                Component::Normal(part) => out.push(part),
+            }
+        }
+        out
+    }
+
+    /// Resolves `raw` relative to `base_cwd`, normalizing `.` and `..` and
+    /// canonicalizing the deepest existing ancestor so symlink escapes are
+    /// caught even when the target leaf does not yet exist.
+    fn resolve_path(base_cwd: &Path, raw: &str) -> Result<PathBuf, String> {
+        let expanded = if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    format!("worktree_boundary_violation: home-relative path '{raw}' targets outside the authorized worktree")
+                })?;
+            if raw == "~" {
+                home
+            } else {
+                home.join(&raw[2..])
+            }
+        } else {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base_cwd.join(p)
+            }
+        };
+
+        let normalized = normalize_lexical(&expanded);
+        if let Ok(canon) = std::fs::canonicalize(&normalized) {
+            return Ok(canon);
+        }
+
+        let mut existing = normalized.as_path();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        while !existing.exists() {
+            if let Some(name) = existing.file_name() {
+                suffix.push(name.to_os_string());
+            } else {
+                break;
+            }
+            match existing.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
+                _ => break,
+            }
+        }
+        let mut resolved =
+            std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+        for part in suffix.into_iter().rev() {
+            resolved.push(part);
+        }
+        Ok(normalize_lexical(&resolved))
+    }
+
+    fn strip_redirection_prefix(token: &str) -> Option<&str> {
+        // Handle tokens like `>file`, `>>file`, `<file`, `2>/tmp/err`, `&>out`, `1>>../out`.
+        let bytes = token.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b'&' {
+            idx += 1;
+        }
+        if idx >= bytes.len() || !matches!(bytes[idx], b'>' | b'<') {
+            return None;
+        }
+        let op = bytes[idx];
+        idx += 1;
+        if idx < bytes.len() && bytes[idx] == op {
+            idx += 1;
+        }
+        if idx < bytes.len() && bytes[idx] == b'&' {
+            // e.g. `2>&1` (fd dup, not a file path)
+            return Some("");
+        }
+        Some(&token[idx..])
+    }
+
+    fn looks_like_path_token(raw: &str) -> bool {
+        if raw.is_empty() || is_url_like(raw) || is_safe_virtual_device(raw) {
+            return false;
+        }
+        if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
+            return true;
+        }
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            return true;
+        }
+        p.components().any(|c| matches!(c, Component::ParentDir))
+    }
+
+    fn check_candidate_path(
+        sim_cwd: &Path,
+        canonical_root: &Path,
+        raw: &str,
+        context: &str,
+    ) -> Result<PathBuf, String> {
+        if is_safe_virtual_device(raw) {
+            return Ok(sim_cwd.to_path_buf());
+        }
+        let resolved = resolve_path(sim_cwd, raw)?;
+        if !resolved.starts_with(canonical_root) {
+            return Err(format!(
+                "worktree_boundary_violation: {context} '{raw}' resolves to '{}', outside authorized worktree root '{}'",
+                resolved.display(),
+                canonical_root.display()
+            ));
+        }
+        Ok(resolved)
+    }
+
+    fn check_command_recursive(
+        sim_cwd: &mut PathBuf,
+        canonical_root: &Path,
+        command: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > MAX_RECURSION_DEPTH {
+            return Ok(());
+        }
+        let (segments, substitutions) = split_segments_and_substitutions(command);
+
+        for segment in segments {
+            let tokens = tokenize_segment(&segment);
+            if tokens.is_empty() {
+                continue;
+            }
+            let mut idx = 0;
+            while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
+                idx += 1;
+            }
+            if idx >= tokens.len() {
+                continue;
+            }
+            // Skip common wrapper prefixes (`command`, `builtin`, `exec`, `env`, `sudo`, `time`).
+            while idx < tokens.len()
+                && matches!(
+                    tokens[idx].as_str(),
+                    "command" | "builtin" | "exec" | "time" | "noglob" | "nohup"
+                )
+            {
+                idx += 1;
+            }
+            if idx >= tokens.len() {
+                continue;
+            }
+
+            let cmd = tokens[idx].as_str();
+            let args = &tokens[idx + 1..];
+
+            if matches!(cmd, "cd" | "pushd") {
+                let mut target: Option<&str> = None;
+                let mut end_of_flags = false;
+                for arg in args {
+                    if !end_of_flags && arg == "--" {
+                        end_of_flags = true;
+                        continue;
+                    }
+                    if !end_of_flags && arg.starts_with('-') && arg != "-" {
+                        continue;
+                    }
+                    target = Some(arg.as_str());
+                    break;
+                }
+                match target {
+                    None => {
+                        // Bare `cd` / `pushd` navigates to `$HOME`, which escapes the worktree.
+                        let _ = check_candidate_path(sim_cwd, canonical_root, "~", cmd)?;
+                    }
+                    Some("-") => {
+                        return Err(format!(
+                            "worktree_boundary_violation: '{cmd} -' switches to $OLDPWD which cannot be verified inside authorized worktree root '{}'",
+                            canonical_root.display()
+                        ));
+                    }
+                    Some(dir) => {
+                        let next_cwd = check_candidate_path(sim_cwd, canonical_root, dir, cmd)?;
+                        *sim_cwd = next_cwd;
+                    }
+                }
+                continue;
+            }
+
+            // If token 0 itself is a relative path escaping the worktree (e.g. `../evil.sh`),
+            // reject it. Absolute binary invocations like `/usr/bin/env` are allowed as executables
+            // while their arguments are still checked below.
+            if !Path::new(cmd).is_absolute()
+                && Path::new(cmd)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                let _ = check_candidate_path(sim_cwd, canonical_root, cmd, "command path")?;
+            }
+
+            let mut expect_redir_target = false;
+            for arg in args {
+                if expect_redir_target {
+                    expect_redir_target = false;
+                    if !arg.is_empty() && !is_safe_virtual_device(arg) {
+                        let _ = check_candidate_path(
+                            sim_cwd,
+                            canonical_root,
+                            arg,
+                            "redirection target",
+                        )?;
+                    }
+                    continue;
+                }
+
+                if let Some(redir_rest) = strip_redirection_prefix(arg) {
+                    if redir_rest.is_empty() {
+                        // Standalone redirection operator (`>`, `>>`, `<`, `2>`) unless it was `2>&1`.
+                        if !arg.contains(">&") && !arg.contains("<&") {
+                            expect_redir_target = true;
+                        }
+                    } else if !is_safe_virtual_device(redir_rest) {
+                        let _ = check_candidate_path(
+                            sim_cwd,
+                            canonical_root,
+                            redir_rest,
+                            "redirection target",
+                        )?;
+                    }
+                    continue;
+                }
+
+                if arg.starts_with('-') {
+                    // Check `--flag=VALUE` and short attached path flags like `-C../other`.
+                    if let Some((_, val)) = arg.split_once('=') {
+                        if looks_like_path_token(val) {
+                            let _ =
+                                check_candidate_path(sim_cwd, canonical_root, val, "option path")?;
+                        }
+                    } else if arg.len() > 2 && arg.starts_with("-C") {
+                        let val = &arg[2..];
+                        if looks_like_path_token(val) {
+                            let _ =
+                                check_candidate_path(sim_cwd, canonical_root, val, "option path")?;
+                        }
+                    }
+                    continue;
+                }
+
+                if looks_like_path_token(arg) {
+                    let _ = check_candidate_path(sim_cwd, canonical_root, arg, "path argument")?;
+                }
+            }
+        }
+
+        for sub in substitutions {
+            let mut sub_cwd = sim_cwd.clone();
+            check_command_recursive(&mut sub_cwd, canonical_root, &sub, depth + 1)?;
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn check(
+        cwd: &str,
+        authorized_worktree_root: &Path,
+        command: &str,
+    ) -> Result<(), String> {
+        let canonical_root = std::fs::canonicalize(authorized_worktree_root)
+            .unwrap_or_else(|_| authorized_worktree_root.to_path_buf());
+        let raw_cwd = Path::new(cwd.trim());
+        if raw_cwd.as_os_str().is_empty() {
+            return Err(format!(
+                "worktree_boundary_violation: command cwd is empty (authorized worktree root: '{}')",
+                canonical_root.display()
+            ));
+        }
+        let canonical_cwd = std::fs::canonicalize(raw_cwd).map_err(|_| {
+            format!(
+                "worktree_boundary_violation: command cwd '{}' could not be canonicalized within authorized worktree root '{}'",
+                cwd,
+                canonical_root.display()
+            )
+        })?;
+        if !canonical_cwd.starts_with(&canonical_root) {
+            return Err(format!(
+                "worktree_boundary_violation: command cwd '{}' is outside authorized worktree root '{}'",
+                canonical_cwd.display(),
+                canonical_root.display()
+            ));
+        }
+        let mut sim_cwd = canonical_cwd;
+        check_command_recursive(&mut sim_cwd, &canonical_root, command, 0)
+    }
 }
 
 /// [`run_command_gate`] with the harness's runner injected, for the same reason
@@ -3903,7 +4253,7 @@ mod ref_guard {
         tokens
     }
 
-    fn is_env_assignment(token: &str) -> bool {
+    pub(super) fn is_env_assignment(token: &str) -> bool {
         let Some((name, _)) = token.split_once('=') else {
             return false;
         };
@@ -18376,6 +18726,65 @@ done
             "{ctx}"
         );
     }
+
+    #[test]
+    fn gate_child_command_enforces_authorized_worktree_root_and_command_paths() {
+        let parent = tempfile::tempdir().unwrap();
+        let wt = parent.path().join("wt");
+        let sub = wt.join("src");
+        let outside = parent.path().join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let wt_str = wt.to_string_lossy().into_owned();
+        let sub_str = sub.to_string_lossy().into_owned();
+        let outside_str = outside.to_string_lossy().into_owned();
+
+        // 1. Out-of-bounds cwd is rejected.
+        let err = gate_child_command(&outside_str, &wt, "echo hi").unwrap_err();
+        assert!(err.contains("worktree_boundary_violation"), "{err}");
+
+        // 2. Navigation or file/redirection arguments escaping the worktree are rejected.
+        for escaping in [
+            "cd ..",
+            "cd /",
+            "cd",
+            "cd ~",
+            "cd -",
+            "pushd ..",
+            "cat ../outside/secret.txt",
+            "echo hi > ../escape.txt",
+            "echo hi >>../escape.txt",
+            "git -C ../outside status",
+            "echo $(cat ../outside/secret.txt)",
+            "../evil.sh",
+        ] {
+            let err = gate_child_command(&wt_str, &wt, escaping)
+                .expect_err(&format!("expected refusal for `{escaping}`"));
+            assert!(
+                err.contains("worktree_boundary_violation"),
+                "`{escaping}` -> {err}"
+            );
+        }
+
+        // 3. In-worktree navigation and safe commands pass the worktree boundary check.
+        for allowed in [
+            "cd src && cd ..",
+            "git log HEAD~1..HEAD",
+            "echo ok 2>/dev/null",
+            "printf '%s\\n' hello",
+        ] {
+            assert!(
+                worktree_command_guard::check(&wt_str, &wt, allowed).is_ok(),
+                "expected `{allowed}` to pass worktree guard"
+            );
+        }
+
+        // From a nested subdir, `cd ..` stays at the worktree root and is allowed,
+        // while `cd ../..` escapes and is refused.
+        assert!(worktree_command_guard::check(&sub_str, &wt, "cd ..").is_ok());
+        assert!(worktree_command_guard::check(&sub_str, &wt, "cd ../..").is_err());
+    }
 }
 
 /// `peers.json` is read here through its own narrow record. The creation identity written beside
@@ -18942,7 +19351,7 @@ mod secret_gate_tests {
         git_in(work.path(), &["add", "secret.txt"]);
 
         let cwd = work.path().to_string_lossy().into_owned();
-        let err = gate_child_command(&cwd, "git commit -m \"from child\"")
+        let err = gate_child_command(&cwd, work.path(), "git commit -m \"from child\"")
             .expect_err("gate_child_command must refuse staged secret");
         assert!(err.contains("Commit blocked by the secret scan"), "{err}");
         assert!(err.contains("secret.txt:1"), "{err}");
