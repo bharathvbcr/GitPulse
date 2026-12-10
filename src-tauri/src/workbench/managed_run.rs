@@ -7,8 +7,10 @@ use serde_json::{json, Value};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Identity {
+struct StopInput {
     id: String,
+    #[serde(default)]
+    repo_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -29,14 +31,14 @@ fn valid_id(value: &str) -> bool {
     super::is_record_id_within(value, MAX_MANAGED_ID_BYTES)
 }
 
-fn parse(input: &str) -> Result<String, WorkbenchError> {
-    if input.len() > 1024 {
+fn parse(input: &str) -> Result<(String, Option<String>), WorkbenchError> {
+    if input.len() > 2048 {
         return Err(WorkbenchError::new(
             "invalid_input",
-            "Managed control exceeds 1 KiB.",
+            "Managed control exceeds 2 KiB.",
         ));
     }
-    let input: Identity = serde_json::from_str(input)
+    let input: StopInput = serde_json::from_str(input)
         .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?;
     if !valid_id(&input.id) {
         return Err(WorkbenchError::new(
@@ -44,7 +46,24 @@ fn parse(input: &str) -> Result<String, WorkbenchError> {
             "Select a saved managed attempt.",
         ));
     }
-    Ok(input.id)
+    let repo_path = match input.repo_path {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 4096
+                || trimmed.contains('\0')
+                || !std::path::Path::new(trimmed).is_absolute()
+            {
+                return Err(WorkbenchError::new(
+                    "invalid_input",
+                    "Managed stop repo_path must be an absolute path.",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+        None => None,
+    };
+    Ok((input.id, repo_path))
 }
 
 fn parse_launch(input: &str) -> Result<(String, Option<u32>), WorkbenchError> {
@@ -401,8 +420,28 @@ pub(crate) fn sync_peer_from_run_item(
 }
 
 pub(super) fn stop(state: &WorkbenchState, input: &str) -> Result<Value, WorkbenchError> {
-    let id = parse(input)?;
+    let (id, expected_repo) = parse(input)?;
     let row = saved(state, &id)?;
+    if let Some(expected_repo) = expected_repo.as_deref() {
+        crate::repository_trust::require(std::path::Path::new(expected_repo))
+            .map_err(|e| WorkbenchError::new("forbidden", e.into_message()))?;
+        let run_cwd = row["item"]["cwd"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                WorkbenchError::new(
+                    "forbidden",
+                    "This managed attempt has no repository checkout path and cannot be stopped from this repository.",
+                )
+            })?;
+        if !crate::terminal::orchestrate::same_repo_family(run_cwd, expected_repo) {
+            return Err(WorkbenchError::new(
+                "forbidden",
+                "This managed attempt does not belong to the requested repository family.",
+            ));
+        }
+    }
     if !["starting", "running", "unresolved"]
         .iter()
         .any(|s| row["item"]["state"] == *s)
@@ -1612,6 +1651,102 @@ mod tests {
             "invalid_input"
         );
         assert!(!path.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn stop_managed_enforces_repository_family_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        let wt_a = dir.path().join("repo-a-wt");
+        git_global(&["init", repo_a.to_str().unwrap()]).unwrap();
+        git_global(&["init", repo_b.to_str().unwrap()]).unwrap();
+        git_global(&[
+            "-C",
+            repo_a.to_str().unwrap(),
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
+        .unwrap();
+        git_global(&[
+            "-C",
+            repo_a.to_str().unwrap(),
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            wt_a.to_str().unwrap(),
+        ])
+        .unwrap();
+        let _trust_a = crate::test_support::trust_repo(&repo_a);
+        let _trust_b = crate::test_support::trust_repo(&repo_b);
+        let _trust_wt = crate::test_support::trust_repo(&wt_a);
+
+        let state = WorkbenchState(Arc::new(super::super::Inner {
+            path: Some(dir.path().join("profile.sqlite")),
+            ..Default::default()
+        }));
+        state
+            .register(wt_a.to_str().unwrap(), "repo-a-wt", "register")
+            .unwrap();
+        state
+            .request(
+                "items.put",
+                &json!({
+                    "id": "task",
+                    "request_id": "task",
+                    "expected_revision": 0,
+                    "title": "Inspect worktree",
+                    "repository_ids": ["repo-a-wt"],
+                    "primary_repository_id": "repo-a-wt"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        state
+            .request(
+                "runs.prepare_managed",
+                &json!({
+                    "id": "run-a",
+                    "request_id": "prepare-a",
+                    "task_id": "task",
+                    "source_revision": 1,
+                    "repository_id": "repo-a-wt",
+                    "repository_revision": 1,
+                    "provider": "codex",
+                    "permission_mode": "inspect",
+                    "repo_path": wt_a
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Cross-repository teardown request must be refused as forbidden before state check / worker stop.
+        let cross_err = state
+            .request(
+                "runs.stop_managed",
+                &json!({ "id": "run-a", "repo_path": repo_b }).to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(cross_err.code, "forbidden", "{cross_err:?}");
+
+        // Same repository family (main checkout for a worktree run, or worktree itself) passes the
+        // repository-family guard and reaches the normal active-state check.
+        for allowed in [&repo_a, &wt_a] {
+            let err = state
+                .request(
+                    "runs.stop_managed",
+                    &json!({ "id": "run-a", "repo_path": allowed }).to_string(),
+                )
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_state", "allowed {allowed:?}: {err:?}");
+        }
     }
 
     #[cfg(unix)]

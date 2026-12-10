@@ -6743,6 +6743,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: TerminalCloseArgs = parse(name, arguments)?;
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            crate::terminal::orchestrate::validate_caller_credentials(
+                caller_session_id.as_deref(),
+                caller_token.as_deref(),
+                external_caller_id.as_deref(),
+            )?;
             if a.allow_repo_session.unwrap_or(false) {
                 if !cfg!(target_os = "macos") {
                     return Err(
@@ -6760,6 +6765,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     op,
                     Some(&a.child_session_id),
                     caller_session_id.as_deref(),
+                    caller_token.as_deref(),
+                    external_caller_id.as_deref(),
                 ) {
                     Some(Ok(reply)) => Ok(reply),
                     Some(Err(err)) => Err(err),
@@ -7716,29 +7723,18 @@ fn handle_host_load(a: HostLoadArgs) -> Result<Value, String> {
 }
 
 fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
-    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-        .map_err(CommandError::into_message)?;
+    let (repo_root, caller_session_id, caller_token, external_caller_id) =
+        resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+    crate::terminal::orchestrate::validate_caller_credentials(
+        caller_session_id.as_deref(),
+        caller_token.as_deref(),
+        external_caller_id.as_deref(),
+    )?;
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
 
     let mode = a.mode.as_deref().unwrap_or("single");
     let dry_run = a.dry_run.unwrap_or(false);
     let force_busy = a.force_busy.unwrap_or(false);
-    let _ = &a.caller_token;
-    let caller_sid = read_caller_env(|| {
-        a.caller_session_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or_else(|| {
-                crate::env_compat::var_compat(
-                    crate::terminal::TERMINAL_SESSION_ENV,
-                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-                )
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-            })
-    });
 
     if mode == "single"
         && a.terminal_session_id.is_none()
@@ -7751,16 +7747,13 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         );
     }
 
-    let repo_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| a.repo_path.clone());
-
     let mut closed_terminals: Vec<String> = Vec::new();
     let mut skipped_terminals: Vec<Value> = Vec::new();
     let mut stopped_run_id: Option<String> = None;
     let mut deregistered_peer: Option<String> = None;
     let mut lane_released = false;
     let mut errors: Vec<String> = Vec::new();
+    let mut desktop_auth_verified = false;
 
     if mode == "idle_repo_sessions" {
         let mut op = String::from("teardown:idle");
@@ -7770,8 +7763,16 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         if dry_run {
             op.push_str(":dry");
         }
-        match a2a::reach_desktop_teardown(&repo_root, &op, None, caller_sid.as_deref()) {
+        match a2a::reach_desktop_teardown(
+            &repo_root,
+            &op,
+            None,
+            caller_session_id.as_deref(),
+            caller_token.as_deref(),
+            external_caller_id.as_deref(),
+        ) {
             Some(Ok(reply)) => {
+                desktop_auth_verified = true;
                 if let Some(arr) = reply["closed_terminals"].as_array() {
                     closed_terminals
                         .extend(arr.iter().filter_map(Value::as_str).map(str::to_string));
@@ -7780,7 +7781,12 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                     skipped_terminals.extend(arr.iter().cloned());
                 }
             }
-            Some(Err(err)) => errors.push(format!("idle terminal teardown failed: {err}")),
+            Some(Err(err)) => {
+                if err == crate::terminal::orchestrate::CREDENTIAL_REFUSAL {
+                    return Err(err);
+                }
+                errors.push(format!("idle terminal teardown failed: {err}"));
+            }
             None => errors.push(
                 "Waylode desktop app is not running; cannot sweep idle terminal sessions"
                     .to_string(),
@@ -7801,10 +7807,24 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                 } else {
                     "teardown:terminal"
                 };
-                match a2a::reach_desktop_teardown(&repo_root, op, Some(tid), caller_sid.as_deref())
-                {
-                    Some(Ok(_)) => closed_terminals.push(tid.to_string()),
-                    Some(Err(err)) => errors.push(format!("terminal teardown {tid}: {err}")),
+                match a2a::reach_desktop_teardown(
+                    &repo_root,
+                    op,
+                    Some(tid),
+                    caller_session_id.as_deref(),
+                    caller_token.as_deref(),
+                    external_caller_id.as_deref(),
+                ) {
+                    Some(Ok(_)) => {
+                        desktop_auth_verified = true;
+                        closed_terminals.push(tid.to_string());
+                    }
+                    Some(Err(err)) => {
+                        if err == crate::terminal::orchestrate::CREDENTIAL_REFUSAL {
+                            return Err(err);
+                        }
+                        errors.push(format!("terminal teardown {tid}: {err}"));
+                    }
                     None => errors.push(format!(
                         "Waylode desktop app is not running; cannot close terminal session {tid}"
                     )),
@@ -7817,10 +7837,20 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                     &repo_root,
                     "teardown:managed",
                     Some(rid),
-                    caller_sid.as_deref(),
+                    caller_session_id.as_deref(),
+                    caller_token.as_deref(),
+                    external_caller_id.as_deref(),
                 ) {
-                    Some(Ok(_)) => stopped_run_id = Some(rid.to_string()),
-                    Some(Err(err)) => errors.push(format!("managed run stop {rid}: {err}")),
+                    Some(Ok(_)) => {
+                        desktop_auth_verified = true;
+                        stopped_run_id = Some(rid.to_string());
+                    }
+                    Some(Err(err)) => {
+                        if err == crate::terminal::orchestrate::CREDENTIAL_REFUSAL {
+                            return Err(err);
+                        }
+                        errors.push(format!("managed run stop {rid}: {err}"));
+                    }
                     None => errors.push(format!(
                         "Waylode desktop app is not running; cannot stop managed run {rid}"
                     )),
@@ -7836,6 +7866,18 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         .filter(|s| !s.is_empty())
     {
         if !dry_run {
+            if !desktop_auth_verified && caller_session_id.is_some() {
+                if let Some(Err(err)) = a2a::reach_desktop_teardown(
+                    &repo_root,
+                    "teardown:auth",
+                    None,
+                    caller_session_id.as_deref(),
+                    caller_token.as_deref(),
+                    external_caller_id.as_deref(),
+                ) {
+                    return Err(err);
+                }
+            }
             match crate::engine::agent_bus::deregister_peer(&a.repo_path, pid) {
                 Ok(removed_ids) => {
                     deregistered_peer = Some(pid.to_string());
@@ -18403,6 +18445,62 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn session_teardown_rejects_invalid_caller_token_without_deregistering_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let status = std::process::Command::new("git")
+            .args(["init", repo.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let _trust = crate::test_support::trust_repo(&repo);
+        let repo_path = repo.to_string_lossy().into_owned();
+
+        crate::engine::agent_bus::upsert_peer(
+            &repo_path,
+            crate::engine::agent_bus::PeerUpsert {
+                peer_id: Some("sibling-agent-a".into()),
+                provider: "claude".into(),
+                surface: "hosted".into(),
+                provider_session_id: Some("prov-sibling-a".into()),
+                terminal_session_id: None,
+                run_id: None,
+                worktree_path: repo_path.clone(),
+                branch: Some("main".into()),
+                role: Some("worker".into()),
+                turn_state: Some("idle".into()),
+                auto_wake: Some(false),
+                pid: None,
+                proc_start_ns: None,
+                proc_identity: None,
+                transcript_path: None,
+            },
+        )
+        .expect("register sibling peer");
+
+        let err = handle_tool_call(
+            "waylode_session_teardown",
+            &json!({
+                "repo_path": repo_path,
+                "terminal_session_id": "term-victim-shell-01",
+                "run_id": "run-other-repo-999",
+                "peer_id": "sibling-agent-a",
+                "force_busy": true,
+                "caller_session_id": "term-spoofed-caller",
+                "caller_token": "invalid-token-not-a-gpst-secret",
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err, crate::terminal::orchestrate::CREDENTIAL_REFUSAL);
+
+        let peers = crate::engine::agent_bus::list_reconciled_peers(&repo_path).unwrap();
+        assert!(
+            peers.iter().any(|p| p.record.peer_id == "sibling-agent-a"),
+            "sibling-agent-a must NOT be deregistered when caller_token is invalid: {peers:?}"
+        );
     }
 }
 
