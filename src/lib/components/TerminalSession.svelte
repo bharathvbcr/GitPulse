@@ -3847,40 +3847,47 @@
     }
     const act = liveActivity;
     if (!act || !act.fullyIdle || act.dirtyPrompt) return;
-    const now = Date.now();
-    const waitInput = act.lastInputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - act.lastInputAt));
-    const waitOutput = act.lastOutputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - act.lastOutputAt));
-    const delay = Math.max(waitInput, waitOutput);
     const sessionId = activePtyId;
     const gen = peerInboxGeneration;
-    peerWakeTimer = setTimeout(() => {
-      peerWakeTimer = null;
-      if (disposed || !peerInboxPending || !peerAutoWake || peerInboxGeneration !== gen) return;
-      void (async () => {
-        try {
-          const context = parseTerminalContext(
-            await invoke<unknown>("cmd_terminal_context", { sessionId }),
-          );
-          if (disposed) return;
-          const fresh = get(sessionActivity).get(sessionId);
-          if (
-            canAutoWakePeerInbox({
-              autoWake: peerAutoWake,
-              activity: fresh,
-              foregroundProcess: context?.process ?? null,
-              inboxGeneration: peerInboxGeneration,
-              attemptedGeneration: peerAutoWakeAttemptedGen,
-              now: Date.now(),
-            })
-          ) {
-            await deliverPeerInbox(true);
+    const scheduleWake = (lastOutputAt: number | null) => {
+      if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
+      const now = Date.now();
+      const waitInput = act.lastInputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - act.lastInputAt));
+      const waitOutput = lastOutputAt == null ? 0 : Math.max(0, PEER_QUIESCENCE_MS - (now - lastOutputAt));
+      const delay = Math.max(waitInput, waitOutput);
+      peerWakeTimer = setTimeout(() => {
+        peerWakeTimer = null;
+        if (disposed || !peerInboxPending || !peerAutoWake || peerInboxGeneration !== gen) return;
+        void (async () => {
+          try {
+            const context = parseTerminalContext(
+              await invoke<unknown>("cmd_terminal_context", { sessionId }),
+            );
+            if (disposed) return;
+            const fresh = get(sessionActivity).get(sessionId);
+            const freshLastOutputAt = sessionActivity.getLastOutputAt(sessionId);
+            const freshActivity = fresh ? { ...fresh, lastOutputAt: freshLastOutputAt } : undefined;
+            if (
+              canAutoWakePeerInbox({
+                autoWake: peerAutoWake,
+                activity: freshActivity,
+                foregroundProcess: context?.process ?? null,
+                inboxGeneration: peerInboxGeneration,
+                attemptedGeneration: peerAutoWakeAttemptedGen,
+                now: Date.now(),
+              })
+            ) {
+              await deliverPeerInbox(true);
+            }
+          } catch {
+            // Leave the manual [Deliver] pill intact if context inspection fails.
           }
-        } catch {
-          // Leave the manual [Deliver] pill intact if context inspection fails.
-        }
-      })();
-    }, delay);
+        })();
+      }, delay);
+    };
+    const unsubscribeOutput = sessionActivity.subscribeOutput(sessionId, scheduleWake);
     return () => {
+      unsubscribeOutput();
       if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
     };
   });

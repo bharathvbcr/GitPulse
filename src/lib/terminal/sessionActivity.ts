@@ -179,6 +179,11 @@ export interface SessionAttention {
 }
 
 export interface SessionActivity {
+  /**
+   * Updated in place by `output()` without republishing the structural store.
+   * Callers that need live output recency should read `getLastOutputAt(id)` or
+   * subscribe to a single session via `subscribeOutput(id, run)`.
+   */
   lastOutputAt: number | null;
   /**
    * Can be stale in a published snapshot once `dirtyPrompt` is latched: after
@@ -562,6 +567,58 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
   const changed = new Map<string, number>();
   const store = writable<ReadonlyMap<string, SessionActivity>>(new Map());
   let pending: ReturnType<typeof setTimeout> | null = null;
+  interface OutputChannel {
+    listeners: Set<(lastOutputAt: number | null) => void>;
+    lastNotified: number;
+    pending: ReturnType<typeof setTimeout> | null;
+  }
+  const outputChannels = new Map<string, OutputChannel>();
+
+  const emitOutput = (session: string, channel: OutputChannel) => {
+    const latest = entries.get(session)?.lastOutputAt ?? null;
+    for (const listener of [...channel.listeners]) {
+      listener(latest);
+    }
+  };
+
+  const clearOutputChannel = (session: string, notifyNull: boolean) => {
+    const channel = outputChannels.get(session);
+    if (!channel) return;
+    if (channel.pending) {
+      clearTimeout(channel.pending);
+      channel.pending = null;
+    }
+    if (notifyNull && channel.listeners.size > 0) {
+      channel.lastNotified = clock();
+      emitOutput(session, channel);
+    }
+  };
+
+  /**
+   * Notifies `subscribeOutput` listeners for `session`, throttled to 1 Hz
+   * (`ACTIVITY_PUBLISH_MS`) per subscribed session. Sessions with no output
+   * listeners incur zero timers or allocations.
+   */
+  const notifyOutput = (session: string, now: number) => {
+    const channel = outputChannels.get(session);
+    if (!channel || channel.listeners.size === 0) return;
+    if (now - channel.lastNotified >= ACTIVITY_PUBLISH_MS) {
+      if (channel.pending) {
+        clearTimeout(channel.pending);
+        channel.pending = null;
+      }
+      channel.lastNotified = now;
+      emitOutput(session, channel);
+    } else if (!channel.pending) {
+      channel.pending = setTimeout(() => {
+        channel.pending = null;
+        channel.lastNotified = clock();
+        if (channel.listeners.size > 0) {
+          emitOutput(session, channel);
+        }
+      }, ACTIVITY_PUBLISH_MS - (now - channel.lastNotified));
+    }
+  };
 
   const publish = () => {
     if (pending) { clearTimeout(pending); pending = null; }
@@ -592,7 +649,11 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
         const at = Math.max(value.lastOutputAt ?? 0, value.lastInputAt ?? 0, value.attention?.at ?? 0);
         if (at < oldestAt) { oldest = key; oldestAt = at; }
       }
-      if (oldest) { entries.delete(oldest); changed.delete(oldest); }
+      if (oldest) {
+        entries.delete(oldest);
+        changed.delete(oldest);
+        clearOutputChannel(oldest, true);
+      }
     }
     entries.set(session, change(current));
     return true;
@@ -601,34 +662,81 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
   return {
     subscribe: store.subscribe as Readable<ReadonlyMap<string, SessionActivity>>["subscribe"],
     /**
-     * Like `subscribe`, but `run` is not called for a publish whose only
-     * difference is a session's `lastOutputAt` moving (the once-a-second
-     * output tick). For subscribers that never read it: a menu or a header
-     * count has nothing to recompute when a session merely printed.
+     * @deprecated `subscribe` now only publishes on structural transitions (never
+     * on output-only `lastOutputAt` ticks). Kept as an alias during transition.
      */
     subscribeStructural(run: (value: ReadonlyMap<string, SessionActivity>) => void): () => void {
-      let last: ReadonlyMap<string, SessionActivity> | null = null;
-      return store.subscribe((value) => {
-        if (last && sameApartFromOutput(last, value)) { last = value; return; }
-        last = value;
-        run(value);
-      });
+      return store.subscribe(run);
     },
-    /** The session printed something. */
+    /** Non-reactive O(1) lookup for the latest output timestamp of a session. */
+    getLastOutputAt(sessionId: string): number | null {
+      return entries.get(sessionId)?.lastOutputAt ?? null;
+    },
+    /**
+     * Subscribes to `lastOutputAt` updates for a single session, throttled to
+     * 1 Hz (`ACTIVITY_PUBLISH_MS`) per subscribed session. Calls `run`
+     * immediately with the current timestamp (or `null`).
+     */
+    subscribeOutput(sessionId: string, run: (lastOutputAt: number | null) => void): () => void {
+      if (!SESSION_ID.test(sessionId)) {
+        run(null);
+        return () => {};
+      }
+      let channel = outputChannels.get(sessionId);
+      if (!channel) {
+        channel = { listeners: new Set(), lastNotified: -Infinity, pending: null };
+        outputChannels.set(sessionId, channel);
+      }
+      channel.listeners.add(run);
+      run(entries.get(sessionId)?.lastOutputAt ?? null);
+      return () => {
+        const current = outputChannels.get(sessionId);
+        if (!current) return;
+        current.listeners.delete(run);
+        if (current.listeners.size === 0) {
+          if (current.pending) {
+            clearTimeout(current.pending);
+            current.pending = null;
+          }
+          outputChannels.delete(sessionId);
+        }
+      };
+    },
+    /**
+     * The session printed something. Updates `lastOutputAt` in place for
+     * existing sessions without cloning or republishing the structural store;
+     * only session creation triggers a structural publish.
+     */
     output(session: string) {
+      if (!SESSION_ID.test(session)) return;
       const now = clock();
-      if (update(session, (current) => ({ ...current, lastOutputAt: now }))) publishThrottled(now);
+      const existing = entries.get(session);
+      if (existing) {
+        existing.lastOutputAt = now;
+        notifyOutput(session, now);
+        return;
+      }
+      if (update(session, (current) => ({ ...current, lastOutputAt: now }))) {
+        publishThrottled(now);
+        notifyOutput(session, now);
+      }
     },
     /** The program renamed itself; a rename is also a sign of life. */
     title(session: string, value: string) {
+      if (!SESSION_ID.test(session)) return;
       const now = clock();
       const rawClean = clean(value, MAX_TITLE);
       const title = rawClean ? (stripTitleSpinner(rawClean) || null) : null;
       const existing = entries.get(session);
-      if (existing && existing.title === title && existing.lastOutputAt !== null && now - existing.lastOutputAt < ACTIVITY_PUBLISH_MS) {
+      if (existing && existing.title === title) {
+        existing.lastOutputAt = now;
+        notifyOutput(session, now);
         return;
       }
-      if (update(session, (current) => ({ ...current, title, lastOutputAt: now }))) publishThrottled(now);
+      if (update(session, (current) => ({ ...current, title, lastOutputAt: now }))) {
+        publishThrottled(now);
+        notifyOutput(session, now);
+      }
     },
     /**
      * The reader typed into the session: whatever it asked is answered, and
@@ -642,12 +750,17 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
       if (isTerminalReplyOnly(data)) return false;
       const now = clock();
       const answers = isReaderInput(data);
-      const hadAttention = answers && Boolean(entries.get(session)?.attention);
+      const existing = entries.get(session);
+      const hadAttention = answers && Boolean(existing?.attention);
       // Only a flip is news to a subscriber: an answered ask, or the first
       // keystroke latching `dirtyPrompt`. Every later keystroke updates the
       // entry in place and publishes nothing. Its readers of `lastInputAt`
       // (the peer auto-wake) are already shut out by the latched flag.
-      const flips = hadAttention || entries.get(session)?.dirtyPrompt !== true;
+      const flips = hadAttention || existing?.dirtyPrompt !== true;
+      if (!flips && existing) {
+        existing.lastInputAt = now;
+        return false;
+      }
       if (
         update(session, (current) => ({
           ...current,
@@ -780,7 +893,9 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
     /** The session ended or its tab closed. */
     forget(session: string) {
       changed.delete(session);
-      if (entries.delete(session)) publish();
+      const removed = entries.delete(session);
+      clearOutputChannel(session, removed);
+      if (removed) publish();
     },
   };
 }
