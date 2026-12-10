@@ -469,4 +469,41 @@ mod tests {
             gone.response.items
         );
     }
+
+    #[test]
+    fn depth_limited_suspects_populates_walk_incomplete_and_refusals() {
+        let (_sandbox, repo, c1, c2) = super::super::tests::depth_chain_regress_fixture();
+        let repo_str = repo.to_str().unwrap();
+
+        let shallow = suspects(repo_str, "entry_fn", &c1, Some(1));
+        assert!(shallow.response.available, "{:?}", shallow.response.reason);
+        assert!(
+            shallow.response.walk_incomplete.is_some(),
+            "depth-1 suspects on 4-hop chain must populate response.walk_incomplete"
+        );
+        let shallow_scope = shallow.scope.as_ref().expect("scope present");
+        assert!(
+            !shallow_scope.refusals.is_empty(),
+            "depth-1 suspects must populate scope.refusals"
+        );
+
+        let full = suspects(repo_str, "entry_fn", &c1, Some(6));
+        assert!(full.response.available, "{:?}", full.response.reason);
+        assert!(
+            full.response.walk_incomplete.is_none(),
+            "complete suspects must not set walk_incomplete: {:?}",
+            full.response.walk_incomplete
+        );
+        let full_scope = full.scope.as_ref().expect("scope present");
+        assert!(
+            full_scope.refusals.is_empty(),
+            "complete suspects must have empty refusals: {:?}",
+            full_scope.refusals
+        );
+        assert!(
+            full.response.items.iter().any(|s| s.commit == c2),
+            "complete suspects should blame c2: {:?}",
+            full.response.items
+        );
+    }
 }
