@@ -4,11 +4,21 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const calls = vi.hoisted(() => ({
   list: [] as unknown[],
   fail: false,
+  uninstallFail: false,
   holds: [] as (Promise<void> | undefined)[],
   dirs: [] as string[],
 }));
 vi.mock("../ipc/invoke", () => ({
   invoke: vi.fn(async (command: string, args: unknown) => {
+    if (command === "cmd_mods_uninstall") {
+      if (calls.uninstallFail) throw new Error("uninstall failed");
+      return {
+        safeMode: false,
+        safeModeReason: null,
+        modsDir: "/mods",
+        mods: [],
+      };
+    }
     if (command !== "cmd_mods_list") throw new Error("unexpected " + command);
     const n = calls.list.length;
     calls.list.push(args);
@@ -55,15 +65,23 @@ import {
   featureChangeDetector,
   modStore,
 } from "./modStore";
+import { INTERNAL_ERROR_COPY, setProgrammingErrorSink } from "../ui/formatError";
 
 beforeEach(() => {
   calls.list = [];
   calls.fail = false;
+  calls.uninstallFail = false;
   calls.holds = [];
   calls.dirs = [];
 });
 
 describe("the pure parts", () => {
+  it("starts uninitialized and not loading before the first refresh", () => {
+    const initial = get(modStore);
+    expect(initial.loading).toBe(false);
+    expect(initial.initialized).toBe(false);
+  });
+
   it("the first list is the baseline; only a different list is a change, in any order", () => {
     const changed = featureChangeDetector();
     expect(changed(["view:mavi"])).toBe(false);
@@ -77,8 +95,25 @@ describe("the pure parts", () => {
     const snap = failClosedSnapshot(new Error("boom"));
     expect(snap.mods).toEqual([]);
     expect(snap.error).toBe("boom");
+    expect(snap.loading).toBe(false);
+    expect(snap.initialized).toBe(true);
     expect(activeModPaletteCommands(snap)).toEqual([]);
     expect(failClosedSnapshot("plain").error).toBe("plain");
+  });
+
+  it("masks JavaScript runtime faults in failClosedSnapshot via formatError", () => {
+    const recorded: Array<{ source: string; err: unknown }> = [];
+    setProgrammingErrorSink((source, err) => recorded.push({ source, err }));
+    try {
+      const fault = new TypeError("Cannot read properties of undefined (reading 'invoke')");
+      const snap = failClosedSnapshot(fault);
+      expect(snap.error).toBe(INTERNAL_ERROR_COPY);
+      expect(snap.loading).toBe(false);
+      expect(snap.initialized).toBe(true);
+      expect(recorded).toEqual([{ source: "mods", err: fault }]);
+    } finally {
+      setProgrammingErrorSink(null);
+    }
   });
 });
 
@@ -151,5 +186,54 @@ describe("an older answer never overwrites a newer one", () => {
     await slow;
     expect(get(modStore).mods.length).toBe(1);
     expect(get(modStore).error ?? null).toBeNull();
+  });
+
+  it("sets loading true while refresh is in flight and clears it only when the newest refresh settles", async () => {
+    let releaseFirst: () => void = () => {};
+    let releaseSecond: () => void = () => {};
+    calls.holds[0] = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    calls.holds[1] = new Promise<void>((resolve) => {
+      releaseSecond = resolve;
+    });
+    calls.dirs = ["/first", "/second"];
+
+    const first = modStore.refresh();
+    expect(get(modStore).loading).toBe(true);
+
+    const second = modStore.refresh();
+    expect(get(modStore).loading).toBe(true);
+
+    // First (stale) refresh resolves while second is still in flight: loading stays true.
+    releaseFirst();
+    await first;
+    expect(get(modStore).loading).toBe(true);
+
+    // Second (current) refresh resolves: loading clears and initialized is true.
+    releaseSecond();
+    const settled = await second;
+    expect(settled.loading).toBe(false);
+    expect(settled.initialized).toBe(true);
+    expect(get(modStore).loading).toBe(false);
+    expect(get(modStore).initialized).toBe(true);
+    expect(get(modStore).modsDir).toBe("/second");
+  });
+
+  it("clears loading when a superseding mutation rejects", async () => {
+    let releaseRefresh: () => void = () => {};
+    calls.holds[0] = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    const pendingRefresh = modStore.refresh();
+    expect(get(modStore).loading).toBe(true);
+
+    calls.uninstallFail = true;
+    await expect(modStore.uninstall("m")).rejects.toThrow("uninstall failed");
+    expect(get(modStore).loading).toBe(false);
+
+    releaseRefresh();
+    await pendingRefresh;
+    expect(get(modStore).loading).toBe(false);
   });
 });
