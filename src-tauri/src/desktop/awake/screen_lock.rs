@@ -84,7 +84,7 @@ where
 mod imp {
     use super::*;
     use std::ffi::{CStr, CString};
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
     const LOGIN_FRAMEWORK_PATH: &str =
         "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login";
@@ -104,7 +104,7 @@ mod imp {
         }
     }
 
-    static SAC_FN: OnceLock<Result<SacFn, String>> = OnceLock::new();
+    static SAC_FN: LazyLock<Result<SacFn, String>> = LazyLock::new(resolve_sac_fn);
 
     fn dlerror_string() -> String {
         // SAFETY: `dlerror` returns either null or a static/thread-local C string.
@@ -167,10 +167,7 @@ mod imp {
         }
 
         fn lock_screen(&self) -> Result<(), String> {
-            let sac = SAC_FN
-                .get_or_init(resolve_sac_fn)
-                .as_ref()
-                .map_err(Clone::clone)?;
+            let sac = SAC_FN.as_ref().map_err(Clone::clone)?;
             // SAFETY: `SACLockScreenImmediate` takes no arguments and returns an int status.
             let rc = unsafe { (sac.0)() };
             interpret_sac_status(rc)

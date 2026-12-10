@@ -74,7 +74,7 @@ use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Inputs the pure gate needs — assembled by [`maybe_refresh`] or tests.
@@ -213,8 +213,9 @@ struct LiveWait {
 }
 
 fn live_waits() -> &'static Mutex<HashMap<String, LiveWait>> {
-    static MAP: OnceLock<Mutex<HashMap<String, LiveWait>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    static MAP: LazyLock<Mutex<HashMap<String, LiveWait>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &MAP
 }
 
 /// The waits map, recovered from poisoning: a panic elsewhere must not turn
@@ -401,8 +402,9 @@ impl<V> std::ops::Index<&String> for ParkedBuilds<V> {
 /// Outcomes of builds [`start_refresh`] ran on a background thread, waiting to
 /// be handed to the next ask for that repository. At most one per repository.
 fn finished_builds() -> &'static Mutex<ParkedBuilds<LiveRefreshOutcome>> {
-    static MAP: OnceLock<Mutex<ParkedBuilds<LiveRefreshOutcome>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(ParkedBuilds::default()))
+    static MAP: LazyLock<Mutex<ParkedBuilds<LiveRefreshOutcome>>> =
+        LazyLock::new(|| Mutex::new(ParkedBuilds::default()));
+    &MAP
 }
 
 fn lock_finished_builds() -> std::sync::MutexGuard<'static, ParkedBuilds<LiveRefreshOutcome>> {
@@ -500,8 +502,9 @@ enum ProbeSlot {
 }
 
 fn live_probes() -> &'static Mutex<HashMap<String, ProbeSlot>> {
-    static MAP: OnceLock<Mutex<HashMap<String, ProbeSlot>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    static MAP: LazyLock<Mutex<HashMap<String, ProbeSlot>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &MAP
 }
 
 fn lock_live_probes() -> std::sync::MutexGuard<'static, HashMap<String, ProbeSlot>> {
@@ -674,8 +677,8 @@ fn pending_probe_outcome(last: Option<&CliStatus>, repo_changed: bool) -> LiveRe
 /// Enforces single-flight serialization within the same repository while
 /// allowing concurrent builds across distinct repositories.
 fn live_build_slots() -> &'static Mutex<HashSet<PathBuf>> {
-    static SLOTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    SLOTS.get_or_init(|| Mutex::new(HashSet::new()))
+    static SLOTS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+    &SLOTS
 }
 
 /// Normalizes repository paths across symlinks and platform aliases (e.g. macOS /var vs /private/var).

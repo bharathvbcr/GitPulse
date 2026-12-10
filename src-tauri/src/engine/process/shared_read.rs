@@ -12,7 +12,7 @@ use crate::ipc_error::CommandError;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// What makes two reads the same read: where, what, how much output, and the
@@ -173,8 +173,9 @@ impl ProcessObserver for FlightObserver<'_> {
 }
 
 pub(super) fn shared_reads() -> &'static Mutex<HashMap<SharedReadKey, Arc<SharedRead>>> {
-    static READS: OnceLock<Mutex<HashMap<SharedReadKey, Arc<SharedRead>>>> = OnceLock::new();
-    READS.get_or_init(|| Mutex::new(HashMap::new()))
+    static READS: LazyLock<Mutex<HashMap<SharedReadKey, Arc<SharedRead>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &READS
 }
 
 /// Runs a read-only `cmd`, sharing one child with every identical read still

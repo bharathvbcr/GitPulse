@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Policy version. Version 2 flipped the default of `worktree_caches` and
@@ -49,7 +49,13 @@ const MAX_DEFERRAL_RETRIES: u32 = 4;
 fn shed_under_load(error: &CommandError) -> bool {
     error.origin() == Some(IpcErrorKind::DeferredUnderLoad)
 }
-static SERVICE: OnceLock<Arc<Cleaner>> = OnceLock::new();
+static SERVICE: LazyLock<Arc<Cleaner>> = LazyLock::new(|| {
+    let dir = crate::tool_config::default_config_dir()
+        .expect("service() verifies config dir before initializing SERVICE")
+        .join("hygiene");
+    adopt_legacy_policy_for_profile(&dir);
+    Arc::new(Cleaner::new(dir))
+});
 static SCHEDULER_STARTED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2698,10 +2704,7 @@ pub fn service() -> Result<&'static Arc<Cleaner>, CommandError> {
     if !dir.is_absolute() {
         return Err("Application config path is not absolute".into());
     }
-    Ok(SERVICE.get_or_init(|| {
-        adopt_legacy_policy_for_profile(&dir);
-        Arc::new(Cleaner::new(dir))
-    }))
+    Ok(&SERVICE)
 }
 
 /// Set while a due scheduled run is being held back, so the wait is logged once.

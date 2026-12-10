@@ -231,7 +231,7 @@ mod imp {
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Arc, LazyLock, Mutex};
 
     type AudioObjectID = u32;
     type AudioObjectPropertySelector = u32;
@@ -549,7 +549,7 @@ mod imp {
     }
 
     type ListenerMap = Mutex<HashMap<usize, Arc<dyn Fn() + Send + Sync>>>;
-    static LISTENERS: OnceLock<ListenerMap> = OnceLock::new();
+    static LISTENERS: LazyLock<ListenerMap> = LazyLock::new(|| Mutex::new(HashMap::new()));
     static NEXT_LISTENER_ID: AtomicUsize = AtomicUsize::new(1);
 
     unsafe extern "C" fn devices_listener_proc(
@@ -560,7 +560,6 @@ mod imp {
     ) -> OSStatus {
         let token = in_client_data as usize;
         let cb = LISTENERS
-            .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .ok()
             .and_then(|map| map.get(&token).cloned());
@@ -765,7 +764,6 @@ mod imp {
             let token = NEXT_LISTENER_ID.fetch_add(1, Ordering::Relaxed);
             {
                 let mut map = LISTENERS
-                    .get_or_init(|| Mutex::new(HashMap::new()))
                     .lock()
                     .map_err(|_| "Audio listener registry poisoned".to_string())?;
                 map.insert(token, Arc::from(on_change));
@@ -786,7 +784,7 @@ mod imp {
                 )
             };
             if rc != 0 {
-                if let Ok(mut map) = LISTENERS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                if let Ok(mut map) = LISTENERS.lock() {
                     map.remove(&token);
                 }
                 return Err(format!(
@@ -808,7 +806,7 @@ mod imp {
                         token as *mut c_void,
                     );
                 }
-                if let Ok(mut map) = LISTENERS.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+                if let Ok(mut map) = LISTENERS.lock() {
                     map.remove(&token);
                 }
             }))

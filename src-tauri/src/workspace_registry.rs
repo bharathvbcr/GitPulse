@@ -447,12 +447,12 @@ mod tests {
     use crate::procguard::LockedSpawn;
     use std::fs;
     use std::process::Command;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{LazyLock, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn git_env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+        &LOCK
     }
 
     fn scratch(tag: &str) -> PathBuf {

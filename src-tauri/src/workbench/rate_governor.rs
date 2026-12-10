@@ -8,7 +8,7 @@
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Default maximum concurrent active lanes/sessions per provider.
@@ -193,8 +193,8 @@ impl RateGovernor {
 
     /// Process-wide shared governor coordinating parallel workbench & terminal lanes.
     pub fn shared() -> &'static Self {
-        static SHARED: OnceLock<RateGovernor> = OnceLock::new();
-        SHARED.get_or_init(Self::default)
+        static SHARED: LazyLock<RateGovernor> = LazyLock::new(RateGovernor::default);
+        &SHARED
     }
 
     pub fn canonical_provider(raw: &str) -> String {

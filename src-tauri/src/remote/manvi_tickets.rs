@@ -24,7 +24,7 @@ use crate::remote::pty_gate::{sha256_hex, BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::RevocationCache;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use waylode_protocol::canonical::hex_encode;
 use waylode_protocol::crypto::verify_approval_decision;
 use waylode_protocol::wire::{ApprovalDecisionKind, DeviceCertificate, SignedApprovalDecision};
@@ -35,8 +35,7 @@ pub const MAX_MANVI_GRANT_TTL_SECS: i64 = 5 * 60;
 const MANVI_ACTION_DOMAIN: &[u8] = b"gitpulse-manvi-action/v1\0";
 
 fn rule_severities() -> Result<&'static HashMap<String, String>, String> {
-    static SEVERITIES: OnceLock<Result<HashMap<String, String>, String>> = OnceLock::new();
-    match SEVERITIES.get_or_init(|| {
+    static SEVERITIES: LazyLock<Result<HashMap<String, String>, String>> = LazyLock::new(|| {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../../../contracts/verdict.schema.json"))
                 .map_err(|e| format!("shared verdict contract unreadable: {e}"))?;
@@ -53,7 +52,8 @@ fn rule_severities() -> Result<&'static HashMap<String, String>, String> {
             map.insert(rule.clone(), sev.to_string());
         }
         Ok(map)
-    }) {
+    });
+    match &*SEVERITIES {
         Ok(m) => Ok(m),
         Err(e) => Err(e.clone()),
     }

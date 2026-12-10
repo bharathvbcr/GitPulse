@@ -27,7 +27,7 @@ use super::{Clock, Platform, SensorReport, SensorState, CADENCE_MS};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Relaxed sampling cadence when the main WebView is hibernated, no active
@@ -39,8 +39,9 @@ pub const HIBERNATED_CADENCE_MS: u64 = 20_000;
 static APP_HIBERNATED: AtomicBool = AtomicBool::new(false);
 
 fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
-    static SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
-    SIGNAL.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    static SIGNAL: LazyLock<(Mutex<u64>, Condvar)> =
+        LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+    &SIGNAL
 }
 
 fn notify_wake() {

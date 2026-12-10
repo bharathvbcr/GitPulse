@@ -23,7 +23,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
@@ -394,8 +394,9 @@ pub struct LandQueueRegistry {
 impl LandQueueRegistry {
     /// Shared global landing queue with default settings.
     pub fn global() -> &'static Arc<LandQueueRegistry> {
-        static GLOBAL: OnceLock<Arc<LandQueueRegistry>> = OnceLock::new();
-        GLOBAL.get_or_init(|| Arc::new(Self::new(LandQueueConfig::default())))
+        static GLOBAL: LazyLock<Arc<LandQueueRegistry>> =
+            LazyLock::new(|| Arc::new(LandQueueRegistry::new(LandQueueConfig::default())));
+        &GLOBAL
     }
 
     pub fn new(config: LandQueueConfig) -> Self {

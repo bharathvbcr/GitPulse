@@ -56,7 +56,7 @@ pub mod prompt;
 
 use crate::ipc_error::CommandError;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -333,8 +333,9 @@ impl ObservedTokens {
 }
 
 fn observed_tokens() -> &'static Mutex<ObservedTokens> {
-    static OBSERVED: OnceLock<Mutex<ObservedTokens>> = OnceLock::new();
-    OBSERVED.get_or_init(|| Mutex::new(ObservedTokens::new()))
+    static OBSERVED: LazyLock<Mutex<ObservedTokens>> =
+        LazyLock::new(|| Mutex::new(ObservedTokens::new()));
+    &OBSERVED
 }
 
 fn session_id(feature: Feature, repo_path: &str) -> String {
@@ -366,8 +367,9 @@ impl CachedProbe {
 }
 
 fn probe_cache() -> &'static Mutex<HashMap<(String, String), CachedProbe>> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String), CachedProbe>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    static CACHE: LazyLock<Mutex<HashMap<(String, String), CachedProbe>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &CACHE
 }
 
 /// Asks the harness for a model's real dimensions, memoized per
@@ -390,10 +392,10 @@ fn probe_model(base_url: &str, model: &str) -> Result<ProbeResult, String> {
     // One probe per (url, model), however many callers ask while it runs: a
     // status poll and a generation arriving together used to run it twice,
     // each up to ten seconds.
-    static FLIGHTS: OnceLock<
+    static FLIGHTS: LazyLock<
         crate::singleflight::SingleFlight<(String, String), Result<ProbeResult, String>>,
-    > = OnceLock::new();
-    FLIGHTS.get_or_init(Default::default).run(key.clone(), || {
+    > = LazyLock::new(Default::default);
+    FLIGHTS.run(key.clone(), || {
         let outcome = fetch_probe(base_url, model);
         if let Ok(mut cache) = probe_cache().lock() {
             // Entries for (url, model) pairs nobody asks about anymore
@@ -537,7 +539,8 @@ enum Target {
 /// good. Short, so a listener that took the port over is noticed.
 const SELECTION_RECHECK_TTL: Duration = Duration::from_secs(60);
 
-static VERIFIED_SELECTIONS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static VERIFIED_SELECTIONS: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(Default::default);
 
 fn selection_key(selection: &AiSelection) -> String {
     format!("{}\n{}", selection.base_url, selection.model)
@@ -563,7 +566,7 @@ fn selection_still_served(
     check: impl FnOnce(&AiSelection) -> bool,
 ) -> bool {
     let key = selection_key(selection);
-    let cache = VERIFIED_SELECTIONS.get_or_init(Default::default);
+    let cache = &*VERIFIED_SELECTIONS;
     let fresh = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

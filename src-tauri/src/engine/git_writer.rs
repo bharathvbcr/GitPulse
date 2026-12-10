@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const REPO_MUTATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -235,8 +235,9 @@ impl RepoMutationLock {
 }
 
 pub(crate) fn repo_mutation_lock(canon: &Path) -> Arc<RepoMutationLock> {
-    static REGISTRY: OnceLock<Mutex<HashMap<PathBuf, Arc<RepoMutationLock>>>> = OnceLock::new();
-    let registry = REGISTRY.get_or_init(|| Mutex::new(HashMap::new()));
+    static REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Arc<RepoMutationLock>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let registry = &*REGISTRY;
     let common = resolve_git_common_dir(canon).ok();
     let cross_proc_path = common
         .as_ref()
@@ -597,16 +598,16 @@ type CommitGraphFlight = Result<CommitGraphWriteOutcome, CommandError>;
 /// One write per common directory, however many worktrees or clicks ask.
 fn commit_graph_flights() -> &'static crate::singleflight::SingleFlight<PathBuf, CommitGraphFlight>
 {
-    static FLIGHTS: OnceLock<crate::singleflight::SingleFlight<PathBuf, CommitGraphFlight>> =
-        OnceLock::new();
-    FLIGHTS.get_or_init(Default::default)
+    static FLIGHTS: LazyLock<crate::singleflight::SingleFlight<PathBuf, CommitGraphFlight>> =
+        LazyLock::new(Default::default);
+    &FLIGHTS
 }
 
 /// Cancel flags of the writes in flight, by common directory.
 fn commit_graph_cancels() -> &'static Mutex<HashMap<PathBuf, Arc<std::sync::atomic::AtomicBool>>> {
-    static CANCELS: OnceLock<Mutex<HashMap<PathBuf, Arc<std::sync::atomic::AtomicBool>>>> =
-        OnceLock::new();
-    CANCELS.get_or_init(Default::default)
+    static CANCELS: LazyLock<Mutex<HashMap<PathBuf, Arc<std::sync::atomic::AtomicBool>>>> =
+        LazyLock::new(Default::default);
+    &CANCELS
 }
 
 struct CommitGraphCancel(Arc<std::sync::atomic::AtomicBool>);
@@ -622,8 +623,9 @@ impl ProcessObserver for CommitGraphCancel {
 /// starts already stopped, so a Stop is not lost to the window between the
 /// click and the registration. Cleared when a write ends.
 fn commit_graph_stop_intents() -> &'static Mutex<HashMap<PathBuf, std::time::Instant>> {
-    static INTENTS: OnceLock<Mutex<HashMap<PathBuf, std::time::Instant>>> = OnceLock::new();
-    INTENTS.get_or_init(Default::default)
+    static INTENTS: LazyLock<Mutex<HashMap<PathBuf, std::time::Instant>>> =
+        LazyLock::new(Default::default);
+    &INTENTS
 }
 
 /// How long an unanswered Stop waits for its write to register.
@@ -6075,16 +6077,17 @@ fn restore_after_failed_restack_advance(
 
 #[cfg(test)]
 fn op_snapshot_test_failures() -> &'static Mutex<Vec<(PathBuf, String)>> {
-    static FAILURES: OnceLock<Mutex<Vec<(PathBuf, String)>>> = OnceLock::new();
-    FAILURES.get_or_init(|| Mutex::new(Vec::new()))
+    static FAILURES: LazyLock<Mutex<Vec<(PathBuf, String)>>> =
+        LazyLock::new(|| Mutex::new(Vec::new()));
+    &FAILURES
 }
 
 /// Op refs another process "creates" right after a snapshot listed the existing
 /// ones, so the id it picked is taken by the time it writes its ref.
 #[cfg(test)]
 fn op_snapshot_test_races() -> &'static Mutex<Vec<(PathBuf, u64)>> {
-    static RACES: OnceLock<Mutex<Vec<(PathBuf, u64)>>> = OnceLock::new();
-    RACES.get_or_init(|| Mutex::new(Vec::new()))
+    static RACES: LazyLock<Mutex<Vec<(PathBuf, u64)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    &RACES
 }
 
 #[cfg(test)]

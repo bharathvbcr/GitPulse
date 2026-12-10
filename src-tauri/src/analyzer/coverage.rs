@@ -392,9 +392,9 @@ struct CoverageCacheEntry {
     hit_maps: std::sync::Arc<FileHitMaps>,
 }
 
-static COVERAGE_CACHE: std::sync::OnceLock<
+static COVERAGE_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<CacheKey, (CoverageCacheEntry, u64)>>,
-> = std::sync::OnceLock::new();
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(Default::default()));
 
 /// Monotonic insertion counter for FIFO eviction order.
 static CACHE_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -629,7 +629,7 @@ impl CoverageScanner {
             repo: repo.clone(),
             limits_tag: limits_tag(&limits),
         };
-        let cache = COVERAGE_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+        let cache = &*COVERAGE_CACHE;
         // Scope the lookup so the lock is released before the scan body runs:
         // this same mutex is re-acquired to publish the result, and holding a
         // std Mutex across that path deadlocks against itself.

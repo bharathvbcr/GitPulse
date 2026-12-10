@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_LOG_LINES: usize = 200;
@@ -472,39 +472,31 @@ fn scrub_json_value(val: &mut Value, ctx: &RedactionContext, tally: &mut ScrubTa
 /// Scrubs a single text string through home-path/username stripping, HTTP auth /
 /// URL-credential / query-token regexes, and `dc_redact::redact_secrets_report`.
 pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, usize, Vec<String>) {
-    static PEM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
-    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
-    static AUTH_HEADER_RE: OnceLock<Regex> = OnceLock::new();
-    static URL_CRED_RE: OnceLock<Regex> = OnceLock::new();
-    static QUERY_SECRET_RE: OnceLock<Regex> = OnceLock::new();
-    static UNIX_USER_PATH_RE: OnceLock<Regex> = OnceLock::new();
-    static WIN_USER_PATH_RE: OnceLock<Regex> = OnceLock::new();
-
-    let pem_block_re = PEM_BLOCK_RE.get_or_init(|| {
+    static PEM_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----")
             .expect("valid pem block regex")
     });
-    let bearer_re = BEARER_RE.get_or_init(|| {
+    static BEARER_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*").expect("valid bearer regex")
     });
-    let auth_header_re = AUTH_HEADER_RE.get_or_init(|| {
+    static AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?i)\b(x-api-key|x-auth-token|x-access-token|authorization)\s*([:=])\s*[^\s,;]+",
         )
         .expect("valid header regex")
     });
-    let url_cred_re = URL_CRED_RE.get_or_init(|| {
+    static URL_CRED_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
             .expect("valid url cred regex")
     });
-    let query_secret_re = QUERY_SECRET_RE.get_or_init(|| {
+    static QUERY_SECRET_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)([?&](?:token|api_key|apikey|access_token|secret|password|auth)=)[^&#\s]+")
             .expect("valid query regex")
     });
-    let unix_user_path_re = UNIX_USER_PATH_RE.get_or_init(|| {
+    static UNIX_USER_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(/(?:Users|home)/)([^/\s:;,]+)").expect("valid unix path regex")
     });
-    let win_user_path_re = WIN_USER_PATH_RE.get_or_init(|| {
+    static WIN_USER_PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)([A-Z]:[/\\]Users[/\\])([^/\\\s:;,]+)").expect("valid win path regex")
     });
 
@@ -525,18 +517,18 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
     }
 
     // 2. Strip /Users/<name>, /home/<name>, C:\Users\<name>.
-    if unix_user_path_re.is_match(&text) {
-        let count = unix_user_path_re.find_iter(&text).count();
+    if UNIX_USER_PATH_RE.is_match(&text) {
+        let count = UNIX_USER_PATH_RE.find_iter(&text).count();
         redactions += count;
-        text = unix_user_path_re
+        text = UNIX_USER_PATH_RE
             .replace_all(&text, "${1}<USER>")
             .into_owned();
         kinds.push("home_username".to_owned());
     }
-    if win_user_path_re.is_match(&text) {
-        let count = win_user_path_re.find_iter(&text).count();
+    if WIN_USER_PATH_RE.is_match(&text) {
+        let count = WIN_USER_PATH_RE.find_iter(&text).count();
         redactions += count;
-        text = win_user_path_re
+        text = WIN_USER_PATH_RE
             .replace_all(&text, "${1}<USER>")
             .into_owned();
         kinds.push("home_username".to_owned());
@@ -558,35 +550,35 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
     }
 
     // 4. Strip multi-line PEM blocks, URL basic-auth credentials, Bearer/Basic headers, auth headers, and query tokens.
-    if pem_block_re.is_match(&text) {
-        redactions += pem_block_re.find_iter(&text).count();
-        text = pem_block_re
+    if PEM_BLOCK_RE.is_match(&text) {
+        redactions += PEM_BLOCK_RE.find_iter(&text).count();
+        text = PEM_BLOCK_RE
             .replace_all(&text, "[REDACTED PRIVATE KEY BLOCK]")
             .into_owned();
         kinds.push("private_key_block".to_owned());
     }
-    if url_cred_re.is_match(&text) {
-        redactions += url_cred_re.find_iter(&text).count();
-        text = url_cred_re
+    if URL_CRED_RE.is_match(&text) {
+        redactions += URL_CRED_RE.find_iter(&text).count();
+        text = URL_CRED_RE
             .replace_all(&text, "${1}[REDACTED]@")
             .into_owned();
         kinds.push("url_credentials".to_owned());
     }
-    if bearer_re.is_match(&text) {
-        redactions += bearer_re.find_iter(&text).count();
-        text = bearer_re.replace_all(&text, "${1} [REDACTED]").into_owned();
+    if BEARER_RE.is_match(&text) {
+        redactions += BEARER_RE.find_iter(&text).count();
+        text = BEARER_RE.replace_all(&text, "${1} [REDACTED]").into_owned();
         kinds.push("bearer_token".to_owned());
     }
-    if auth_header_re.is_match(&text) {
-        redactions += auth_header_re.find_iter(&text).count();
-        text = auth_header_re
+    if AUTH_HEADER_RE.is_match(&text) {
+        redactions += AUTH_HEADER_RE.find_iter(&text).count();
+        text = AUTH_HEADER_RE
             .replace_all(&text, "${1}${2} [REDACTED]")
             .into_owned();
         kinds.push("auth_header".to_owned());
     }
-    if query_secret_re.is_match(&text) {
-        redactions += query_secret_re.find_iter(&text).count();
-        text = query_secret_re
+    if QUERY_SECRET_RE.is_match(&text) {
+        redactions += QUERY_SECRET_RE.find_iter(&text).count();
+        text = QUERY_SECRET_RE
             .replace_all(&text, "${1}[REDACTED]")
             .into_owned();
         kinds.push("query_token".to_owned());

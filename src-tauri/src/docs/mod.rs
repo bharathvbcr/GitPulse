@@ -24,7 +24,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Soft ceiling on markdown files held in one vault. Personal / project docs
@@ -247,8 +247,9 @@ struct CacheEntry {
 }
 
 fn vault_cache() -> &'static Mutex<HashMap<PathBuf, CacheEntry>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CacheEntry>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, CacheEntry>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &CACHE
 }
 
 /// The cache keeps 8 repositories. Tests that measure what a resident
@@ -791,7 +792,7 @@ mod probe {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{LazyLock, Mutex};
     use std::time::Duration;
 
     thread_local! {
@@ -851,8 +852,9 @@ mod probe {
     type Armed = (SyncSender<()>, Receiver<()>);
 
     fn armed() -> &'static Mutex<HashMap<PathBuf, Armed>> {
-        static ARMED: OnceLock<Mutex<HashMap<PathBuf, Armed>>> = OnceLock::new();
-        ARMED.get_or_init(|| Mutex::new(HashMap::new()))
+        static ARMED: LazyLock<Mutex<HashMap<PathBuf, Armed>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &ARMED
     }
 
     pub(super) struct Pause {
@@ -885,8 +887,9 @@ mod probe {
     }
 
     fn scans() -> &'static Mutex<HashMap<PathBuf, u64>> {
-        static SCANS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-        SCANS.get_or_init(|| Mutex::new(HashMap::new()))
+        static SCANS: LazyLock<Mutex<HashMap<PathBuf, u64>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        &SCANS
     }
 
     /// A build of `repo` began. Process-wide (not per thread like the counters

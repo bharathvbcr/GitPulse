@@ -12,7 +12,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 
 pub const CONFIG_VERSION: u32 = 1;
 pub const TOOL_CONFIG_ENV: &str = "WAYLODE_TOOL_CONFIG";
@@ -2284,14 +2284,15 @@ pub struct ToolConfigView {
 type Stamp = Option<(std::time::SystemTime, u64)>;
 
 fn cache() -> &'static Mutex<Option<(PathBuf, Stamp, ToolConfig)>> {
-    static CACHE: OnceLock<Mutex<Option<(PathBuf, Stamp, ToolConfig)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+    static CACHE: LazyLock<Mutex<Option<(PathBuf, Stamp, ToolConfig)>>> =
+        LazyLock::new(|| Mutex::new(None));
+    &CACHE
 }
 
 /// Serializes in-process writers; [`FileLock`] serializes processes.
 fn writer() -> &'static Mutex<()> {
-    static WRITER: OnceLock<Mutex<()>> = OnceLock::new();
-    WRITER.get_or_init(|| Mutex::new(()))
+    static WRITER: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    &WRITER
 }
 
 fn stamp_of(path: &Path) -> Stamp {

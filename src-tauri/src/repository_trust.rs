@@ -58,7 +58,7 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
 // Record filenames use this so a Rust release that changes
@@ -357,8 +357,9 @@ pub struct TrustedRepositoryEntry {
 
 /// Session grants, keyed by canonical repository (common Git directory) path.
 fn sessions() -> &'static Mutex<HashMap<PathBuf, Grant>> {
-    static GRANTS: OnceLock<Mutex<HashMap<PathBuf, Grant>>> = OnceLock::new();
-    GRANTS.get_or_init(|| Mutex::new(HashMap::new()))
+    static GRANTS: LazyLock<Mutex<HashMap<PathBuf, Grant>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &GRANTS
 }
 
 /// Drops session grants whose repository directory no longer exists.

@@ -4774,8 +4774,7 @@ mod os {
     }
 
     fn boot_us() -> u64 {
-        static BOOT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        *BOOT.get_or_init(|| {
+        static BOOT: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
             read_bounded("/proc/stat", 1 << 20)
                 .ok()
                 .and_then(|b| {
@@ -4784,7 +4783,8 @@ mod os {
                         .find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok())
                 })
                 .map_or(0, |s| s.saturating_mul(1_000_000))
-        })
+        });
+        *BOOT
     }
 
     struct Stat {

@@ -68,7 +68,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -397,8 +397,9 @@ fn run_ok(repo: &Path, args: &[&str]) -> Result<String, String> {
 // ── per-worktree capture guard ────────────────────────────────────────────────
 
 fn running() -> &'static Mutex<HashSet<PathBuf>> {
-    static RUNNING: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    RUNNING.get_or_init(|| Mutex::new(HashSet::new()))
+    static RUNNING: LazyLock<Mutex<HashSet<PathBuf>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    &RUNNING
 }
 
 /// Held for the length of one capture of one worktree.

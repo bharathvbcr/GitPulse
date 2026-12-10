@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, Once, OnceLock, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, Once, PoisonError};
 use std::time::{Duration, Instant};
 
 const SLOW: Duration = Duration::from_secs(1);
@@ -100,8 +100,9 @@ impl SlowCommands {
 }
 
 fn slow_commands() -> &'static Mutex<SlowCommands> {
-    static COMMANDS: OnceLock<Mutex<SlowCommands>> = OnceLock::new();
-    COMMANDS.get_or_init(|| Mutex::new(SlowCommands::default()))
+    static COMMANDS: LazyLock<Mutex<SlowCommands>> =
+        LazyLock::new(|| Mutex::new(SlowCommands::default()));
+    &COMMANDS
 }
 
 /// A completion record cannot describe a call that never completes, so calls
@@ -279,13 +280,13 @@ struct Watch {
 }
 
 fn watch() -> &'static Watch {
-    static WATCH: OnceLock<Watch> = OnceLock::new();
-    static WATCHDOG: Once = Once::new();
-    let watch = WATCH.get_or_init(|| Watch {
+    static WATCH: LazyLock<Watch> = LazyLock::new(|| Watch {
         state: Mutex::new(InFlight::default()),
         wake: Condvar::new(),
         wakes: AtomicU64::new(0),
     });
+    static WATCHDOG: Once = Once::new();
+    let watch = &*WATCH;
     WATCHDOG.call_once(|| {
         // One thread per process, parked while nothing is in flight. A spawn
         // failure leaves completion records working and says so once.

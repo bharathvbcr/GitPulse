@@ -13,9 +13,9 @@
 use crate::isolation::backend::ContainerBackend;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
-static BOOT_ID: OnceLock<String> = OnceLock::new();
+static BOOT_ID: LazyLock<String> = LazyLock::new(compute_boot_id);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ReconcileReport {
@@ -27,7 +27,7 @@ pub struct ReconcileReport {
 
 /// Returns a stable identifier for the current OS boot session.
 pub fn current_boot_id() -> &'static str {
-    BOOT_ID.get_or_init(compute_boot_id).as_str()
+    BOOT_ID.as_str()
 }
 
 fn compute_boot_id() -> String {

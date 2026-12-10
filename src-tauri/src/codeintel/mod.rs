@@ -1048,10 +1048,10 @@ impl Registered {
 }
 
 fn cancel_registry() -> &'static std::sync::Mutex<std::collections::HashMap<String, Registered>> {
-    static REGISTRY: std::sync::OnceLock<
+    static REGISTRY: std::sync::LazyLock<
         std::sync::Mutex<std::collections::HashMap<String, Registered>>,
-    > = std::sync::OnceLock::new();
-    REGISTRY.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    &REGISTRY
 }
 
 /// Register a cancel flag for `token`, also tripped after [`QUERY_CANCEL_DEADLINE`].
@@ -4171,8 +4171,7 @@ pub(crate) mod tests {
     /// cache before they reach the disk and only pages the rows add are new.
     /// A fixture needs no crash safety.
     fn open_empty_fixture_store(repo: &Path) -> rusqlite::Connection {
-        static TEMPLATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        let template = TEMPLATE.get_or_init(|| {
+        static TEMPLATE: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
             let dir = crate::test_support::env::hermetic::root().join("devmap-store-template");
             std::fs::create_dir_all(&dir).expect("mkdir store template");
             // Unique per process, so two test binaries never share one file.
@@ -4188,6 +4187,7 @@ pub(crate) mod tests {
             }
             path
         });
+        let template = &*TEMPLATE;
         let db = map_path(repo);
         std::fs::create_dir_all(db.parent().expect("db parent")).expect("mkdir codeintel");
         std::fs::copy(template, &db).expect("clone the template store");

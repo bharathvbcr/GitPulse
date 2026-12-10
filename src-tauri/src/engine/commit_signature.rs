@@ -28,7 +28,7 @@ use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How a commit is signed, by the armor of the signature it carries. Says
@@ -599,8 +599,9 @@ impl VerifyCache {
 }
 
 fn shared_cache() -> &'static Mutex<VerifyCache> {
-    static CACHE: OnceLock<Mutex<VerifyCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(VerifyCache::new(VERIFY_TTL, VERIFY_CAPACITY)))
+    static CACHE: LazyLock<Mutex<VerifyCache>> =
+        LazyLock::new(|| Mutex::new(VerifyCache::new(VERIFY_TTL, VERIFY_CAPACITY)));
+    &CACHE
 }
 
 /// Verifies the signature of the one commit `commit_id`, which must be a full

@@ -3,6 +3,7 @@
 use super::*;
 use crate::procguard::LockedSpawn;
 use std::process::Command;
+use std::sync::OnceLock;
 
 fn git(dir: &Path, args: &[&str]) -> std::process::Output {
     let mut command = Command::new("git");

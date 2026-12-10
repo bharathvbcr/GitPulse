@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_BRANCH_STAT_TARGETS: usize = 96;
@@ -2368,13 +2368,13 @@ impl GitReader {
             (std::path::PathBuf, process::Admission),
             Result<LanguageStatsReport, CommandError>,
         >;
-        static FLIGHTS: OnceLock<Flights> = OnceLock::new();
+        static FLIGHTS: LazyLock<Flights> = LazyLock::new(Flights::default);
         let repo = validate_repo_git_safe(repo_path)?;
         let key = (
             repo.canonicalize().unwrap_or(repo),
             process::current_admission(),
         );
-        FLIGHTS.get_or_init(Flights::default).run(key, || {
+        FLIGHTS.run(key, || {
             Self::get_repo_language_stats_bounded(repo_path, Some(lang_stats_deadline()))
         })
     }
@@ -4465,13 +4465,14 @@ struct SharedBase {
 /// the cache.
 pub(crate) fn default_base(repo: &Path) -> DefaultBase {
     const MAX_MEMOIZED_REPOS: usize = 64;
-    static LAST: OnceLock<Mutex<HashMap<std::path::PathBuf, SharedBase>>> = OnceLock::new();
+    static LAST: LazyLock<Mutex<HashMap<std::path::PathBuf, SharedBase>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
     // Process-wide, so a cleared table can never hand out a generation a
     // waiting caller already saw.
     static GENERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static TURNS: OnceLock<Mutex<HashMap<std::path::PathBuf, std::sync::Arc<Mutex<()>>>>> =
-        OnceLock::new();
-    let last = LAST.get_or_init(|| Mutex::new(HashMap::new()));
+    static TURNS: LazyLock<Mutex<HashMap<std::path::PathBuf, std::sync::Arc<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let last = &*LAST;
     // What had been computed when this caller arrived. Anything newer was
     // computed while it waited for its turn.
     let arrived = last
@@ -4480,10 +4481,7 @@ pub(crate) fn default_base(repo: &Path) -> DefaultBase {
         .get(repo)
         .map_or(0, |entry| entry.generation);
     let turn = {
-        let mut turns = TURNS
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut turns = TURNS.lock().unwrap_or_else(PoisonError::into_inner);
         if turns.len() >= MAX_MEMOIZED_REPOS {
             turns.retain(|_, turn| std::sync::Arc::strong_count(turn) > 1);
         }
@@ -6065,7 +6063,7 @@ enum UntrackedLines {
 /// `MAX_REPOS` repositories and `MAX_FILES_PER_REPO` files each; a miss is
 /// always recomputed from the file.
 mod untracked_cache {
-    use super::{HashMap, Mutex, OnceLock, PoisonError, ScanIdentity};
+    use super::{HashMap, LazyLock, Mutex, PoisonError, ScanIdentity};
     use std::path::PathBuf;
 
     const MAX_REPOS: usize = 8;
@@ -6087,8 +6085,8 @@ mod untracked_cache {
     }
 
     fn store() -> &'static Mutex<Store> {
-        static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
-        STORE.get_or_init(|| Mutex::new(Store::default()))
+        static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
+        &STORE
     }
 
     /// Takes `repo`'s map so the scan holds no lock while it reads files. A
@@ -7960,7 +7958,7 @@ fn read_file_prefix(path: &Path, limit: u64, len: u64) -> std::io::Result<Vec<u8
 /// file.
 mod lang_cache {
     use super::{
-        FileTally, HashMap, LanguageInfo, Mutex, OnceLock, PoisonError, ScanIdentity,
+        FileTally, HashMap, LanguageInfo, LazyLock, Mutex, PoisonError, ScanIdentity,
         LANG_STATS_MAX_FILES,
     };
     use std::path::PathBuf;
@@ -7992,8 +7990,8 @@ mod lang_cache {
     }
 
     fn store() -> &'static Mutex<Store> {
-        static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
-        STORE.get_or_init(|| Mutex::new(Store::default()))
+        static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
+        &STORE
     }
 
     /// Whether `identity` is old enough that a later write must change it.

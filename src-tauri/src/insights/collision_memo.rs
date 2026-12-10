@@ -46,7 +46,7 @@
 use crate::ipc_error::CommandError;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, TryLockError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -395,8 +395,8 @@ pub(super) fn memo_key(repo_path: &str) -> String {
 }
 
 pub(super) fn shared() -> &'static CollisionMemo {
-    static MEMO: OnceLock<CollisionMemo> = OnceLock::new();
-    MEMO.get_or_init(|| CollisionMemo::new(TTL))
+    static MEMO: LazyLock<CollisionMemo> = LazyLock::new(|| CollisionMemo::new(TTL));
+    &MEMO
 }
 
 /// [`super::collision_for_path`], answered from the app's memory where it

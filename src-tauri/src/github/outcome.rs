@@ -67,7 +67,7 @@
 use super::{GitHubRunsReport, WorkflowRunInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How a run stands. See the module docs for the table this implements.
@@ -362,8 +362,8 @@ impl Observer {
 
 /// The process-wide observer.
 pub fn observer() -> &'static Mutex<Observer> {
-    static OBSERVER: OnceLock<Mutex<Observer>> = OnceLock::new();
-    OBSERVER.get_or_init(|| Mutex::new(Observer::default()))
+    static OBSERVER: LazyLock<Mutex<Observer>> = LazyLock::new(|| Mutex::new(Observer::default()));
+    &OBSERVER
 }
 
 /// Runs `body` on the process-wide observer. A poisoned lock is recovered: the

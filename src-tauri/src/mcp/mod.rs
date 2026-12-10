@@ -2906,8 +2906,8 @@ pub fn tools() -> Vec<Value> {
 /// The catalog itself, borrowed. Callers that only read it should use this and
 /// skip the clone.
 fn catalog() -> &'static [Value] {
-    static CATALOG: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
-    CATALOG.get_or_init(build_tools)
+    static CATALOG: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(build_tools);
+    &CATALOG
 }
 
 fn build_tools() -> Vec<Value> {
@@ -5628,14 +5628,14 @@ fn ask_app_to_orchestrate(
                         .to_string(),
                 );
             }
-            static HEADLESS_SESSIONS: std::sync::OnceLock<
+            static HEADLESS_SESSIONS: std::sync::LazyLock<
                 Result<crate::terminal::TerminalSessions, String>,
-            > = std::sync::OnceLock::new();
-            let sessions = HEADLESS_SESSIONS.get_or_init(|| {
+            > = std::sync::LazyLock::new(|| {
                 let s = crate::terminal::TerminalSessions::from_settings();
                 s.connect_host()?;
                 Ok(s)
             });
+            let sessions = &*HEADLESS_SESSIONS;
             let state = sessions.as_ref().map_err(Clone::clone)?;
             let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
             let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 /// Bounded capacity of the live MCP Call Inspector ring buffer.
@@ -109,8 +109,9 @@ impl McpCallInspector {
 
     /// Process-wide singleton ring buffer (512-entry capacity).
     pub fn global() -> &'static Self {
-        static GLOBAL: OnceLock<McpCallInspector> = OnceLock::new();
-        GLOBAL.get_or_init(|| Self::with_capacity(DEFAULT_INSPECTOR_CAPACITY))
+        static GLOBAL: LazyLock<McpCallInspector> =
+            LazyLock::new(|| McpCallInspector::with_capacity(DEFAULT_INSPECTOR_CAPACITY));
+        &GLOBAL
     }
 
     /// Appends a call record, evicting the oldest record once full.

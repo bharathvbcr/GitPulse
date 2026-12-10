@@ -33,7 +33,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod split_groups;
@@ -908,8 +908,9 @@ const BUS_LOCK_FILE: &str = ".bus.lock";
 const BUS_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn bus_lock_for(common_dir: &Path) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
-    let map_mutex = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    static LOCKS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let map_mutex = &*LOCKS;
     let mut map = map_mutex.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(
         map.entry(common_dir.to_path_buf())

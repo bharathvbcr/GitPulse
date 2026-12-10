@@ -63,7 +63,7 @@ use self::store::{
 use crate::sysload::{OsSensor, Sensor};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MONITOR_TICK: Duration = Duration::from_secs(2);
@@ -73,7 +73,11 @@ const SUDOERS_CACHE_TTL: Duration = Duration::from_secs(60);
 const PRIMARY_WIFI_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 static SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
-static GLOBAL_MANAGER: OnceLock<Arc<AwakeManager>> = OnceLock::new();
+static GLOBAL_MANAGER: LazyLock<Arc<AwakeManager>> = LazyLock::new(|| {
+    let config_dir = crate::tool_config::default_config_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("waylode-awake"));
+    Arc::new(AwakeManager::new(config_dir))
+});
 
 /// Lock-free active-session flag queried every tick by `sysload::sampler`.
 pub fn is_session_active() -> bool {
@@ -82,13 +86,7 @@ pub fn is_session_active() -> bool {
 
 /// Returns the process-wide `AwakeManager` singleton.
 pub fn global() -> Arc<AwakeManager> {
-    GLOBAL_MANAGER
-        .get_or_init(|| {
-            let config_dir = crate::tool_config::default_config_dir()
-                .unwrap_or_else(|| std::env::temp_dir().join("waylode-awake"));
-            Arc::new(AwakeManager::new(config_dir))
-        })
-        .clone()
+    GLOBAL_MANAGER.clone()
 }
 
 /// Attaches the Tauri app handle, reconciles leftover `session.json` state,

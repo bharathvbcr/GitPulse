@@ -1,6 +1,6 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConventionalCommit {
@@ -35,18 +35,18 @@ impl ConventionalCommitParser {
     }
 
     fn header_regex() -> &'static Regex {
-        static RE: OnceLock<Regex> = OnceLock::new();
-        RE.get_or_init(|| {
+        static RE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^([a-zA-Z]+)(?:\(([^\)]+)\))?(!)?:\s*(.*)$")
                 .expect("conventional commit header regex is valid")
-        })
+        });
+        &RE
     }
 
     fn issue_regex() -> &'static Regex {
-        static RE: OnceLock<Regex> = OnceLock::new();
-        RE.get_or_init(|| {
+        static RE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?:#\d+|[A-Z]{2,}-\d+)").expect("issue reference regex is valid")
-        })
+        });
+        &RE
     }
 
     pub fn parse(&self, raw_message: &str) -> Option<ConventionalCommit> {

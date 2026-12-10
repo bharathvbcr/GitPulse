@@ -15,7 +15,7 @@ use regex::{Captures, Regex, RegexSet, RegexSetBuilder, Replacer};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// The contextual stage's patterns, in the order the chain applies them.
 ///
@@ -151,7 +151,9 @@ impl ContextualStage {
 }
 
 static CONTEXTUAL: ContextualStage = ContextualStage::new();
-static URL_TOKEN_USERINFO: OnceLock<Regex> = OnceLock::new();
+static URL_TOKEN_USERINFO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(URL_TOKEN_USERINFO_PATTERN).expect("static credential regex must compile")
+});
 
 /// The credential names `{names}` stands for.
 ///
@@ -187,9 +189,7 @@ fn resolved_pattern(pattern: &str, names: &str) -> String {
 }
 
 fn url_token_userinfo() -> &'static Regex {
-    URL_TOKEN_USERINFO.get_or_init(|| {
-        Regex::new(URL_TOKEN_USERINFO_PATTERN).expect("static credential regex must compile")
-    })
+    &URL_TOKEN_USERINFO
 }
 
 /// `replace_all` that hands the input back, not a copy, when nothing matched.
@@ -909,142 +909,119 @@ mod reference {
     };
     use regex::{Captures, Regex};
     use std::collections::HashMap;
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
-    static PRIVATE_KEY: OnceLock<Regex> = OnceLock::new();
-    static QUOTED_AUTHORIZATION: OnceLock<Regex> = OnceLock::new();
-    static DOUBLE_QUOTED_AUTHORIZATION: OnceLock<Regex> = OnceLock::new();
-    static EMBEDDED_AUTHORIZATION: OnceLock<Regex> = OnceLock::new();
-    static AUTHORIZATION: OnceLock<Regex> = OnceLock::new();
-    static QUOTED_COOKIE: OnceLock<Regex> = OnceLock::new();
-    static DOUBLE_QUOTED_COOKIE: OnceLock<Regex> = OnceLock::new();
-    static EMBEDDED_COOKIE: OnceLock<Regex> = OnceLock::new();
-    static COOKIE: OnceLock<Regex> = OnceLock::new();
-    static URL_PASSWORD: OnceLock<Regex> = OnceLock::new();
-    static URL_TOKEN_USERINFO: OnceLock<Regex> = OnceLock::new();
-    static DOUBLE_QUOTED_NAMED_SECRET: OnceLock<Regex> = OnceLock::new();
-    static EMBEDDED_NAMED_SECRET: OnceLock<Regex> = OnceLock::new();
-    static NAMED_SECRET: OnceLock<Regex> = OnceLock::new();
-    static SHELL_SECRET_FLAG: OnceLock<Regex> = OnceLock::new();
-    static SHELL_USERINFO_FLAG: OnceLock<Regex> = OnceLock::new();
+    static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+        compile(
+            r"(?is)-----BEGIN[^\r\n]*?PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END[^\r\n]*?PRIVATE KEY(?: BLOCK)?-----|$)",
+        )
+    });
+    static QUOTED_AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
+        compile(r#"(?i)(["']?authorization["']?\s*[:=]\s*)()("[^"\r\n]*"|'[^'\r\n]*')"#)
+    });
+    static DOUBLE_QUOTED_AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
+        compile(
+            r#"(?i)(authorization\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?((?:\\.|[^"\\\r\n])+?)(")"#,
+        )
+    });
+    static EMBEDDED_AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
+        compile(
+            r#"(?i)(authorization\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?([^"'\\\r\n]+?)(\\?["'])"#,
+        )
+    });
+    static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
+        compile(
+            r#"(?im)(["']?authorization["']?\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?([^"'\\\r\n]*?)(\s+[a-z][a-z0-9+.-]*://[^\\\r\n]*)?(?:\\.*)?$"#,
+        )
+    });
+    static QUOTED_COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+        compile(r#"(?i)(["']?(?:set-)?cookie["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*')"#)
+    });
+    static DOUBLE_QUOTED_COOKIE: LazyLock<Regex> =
+        LazyLock::new(|| compile(r#"(?i)((?:set-)?cookie\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")"#));
+    static EMBEDDED_COOKIE: LazyLock<Regex> =
+        LazyLock::new(|| compile(r#"(?i)((?:set-)?cookie\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])"#));
+    static COOKIE: LazyLock<Regex> = LazyLock::new(|| {
+        compile(r#"(?im)(["']?(?:set-)?cookie["']?\s*[:=]\s*)([^"'\\\r\n]+?)(?:\\.*)?$"#)
+    });
+    // The password runs to the LAST `@` of the whitespace-delimited word, so a
+    // password containing `/` or `@` is removed whole. Over-redacting the tail
+    // of a path that also holds an `@` is the safe direction. `<` and `>` end
+    // it so an already-redacted `<redacted>` is not matched twice.
+    static URL_PASSWORD: LazyLock<Regex> =
+        LazyLock::new(|| compile(r#"(?i)([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^\s'"<>,]*)@"#));
+    static URL_TOKEN_USERINFO: LazyLock<Regex> =
+        LazyLock::new(|| compile(r"(?i)([a-z][a-z0-9+.-]*://)([a-z0-9_.~%-]{20,})@"));
+    static DOUBLE_QUOTED_NAMED_SECRET: LazyLock<Regex> =
+        LazyLock::new(|| compile_named(r#"(?i)((?:{names})\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")"#));
+    static EMBEDDED_NAMED_SECRET: LazyLock<Regex> =
+        LazyLock::new(|| compile_named(r#"(?i)((?:{names})\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])"#));
+    static NAMED_SECRET: LazyLock<Regex> = LazyLock::new(|| {
+        compile_named(
+            r#"(?i)(["']?(?:{names})["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&\\"'\]]+)"#,
+        )
+    });
+    static SHELL_SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+        compile(
+            r#"(?i)((?:--password|--passwd|--api-key|--apikey|--access-token|--refresh-token|--client-secret|--secret|--token|--auth-token|--oauth-token|--oauth2-bearer|--aws-secret-access-key|--aws-session-token|--aws-access-key-id)\s+)("[^"\r\n]*"|'[^'\r\n]*'|[^\s"'\\]+)"#,
+        )
+    });
+    static SHELL_USERINFO_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+        compile(
+            r#"(?i)((?:--user|--userpass|--proxy-user|-u)\s+)("[^"\r\n]*:[^"\r\n]*"|'[^'\r\n]*:[^'\r\n]*'|[^\s"'\\:]+:[^\s"'\\]+)"#,
+        )
+    });
 
-    fn compiled(slot: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
-        slot.get_or_init(|| Regex::new(pattern).expect("static credential regex must compile"))
+    fn compile(pattern: &str) -> Regex {
+        Regex::new(pattern).expect("static credential regex must compile")
     }
 
-    fn compiled_named(slot: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
-        slot.get_or_init(|| {
-            // These three names have distinct header value grammars above.
-            // Every ordinary assignment uses the same credential-name owner as
-            // JSON fields and CLI flags, including vendor-prefixed suffixes.
-            let mut names: Vec<String> = SECRET_FIELD_NAMES
-                .iter()
-                .chain(SECRET_FIELD_SUFFIXES.iter())
-                .chain(SECRET_KEY_ASSIGNMENT_NAMES.iter())
-                .filter(|name| !matches!(**name, "authorization" | "cookie" | "set_cookie"))
-                .map(|name| regex::escape(name).replace('_', "[_. -]?"))
-                .collect();
-            names.sort();
-            names.dedup();
-            Regex::new(&pattern.replace("{names}", &names.join("|")))
-                .expect("canonical credential-name regex must compile")
-        })
+    fn compile_named(pattern: &str) -> Regex {
+        // These three names have distinct header value grammars above.
+        // Every ordinary assignment uses the same credential-name owner as
+        // JSON fields and CLI flags, including vendor-prefixed suffixes.
+        let mut names: Vec<String> = SECRET_FIELD_NAMES
+            .iter()
+            .chain(SECRET_FIELD_SUFFIXES.iter())
+            .chain(SECRET_KEY_ASSIGNMENT_NAMES.iter())
+            .filter(|name| !matches!(**name, "authorization" | "cookie" | "set_cookie"))
+            .map(|name| regex::escape(name).replace('_', "[_. -]?"))
+            .collect();
+        names.sort();
+        names.dedup();
+        Regex::new(&pattern.replace("{names}", &names.join("|")))
+            .expect("canonical credential-name regex must compile")
     }
     pub(super) fn redact_contextual(value: &str) -> String {
         // Private-key blocks go first. dc-redact deliberately recognizes the PEM
         // prefix as a secret token, but token-oriented matching stops at the first
         // space and cannot remove the body after it has rewritten that prefix.
-        let private_key = compiled(
-            &PRIVATE_KEY,
-            r"(?is)-----BEGIN[^\r\n]*?PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END[^\r\n]*?PRIVATE KEY(?: BLOCK)?-----|$)",
-        );
-        let quoted_authorization = compiled(
-            &QUOTED_AUTHORIZATION,
-            r#"(?i)(["']?authorization["']?\s*[:=]\s*)()("[^"\r\n]*"|'[^'\r\n]*')"#,
-        );
-        let embedded_authorization = compiled(
-            &EMBEDDED_AUTHORIZATION,
-            r#"(?i)(authorization\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?([^"'\\\r\n]+?)(\\?["'])"#,
-        );
-        let double_quoted_authorization = compiled(
-            &DOUBLE_QUOTED_AUTHORIZATION,
-            r#"(?i)(authorization\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?((?:\\.|[^"\\\r\n])+?)(")"#,
-        );
-        let authorization = compiled(
-            &AUTHORIZATION,
-            r#"(?im)(["']?authorization["']?\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?([^"'\\\r\n]*?)(\s+[a-z][a-z0-9+.-]*://[^\\\r\n]*)?(?:\\.*)?$"#,
-        );
-        let quoted_cookie = compiled(
-            &QUOTED_COOKIE,
-            r#"(?i)(["']?(?:set-)?cookie["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*')"#,
-        );
-        let embedded_cookie = compiled(
-            &EMBEDDED_COOKIE,
-            r#"(?i)((?:set-)?cookie\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])"#,
-        );
-        let double_quoted_cookie = compiled(
-            &DOUBLE_QUOTED_COOKIE,
-            r#"(?i)((?:set-)?cookie\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")"#,
-        );
-        let cookie = compiled(
-            &COOKIE,
-            r#"(?im)(["']?(?:set-)?cookie["']?\s*[:=]\s*)([^"'\\\r\n]+?)(?:\\.*)?$"#,
-        );
-        // The password runs to the LAST `@` of the whitespace-delimited word, so a
-        // password containing `/` or `@` is removed whole. Over-redacting the tail
-        // of a path that also holds an `@` is the safe direction. `<` and `>` end
-        // it so an already-redacted `<redacted>` is not matched twice.
-        let url_password = compiled(
-            &URL_PASSWORD,
-            r#"(?i)([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^\s'"<>,]*)@"#,
-        );
-        let named_secret = compiled_named(
-            &NAMED_SECRET,
-            r#"(?i)(["']?(?:{names})["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&\\"'\]]+)"#,
-        );
-        let embedded_named_secret = compiled_named(
-            &EMBEDDED_NAMED_SECRET,
-            r#"(?i)((?:{names})\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])"#,
-        );
-        let double_quoted_named_secret = compiled_named(
-            &DOUBLE_QUOTED_NAMED_SECRET,
-            r#"(?i)((?:{names})\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")"#,
-        );
-        let shell_secret_flag = compiled(
-            &SHELL_SECRET_FLAG,
-            r#"(?i)((?:--password|--passwd|--api-key|--apikey|--access-token|--refresh-token|--client-secret|--secret|--token|--auth-token|--oauth-token|--oauth2-bearer|--aws-secret-access-key|--aws-session-token|--aws-access-key-id)\s+)("[^"\r\n]*"|'[^'\r\n]*'|[^\s"'\\]+)"#,
-        );
-        let shell_userinfo_flag = compiled(
-            &SHELL_USERINFO_FLAG,
-            r#"(?i)((?:--user|--userpass|--proxy-user|-u)\s+)("[^"\r\n]*:[^"\r\n]*"|'[^'\r\n]*:[^'\r\n]*'|[^\s"'\\:]+:[^\s"'\\]+)"#,
-        );
-
-        let out = private_key
+        let out = PRIVATE_KEY
             .replace_all(value, "<private key redacted>")
             .into_owned();
-        let out = quoted_authorization
+        let out = QUOTED_AUTHORIZATION
             .replace_all(&out, redacted_authorization)
             .into_owned();
-        let out = double_quoted_authorization
+        let out = DOUBLE_QUOTED_AUTHORIZATION
             .replace_all(&out, redacted_authorization)
             .into_owned();
-        let out = embedded_authorization
+        let out = EMBEDDED_AUTHORIZATION
             .replace_all(&out, redacted_authorization)
             .into_owned();
-        let out = authorization
+        let out = AUTHORIZATION
             .replace_all(&out, redacted_authorization)
             .into_owned();
-        let out = quoted_cookie
+        let out = QUOTED_COOKIE
             .replace_all(&out, redacted_assignment)
             .into_owned();
-        let out = double_quoted_cookie
+        let out = DOUBLE_QUOTED_COOKIE
             .replace_all(&out, redacted_embedded_assignment)
             .into_owned();
-        let out = embedded_cookie
+        let out = EMBEDDED_COOKIE
             .replace_all(&out, redacted_embedded_assignment)
             .into_owned();
-        let out = cookie.replace_all(&out, redacted_assignment).into_owned();
-        let out = url_password
+        let out = COOKIE.replace_all(&out, redacted_assignment).into_owned();
+        let out = URL_PASSWORD
             .replace_all(&out, |caps: &Captures<'_>| {
                 // `host:8443/@scope/pkg` is a port and a path, not a password.
                 let looks_like_port = caps[2].split_once('/').is_some_and(|(head, _)| {
@@ -1057,19 +1034,19 @@ mod reference {
                 }
             })
             .into_owned();
-        let out = double_quoted_named_secret
+        let out = DOUBLE_QUOTED_NAMED_SECRET
             .replace_all(&out, redacted_embedded_assignment)
             .into_owned();
-        let out = embedded_named_secret
+        let out = EMBEDDED_NAMED_SECRET
             .replace_all(&out, redacted_embedded_assignment)
             .into_owned();
-        let out = named_secret
+        let out = NAMED_SECRET
             .replace_all(&out, redacted_assignment)
             .into_owned();
-        let out = shell_secret_flag
+        let out = SHELL_SECRET_FLAG
             .replace_all(&out, redacted_assignment)
             .into_owned();
-        shell_userinfo_flag
+        SHELL_USERINFO_FLAG
             .replace_all(&out, redacted_assignment)
             .into_owned()
     }
@@ -1079,11 +1056,7 @@ mod reference {
     /// know; this catches the rest. Short names such as `git` are usernames, not
     /// secrets, so only a long credential-shaped run containing a digit qualifies.
     fn redact_userinfo_tokens(value: &str) -> String {
-        let url_token_userinfo = compiled(
-            &URL_TOKEN_USERINFO,
-            r"(?i)([a-z][a-z0-9+.-]*://)([a-z0-9_.~%-]{20,})@",
-        );
-        url_token_userinfo
+        URL_TOKEN_USERINFO
             .replace_all(value, |caps: &Captures<'_>| {
                 if caps[2].bytes().any(|b| b.is_ascii_digit()) {
                     format!("{}<redacted>@", &caps[1])

@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Minimum candidate lanes required for a Best-of-N race.
@@ -982,8 +982,8 @@ fn parse_numstat_into(stdout: &str, files: &mut HashSet<String>, totals: &mut Di
 }
 
 fn shared_coordinator() -> &'static BestOfNCoordinator {
-    static COORDINATOR: OnceLock<BestOfNCoordinator> = OnceLock::new();
-    COORDINATOR.get_or_init(BestOfNCoordinator::new)
+    static COORDINATOR: LazyLock<BestOfNCoordinator> = LazyLock::new(BestOfNCoordinator::new);
+    &COORDINATOR
 }
 
 /// Wave-3 IPC helper: lists Best-of-N races for `repo_path`.

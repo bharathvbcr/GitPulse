@@ -22,7 +22,7 @@
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, OnceLock};
+use std::sync::{mpsc, LazyLock};
 use std::time::Duration;
 
 /// Names this program to Graft's allow list. Matches `[a-z0-9][a-z0-9._-]{0,31}`.
@@ -421,21 +421,18 @@ impl Forwarder {
     }
 }
 
-static FORWARDER: OnceLock<Option<Forwarder>> = OnceLock::new();
+static LOGGED: LazyLock<LogOnce> = LazyLock::new(LogOnce::default);
+
+static FORWARDER: LazyLock<Option<Forwarder>> = LazyLock::new(|| {
+    Forwarder::start(socket_path, BUDGET, QUEUE, |outcome| LOGGED.report(outcome))
+        .map_err(|error| log::warn!(target: "graft-notify", "worker did not start: {error}"))
+        .ok()
+});
 
 /// The process-wide forwarder, started on first use. `None` when its thread
 /// could not start, which only means nothing is forwarded.
 fn forwarder() -> Option<&'static Forwarder> {
-    static LOGGED: OnceLock<LogOnce> = OnceLock::new();
-    FORWARDER
-        .get_or_init(|| {
-            Forwarder::start(socket_path, BUDGET, QUEUE, |outcome| {
-                LOGGED.get_or_init(LogOnce::default).report(outcome)
-            })
-            .map_err(|error| log::warn!(target: "graft-notify", "worker did not start: {error}"))
-            .ok()
-        })
-        .as_ref()
+    FORWARDER.as_ref()
 }
 
 /// Offers the banner GitPulse just had accepted by the OS to Graft.

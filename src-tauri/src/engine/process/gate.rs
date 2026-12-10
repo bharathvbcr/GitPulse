@@ -6,7 +6,7 @@ use crate::ipc_error::CommandError;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The exact phrase [`run_bounded`] embeds when a deadline kills a child and
@@ -785,8 +785,9 @@ pub(super) struct PostActionCredit {
 
 pub(in crate::engine::process) fn post_action_credits(
 ) -> &'static Mutex<HashMap<PathBuf, PostActionCredit>> {
-    static CREDITS: OnceLock<Mutex<HashMap<PathBuf, PostActionCredit>>> = OnceLock::new();
-    CREDITS.get_or_init(|| Mutex::new(HashMap::new()))
+    static CREDITS: LazyLock<Mutex<HashMap<PathBuf, PostActionCredit>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &CREDITS
 }
 
 fn grant_post_action_credit_in(

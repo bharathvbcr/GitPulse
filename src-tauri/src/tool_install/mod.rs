@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Public clone / install URLs (constants — never taken from IPC).
@@ -321,13 +321,13 @@ pub struct CloneSourceOutcome {
 }
 
 fn cancel_flag() -> &'static AtomicBool {
-    static FLAG: OnceLock<AtomicBool> = OnceLock::new();
-    FLAG.get_or_init(|| AtomicBool::new(false))
+    static FLAG: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(false));
+    &FLAG
 }
 
 fn install_guard() -> &'static Mutex<Option<ExternalTool>> {
-    static GUARD: OnceLock<Mutex<Option<ExternalTool>>> = OnceLock::new();
-    GUARD.get_or_init(|| Mutex::new(None))
+    static GUARD: LazyLock<Mutex<Option<ExternalTool>>> = LazyLock::new(|| Mutex::new(None));
+    &GUARD
 }
 
 /// How long a network ladder probe stays valid for wizard/install callers.
@@ -342,8 +342,9 @@ struct LadderCacheEntry {
 }
 
 fn ladder_cache() -> &'static Mutex<[Option<LadderCacheEntry>; 2]> {
-    static CACHE: OnceLock<Mutex<[Option<LadderCacheEntry>; 2]>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new([None, None]))
+    static CACHE: LazyLock<Mutex<[Option<LadderCacheEntry>; 2]>> =
+        LazyLock::new(|| Mutex::new([None, None]));
+    &CACHE
 }
 
 fn tool_slot(tool: ExternalTool) -> usize {

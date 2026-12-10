@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use super::CatchUp;
@@ -411,8 +411,8 @@ where
 
 /// The process-wide gate.
 pub(crate) fn gate() -> &'static Gate {
-    static GATE: OnceLock<Gate> = OnceLock::new();
-    GATE.get_or_init(|| Gate::new(INTERVALS))
+    static GATE: LazyLock<Gate> = LazyLock::new(|| Gate::new(INTERVALS));
+    &GATE
 }
 
 #[cfg(test)]

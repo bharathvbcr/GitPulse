@@ -25,7 +25,7 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Condvar, Mutex, OnceLock};
+use std::sync::{mpsc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Environment variable overriding `waylode-mcp`'s per-request call budget.
@@ -49,8 +49,9 @@ static ACTIVE_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static RPC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn in_process_bus_waker() -> &'static (Mutex<u64>, Condvar) {
-    static WAKER: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
-    WAKER.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    static WAKER: LazyLock<(Mutex<u64>, Condvar)> =
+        LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+    &WAKER
 }
 
 pub(crate) fn notify_in_process_waiters() {
@@ -1209,8 +1210,9 @@ type DeliveryKey = (String, String, String, u64);
 const MAX_REMEMBERED_DELIVERIES: usize = 1024;
 
 fn delivered_cache() -> &'static Mutex<std::collections::HashMap<DeliveryKey, String>> {
-    static CACHE: OnceLock<Mutex<std::collections::HashMap<DeliveryKey, String>>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+    static CACHE: LazyLock<Mutex<std::collections::HashMap<DeliveryKey, String>>> =
+        LazyLock::new(Default::default);
+    &CACHE
 }
 
 /// The outcome of an earlier successful desktop delivery of (repo, peer, msg_id), if this

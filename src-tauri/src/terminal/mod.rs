@@ -1009,8 +1009,8 @@ fn prepare_os_sandbox_pty_command(
 /// a session's quiet time is a difference of two readings, so no wall clock
 /// (which can step) is involved.
 fn clock_ms() -> u64 {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    u64::try_from(START.get_or_init(Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    u64::try_from(START.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// What older-protocol hosts hold, for the ledger's startup reconcile. An older

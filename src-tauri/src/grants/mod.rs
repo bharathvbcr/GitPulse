@@ -45,7 +45,7 @@ pub use capability::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 /// Where the harness keeps its grant ledger for a repository.
 ///
@@ -120,8 +120,7 @@ pub struct GrantView {
 /// GitPulse consumer. MANVI treats a rule absent from this table as hard, so a
 /// future or misspelled rule can never become grantable by being unknown here.
 fn rule_severities() -> Result<&'static HashMap<String, String>, String> {
-    static SEVERITIES: OnceLock<Result<HashMap<String, String>, String>> = OnceLock::new();
-    match SEVERITIES.get_or_init(|| {
+    static SEVERITIES: LazyLock<Result<HashMap<String, String>, String>> = LazyLock::new(|| {
         let schema: serde_json::Value =
             serde_json::from_str(include_str!("../../../contracts/verdict.schema.json"))
                 .map_err(|error| format!("shared verdict contract is unreadable: {error}"))?;
@@ -138,7 +137,8 @@ fn rule_severities() -> Result<&'static HashMap<String, String>, String> {
             severities.insert(rule.clone(), severity.to_string());
         }
         Ok(severities)
-    }) {
+    });
+    match &*SEVERITIES {
         Ok(severities) => Ok(severities),
         Err(error) => Err(error.clone()),
     }
