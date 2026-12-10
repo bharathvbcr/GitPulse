@@ -9,6 +9,10 @@
 //! sweeping expired queues so renderers cannot forge checkout paths, commits,
 //! or verification outcomes.
 
+// `sweep_expired_queues` runs in production; `enqueue_host` and
+// `verify_combined` remain gated behind `#[cfg(test)]` until the UI workflow is wired.
+#![cfg_attr(not(test), allow(dead_code))]
+
 use super::rate_governor::{RateGovernor, RateLimitWait, RatePermit};
 use super::verification_gate::{self, Gate};
 use super::{intake, is_record_id, query, terminal_launch, WorkbenchError, WorkbenchState};

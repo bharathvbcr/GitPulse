@@ -572,17 +572,15 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
 
   it("reports multiplexed HostWorkbenchMethod sub-commands over cmd_workbench_request and fails on drift", async () => {
     const real = runContractCheck({ libPath: DEFAULT_LIB_RS, srcDirs: [DEFAULT_SRC_DIR] });
+    expect(real.ok).toBe(true);
     expect(real.hostWorkbench).not.toBeNull();
-    expect(real.hostWorkbench?.declaredCount).toBe(21);
-    expect(real.hostWorkbench?.invokedCount).toBe(21);
+    expect(real.hostWorkbench?.declaredCount).toBe(1);
+    expect(real.hostWorkbench?.invokedCount).toBe(1);
     expect(real.hostWorkbench?.missing).toEqual([]);
     expect(real.hostWorkbench?.orphans).toEqual([]);
     expect(real.hostWorkbench?.unimplemented).toEqual([]);
-    expect(real.hostWorkbench?.unwiredConsumerModules).toEqual([
-      "src/lib/workbench/githubSync.ts",
-      "src/lib/workbench/workQueue.ts",
-    ]);
-    expect(real.hostWorkbench?.unwiredConsumerMethods).toHaveLength(20);
+    expect(real.hostWorkbench?.unwiredConsumerModules).toEqual([]);
+    expect(real.hostWorkbench?.unwiredConsumerMethods).toEqual([]);
     expect(formatReport(real, "src-tauri/src/lib.rs")).toContain("workbench sub-commands");
 
     const parsed = parseHostWorkbenchMethods('export type HostWorkbenchMethod = "a.one" | "b.two";');
@@ -620,9 +618,46 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(drift.hostWorkbench?.orphans).toEqual(["b.orphan"]);
     expect(drift.hostWorkbench?.unimplemented).toEqual(["b.orphan"]);
     expect(drift.hostWorkbench?.manualReviews).toHaveLength(1);
+    expect(drift.hostWorkbench?.unwiredConsumerMethods.map((u) => u.method)).toEqual([
+      "a.one",
+      "c.missing",
+    ]);
+    expect(drift.violations.some((v) => v.startsWith("workbench-unwired:"))).toBe(true);
     const text = formatReport(drift, "lib.rs");
     expect(text).toContain("missing workbench methods:");
     expect(text).toContain("orphaned workbench methods:");
     expect(text).toContain("unimplemented workbench methods:");
+    expect(text).toContain("unwired workbench methods:");
+
+    // A clean workbench wrapper with 0 production importers must fail the contract on its own,
+    // and pass once a production module imports it.
+    await writeFile(
+      path.join(workbenchDir, "hostRequest.ts"),
+      'import { invoke } from "@tauri-apps/api/core";\nexport type HostWorkbenchMethod = "a.one";\nexport async function hostRequest(m: HostWorkbenchMethod) { return invoke("cmd_workbench_request", { method: m }); }\n',
+    );
+    await writeFile(
+      path.join(workbenchDir, "caller.ts"),
+      'import { hostRequest } from "./hostRequest";\nexport async function go() {\n  await hostRequest("a.one");\n}\n',
+    );
+    const unwiredOnly = runContractCheck({
+      libPath: path.join(srcDir, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(unwiredOnly.ok).toBe(false);
+    expect(unwiredOnly.hostWorkbench?.unwiredConsumerMethods).toHaveLength(1);
+    expect(unwiredOnly.violations).toHaveLength(1);
+    expect(unwiredOnly.violations[0]).toContain("workbench-unwired:");
+
+    await writeFile(
+      path.join(dir, "src", "App.svelte"),
+      '<script lang="ts">\nimport { go } from "./lib/workbench/caller";\nvoid go();\n</script>\n',
+    );
+    const wired = runContractCheck({
+      libPath: path.join(srcDir, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(wired.ok).toBe(true);
+    expect(wired.hostWorkbench?.unwiredConsumerMethods).toEqual([]);
+    expect(wired.hostWorkbench?.unwiredConsumerModules).toEqual([]);
   });
 });
