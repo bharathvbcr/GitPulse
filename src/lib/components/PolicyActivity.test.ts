@@ -1,10 +1,15 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
+import { get, writable } from "svelte/store";
 import { ledgerStatus } from "../ledger/types";
-import type { HarnessStatus } from "../stores/harnessStore";
+import {
+  harnessStore,
+  type HarnessState,
+  type HarnessStatus,
+} from "../stores/harnessStore";
 import {
   activityHistoryPresentations,
   ADOPT_LEDGER_LABEL,
@@ -22,12 +27,56 @@ const source = readFileSync(
 const harness = (over: Partial<HarnessStatus>): HarnessStatus =>
   ({ available: true, error: "", error_code: "", ...over }) as HarnessStatus;
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+function renderWithStore(overrides: Partial<HarnessState>, open = false) {
+  const state = writable({ ...get(harnessStore), ...overrides });
+  vi.spyOn(harnessStore, "subscribe").mockImplementation(state.subscribe);
+  return render(PolicyActivity, { props: { open } }).body;
+}
+
 describe("PolicyActivity rendering", () => {
   it("is present and collapsed by default", () => {
     const { body } = render(PolicyActivity, { props: {} });
     expect(body).toContain("Policy activity");
     expect(body).toContain('aria-expanded="false"');
     expect(body).not.toContain("Agent activity");
+  });
+
+  it("summarizes posture, active grant count, and refused ledger status while collapsed", () => {
+    const now = Date.parse("2026-12-09T12:00:00Z");
+    const body = renderWithStore(
+      {
+        harness: harness({ posture: "host" }),
+        grantClock: now,
+        grants: {
+          available: true,
+          path: "/repo/.devcouncil/grants.jsonl",
+          grants: [
+            {
+              id: "g-1",
+              grantor: { authority: "human", id: "op" },
+              reason: "temporary override",
+              scope: { task_id: "", rules: ["plan-scope"], paths: ["src/a.ts"], once: false },
+              issued_at: "2026-12-09T11:00:00Z",
+              expires_at: "2026-12-09T13:00:00Z",
+              consumed: false,
+            },
+          ],
+          error: "line 4: malformed grant",
+        },
+      },
+      false,
+    );
+    expect(body).toContain('aria-expanded="false"');
+    expect(body).toContain('data-testid="policy-activity-summary"');
+    expect(body).toContain(">Host<");
+    expect(body).toContain('data-testid="policy-activity-grant-count"');
+    expect(body).toContain("1 active grant");
+    expect(body).toContain('data-testid="policy-activity-refused-ledger"');
+    expect(body).toContain("Refused ledger");
   });
 
   it("renders the journal and its history status when open, not just in source", () => {
@@ -74,27 +123,25 @@ describe("PolicyActivity grant ledger", () => {
     expect(source).not.toContain('grant.grantor.authority || "unknown"');
   });
 
-  it("renders grant IPC failures instead of hiding the authority section", () => {
-    expect(source).toContain("let grantsLoadError = $state<string | null>(null);");
-    expect(source).toContain('grantsLoadError = failure("refresh", "grant history", redactDiagnosticText(formatError(error)));');
+  it("renders grant IPC failures from harnessStore instead of hiding the authority section", () => {
+    expect(source).toContain("let grantsLoadError = $derived($harnessStore.grantsLoadError);");
     expect(source).toContain("{#if grantsLoadError}");
     expect(source).toContain("The last verified snapshot remains below.");
+    const body = renderWithStore(
+      { grantsLoadError: "Couldn't refresh grant history. IPC failed." },
+      true,
+    );
+    expect(body).toContain("Couldn't refresh grant history. IPC failed.");
+    expect(body).toContain("No authority state is inferred.");
   });
 
-  it("refreshes grants and expiry labels while the disclosure stays open", () => {
-    expect(source).toContain("grantRefreshTimer.update(repo)");
-    expect(source).toContain("onDestroy(() => grantRefreshTimer.dispose())");
-    expect(source).toContain("void refreshGrants(repo, false)");
-    expect(source).toContain("selectActiveGrants(grants?.grants ?? [], grantClock)");
+  it("consumes centralized grant state from harnessStore without a duplicate IPC timer", () => {
+    expect(source).toContain("let grants = $derived($harnessStore.grants);");
+    expect(source).toContain("void harnessStore.refreshGrants(repo, false);");
     expect(source).toContain("grantLifecycle(grant, grantClock)");
-    expect(source).toContain("createAdaptiveTimer");
+    expect(source).not.toContain("createAdaptiveTimer");
+    expect(source).not.toContain('invoke<GrantView>("cmd_grants_view"');
     expect(source).not.toMatch(/window\.setInterval\(/);
-  });
-
-  it("reads and polls grants only while the body is showing", () => {
-    // A collapsed card has no list to keep current; closing must stop the timer.
-    expect(source).toContain("if (!repo || !showing) {");
-    expect(source).toContain("grantRefreshTimer.update(null);");
   });
 
   it("ticks every 10s however often the store republishes the same repository", () => {
@@ -138,28 +185,6 @@ describe("PolicyActivity grant ledger", () => {
     expect(source).toContain("{#if grants?.error}");
     expect(source).toContain("{#if grants?.grants.length === 0}");
     expect(source).not.toContain("{:else if grants.grants.length === 0}");
-  });
-
-  it("rejects a stale A grant response after switching to B", () => {
-    expect(source).toContain("const grantRequests = beginGeneration();");
-    expect(source).toContain("const generation = grantRequests.next();");
-    expect(source).toContain(
-      "if (!grantRequests.isCurrent(generation) || $currentRepoPath !== repo) return;",
-    );
-    const refresh = source.slice(
-      source.indexOf("async function refreshGrants"),
-      source.indexOf("$effect", source.indexOf("async function refreshGrants")),
-    );
-    const clearIdx = refresh.indexOf("grants = null;");
-    const invokeIdx = refresh.indexOf('invoke<GrantView>("cmd_grants_view"');
-    expect(clearIdx).toBeGreaterThan(-1);
-    expect(invokeIdx).toBeGreaterThan(clearIdx);
-  });
-
-  it("never shows one repository's ledger under another when the disclosure reopens", () => {
-    // Loading state is requested whenever the ledger on hand was read for a different repository.
-    expect(source).toContain("void refreshGrants(repo, grantsRepo !== repo);");
-    expect(source).toContain("grantsRepo = repo;");
   });
 });
 
