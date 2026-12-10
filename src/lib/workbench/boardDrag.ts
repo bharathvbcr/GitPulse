@@ -91,6 +91,32 @@ export function insertIndexFromY(mids: readonly number[], y: number): number {
   return mids.length;
 }
 
+export interface InsertionSlot {
+  beforeId: string | null;
+  atEnd: boolean;
+}
+
+/**
+ * Resolve where the insertion line sits in a cell drawing `drawn`, in a single
+ * zero-allocation pass. `local` counts remaining cards (excluding `draggedId`),
+ * matching `insertIndexFromY`.
+ */
+export function insertionSlot(
+  drawn: readonly { id: string }[],
+  draggedId: string,
+  local: number,
+): InsertionSlot {
+  if (local < 0) return { beforeId: null, atEnd: false };
+  let remaining = 0;
+  for (let i = 0; i < drawn.length; i++) {
+    const id = drawn[i].id;
+    if (id === draggedId) continue;
+    if (remaining === local) return { beforeId: id, atEnd: false };
+    remaining++;
+  }
+  return { beforeId: null, atEnd: local >= remaining };
+}
+
 export function shouldCommitMove(
   from: TaskStatus,
   over: TaskStatus | null,
