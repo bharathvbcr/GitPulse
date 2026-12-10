@@ -113,12 +113,48 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    forgeKindLabel,
+    forgePrNoun,
+    isNoGitHubRemoteError,
+    type ForgeRepoRef,
+    type ForgeSectionTab,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
+  let forgeModalInitialSection = $state<ForgeSectionTab>("requests");
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let forgeDiscoveryRepo: string | null = null;
+  let forgeDiscoveryPromise: Promise<ForgeRepoRef | null> | null = null;
+  const isNonGitHubForge = $derived(discoveredForge !== null && discoveredForge.kind !== "git_hub");
+
+  function openForgeModal(section: ForgeSectionTab = "requests") {
+    forgeModalInitialSection = section;
+    forgeModalOpen = true;
+  }
+
+  function discoverForgeFor(repo: string): Promise<ForgeRepoRef | null> {
+    if (forgeDiscoveryRepo === repo && forgeDiscoveryPromise) {
+      return forgeDiscoveryPromise;
+    }
+    forgeDiscoveryRepo = repo;
+    const pending = discoverForgeRemote(repo).then(
+      (ref) => {
+        if ($currentRepoPath === repo) discoveredForge = ref;
+        return ref;
+      },
+      () => {
+        if ($currentRepoPath === repo) discoveredForge = null;
+        return null;
+      },
+    );
+    forgeDiscoveryPromise = pending;
+    return pending;
+  }
+
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
@@ -126,14 +162,14 @@
     const repo = $currentRepoPath;
     if (!repo) {
       discoveredForge = null;
+      forgeDiscoveryRepo = null;
+      forgeDiscoveryPromise = null;
       return;
     }
-    void discoverForgeRemote(repo).then(
-      (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
-      },
-      () => {},
-    );
+    if (forgeDiscoveryRepo !== repo) {
+      discoveredForge = null;
+    }
+    void discoverForgeFor(repo);
   });
 
   const BACKGROUND_REFRESH_MS = 60_000;
@@ -517,7 +553,9 @@
       notePullRequests(repo, next);
       if ($repoStore.currentPath !== repo || loading) return;
       if (next.error) {
-        backgroundError = `Couldn't refresh GitHub in the background. ${next.error}`;
+        if (!isNonGitHubForge && !isNoGitHubRemoteError(next.error)) {
+          backgroundError = `Couldn't refresh GitHub in the background. ${next.error}`;
+        }
         return;
       }
       backgroundError = null;
@@ -550,8 +588,19 @@
     workflowsInflight?.cancel();
     const guard = createAsyncGuard();
     workflowsInflight = guard;
+    if (discoveredForge && forgeDiscoveryRepo === repo && discoveredForge.kind !== "git_hub") {
+      workflows = null;
+      workflowsLoading = false;
+      return;
+    }
     workflowsLoading = true;
     try {
+      const forge = await discoverForgeFor(repo);
+      if (!guard.isLive()) return;
+      if (forge && forge.kind !== "git_hub") {
+        workflows = null;
+        return;
+      }
       const next = await invoke<WorkflowsReport>("cmd_github_workflows", { repoPath: repo });
       if (!guard.isLive()) return;
       workflows = next;
@@ -928,7 +977,16 @@
 <div class="flex-1 flex flex-col bg-background h-full text-xs font-sans">
   <PageHeader title="Remote">
     {#snippet meta()}
-      {#if ctx?.owner}
+      {#if isNonGitHubForge && discoveredForge}
+        <button
+          type="button"
+          class="text-meta text-textMuted font-mono truncate hover:text-accent"
+          onclick={() => discoveredForge && openExternal(`https://${discoveredForge.host}/${discoveredForge.full_path}`)}
+          title="Open {discoveredForge.full_path} on {forgeKindLabel(discoveredForge.kind)}"
+        >
+          {discoveredForge.full_path}
+        </button>
+      {:else if ctx?.owner}
         {#if ctx.html_url}
           <button
             type="button"
@@ -979,7 +1037,7 @@
       <button
         type="button"
         class="gp-btn"
-        onclick={() => (forgeModalOpen = true)}
+        onclick={() => openForgeModal("requests")}
         data-testid="remote-forge-modal-btn"
       >
         <span>Forge &amp; Trackers</span>
@@ -1000,21 +1058,6 @@
     {/snippet}
   </PageHeader>
   <PageBody>
-  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
-    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
-      <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
-      </span>
-      <button
-        type="button"
-        class="gp-btn"
-        data-size="sm"
-        onclick={() => (forgeModalOpen = true)}
-      >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
-      </button>
-    </div>
-  {/if}
   <!-- The local pipeline's own result. It used to be a full-width banner at
        the top of the page that pushed every listing down and could not be put
        away; it is a card the reader folds up or dismisses when done with it. -->
@@ -1118,6 +1161,11 @@
        with gh missing, signed out or rate limited. -->
   <OutgoingCommitReview />
 
+  <!-- Two columns rather than a five-cell grid. Kept outside the GitHub
+       availability branch so FirebasePanel in the right rail stays accessible
+       on GitLab, Bitbucket, and local-only repositories. -->
+  <div class="grid grid-cols-1 @4xl:grid-cols-3 gap-5 items-start">
+    <div class="@4xl:col-span-2 space-y-5 min-w-0">
   {#if (loading && !ctx) || (workflowsLoading && !workflows)}
     <div class="space-y-4">
       <Skeleton variant="card" count={2} />
@@ -1125,6 +1173,75 @@
         <Skeleton variant="text" count={4} height="2.5rem" />
       </div>
     </div>
+  {:else if isNonGitHubForge && discoveredForge}
+    <section class="gp-card p-4 space-y-3" data-testid="non-github-forge-card">
+      <div class="flex items-start justify-between gap-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <GitPullRequest size={15} class="text-accent shrink-0" />
+            <h3 class="text-sm font-semibold text-textPrimary">
+              {forgeKindLabel(discoveredForge.kind)} Remote
+            </h3>
+            <span class="gp-chip" data-tone="accent">{discoveredForge.host}</span>
+          </div>
+          <p class="mt-1 text-meta text-textMuted font-mono truncate">
+            {discoveredForge.full_path}
+          </p>
+        </div>
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          title="Open {discoveredForge.full_path} on {forgeKindLabel(discoveredForge.kind)}"
+          aria-label={`Open ${discoveredForge.full_path} on ${forgeKindLabel(discoveredForge.kind)}`}
+          onclick={() => discoveredForge && openExternal(`https://${discoveredForge.host}/${discoveredForge.full_path}`)}
+        >
+          <ExternalLink size={14} />
+        </button>
+      </div>
+      <p class="text-meta text-textMuted">
+        Inspect open {forgePrNoun(discoveredForge.kind).toLowerCase()}s, browse issues, and check recent pipelines in the {forgeKindLabel(discoveredForge.kind)} workspace.
+      </p>
+      <div class="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          onclick={() => openForgeModal("requests")}
+          data-testid="forge-summary-requests-btn"
+        >
+          <GitPullRequest size={12} />
+          <span>{forgePrNoun(discoveredForge.kind)}s</span>
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          onclick={() => openForgeModal("issues")}
+          data-testid="forge-summary-issues-btn"
+        >
+          <CircleDot size={12} />
+          <span>Issues</span>
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          onclick={() => openForgeModal("pipelines")}
+          data-testid="forge-summary-pipelines-btn"
+        >
+          <Play size={12} />
+          <span>Pipelines</span>
+        </button>
+      </div>
+    </section>
+  {:else if isNoGitHubRemoteError(ctx?.error)}
+    <EmptyState
+      icon={GitPullRequest}
+      title="No remote repository configured"
+      hint="Add a GitHub, GitLab, or Bitbucket remote to view pull requests, issues, and pipelines here, or open Forge & Trackers manually."
+      action={{ label: "Open Forge & Trackers", onClick: () => openForgeModal("requests") }}
+    />
   {:else if ctx?.error}
     <div class="gp-notice" data-tone="unknown" role="status">
       <div class="min-w-0 flex-1">
@@ -1160,15 +1277,6 @@
         {/each}
       </div>
     {/if}
-    <!-- Two columns rather than a five-cell grid. The old layout put the
-         listings in one grid whose rows are as tall as their tallest cell, so
-         a repository with twenty pull requests left a screen of white space
-         beside a three-line releases card — and it separated Workflows from
-         the runs they produce by a row. The pull requests, which are what a
-         reader acts on, get the wide column; everything about CI sits
-         together in the rail. -->
-    <div class="grid grid-cols-1 @4xl:grid-cols-3 gap-5 items-start">
-      <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
             <h3 class="gp-label">Open pull requests</h3>
@@ -1442,11 +1550,14 @@
             {/snippet}
           </IssueTaskActions>
         </section>
-      </div>
+  {/if}
+    </div>
 
-      <!-- The CI rail: what can be dispatched, what it produced, and what was
-           shipped. Workflows and their runs used to sit a grid row apart. -->
-      <div class="space-y-5 min-w-0">
+    <!-- The CI rail: Workflows, Firebase App Hosting, Workflow runs, and
+         Releases. FirebasePanel stays mounted here outside the GitHub branch
+         so non-GitHub and local-only repositories keep deploy access. -->
+    <div class="space-y-5 min-w-0">
+      {#if ctx && !ctx.error && !isNonGitHubForge}
         <section>
           <h3 class="gp-label mb-2">Workflows</h3>
           {#if workflows?.error}
@@ -1518,6 +1629,7 @@
             {/if}
           {/if}
         </section>
+      {/if}
 
         <!-- Deploys sit in the CI rail beside the workflows and releases that
              produce them, rather than in a section of their own: a Firebase
@@ -1534,6 +1646,7 @@
              anyway: a reader who expands one should not lose their deploys. -->
         <FirebasePanel repoPath={$repoStore.currentPath} />
 
+      {#if ctx && !ctx.error && !isNonGitHubForge}
         <section>
           <div class="flex items-center justify-between gap-2 mb-2">
             <h3 class="gp-label">Workflow runs</h3>
@@ -1774,9 +1887,9 @@
             onPublished={(message) => void reloadThenNotice(message)}
           />
         </section>
-      </div>
+      {/if}
     </div>
-  {/if}
+  </div>
   </PageBody>
   {#if forgeModalMounted}
     <LazyMount
@@ -1785,6 +1898,7 @@
       props={{
         isOpen: forgeModalOpen,
         initialTab: "forge",
+        initialForgeTab: forgeModalInitialSection,
         onClose: () => (forgeModalOpen = false),
       }}
     />

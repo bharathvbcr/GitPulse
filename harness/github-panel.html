@@ -41,7 +41,10 @@
       const C = "/fixture/gamma";
       const D = "/fixture/delta";
       const E = "/fixture/epsilon";
-      const BRANCH = { [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main" };
+      const F = "/fixture/gitlab-app";
+      const G = "/fixture/bitbucket-app";
+      const H = "/fixture/local-only";
+      const BRANCH = { [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main", [F]: "main", [G]: "main", [H]: "main" };
       // What the Outgoing commits card reads: A is two commits ahead of its upstream,
       // B and C are level with theirs, D tracks nothing (so its count is unknown).
       const TRACKING = {
@@ -50,6 +53,9 @@
         [C]: { upstream: "origin/main", ahead_count: 0, behind_count: 0 },
         [D]: { upstream: null, ahead_count: 0, behind_count: 0 },
         [E]: { upstream: "origin/main", ahead_count: 3, behind_count: 0 },
+        [F]: { upstream: "origin/main", ahead_count: 1, behind_count: 0 },
+        [G]: { upstream: "origin/main", ahead_count: 0, behind_count: 0 },
+        [H]: { upstream: null, ahead_count: 0, behind_count: 0 },
       };
       const branches = (path) => {
         const current = BRANCH[path];
@@ -129,6 +135,56 @@
       };
       // Never fetched before the failing read, and ahead of its upstream: the local check must show without gh.
       contexts[E] = { ...structuredClone(contexts[D]), owner: "acme", repo: "epsilon", html_url: "https://github.com/acme/epsilon", pull_requests: [] };
+      const noGitHubContext = () => ({
+        available: false, cli_present: true, host: "", owner: "", repo: "", html_url: "",
+        pull_requests: [], prs_truncated: false, prs_error: null,
+        issues: [], issues_truncated: false, issues_error: null,
+        workflow_runs: [], runs_error: null, runs_truncated: false,
+        releases: [], releases_truncated: false, releases_error: null,
+        warnings: [], error: "No GitHub remote configured",
+      });
+      contexts[F] = noGitHubContext();
+      contexts[G] = noGitHubContext();
+      contexts[H] = noGitHubContext();
+
+      const forgeRemotes = {
+        [F]: { kind: "git_lab", host: "gitlab.com", owner: "acme/platform", name: "gitlab-app", full_path: "acme/platform/gitlab-app" },
+        [G]: { kind: "bitbucket", host: "bitbucket.org", owner: "acme", name: "bitbucket-app", full_path: "acme/bitbucket-app" },
+        [H]: null,
+      };
+      const forgeContexts = {
+        "git_lab:acme/platform/gitlab-app": {
+          available: true, cli_present: true, host: "gitlab.com", owner: "acme/platform", repo: "gitlab-app",
+          html_url: "https://gitlab.com/acme/platform/gitlab-app",
+          pull_requests: [
+            pr(42, { title: "Add SSO callback", head_ref: "feat/sso", base_ref: "main", url: "https://gitlab.com/acme/platform/gitlab-app/-/merge_requests/42", head_owner: "ada", is_draft: true, ci_status: "running", state: "opened" }),
+          ],
+          prs_truncated: false, prs_error: null,
+          issues: [
+            { number: 108, title: "Fix GitLab runner cache", state: "opened", url: "https://gitlab.com/acme/platform/gitlab-app/-/issues/108", labels: ["ci", "bug"], updated_at: iso(45), author: "grace" },
+          ],
+          issues_truncated: false, issues_error: null,
+          workflow_runs: [
+            run(901, { name: "gitlab-ci #901", title: "gitlab-ci #901", head_branch: "feat/sso", status: "completed", conclusion: "success", url: "https://gitlab.com/acme/platform/gitlab-app/-/pipelines/901" }),
+          ],
+          runs_error: null, runs_truncated: false,
+          releases: [], releases_truncated: false, releases_error: null, warnings: [], error: null,
+        },
+        "bitbucket:acme/bitbucket-app": {
+          available: true, cli_present: true, host: "bitbucket.org", owner: "acme", repo: "bitbucket-app",
+          html_url: "https://bitbucket.org/acme/bitbucket-app",
+          pull_requests: [
+            pr(7, { title: "Bump Gradle wrapper", head_ref: "chore/gradle", base_ref: "main", url: "https://bitbucket.org/acme/bitbucket-app/pull-requests/7", head_owner: "linus", is_draft: false, ci_status: "success", state: "OPEN" }),
+          ],
+          prs_truncated: false, prs_error: null,
+          issues: [], issues_truncated: false, issues_error: null,
+          workflow_runs: [
+            run(501, { name: "Bitbucket Pipeline #501", title: "Bitbucket Pipeline #501", head_branch: "main", status: "completed", conclusion: "failure", url: "https://bitbucket.org/acme/bitbucket-app/pipelines/results/501" }),
+          ],
+          runs_error: null, runs_truncated: false,
+          releases: [], releases_truncated: false, releases_error: null, warnings: [], error: null,
+        },
+      };
       const workflowsFor = (path) => path === A
         ? { available: true, cli_present: true, truncated: true, error: null,
             workflows: Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Workflow ${i + 1}`, path: `.github/workflows/w${i + 1}.yml`, state: "active" })) }
@@ -163,9 +219,21 @@
         // The panel asks which forge the origin remote names, to offer GitLab or Bitbucket
         // imports; every fixture repository is on github.com, so it names GitHub.
         cmd_forge_discover: (a) => {
+          if (Object.prototype.hasOwnProperty.call(forgeRemotes, a.repoPath)) {
+            return forgeRemotes[a.repoPath];
+          }
           const c = contexts[a.repoPath];
           return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
         },
+        cmd_forge_load_context: (a) => {
+          const key = `${a.repo.kind}:${a.repo.full_path}`;
+          return structuredClone(forgeContexts[key] ?? noGitHubContext());
+        },
+        cmd_forge_post_note: (a) => ({
+          id: `note-${a.prNumber}`,
+          url: `https://${a.repo.host}/${a.repo.full_path}/notes/${a.prNumber}`,
+          body: a.body,
+        }),
         cmd_get_status: () => [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
@@ -882,6 +950,102 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- Non-GitHub forges (GitLab, Bitbucket) and local-only repos ----------------------
+          const wfCountBeforeGitLab = count("cmd_github_workflows");
+          await repoStore.openRepo(F);
+          await until(() => !!$('[data-testid="non-github-forge-card"]', stage));
+          await settle();
+          check("GitLab repo renders FirebasePanel and Outgoing commits without a GitHub error card", () =>
+            $$('[data-panel="firebase"]', stage).length === 1 &&
+            !!outgoing() &&
+            !text().includes("No GitHub remote configured") &&
+            words($('[data-testid="non-github-forge-card"]', stage)).includes("gitlab.com") &&
+            words($('[data-testid="non-github-forge-card"]', stage)).includes("acme/platform/gitlab-app"));
+          check("GitLab repo skips cmd_github_workflows requests", () =>
+            count("cmd_github_workflows") === wfCountBeforeGitLab);
+
+          // Clicking Issues on the summary card opens ForgeImportModal directly on the Issues tab.
+          $('[data-testid="forge-summary-issues-btn"]', stage).click();
+          await until(() => !!$('[data-testid="forge-panel-issues"]', stage));
+          await settle();
+          check("clicking Issues opens ForgeImportModal directly to the Issues tab with labels and author", () => {
+            const panel = $('[data-testid="forge-panel-issues"]', stage);
+            const t = words(panel);
+            return t.includes("#108 Fix GitLab runner cache") && t.includes("grace") && t.includes("ci") && t.includes("bug");
+          });
+          const tasksBeforeForgeIssue = taskStore.length;
+          $('[data-testid="forge-issue-add-task-108"]', stage).click();
+          await until(() => taskStore.length === tasksBeforeForgeIssue + 1);
+          await settle();
+          check("Add to tasks on a GitLab issue creates a Workbench task", () =>
+            taskStore.length === tasksBeforeForgeIssue + 1 && taskStore.at(-1).title.includes("108"));
+
+          // Switching to Pipelines shows runs and manual Refresh reloads via cmd_forge_load_context.
+          $('[data-testid="forge-tab-pipelines"]', stage).click();
+          await until(() => !!$('[data-testid="forge-panel-pipelines"]', stage));
+          await settle();
+          const forgeLoadsBeforeRefresh = count("cmd_forge_load_context");
+          check("Pipelines tab renders loaded GitLab pipeline runs with branch and status", () => {
+            const t = words($('[data-testid="forge-panel-pipelines"]', stage));
+            return t.includes("gitlab-ci #901") && t.includes("feat/sso") && t.includes("success");
+          });
+          $('[data-testid="forge-pipelines-refresh-btn"]', stage).click();
+          await until(() => count("cmd_forge_load_context") > forgeLoadsBeforeRefresh);
+          await settle();
+          check("Pipelines Refresh triggers cmd_forge_load_context", () =>
+            count("cmd_forge_load_context") === forgeLoadsBeforeRefresh + 1);
+
+          // Switching to Requests shows ! prefix for GitLab and posts review notes with !42.
+          $('[data-testid="forge-tab-requests"]', stage).click();
+          await until(() => !!$('[data-testid="forge-panel-requests"]', stage));
+          await settle();
+          check("GitLab Requests tab uses ! prefix and shows author, draft badge, and CI status", () => {
+            const t = words($('[data-testid="forge-panel-requests"]', stage));
+            return t.includes("!42 Add SSO callback") && t.includes("ada") && t.includes("draft") && t.includes("CI: running");
+          });
+          await input($('textarea[aria-label="Review note body"]', stage), "Looks solid");
+          $('[data-testid="forge-post-note-btn"]', stage).click();
+          await until(() => text().includes("Posted note #note-42 on Merge Request !42."));
+          check("posting a GitLab review note invokes cmd_forge_post_note and confirms with !42", () =>
+            lastArgs("cmd_forge_post_note")?.prNumber === 42 &&
+            text().includes("Posted note #note-42 on Merge Request !42."));
+          buttonLabelled("Close", $('[data-testid="forge-import-modal"]', stage)).click();
+          await until(() => !$('[data-testid="forge-import-modal"]', stage));
+
+          // Bitbucket repo: skips workflows, uses # prefix for Pull Requests.
+          const wfCountBeforeBitbucket = count("cmd_github_workflows");
+          await repoStore.openRepo(G);
+          await until(() => {
+            const card = $('[data-testid="non-github-forge-card"]', stage);
+            return !!card && words(card).includes("bitbucket.org");
+          });
+          await settle();
+          check("Bitbucket repo renders FirebasePanel and Bitbucket summary without cmd_github_workflows", () =>
+            $$('[data-panel="firebase"]', stage).length === 1 &&
+            count("cmd_github_workflows") === wfCountBeforeBitbucket &&
+            !text().includes("No GitHub remote configured"));
+          $('[data-testid="forge-summary-requests-btn"]', stage).click();
+          await until(() => {
+            const panel = $('[data-testid="forge-panel-requests"]', stage);
+            return !!panel && words(panel).includes("#7 Bump Gradle wrapper");
+          });
+          await settle();
+          check("Bitbucket Requests tab uses # prefix instead of !", () => {
+            const t = words($('[data-testid="forge-panel-requests"]', stage));
+            return t.includes("#7 Bump Gradle wrapper") && !t.includes("!7") && t.includes("linus");
+          });
+          buttonLabelled("Close", $('[data-testid="forge-import-modal"]', stage)).click();
+          await until(() => !$('[data-testid="forge-import-modal"]', stage));
+
+          // Local-only repo (no remote): renders FirebasePanel and Outgoing commits without "No GitHub remote configured".
+          await repoStore.openRepo(H);
+          await until(() => text().includes("No remote repository configured"));
+          await settle();
+          check("local-only repo renders FirebasePanel and Outgoing commits without No GitHub remote configured", () =>
+            $$('[data-panel="firebase"]', stage).length === 1 &&
+            !!outgoing() &&
+            !text().includes("No GitHub remote configured"));
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

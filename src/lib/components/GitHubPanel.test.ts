@@ -152,3 +152,32 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("GitHubPanel non-GitHub forge decoupling", () => {
+  it("mounts FirebasePanel outside the GitHub-only ctx branch", () => {
+    const firebaseAt = source.indexOf("<FirebasePanel repoPath={$repoStore.currentPath} />");
+    const ctxBranchAt = source.indexOf("{:else if ctx}");
+    expect(firebaseAt).toBeGreaterThan(0);
+    expect(ctxBranchAt).toBeGreaterThan(0);
+    // The left-column GitHub branch closes with `{/if}` before FirebasePanel is rendered in the right rail.
+    const between = source.slice(ctxBranchAt, firebaseAt);
+    expect(between).toContain("{/if}");
+  });
+
+  it("skips cmd_github_workflows when the discovered forge is non-GitHub", () => {
+    const fn = source.slice(
+      source.indexOf("async function loadWorkflowsFor"),
+      source.indexOf("async function loadAll"),
+    );
+    expect(fn).toContain('forge.kind !== "git_hub"');
+    expect(fn.indexOf('forge.kind !== "git_hub"')).toBeLessThan(fn.indexOf("cmd_github_workflows"));
+  });
+
+  it("offers direct Requests, Issues, and Pipelines buttons on the non-GitHub forge summary card", () => {
+    expect(source).toContain('data-testid="non-github-forge-card"');
+    expect(source).toContain('onclick={() => openForgeModal("requests")}');
+    expect(source).toContain('onclick={() => openForgeModal("issues")}');
+    expect(source).toContain('onclick={() => openForgeModal("pipelines")}');
+    expect(source).toContain("initialForgeTab: forgeModalInitialSection");
+  });
+});
