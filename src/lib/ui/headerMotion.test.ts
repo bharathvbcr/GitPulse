@@ -104,8 +104,8 @@ describe("where the header uses it", () => {
     expect(tabBar.match(/in:tabEnter/g)).toHaveLength(1);
   });
 
-  it("moves the attention mark in and out on a tab and on a stack head", () => {
-    expect(tabBar.match(/in:markEnter\s+out:markExit/g)).toHaveLength(2);
+  it("moves the attention mark in and out on a tab, a stack head, and a group head", () => {
+    expect(tabBar.match(/in:markEnter\s+out:markExit/g)).toHaveLength(3);
   });
 
   it("opens and closes the overflow menu and the hover card with the popup motion, not the unrelated pop", () => {
