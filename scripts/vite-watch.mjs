@@ -1,5 +1,5 @@
 import path from "node:path";
-import { agentLayout } from "../src/lib/work/agentWorktree.ts";
+import { agentLayout } from "../packages/waylode-core/src/agents/vocabulary.ts";
 
 /**
  * True when `file` sits in an agent worktree nested under `root`:

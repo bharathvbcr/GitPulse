@@ -11,7 +11,6 @@
 import { readable, type Readable } from "svelte/store";
 import { mapWithConcurrency } from "../async/pool";
 import { invoke } from "../ipc/invoke";
-import { identityKey, type PathIdentityOptions } from "../repos/paths";
 import { parseTerminalContext } from "../terminal/sessionContext";
 import { terminalSessions } from "../terminal/sessionRegistry";
 
@@ -50,26 +49,9 @@ export function agentCwdTargets(
 
 /**
  * The value stored for `path` or its nearest ancestor.
- *
- * `index` is keyed by `identityKey`. The walk drops one whole segment at a
- * time, so `/repo/alphabet` never matches `/repo/alpha`. Linear in the
- * path's depth, not in the size of the index.
+ * Canonical implementation lives in `@waylode/core/paths`.
  */
-export function nearestContaining<V>(
-  index: ReadonlyMap<string, V>,
-  path: string,
-  paths: PathIdentityOptions,
-): V | undefined {
-  let key = identityKey(path, paths);
-  while (key) {
-    const found = index.get(key);
-    if (found !== undefined) return found;
-    const cut = key.lastIndexOf("/");
-    if (cut <= 0) return undefined;
-    key = key.slice(0, cut);
-  }
-  return undefined;
-}
+export { nearestContaining } from "@waylode/core/paths";
 
 export interface AgentCwdDeps {
   readonly read?: (sessionId: string) => Promise<unknown>;
