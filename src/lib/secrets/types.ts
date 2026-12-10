@@ -10,6 +10,7 @@ import { redactDiagnosticText } from "../diagnostics/diagnostics";
 export type SecretLocation =
   | "git_metadata"
   | "tracked"
+  | "history"
   | "untracked"
   | "nested_repo"
   | "ignored"
@@ -104,6 +105,12 @@ export interface SecretsReport {
   skipped_total: number;
   skipped: SecretSkip[];
   second_opinion: SecondOpinion;
+  /** True when the in-process scan also walked local Git commit history. */
+  history_scanned: boolean;
+  /** True when the in-process scan also walked non-bulk gitignored files. */
+  ignored_scanned: boolean;
+  /** Commits whose diffs were read when `history_scanned` is true (0 otherwise). */
+  commits_scanned: number;
 }
 
 /** `report::MAX_EXCLUSIONS` in the backend. */
@@ -114,6 +121,7 @@ const MAX_SKIPPED = 200;
 const LOCATIONS: ReadonlySet<string> = new Set<SecretLocation>([
   "git_metadata",
   "tracked",
+  "history",
   "untracked",
   "nested_repo",
   "ignored",
@@ -273,5 +281,8 @@ export function parseSecretsReport(value: unknown): SecretsReport {
     skipped_total: Math.max(count(raw.skipped_total), skipped.length),
     skipped,
     second_opinion: parseSecondOpinion(raw.second_opinion),
+    history_scanned: raw.history_scanned === true,
+    ignored_scanned: raw.ignored_scanned === true,
+    commits_scanned: count(raw.commits_scanned),
   };
 }

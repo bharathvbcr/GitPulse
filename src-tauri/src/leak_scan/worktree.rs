@@ -35,6 +35,10 @@ pub struct WorktreeLimits {
     pub total_bytes: u64,
     /// Wall time. Files not reached by then are one counted skip.
     pub time: Duration,
+    /// When true, also scan non-bulk gitignored files (such as `.env`),
+    /// skipping bulk build/dependency trees (`node_modules`, `target`, `tmp`)
+    /// and nested linked worktrees.
+    pub include_ignored: bool,
 }
 
 impl WorktreeLimits {
@@ -46,6 +50,7 @@ impl WorktreeLimits {
         file_bytes: 32 * 1024 * 1024,
         total_bytes: super::staged::STREAM_BUDGET_BYTES,
         time: Duration::from_secs(30),
+        include_ignored: false,
     };
 }
 
@@ -62,18 +67,28 @@ pub struct ScanFailure(pub String);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeScan {
     pub tally: Tally,
-    /// Paths git lists as not tracked; every other scanned path is tracked.
+    /// Paths git lists as not tracked and not ignored.
     pub untracked: HashSet<String>,
+    /// Paths scanned because `limits.include_ignored` was enabled.
+    pub ignored: HashSet<String>,
     /// Nested repositories and submodules, repo-relative and ending in `/`.
     /// Their contents belong to another repository's index and are not read.
     pub nested_repos: Vec<String>,
     pub duration_ms: u64,
 }
 
-/// One entry of `git ls-files -z -t`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EntryKind {
+    Tracked,
+    Untracked,
+    Ignored,
+}
+
+/// One entry of `git ls-files -z -t`, or an opt-in ignored file.
 pub(super) struct Listed {
     pub(super) path: String,
     pub(super) tracked: bool,
+    pub(super) kind: EntryKind,
 }
 
 /// Parse `git ls-files -z -t` output: `<tag> <path>` NUL-separated. `?` marks
@@ -94,10 +109,23 @@ pub(super) fn parse_listing(raw: &[u8]) -> Option<Vec<Listed>> {
         let path = String::from_utf8_lossy(path).into_owned();
         let tracked = *tag != b'?';
         match at.get(&path) {
-            Some(&index) => out[index].tracked |= tracked,
+            Some(&index) => {
+                if tracked {
+                    out[index].tracked = true;
+                    out[index].kind = EntryKind::Tracked;
+                }
+            }
             None => {
                 at.insert(path.clone(), out.len());
-                out.push(Listed { path, tracked });
+                out.push(Listed {
+                    path,
+                    tracked,
+                    kind: if tracked {
+                        EntryKind::Tracked
+                    } else {
+                        EntryKind::Untracked
+                    },
+                });
             }
         }
     }
@@ -112,9 +140,186 @@ fn is_inside(rel: &str) -> bool {
         .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
-/// Scan every tracked and untracked-but-not-ignored file of `repo`.
+fn is_bulk_dir_name(name: &str) -> bool {
+    crate::secrets::report::BULK_IGNORED_DIRS.contains(&name)
+}
+
+fn is_excluded_ignored_path(rel: &str, excluded: &[String]) -> bool {
+    let trimmed = rel.trim_end_matches('/');
+    let with_slash = format!("{trimmed}/");
+    if excluded
+        .iter()
+        .any(|prefix| with_slash.starts_with(prefix.as_str()))
+    {
+        return true;
+    }
+    // Check directory segments (for a directory entry ending in `/`, every
+    // segment is a directory; for a file entry, every segment except the last
+    // is a directory).
+    let dir_part = if rel.ends_with('/') {
+        trimmed
+    } else {
+        match trimmed.rsplit_once('/') {
+            Some((parent, _)) => parent,
+            None => return false,
+        }
+    };
+    dir_part.split('/').any(is_bulk_dir_name)
+}
+
+fn linked_worktrees_for_repo(canonical_repo: &Path) -> Vec<std::path::PathBuf> {
+    match crate::engine::worktree::read_worktree_entries(canonical_repo) {
+        Ok(entries) => entries
+            .into_iter()
+            .map(|entry| std::path::PathBuf::from(entry.path))
+            .map(|path| path.canonicalize().unwrap_or(path))
+            .filter(|path| path != canonical_repo)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Recursively collect regular files inside a non-bulk wholly ignored
+/// directory, never following symlinks and skipping bulk dirs, nested
+/// worktrees, and nested repositories.
+fn collect_ignored_dir(
+    repo: &Path,
+    dir_rel: &str,
+    excluded: &[String],
+    deadline: Instant,
+    out: &mut Vec<String>,
+    nested_repos: &mut Vec<String>,
+    tally: &mut Tally,
+) {
+    let mut stack = vec![dir_rel.trim_end_matches('/').to_string()];
+    while let Some(rel) = stack.pop() {
+        if Instant::now() >= deadline {
+            tally.skip(&format!("{rel}/"), SkipReason::TimeLimit, None);
+            return;
+        }
+        if !is_inside(&rel) {
+            tally.skip(&rel, SkipReason::Unreadable, None);
+            continue;
+        }
+        let dir_with_slash = format!("{rel}/");
+        if is_excluded_ignored_path(&dir_with_slash, excluded) {
+            continue;
+        }
+        let full = repo.join(&rel);
+        let meta = match std::fs::symlink_metadata(&full) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                tally.skip(&dir_with_slash, SkipReason::Unreadable, None);
+                continue;
+            }
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if std::fs::symlink_metadata(full.join(".git")).is_ok() {
+            nested_repos.push(dir_with_slash);
+            continue;
+        }
+        let entries = match std::fs::read_dir(&full) {
+            Ok(entries) => entries,
+            Err(_) => {
+                tally.skip(&dir_with_slash, SkipReason::Unreadable, None);
+                continue;
+            }
+        };
+        let mut children: Vec<String> = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else {
+                tally.skip(&dir_with_slash, SkipReason::Unreadable, None);
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.is_empty() || name == ".git" {
+                continue;
+            }
+            children.push(format!("{rel}/{name}"));
+        }
+        children.sort();
+        for child_rel in children.into_iter().rev() {
+            let child_full = repo.join(&child_rel);
+            let Ok(child_meta) = std::fs::symlink_metadata(&child_full) else {
+                continue;
+            };
+            if child_meta.is_dir() {
+                stack.push(child_rel);
+            } else if child_meta.is_file() {
+                out.push(child_rel);
+            }
+        }
+    }
+}
+
+fn list_ignored_files(
+    repo: &Path,
+    deadline: Instant,
+    nested_repos: &mut Vec<String>,
+    tally: &mut Tally,
+) -> Result<Vec<String>, ScanFailure> {
+    let raw = git(
+        repo,
+        &[
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ],
+    )
+    .map_err(|_| ScanFailure("git could not list ignored files in the working tree".into()))?;
+    let raw_entries: Vec<String> = raw
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .map(|e| String::from_utf8_lossy(e).into_owned())
+        .collect();
+    let view = crate::secrets::report::GitView {
+        tracked: HashSet::new(),
+        ignored: raw_entries.iter().cloned().collect(),
+    };
+    let canonical_repo = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let worktrees = linked_worktrees_for_repo(&canonical_repo);
+    let excluded =
+        crate::secrets::report::scan_exclusions(&canonical_repo, Some(&view), &worktrees);
+
+    let mut files = Vec::new();
+    for entry in raw_entries {
+        if Instant::now() >= deadline {
+            tally.skip(&entry, SkipReason::TimeLimit, None);
+            break;
+        }
+        if is_excluded_ignored_path(&entry, &excluded) {
+            continue;
+        }
+        if entry.ends_with('/') {
+            collect_ignored_dir(
+                repo,
+                &entry,
+                &excluded,
+                deadline,
+                &mut files,
+                nested_repos,
+                tally,
+            );
+        } else {
+            files.push(entry);
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// Scan every tracked and untracked-but-not-ignored file of `repo`, and when
+/// `limits.include_ignored` is true, also non-bulk gitignored files.
 pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan, ScanFailure> {
     let started = Instant::now();
+    let deadline = started + limits.time;
     let raw = git(
         repo,
         &[
@@ -136,9 +341,23 @@ pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan
 
     let mut tally = Tally::default();
     let mut untracked = HashSet::new();
+    let mut ignored = HashSet::new();
     let mut nested_repos = Vec::new();
+
+    if limits.include_ignored {
+        let mut seen: HashSet<String> = listed.iter().map(|l| l.path.clone()).collect();
+        for path in list_ignored_files(repo, deadline, &mut nested_repos, &mut tally)? {
+            if seen.insert(path.clone()) {
+                listed.push(Listed {
+                    path,
+                    tracked: false,
+                    kind: EntryKind::Ignored,
+                });
+            }
+        }
+    }
+
     let mut budget_left = limits.total_bytes;
-    let deadline = started + limits.time;
     let total = listed.len();
     for (index, file) in listed.iter().enumerate() {
         if Instant::now() >= deadline {
@@ -146,8 +365,14 @@ pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan
             tally.skip_many(&file.path, SkipReason::TimeLimit, None, left);
             break;
         }
-        if !file.tracked {
-            untracked.insert(file.path.clone());
+        match file.kind {
+            EntryKind::Tracked => {}
+            EntryKind::Untracked => {
+                untracked.insert(file.path.clone());
+            }
+            EntryKind::Ignored => {
+                ignored.insert(file.path.clone());
+            }
         }
         if !is_inside(file.path.trim_end_matches('/')) {
             tally.skip(&file.path, SkipReason::Unreadable, None);
@@ -195,6 +420,7 @@ pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan
     Ok(WorktreeScan {
         tally,
         untracked,
+        ignored,
         nested_repos,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })

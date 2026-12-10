@@ -70,6 +70,7 @@ export function skippedNote(report: SecretsReport): string | null {
 export const LOCATION_ORDER: readonly SecretLocation[] = [
   "git_metadata",
   "tracked",
+  "history",
   "unknown",
   "untracked",
   "nested_repo",
@@ -91,6 +92,11 @@ export const LOCATION_COPY: Record<
   tracked: {
     label: "Tracked",
     hint: "In the index: already in history, or will be with the next commit.",
+    tone: "danger",
+  },
+  history: {
+    label: "History",
+    hint: "Committed in Git history: already recorded in a past commit and requires rotation.",
     tone: "danger",
   },
   unknown: {
@@ -281,9 +287,15 @@ export function capNote(report: SecretsReport): string | null {
  * measured with GitPulse's argv, and appears only once it has run.
  */
 export function scopeNotes(report: SecretsReport): string[] {
+  const historyNote = report.history_scanned
+    ? `Commit history scanned: read ${plural(report.commits_scanned, "commit")} reachable from HEAD, local branches, and tags within scan bounds.`
+    : "Working tree only: commit history is not scanned.";
+  const ignoredNote = report.ignored_scanned
+    ? "Reads every tracked file, every untracked file git does not ignore, and non-bulk gitignored files (such as local .env files), skipping bulk dependency and build directories (node_modules, target, tmp) and nested worktrees."
+    : "Reads every tracked file and every untracked file git does not ignore. Ignored files (build output, local .env files) are not read by this scan.";
   const notes = [
-    "Working tree only: commit history is not scanned.",
-    "Reads every tracked file and every untracked file git does not ignore. Ignored files (build output, local .env files) are not read by this scan.",
+    historyNote,
+    ignoredNote,
     "Values are matched locally and never validated against a provider.",
     "Symbolic links are not followed.",
     "Recognises far fewer credential shapes than Kingfisher (recall is measured in docs/PERFORMANCE.md), so a clean result from this scan alone is weak.",

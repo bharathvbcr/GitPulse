@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseSecretsReport, type SecretFinding, type SecretsReport } from "./types";
+import { formatSecretsScanSnapshot } from "./agentPrompt";
 import {
   LOCATION_COPY,
   LOCATION_ORDER,
@@ -51,6 +52,9 @@ function report(overrides: Partial<SecretsReport> = {}): SecretsReport {
     skipped_total: 0,
     skipped: [],
     second_opinion: { state: "ran", completeness: "complete", version: "2.7.0", findings_total: 0, confirmed: 0, added: 0 },
+    history_scanned: false,
+    ignored_scanned: false,
+    commits_scanned: 0,
     ...overrides,
   };
 }
@@ -505,5 +509,79 @@ describe("the in-process engine", () => {
     expect(parsed.engine).toBe(IN_HOUSE);
     expect(parsed.skipped).toEqual([{ path: "a", reason: "could not be read", bytes: null }]);
     expect(verdict(parsed).tone).toBe("warn");
+  });
+});
+
+describe("history and ignored-file scope", () => {
+  it("parses history location and explicit scope flags, failing closed when omitted", () => {
+    const parsed = parseSecretsReport({
+      ...report(),
+      history_scanned: true,
+      ignored_scanned: true,
+      commits_scanned: 42,
+      findings: [row({ location: "history", path: "abc123456789:config/key.txt", line: 4 })],
+      findings_total: 1,
+    });
+    expect(parsed.history_scanned).toBe(true);
+    expect(parsed.ignored_scanned).toBe(true);
+    expect(parsed.commits_scanned).toBe(42);
+    expect(parsed.findings[0].location).toBe("history");
+
+    const omitted = parseSecretsReport({ ok: true, completeness: "complete", findings: [] });
+    expect(omitted.history_scanned).toBe(false);
+    expect(omitted.ignored_scanned).toBe(false);
+    expect(omitted.commits_scanned).toBe(0);
+  });
+
+  it("orders history chips beside tracked and before unknown/untracked/ignored", () => {
+    expect(LOCATION_ORDER.indexOf("history")).toBe(LOCATION_ORDER.indexOf("tracked") + 1);
+    expect(LOCATION_COPY.history.label).toBe("History");
+    expect(LOCATION_COPY.history.tone).toBe("danger");
+    const chips = locationChips([
+      row({ location: "ignored", path: ".env" }),
+      row({ location: "history", path: "deadbeef1234:a.txt" }),
+      row({ location: "tracked", path: "b.txt" }),
+      row({ location: "untracked", path: "c.txt" }),
+    ]);
+    expect(chips.map((c) => c.location)).toEqual(["tracked", "history", "untracked", "ignored"]);
+  });
+
+  it("updates scopeNotes wording for every scope combination", () => {
+    const baseOnly = scopeNotes(inHouse({ history_scanned: false, ignored_scanned: false, commits_scanned: 0 })).join(" ");
+    expect(baseOnly).toContain("Working tree only: commit history is not scanned.");
+    expect(baseOnly).toContain("Ignored files (build output, local .env files) are not read by this scan.");
+
+    const withHistory = scopeNotes(inHouse({ history_scanned: true, ignored_scanned: false, commits_scanned: 15 })).join(" ");
+    expect(withHistory).toContain("Commit history scanned: read 15 commits");
+    expect(withHistory).not.toContain("commit history is not scanned");
+    expect(withHistory).toContain("Ignored files (build output, local .env files) are not read by this scan.");
+
+    const withIgnored = scopeNotes(inHouse({ history_scanned: false, ignored_scanned: true, commits_scanned: 0 })).join(" ");
+    expect(withIgnored).toContain("Working tree only: commit history is not scanned.");
+    expect(withIgnored).toContain("non-bulk gitignored files");
+    expect(withIgnored).toContain("node_modules, target, tmp");
+
+    const withBoth = scopeNotes(inHouse({ history_scanned: true, ignored_scanned: true, commits_scanned: 1 })).join(" ");
+    expect(withBoth).toContain("Commit history scanned: read 1 commit");
+    expect(withBoth).toContain("non-bulk gitignored files");
+  });
+
+  it("reports active scan scope and history findings in formatSecretsScanSnapshot", () => {
+    const defaultSnap = formatSecretsScanSnapshot(inHouse());
+    expect(defaultSnap).toContain("Scope: working tree (tracked and non-ignored files)");
+
+    const fullSnap = formatSecretsScanSnapshot(
+      inHouse({
+        history_scanned: true,
+        ignored_scanned: true,
+        commits_scanned: 7,
+        findings: [
+          row({ location: "history", path: "0123456789ab:secret.txt", line: 2, confidence: "", rule_name: "", rule_id: "github personal access token", secret_group: 0 }),
+        ],
+        findings_total: 1,
+      }),
+    );
+    expect(fullSnap).toContain("Scope: working tree (tracked and non-ignored files) + non-bulk ignored files + commit history (7 commits scanned)");
+    expect(fullSnap).toContain("- [History] 0123456789ab:secret.txt:2 — github personal access token");
   });
 });
