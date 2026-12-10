@@ -651,10 +651,10 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain('data-testid="session-active-badge"');
     expect(source).toContain('data-testid="session-attention-badge"');
 
-    // Native hook attention fallback (`$sessionActivity`), 8-pinned-pane activeId preservation,
+    // Native hook attention fallback (`$sessionActivityStructural`), 8-pinned-pane activeId preservation,
     // non-child reclaimed title hydration without launchName pollution, and inline rename focus restore
     expect(source).toContain("activityToAgentStatus(");
-    expect(source).toContain("activityAttentionLabel($sessionActivity");
+    expect(source).toContain("activityAttentionLabel($sessionActivityStructural");
     expect(source).toContain('choice?.mode === "blocked"');
     expect(source).toContain("all 8 split panes are pinned");
     expect(source).toContain("title: meta.parentSessionId ? (reclaimed.title ?? null) : null");

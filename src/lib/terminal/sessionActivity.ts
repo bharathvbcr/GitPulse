@@ -27,7 +27,7 @@
  * programs rewrite their title on every spinner frame.
  */
 
-import { writable, type Readable } from "svelte/store";
+import { readable, writable, type Readable } from "svelte/store";
 import hiddenCodepoints from "../../../scripts/fixtures/hidden-codepoints.json";
 import { MAX_TERMINAL_SESSIONS } from "./sessionLimit";
 
@@ -614,6 +614,22 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
         run(value);
       });
     },
+    /**
+     * Subscribes to a single session's entry, notifying only when
+     * `value.get(sessionId)` changes by reference. Output or attention in
+     * unrelated sessions never wakes this subscriber.
+     */
+    subscribeSession(sessionId: string, run: (entry: SessionActivity | undefined) => void): () => void {
+      let initialized = false;
+      let last: SessionActivity | undefined;
+      return store.subscribe((value) => {
+        const next = value.get(sessionId);
+        if (initialized && next === last) return;
+        initialized = true;
+        last = next;
+        run(next);
+      });
+    },
     /** The session printed something. */
     output(session: string) {
       const now = clock();
@@ -786,6 +802,16 @@ export function createSessionActivity(clock: () => number = () => Date.now()) {
 }
 
 export const sessionActivity = createSessionActivity();
+
+/**
+ * Shared readable store backed by `sessionActivity.subscribeStructural`.
+ * Structural views (`$sessionActivityStructural`) share a single diffing
+ * subscription and skip 1 Hz `lastOutputAt`-only ticks.
+ */
+export const sessionActivityStructural: Readable<ReadonlyMap<string, SessionActivity>> =
+  readable<ReadonlyMap<string, SessionActivity>>(new Map(), (set) =>
+    sessionActivity.subscribeStructural(set),
+  );
 
 /**
  * Feeds the native notifier's announcements into `activity`, then catches up

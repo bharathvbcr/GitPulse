@@ -59,7 +59,9 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { terminalSessions } from "../terminal/sessionRegistry";
-  import { sessionActivity } from "../terminal/sessionActivity";
+  import { sessionActivity, sessionActivityStructural } from "../terminal/sessionActivity";
+  import { clampScrollTop, computeWindow, ensureNonEmptyWindow } from "../dom/virtualWindow";
+  import { observeResize } from "../dom/observeResize";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
@@ -99,6 +101,7 @@
     scopeToRepository,
     type AgentColumnKey,
     type AgentFilter,
+    type AgentPlane,
     type AgentRow,
     type AgentTreeEntry,
   } from "../agents/plane";
@@ -128,6 +131,9 @@
   const registeredStatus = registered.status;
 
   const showing = $derived($interfaceStore.globalSurface === "agents");
+  // In browser DOM, hidden instances stay mounted behind CSS; skip view-model
+  // derivations until visible. In Node SSR (`render(AgentsView)`), render once.
+  const activeDerive = $derived(showing || typeof document === "undefined");
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
   const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
@@ -167,28 +173,74 @@
     activeView = "inbox";
   });
 
+  const EMPTY_REPO_PATHS: ReadonlyMap<string, string> = new Map();
+  const EMPTY_PLANE: AgentPlane = {
+    rows: [],
+    roots: [],
+    childSessions: 0,
+    unplacedSessions: 0,
+    shown: 0,
+    total: 0,
+    truncated: false,
+    gaps: [],
+    sessionsAreFloor: false,
+    checkouts: 0,
+    checkoutsFloor: false,
+    live: 0,
+    taskAttempts: null,
+    tasksWatched: false,
+    tasksFloor: false,
+    attention: { needing: 0, unread: 0 },
+    notifications: 0,
+    requested: 0,
+    read: 0,
+    failed: 0,
+    skipped: 0,
+  };
+  const EMPTY_FILTER_COUNTS: Record<AgentFilter, number> = {
+    all: 0,
+    attention: 0,
+    notifications: 0,
+    gaps: 0,
+    live: 0,
+    parallel: 0,
+  };
+  const EMPTY_ROWS_BY_ID: ReadonlyMap<string, AgentRow> = new Map();
+
   // The one mapping the header shares (`repoAttention.ts`): unknown stays
   // unknown there, and the tab chip counts from this same sweep.
-  const terminals = $derived(planeTerminals($terminalSessions, $sessionActivity, $agentDirectories));
+  const terminals = $derived(
+    activeDerive ? planeTerminals($terminalSessions, $sessionActivityStructural, $agentDirectories) : [],
+  );
 
-  const repoPaths = $derived(repositoryPaths($registered, $repoStore.openTabs, pathOpts));
+  const repoPaths = $derived(
+    activeDerive ? repositoryPaths($registered, $repoStore.openTabs, pathOpts) : EMPTY_REPO_PATHS,
+  );
 
-  const taskProbe = $derived(taskProbeFromBoard($board, {
-    records: $terminalSessions,
-    requests: $taskTerminalRequests,
-    activity: (sessionId) => $sessionActivity.get(sessionId),
-    notices: (runId) => $attemptNotices.get(runId),
-    sessionLimit: $terminalSessionLimit,
-    now,
-    repositoryPath: (id) => repoPaths.get(id) ?? null,
-  }));
+  const taskProbe = $derived(
+    activeDerive
+      ? taskProbeFromBoard($board, {
+          records: $terminalSessions,
+          requests: $taskTerminalRequests,
+          activity: (sessionId) => $sessionActivityStructural.get(sessionId),
+          notices: (runId) => $attemptNotices.get(runId),
+          sessionLimit: $terminalSessionLimit,
+          now,
+          repositoryPath: (id) => repoPaths.get(id) ?? null,
+        })
+      : null,
+  );
 
-  const plane = $derived(projectAgentPlane({
-    probes: $agentPlaneStore.probes,
-    terminals,
-    tasks: taskProbe,
-    paths: pathOpts,
-  }));
+  const plane = $derived(
+    activeDerive
+      ? projectAgentPlane({
+          probes: $agentPlaneStore.probes,
+          terminals,
+          tasks: taskProbe,
+          paths: pathOpts,
+        })
+      : EMPTY_PLANE,
+  );
   // The plane is a tree: a terminal that continues an attempt, and a child
   // agent process, sit under the row they came from. The scope and the filter
   // pick roots, and a kept root keeps everything under it; `collapsed` only
@@ -198,6 +250,9 @@
   let collapsedRepos = $state<ReadonlySet<string>>(new Set());
   let focusedId = $state<string | null>(null);
   let treegrid = $state<HTMLTableElement | null>(null);
+  let pageScroller = $state<HTMLDivElement | null>(null);
+  let scrollTop = $state(0);
+  let viewportHeight = $state(0);
   let searchQuery = $state("");
   let searchInput = $state<HTMLInputElement | null>(null);
   let columnMenuOpen = $state(false);
@@ -205,24 +260,29 @@
   let columnsToggleBtn = $state<HTMLButtonElement | null>(null);
   let trayCollapsed = $state(false);
 
-  const scoped = $derived(scopeToRepository(plane.roots, $agentsRepositoryScope, pathOpts));
-  const filterCounts = $derived(countAgentFilters(scoped));
-  const filtered = $derived(applyAgentTree(scoped, filter));
-  const visible = $derived(searchAgentTree(filtered, searchQuery));
-  const scopedRowCount = $derived(countAgentRows(scoped));
-  const visibleRowCount = $derived(countAgentRows(visible));
-  const entries = $derived(flattenAgentTree(visible, collapsed));
+  const VIRTUALIZE_THRESHOLD = 40;
+  const VIRTUAL_OVERSCAN = 8;
+
+  const scoped = $derived(activeDerive ? scopeToRepository(plane.roots, $agentsRepositoryScope, pathOpts) : []);
+  const filterCounts = $derived(activeDerive ? countAgentFilters(scoped) : EMPTY_FILTER_COUNTS);
+  const filtered = $derived(activeDerive ? applyAgentTree(scoped, filter) : []);
+  const visible = $derived(activeDerive ? searchAgentTree(filtered, searchQuery) : []);
+  const scopedRowCount = $derived(activeDerive ? countAgentRows(scoped) : 0);
+  const visibleRowCount = $derived(activeDerive ? countAgentRows(visible) : 0);
+  const entries = $derived(activeDerive ? flattenAgentTree(visible, collapsed) : []);
   const scopeLabel = $derived($agentsRepositoryScope ? displayName($agentsRepositoryScope) : "");
   // Mavi threads are agents too: listed under the plane's rows, in its
   // columns, under the same filter and scope, and counted in the headline.
   const rawMaviRows = $derived(
-    maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
-      filter,
-      scope: $agentsRepositoryScope || null,
-      sameRepo: (a, b) => sameRepo(a, b, pathOpts),
-    }),
+    activeDerive
+      ? maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
+          filter,
+          scope: $agentsRepositoryScope || null,
+          sameRepo: (a, b) => sameRepo(a, b, pathOpts),
+        })
+      : [],
   );
-  const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
+  const maviRows = $derived(activeDerive ? searchMaviRows(rawMaviRows, searchQuery) : []);
   const groupMode = $derived($interfaceStore.agentsGroupByRepo);
   const effectiveGrouped = $derived(
     filter !== "attention" &&
@@ -230,7 +290,7 @@
       !$agentsRepositoryScope &&
       (groupMode === "repo" || groupMode === "auto"),
   );
-  const attentionTrayRows = $derived(collectAttentionAndDoneRows(visible));
+  const attentionTrayRows = $derived(activeDerive ? collectAttentionAndDoneRows(visible) : []);
   const showAttentionTray = $derived(effectiveGrouped && attentionTrayRows.length > 0);
   const trayHeading = $derived(attentionTrayHeading(attentionTrayRows));
   const trayCounts = $derived.by(() => {
@@ -253,13 +313,14 @@
     return { blocking, error, done };
   });
   const trayInformationalRows = $derived(attentionTrayRows.filter((row) => isInformationalRow(row)));
-  const repoGroups = $derived(effectiveGrouped ? groupAgentTreeByRepo(visible, pathOpts) : []);
+  const repoGroups = $derived(activeDerive && effectiveGrouped ? groupAgentTreeByRepo(visible, pathOpts) : []);
 
   type NavItem =
     | { kind: "group"; id: string; group: AgentRepoGroup; expanded: boolean; posInSet: number; setSize: number }
     | { kind: "row"; id: string; entry: AgentTreeEntry; level: number; groupKey: string | null };
 
   const navItems = $derived.by((): NavItem[] => {
+    if (!activeDerive) return [];
     if (!effectiveGrouped) {
       return entries.map((entry) => ({
         kind: "row",
@@ -297,21 +358,64 @@
 
   /** Every drawn row by id, so a child process's actions can name its parent. */
   const rowsById = $derived(
-    new Map(
-      navItems
-        .filter((item): item is Extract<NavItem, { kind: "row" }> => item.kind === "row")
-        .map((item) => [item.id, item.entry.row]),
-    ),
+    activeDerive
+      ? new Map(
+          navItems
+            .filter((item): item is Extract<NavItem, { kind: "row" }> => item.kind === "row")
+            .map((item) => [item.id, item.entry.row]),
+        )
+      : EMPTY_ROWS_BY_ID,
   );
   const maviClause = $derived(maviHeadline(maviRows));
   const headline = $derived(
-    maviClause ? `${planeHeadline(plane, countAgentRows(visible))} · ${maviClause}` : planeHeadline(plane, countAgentRows(visible)),
+    maviClause ? `${planeHeadline(plane, visibleRowCount)} · ${maviClause}` : planeHeadline(plane, visibleRowCount),
   );
   // Exactly one row is in the tab order (a roving tabindex), and it is the one
   // last focused while that row is still drawn.
   const activeId = $derived(
-    navItems.some((item) => item.id === focusedId) ? focusedId : (navItems[0]?.id ?? null),
+    activeDerive
+      ? (navItems.some((item) => item.id === focusedId) ? focusedId : (navItems[0]?.id ?? null))
+      : null,
   );
+  const estimatedRowHeight = $derived(compact ? 40 : 52);
+  const virtualizeRows = $derived(navItems.length > VIRTUALIZE_THRESHOLD);
+  const rowWindow = $derived.by(() => {
+    const total = navItems.length;
+    if (!virtualizeRows) return { start: 0, end: total };
+    const vh = viewportHeight > 0 ? viewportHeight : 600;
+    const clamped = clampScrollTop(scrollTop, total, estimatedRowHeight, vh);
+    return ensureNonEmptyWindow(
+      computeWindow(clamped, vh, total, estimatedRowHeight, VIRTUAL_OVERSCAN),
+      total,
+      estimatedRowHeight,
+      vh,
+    );
+  });
+  const visibleItems = $derived(
+    virtualizeRows ? navItems.slice(rowWindow.start, rowWindow.end) : navItems,
+  );
+  const topSpacerHeight = $derived(virtualizeRows ? rowWindow.start * estimatedRowHeight : 0);
+  const bottomSpacerHeight = $derived(
+    virtualizeRows ? Math.max(0, (navItems.length - rowWindow.end) * estimatedRowHeight) : 0,
+  );
+  const tabStopId = $derived(
+    visibleItems.some((item) => item.id === activeId) ? activeId : (visibleItems[0]?.id ?? null),
+  );
+
+  function handlePageScroll(event: Event) {
+    scrollTop = (event.currentTarget as HTMLDivElement).scrollTop;
+  }
+
+  $effect(() => {
+    const el = pageScroller;
+    if (!el) return;
+    const initial = el.clientHeight;
+    if (Number.isFinite(initial) && initial > 0) viewportHeight = initial;
+    return observeResize(el, (resizeEntries) => {
+      const measured = resizeEntries[0]?.contentRect.height;
+      viewportHeight = Number.isFinite(measured) && measured > 0 ? measured : 0;
+    });
+  });
   const visibleColumnCount = $derived(
     1 +
       (columnVisible("checkout") ? 1 : 0) +
@@ -410,7 +514,10 @@
   function attentionTimestamp(row: AgentRow): number | null {
     if (row.attentionAt !== null && row.attentionAt > 0) return row.attentionAt;
     if (!row.sessionId) return null;
-    const outputAt = $sessionActivity.get(row.sessionId)?.lastOutputAt ?? null;
+    // Track `now` so timestamps refresh on the visibility-aware clock tick
+    // without subscribing to 1 Hz sessionActivity output publishes.
+    void now;
+    const outputAt = get(sessionActivity).get(row.sessionId)?.lastOutputAt ?? null;
     return outputAt !== null && outputAt > 0 ? outputAt : null;
   }
 
@@ -602,11 +709,29 @@
 
   /** Moves the roving focus to the item at `index` and puts the browser's focus on it. */
   async function focusNav(index: number) {
-    const target = navItems[Math.max(0, Math.min(navItems.length - 1, index))];
+    if (navItems.length === 0) return;
+    const clampedIndex = Math.max(0, Math.min(navItems.length - 1, index));
+    const target = navItems[clampedIndex];
     if (!target) return;
     focusedId = target.id;
+    if (virtualizeRows && (clampedIndex < rowWindow.start || clampedIndex >= rowWindow.end)) {
+      const vh = viewportHeight > 0 ? viewportHeight : 600;
+      const targetTop = clampedIndex * estimatedRowHeight;
+      const nextScrollTop = clampScrollTop(
+        Math.max(0, targetTop - Math.floor(vh / 2) + Math.floor(estimatedRowHeight / 2)),
+        navItems.length,
+        estimatedRowHeight,
+        vh,
+      );
+      scrollTop = nextScrollTop;
+      if (pageScroller) pageScroller.scrollTop = nextScrollTop;
+    }
     await tick();
-    treegrid?.querySelector<HTMLElement>(`[data-row-id="${CSS.escape(target.id)}"]`)?.focus();
+    const rowEl = treegrid?.querySelector<HTMLElement>(`[data-row-id="${CSS.escape(target.id)}"]`);
+    if (rowEl) {
+      rowEl.scrollIntoView?.({ block: "nearest" });
+      rowEl.focus();
+    }
   }
 
   function isEditableTarget(target: EventTarget | null): boolean {
@@ -1230,7 +1355,7 @@
       </section>
     {/if}
 
-  <div class="gp-page">
+  <div class="gp-page" bind:this={pageScroller} onscroll={handlePageScroll}>
     {#if visible.length === 0 && maviRows.length > 0}
       <!-- Mavi threads below are agent work, so no "nothing here" state; an
            unread or failed plane still says so rather than looking quiet. -->
@@ -1325,7 +1450,13 @@
           </tr>
         </thead>
         <tbody>
-          {#each navItems as item, index (item.id)}
+          {#if topSpacerHeight > 0}
+            <tr aria-hidden="true" class="pointer-events-none border-0" data-testid="agents-virtual-spacer-top">
+              <td colspan={visibleColumnCount} class="p-0 border-0" style:height="{topSpacerHeight}px"></td>
+            </tr>
+          {/if}
+          {#each visibleItems as item, localIndex (item.id)}
+            {@const index = rowWindow.start + localIndex}
             {#if item.kind === "group"}
               {@const group = item.group}
               <tr
@@ -1337,7 +1468,7 @@
                 aria-posinset={item.posInSet}
                 aria-setsize={item.setSize}
                 aria-expanded={item.expanded}
-                tabindex={item.id === activeId ? 0 : -1}
+                tabindex={item.id === tabStopId ? 0 : -1}
                 onclick={() => setRepoExpanded(group.key, !item.expanded)}
                 onfocus={(event) => {
                   if (event.target === event.currentTarget) focusedId = item.id;
@@ -1420,7 +1551,7 @@
               aria-posinset={entry.posInSet}
               aria-setsize={entry.setSize}
               aria-expanded={entry.expandable ? entry.expanded : undefined}
-              tabindex={row.id === activeId ? 0 : -1}
+              tabindex={row.id === tabStopId ? 0 : -1}
               onfocus={(event) => {
                 if (event.target === event.currentTarget) focusedId = row.id;
               }}
@@ -1616,6 +1747,11 @@
             </tr>
             {/if}
           {/each}
+          {#if bottomSpacerHeight > 0}
+            <tr aria-hidden="true" class="pointer-events-none border-0" data-testid="agents-virtual-spacer-bottom">
+              <td colspan={visibleColumnCount} class="p-0 border-0" style:height="{bottomSpacerHeight}px"></td>
+            </tr>
+          {/if}
         </tbody>
       </table>
     {/if}

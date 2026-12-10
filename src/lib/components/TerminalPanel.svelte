@@ -129,7 +129,7 @@
   import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
   import { forgetEndedTail } from "../terminal/endedBuffer";
   import { panelTabCounts } from "../terminal/panelTabCounts";
-  import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
+  import { activityAttentionLabel, activityToAgentStatus, sessionActivityStructural } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
@@ -1663,7 +1663,7 @@
   });
   let prevEffectiveAgentStatuses: Record<string, AgentOscStatus | null> = {};
   const effectiveAgentStatuses = $derived.by(() => {
-    const activityMap = $sessionActivity;
+    const activityMap = $sessionActivityStructural;
     const next: Record<string, AgentOscStatus | null> = {};
     for (const tab of tabState.tabs) {
       if (tabStatuses[tab.id] === "exited") continue;
@@ -1805,14 +1805,15 @@
 
   // The Agents lens. Agents are a view over the same tabs the strip shows —
   // never a second list of sessions — so a row here selects a strip tab.
-  const agentRowsHere = $derived.by<DockAgentRow[]>(() =>
-    tabState.tabs
+  const agentRowsHere = $derived.by<DockAgentRow[]>(() => {
+    if (!visible) return [];
+    return tabState.tabs
       .filter((tab) => isHandoffCapableLauncher(tab.launcher))
       .map((tab) => {
         const agentStatus = effectiveAgentStatuses[tab.id];
         const display = tabDisplayTitle(tab, agentStatus, tabBrowserStates[tab.id]);
         const backendId = backendSessionIdByTabId[tab.id];
-        const act = backendId ? $sessionActivity.get(backendId) : undefined;
+        const act = backendId ? $sessionActivityStructural.get(backendId) : undefined;
         const actStatus = activityToAgentStatus(act);
         const tabStatus = tabStatuses[tab.id];
         const attention =
@@ -1859,8 +1860,8 @@
           childAlias: tab.childAlias ?? null,
           isolation: tabIsolation[tab.id] ?? null,
         };
-      }),
-  );
+      });
+  });
   const agentSessionsElsewhere = $derived(
     $terminalSessions.filter(
       (session) =>
@@ -1869,10 +1870,11 @@
         !sessionRow(session, repoPath, checkouts, pathOpts).here,
     ),
   );
-  const agentRowsElsewhere = $derived.by<DockAgentRow[]>(() =>
-    agentSessionsElsewhere.map((session) => {
+  const agentRowsElsewhere = $derived.by<DockAgentRow[]>(() => {
+    if (!visible) return [];
+    return agentSessionsElsewhere.map((session) => {
       const info = sessionRow(session, repoPath, checkouts, pathOpts);
-      const live = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined;
+      const live = session.sessionId ? $sessionActivityStructural.get(session.sessionId) : undefined;
       const liveStatus = activityToAgentStatus(live);
       const cleaned = (raw: string | null | undefined) =>
         raw ? stripTitleSpinner(raw).replace(/^[✳✦★•]+\s+/u, "").trim() : "";
@@ -1924,8 +1926,8 @@
         childAlias: session.childAlias ?? null,
         isolation: session.isolation ?? null,
       };
-    }),
-  );
+    });
+  });
   const agentLaunchers = $derived(
     sessionTypes
       .filter((type) => isHandoffCapableLauncher(type.kind))
@@ -5331,8 +5333,8 @@
               {@const where = session.checkout ?? session.repoPath}
               {@const index = sessionListFlat.findIndex((candidate) => candidate.key === session.key)}
               {@const focused = session.key === activeId && sessionInfo.here}
-              {@const rowLiveAct = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined}
-              {@const rowAttention = session.attention ?? (session.sessionId ? activityAttentionLabel($sessionActivity.get(session.sessionId)) : null)}
+              {@const rowLiveAct = session.sessionId ? $sessionActivityStructural.get(session.sessionId) : undefined}
+              {@const rowAttention = session.attention ?? (session.sessionId ? activityAttentionLabel($sessionActivityStructural.get(session.sessionId)) : null)}
               {@const rowLauncher = session.launcher ?? "shell"}
               {@const cleanedSessionTitle = session.title ? stripTitleSpinner(session.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
               {@const cleanedLiveTitle = rowLiveAct?.title ? stripTitleSpinner(rowLiveAct.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}

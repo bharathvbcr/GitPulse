@@ -370,7 +370,7 @@
   } from "../terminal/agentDefaults";
   import { agentDefaults, loadAgentDefaults } from "../stores/agentDefaultsStore";
   import { reportAttentionAnswered, terminalAttendance } from "../stores/sessionAlertsStore";
-  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, isBlockingAttention, isTerminalReplyOnly, sessionActivity } from "../terminal/sessionActivity";
+  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, isBlockingAttention, isTerminalReplyOnly, sessionActivity, type SessionActivity } from "../terminal/sessionActivity";
   import {
     fetchPeerInboxPending,
     newestWakeFor,
@@ -3680,7 +3680,17 @@
     terminalAttendance.report(nativeSessionId, visible);
   });
 
-  const liveActivity = $derived(activePtyId ? $sessionActivity.get(activePtyId) : undefined);
+  let liveActivity = $state.raw<SessionActivity | undefined>(undefined);
+  $effect(() => {
+    const id = activePtyId;
+    if (!id) {
+      liveActivity = undefined;
+      return;
+    }
+    return sessionActivity.subscribeSession(id, (entry) => {
+      liveActivity = entry;
+    });
+  });
   /** The prompt box waits while the agent is asking something (`composerHold`). */
   const composerHoldReason = $derived(
     launcher === "shell"

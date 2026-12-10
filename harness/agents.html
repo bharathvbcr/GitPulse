@@ -150,6 +150,74 @@
           await maybeHold();
           if (slow) await slow;
           if (mode === "fail") throw new Error("insights down");
+          if (mode === "virtual") {
+            const items = Array.from({ length: 75 }, (_, i) => {
+              const slug = `virt-${String(i).padStart(2, "0")}`;
+              return {
+                path: `${MAIN}/.claude/worktrees/${slug}`,
+                name: slug,
+                branch: `agent/${slug}`,
+                is_detached: false,
+                is_main: false,
+                is_bare: false,
+                dirty_files: i % 3,
+                agent_kind: "claude",
+                session_slug: slug,
+                operation_kind: "",
+                operation_ok: true,
+              };
+            });
+            return {
+              repo_path: MAIN,
+              branch: "main",
+              branch_ok: true,
+              deadline_expired: false,
+              duration_ms: 1,
+              worktrees: {
+                ok: true,
+                error: "",
+                count: items.length,
+                scanned: items.length,
+                dirty: items.filter((w) => w.dirty_files > 0).length,
+                dirty_unknown: 0,
+                blocked: 0,
+                blocked_unknown: 0,
+                truncated: false,
+                items,
+              },
+              agents: {
+                ok: true,
+                sessions: items.length,
+                kinds: [{ kind: "claude", sessions: items.length }],
+                truncated: false,
+                live: { ok: true, sessions: 0, kinds: [], worktrees: [] },
+              },
+              changes: {
+                ok: true,
+                error: "",
+                files: 0,
+                staged: 0,
+                unstaged: 0,
+                untracked: 0,
+                conflicted: 0,
+                additions: 0,
+                deletions: 0,
+                churn_warnings: 0,
+                churn_overflowed: false,
+                truncated: false,
+              },
+              collisions: {
+                ok: true,
+                error: "",
+                overlapping_files: 0,
+                worktrees_involved: 0,
+                scanned_worktrees: items.length,
+                items: [],
+                truncated: false,
+              },
+              captured_at: Date.now(),
+            };
+          }
           return snapshot();
         },
         cmd_workbench_request: async (args) => {
@@ -1534,6 +1602,71 @@
           t5InboxHandler = null;
           await unmount(koHost);
           kickoffHostContainer.remove();
+        }
+
+        // Virtualization + off-screen keyboard navigation + hidden gating checks
+        const virtHost = document.createElement("div");
+        virtHost.style.cssText = "height:480px;width:960px;display:flex;flex-direction:column;";
+        stage.appendChild(virtHost);
+        mode = "virtual";
+        setAgentsRepositoryScope(null);
+        interfaceStore.setAgentsGroupByRepo("flat");
+        interfaceStore.setAgentsFilter("all");
+        interfaceStore.setAgentsOpen(true);
+        const { agentPlaneStore } = await import("../src/lib/agents/store.ts");
+        await agentPlaneStore.refresh([{ path: MAIN, label: "GitPulse" }]);
+        const virtView = mount(AgentsView, { target: virtHost });
+        try {
+          const virtRows = () => [...virtHost.querySelectorAll("[data-testid=agents-row]")];
+          await until(() => virtRows().length > 0, "virtualized AgentsView rows did not render");
+          await settle();
+
+          const initialCount = virtRows().length;
+          const hasBottomSpacer = Boolean(virtHost.querySelector("[data-testid=agents-virtual-spacer-bottom]"));
+          check("virtualized AgentsView renders a bounded slice of rows above threshold", () =>
+            initialCount > 0 && initialCount < 75 && hasBottomSpacer);
+
+          const dispatchKey = async (key) => {
+            const active = document.activeElement;
+            active?.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+            await settle();
+          };
+
+          const firstRow = virtRows()[0];
+          const totalSetSize = Number(firstRow.getAttribute("aria-setsize") ?? "0");
+          firstRow.focus();
+          await settle();
+          await dispatchKey("End");
+          const endPos = Number(document.activeElement?.getAttribute("aria-posinset") ?? "0");
+          const hasTopSpacerAtEnd = Boolean(virtHost.querySelector("[data-testid=agents-virtual-spacer-top]"));
+          await dispatchKey("ArrowUp");
+          const upFromEndPos = Number(document.activeElement?.getAttribute("aria-posinset") ?? "0");
+          await dispatchKey("Home");
+          const homePos = Number(document.activeElement?.getAttribute("aria-posinset") ?? "0");
+          await dispatchKey("ArrowDown");
+          const downFromHomePos = Number(document.activeElement?.getAttribute("aria-posinset") ?? "0");
+
+          check("virtualized AgentsView supports End, ArrowUp, Home, and ArrowDown across off-screen rows", () =>
+            totalSetSize >= 75
+            && endPos === totalSetSize
+            && hasTopSpacerAtEnd
+            && upFromEndPos === totalSetSize - 1
+            && homePos === 1
+            && downFromHomePos === 2);
+
+          // Hidden visibility gating: switching away from Agents pauses derivations and restores immediately on return.
+          interfaceStore.setAgentsOpen(false);
+          await settle();
+          const hiddenCount = virtRows().length;
+          interfaceStore.setAgentsOpen(true);
+          await until(() => virtRows().length > 0, "AgentsView did not recompute when becoming visible again");
+          const restoredCount = virtRows().length;
+          check("hidden AgentsView skips derivations while hidden and recomputes immediately when visible", () =>
+            hiddenCount === 0 && restoredCount > 0 && restoredCount < 75);
+        } finally {
+          mode = "ready";
+          await unmount(virtView);
+          virtHost.remove();
         }
 
         check("the run made no unexpected native calls", () => unexpected.length === 0 && errors.length === 0);
