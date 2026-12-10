@@ -20,6 +20,8 @@ describe("InsightsSearchInspector", () => {
     const { body } = render(InsightsSearchInspector, { props: { initialTab: "mcp" } });
     expect(body).toContain('data-testid="mcp-inspector-filter"');
     expect(body).toContain('data-testid="mcp-inspector-refresh"');
+    expect(body).toContain('data-testid="mcp-inspector-polling-toggle"');
+    expect(body).toContain("Live");
   });
 
   it("renders deadline_expired, walk_incomplete, and truncated badges safely without @html", () => {
@@ -28,5 +30,19 @@ describe("InsightsSearchInspector", () => {
     expect(source).toContain('data-testid="badge-deadline-expired"');
     expect(source).toContain('data-testid="badge-walk-incomplete"');
     expect(source).toContain('data-testid="badge-truncated"');
+  });
+
+  it("includes Live/Paused polling, split detail pane, per-tool latency stats, and plain-text error display", () => {
+    expect(source).toContain("getMcpInspectorStats");
+    expect(source).toContain("POLL_INTERVAL_MS = 2000");
+    expect(source).toContain('data-testid="mcp-inspector-polling-toggle"');
+    expect(source).toContain("Paused");
+    expect(source).toContain('data-testid="mcp-inspector-split"');
+    expect(source).toContain('data-testid="mcp-inspector-detail-pane"');
+    expect(source).toContain('data-testid="mcp-inspector-selected-detail"');
+    expect(source).toContain('data-testid="mcp-inspector-error-detail"');
+    expect(source).toContain('data-testid="mcp-inspector-stats-pane"');
+    expect(source).toContain("selectedEntry.error");
+    expect(source).not.toContain("{@html");
   });
 });

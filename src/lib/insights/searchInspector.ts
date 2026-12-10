@@ -31,6 +31,27 @@ export interface McpInspectorSnapshot {
   entries: McpCallRecord[];
 }
 
+export interface ToolInspectorStats {
+  calls: number;
+  errors: number;
+  avg_latency_ms: number;
+  max_latency_ms: number;
+  total_payload_bytes: number;
+}
+
+export interface McpInspectorStats {
+  total_recorded: number;
+  retained: number;
+  error_count: number;
+  deadline_expired_count: number;
+  walk_incomplete_count: number;
+  truncated_count: number;
+  avg_latency_ms: number;
+  p95_latency_ms: number;
+  total_payload_bytes: number;
+  by_tool: Record<string, ToolInspectorStats>;
+}
+
 export interface SnippetPart {
   text: string;
   highlighted: boolean;
@@ -56,6 +77,14 @@ export function getMcpInspectorRecent(
     toolFilter: toolFilter?.trim() ? toolFilter.trim() : null,
     limit,
   });
+}
+
+/**
+ * Fetches aggregate latency and per-tool breakdown statistics from the shared
+ * MCP Call Inspector ring file.
+ */
+export function getMcpInspectorStats(): Promise<McpInspectorStats> {
+  return invoke<McpInspectorStats>("cmd_mcp_inspector_stats");
 }
 
 /**
