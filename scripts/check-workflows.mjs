@@ -746,7 +746,7 @@ export const RELEASE_GATE_ALLOWLIST = [
     job: "arm-bundle",
     key: "if",
     reason:
-      "Dispatch-only ARM release-matrix build (each leg is a full release build). The release gate reads only `event=push` runs, where this job is skipped by design. It is NOT a check the gate vouches for: a green push run says nothing about ARM bundling.",
+      "Full ARM64 release-matrix build (Ubuntu ARM64 + Windows 11 ARM64) that runs on workflow_dispatch and pushes to main or release/* branches, and is skipped on feature-branch PRs to keep PR latency bounded.",
   },
   {
     workflow: "ci.yml",
@@ -754,7 +754,7 @@ export const RELEASE_GATE_ALLOWLIST = [
     step: "Install System Dependencies (Linux)",
     key: "if",
     reason:
-      "Selects the Linux leg of the two-leg ARM matrix with startsWith(matrix.platform, 'ubuntu-'), a platform selector in a different spelling from the `==` form the rule accepts. The job itself is dispatch-only.",
+      "Selects the Linux leg of the two-leg ARM matrix with startsWith(matrix.platform, 'ubuntu-'), a platform selector in a different spelling from the `==` form the rule accepts.",
   },
 ];
 

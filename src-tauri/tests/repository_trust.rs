@@ -1,12 +1,11 @@
 //! Repository-defined commands require explicit trust before automatic reads.
 
-#![cfg(unix)]
-
 // The hermetic test environment: a per-process home, git config and trust
 // store, rewritten before `main`. See `src/test_support/env.rs`.
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -92,6 +91,7 @@ fn approve(repo: &Path) {
     repository_trust::grant(path, &view.identity, false).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn global_probes_do_not_inherit_repository_configuration() {
     let dir = fixture();
@@ -109,6 +109,7 @@ fn global_probes_do_not_inherit_repository_configuration() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "fixture helper invoked explicitly with a repository working directory"]
 fn global_probe_subprocess() {
@@ -153,9 +154,13 @@ fn direct_git_and_captured_tools_cannot_bypass_admission() {
     assert!(git_cli::git_with_stdin(repo, &["status"], b"").is_err());
     let subdir = repo.join("nested");
     std::fs::create_dir(&subdir).unwrap();
+    #[cfg(unix)]
+    let (probe_prog, probe_args): (&str, &[&str]) = ("sh", &["-c", "touch sentinel"]);
+    #[cfg(not(unix))]
+    let (probe_prog, probe_args): (&str, &[&str]) = ("cmd", &["/C", "type nul > sentinel"]);
     let run = process::capture_command(
-        "sh",
-        &["-c", "touch sentinel"],
+        probe_prog,
+        probe_args,
         Some(&subdir),
         std::time::Duration::from_secs(2),
         &[],
@@ -166,8 +171,8 @@ fn direct_git_and_captured_tools_cannot_bypass_admission() {
     assert!(git_cli::git(repo, &["status", "--porcelain"]).is_ok());
     assert!(
         process::capture_command(
-            "sh",
-            &["-c", "touch sentinel"],
+            probe_prog,
+            probe_args,
             Some(&subdir),
             std::time::Duration::from_secs(2),
             &[]
@@ -178,6 +183,7 @@ fn direct_git_and_captured_tools_cannot_bypass_admission() {
     assert!(subdir.join("sentinel").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn symlink_aliases_match_but_replacements_and_stale_approvals_do_not() {
     let dir = tempfile::tempdir().unwrap();
@@ -330,9 +336,12 @@ fn claiming_a_trusted_repository_does_not_make_a_directory_a_member() {
     assert!(repository_trust::require(&outsider).is_err());
 
     // The same claim made by a symlink rather than a gitfile.
-    std::fs::remove_file(outsider.join(".git")).unwrap();
-    std::os::unix::fs::symlink(&common, outsider.join(".git")).unwrap();
-    assert!(repository_trust::require(&outsider).is_err());
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(outsider.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&common, outsider.join(".git")).unwrap();
+        assert!(repository_trust::require(&outsider).is_err());
+    }
 
     // A git directory the claimant builds itself, outside the repository, whose
     // `commondir` names the trusted one and whose `gitdir` points back here. It
@@ -380,6 +389,7 @@ fn claiming_a_trusted_repository_does_not_make_a_directory_a_member() {
     assert!(repository_trust::require(&linked).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn included_configuration_is_denied_before_git_reads_it() {
     let repo = fixture();
@@ -427,19 +437,33 @@ fn health_watchers_pty_and_mcp_are_denied_before_work_starts() {
     let app = tauri::test::mock_builder()
         .build(waylode_lib::context())
         .unwrap();
-    let host_dir = tempfile::Builder::new()
+    #[cfg(unix)]
+    let _host_dir = tempfile::Builder::new()
         .prefix("ph")
         .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap();
+    #[cfg(unix)]
     let terminals = waylode_lib::terminal::TerminalSessions::with_host(
         waylode_lib::terminal::host::client::HostConfig {
-            dir: host_dir.path().to_path_buf(),
+            dir: _host_dir.path().to_path_buf(),
             binary: Some(env!("CARGO_BIN_EXE_waylode-ptyd").into()),
             idle_exit: Some(std::time::Duration::from_secs(3)),
             // Passed to gitpulse-ptyd as GITPULSE_LOG_DIR (logging::LOG_DIR_ENV),
             // so the host logs into this temp directory, never the user's real log.
-            log_dir: Some(host_dir.path().join("logs")),
+            log_dir: Some(_host_dir.path().join("logs")),
         },
+    );
+    #[cfg(not(unix))]
+    let terminals = waylode_lib::terminal::TerminalSessions::default();
+    #[cfg(unix)]
+    let (shell, shell_args) = (
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), "touch terminal-executed".into()]),
+    );
+    #[cfg(not(unix))]
+    let (shell, shell_args) = (
+        Some("cmd".into()),
+        Some(vec!["/C".into(), "type nul > terminal-executed".into()]),
     );
     let spawn = waylode_lib::terminal::spawn_session(
         app.handle(),
@@ -447,8 +471,8 @@ fn health_watchers_pty_and_mcp_are_denied_before_work_starts() {
         path,
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "touch terminal-executed".into()]),
+        shell,
+        shell_args,
         None,
         waylode_lib::terminal::OutputSink::events(app.handle()),
     );
@@ -534,6 +558,7 @@ fn linked_fixture(main: &Path, linked: &Path) {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn worktree_removal_cannot_execute_an_unapproved_targets_configuration() {
     // Git reads the *target's* status internally, so its per-worktree
@@ -613,6 +638,7 @@ fn trusting_a_linked_checkout_preserves_its_shared_ledger() {
     repository_trust::require(main.path()).expect("the repository the ledger belongs to");
 }
 
+#[cfg(unix)]
 #[test]
 fn status_read_does_not_execute_an_untrusted_repository_fsmonitor() {
     let fixture = tempfile::tempdir().expect("fixture");
@@ -673,6 +699,8 @@ fn trust_store(home: &Path) -> std::path::PathBuf {
         .join("Library")
         .join("Application Support")
         .join("Waylode");
+    #[cfg(target_os = "windows")]
+    let base = home.join("AppData").join("Waylode");
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let base = home.join(".config").join("waylode");
     base.join("repository-trust-v1")
@@ -867,6 +895,7 @@ fn spawn_exact(test: &str, home: &Path, main: &Path, worktree: Option<&Path>) ->
 /// Rewrite every persisted `device` number and leave inode, path, and birth
 /// time bytes untouched. A JSON re-parse would round `created_ns` through
 /// f64 and counterfeit a birth-time mismatch.
+#[cfg(unix)]
 fn drift_stored_devices(store: &Path) {
     let mut rewritten = 0usize;
     for entry in std::fs::read_dir(store).unwrap() {
@@ -907,6 +936,7 @@ fn drift_stored_devices(store: &Path) {
 /// Process 1 approves into an isolated profile. The parent then rewrites the
 /// stored device the way a reboot does, and process 2 — a fresh address space,
 /// so no session grant — must still admit the checkout and its worktree.
+#[cfg(unix)]
 #[test]
 fn trust_persistence_restart_with_device_drift_honours_checkout_and_worktree() {
     let repo = hostile_fixture();
@@ -1082,9 +1112,13 @@ fn an_inert_repository_answers_git_and_reads_and_is_refused_everything_else() {
     // every launch (an agent, a script, a tool) goes through.
     let nested = repo.path().join("nested");
     std::fs::create_dir(&nested).unwrap();
+    #[cfg(unix)]
+    let (probe_prog, probe_args): (&str, &[&str]) = ("sh", &["-c", "touch sentinel"]);
+    #[cfg(not(unix))]
+    let (probe_prog, probe_args): (&str, &[&str]) = ("cmd", &["/C", "type nul > sentinel"]);
     let run = process::capture_command(
-        "sh",
-        &["-c", "touch sentinel"],
+        probe_prog,
+        probe_args,
         Some(&nested),
         std::time::Duration::from_secs(2),
         &[],
@@ -1096,17 +1130,31 @@ fn an_inert_repository_answers_git_and_reads_and_is_refused_everything_else() {
     let app = tauri::test::mock_builder()
         .build(waylode_lib::context())
         .unwrap();
-    let host_dir = tempfile::Builder::new()
+    #[cfg(unix)]
+    let _host_dir = tempfile::Builder::new()
         .prefix("ph")
         .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap();
+    #[cfg(unix)]
     let terminals = waylode_lib::terminal::TerminalSessions::with_host(
         waylode_lib::terminal::host::client::HostConfig {
-            dir: host_dir.path().to_path_buf(),
+            dir: _host_dir.path().to_path_buf(),
             binary: Some(env!("CARGO_BIN_EXE_waylode-ptyd").into()),
             idle_exit: Some(std::time::Duration::from_secs(3)),
-            log_dir: Some(host_dir.path().join("logs")),
+            log_dir: Some(_host_dir.path().join("logs")),
         },
+    );
+    #[cfg(not(unix))]
+    let terminals = waylode_lib::terminal::TerminalSessions::default();
+    #[cfg(unix)]
+    let (shell, shell_args) = (
+        Some("/bin/sh".into()),
+        Some(vec!["-c".into(), "touch terminal-executed".into()]),
+    );
+    #[cfg(not(unix))]
+    let (shell, shell_args) = (
+        Some("cmd".into()),
+        Some(vec!["/C".into(), "type nul > terminal-executed".into()]),
     );
     let spawn = waylode_lib::terminal::spawn_session(
         app.handle(),
@@ -1114,8 +1162,8 @@ fn an_inert_repository_answers_git_and_reads_and_is_refused_everything_else() {
         path,
         24,
         80,
-        Some("/bin/sh".into()),
-        Some(vec!["-c".into(), "touch terminal-executed".into()]),
+        shell,
+        shell_args,
         None,
         waylode_lib::terminal::OutputSink::events(app.handle()),
     );
@@ -1145,4 +1193,121 @@ fn an_inert_repository_answers_git_and_reads_and_is_refused_everything_else() {
         added.message()
     );
     assert!(!linked.exists(), "nothing was created or copied");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_case_alias_matches_but_replacements_and_stale_approvals_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("MixedCaseRepo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    let alias = dir.path().join("mixedcaserepo");
+    let preview = repository_trust::inspect(repo.to_str().unwrap()).unwrap();
+    approve(&repo);
+    // On NTFS, a differently-cased spelling resolves to the same volume serial
+    // and 128-bit file ID (`DirectoryKey` / `file_identity`), so it must match.
+    repository_trust::require(&alias).expect("case-insensitive alias must match approved repo");
+
+    // Replacing the directory at the same path allocates a new Windows file ID;
+    // both the existing approval and a stale inspect identity must be refused.
+    std::fs::rename(&repo, dir.path().join("old")).unwrap();
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    assert!(repository_trust::require(&repo).is_err());
+    assert!(
+        repository_trust::grant(repo.to_str().unwrap(), &preview.identity, false)
+            .unwrap_err()
+            .contains("changed")
+    );
+}
+
+#[cfg(windows)]
+fn mutate_stored_windows_file_identity(store: &Path) {
+    let mut rewritten = 0usize;
+    for entry in std::fs::read_dir(store).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let needle = "\"file_identity\":[";
+        assert!(
+            text.contains(needle),
+            "grant wrote no Windows file_identity field in {}",
+            path.display()
+        );
+        let mut rest = text.as_str();
+        let mut out = String::with_capacity(text.len() + 8);
+        while let Some(index) = rest.find(needle) {
+            let (head, tail) = rest.split_at(index + needle.len());
+            out.push_str(head);
+            let tail = tail.trim_start_matches(' ');
+            let digits = tail
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>();
+            assert!(!digits.is_empty());
+            let volume: u64 = digits.parse().unwrap();
+            out.push_str(&(volume.wrapping_add(1)).to_string());
+            rest = &tail[digits.len()..];
+        }
+        out.push_str(rest);
+        assert_ne!(out, text);
+        std::fs::write(&path, out).unwrap();
+        rewritten += 1;
+    }
+    assert!(rewritten >= 1, "the grant process wrote no trust record");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_persisted_file_identity_survives_restart_and_refuses_tampering() {
+    let repo = hostile_fixture();
+    commit(repo.path());
+    let parent = tempfile::tempdir().unwrap();
+    let linked = parent.path().join("linked");
+    git(
+        repo.path(),
+        &["worktree", "add", "--detach", linked.to_str().unwrap()],
+    );
+    let home = tempfile::tempdir().unwrap();
+    let grant = spawn_exact(
+        "trust_persistence_grant_persisted_subprocess",
+        home.path(),
+        repo.path(),
+        Some(&linked),
+    )
+    .status_locked()
+    .unwrap();
+    assert!(grant.success(), "process 1 did not record the approval");
+
+    let restarted = spawn_exact(
+        "trust_persistence_require_persisted_subprocess",
+        home.path(),
+        repo.path(),
+        Some(&linked),
+    )
+    .status_locked()
+    .unwrap();
+    assert!(
+        restarted.success(),
+        "process 2 refused a persisted Windows approval for checkout and worktree"
+    );
+
+    // Mutating the persisted volume serial in `file_identity` must cause the
+    // fresh process to reject the stored approval.
+    mutate_stored_windows_file_identity(&trust_store(home.path()));
+    let tampered = spawn_exact(
+        "trust_persistence_require_persisted_subprocess",
+        home.path(),
+        repo.path(),
+        Some(&linked),
+    )
+    .status_locked()
+    .unwrap();
+    assert!(
+        !tampered.success(),
+        "process 3 accepted a Windows trust record with a mutated file_identity"
+    );
 }

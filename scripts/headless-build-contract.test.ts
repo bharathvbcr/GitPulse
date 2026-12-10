@@ -114,12 +114,16 @@ describe("the gui feature owns every GUI-only crate", () => {
     expect(missing).toEqual([]);
   });
 
-  it("leaves the four headless binaries free of required-features", () => {
-    for (const name of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
+  it("leaves cross-platform headless binaries free of required-features and gates waylode-ptyd only on ptyd", () => {
+    for (const name of ["wayloded", "waylode-mcp", "waylode-hook"]) {
       const block = new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"\\s*path = "[^"]+"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1];
       expect(block, `${name} bin entry`).toBeDefined();
       expect(block).not.toContain("required-features");
     }
+    const ptydBlock = /\[\[bin\]\]\s*name = "waylode-ptyd"\s*path = "[^"]+"([\s\S]*?)(?=\n\[|$)/.exec(cargo)?.[1];
+    expect(ptydBlock, "waylode-ptyd bin entry").toBeDefined();
+    expect(ptydBlock).toMatch(/required-features\s*=\s*\["ptyd"\]/);
+    expect(features).toMatch(/^\s*ptyd\s*=\s*\[\s*\]/m);
   });
 });
 
@@ -228,10 +232,10 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(runs, "no ci.yml step combines --no-default-features with --test trust_cli_process").toBe(true);
   });
 
-  it("the Linux-only Headless Tests step runs a script that requires a headless test to have executed", () => {
+  it("the Linux and Windows Headless Tests step runs a script that requires a headless test to have executed", () => {
     const script = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
     expect(script).toContain("--no-default-features");
     expect(script).toContain("headless_build::");
-    expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
+    expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os != 'macOS' \}\}\s+run: bun run check:headless-tests/);
   });
 });
