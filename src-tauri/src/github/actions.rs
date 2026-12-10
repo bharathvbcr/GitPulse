@@ -10,8 +10,8 @@
 //! form for `-R`; these subcommands have no separate `--hostname` flag.
 
 use super::{
-    discover_github_remote, gh_cli_reported_present, gh_unavailable_reason, probe_gh_cli,
-    GitHubRepoRef, MAX_GH_ERROR_BYTES,
+    api_host_flags, discover_github_remote, gh_cli_reported_present, gh_unavailable_reason,
+    probe_gh_cli, validate_page_cursor, GitHubPage, GitHubRepoRef, MAX_GH_ERROR_BYTES,
 };
 use crate::engine::git_cli::validate_repo;
 use crate::engine::git_writer::validate_ref_name;
@@ -44,6 +44,10 @@ pub struct WorkflowsReport {
     pub cli_present: bool,
     pub workflows: Vec<WorkflowInfo>,
     pub truncated: bool,
+    #[serde(default)]
+    pub total_count: Option<u64>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
     pub error: Option<String>,
 }
 
@@ -54,9 +58,19 @@ impl WorkflowsReport {
             cli_present,
             workflows: Vec::new(),
             truncated: false,
+            total_count: None,
+            next_cursor: None,
             error,
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhWorkflowsRestResponse {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    workflows: Vec<GhWorkflow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +85,7 @@ struct GhWorkflow {
 }
 
 /// Leading argv for `gh workflow list`, before the repo-pinning flags.
+#[allow(dead_code)]
 fn workflow_list_leading_args(fetch_limit: &str) -> Vec<String> {
     [
         "workflow",
@@ -118,10 +133,55 @@ fn workflow_file_label(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_string()
 }
 
-pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
-    let fetch_limit = (WORKFLOW_DISPLAY_LIMIT + 1).to_string();
-    let mut args = workflow_list_leading_args(&fetch_limit);
-    args.extend(super::gh_repo_flags(remote));
+/// Parses one REST page from `GET /repos/{owner}/{repo}/actions/workflows`.
+pub fn parse_workflows_rest_page(
+    stdout: &[u8],
+    page: u32,
+    per_page: usize,
+) -> Result<GitHubPage<WorkflowInfo>, String> {
+    let parsed: GhWorkflowsRestResponse = serde_json::from_slice(stdout)
+        .map_err(|error| format!("could not parse gh workflows REST output: {error}"))?;
+    let items: Vec<WorkflowInfo> = parsed
+        .workflows
+        .into_iter()
+        .map(|wf| WorkflowInfo {
+            id: wf.id,
+            name: if wf.name.trim().is_empty() {
+                workflow_file_label(&wf.path)
+            } else {
+                wf.name
+            },
+            path: wf.path,
+            state: wf.state,
+        })
+        .collect();
+    let seen = u64::from(page.saturating_sub(1))
+        .saturating_mul(per_page as u64)
+        .saturating_add(items.len() as u64);
+    let has_more = match parsed.total_count {
+        Some(total) => !items.is_empty() && seen < total,
+        None => items.len() >= per_page,
+    };
+    let next_cursor = has_more.then(|| page.saturating_add(1).to_string());
+    Ok(GitHubPage {
+        items,
+        total_count: parsed.total_count,
+        has_more,
+        next_cursor,
+    })
+}
+
+pub fn list_workflows_page(
+    remote: &GitHubRepoRef,
+    cursor: Option<&str>,
+) -> Result<GitHubPage<WorkflowInfo>, CommandError> {
+    let page = validate_page_cursor(cursor)?.unwrap_or(1);
+    let endpoint = format!(
+        "repos/{}/{}/actions/workflows?per_page={WORKFLOW_DISPLAY_LIMIT}&page={page}",
+        remote.owner, remote.name
+    );
+    let mut args: Vec<String> = vec!["api".to_string(), endpoint];
+    args.extend(api_host_flags(remote));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let stdout = capture_command("gh", &refs, None, GH_CALL_TIMEOUT, &[])?;
     if !stdout.success {
@@ -132,7 +192,13 @@ pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool
             err.trim().to_string().into()
         });
     }
-    parse_workflow_list(&stdout.stdout, WORKFLOW_DISPLAY_LIMIT).map_err(CommandError::from)
+    parse_workflows_rest_page(&stdout.stdout, page, WORKFLOW_DISPLAY_LIMIT)
+        .map_err(CommandError::from)
+}
+
+pub fn list_workflows(remote: &GitHubRepoRef) -> Result<(Vec<WorkflowInfo>, bool), CommandError> {
+    let page = list_workflows_page(remote, None)?;
+    Ok((page.items, page.has_more))
 }
 
 /// Upper bound for a workflow selector passed to `gh workflow run`. Real
@@ -292,12 +358,14 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return WorkflowsReport::unavailable(cli_present, Some(reason));
     }
-    match list_workflows(&remote) {
-        Ok((workflows, truncated)) => WorkflowsReport {
+    match list_workflows_page(&remote, None) {
+        Ok(page) => WorkflowsReport {
             available: true,
             cli_present: true,
-            workflows,
-            truncated,
+            workflows: page.items,
+            truncated: page.has_more,
+            total_count: page.total_count,
+            next_cursor: page.next_cursor,
             error: None,
         },
         Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),
@@ -357,6 +425,32 @@ mod tests {
                 String::from_utf8_lossy(garbage)
             );
         }
+    }
+
+    #[test]
+    fn parses_workflows_rest_page_with_total_and_next_cursor() {
+        let payload = br#"{
+            "total_count": 65,
+            "workflows": [
+                {"id": 1, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active"},
+                {"id": 2, "name": "", "path": ".github/workflows/release.yml", "state": "active"}
+            ]
+        }"#;
+        let page = parse_workflows_rest_page(payload, 1, 50).unwrap();
+        assert_eq!(page.total_count, Some(65));
+        assert!(page.has_more);
+        assert_eq!(page.next_cursor.as_deref(), Some("2"));
+        assert_eq!(page.items[1].name, "release.yml");
+
+        let last = parse_workflows_rest_page(
+            br#"{"total_count": 2, "workflows": [{"id": 1, "name": "CI", "path": ".github/workflows/ci.yml", "state": "active"}, {"id": 2, "name": "Deploy", "path": ".github/workflows/deploy.yml", "state": "active"}]}"#,
+            1,
+            50,
+        )
+        .unwrap();
+        assert_eq!(last.total_count, Some(2));
+        assert!(!last.has_more);
+        assert_eq!(last.next_cursor, None);
     }
 
     #[test]

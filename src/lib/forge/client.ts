@@ -1,5 +1,5 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, GitHubSectionPage } from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -67,6 +67,28 @@ export function discoverForgeRemote(repoPath: string): Promise<ForgeRepoRef | nu
 
 export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
+}
+
+export function loadForgePage(
+  repo: ForgeRepoRef,
+  section: "pull_requests" | "issues" | "workflow_runs",
+  cursor: string,
+): Promise<GitHubSectionPage> {
+  return invoke<GitHubSectionPage>("cmd_forge_load_page", { repo, section, cursor });
+}
+
+export function searchForge(
+  repo: ForgeRepoRef,
+  section: "pull_requests" | "issues",
+  query: string,
+  cursor?: string | null,
+): Promise<GitHubSectionPage> {
+  return invoke<GitHubSectionPage>("cmd_forge_search", {
+    repo,
+    section,
+    query,
+    cursor: cursor?.trim() ? cursor.trim() : null,
+  });
 }
 
 export function postForgeNote(

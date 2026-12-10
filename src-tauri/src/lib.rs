@@ -823,6 +823,8 @@ pub fn run() {
             cmd_submodule_change,
             cmd_discard_changes,
             cmd_github_context,
+            cmd_github_load_page,
+            cmd_github_search,
             cmd_github_runs,
             cmd_github_dependabot_alerts,
             cmd_github_author_avatars,
@@ -1088,6 +1090,8 @@ pub fn run() {
             // Wave-2 Primary endpoints activated in Wave-3 (22)
             cmd_forge_discover,
             cmd_forge_load_context,
+            cmd_forge_load_page,
+            cmd_forge_search,
             cmd_forge_post_note,
             cmd_tracker_import_linear,
             cmd_tracker_import_jira,

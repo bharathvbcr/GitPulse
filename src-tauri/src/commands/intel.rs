@@ -571,6 +571,31 @@ pub async fn cmd_forge_load_context(
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
 }
 
+/// Load the next cursor page for a GitLab or Bitbucket section.
+#[tauri::command(async)]
+pub async fn cmd_forge_load_page(
+    repo: crate::github::forge::ForgeRepoRef,
+    section: String,
+    cursor: String,
+) -> Result<crate::github::GitHubSectionPage, IpcError> {
+    off_thread(move || crate::github::forge::load_non_github_forge_page(&repo, &section, &cursor))
+        .await
+}
+
+/// Execute a server-side search query on GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_search(
+    repo: crate::github::forge::ForgeRepoRef,
+    section: String,
+    query: String,
+    cursor: Option<String>,
+) -> Result<crate::github::GitHubSectionPage, IpcError> {
+    off_thread(move || {
+        crate::github::forge::search_non_github_forge(&repo, &section, &query, cursor.as_deref())
+    })
+    .await
+}
+
 /// Post a note/comment on a GitLab MR or Bitbucket PR.
 #[tauri::command(async)]
 pub async fn cmd_forge_post_note(

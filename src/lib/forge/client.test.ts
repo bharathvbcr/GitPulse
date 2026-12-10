@@ -14,7 +14,9 @@ import {
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
+  loadForgePage,
   postForgeNote,
+  searchForge,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -48,6 +50,23 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     invokeMock.mockResolvedValueOnce({ pull_requests: [] });
     await loadForgeContext(repo);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_context", { repo });
+
+    invokeMock.mockResolvedValueOnce({ section: "pull_requests", pull_requests: [], has_more: false });
+    await loadForgePage(repo, "pull_requests", "2");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_page", {
+      repo,
+      section: "pull_requests",
+      cursor: "2",
+    });
+
+    invokeMock.mockResolvedValueOnce({ section: "issues", issues: [], has_more: false });
+    await searchForge(repo, "issues", "author:alice label:bug", " 3 ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_search", {
+      repo,
+      section: "issues",
+      query: "author:alice label:bug",
+      cursor: "3",
+    });
 
     invokeMock.mockResolvedValueOnce({ id: "note-1", url: null, body: "LGTM" });
     await postForgeNote(repo, 42, "LGTM");

@@ -164,6 +164,8 @@ export interface DependabotReport {
   slug: string;
   alerts: DependabotAlertInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  next_cursor?: string | null;
   /**
    * Severity tiers whose alerts are missing because that tier's request failed
    * or the fetch deadline cut it off. Non-empty means `alerts` is a lower
@@ -208,6 +210,8 @@ export interface CodeScanningReport {
   slug: string;
   alerts: CodeScanningAlertInfo[];
   truncated: boolean;
+  total_count?: number | null;
+  next_cursor?: string | null;
   /** Same contract as {@link DependabotReport.partial_tiers}. */
   partial_tiers?: string[];
   error?: string | null;

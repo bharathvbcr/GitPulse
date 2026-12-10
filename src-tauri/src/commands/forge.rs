@@ -20,19 +20,53 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total: None,
+            prs_cursor: None,
             prs_error: None,
             workflow_runs: Vec::new(),
             runs_error: None,
             runs_truncated: false,
+            runs_total: None,
+            runs_cursor: None,
             error: Some(e),
             issues: Vec::new(),
             issues_error: None,
             issues_truncated: false,
+            issues_total: None,
+            issues_cursor: None,
             releases: Vec::new(),
             releases_error: None,
             releases_truncated: false,
+            releases_total: None,
+            releases_cursor: None,
             warnings: Vec::new(),
         })
+}
+
+/// Fetches the next cursor page for a GitHub section (`pull_requests`, `issues`,
+/// `workflow_runs`, `releases`, `workflows`).
+#[tauri::command(async)]
+pub async fn cmd_github_load_page(
+    repo_path: String,
+    section: String,
+    cursor: String,
+) -> Result<crate::github::GitHubSectionPage, IpcError> {
+    off_thread(move || crate::github::load_github_section_page(&repo_path, &section, &cursor)).await
+}
+
+/// Runs a server-side GitHub GraphQL search for pull requests or issues with
+/// optional pagination cursor.
+#[tauri::command(async)]
+pub async fn cmd_github_search(
+    repo_path: String,
+    section: String,
+    query: String,
+    cursor: Option<String>,
+) -> Result<crate::github::GitHubSectionPage, IpcError> {
+    off_thread(move || {
+        crate::github::search_github_section(&repo_path, &section, &query, cursor.as_deref())
+    })
+    .await
 }
 
 /// The workflow-run listing alone, for the live delivery poll.
@@ -56,6 +90,8 @@ pub async fn cmd_github_runs(repo_path: String) -> crate::github::GitHubRunsRepo
         repo: String::new(),
         runs: Vec::new(),
         truncated: false,
+        total_count: None,
+        next_cursor: None,
         error: Some(e),
         went_red: Vec::new(),
     })
