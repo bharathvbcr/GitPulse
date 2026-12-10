@@ -1,13 +1,36 @@
 import type { CoverageReport, FileCoverageSummary } from "./types";
+import type { GitStatusBadge } from "./gitDiffCoverage";
+export {
+  detectSourceLanguage,
+  extractChangedNewLines,
+  gitStatusBadge,
+  lineSetToBlocks,
+  mergeCoverageWithGitStatus,
+  missedChangedBlocks,
+  normalizeRepoPathKey,
+  summarizeDiffLineCoverage,
+  type CoverageFileRow,
+  type DiffLineCoverageSummary,
+  type GitStatusBadge,
+} from "./gitDiffCoverage";
 
-export type CoverageFilter = "all" | "missed" | "below80";
+export type CoverageFilter = "all" | "missed" | "below80" | "changed";
 export type CoverageSort = "path" | "missed" | "coverage";
 export interface MissedBlock { start: number; end: number }
 
-export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
+export function filterCoverageFiles<T extends FileCoverageSummary & { gitStatus?: GitStatusBadge }>(
+  files: readonly T[],
+  query: string,
+  language: string,
+  filter: CoverageFilter,
+  sort: CoverageSort,
+): T[] {
   const needle = query.trim().toLowerCase();
   return files.filter(file => file.path.toLowerCase().includes(needle) && (!language || file.language === language)
-    && (filter === "all" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
+    && (filter === "all"
+      || (filter === "changed"
+        ? Boolean(file.gitStatus)
+        : (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80)))))
     .sort((a, b) => {
       if (sort !== "path") {
         const unmeasured = Number(a.lines_found <= 0) - Number(b.lines_found <= 0);

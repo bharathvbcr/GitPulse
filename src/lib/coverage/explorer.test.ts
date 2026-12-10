@@ -18,6 +18,20 @@ describe("coverage exploration", () => {
     expect(files[0].path).toBe("src/Good.ts");
     expect(filterCoverageFiles(files, "", "", "below80", "coverage").map(f => f.path)).toEqual(["src/b.ts", "lib/a.rs"]);
   });
+  it("filters to files with Git status when Changed in Git is selected, including unmeasured rows", () => {
+    const withGit = [
+      { ...file("src/Good.ts", 10, 10), gitStatus: "M" as const },
+      { ...file("src/new.ts", 0, 0), gitStatus: "?" as const, unmeasured: true },
+      file("lib/a.rs", 1, 10, "Rust"),
+    ];
+    expect(filterCoverageFiles(withGit, "", "", "changed", "missed").map(f => f.path)).toEqual([
+      "src/Good.ts",
+      "src/new.ts",
+    ]);
+    expect(filterCoverageFiles(withGit, "new", "TypeScript", "changed", "path").map(f => f.path)).toEqual([
+      "src/new.ts",
+    ]);
+  });
   it("sorts missed counts descending, keeps unmeasured last, and has stable path ties", () => {
     expect(filterCoverageFiles(files, "", "", "all", "missed").map(f => f.path)).toEqual(["lib/a.rs", "src/b.ts", "src/Good.ts", "src/empty.ts"]);
     expect(filterCoverageFiles(files, "nomatch", "", "all", "path")).toEqual([]);

@@ -1101,3 +1101,33 @@ it("does not describe an unmeasured target file as measured zero coverage", () =
   expect(prompt).toContain("Coverage unmeasured (no line records)");
   expect(prompt).not.toContain("Measured snapshot: 0.0%");
 });
+
+it("scopes the prompt to changed working-tree files including unmeasured files and uncovered changed blocks", () => {
+  const prompt = formatCoverageAgentPrompt(representativeReport(), "/repo", [], false, undefined, {
+    files: [
+      {
+        path: "src/worst.rs",
+        language: "Rust",
+        gitStatus: "M",
+        lines_found: 80,
+        lines_hit: 10,
+        percentage: 12.5,
+        missedChangedBlocks: [{ start: 12, end: 15 }, { start: 42, end: 42 }],
+      },
+      {
+        path: "src/new_feature.rs",
+        language: "Rust",
+        gitStatus: "?",
+        lines_found: 0,
+        lines_hit: 0,
+        percentage: 0,
+        unmeasured: true,
+      },
+    ],
+  });
+  expect(prompt).toContain("Improve test coverage for the changed working-tree files below");
+  expect(prompt).toContain("CHANGED WORKING-TREE FILES (showing 2 of 2)");
+  expect(prompt).toContain("- [M] src/worst.rs (Rust): 12.5% (10/80 lines); uncovered changed lines: 12–15, 42");
+  expect(prompt).toContain("- [?] src/new_feature.rs (Rust): Unmeasured (no line records)");
+  expect(new TextEncoder().encode(prompt).length).toBeLessThanOrEqual(16000);
+});
