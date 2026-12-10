@@ -413,6 +413,8 @@
           {thread}
           {root}
           sessionId={record.sessionId}
+          threadKey={record.key}
+          isRemote={record.target.kind === "ssh"}
           bind:focus={focusPath}
           bind:turn={focusTurn}
           onHide={hideChanges}

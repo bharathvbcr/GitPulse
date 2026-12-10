@@ -210,6 +210,49 @@ describe("approvals and live changes", () => {
     expect(changes[0]!.edits[0]!.hunks[0]!.newStart).toBe(3);
     expect(allTurnTotals(state, "/repo").get(1)).toEqual({ files: 2, added: 1, removed: 1 });
   });
+
+  it("records turn checkpoint references from mavi_turn_files and mavi_turn_checkpoint", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({
+      type: "mavi_turn_files",
+      turn: 1,
+      available: true,
+      moved: [{ path: "src/a.ts", code: " M" }],
+      checkpoint: {
+        ref_name: "refs/gitpulse/turns/k1/0001",
+        id: "0001",
+        commit: "abc123",
+        outcome: "captured",
+        reason: null,
+      },
+    }));
+    expect(state.turnCheckpoints[1]).toEqual({
+      refName: "refs/gitpulse/turns/k1/0001",
+      id: "0001",
+      commit: "abc123",
+      outcome: "captured",
+      reason: null,
+    });
+
+    applyLine(state, JSON.stringify({
+      type: "mavi_turn_checkpoint",
+      turn: 2,
+      checkpoint: {
+        ref_name: "refs/gitpulse/turns/k1/0002",
+        id: "0002",
+        commit: "def456",
+        outcome: "unchanged",
+        reason: "the newest checkpoint already holds this tree",
+      },
+    }));
+    expect(state.turnCheckpoints[2]).toEqual({
+      refName: "refs/gitpulse/turns/k1/0002",
+      id: "0002",
+      commit: "def456",
+      outcome: "unchanged",
+      reason: "the newest checkpoint already holds this tree",
+    });
+  });
 });
 
 describe("rows", () => {

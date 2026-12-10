@@ -26,6 +26,7 @@ import type {
   ThreadState,
   TimelineItem,
   ToolItem,
+  TurnCheckpointRef,
   TurnEndItem,
   TurnSummary,
 } from "./types";
@@ -48,6 +49,7 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnCheckpoints: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -526,6 +528,20 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
   return out;
 }
 
+function parseTurnCheckpoint(raw: unknown): TurnCheckpointRef | null {
+  const cp = obj(raw);
+  if (!cp) return null;
+  const outcome = str(cp.outcome);
+  if (!outcome) return null;
+  return {
+    refName: str(cp.ref_name),
+    id: str(cp.id),
+    commit: str(cp.commit),
+    outcome,
+    reason: str(cp.reason),
+  };
+}
+
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
@@ -580,8 +596,9 @@ function onMavi(state: ThreadState, line: Json): void {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
       }
       break;
-    case "mavi_turn_files":
-      state.turnFiles[num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase] = {
+    case "mavi_turn_files": {
+      const turn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      state.turnFiles[turn] = {
         available: line.available === true,
         partial: line.partial === true,
         moved: arr(line.moved)
@@ -590,7 +607,16 @@ function onMavi(state: ThreadState, line: Json): void {
           .map((m) => ({ path: m.path as string, code: str(m.code) ?? "" })),
         reason: str(line.reason),
       };
+      const cp = parseTurnCheckpoint(line.checkpoint);
+      if (cp) state.turnCheckpoints[turn] = cp;
       break;
+    }
+    case "mavi_turn_checkpoint": {
+      const turn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      const cp = parseTurnCheckpoint(line.checkpoint);
+      if (cp) state.turnCheckpoints[turn] = cp;
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {
