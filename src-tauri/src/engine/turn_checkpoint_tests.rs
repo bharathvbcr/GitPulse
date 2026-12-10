@@ -893,6 +893,45 @@ fn diff_output_is_bounded_and_redacted() {
     assert!(!diff.patch.contains(&secret()));
 }
 
+#[test]
+fn diff_output_scrubs_multiline_pem_private_key_blocks() {
+    let dir = init();
+    let rig = rig(40_000_000);
+    let pem_head = concat!("-----BEGIN EC PRIVATE", " KEY-----");
+    let pem_end = concat!("-----END EC PRIVATE", " KEY-----");
+    let body1 = "MHcCAQEEIExampleEcPrivateKeyBodyLineOne1234567890";
+    let body2 = "oAoGCCqGSM49AwEHoUQDQgAEExampleEcKeyBodyLineTwo==";
+    std::fs::write(
+        dir.path().join("tracked.txt"),
+        format!("{pem_head}\n{body1}\n{body2}\n{pem_end}\nafter-key-marker\n"),
+    )
+    .unwrap();
+    let taken = take(&dir, &rig.cfg);
+    let diff = diff_turn_checkpoint(&path_of(&dir), &taken.id.unwrap(), None).unwrap();
+    assert!(diff.redacted);
+    assert!(
+        !diff.patch.contains(body1),
+        "PEM body1 leaked: {}",
+        diff.patch
+    );
+    assert!(
+        !diff.patch.contains(body2),
+        "PEM body2 leaked: {}",
+        diff.patch
+    );
+    assert!(
+        !diff.patch.contains(pem_end),
+        "PEM footer leaked: {}",
+        diff.patch
+    );
+    assert!(
+        diff.patch.contains("+after-key-marker"),
+        "line after PEM block should survive: {}",
+        diff.patch
+    );
+    assert!(!dc_redact::contains_secret(&diff.patch));
+}
+
 // ── adversarial worktrees ────────────────────────────────────────────────────
 
 #[cfg(unix)]

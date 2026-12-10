@@ -80,10 +80,10 @@ pub fn fts_db_path(repo_path: &str) -> PathBuf {
     canonical.join(".devcouncil").join("transcript_fts.sqlite")
 }
 
-/// Scrubs text through `dc_redact` + `ledger::redact` before disk persistence.
+/// Scrubs text through `ledger::redact` (which delegates vendor tokens to
+/// `dc_redact`) before disk persistence.
 fn scrub_for_index(raw: &str) -> String {
-    let stage1 = dc_redact::redact_secrets(raw);
-    crate::ledger::redact::text(&stage1)
+    crate::ledger::redact::text(raw)
 }
 
 /// Handle wrapping a WAL-mode SQLite FTS5 provenance store.
@@ -546,6 +546,49 @@ mod tests {
         assert_eq!(busy, 0);
         assert_eq!(log_frames, 0);
         assert_eq!(checkpointed, 0);
+    }
+
+    #[test]
+    fn fts5_scrubs_multiline_pem_private_key_blocks() {
+        let mut store = TranscriptFtsStore::open_in_memory().expect("in-memory FTS5");
+        let pem_head = concat!("-----BEGIN RSA PRIVATE", " KEY-----");
+        let pem_end = concat!("-----END RSA PRIVATE", " KEY-----");
+        let body_line_1 = "MIIEowIBAAKCAQEAuniquePemBodyLineOne1234567890";
+        let body_line_2 = "SecondBase64KeyBodyLineABCDEF9876543210==";
+        let body = format!(
+            "Investigated tls_cert_rotation.rs with pasted key:\n{pem_head}\n{body_line_1}\n{body_line_2}\n{pem_end}\npost-key note"
+        );
+        store
+            .index_docs(&[ProvenanceDoc {
+                doc_id: "tx-pem".into(),
+                source_kind: "transcript".into(),
+                session_id: "sess-pem".into(),
+                file_path: Some("src/tls_cert_rotation.rs".into()),
+                timestamp: "2026-11-28T00:16:00.000Z".into(),
+                body,
+            }])
+            .unwrap();
+
+        let hits = store.search("tls_cert_rotation.rs", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(
+            !hits[0].snippet.contains(body_line_1),
+            "PEM body line 1 leaked into FTS5 snippet: {}",
+            hits[0].snippet
+        );
+        assert!(
+            !hits[0].snippet.contains(body_line_2),
+            "PEM body line 2 leaked into FTS5 snippet: {}",
+            hits[0].snippet
+        );
+        assert!(
+            store.search(body_line_1, 5).unwrap().is_empty(),
+            "PEM body line 1 must not be searchable in FTS5"
+        );
+        assert!(
+            store.search(body_line_2, 5).unwrap().is_empty(),
+            "PEM body line 2 must not be searchable in FTS5"
+        );
     }
 
     #[test]

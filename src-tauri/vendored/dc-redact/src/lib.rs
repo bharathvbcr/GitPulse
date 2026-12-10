@@ -191,6 +191,81 @@ fn pem_private_header_end(content: &str, label_at: usize) -> Option<usize> {
         .then_some(end + 5)
 }
 
+/// The end of a private-key PEM footer whose `-----END` ends at `label_at`,
+/// mirroring [`pem_private_header_end`] in RFC 7468's shape.
+fn pem_private_footer_end(content: &str, label_at: usize) -> Option<usize> {
+    let label_start = label_at + content[label_at..].strip_prefix(' ').map(|_| 1)?;
+    let label_len = content[label_start..]
+        .find(|c: char| c == '-' || !(c == ' ' || c.is_ascii_graphic()))
+        .unwrap_or(content.len() - label_start);
+    let label = &content[label_start..label_start + label_len];
+    let end = label_start + label_len;
+    (content[end..].starts_with("-----") && label.to_ascii_lowercase().contains("private key"))
+        .then_some(end + 5)
+}
+
+/// The end offset of the last private-key PEM header on `line`, if any.
+fn last_pem_private_header_end(line: &str) -> Option<usize> {
+    let prefix = "-----BEGIN";
+    let mut consumed = 0;
+    let mut last = None;
+    for (start, _) in line.match_indices(prefix) {
+        if start < consumed {
+            continue;
+        }
+        if let Some(end) = pem_private_header_end(line, start + prefix.len()) {
+            consumed = end;
+            last = Some(end);
+        }
+    }
+    last
+}
+
+/// The end offset of the first private-key PEM footer on `line` at or after `from`.
+fn first_pem_private_footer_end(line: &str, from: usize) -> Option<usize> {
+    let prefix = "-----END";
+    for (rel, _) in line[from..].match_indices(prefix) {
+        let start = from + rel;
+        if let Some(end) = pem_private_footer_end(line, start + prefix.len()) {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Whether `line` opens a private-key PEM block that is not closed on the same line.
+fn opens_unclosed_pem_block(line: &str) -> bool {
+    match last_pem_private_header_end(line) {
+        Some(header_end) => first_pem_private_footer_end(line, header_end).is_none(),
+        None => false,
+    }
+}
+
+/// Whether `line` starts with a unified diff marker (`+`, `-`, or space) before a PEM header.
+fn is_diff_prefixed_pem_header(line: &str) -> bool {
+    matches!(line.as_bytes().first(), Some(b'+' | b'-' | b' '))
+        && line[1..].trim_start().starts_with("-----BEGIN")
+}
+
+/// Redacts a body or footer slice inside a multiline PEM private key block.
+///
+/// Preserves a leading single-byte unified diff marker (`+`, `-`, or space) only
+/// when the opening PEM header itself carried one, so non-diff base64 lines
+/// starting with `+` never leak their first character.
+fn redact_pem_segment(segment: &str, diff_mode: bool) -> String {
+    if segment.is_empty() {
+        return String::new();
+    }
+    if diff_mode && matches!(segment.as_bytes().first(), Some(b'+' | b'-' | b' ')) {
+        let body = &segment[1..];
+        if body.is_empty() {
+            return segment.to_string();
+        }
+        return format!("{}{}", &segment[..1], redact(body, 0));
+    }
+    redact(segment, 0)
+}
+
 /// Vendor-prefixed key shapes.
 ///
 /// Matching on a documented prefix plus a length floor, rather than on entropy,
@@ -2553,15 +2628,35 @@ struct Tally {
 }
 
 fn redact_text(text: &str, mut tally: Option<&mut Tally>) -> String {
-    // One line at a time, exactly as `contains_secret` reads. Every detector
-    // is a one-line rule; run over a whole text, one line's `${` made the next
-    // line's password look like template syntax, so the password was found by
-    // `contains_secret` and left in place here.
+    // One line at a time, as `contains_secret` reads, plus cross-line state for
+    // PEM private-key blocks so base64 body lines between a private-key header
+    // and its matching footer (or EOF, failing closed) are redacted without
+    // altering line endings or breaking single-line template detection.
     let mut out = String::with_capacity(text.len());
+    let mut in_pem_block = false;
+    let mut pem_diff_mode = false;
     for segment in text.split_inclusive('\n') {
         let line = segment.trim_suffix('\n');
         let line = line.trim_suffix('\r');
-        out.push_str(&redact_line(line, tally.as_deref_mut()));
+        if in_pem_block {
+            if let Some(footer_end) = first_pem_private_footer_end(line, 0) {
+                out.push_str(&redact_pem_segment(&line[..footer_end], pem_diff_mode));
+                let tail = &line[footer_end..];
+                if !tail.is_empty() {
+                    out.push_str(&redact_line(tail, tally.as_deref_mut()));
+                }
+                in_pem_block = opens_unclosed_pem_block(tail);
+                pem_diff_mode = in_pem_block && is_diff_prefixed_pem_header(tail);
+            } else {
+                out.push_str(&redact_pem_segment(line, pem_diff_mode));
+            }
+        } else {
+            out.push_str(&redact_line(line, tally.as_deref_mut()));
+            if opens_unclosed_pem_block(line) {
+                in_pem_block = true;
+                pem_diff_mode = is_diff_prefixed_pem_header(line);
+            }
+        }
         out.push_str(&segment[line.len()..]);
     }
     out
@@ -3321,6 +3416,168 @@ mod redaction_tests {
         ] {
             assert!(!contains_secret(line), "flagged: {line}");
         }
+    }
+
+    #[test]
+    fn multiline_pem_private_key_blocks_redact_body_and_footer() {
+        let cases = [
+            (
+                "rsa",
+                concat!("-----BEGIN RSA PRIVATE", " KEY-----"),
+                concat!("-----END RSA PRIVATE", " KEY-----"),
+            ),
+            (
+                "ec",
+                concat!("-----BEGIN EC PRIVATE", " KEY-----"),
+                concat!("-----END EC PRIVATE", " KEY-----"),
+            ),
+            (
+                "openssh",
+                concat!("-----BEGIN OPENSSH PRIVATE", " KEY-----"),
+                concat!("-----END OPENSSH PRIVATE", " KEY-----"),
+            ),
+            (
+                "pkcs8",
+                concat!("-----BEGIN PRIVATE", " KEY-----"),
+                concat!("-----END PRIVATE", " KEY-----"),
+            ),
+            (
+                "pgp",
+                concat!("-----BEGIN PGP PRIVATE", " KEY BLOCK-----"),
+                concat!("-----END PGP PRIVATE", " KEY BLOCK-----"),
+            ),
+        ];
+
+        for (label, header, footer) in cases {
+            let body1 = "MIIEowIBAAKCAQEA0Z3VS5JJcds3xfn/ygWyF8PbnGy0AHB7Mhg";
+            let body2 = "+abc1234567890SECRETKEYMATERIALxyz987654321==";
+            let input = format!("before\n{header}\n{body1}\n{body2}\n{footer}\nafter\n");
+
+            assert!(contains_secret(&input), "{label}: contains_secret missed");
+            assert_eq!(
+                find_secret(header).map(|m| m.name),
+                Some("private key block"),
+                "{label}: find_secret missed header"
+            );
+
+            let report = redact_secrets_report(&input);
+            assert_eq!(report.text, redact_secrets(&input), "{label}");
+            assert_eq!(report.spans, 1, "{label}: {}", report.text);
+            assert_eq!(report.kinds, vec!["private key block"], "{label}");
+            assert!(
+                !report.text.contains(body1),
+                "{label}: leaked body1: {}",
+                report.text
+            );
+            assert!(
+                !report.text.contains(body2),
+                "{label}: leaked body2: {}",
+                report.text
+            );
+            assert!(
+                !report.text.contains(footer),
+                "{label}: leaked footer: {}",
+                report.text
+            );
+            assert!(
+                report.text.starts_with("before\n"),
+                "{label}: {}",
+                report.text
+            );
+            assert!(
+                report.text.ends_with("\nafter\n"),
+                "{label}: {}",
+                report.text
+            );
+            assert!(!contains_secret(&report.text), "{label}: still flagged");
+            assert_eq!(
+                redact_secrets(&report.text),
+                report.text,
+                "{label}: not idempotent"
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_pem_preserves_crlf_and_handles_diff_prefixes_and_unclosed_blocks() {
+        let rsa_head = concat!("-----BEGIN RSA PRIVATE", " KEY-----");
+        let rsa_end = concat!("-----END RSA PRIVATE", " KEY-----");
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC";
+
+        // CRLF line endings survive redaction.
+        let crlf = format!("{rsa_head}\r\n{body}\r\n{rsa_end}\r\nafter\r\n");
+        let crlf_out = redact_secrets(&crlf);
+        assert!(!crlf_out.contains(body), "{crlf_out:?}");
+        assert!(crlf_out.ends_with("\r\nafter\r\n"), "{crlf_out:?}");
+        assert_eq!(crlf_out.matches("\r\n").count(), 4, "{crlf_out:?}");
+        assert_eq!(redact_secrets(&crlf_out), crlf_out);
+
+        // Unified diff prefixed (+, -, space) PEM blocks.
+        for prefix in ["+", "-", " "] {
+            let diff = format!(
+                "@@ -1,3 +1,3 @@\n{prefix}{rsa_head}\n{prefix}{body}\n{prefix}{rsa_end}\n normal context\n"
+            );
+            let report = redact_secrets_report(&diff);
+            assert_eq!(report.spans, 1, "prefix={prefix:?}: {}", report.text);
+            assert_eq!(report.kinds, vec!["private key block"]);
+            assert!(
+                !report.text.contains(body),
+                "prefix={prefix:?}: {}",
+                report.text
+            );
+            assert!(
+                !report.text.contains(rsa_end),
+                "prefix={prefix:?}: {}",
+                report.text
+            );
+            assert!(
+                report.text.contains("\n normal context\n"),
+                "prefix={prefix:?}: context line damaged: {}",
+                report.text
+            );
+            assert!(
+                report.text.lines().nth(2).unwrap().starts_with(prefix),
+                "prefix={prefix:?}: diff marker lost: {}",
+                report.text
+            );
+            assert!(!contains_secret(&report.text));
+            assert_eq!(redact_secrets(&report.text), report.text);
+        }
+
+        // Unclosed PEM block (e.g. truncated diff) fails closed through EOF.
+        let unclosed = format!("+{rsa_head}\n+{body}\n+more_base64_key_material_here");
+        let unclosed_report = redact_secrets_report(&unclosed);
+        assert_eq!(unclosed_report.spans, 1);
+        assert_eq!(unclosed_report.kinds, vec!["private key block"]);
+        assert!(!unclosed_report.text.contains(body));
+        assert!(
+            !unclosed_report
+                .text
+                .contains("more_base64_key_material_here")
+        );
+        assert!(!contains_secret(&unclosed_report.text));
+        assert_eq!(redact_secrets(&unclosed_report.text), unclosed_report.text);
+
+        // Non-private PEM blocks (certificates, public keys) remain untouched.
+        let cert = concat!(
+            "-----BEGIN ",
+            "CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END ",
+            "CERTIFICATE-----\n"
+        );
+        assert!(!contains_secret(cert));
+        assert_eq!(redact_secrets(cert), cert);
+
+        // Trailing secret on the footer line is also redacted.
+        let trailing = format!("{rsa_head}\n{body}\n{rsa_end} val={GITHUB_TOKEN}\nclean\n");
+        let trailing_report = redact_secrets_report(&trailing);
+        assert!(!trailing_report.text.contains(body));
+        assert!(!trailing_report.text.contains(GITHUB_TOKEN));
+        assert!(trailing_report.text.ends_with("\nclean\n"));
+        assert_eq!(trailing_report.spans, 2);
+        assert_eq!(
+            trailing_report.kinds,
+            vec!["github personal access token", "private key block"]
+        );
     }
 
     /// Every detector's worst line, at 400 KB, in linear time. The JWT
