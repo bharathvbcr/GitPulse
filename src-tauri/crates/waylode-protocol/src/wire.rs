@@ -260,6 +260,7 @@ pub struct ApprovalTicket {
 /// STRICTLY `allow_once | deny | deny_and_interrupt` — NEVER `updatedInput` or
 /// `updatedPermissions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi-bridge", derive(uniffi::Enum))]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionKind {
     /// Allow this exact canonical tool invocation once.

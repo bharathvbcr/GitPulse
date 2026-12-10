@@ -11,12 +11,24 @@ name = "waylode_protocol"
 path = "src/lib.rs"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["uniffi-cli"]
+
+[features]
+default = []
+uniffi-bridge = ["dep:uniffi"]
+uniffi-cli = ["uniffi-bridge", "uniffi/cli"]
+jni-bridge = ["dep:jni"]
+
 [dependencies]
 base64 = "0.23"
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 getrandom = "0.4"
 hkdf = "0.13"
+jni = { version = "0.21", optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: the default parser can round a literal one ulp off, so a float the
@@ -25,5 +37,6 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 snow = { version = "0.10", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-curve25519", "use-sha2", "use-getrandom", "std"] }
 thiserror = "2"
+uniffi = { version = "0.29", optional = true }
 x25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }

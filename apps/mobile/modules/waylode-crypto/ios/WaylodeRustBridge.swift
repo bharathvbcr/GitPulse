@@ -12,6 +12,7 @@ final class WaylodeRustBridge {
     enum BridgeError: Error, LocalizedError {
         case frameworkUnavailable(String)
         case tunnelSessionNotFound(String)
+        case invalidDecision(String)
 
         var errorDescription: String? {
             switch self {
@@ -19,13 +20,44 @@ final class WaylodeRustBridge {
                 return "WaylodeProtocol XCFramework not linked for \(fn)"
             case .tunnelSessionNotFound(let id):
                 return "Noise IK tunnel session not found: \(id)"
+            case .invalidDecision(let decision):
+                return "Invalid approval decision '\(decision)' (expected allow_once, deny, or deny_and_interrupt)"
             }
         }
     }
 
     private let lock = NSLock()
+    #if canImport(WaylodeProtocol)
+    private var pendingHandshakes: [String: NoiseHandshake] = [:]
+    private var tunnelHandles: [String: TunnelSession] = [:]
+
+    private static func parseApprovalDecision(_ raw: String) throws -> ApprovalDecisionKind {
+        switch raw {
+        case "allow_once":
+            return .allowOnce
+        case "deny":
+            return .deny
+        case "deny_and_interrupt":
+            return .denyAndInterrupt
+        default:
+            throw BridgeError.invalidDecision(raw)
+        }
+    }
+
+    private static func formatApprovalDecision(_ kind: ApprovalDecisionKind) -> String {
+        switch kind {
+        case .allowOnce:
+            return "allow_once"
+        case .deny:
+            return "deny"
+        case .denyAndInterrupt:
+            return "deny_and_interrupt"
+        }
+    }
+    #else
     private var pendingHandshakes: [String: AnyObject] = [:]
     private var tunnelHandles: [String: AnyObject] = [:]
+    #endif
 
     func hashCanonical(toolName: String, toolInputJson: String, cwd: String) throws -> String {
         #if canImport(WaylodeProtocol)
@@ -61,11 +93,12 @@ final class WaylodeRustBridge {
         expiresAt: Int64
     ) throws -> Data {
         #if canImport(WaylodeProtocol)
+        let decisionKind = try Self.parseApprovalDecision(decision)
         return try WaylodeProtocol.buildApprovalSigningBytes(
             hostId: hostId,
             ticketId: ticketId,
             inputSha256: inputSha256,
-            decision: decision,
+            decision: decisionKind,
             nonce: nonce,
             issuedAt: issuedAt,
             expiresAt: expiresAt
@@ -132,7 +165,7 @@ final class WaylodeRustBridge {
             minRevocationVersion: minRevocationVersion,
             nowSec: nowSec
         )
-        return kind.rawValue
+        return Self.formatApprovalDecision(kind)
         #else
         throw BridgeError.frameworkUnavailable("verify_approval_decision")
         #endif
@@ -174,9 +207,9 @@ final class WaylodeRustBridge {
             body: body
         )
         return [
-            "X-GitPulse-Device": headers.device,
-            "X-GitPulse-Timestamp": headers.timestamp,
-            "X-GitPulse-Signature": headers.signature,
+            "X-GitPulse-Device": headers.deviceId,
+            "X-GitPulse-Timestamp": String(headers.timestampMs),
+            "X-GitPulse-Signature": headers.signatureB64,
         ]
         #else
         throw BridgeError.frameworkUnavailable("sign_relay_request")
@@ -198,7 +231,7 @@ final class WaylodeRustBridge {
             localX25519Secret: localX25519Secret,
             remoteCertJson: remoteCertJson,
             identityPubEd25519: identityPubEd25519,
-            revocationsJson: revocationsJson,
+            revocationsJson: revocationsJson.isEmpty ? nil : revocationsJson,
             minRevocationVersion: minRevocationVersion,
             nowSec: nowSec,
             streamId: streamId,
@@ -207,7 +240,7 @@ final class WaylodeRustBridge {
         let msg1 = try handshake.writeMessage(payload: Data())
         let sessionId = UUID().uuidString.lowercased()
         lock.lock()
-        pendingHandshakes[sessionId] = handshake as AnyObject
+        pendingHandshakes[sessionId] = handshake
         lock.unlock()
         return (sessionId, msg1.base64EncodedString())
         #else
@@ -218,16 +251,16 @@ final class WaylodeRustBridge {
     func tunnelHandshakeComplete(sessionId: String, msg2: Data) throws -> String {
         #if canImport(WaylodeProtocol)
         lock.lock()
-        let rawHandle = pendingHandshakes.removeValue(forKey: sessionId)
+        let handshake = pendingHandshakes.removeValue(forKey: sessionId)
         lock.unlock()
-        guard let handshake = rawHandle as? NoiseHandshake else {
+        guard let handshake = handshake else {
             throw BridgeError.tunnelSessionNotFound(sessionId)
         }
         _ = try handshake.readMessage(message: msg2)
         let session = try handshake.intoTransport()
         let hashB64 = session.handshakeHash().base64EncodedString()
         lock.lock()
-        tunnelHandles[sessionId] = session as AnyObject
+        tunnelHandles[sessionId] = session
         lock.unlock()
         return hashB64
         #else
@@ -238,9 +271,9 @@ final class WaylodeRustBridge {
     func tunnelEncrypt(sessionId: String, plaintext: Data) throws -> Data {
         #if canImport(WaylodeProtocol)
         lock.lock()
-        let handle = tunnelHandles[sessionId]
+        let session = tunnelHandles[sessionId]
         lock.unlock()
-        guard let session = handle as? TunnelSession else {
+        guard let session = session else {
             throw BridgeError.tunnelSessionNotFound(sessionId)
         }
         return try WaylodeProtocol.tunnelEncrypt(session: session, plaintext: plaintext)
@@ -252,9 +285,9 @@ final class WaylodeRustBridge {
     func tunnelDecrypt(sessionId: String, ciphertext: Data) throws -> Data {
         #if canImport(WaylodeProtocol)
         lock.lock()
-        let handle = tunnelHandles[sessionId]
+        let session = tunnelHandles[sessionId]
         lock.unlock()
-        guard let session = handle as? TunnelSession else {
+        guard let session = session else {
             throw BridgeError.tunnelSessionNotFound(sessionId)
         }
         return try WaylodeProtocol.tunnelDecrypt(session: session, ciphertext: ciphertext)

@@ -35,8 +35,10 @@ object WaylodeRustBridge {
     init {
         try {
             System.loadLibrary("waylode_protocol")
-        } catch (_: UnsatisfiedLinkError) {
-            // Native .so is built via `cargo ndk` during Android prebuild/CI.
+        } catch (err: UnsatisfiedLinkError) {
+            throw UnsatisfiedLinkError(
+                "Failed to load native library 'waylode_protocol' (build with apps/mobile/scripts/build-rust-ffi.sh --platform android): ${err.message}",
+            ).apply { initCause(err) }
         }
     }
 
@@ -186,12 +188,16 @@ object WaylodeRustBridge {
     fun tunnelHandshakeComplete(sessionId: String, msg2: ByteArray): String {
         val handshakeHandle = pendingHandshakes.remove(sessionId)
             ?: throw IllegalStateException("Noise IK pending handshake not found: $sessionId")
+        var consumed = false
         return try {
             val (sessionHandle, handshakeHash) = nativeTunnelHandshakeComplete(handshakeHandle, msg2)
+            consumed = true
             tunnelHandles[sessionId] = sessionHandle
             Base64.encodeToString(handshakeHash, Base64.NO_WRAP)
         } finally {
-            nativeTunnelHandshakeFree(handshakeHandle)
+            if (!consumed) {
+                runCatching { nativeTunnelHandshakeFree(handshakeHandle) }
+            }
         }
     }
 

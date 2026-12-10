@@ -331,3 +331,368 @@ fn slice_to_array32(slice: &[u8], field: &str) -> Result<[u8; 32]> {
         .try_into()
         .map_err(|_| ProtocolError::InvalidInput(format!("{field} must be exactly 32 bytes")))
 }
+
+/// UniFFI-exported iOS/Swift FFI bindings for `waylode-protocol`.
+///
+/// Wraps the plain Rust functions in [`crate::uniffi_api`] with UniFFI-compatible
+/// owned types, thread-safe `Arc`-managed [`NoiseHandshake`] and [`TunnelSession`]
+/// objects, and `Zeroizing` secret buffers so raw key material is scrubbed on drop.
+#[cfg(feature = "uniffi-bridge")]
+pub mod uniffi_exports {
+    use std::sync::{Arc, Mutex};
+
+    use zeroize::Zeroizing;
+
+    use crate::crypto::{self, RelayAuthHeaders};
+    use crate::error::{ProtocolError, Result};
+    use crate::uniffi_api;
+    use crate::wire::ApprovalDecisionKind;
+
+    /// Thread-safe UniFFI handle wrapping a Noise `IK` handshake state.
+    #[derive(uniffi::Object)]
+    pub struct NoiseHandshake {
+        inner: Mutex<Option<crypto::NoiseHandshake>>,
+    }
+
+    #[uniffi::export]
+    impl NoiseHandshake {
+        /// Writes the next Noise `IK` handshake message (payload must be empty).
+        pub fn write_message(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| ProtocolError::Noise("handshake lock poisoned".to_string()))?;
+            let hs = guard.as_mut().ok_or_else(|| {
+                ProtocolError::Noise("Noise handshake already transitioned or consumed".to_string())
+            })?;
+            hs.write_message(&payload)
+        }
+
+        /// Reads an incoming Noise `IK` handshake message and verifies the pinned static key.
+        pub fn read_message(&self, message: Vec<u8>) -> Result<Vec<u8>> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| ProtocolError::Noise("handshake lock poisoned".to_string()))?;
+            let hs = guard.as_mut().ok_or_else(|| {
+                ProtocolError::Noise("Noise handshake already transitioned or consumed".to_string())
+            })?;
+            hs.read_message(&message)
+        }
+
+        /// Returns `true` once both Noise `IK` handshake messages have been exchanged.
+        pub fn is_handshake_finished(&self) -> bool {
+            self.inner
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref()
+                        .map(crypto::NoiseHandshake::is_handshake_finished)
+                })
+                .unwrap_or(false)
+        }
+
+        /// Consumes the completed handshake and returns an authenticated [`TunnelSession`].
+        pub fn into_transport(&self) -> Result<Arc<TunnelSession>> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| ProtocolError::Noise("handshake lock poisoned".to_string()))?;
+            let hs = guard.take().ok_or_else(|| {
+                ProtocolError::Noise("Noise handshake already transitioned or consumed".to_string())
+            })?;
+            let session = hs.into_transport()?;
+            Ok(Arc::new(TunnelSession {
+                inner: Mutex::new(session),
+            }))
+        }
+    }
+
+    /// Thread-safe UniFFI handle wrapping an established Noise `IK` transport session.
+    #[derive(uniffi::Object)]
+    pub struct TunnelSession {
+        inner: Mutex<crypto::TunnelSession>,
+    }
+
+    #[uniffi::export]
+    impl TunnelSession {
+        /// Returns the 32-byte Noise handshake hash `h` for channel binding.
+        pub fn handshake_hash(&self) -> Vec<u8> {
+            self.inner
+                .lock()
+                .map(|s| s.handshake_hash().to_vec())
+                .unwrap_or_default()
+        }
+
+        /// Encrypts `plaintext` with the next monotonic sequence number.
+        pub fn encrypt(&self, plaintext: Vec<u8>) -> Result<Vec<u8>> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| ProtocolError::Noise("tunnel session lock poisoned".to_string()))?;
+            guard.encrypt(&plaintext)
+        }
+
+        /// Decrypts a framed ciphertext enforcing the 1024-bit sliding replay window.
+        pub fn decrypt(&self, ciphertext: Vec<u8>) -> Result<Vec<u8>> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| ProtocolError::Noise("tunnel session lock poisoned".to_string()))?;
+            let plain = guard.decrypt(&ciphertext)?;
+            Ok(plain.to_vec())
+        }
+    }
+
+    /// Computes lowercase hex `input_sha256` from `tool_name`, `tool_input_json`, and `cwd`.
+    #[uniffi::export]
+    pub fn hash_canonical(
+        tool_name: String,
+        tool_input_json: String,
+        cwd: String,
+    ) -> Result<String> {
+        uniffi_api::hash_canonical(&tool_name, &tool_input_json, &cwd)
+    }
+
+    /// Returns the exact canonical UTF-8 JSON rendered by the native approval sheet.
+    #[uniffi::export]
+    pub fn render_canonical_tool_input(
+        tool_name: String,
+        tool_input_json: String,
+        cwd: String,
+    ) -> Result<String> {
+        uniffi_api::render_canonical_tool_input(&tool_name, &tool_input_json, &cwd)
+    }
+
+    /// Builds domain-separated bytes signed by the mobile hardware P-256 approval key.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export]
+    pub fn build_approval_signing_bytes(
+        host_id: String,
+        ticket_id: String,
+        input_sha256: String,
+        decision: ApprovalDecisionKind,
+        nonce: String,
+        issued_at: i64,
+        expires_at: i64,
+    ) -> Result<Vec<u8>> {
+        uniffi_api::build_approval_signing_bytes(
+            &host_id,
+            &ticket_id,
+            &input_sha256,
+            decision,
+            &nonce,
+            issued_at,
+            expires_at,
+        )
+    }
+
+    /// Verifies a JSON-encoded `SignedApprovalDecision` with mandatory revocation checking.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export]
+    pub fn verify_approval_decision(
+        decision_json: String,
+        cert_json: String,
+        identity_pub_ed25519: Vec<u8>,
+        expected_host_id: String,
+        expected_ticket_id: String,
+        expected_input_sha256: String,
+        revocations_json: String,
+        min_revocation_version: u64,
+        now_sec: i64,
+    ) -> Result<ApprovalDecisionKind> {
+        uniffi_api::verify_approval_decision(
+            &decision_json,
+            &cert_json,
+            &identity_pub_ed25519,
+            &expected_host_id,
+            &expected_ticket_id,
+            &expected_input_sha256,
+            &revocations_json,
+            min_revocation_version,
+            now_sec,
+        )
+    }
+
+    /// Computes lowercase hex `SHA-256(utf8(text))` for steering confirmation binding.
+    #[uniffi::export]
+    pub fn hash_steering_text(text: String) -> String {
+        uniffi_api::hash_steering_text(&text)
+    }
+
+    /// Builds domain-separated bytes signed by the mobile hardware P-256 key for steering.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export]
+    pub fn build_steering_signing_bytes(
+        host_id: String,
+        session_key: String,
+        request_id: String,
+        expect_route: String,
+        text_sha256: String,
+        nonce: String,
+        issued_at: i64,
+        expires_at: i64,
+    ) -> Result<Vec<u8>> {
+        uniffi_api::build_steering_signing_bytes(
+            &host_id,
+            &session_key,
+            &request_id,
+            &expect_route,
+            &text_sha256,
+            &nonce,
+            issued_at,
+            expires_at,
+        )
+    }
+
+    /// Verifies a JSON-encoded `SignedSteeringConfirm` with mandatory revocation checking.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export]
+    pub fn verify_steering_confirm(
+        signed_json: String,
+        text: String,
+        cert_json: String,
+        identity_pub_ed25519: Vec<u8>,
+        expected_host_id: String,
+        expected_session_key: String,
+        expected_request_id: String,
+        expected_route: String,
+        revocations_json: String,
+        min_revocation_version: u64,
+        now_sec: i64,
+    ) -> Result<()> {
+        uniffi_api::verify_steering_confirm(
+            &signed_json,
+            &text,
+            &cert_json,
+            &identity_pub_ed25519,
+            &expected_host_id,
+            &expected_session_key,
+            &expected_request_id,
+            &expected_route,
+            &revocations_json,
+            min_revocation_version,
+            now_sec,
+        )
+    }
+
+    /// Seals a `<= 2 KiB` wake push `preview_ct` blob.
+    #[uniffi::export]
+    pub fn seal_preview(
+        sender_device_id: String,
+        sender_ed25519_seed: Vec<u8>,
+        recipient_x25519_pub: Vec<u8>,
+        plaintext: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let seed = Zeroizing::new(sender_ed25519_seed);
+        uniffi_api::seal_preview(&sender_device_id, &seed, &recipient_x25519_pub, &plaintext)
+    }
+
+    /// Opens and authenticates a `<= 2 KiB` wake push `preview_ct` blob.
+    #[uniffi::export]
+    pub fn open_preview(
+        sealed_bytes: Vec<u8>,
+        recipient_x25519_secret: Vec<u8>,
+        sender_ed25519_pub: Vec<u8>,
+        expected_sender_device_id: String,
+    ) -> Result<Vec<u8>> {
+        let secret = Zeroizing::new(recipient_x25519_secret);
+        uniffi_api::open_preview(
+            &sealed_bytes,
+            &secret,
+            &sender_ed25519_pub,
+            &expected_sender_device_id,
+        )
+    }
+
+    /// Signs an HTTP or WebSocket upgrade request for `gitpulse-relay`.
+    #[uniffi::export]
+    pub fn sign_relay_request(
+        device_id: String,
+        ed25519_seed: Vec<u8>,
+        method: String,
+        request_uri: String,
+        timestamp_ms: i64,
+        body: Vec<u8>,
+    ) -> Result<RelayAuthHeaders> {
+        let seed = Zeroizing::new(ed25519_seed);
+        uniffi_api::sign_relay_request(
+            &device_id,
+            &seed,
+            &method,
+            &request_uri,
+            timestamp_ms,
+            &body,
+        )
+    }
+
+    /// Starts a Noise `IK` initiator handshake pinned to the verified responder certificate.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export]
+    pub fn tunnel_initiator_new(
+        local_x25519_secret: Vec<u8>,
+        remote_cert_json: String,
+        identity_pub_ed25519: Vec<u8>,
+        revocations_json: Option<String>,
+        min_revocation_version: u64,
+        now_sec: i64,
+        stream_id: String,
+        host_epoch: u64,
+    ) -> Result<Arc<NoiseHandshake>> {
+        let secret = Zeroizing::new(local_x25519_secret);
+        let hs = uniffi_api::tunnel_initiator_new(
+            &secret,
+            &remote_cert_json,
+            &identity_pub_ed25519,
+            revocations_json.as_deref(),
+            min_revocation_version,
+            now_sec,
+            &stream_id,
+            host_epoch,
+        )?;
+        Ok(Arc::new(NoiseHandshake {
+            inner: Mutex::new(Some(hs)),
+        }))
+    }
+
+    /// Starts a Noise `IK` responder handshake pinned to the verified initiator certificate.
+    #[allow(clippy::too_many_arguments)]
+    #[uniffi::export]
+    pub fn tunnel_responder_new(
+        local_x25519_secret: Vec<u8>,
+        expected_initiator_cert_json: String,
+        identity_pub_ed25519: Vec<u8>,
+        revocations_json: Option<String>,
+        min_revocation_version: u64,
+        now_sec: i64,
+        stream_id: String,
+        host_epoch: u64,
+    ) -> Result<Arc<NoiseHandshake>> {
+        let secret = Zeroizing::new(local_x25519_secret);
+        let hs = uniffi_api::tunnel_responder_new(
+            &secret,
+            &expected_initiator_cert_json,
+            &identity_pub_ed25519,
+            revocations_json.as_deref(),
+            min_revocation_version,
+            now_sec,
+            &stream_id,
+            host_epoch,
+        )?;
+        Ok(Arc::new(NoiseHandshake {
+            inner: Mutex::new(Some(hs)),
+        }))
+    }
+
+    /// Encrypts `plaintext` on an established Noise `IK` [`TunnelSession`].
+    #[uniffi::export]
+    pub fn tunnel_encrypt(session: Arc<TunnelSession>, plaintext: Vec<u8>) -> Result<Vec<u8>> {
+        session.encrypt(plaintext)
+    }
+
+    /// Decrypts a framed ciphertext on an established Noise `IK` [`TunnelSession`].
+    #[uniffi::export]
+    pub fn tunnel_decrypt(session: Arc<TunnelSession>, ciphertext: Vec<u8>) -> Result<Vec<u8>> {
+        session.decrypt(ciphertext)
+    }
+}

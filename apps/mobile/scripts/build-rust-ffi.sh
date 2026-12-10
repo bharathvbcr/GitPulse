@@ -18,9 +18,30 @@ CRATE_MANIFEST="${CRATE_DIR}/Cargo.toml"
 TARGET_DIR="${CRATE_DIR}/target"
 
 IOS_FRAMEWORKS_DIR="${MOBILE_ROOT}/modules/waylode-crypto/ios/Frameworks"
+IOS_GENERATED_SWIFT_DIR="${MOBILE_ROOT}/modules/waylode-crypto/ios/Generated"
 IOS_XCFRAMEWORK_OUT="${IOS_FRAMEWORKS_DIR}/WaylodeProtocol.xcframework"
 IOS_HEADERS_STAGE="${TARGET_DIR}/xcframework-headers"
+IOS_BINDGEN_STAGE="${TARGET_DIR}/uniffi-swift-bindgen"
 ANDROID_JNILIBS_OUT="${MOBILE_ROOT}/modules/waylode-crypto/android/src/main/jniLibs"
+
+REQUIRED_ANDROID_JNI_SYMBOLS=(
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeHashCanonical
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeRenderCanonicalToolInput
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeBuildApprovalSigningBytes
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeHashSteeringText
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeBuildSteeringSigningBytes
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeVerifyApprovalDecision
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeOpenPreview
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeSignRelayRequest
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelInitiatorNew
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelHandshakeComplete
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelHandshakeFree
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelEncrypt
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelDecrypt
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelFree
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeDeriveEd25519Public
+  Java_com_gitpulse_crypto_WaylodeRustBridge_nativeDeriveX25519Public
+)
 
 PLATFORM="all"
 PROFILE="release"
@@ -145,31 +166,41 @@ build_host() {
 }
 
 prepare_ios_headers() {
-  rm -rf "${IOS_HEADERS_STAGE}"
-  mkdir -p "${IOS_HEADERS_STAGE}"
+  local sample_lib="$1"
+  rm -rf "${IOS_HEADERS_STAGE}" "${IOS_BINDGEN_STAGE}"
+  mkdir -p "${IOS_HEADERS_STAGE}" "${IOS_BINDGEN_STAGE}" "${IOS_GENERATED_SWIFT_DIR}"
 
+  local uniffi_config="${CRATE_DIR}/uniffi.toml"
+  echo "Generating Swift UniFFI bindings from ${sample_lib}..."
   if command -v uniffi-bindgen >/dev/null 2>&1; then
-    local sample_lib="$1"
-    echo "Generating Swift UniFFI bindings via uniffi-bindgen..."
     uniffi-bindgen generate \
       --library "${sample_lib}" \
       --language swift \
-      --out-dir "${IOS_HEADERS_STAGE}"
+      --config "${uniffi_config}" \
+      --out-dir "${IOS_BINDGEN_STAGE}"
   else
-    # Minimal modulemap so xcodebuild -create-xcframework produces a linkable C/Swift module
-    # even before uniffi-bindgen codegen is added to the toolchain.
-    cat > "${IOS_HEADERS_STAGE}/module.modulemap" <<'EOF'
-module WaylodeProtocolFFI {
-    header "waylode_protocol.h"
-    export *
-}
-EOF
-    cat > "${IOS_HEADERS_STAGE}/waylode_protocol.h" <<'EOF'
-#pragma once
-/* Placeholder header for src-tauri/crates/waylode-protocol staticlib XCFramework packaging.
- * Install uniffi-bindgen to emit full UniFFI Swift/C headers automatically. */
-EOF
+    cargo run --manifest-path "${CRATE_MANIFEST}" --locked \
+      --features uniffi-cli \
+      --bin uniffi-bindgen -- generate \
+      --library "${sample_lib}" \
+      --language swift \
+      --config "${uniffi_config}" \
+      --out-dir "${IOS_BINDGEN_STAGE}"
   fi
+
+  local swift_src="${IOS_BINDGEN_STAGE}/WaylodeProtocol.swift"
+  local header_src="${IOS_BINDGEN_STAGE}/WaylodeProtocolFFI.h"
+  local modulemap_src="${IOS_BINDGEN_STAGE}/WaylodeProtocolFFI.modulemap"
+
+  if [[ ! -s "${swift_src}" || ! -s "${header_src}" || ! -s "${modulemap_src}" ]]; then
+    echo "UniFFI Swift binding generation failed: expected WaylodeProtocol.swift, WaylodeProtocolFFI.h, and WaylodeProtocolFFI.modulemap in ${IOS_BINDGEN_STAGE}" >&2
+    exit 1
+  fi
+
+  cp "${header_src}" "${IOS_HEADERS_STAGE}/WaylodeProtocolFFI.h"
+  cp "${modulemap_src}" "${IOS_HEADERS_STAGE}/module.modulemap"
+  cp "${swift_src}" "${IOS_GENERATED_SWIFT_DIR}/WaylodeProtocol.swift"
+  echo "Generated Swift UniFFI bindings in: ${IOS_GENERATED_SWIFT_DIR}/WaylodeProtocol.swift"
 }
 
 build_ios() {
@@ -185,17 +216,20 @@ build_ios() {
 
   # iOS device slice (arm64)
   cargo build --manifest-path "${CRATE_MANIFEST}" --lib --locked \
+    --features uniffi-bridge \
     --target aarch64-apple-ios ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
   local ios_device_lib="${TARGET_DIR}/aarch64-apple-ios/${PROFILE}/libwaylode_protocol.a"
 
   # iOS simulator slice (arm64, plus x86_64 universal lipo if installed)
   cargo build --manifest-path "${CRATE_MANIFEST}" --lib --locked \
+    --features uniffi-bridge \
     --target aarch64-apple-ios-sim ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
   local ios_sim_arm64="${TARGET_DIR}/aarch64-apple-ios-sim/${PROFILE}/libwaylode_protocol.a"
   local ios_sim_lib="${ios_sim_arm64}"
 
   if has_rust_target x86_64-apple-ios; then
     cargo build --manifest-path "${CRATE_MANIFEST}" --lib --locked \
+      --features uniffi-bridge \
       --target x86_64-apple-ios ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
     local ios_sim_x64="${TARGET_DIR}/x86_64-apple-ios/${PROFILE}/libwaylode_protocol.a"
     local ios_sim_fat_dir="${TARGET_DIR}/ios-sim-universal/${PROFILE}"
@@ -215,6 +249,56 @@ build_ios() {
   rm -rf "${IOS_XCFRAMEWORK_OUT}"
   xcodebuild -create-xcframework "${xcframework_args[@]}" -output "${IOS_XCFRAMEWORK_OUT}"
   echo "Built iOS XCFramework: ${IOS_XCFRAMEWORK_OUT}"
+}
+
+resolve_nm_tool() {
+  if [[ -n "${ANDROID_NDK_HOME:-}" ]]; then
+    local ndk_nm
+    ndk_nm="$(find "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt" -maxdepth 3 -name llvm-nm 2>/dev/null | head -n 1 || true)"
+    if [[ -n "${ndk_nm}" && -x "${ndk_nm}" ]]; then
+      echo "${ndk_nm}"
+      return 0
+    fi
+  fi
+  if command -v llvm-nm >/dev/null 2>&1; then
+    command -v llvm-nm
+    return 0
+  fi
+  if command -v nm >/dev/null 2>&1; then
+    command -v nm
+    return 0
+  fi
+  echo "Neither llvm-nm nor nm was found to verify exported Android JNI symbols." >&2
+  return 1
+}
+
+verify_android_jni_symbols() {
+  local so_path="$1"
+  local nm_bin
+  nm_bin="$(resolve_nm_tool)"
+
+  if [[ ! -f "${so_path}" ]]; then
+    echo "Expected Android library not found: ${so_path}" >&2
+    exit 1
+  fi
+
+  local exported
+  exported="$("${nm_bin}" -D --defined-only "${so_path}")"
+
+  local missing=()
+  for sym in "${REQUIRED_ANDROID_JNI_SYMBOLS[@]}"; do
+    if ! grep -qw "${sym}" <<<"${exported}"; then
+      missing+=("${sym}")
+    fi
+  done
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "Missing ${#missing[@]} required JNI symbol(s) in ${so_path}:" >&2
+    printf '  - %s\n' "${missing[@]}" >&2
+    exit 1
+  fi
+
+  echo "Verified all ${#REQUIRED_ANDROID_JNI_SYMBOLS[@]} JNI symbols in ${so_path}"
 }
 
 build_android() {
@@ -246,7 +330,11 @@ build_android() {
     -t armeabi-v7a \
     -t x86_64 \
     -o "${ANDROID_JNILIBS_OUT}" \
-    build --lib --locked ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+    build --lib --locked --features jni-bridge ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
+
+  for abi in arm64-v8a armeabi-v7a x86_64; do
+    verify_android_jni_symbols "${ANDROID_JNILIBS_OUT}/${abi}/libwaylode_protocol.so"
+  done
 
   echo "Built Android jniLibs in: ${ANDROID_JNILIBS_OUT}"
   find "${ANDROID_JNILIBS_OUT}" -name 'libwaylode_protocol.so' -exec ls -lh {} +

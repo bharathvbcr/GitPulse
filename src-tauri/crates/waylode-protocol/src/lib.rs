@@ -9,7 +9,12 @@
 pub mod canonical;
 pub mod crypto;
 pub mod error;
+#[cfg(feature = "jni-bridge")]
+pub mod jni_bridge;
 pub mod uniffi_api;
 pub mod wire;
 
 pub use error::{ProtocolError, Result};
+
+#[cfg(feature = "uniffi-bridge")]
+uniffi::setup_scaffolding!();

@@ -563,6 +563,91 @@ describe("Opus M3 & M5: app.config.ts mandates New Architecture & code-signed ex
       validateMobileAppConfig({ ...base, newArchEnabled: false }),
     ).toThrow(/New Architecture/i);
   });
+
+  it("validateMobileAppConfig fails closed on release builds when OTA certificate is missing or updates.url is placeholder", () => {
+    const base = buildMobileAppConfig({});
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "waylode-ota-cert-test-"));
+    try {
+      const certPath = path.join(tmpDir, "certificates", "code-signing-certificate.pem");
+      fs.mkdirSync(path.dirname(certPath), { recursive: true });
+      fs.writeFileSync(certPath, "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n");
+
+      // Placeholder updates.url fails closed in release mode even when cert exists
+      expect(() =>
+        validateMobileAppConfig(base, { release: true, projectRoot: tmpDir }),
+      ).toThrow(/placeholder/i);
+
+      // Missing certificate file on disk fails closed in release mode even with real updates.url
+      const realUrlConfig = {
+        ...base,
+        updates: {
+          ...base.updates,
+          url: "https://u.expo.dev/12345678-1234-4123-8123-123456789abc",
+          codeSigningCertificate: "./certificates/does-not-exist.pem",
+        },
+      };
+      expect(() =>
+        validateMobileAppConfig(realUrlConfig, { release: true, projectRoot: tmpDir }),
+      ).toThrow(/missing on disk/i);
+
+      // Both real updates.url and existing certificate file pass release validation
+      const validReleaseConfig = {
+        ...base,
+        updates: {
+          ...base.updates,
+          url: "https://u.expo.dev/12345678-1234-4123-8123-123456789abc",
+          codeSigningCertificate: "./certificates/code-signing-certificate.pem",
+        },
+      };
+      expect(() =>
+        validateMobileAppConfig(validReleaseConfig, { release: true, projectRoot: tmpDir }),
+      ).not.toThrow();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("buildMobileAppConfig fails closed when EAS_BUILD_PROFILE=production has placeholder URL or missing cert", () => {
+    const prevProfile = process.env.EAS_BUILD_PROFILE;
+    const prevUrl = process.env.WAYLODE_UPDATES_URL;
+    try {
+      process.env.EAS_BUILD_PROFILE = "production";
+      delete process.env.WAYLODE_UPDATES_URL;
+      expect(() => buildMobileAppConfig({})).toThrow(/placeholder/i);
+    } finally {
+      if (prevProfile === undefined) delete process.env.EAS_BUILD_PROFILE;
+      else process.env.EAS_BUILD_PROFILE = prevProfile;
+      if (prevUrl === undefined) delete process.env.WAYLODE_UPDATES_URL;
+      else process.env.WAYLODE_UPDATES_URL = prevUrl;
+    }
+  });
+
+  it("Android bridge drops JNA, surfaces UnsatisfiedLinkError, and build-rust-ffi.sh enforces real FFI bindings", () => {
+    const gradleSrc = fs.readFileSync(
+      path.join(MOBILE_ROOT, "modules/waylode-crypto/android/build.gradle"),
+      "utf8",
+    );
+    expect(gradleSrc).not.toContain("net.java.dev.jna:jna");
+
+    const ktBridgeSrc = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeRustBridge.kt",
+      ),
+      "utf8",
+    );
+    expect(ktBridgeSrc).toContain("throw UnsatisfiedLinkError(");
+    expect(ktBridgeSrc).not.toMatch(/catch\s*\(_:\s*UnsatisfiedLinkError\)/);
+
+    const buildScriptSrc = fs.readFileSync(
+      path.join(MOBILE_ROOT, "scripts/build-rust-ffi.sh"),
+      "utf8",
+    );
+    expect(buildScriptSrc).not.toContain("Placeholder header for src-tauri/crates/waylode-protocol");
+    expect(buildScriptSrc).toContain("--features uniffi-bridge");
+    expect(buildScriptSrc).toContain("--features jni-bridge");
+    expect(buildScriptSrc).toContain("verify_android_jni_symbols");
+  });
 });
 
 describe("Opus P0-7: PTY input is read-only by default and requires Desktop consent + biometric step-up", () => {
