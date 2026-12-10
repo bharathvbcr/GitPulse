@@ -259,6 +259,11 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export interface TurnCheckpointRefs {
+  startRef: string | null;
+  endRef: string | null;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -277,6 +282,8 @@ export interface ThreadState {
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
+  /** Local turn checkpoints recorded at turn_start / turn_end boundaries. */
+  turnCheckpoints?: Record<number, TurnCheckpointRefs>;
   stderr: string[];
   ended: string | null;
   lastSeq: number;

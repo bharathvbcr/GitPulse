@@ -412,6 +412,7 @@
         <MaviChanges
           {thread}
           {root}
+          threadKey={record.key}
           sessionId={record.sessionId}
           bind:focus={focusPath}
           bind:turn={focusTurn}

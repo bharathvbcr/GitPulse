@@ -196,6 +196,20 @@ export interface NewThreadOptions {
   paneId?: string;
 }
 
+export interface DiffMaviOrigin {
+  readonly threadKey: string;
+  readonly repoPath: string;
+}
+
+export type SendToMaviThreadResult =
+  | { readonly ok: true; readonly mode: "sent"; readonly queued: boolean }
+  | { readonly ok: true; readonly mode: "draft" }
+  | { readonly ok: false; readonly mode: "missing" };
+
+function normalizeRepoPath(path: string): string {
+  return path.replace(/[\\/]+$/, "");
+}
+
 class MaviStore {
   records = $state<ThreadRecord[]>([]);
   summaries = $state<Record<string, MaviSummary>>({});
@@ -222,6 +236,8 @@ class MaviStore {
   viewing = $state(false);
   /** A request from elsewhere in the app to show the new-thread form. */
   composeRequest = $state<{ id: number; message: string; newWorktree: boolean } | null>(null);
+  /** The Mavi thread that handed off to the Diff tab, for one-click return & comment delivery. */
+  diffOrigin = $state<DiffMaviOrigin | null>(null);
   errors = $state<Record<string, string>>({});
   summarizing = $state<Record<string, boolean>>({});
   summaryErrors = $state<Record<string, string>>({});
@@ -990,6 +1006,7 @@ class MaviStore {
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
+    if (this.diffOrigin?.threadKey === key) this.diffOrigin = null;
     if (record?.sessionId) delete this.summaries[record.sessionId];
     let emptied = false;
     for (const pane of this.panes) {
@@ -1060,6 +1077,66 @@ class MaviStore {
       message,
       newWorktree: options.newWorktree === true,
     };
+  }
+
+  /** Records the originating Mavi thread when opening a file in the Diff tab. */
+  setDiffOrigin(threadKey: string, repoPath: string): void {
+    const trimmedKey = threadKey.trim();
+    const trimmedRepo = repoPath.trim();
+    if (!trimmedKey || !trimmedRepo) return;
+    this.diffOrigin = { threadKey: trimmedKey, repoPath: trimmedRepo };
+  }
+
+  clearDiffOrigin(): void {
+    this.diffOrigin = null;
+  }
+
+  /**
+   * Returns an active (non-ended) local Mavi thread matching `repoPath`,
+   * preferring the focused pane's thread and otherwise the most recently active one.
+   */
+  findActiveThreadForRepo(repoPath: string): ThreadRecord | null {
+    const target = normalizeRepoPath(repoPath);
+    if (!target) return null;
+    const isActiveMatch = (record: ThreadRecord): boolean => {
+      if (record.target.kind !== "local") return false;
+      if (normalizeRepoPath(record.target.root) !== target) return false;
+      const summary = this.summaryOf(record);
+      return Boolean(record.sessionId && summary && summary.phase !== "ended");
+    };
+    const open = this.openKey ? this.record(this.openKey) : undefined;
+    if (open && isActiveMatch(open)) return open;
+    let best: ThreadRecord | null = null;
+    for (const record of this.records) {
+      if (!isActiveMatch(record)) continue;
+      if (!best || record.lastActivityAt > best.lastActivityAt) best = record;
+    }
+    return best;
+  }
+
+  /**
+   * Delivers `text` to an existing Mavi thread via `send` when its session is live,
+   * or prefills its composer draft when the thread is ended or delivery fails.
+   */
+  async sendToMaviThread(threadKey: string, text: string): Promise<SendToMaviThreadResult> {
+    const record = this.record(threadKey);
+    if (!record) return { ok: false, mode: "missing" };
+    const trimmed = text.trim();
+    if (!trimmed) return { ok: true, mode: "draft" };
+    const summary = this.summaryOf(record);
+    const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
+    if (live && summary) {
+      const queued = summary.phase === "working" || summary.phase === "approval";
+      try {
+        await this.send(threadKey, trimmed);
+        return { ok: true, mode: "sent", queued };
+      } catch {
+        // Fall through to prefilling the thread's composer so review feedback is never lost.
+      }
+    }
+    const existing = this.drafts[threadKey]?.trim();
+    this.setDraft(threadKey, existing ? `${existing}\n\n${trimmed}` : trimmed);
+    return { ok: true, mode: "draft" };
   }
 
   /** How many threads need the reader, for the header badge and the dock pill. */
