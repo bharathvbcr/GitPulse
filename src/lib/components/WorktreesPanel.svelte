@@ -1071,7 +1071,20 @@
       {#if runHooks}
         <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
           {#if hooksError}
-            <p class="text-danger">{hooksError}</p>
+            <div class="flex items-center justify-between gap-2" role="alert" data-testid="worktree-hooks-error">
+              <span class="text-danger">{hooksError}</span>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-variant="ghost"
+                data-size="sm"
+                disabled={hooksBusy}
+                data-testid="worktree-hooks-retry"
+                onclick={() => void readHooksPreview()}
+              >
+                Try again
+              </button>
+            </div>
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
           {:else if !hooksPreview}
@@ -1102,7 +1115,33 @@
   {/if}
 
   {#if error}
-    <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
+    <div class="gp-notice mx-1 mb-1 items-center justify-between" data-tone="danger" role="alert" title={error} data-testid="worktrees-error">
+      <span class="min-w-0 flex-1">{error}</span>
+      <div class="flex items-center gap-1 shrink-0">
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          disabled={isLoading}
+          data-testid="worktrees-error-retry"
+          onclick={() => void load()}
+        >
+          Try again
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          aria-label="Dismiss error"
+          data-testid="worktrees-error-dismiss"
+          onclick={() => (error = null)}
+        >
+          Dismiss
+        </button>
+      </div>
+    </div>
   {/if}
 
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}

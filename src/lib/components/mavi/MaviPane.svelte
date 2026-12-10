@@ -43,6 +43,7 @@
   import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
+  import { formatError } from "../../ui/formatError";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import {
@@ -333,7 +334,7 @@
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
     } catch (e) {
-      toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't pick files: ${formatError(e)}`);
     }
   }
 
@@ -356,7 +357,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e)}`);
     }
   }
 
@@ -365,7 +366,7 @@
       const drafts = await readBrowserFiles(files);
       mergeDraftAttachments(key, drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e)}`);
     }
   }
 
@@ -552,7 +553,7 @@
         resumeAck = false;
       }
     } catch (e) {
-      resumeError = e instanceof Error ? e.message : String(e);
+      resumeError = formatError(e);
     } finally {
       resuming = false;
     }
@@ -825,7 +826,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = formatError(e);
                     });
                   }}
                 />
@@ -858,7 +859,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = formatError(e);
                     });
                   }}
                 />

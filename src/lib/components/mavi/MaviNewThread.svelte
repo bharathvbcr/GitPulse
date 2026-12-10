@@ -23,6 +23,7 @@
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { formatError } from "../../ui/formatError";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -464,7 +465,7 @@
     try {
       probe = await maviClient.sshProbe(host.trim(), dir.trim());
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e);
     } finally {
       probing = false;
     }
@@ -519,7 +520,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e)}`);
     }
   }
 
@@ -528,7 +529,7 @@
       const drafts = await readBrowserFiles(files);
       mergeIncomingAttachments(drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${formatError(e)}`);
     }
   }
 
@@ -539,7 +540,7 @@
         if (picked.length === 0) return;
         mergeIncomingAttachments(picked.map((info) => attachmentDraftFromInfo(info, $currentRepoPath)));
       } catch (e) {
-        toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+        toastStore.warning(`Couldn't pick files: ${formatError(e)}`);
       }
     } else {
       fileInputEl?.click();
@@ -666,7 +667,7 @@
       });
       onStarted(key);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = formatError(e);
     } finally {
       starting = false;
     }

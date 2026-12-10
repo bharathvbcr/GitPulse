@@ -5,6 +5,7 @@
   import Checkbox from "../Checkbox.svelte";
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
   import type { InstalledModView } from "../../mods/types";
+  import { formatError } from "../../ui/formatError";
 
   let installSource = $state("");
   let busy = $state(false);
@@ -26,7 +27,7 @@
       installSource = "";
       feedback = "Mod installed and verified.";
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e);
     } finally {
       busy = false;
     }
@@ -47,7 +48,7 @@
       }
       await modStore.setEnabled(mod.manifest.id, true, mod.contentSha256);
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e);
     }
   }
 
@@ -57,7 +58,21 @@
     try {
       await modStore.setSafeMode(enable, enable ? "Toggled from Settings → Mods" : undefined);
     } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      errorMsg = formatError(e);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function uninstallMod(id: string) {
+    if (busy) return;
+    busy = true;
+    errorMsg = null;
+    feedback = null;
+    try {
+      await modStore.uninstall(id);
+    } catch (e) {
+      errorMsg = formatError(e);
     } finally {
       busy = false;
     }
@@ -134,7 +149,7 @@
       <div class="text-micro text-ok">{feedback}</div>
     {/if}
     {#if errorMsg}
-      <div class="text-micro text-danger">{errorMsg}</div>
+      <div class="text-micro text-danger" role="alert">{errorMsg}</div>
     {/if}
     {#if $modStore.stateError}
       <div class="text-micro text-warn" data-testid="mods-state-error">
@@ -186,7 +201,7 @@
                     void enableShown(mod);
                   } else {
                     void modStore.setEnabled(mod.manifest.id, false).catch((e) => {
-                      errorMsg = e instanceof Error ? e.message : String(e);
+                      errorMsg = formatError(e);
                     });
                   }
                 }}
@@ -196,7 +211,7 @@
                 class="gp-icon-btn text-textMuted hover:text-danger"
                 title="Uninstall {mod.manifest.name}"
                 disabled={busy}
-                onclick={() => void modStore.uninstall(mod.manifest.id)}
+                onclick={() => void uninstallMod(mod.manifest.id)}
               >
                 <Trash2 size={13} />
               </button>

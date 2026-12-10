@@ -20,6 +20,7 @@
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
+  import { formatError } from "../../ui/formatError";
 
   let {
     thread,
@@ -80,8 +81,14 @@
       const parsed = parsePatch(diff.patch);
       fetched[key] = { ...parsed, truncated: diff.truncated };
     } catch (e) {
-      fetched[key] = { error: e instanceof Error ? e.message : String(e) };
+      fetched[key] = { error: formatError(e) };
     }
+  }
+
+  function retryPatch(change: FileChange) {
+    const key = patchKey(change);
+    delete fetched[key];
+    void loadPatch(change);
   }
 
   function toggle(change: FileChange) {
@@ -260,7 +267,19 @@
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if "error" in patch}
-                  <p class="text-meta text-danger" role="alert">{patch.error}</p>
+                  <div class="flex items-center gap-1.5" role="alert" data-testid="mavi-change-diff-error">
+                    <span class="text-meta text-danger">{patch.error}</span>
+                    <button
+                      type="button"
+                      class="gp-btn shrink-0"
+                      data-variant="ghost"
+                      data-size="sm"
+                      data-testid="mavi-change-diff-retry"
+                      onclick={() => retryPatch(change)}
+                    >
+                      Try again
+                    </button>
+                  </div>
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}
