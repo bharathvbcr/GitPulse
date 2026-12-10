@@ -153,3 +153,42 @@ describe("an older answer never overwrites a newer one", () => {
     expect(get(modStore).error ?? null).toBeNull();
   });
 });
+
+describe("injected mod stylesheet lifecycle", () => {
+  it("injects #waylode-mod-styles when an active mod has sanitizedCss and removes it when disabled", async () => {
+    const styleNodes = new Map<string, { id: string; textContent: string; remove: () => void }>();
+    const fakeDocument = {
+      getElementById: (id: string) => styleNodes.get(id) ?? null,
+      createElement: () => {
+        const el = {
+          id: "",
+          textContent: "",
+          remove() {
+            styleNodes.delete(el.id);
+          },
+        };
+        return el;
+      },
+      head: {
+        appendChild: (el: { id: string; textContent: string; remove: () => void }) => {
+          styleNodes.set(el.id, el);
+        },
+      },
+    };
+    const prevDoc = globalThis.document;
+    (globalThis as unknown as { document: unknown }).document = fakeDocument;
+    try {
+      await modStore.refresh();
+      const el = styleNodes.get("waylode-mod-styles");
+      expect(el).toBeDefined();
+      expect(el?.textContent).toContain("/* mod:m */");
+      expect(el?.textContent).toContain(".a { color: red }");
+
+      calls.fail = true;
+      await modStore.refresh();
+      expect(styleNodes.has("waylode-mod-styles")).toBe(false);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = prevDoc;
+    }
+  });
+});

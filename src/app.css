@@ -3305,6 +3305,42 @@ html.dark {
 [data-waylode-protected="true"].contents {
   background-color: transparent;
 }
+/* Guard recovery doors inside moddable regions (e.g. StatusBar palette/shortcuts
+   buttons, header Diagnostics button) from inheriting hostile `--c-*` palette
+   overrides declared by a mod on an enclosing `[data-waylode-moddable]` root. */
+html:not([data-custom-theme="true"]).dark [data-waylode-protected="true"],
+html:not([data-custom-theme="true"]):not(.light) [data-waylode-protected="true"] {
+  --c-bg: 11 14 23;
+  --c-surface: 20 26 41;
+  --c-surface-hover: 31 39 58;
+  --c-border: 44 54 78;
+  --c-accent: 128 158 255;
+  --c-on-accent: 3 3 6;
+  --c-text: 233 237 248;
+  --c-text-muted: 148 161 190;
+  --c-text-faint: 130 143 171;
+  --c-danger: 255 148 149;
+  --c-ok: 103 210 131;
+  --c-warn: 239 168 49;
+  --c-info: 100 193 255;
+  --c-unknown: 158 158 158;
+}
+html:not([data-custom-theme="true"]).light [data-waylode-protected="true"] {
+  --c-bg: 243 244 250;
+  --c-surface: 255 255 255;
+  --c-surface-hover: 236 238 248;
+  --c-border: 96 104 136;
+  --c-accent: 48 64 175;
+  --c-on-accent: 255 255 255;
+  --c-text: 34 40 62;
+  --c-text-muted: 99 108 134;
+  --c-text-faint: 99 108 134;
+  --c-danger: 157 52 59;
+  --c-ok: 0 113 49;
+  --c-warn: 126 84 0;
+  --c-info: 0 100 149;
+  --c-unknown: 99 99 99;
+}
 
 /* OSC 133 command chip (src/lib/terminal/blockChip.ts). The decoration element
    is xterm's own row-high box, pinned right by inline style on every render; it

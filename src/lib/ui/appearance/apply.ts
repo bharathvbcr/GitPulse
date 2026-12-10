@@ -413,6 +413,7 @@ export const MANAGED_ATTRIBUTES: readonly string[] = [
   "data-float-blur",
   "data-backdrop",
   "data-backdrop-dim",
+  "data-custom-theme",
 ];
 
 function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
@@ -542,6 +543,11 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
       });
     }
   }
+
+  // Signal whether a custom theme owns the `--c-*` palette on `<html>` so
+  // mod CSS `--c-*` overrides yield to personal themes while applying cleanly
+  // when no custom theme is active.
+  attributes["data-custom-theme"] = themeApplied ? "true" : null;
 
   // Type.
   const ui = normalizeFamily(prefs.fontUi);
