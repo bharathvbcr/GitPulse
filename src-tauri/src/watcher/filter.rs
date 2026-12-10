@@ -60,9 +60,9 @@
 
 use super::debouncer::Registration;
 use super::skip::PollSkip;
-use super::{event_has_signal, is_worktree_root, IgnoreRules};
+use super::{event_has_signal, is_git_internal_noise, is_worktree_root, IgnoreRules};
 use crate::engine::git_reader::FileStatus;
-use notify::{Event, RecursiveMode};
+use notify::{Event, EventKind, RecursiveMode};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
@@ -334,6 +334,29 @@ impl EventFilter {
             root_canonical,
             &rules,
         )
+    }
+
+    /// Whether a shared `common_dir` event from [`super::common_hub::CommonDirHub`]
+    /// should be forwarded to this subscriber's debounce loop.
+    ///
+    /// Unlike [`Self::admit`], this does NOT bump `self.skip`: the hub owns
+    /// path-scoped `PollSkip` invalidation for shared `common_dir` events while
+    /// [`Self::admit`] retains the unconditional `PollSkip::event()` invariant
+    /// for events from this worktree's own root and private `git_dir` stream.
+    pub(crate) fn admit_common(&self, res: &Result<Event, notify::Error>) -> bool {
+        let Ok(event) = res else {
+            return true;
+        };
+        if event.need_rescan() || event.paths.is_empty() {
+            return true;
+        }
+        if matches!(event.kind, EventKind::Access(_)) {
+            return false;
+        }
+        event
+            .paths
+            .iter()
+            .any(|path| !is_git_internal_noise(path, &self.internal_roots))
     }
 }
 

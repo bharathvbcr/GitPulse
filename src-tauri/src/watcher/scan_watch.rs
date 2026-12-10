@@ -76,7 +76,7 @@ pub fn install(tabs: &WatcherState) {
     if !cfg!(target_os = "macos") {
         return;
     }
-    let scan = ScanWatches::new(tabs.clone());
+    let scan = ScanWatches::new(tabs);
     super::lifecycle::register(&scan.state);
     if installed().set(scan).is_err() {
         return;
@@ -135,10 +135,12 @@ pub(crate) fn want(dir: &Path) {
 }
 
 impl ScanWatches {
-    fn new(tabs: WatcherState) -> Self {
+    fn new(tabs: &WatcherState) -> Self {
         Self {
-            state: WatcherState::default(),
-            tabs,
+            // A scan sibling shares the tabs' common-dir hub, so a family's
+            // common_dir is watched once across tab and scan watches.
+            state: tabs.new_scan_sibling(),
+            tabs: tabs.clone(),
             wanted: Mutex::new(HashMap::new()),
             queue: Mutex::new(ScanQueue::default()),
             cvar: Condvar::new(),
@@ -483,7 +485,7 @@ mod tests {
 
     #[test]
     fn pause_suppresses_admission_parks_loop_and_stop_exits_cleanly() {
-        let scan = std::sync::Arc::new(ScanWatches::new(WatcherState::default()));
+        let scan = std::sync::Arc::new(ScanWatches::new(&WatcherState::default()));
         let worker_scan = std::sync::Arc::clone(&scan);
         let handle = std::thread::spawn(move || {
             worker_scan.run_loop(Duration::from_millis(20));
