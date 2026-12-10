@@ -488,6 +488,10 @@ pub struct SessionSpendRow {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub last_activity_ts: String,
+    #[serde(default)]
+    pub last_turn_context_tokens: u64,
     pub cost_usd: f64,
     pub cost_nano_usd: u64,
     pub tripped: bool,
@@ -512,6 +516,14 @@ pub struct SpendSummary {
     pub today_cost_nano_usd: u64,
     pub month_cost_usd: f64,
     pub month_cost_nano_usd: u64,
+    #[serde(default)]
+    pub today_input_tokens: u64,
+    #[serde(default)]
+    pub today_output_tokens: u64,
+    #[serde(default)]
+    pub today_cache_read_tokens: u64,
+    #[serde(default)]
+    pub today_cache_creation_tokens: u64,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
@@ -678,6 +690,10 @@ pub fn spend_summary_in_dir(
 
     let mut today_nano: u64 = 0;
     let mut month_nano: u64 = 0;
+    let mut today_input: u64 = 0;
+    let mut today_output: u64 = 0;
+    let mut today_cache_read: u64 = 0;
+    let mut today_cache_creation: u64 = 0;
     let mut total_input: u64 = 0;
     let mut total_output: u64 = 0;
     let mut total_cache_read: u64 = 0;
@@ -689,6 +705,9 @@ pub fn spend_summary_in_dir(
         model: String,
         usage: TokenUsage,
         cost_nano: u64,
+        last_activity_ts: String,
+        last_activity_id: i64,
+        last_turn_context_tokens: u64,
     }
     let mut by_session: BTreeMap<String, SessionAccum> = BTreeMap::new();
 
@@ -731,6 +750,10 @@ pub fn spend_summary_in_dir(
             month_nano = month_nano.saturating_add(nano);
             if ev.ts_utc.starts_with(today_prefix) {
                 today_nano = today_nano.saturating_add(nano);
+                today_input = today_input.saturating_add(usage.input);
+                today_output = today_output.saturating_add(usage.output);
+                today_cache_read = today_cache_read.saturating_add(usage.cache_read);
+                today_cache_creation = today_cache_creation.saturating_add(usage.cache_creation);
             }
             total_input = total_input.saturating_add(usage.input);
             total_output = total_output.saturating_add(usage.output);
@@ -759,6 +782,17 @@ pub fn spend_summary_in_dir(
                 .cache_creation
                 .saturating_add(usage.cache_creation);
             entry.cost_nano = entry.cost_nano.saturating_add(nano);
+            let is_newer = entry.last_activity_ts.is_empty()
+                || ev.ts_utc > entry.last_activity_ts
+                || (ev.ts_utc == entry.last_activity_ts && ev.id >= entry.last_activity_id);
+            if is_newer {
+                entry.last_activity_ts = ev.ts_utc.clone();
+                entry.last_activity_id = ev.id;
+                entry.last_turn_context_tokens = usage
+                    .input
+                    .saturating_add(usage.cache_read)
+                    .saturating_add(usage.cache_creation);
+            }
         }
         if last_id <= after_id || (!page.more && !page.byte_capped) {
             break;
@@ -784,6 +818,8 @@ pub fn spend_summary_in_dir(
                 output_tokens: acc.usage.output,
                 cache_read_tokens: acc.usage.cache_read,
                 cache_creation_tokens: acc.usage.cache_creation,
+                last_activity_ts: acc.last_activity_ts,
+                last_turn_context_tokens: acc.last_turn_context_tokens,
                 cost_usd,
                 cost_nano_usd: acc.cost_nano,
                 tripped,
@@ -807,6 +843,10 @@ pub fn spend_summary_in_dir(
         today_cost_nano_usd: today_nano,
         month_cost_usd: nano_to_usd(month_nano),
         month_cost_nano_usd: month_nano,
+        today_input_tokens: today_input,
+        today_output_tokens: today_output,
+        today_cache_read_tokens: today_cache_read,
+        today_cache_creation_tokens: today_cache_creation,
         total_input_tokens: total_input,
         total_output_tokens: total_output,
         total_cache_read_tokens: total_cache_read,
@@ -1139,7 +1179,86 @@ mod tests {
         assert_eq!(summary.sessions.len(), 4);
         assert_eq!(summary.total_input_tokens, 400_000);
         assert_eq!(summary.total_output_tokens, 40_000);
+        assert_eq!(summary.today_input_tokens, 400_000);
+        assert_eq!(summary.today_output_tokens, 40_000);
         assert!(summary.today_cost_nano_usd > 0);
+    }
+
+    #[test]
+    fn tracks_today_only_tokens_and_latest_turn_context_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let (today, period) = utc_today_and_period();
+
+        // Append 6 turns of 30k input tokens (180k cumulative) for one session today.
+        for turn in 0..6u64 {
+            append(Draft {
+                repo_path: repo_str.clone(),
+                action: "session.usage".into(),
+                actor_kind: Some(ActorKind::Agent),
+                actor_id: Some("claude".into()),
+                session_id: Some("sess-multi".into()),
+                outcome: Some(Outcome::Ok),
+                detail_json: Some(
+                    serde_json::json!({
+                        "model": "claude-sonnet-4-6",
+                        "usage": {
+                            "input": 20_000,
+                            "output": 2_000,
+                            "cache_read": 8_000,
+                            "cache_creation": 2_000 + turn
+                        }
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+
+        // Query with today matching today_prefix: today_*_tokens equal total_*_tokens,
+        // while last_turn_context_tokens holds only the 6th turn (20k + 8k + 2005 = 30005).
+        let today_summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&today), Some(&period)).unwrap();
+        assert_eq!(today_summary.today_input_tokens, 120_000);
+        assert_eq!(today_summary.today_output_tokens, 12_000);
+        assert_eq!(today_summary.today_cache_read_tokens, 48_000);
+        assert_eq!(today_summary.today_cache_creation_tokens, 12_015);
+        assert_eq!(today_summary.total_input_tokens, 120_000);
+
+        let row = today_summary
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "sess-multi")
+            .expect("multi-turn session row");
+        assert!(!row.last_activity_ts.is_empty());
+        assert_eq!(row.last_turn_context_tokens, 30_005);
+
+        // Query with a different day in the same period: monthly totals remain intact,
+        // while today_cost_nano_usd and today_*_tokens are all zero.
+        let other_day = if today.ends_with("-01") {
+            format!("{period}-02")
+        } else {
+            format!("{period}-01")
+        };
+        let other_day_summary =
+            spend_summary_in_dir(&repo_str, Some(dir.path()), Some(&other_day), Some(&period))
+                .unwrap();
+        assert_eq!(other_day_summary.today_cost_nano_usd, 0);
+        assert_eq!(other_day_summary.today_input_tokens, 0);
+        assert_eq!(other_day_summary.today_output_tokens, 0);
+        assert_eq!(other_day_summary.today_cache_read_tokens, 0);
+        assert_eq!(other_day_summary.today_cache_creation_tokens, 0);
+        assert_eq!(other_day_summary.total_input_tokens, 120_000);
+        assert!(other_day_summary.month_cost_nano_usd > 0);
     }
 
     #[test]

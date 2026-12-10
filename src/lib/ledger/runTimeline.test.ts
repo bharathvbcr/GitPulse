@@ -232,8 +232,31 @@ describe("tokens", () => {
 
   it("sums each response once and reports how many", () => {
     const timeline = projectRunTimeline([usage(3, 400, 1000, 70), usage(2, 100, 2000, 0, 9)], GONE, NOW, 100);
-    expect(timeline.tokens).toEqual({ input: 5, output: 500, cacheRead: 3000, cacheCreation: 70, total: 3575, responses: 2 });
+    expect(timeline.tokens).toEqual({
+      input: 5,
+      output: 500,
+      cacheRead: 3000,
+      cacheCreation: 70,
+      total: 3575,
+      responses: 2,
+      lastTurnContextTokens: 2002,
+    });
     expect(timeline.lastActivityMs).toBe(T(9));
+  });
+
+  it("defaults missing optional cache fields to zero and records newest turn context tokens", () => {
+    const newer = row("session.usage", { occurred_at: at(20), usage: { input: 30_000, output: 1_000 } });
+    const older = row("session.usage", { occurred_at: at(5), usage: { input: 150_000, output: 2_000, cache_read: 5_000 } });
+    const timeline = projectRunTimeline([newer, older], GONE, NOW, 100);
+    expect(timeline.tokens).toEqual({
+      input: 180_000,
+      output: 3_000,
+      cacheRead: 5_000,
+      cacheCreation: 0,
+      total: 188_000,
+      responses: 2,
+      lastTurnContextTokens: 30_000,
+    });
   });
 
   it("reports no tokens, not zero tokens, when none were recorded", () => {
