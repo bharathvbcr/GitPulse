@@ -2282,9 +2282,11 @@ pub struct ToolConfigView {
 /// process's save is noticed on the next [`load`] instead of being overwritten
 /// by a stale in-memory copy.
 type Stamp = Option<(std::time::SystemTime, u64)>;
+type PolicyStamp = Option<(PathBuf, Option<(u128, u64)>)>;
 
-fn cache() -> &'static Mutex<Option<(PathBuf, Stamp, ToolConfig)>> {
-    static CACHE: OnceLock<Mutex<Option<(PathBuf, Stamp, ToolConfig)>>> = OnceLock::new();
+fn cache() -> &'static Mutex<Option<(PathBuf, Stamp, PolicyStamp, ToolConfig)>> {
+    static CACHE: OnceLock<Mutex<Option<(PathBuf, Stamp, PolicyStamp, ToolConfig)>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -3529,28 +3531,121 @@ pub fn save_desktop_chrome_boot(show_status_icon: bool, hide_dock_when_closed: b
     });
 }
 
-/// Load the config from disk (or default). Does not refuse on missing file.
+/// Overlays admin-locked fields from a verified [`crate::enterprise_policy::EnterprisePolicy`]
+/// onto `cfg` without mutating user-writable `tools.json`.
+pub fn apply_enterprise_policy(
+    cfg: ToolConfig,
+    policy: &crate::enterprise_policy::EnterprisePolicy,
+) -> Result<ToolConfig, String> {
+    let Some(ref locked) = policy.locked_tool_config else {
+        return Ok(cfg);
+    };
+    if locked.is_empty() {
+        return Ok(cfg);
+    }
+    let mut base = serde_json::to_value(&cfg)
+        .map_err(|e| format!("failed to serialize ToolConfig for policy overlay: {e}"))?;
+    crate::enterprise_policy::merge_json_overlay(&mut base, locked);
+    serde_json::from_value::<ToolConfig>(base)
+        .map_err(|e| format!("failed to apply enterprise policy locked_tool_config: {e}"))
+}
+
+fn apply_active_enterprise_policy(cfg: ToolConfig) -> ToolConfig {
+    match crate::enterprise_policy::load_enterprise_policy() {
+        crate::enterprise_policy::PolicyLoadOutcome::Loaded { policy, path } => {
+            match apply_enterprise_policy(cfg.clone(), &policy) {
+                Ok(overlaid) => overlaid,
+                Err(err) => {
+                    log::warn!(
+                        target: "tool_config",
+                        "ignoring invalid locked_tool_config in '{}': {err}",
+                        path.display()
+                    );
+                    cfg
+                }
+            }
+        }
+        crate::enterprise_policy::PolicyLoadOutcome::Absent
+        | crate::enterprise_policy::PolicyLoadOutcome::Rejected { .. } => cfg,
+    }
+}
+
+/// Load the config from disk (or default), overlaid with any verified
+/// admin-owned `policy.json`. Does not refuse on missing file.
 ///
-/// The in-process copy is reused only while the file still has the stamp it
-/// was read at; any outside change is picked up.
+/// The in-process copy is reused only while both `tools.json` and the managed
+/// `policy.json` still have the stamps they were read at; any outside change
+/// is picked up.
 pub fn load() -> Result<ToolConfig, String> {
     let path = config_path()?;
     let stamp = stamp_of(&path);
+    let policy_stamp = crate::enterprise_policy::managed_policy_stamp();
     {
         let guard = cache()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((cached_path, cached_stamp, cfg)) = guard.as_ref() {
-            if *cached_path == path && *cached_stamp == stamp {
+        if let Some((cached_path, cached_stamp, cached_policy_stamp, cfg)) = guard.as_ref() {
+            if *cached_path == path
+                && *cached_stamp == stamp
+                && *cached_policy_stamp == policy_stamp
+            {
                 return Ok(cfg.clone());
             }
         }
     }
-    let cfg = read_disk(&path)?;
+    let cfg = apply_active_enterprise_policy(read_disk(&path)?);
     *cache()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((path, stamp, cfg.clone()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((path, stamp, policy_stamp, cfg.clone()));
     Ok(cfg)
+}
+
+#[cfg(test)]
+mod enterprise_policy_overlay_tests {
+    use super::*;
+    use crate::enterprise_policy::EnterprisePolicy;
+    use serde_json::json;
+
+    #[test]
+    fn enterprise_policy_overlays_locked_fields_without_clobbering_user_fields() {
+        let mut user_cfg = ToolConfig::default();
+        user_cfg.devmap.binary = Some("/usr/local/bin/devmap".to_string());
+        user_cfg.devmap.disabled = false;
+        user_cfg.mcp.worktrees = true;
+        user_cfg.mcp.devmap = true;
+
+        let policy = EnterprisePolicy {
+            locked_tool_config: Some(
+                json!({
+                    "devmap": { "disabled": true },
+                    "mcp": { "worktrees": false }
+                })
+                .as_object()
+                .unwrap()
+                .clone(),
+            ),
+            ..EnterprisePolicy::default()
+        };
+
+        let merged = apply_enterprise_policy(user_cfg, &policy).expect("overlay succeeds");
+        assert_eq!(
+            merged.devmap.binary.as_deref(),
+            Some("/usr/local/bin/devmap")
+        );
+        assert!(merged.devmap.disabled);
+        assert!(!merged.mcp.worktrees);
+        assert!(merged.mcp.devmap);
+    }
+
+    #[test]
+    fn enterprise_policy_without_locked_tool_config_is_noop() {
+        let mut user_cfg = ToolConfig::default();
+        user_cfg.devmap.binary = Some("/opt/devmap".to_string());
+        let merged =
+            apply_enterprise_policy(user_cfg.clone(), &EnterprisePolicy::default()).unwrap();
+        assert_eq!(merged, user_cfg);
+    }
 }
 
 /// Invalidate the in-process cache so the next [`load`] re-reads disk.
@@ -3629,12 +3724,17 @@ fn write_locked(path: &Path, config: &ToolConfig) -> Result<ToolConfig, String> 
         .map_err(|e| format!("failed to serialise tools.json: {e}"))?;
     devmap_query::write_atomic(path, body.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    let effective = apply_active_enterprise_policy(to_write.clone());
     *cache()
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some((path.to_path_buf(), stamp_of(path), to_write.clone()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+        path.to_path_buf(),
+        stamp_of(path),
+        crate::enterprise_policy::managed_policy_stamp(),
+        effective.clone(),
+    ));
     crate::tool_capability::invalidate_all();
-    Ok(to_write)
+    Ok(effective)
 }
 
 /// Read-modify-write under the writer lock and the file lock, starting from

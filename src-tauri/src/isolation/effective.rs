@@ -64,11 +64,19 @@ pub(crate) fn managed_enterprise_dirs() -> Vec<PathBuf> {
             "/Library/Application Support/Waylode/managed",
         )]
     }
+    #[cfg(target_os = "windows")]
+    {
+        let program_data = std::env::var_os("ProgramData")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        vec![program_data.join("Waylode").join("managed")]
+    }
     #[cfg(target_os = "linux")]
     {
         vec![PathBuf::from("/etc/waylode")]
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Vec::new()
     }
@@ -85,7 +93,12 @@ pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
     Ok(meta.uid() == 0 && (meta.mode() & 0o022) == 0)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn is_admin_owned_non_writable(path: &Path) -> Result<bool, String> {
+    crate::win_private::sys::is_admin_owned_non_writable(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn is_admin_owned_non_writable(_path: &Path) -> Result<bool, String> {
     Ok(false)
 }

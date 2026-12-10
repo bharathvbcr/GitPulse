@@ -38,6 +38,7 @@ pub mod devmap;
 pub mod diff;
 pub mod docs;
 pub mod engine;
+pub mod enterprise_policy;
 pub mod env_compat;
 pub mod firebase;
 mod fs_entry;
