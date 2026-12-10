@@ -167,17 +167,34 @@ pub fn acquire(dir: &Path, version: &str) -> Acquire {
 /// [`acquire`] for another one-owner process, under its own file name in
 /// `dir`: the terminal host takes one per protocol version.
 pub fn acquire_named(dir: &Path, file: &str, version: &str) -> Acquire {
+    acquire_named_with_retry(dir, file, version, RETRY_PAUSE * RETRIES.saturating_sub(1))
+}
+
+/// Like [`acquire_named`], but keeps retrying for up to `max_wait` while
+/// another process holds the lock before returning [`Acquire::Occupied`].
+///
+/// Used by `waylode-ptyd` during upgrade handoffs so a replacement host
+/// tolerates a retiring host finishing its transcript flush and lock release
+/// without failing immediately with `OCCUPIED`.
+pub fn acquire_named_with_retry(
+    dir: &Path,
+    file: &str,
+    version: &str,
+    max_wait: Duration,
+) -> Acquire {
     if let Err(error) = std::fs::create_dir_all(dir) {
         return Acquire::Unavailable(format!("cannot create {}: {error}", dir.display()));
     }
     let path = dir.join(file);
-    for attempt in 0..RETRIES {
+    let deadline = std::time::Instant::now() + max_wait;
+    loop {
         let file = match open(&path) {
             Ok(file) => file,
             #[cfg(windows)]
             Err(_) if path.exists() => {
-                if attempt + 1 < RETRIES {
-                    std::thread::sleep(RETRY_PAUSE);
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    std::thread::sleep(RETRY_PAUSE.min(remaining));
                     continue;
                 }
                 return Acquire::Occupied(read_owner(&path));
@@ -203,14 +220,19 @@ pub fn acquire_named(dir: &Path, file: &str, version: &str) -> Acquire {
                 }
                 return Acquire::Held(DaemonLock { _file: file, path });
             }
-            Ok(false) if attempt + 1 < RETRIES => std::thread::sleep(RETRY_PAUSE),
-            Ok(false) => return Acquire::Occupied(read_owner(&path)),
+            Ok(false) => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    std::thread::sleep(RETRY_PAUSE.min(remaining));
+                    continue;
+                }
+                return Acquire::Occupied(read_owner(&path));
+            }
             Err(error) => {
                 return Acquire::Unavailable(format!("cannot lock {}: {error}", path.display()))
             }
         }
     }
-    Acquire::Occupied(read_owner(&path))
 }
 
 /// The daemon running against `dir` right now, or `None` when nobody holds
@@ -462,5 +484,36 @@ mod tests {
         assert_eq!(detected.pid, Some(std::process::id()));
         assert_eq!(detected.version.as_deref(), Some("0.2.0"));
         drop(orphan);
+    }
+
+    #[test]
+    fn acquire_named_with_retry_tolerates_handoff_contention_beyond_80ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_file = "ptyd-v6.lock";
+        let first = match acquire_named(dir.path(), lock_file, "0.9.0") {
+            Acquire::Held(lock) => lock,
+            other => panic!("first lock not acquired: {other:?}"),
+        };
+
+        // Release after 180ms (well past the 80ms default window of acquire_named).
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            drop(first);
+        });
+
+        let second =
+            acquire_named_with_retry(dir.path(), lock_file, "1.0.0", Duration::from_millis(1_000));
+        releaser.join().unwrap();
+        let held = match second {
+            Acquire::Held(lock) => lock,
+            other => panic!("expected lock after handoff release, got: {other:?}"),
+        };
+
+        // While held, a short bounded wait still returns Occupied.
+        assert!(matches!(
+            acquire_named_with_retry(dir.path(), lock_file, "1.0.1", Duration::from_millis(50)),
+            Acquire::Occupied(_)
+        ));
+        drop(held);
     }
 }

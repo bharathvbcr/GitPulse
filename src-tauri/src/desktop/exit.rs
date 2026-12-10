@@ -174,6 +174,16 @@ fn request_exit_confirmation<R: Runtime>(app: &AppHandle<R>) -> bool {
 
 static AWAKE_QUIT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// Restores per-quit exit choices to their safe "leave running" defaults so a
+/// later unhandled exit or signal does not inherit a `stop` choice from a quit
+/// that was held, cancelled, or refused.
+pub(crate) fn reset_quit_choices<R: Runtime>(app: &AppHandle<R>) {
+    crate::harness::hosted::reset_exit_choice();
+    if let Some(sessions) = app.try_state::<crate::terminal::TerminalSessions>() {
+        sessions.set_leave_running(true);
+    }
+}
+
 fn complete_quit_decision<R: Runtime>(
     app: &AppHandle<R>,
     origin: Origin,
@@ -181,7 +191,7 @@ fn complete_quit_decision<R: Runtime>(
     awake_refused: bool,
 ) {
     if !approve {
-        crate::harness::hosted::reset_exit_choice();
+        reset_quit_choices(app);
         if awake_refused {
             let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
         }
@@ -244,7 +254,7 @@ fn finalize_with_awake_gate<R: Runtime>(app: &AppHandle<R>, origin: Origin) -> B
                     target: "awake",
                     "Refusing quit because Keep Awake cleanup is incomplete or a privileged command is still running"
                 );
-                crate::harness::hosted::reset_exit_choice();
+                reset_quit_choices(app);
                 let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
                 Begin::AlreadyPending
             }
@@ -368,7 +378,7 @@ pub fn approve<R: Runtime>(app: &AppHandle<R>, apply: impl FnOnce()) {
                             target: "awake",
                             "Refusing quit because Keep Awake cleanup is incomplete or a privileged command is still running"
                         );
-                        crate::harness::hosted::reset_exit_choice();
+                        reset_quit_choices(app);
                         let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
                     }
                 }
@@ -529,5 +539,51 @@ mod tests {
             ExitAnswer::Cancel
         );
         assert!(serde_json::from_str::<ExitAnswer>("\"approve\"").is_err());
+    }
+
+    #[test]
+    fn refused_or_cancelled_quit_restores_terminal_leave_running_to_true() {
+        use crate::harness::hosted::{exit_choice, set_exit_choice, ExitChoice};
+
+        let _serial = crate::harness::sidecar::test_serial();
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .manage(crate::terminal::TerminalSessions::default())
+            .build(crate::context())
+            .unwrap();
+        let handle = app.handle();
+        let sessions = handle.state::<crate::terminal::TerminalSessions>();
+        let gate = &handle.state::<DesktopState>().exit;
+
+        // Simulate cmd_exit_app(terminals="stop", managed="stop") followed by
+        // Keep Awake refusing the quit.
+        sessions.set_leave_running(false);
+        set_exit_choice(ExitChoice::Stop);
+        assert!(!sessions.leaves_sessions_running());
+
+        complete_quit_decision(handle, Origin::Internal, false, true);
+        assert!(
+            sessions.leaves_sessions_running(),
+            "Keep Awake refusal must restore TerminalSessions::leaves_sessions_running() to true"
+        );
+        assert_eq!(exit_choice(), ExitChoice::Leave);
+
+        // Simulate a cancelled quit via settle(false) after Stop was recorded.
+        gate.arm();
+        let _ = gate.open(Origin::Internal);
+        let pending = gate
+            .take_approved(|| {
+                sessions.set_leave_running(false);
+                set_exit_choice(ExitChoice::Stop);
+            })
+            .expect("open request");
+        assert!(!sessions.leaves_sessions_running());
+
+        settle(handle, pending, false);
+        assert!(
+            sessions.leaves_sessions_running(),
+            "cancelled quit must restore TerminalSessions::leaves_sessions_running() to true"
+        );
+        assert_eq!(exit_choice(), ExitChoice::Leave);
     }
 }

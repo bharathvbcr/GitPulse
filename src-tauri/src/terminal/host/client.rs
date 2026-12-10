@@ -2603,12 +2603,21 @@ impl HelloFailure {
     }
 }
 
-/// Waits, at most two seconds, until nothing accepts on `socket`: the host
-/// that held it has exited, so a new one can bind it.
+/// Waits, at most two seconds, until nothing accepts on `socket` and the
+/// protocol lock (`ptyd-v{PROTOCOL}.lock`) in its directory is released: the
+/// host that held both has finished flushing and exited, so a replacement can
+/// acquire the lock and bind the socket immediately.
 fn wait_for_socket_gone(socket: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let lock_file = super::lock_name(PROTOCOL);
+    let dir = socket.parent();
     while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_err() {
+        let socket_gone = UnixStream::connect(socket).is_err();
+        let lock_free = match dir {
+            Some(dir) => matches!(crate::daemon_lock::running_named(dir, &lock_file), Ok(None)),
+            None => true,
+        };
+        if socket_gone && lock_free {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
