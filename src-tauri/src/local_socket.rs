@@ -124,9 +124,81 @@ pub fn bind_private(path: &Path, what: &str) -> Result<UnixListener, String> {
     Ok(listener)
 }
 
-/// The uid on the other end of a connected socket, or `None` when it cannot be
-/// established. `None` is always a refusal.
-pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
+/// Binds a service-account Unix socket at `path` whose parent directory has
+/// `dir_mode` (e.g. `0o750` or `0o755` so authorized local users can traverse
+/// to the socket) and whose socket file has `socket_mode` (e.g. `0o660` or
+/// `0o666`), relying on [`peer_credentials`] for per-connection authentication.
+pub fn bind_service_socket(
+    path: &Path,
+    dir_mode: u32,
+    socket_mode: u32,
+    what: &str,
+) -> Result<UnixListener, String> {
+    if !peer_identity_is_checkable() {
+        return Err(format!(
+            "This platform cannot report a socket peer's user, so the {what} stays closed."
+        ));
+    }
+    let limit = max_path_bytes();
+    if path.as_os_str().len() > limit {
+        return Err(format!(
+            "The {what} path is {} bytes and this system allows {limit}: {}",
+            path.as_os_str().len(),
+            path.display()
+        ));
+    }
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("The {what} path has no directory: {}", path.display()))?;
+    for ancestor in dir.ancestors() {
+        if ancestor.try_exists().map_err(|e| e.to_string())? {
+            crate::storage::hygiene::tree::no_symlinks(ancestor)?;
+            break;
+        }
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    crate::storage::hygiene::tree::no_symlinks(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(dir_mode))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() {
+                return Err(format!(
+                    "{} exists and is not a socket; the {what} stays closed.",
+                    path.display()
+                ));
+            }
+            std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+
+    let listener = crate::procguard::with_inheritance_lock(|| UnixListener::bind(path))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(socket_mode))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(listener)
+}
+
+/// OS-verified credentials of a connected Unix domain socket peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCredentials {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: Option<i32>,
+}
+
+/// Reads the OS-verified credentials (`SO_PEERCRED` on Linux/Android,
+/// `getpeereid` / `LOCAL_PEERPID` on macOS/BSD) of a connected Unix socket
+/// peer. Returns `None` when credentials cannot be verified; callers must treat
+/// `None` as a refusal.
+pub fn peer_credentials(stream: &UnixStream) -> Option<PeerCredentials> {
     let fd = stream.as_raw_fd();
     #[cfg(any(
         target_os = "macos",
@@ -142,7 +214,28 @@ pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
         // SAFETY: `fd` is a live connected socket owned by `stream`, and both
         // out-pointers address initialised locals for the call's duration.
         let ok = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } == 0;
-        return ok.then_some(uid);
+        if !ok {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        let pid = {
+            let mut pid: libc::pid_t = 0;
+            let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+            // SAFETY: `fd` is a live connected socket; buffer and length match `pid_t`.
+            let pid_ok = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_LOCAL,
+                    libc::LOCAL_PEERPID,
+                    std::ptr::addr_of_mut!(pid).cast(),
+                    &mut len,
+                )
+            } == 0;
+            (pid_ok && len as usize == std::mem::size_of::<libc::pid_t>() && pid > 0).then_some(pid)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let pid = None;
+        return Some(PeerCredentials { uid, gid, pid });
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
@@ -163,13 +256,25 @@ pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
                 &mut len,
             )
         } == 0;
-        return (ok && len as usize == std::mem::size_of::<libc::ucred>()).then_some(cred.uid);
+        return (ok && len as usize == std::mem::size_of::<libc::ucred>()).then_some(
+            PeerCredentials {
+                uid: cred.uid,
+                gid: cred.gid,
+                pid: (cred.pid > 0).then_some(cred.pid),
+            },
+        );
     }
     #[allow(unreachable_code)]
     {
         let _ = fd;
         None
     }
+}
+
+/// The uid on the other end of a connected socket, or `None` when it cannot be
+/// established. `None` is always a refusal.
+pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    peer_credentials(stream).map(|c| c.uid)
 }
 
 /// Whether the other end has closed without ever sending a byte.

@@ -1465,6 +1465,7 @@ fn complete_snapshot_with_codeintel(
                 catch_up_failures: 0,
                 history_only_bindings: 0,
                 history_only_bindings_unknown: false,
+                degraded: false,
                 error: error.to_string(),
                 error_code: error.code.to_string(),
                 freshness: crate::ledger::Freshness::unavailable(error.to_string()),

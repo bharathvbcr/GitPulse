@@ -61,6 +61,8 @@ export interface LedgerStatus extends Freshness {
   history_only_bindings: number;
   /** True when that count could not be read, so its 0 is not a count. Absent when known. */
   history_only_bindings_unknown?: boolean;
+  /** True when daemon mode is configured (WAYLODE_AUDIT_SOCKET) but the daemon is unreachable. */
+  degraded?: boolean;
   error: string;
   error_code: string;
 }

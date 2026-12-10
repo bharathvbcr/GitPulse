@@ -13,7 +13,7 @@
 //!   heavy row cannot make a page the transport cannot carry. Markers go
 //!   *inside* the JSON values for the same reason as above.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use super::LedgerEvent;
@@ -268,7 +268,7 @@ pub(crate) struct JsonCut {
 /// What a page cut from a `verdict_json`, recorded as the row's top-level
 /// `verdict_truncated`. The verdict contract admits no member the gate did not
 /// write, so the record is a sibling of the verdict, never inside it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValueCut {
     /// Array elements removed, across every array.
     pub elements_dropped: usize,
