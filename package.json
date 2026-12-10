@@ -49,6 +49,7 @@
     "mcp:install": "cargo install --path src-tauri --bin waylode-mcp --bin waylode-hook --locked --force && node scripts/record-install.mjs",
     "mcp:doctor": "node scripts/check-mcp-install.mjs",
     "gusset:check": "node scripts/gusset-check.mjs",
+    "check:failset": "node scripts/check-failset.mjs",
     "check:ptyd-release": "node scripts/check-ptyd-release.mjs",
     "vendor": "node scripts/vendor-crates.mjs",
     "vendor:check": "node scripts/vendor-crates.mjs --check",

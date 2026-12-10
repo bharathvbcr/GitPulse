@@ -72,7 +72,9 @@ DevMap is the primary index. Before editing, use DevMap impact and source
 inspection to assess callers and risk. Before committing, review the full Git
 diff and query impact/affected tests for the changed symbols. Neither the
 index nor a skill replaces source review, regression tests, or the
-repository's required verification commands.
+repository's required verification commands. Run `bun run check:failset` to
+verify `plugins/waylode/skills/merge-train/failset` (`go vet` and `go test`)
+locally.
 
 Use these installed DevMap skills for code navigation:
 
