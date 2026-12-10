@@ -13,10 +13,10 @@
    */
   import { untrack } from "svelte";
   import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
-  import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
+  import { changedTurns, collectChanges, describeCode, hunksToUnifiedDiff, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
-  import type { MaviHunk, ThreadState } from "../../mavi/types";
-  import MaviHunks from "./MaviHunks.svelte";
+  import type { MaviFileDiffSource, MaviHunk, ThreadState } from "../../mavi/types";
+  import EmbeddedDiffViewer from "../EmbeddedDiffViewer.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
@@ -25,6 +25,7 @@
     thread,
     root,
     sessionId,
+    remote = false,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
@@ -32,6 +33,8 @@
     thread: ThreadState;
     root: string | null;
     sessionId: string | null;
+    /** True for SSH remote threads, which stay on read-only HEAD diff fallback. */
+    remote?: boolean;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
@@ -52,10 +55,18 @@
   let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
 
   /**
-   * Patches of unattributed files, read on demand. Keyed by session, path and
-   * the last turn that moved the file, so a later turn reads it again.
+   * Patches of unattributed files, read on demand. Keyed by session, path,
+   * turn scope, and live/done status so switching turns or finishing a turn
+   * reads that turn's exact ODB tree diff.
    */
-  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">>({});
+  let fetched = $state<
+    Record<
+      string,
+      | { rawPatch: string; hunks: MaviHunk[]; binary: boolean; truncated: boolean; source?: MaviFileDiffSource }
+      | { error: string }
+      | "loading"
+    >
+  >({});
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
@@ -67,8 +78,13 @@
     });
   });
 
+  function turnForPatch(): number | null {
+    return wholeThread ? null : shownTurn;
+  }
+
   function patchKey(change: FileChange): string {
-    return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
+    const scopeKey = wholeThread ? `thread:${change.turns[change.turns.length - 1] ?? 0}` : `turn:${shownTurn}:${liveTurn ? "live" : "done"}`;
+    return `${sessionId ?? ""}:${change.path}:${scopeKey}`;
   }
 
   async function loadPatch(change: FileChange) {
@@ -76,12 +92,18 @@
     if (!sessionId || fetched[key] !== undefined) return;
     fetched[key] = "loading";
     try {
-      const diff = await maviClient.fileDiff(sessionId, change.path);
+      const diff = await maviClient.fileDiff(sessionId, change.path, turnForPatch());
       const parsed = parsePatch(diff.patch);
-      fetched[key] = { ...parsed, truncated: diff.truncated };
+      fetched[key] = { ...parsed, rawPatch: diff.patch, truncated: diff.truncated, source: diff.source };
     } catch (e) {
       fetched[key] = { error: e instanceof Error ? e.message : String(e) };
     }
+  }
+
+  function createTurnContentLoader(turnNumber: number | null): ((filePath: string) => Promise<string | null>) | null {
+    if (remote || !sessionId) return null;
+    const sid = sessionId;
+    return (filePath: string) => maviClient.turnFileContent(sid, filePath, turnNumber);
   }
 
   function toggle(change: FileChange) {
@@ -187,6 +209,11 @@
   {/if}
 
   <div class="flex-1 min-h-0 overflow-y-auto mavi-changes-body">
+    {#if remote}
+      <p class="gp-notice text-micro mx-3 mt-2" data-tone="unknown" data-testid="mavi-ssh-head-fallback-indicator">
+        Remote SSH thread · unattributed diffs use read-only HEAD fallback (per-turn Git trees are local-only).
+      </p>
+    {/if}
     {#if liveTurn && changes.length}
       <p class="text-micro text-textMuted px-3 pt-2.5 pb-1" aria-live="polite">Live: edits appear as the agent makes them; other changes are listed when the turn ends.</p>
     {/if}
@@ -249,14 +276,28 @@
                     <span>· {edit.state === "proposed" ? "proposed, waiting for you" : edit.state === "applying" ? "being applied" : edit.state === "not_applied" ? "not applied" : edit.state}</span>
                   </div>
                   {#if edit.hunks.length}
-                    <MaviHunks hunks={edit.hunks} numbered={!edit.fromInput} maxLines={400} />
+                    <EmbeddedDiffViewer
+                      diffText={hunksToUnifiedDiff(change.path, edit.hunks, { numbered: !edit.fromInput })}
+                      filePath={change.path}
+                      numbered={!edit.fromInput}
+                      loadFileContent={edit.fromInput ? null : createTurnContentLoader(edit.turn)}
+                      readOnly
+                    />
                   {:else}
                     <p class="text-meta text-textMuted">No line changes were reported for this call.</p>
                   {/if}
                 {/each}
               {:else}
                 {@const patch = fetched[patchKey(change)]}
-                <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
+                {#if patch && typeof patch === "object" && "source" in patch && patch.source === "turn_tree"}
+                  <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during turn {shownTurn} outside the agent's edit tools (exact turn snapshot).</p>
+                {:else if patch && typeof patch === "object" && "source" in patch && patch.source === "live_tree"}
+                  <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this live turn outside the agent's edit tools (against turn start).</p>
+                {:else if remote || (patch && typeof patch === "object" && "source" in patch && patch.source === "remote_head")}
+                  <p class="text-micro text-textMuted mt-2 mb-1.5" data-testid="mavi-ssh-patch-fallback-note">Remote SSH thread: read-only diff shown against HEAD.</p>
+                {:else}
+                  <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
+                {/if}
                 {#if patch === "loading" || patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
                 {:else if "error" in patch}
@@ -264,9 +305,15 @@
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}
-                  <p class="text-meta text-textMuted">{change.code?.trim() ? "No textual difference against HEAD." : "The file matches HEAD again."}</p>
+                  <p class="text-meta text-textMuted">{change.code?.trim() ? "No textual difference in this snapshot." : "The file matches its baseline again."}</p>
                 {:else}
-                  <MaviHunks hunks={patch.hunks} maxLines={400} />
+                  <EmbeddedDiffViewer
+                    diffText={patch.rawPatch}
+                    filePath={change.path}
+                    truncated={patch.truncated}
+                    loadFileContent={patch.source === "remote_head" ? null : createTurnContentLoader(turnForPatch())}
+                    readOnly
+                  />
                   {#if patch.truncated}<p class="text-micro text-textMuted mt-1.5">The patch was cut at 256 KiB.</p>{/if}
                 {/if}
               {/if}

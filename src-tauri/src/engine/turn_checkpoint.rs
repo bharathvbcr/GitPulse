@@ -985,32 +985,53 @@ pub fn capture_turn_checkpoint(
     }
 }
 
-fn capture_inner(
-    repo: &Path,
-    request: &CaptureRequest<'_>,
-    cfg: &CaptureConfig,
-) -> Result<CaptureResult, Stop> {
-    let Some(head) = resolve_head(repo)? else {
-        return Err(Stop::Skip(
-            "no commit yet: the branch is unborn, so there is nothing to take a checkpoint on"
-                .into(),
-        ));
-    };
-    let line = resolve_line(repo)?;
+/// Result of capturing a worktree snapshot into a Git ODB tree object without
+/// creating any refs or touching the user's real index, `HEAD`, or branches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TreeCapture {
+    pub tree_oid: String,
+    pub omissions: Omissions,
+}
 
+/// Validates that `path` is a plain relative path inside the worktree: no root,
+/// no `..`, no NUL or line breaks, at most 4096 bytes.
+fn safe_relative_tree_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && !path.contains(['\0', '\n', '\r'])
+        && Path::new(path).components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+}
+
+/// Builds a Git ODB tree object for the current worktree state using a private
+/// temporary index (`core.fsmonitor=false`, `core.splitIndex=false`), `add -u`,
+/// and fail-closed secret-scanned untracked file admission. Never touches the
+/// real index, `HEAD`, or any branch ref.
+fn build_worktree_tree(
+    repo: &Path,
+    cfg: &CaptureConfig,
+    seed_from_head_if_missing: bool,
+) -> Result<(String, Omissions), Stop> {
     let temp = TempIndex::create(cfg.index_dir.as_deref())?;
     let real_index = run_ok(
         repo,
         &["rev-parse", "--path-format=absolute", "--git-path", "index"],
     )?;
     // An index that is absent or cannot be copied is seeded from HEAD instead:
-    // never an empty index, which would read as "every tracked file deleted".
+    // never an empty index when HEAD exists, which would read as "every tracked
+    // file deleted".
     if !matches!(temp.seed_from(Path::new(&real_index)), Ok(true)) {
         let _ = std::fs::write(&temp.path, b"");
-        let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
-        args.extend(["read-tree", "HEAD"]);
-        git_with_index(repo, &temp.path, &args, b"")
-            .map_err(|e| Stop::Fail(e.message().to_string()))?;
+        if seed_from_head_if_missing {
+            let mut args: Vec<&str> = STAGING_FLAGS.to_vec();
+            args.extend(["read-tree", "HEAD"]);
+            git_with_index(repo, &temp.path, &args, b"")
+                .map_err(|e| Stop::Fail(e.message().to_string()))?;
+        }
     }
 
     // A parked merge, rebase or cherry-pick leaves unmerged entries, which
@@ -1051,6 +1072,188 @@ fn capture_inner(
     let tree = String::from_utf8_lossy(&tree_out).trim().to_string();
     validate_oid(&tree).map_err(|e| Stop::Fail(e.message().to_string()))?;
     drop(temp);
+    Ok((tree, omissions))
+}
+
+/// Captures the current worktree state into an ODB tree object using a private
+/// temporary index, without creating any refs or touching the real index/HEAD.
+pub fn capture_worktree_tree(repo: &Path, cfg: &CaptureConfig) -> Result<TreeCapture, String> {
+    let validated =
+        validate_repo_git_safe(&repo.to_string_lossy()).map_err(|e| e.message().to_string())?;
+    let has_head = resolve_head(&validated)?.is_some();
+    match build_worktree_tree(&validated, cfg, has_head) {
+        Ok((tree_oid, omissions)) => Ok(TreeCapture {
+            tree_oid,
+            omissions,
+        }),
+        Err(Stop::Skip(reason)) | Err(Stop::Fail(reason)) => Err(reason),
+    }
+}
+
+/// Diffs a single file between two Git ODB tree OIDs (`start_tree..end_tree`),
+/// bounded to `max_bytes` and secret-redacted. Returns `(patch, truncated)`.
+pub fn diff_tree_to_tree(
+    repo: &Path,
+    start_tree: &str,
+    end_tree: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), String> {
+    validate_oid(start_tree).map_err(|e| e.message().to_string())?;
+    validate_oid(end_tree).map_err(|e| e.message().to_string())?;
+    if !safe_relative_tree_path(path) {
+        return Err("That path is not inside this worktree.".into());
+    }
+    let validated =
+        validate_repo_git_safe(&repo.to_string_lossy()).map_err(|e| e.message().to_string())?;
+    let (text, incomplete) = git_text_capped(
+        &validated,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            start_tree,
+            end_tree,
+            "--",
+            path,
+        ],
+        max_bytes,
+    )
+    .map_err(|e| e.message().to_string())?;
+    Ok((dc_redact::redact_secrets(&text), incomplete.is_some()))
+}
+
+/// Diffs a single file between a start tree OID and the current worktree (for a
+/// live, in-progress turn), including newly created untracked files absent from
+/// `start_tree`. Bounded to `max_bytes` and secret-redacted.
+pub fn diff_tree_to_worktree(
+    repo: &Path,
+    start_tree: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), String> {
+    validate_oid(start_tree).map_err(|e| e.message().to_string())?;
+    if !safe_relative_tree_path(path) {
+        return Err("That path is not inside this worktree.".into());
+    }
+    let validated =
+        validate_repo_git_safe(&repo.to_string_lossy()).map_err(|e| e.message().to_string())?;
+    let (mut text, incomplete) = git_text_capped(
+        &validated,
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--no-renames",
+            start_tree,
+            "--",
+            path,
+        ],
+        max_bytes,
+    )
+    .map_err(|e| e.message().to_string())?;
+    let mut truncated = incomplete.is_some();
+
+    if text.is_empty() && validated.join(path).is_file() {
+        let spec = format!("{start_tree}:{path}");
+        let in_start_tree = run(&validated, &["cat-file", "-e", &spec])
+            .map(|r| r.success)
+            .unwrap_or(false);
+        if !in_start_tree {
+            // Newly created untracked file during a live turn: `git diff --no-index`
+            // exits 1 when the files differ, so use `git_captured` and cap manually.
+            let finished = git_captured(
+                &validated,
+                &[
+                    "diff",
+                    "--no-index",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "--no-renames",
+                    "--",
+                    "/dev/null",
+                    path,
+                ],
+            )
+            .map_err(|e| e.message().to_string())?;
+            truncated = finished.stdout.len() > max_bytes || finished.incomplete.is_some();
+            let slice = &finished.stdout[..finished.stdout.len().min(max_bytes)];
+            text = String::from_utf8_lossy(slice).into_owned();
+        }
+    }
+    Ok((dc_redact::redact_secrets(&text), truncated))
+}
+
+/// Reads `<tree_oid>:<path>` from the local Git ODB for turn-scoped context
+/// expansion. Returns `Ok(None)` when the path does not exist in that tree, is
+/// binary (contains NUL bytes), or exceeds `max_bytes`.
+pub fn read_tree_file(
+    repo: &Path,
+    tree_oid: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    validate_oid(tree_oid).map_err(|e| e.message().to_string())?;
+    if !safe_relative_tree_path(path) {
+        return Err("That path is not inside this worktree.".into());
+    }
+    let validated =
+        validate_repo_git_safe(&repo.to_string_lossy()).map_err(|e| e.message().to_string())?;
+    let spec = format!("{tree_oid}:{path}");
+    let finished = git_captured(&validated, &["cat-file", "-p", &spec])
+        .map_err(|e| e.message().to_string())?;
+    if !finished.success {
+        return Ok(None);
+    }
+    if finished.incomplete.is_some()
+        || finished.stdout.len() > max_bytes
+        || finished.stdout.contains(&0)
+    {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&finished.stdout).into_owned()))
+}
+
+/// Reads a text file from the current worktree for live-turn context expansion.
+/// Returns `Ok(None)` when absent, binary, non-regular, or larger than `max_bytes`.
+pub fn read_worktree_file(
+    repo: &Path,
+    path: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    if !safe_relative_tree_path(path) {
+        return Err("That path is not inside this worktree.".into());
+    }
+    let validated =
+        validate_repo_git_safe(&repo.to_string_lossy()).map_err(|e| e.message().to_string())?;
+    let full = validated.join(path);
+    match read_regular_bounded(&full, max_bytes as u64) {
+        Ok(Some(bytes)) if !bytes.contains(&0) => {
+            Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+        }
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Ok(None),
+    }
+}
+
+fn capture_inner(
+    repo: &Path,
+    request: &CaptureRequest<'_>,
+    cfg: &CaptureConfig,
+) -> Result<CaptureResult, Stop> {
+    let Some(head) = resolve_head(repo)? else {
+        return Err(Stop::Skip(
+            "no commit yet: the branch is unborn, so there is nothing to take a checkpoint on"
+                .into(),
+        ));
+    };
+    let line = resolve_line(repo)?;
+    let (tree, omissions) = build_worktree_tree(repo, cfg, true)?;
 
     let own_prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(repo, &own_prefix)?;

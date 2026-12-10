@@ -51,10 +51,14 @@ export interface MaviReplay {
   readonly summary: MaviSummary;
 }
 
+/** Where a Mavi file diff came from (`MaviFileDiff::source` in mod.rs). */
+export type MaviFileDiffSource = "turn_tree" | "live_tree" | "head" | "remote_head";
+
 /** `MaviFileDiff` in mod.rs (`cmd_mavi_file_diff`). */
 export interface MaviFileDiff {
   readonly patch: string;
   readonly truncated: boolean;
+  readonly source?: MaviFileDiffSource;
 }
 
 /** `MaviProbeKind` in src-tauri/src/mavi/ssh.rs. */

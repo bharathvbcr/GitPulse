@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch } from "./changes";
+import {
+  allTurnTotals,
+  changedTurns,
+  collectChanges,
+  describeCode,
+  hasAnyChange,
+  hunksFromInput,
+  hunksToUnifiedDiff,
+  parsePatch,
+} from "./changes";
 import { applyLine, emptyThread } from "./reduce";
 
 describe("parsePatch", () => {
@@ -80,5 +89,41 @@ describe("collectChanges on an SSH thread", () => {
     expect(state.items.filter((i) => i.kind === "notice")).toEqual([]);
     applyLine(state, JSON.stringify({ type: "mavi_user", text: "b", turn: 2, baseline: "unavailable" }));
     expect(state.items.filter((i) => i.kind === "notice")).toHaveLength(1);
+  });
+});
+
+describe("hunksFromInput and hunksToUnifiedDiff", () => {
+  it("preserves proposed edits exceeding 400 lines without truncation", () => {
+    const content = Array.from({ length: 650 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");
+    const hunks = hunksFromInput({ name: "Write", input: { content } });
+    expect(hunks).toHaveLength(1);
+    expect(hunks[0]!.newLines).toBe(650);
+    expect(hunks[0]!.lines).toHaveLength(650);
+    expect(hunks[0]!.lines[0]).toBe("+export const line1 = 1;");
+    expect(hunks[0]!.lines[649]).toBe("+export const line650 = 650;");
+  });
+
+  it("converts MaviHunk[] into unified diff text for attributed and proposed edits", () => {
+    const numbered = hunksToUnifiedDiff("src/app.ts", [
+      { oldStart: 5, oldLines: 1, newStart: 5, newLines: 2, lines: ["-old", "+new1", "+new2"] },
+    ]);
+    expect(numbered).toBe(
+      [
+        "diff --git a/src/app.ts b/src/app.ts",
+        "--- a/src/app.ts",
+        "+++ b/src/app.ts",
+        "@@ -5,1 +5,2 @@",
+        "-old",
+        "+new1",
+        "+new2",
+      ].join("\n"),
+    );
+
+    const proposed = hunksToUnifiedDiff(
+      "src/app.ts",
+      [{ oldStart: 0, oldLines: 1, newStart: 0, newLines: 1, lines: ["-a", "+b"] }],
+      { numbered: false },
+    );
+    expect(proposed).toContain("@@ -0,1 +0,1 @@ Proposed");
   });
 });
