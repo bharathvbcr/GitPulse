@@ -60,6 +60,7 @@
   let gate = $state<HandoffGate>({ ok: false, reason: "" });
   let busy = $state(false);
   let pending = $state(false);
+  let waiting = $state(false);
   /**
    * Set once the store has accepted a preparation.
    *
@@ -133,6 +134,7 @@
         onGate={(next) => { gate = next; }}
         onBusy={(next) => { busy = next; }}
         onPending={(next) => { pending = next; }}
+        onWaiting={(next) => { waiting = next; }}
         onPrepared={() => { prepared = true; }}
       />
     </div>
@@ -141,6 +143,10 @@
       {#if prepared}
         <span class="meta gate">{busy ? "Run prepared and starting. Closing this sheet does not stop it." : "Run prepared. Resume or cancel it from this task's Agents tab."}</span>
         <button type="button" class="gp-btn" data-variant="primary" onclick={onClose}>Done</button>
+      {:else if waiting}
+        <span class="meta gate">Keep this sheet open to auto-launch when pressure clears</span>
+        <button type="button" class="gp-btn" data-variant="secondary" disabled={busy} onclick={onClose}>Cancel</button>
+        <button type="button" class="gp-btn" data-variant="primary" disabled>Waiting…</button>
       {:else}
         <span class="meta gate">{gate.ok ? `${shortcutTextLabel("⌘↩", $hostPlatform.os)} to run` : gate.reason}</span>
         <button type="button" class="gp-btn" data-variant="secondary" disabled={busy} onclick={onClose}>Cancel</button>
