@@ -715,6 +715,105 @@ describe("formatFailedCoverageDiagnostics", () => {
         "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
       ),
     ).toContain("@vitest/coverage-v8");
+    expect(
+      classifyCoverageFailure(
+        "npx --no-install vitest run --coverage",
+        "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-istanbul'",
+      ),
+    ).toEqual({ kind: "vitest_provider_missing" });
+    // Bare MISSING DEPENDENCY for an unrelated package must not be misclassified
+    // as a missing Vitest coverage provider.
+    expect(
+      classifyCoverageFailure(
+        "pytest --cov",
+        "MISSING DEPENDENCY: cannot import requests",
+      ),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure(
+        "npx --no-install vitest run --coverage",
+        "MISSING DEPENDENCY  Cannot find dependency 'jsdom'",
+      ),
+    ).toBeNull();
+  });
+
+  it("classifies missing pytest-cov plugin when pytest rejects --cov", () => {
+    const detail = "pytest: error: unrecognized arguments: --cov --cov-report=xml";
+    expect(classifyCoverageFailure(".venv/bin/python -m pytest --cov --cov-report=xml", detail)).toEqual({
+      kind: "pytest_cov_missing",
+    });
+    expect(coverageFailureHint("pytest --cov", detail)).toContain("pytest-cov");
+  });
+
+  it("does not misclassify standalone React warnings as test suite failures", () => {
+    expect(
+      classifyCoverageFailure(
+        "npm run coverage",
+        "Warning: An update to App inside a test was not wrapped in act(...)",
+      ),
+    ).toBeNull();
+    expect(
+      classifyCoverageFailure(
+        "npm run coverage",
+        "Warning: React does not recognize the `featureKey` prop on a DOM element.",
+      ),
+    ).toBeNull();
+  });
+
+  it("recognizes test suite failure markers across Rust, PHPUnit, RSpec, .NET, Swift, and Dart", () => {
+    const cases: [string, string, boolean][] = [
+      [
+        "cargo llvm-cov --workspace --lcov --output-path lcov.info",
+        "test result: FAILED. 12 passed; 1 failed; 0 ignored",
+        true,
+      ],
+      [
+        "cargo nextest run",
+        "        FAIL [   0.042s] crate::tests::broken_case",
+        false,
+      ],
+      [
+        "vendor/bin/phpunit --coverage-clover clover.xml",
+        "FAILURES!\nTests: 10, Assertions: 12, Failures: 1.",
+        false,
+      ],
+      [
+        "bundle exec rspec",
+        "14 examples, 2 failures",
+        false,
+      ],
+      [
+        'dotnet test --collect:"XPlat Code Coverage"',
+        "Failed!  - Failed:     1, Passed:     8, Skipped:     0, Total:     9",
+        true,
+      ],
+      [
+        "swift test --enable-code-coverage",
+        "Test Case 'MyTests.testBroken' failed (0.012 seconds).",
+        true,
+      ],
+      [
+        "dart test --coverage=coverage",
+        "00:02 +4 -1: test/app_test.dart: breaks [E]\nSome tests failed.",
+        true,
+      ],
+    ];
+    for (const [command, detail, generatorRan] of cases) {
+      expect(classifyCoverageFailure(command, detail)).toEqual({
+        kind: "tests_failed",
+        generatorRan,
+      });
+    }
+  });
+
+  it("marks generatorRan true for pnpm, yarn, and bun run scripts", () => {
+    const detail = "Test Files  1 failed | 4 passed (5)";
+    for (const cmd of ["pnpm run coverage", "yarn run test:coverage", "bun run coverage"]) {
+      expect(classifyCoverageFailure(cmd, detail)).toEqual({
+        kind: "tests_failed",
+        generatorRan: true,
+      });
+    }
   });
 
   // Both captured on 2026-10-01 from one repository whose Coverage page showed

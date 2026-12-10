@@ -308,4 +308,54 @@ describe("recovery command shapes (backend contract)", () => {
       "--ignore=bench/stress_test.py",
     ]);
   });
+
+  it("builds the non-mutating coverage run -m pytest fallback when coverage is available", () => {
+    const missingCov = "pytest: error: unrecognized arguments: --cov --cov-report=xml";
+
+    // Without pythonCoverageAvailable, no fallback is planned.
+    expect(planCoverageRecovery(PYTEST, missingCov, { repoPath: REPO })).toBeNull();
+
+    // With pythonCoverageAvailable and venv python -m pytest, emits two read-only steps.
+    const venvPlan = planCoverageRecovery(
+      [".venv/bin/python", "-m", "pytest", "--cov", "--cov-report=xml", "tests/"],
+      missingCov,
+      { repoPath: REPO, pythonCoverageAvailable: true },
+    );
+    expect(venvPlan).not.toBeNull();
+    expect(venvPlan!.mode).toBe("all");
+    expect(venvPlan!.limitation).toBeNull();
+    expect(venvPlan!.steps.map((s) => s.argv)).toEqual([
+      [".venv/bin/python", "-m", "coverage", "run", "-m", "pytest", "tests/"],
+      [".venv/bin/python", "-m", "coverage", "xml"],
+    ]);
+
+    // With bare pytest, emits bare coverage commands.
+    const barePlan = planCoverageRecovery(
+      ["pytest", "--cov=src", "--cov-report", "xml", "-q"],
+      missingCov,
+      { repoPath: REPO, pythonCoverageAvailable: true },
+    );
+    expect(barePlan!.steps.map((s) => s.argv)).toEqual([
+      ["coverage", "run", "-m", "pytest", "-q"],
+      ["coverage", "xml"],
+    ]);
+
+    // Never recurses if already running via coverage.
+    expect(
+      planCoverageRecovery(
+        ["coverage", "run", "-m", "pytest", "--cov"],
+        missingCov,
+        { repoPath: REPO, pythonCoverageAvailable: true },
+      ),
+    ).toBeNull();
+
+    // Never plans mutating install commands for vitest_provider_missing.
+    expect(
+      planCoverageRecovery(
+        ["npx", "--no-install", "vitest", "run", "--coverage"],
+        "MISSING DEPENDENCY  Cannot find dependency '@vitest/coverage-v8'",
+        { repoPath: REPO },
+      ),
+    ).toBeNull();
+  });
 });
