@@ -13,6 +13,7 @@ export const colors = {
   warningBg: "#451A03",
   danger: "#EF4444",
   dangerBg: "#450A0A",
+  dangerText: "#FCA5A5",
   info: "#60A5FA",
   infoBg: "#172554",
   diffAddBg: "#06331F",

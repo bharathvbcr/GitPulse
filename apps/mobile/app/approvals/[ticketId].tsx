@@ -1,9 +1,10 @@
 import { useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { StyleSheet, Text, View } from "react-native";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import type { NativeApprovalSheetOutcome } from "@waylode/crypto";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
+import { Button, MonoText, ScreenLayout } from "@/ui";
 
 /**
  * Approval Queue Detail & Native Hardware-Signed Sheet Trigger (Opus M1, M2, M3, P0-4).
@@ -26,16 +27,19 @@ export default function ApprovalTicketScreen() {
 
   if (!ticket) {
     return (
-      <View style={styles.emptyWrap}>
+      <ScreenLayout scroll={false} keyboardAvoiding={false} style={styles.emptyWrap}>
         <Text style={styles.emptyTitle}>Ticket No Longer Pending</Text>
         <Text style={styles.emptyBody}>
           This approval request was already resolved locally on desktop, cancelled (user returned
           or pressed Esc/Ctrl-C), or expired.
         </Text>
-        <Pressable style={styles.backBtn} onPress={() => router.back()}>
-          <Text style={styles.btnText}>Return to Inbox</Text>
-        </Pressable>
-      </View>
+        <Button
+          variant="secondary"
+          fullWidth
+          label="Return to Inbox"
+          onPress={() => router.back()}
+        />
+      </ScreenLayout>
     );
   }
 
@@ -52,7 +56,7 @@ export default function ApprovalTicketScreen() {
   const expiresInSec = Math.max(0, ticket.expires_at - Math.floor(Date.now() / 1000));
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <ScreenLayout keyboardAvoiding={false}>
       <View style={styles.card}>
         <Text style={styles.kicker}>
           {ticket.harness.toUpperCase()} • {ticket.channel}
@@ -62,13 +66,13 @@ export default function ApprovalTicketScreen() {
         {ticket.summary && <Text style={styles.summary}>{ticket.summary}</Text>}
 
         <View style={styles.metaBlock}>
-          <Text style={styles.metaRow}>Repo: {ticket.repo_label ?? ticket.cwd}</Text>
-          <Text style={styles.metaRow}>CWD: {ticket.cwd}</Text>
-          <Text style={styles.metaRow}>Dedup Key: {ticket.dedup_key}</Text>
-          <Text style={styles.metaRow}>
+          <MonoText style={styles.metaRow}>Repo: {ticket.repo_label ?? ticket.cwd}</MonoText>
+          <MonoText style={styles.metaRow}>CWD: {ticket.cwd}</MonoText>
+          <MonoText style={styles.metaRow}>Dedup Key: {ticket.dedup_key}</MonoText>
+          <MonoText style={styles.metaRow}>
             input_sha256: {ticket.input_sha256.slice(0, 20)}…
-          </Text>
-          <Text style={styles.metaRow}>Expires in: {expiresInSec}s</Text>
+          </MonoText>
+          <MonoText style={styles.metaRow}>Expires in: {expiresInSec}s</MonoText>
         </View>
 
         <View style={styles.securityNotice}>
@@ -81,17 +85,19 @@ export default function ApprovalTicketScreen() {
           </Text>
         </View>
 
-        <Pressable
-          style={[styles.launchBtn, busy && styles.disabled]}
+        <Button
+          variant="success"
+          fullWidth
+          style={styles.launchBtn}
           disabled={busy}
-          onPress={handleOpenNativeSheet}
-        >
-          <Text style={styles.btnText}>
-            {busy
+          loading={busy}
+          label={
+            busy
               ? "Waiting for Biometric Signature..."
-              : "Inspect Full Payload & Decide (Native Sheet)"}
-          </Text>
-        </Pressable>
+              : "Inspect Full Payload & Decide (Native Sheet)"
+          }
+          onPress={handleOpenNativeSheet}
+        />
 
         {outcome && (
           <View style={styles.outcomeBox}>
@@ -114,27 +120,17 @@ export default function ApprovalTicketScreen() {
           </View>
         )}
       </View>
-    </ScrollView>
+    </ScreenLayout>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
-  content: { padding: spacing.lg },
   emptyWrap: {
-    flex: 1,
-    backgroundColor: colors.bg,
     justifyContent: "center",
     padding: spacing.xl,
   },
   emptyTitle: { color: colors.text, fontSize: 18, fontWeight: "800", marginBottom: spacing.sm },
   emptyBody: { color: colors.textMuted, fontSize: 14, lineHeight: 20, marginBottom: spacing.lg },
-  backBtn: {
-    backgroundColor: colors.surfaceElevated,
-    paddingVertical: spacing.md,
-    borderRadius: radii.md,
-    alignItems: "center",
-  },
   card: {
     backgroundColor: colors.surface,
     borderWidth: 1,
@@ -152,7 +148,7 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     gap: 4,
   },
-  metaRow: { color: colors.textMuted, fontFamily: "Courier", fontSize: 12 },
+  metaRow: { color: colors.textMuted, fontSize: 12 },
   securityNotice: {
     marginTop: spacing.md,
     backgroundColor: colors.infoBg,
@@ -165,13 +161,7 @@ const styles = StyleSheet.create({
   securityText: { color: colors.text, fontSize: 12, lineHeight: 18 },
   launchBtn: {
     marginTop: spacing.lg,
-    backgroundColor: colors.success,
-    paddingVertical: spacing.md + 2,
-    borderRadius: radii.md,
-    alignItems: "center",
   },
-  disabled: { opacity: 0.5 },
-  btnText: { color: colors.text, fontWeight: "800", fontSize: 15 },
   outcomeBox: {
     marginTop: spacing.md,
     backgroundColor: colors.surfaceElevated,
@@ -180,5 +170,5 @@ const styles = StyleSheet.create({
   },
   outcomeTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
   outcomeText: { color: colors.textMuted, fontSize: 12, marginTop: 4 },
-  errorText: { color: colors.danger, fontSize: 12, marginTop: 4 },
+  errorText: { color: colors.dangerText, fontSize: 12, marginTop: 4 },
 });

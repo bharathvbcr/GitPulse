@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { StyleSheet, Text, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { FlashList } from "@shopify/flash-list";
 import {
   parseUnifiedDiffToFlatLines,
@@ -7,8 +8,11 @@ import {
 } from "../diff/mobileDiff";
 import type { DiffHunkFile } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
+import { MonoText } from "../ui";
 
 export function DiffHunkList({ files }: { files: readonly DiffHunkFile[] }) {
+  const insets = useSafeAreaInsets();
+
   const rows = useMemo<AnnotatedDiffLine[]>(() => {
     const flattened: AnnotatedDiffLine[] = [];
     for (const file of files) {
@@ -24,7 +28,7 @@ export function DiffHunkList({ files }: { files: readonly DiffHunkFile[] }) {
 
   if (rows.length === 0) {
     return (
-      <View style={styles.empty}>
+      <View style={[styles.empty, { marginBottom: Math.max(spacing.lg, insets.bottom) }]}>
         <Text style={styles.emptyText}>No uncommitted diff hunks in this session.</Text>
       </View>
     );
@@ -35,6 +39,9 @@ export function DiffHunkList({ files }: { files: readonly DiffHunkFile[] }) {
       <FlashList
         data={rows}
         keyExtractor={(item: AnnotatedDiffLine) => item.id}
+        contentContainerStyle={{
+          paddingBottom: Math.max(spacing.lg, insets.bottom + spacing.sm),
+        }}
         renderItem={({ item }: { item: AnnotatedDiffLine }) => <DiffLineRow line={item} />}
       />
     </View>
@@ -49,20 +56,25 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
         ? colors.diffDelBg
         : line.type === "hdr"
           ? colors.diffHdrBg
-          : "transparent";
+          : line.type === "meta"
+            ? colors.surface
+            : "transparent";
 
   const prefix = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
 
   return (
     <View style={[styles.row, { backgroundColor: rowBg }]}>
-      <Text style={styles.gutter}>
+      <MonoText style={styles.gutter}>
         {line.oldNo ?? ""} {line.newNo ?? ""}
-      </Text>
-      <Text style={styles.code} numberOfLines={0}>
+      </MonoText>
+      <MonoText
+        style={[styles.code, line.type === "meta" && styles.metaCode]}
+        numberOfLines={0}
+      >
         {line.type !== "meta" && line.type !== "hdr" ? prefix : ""}
         {line.segments
           ? line.segments.map((seg, idx) => (
-              <Text
+              <MonoText
                 key={idx}
                 style={
                   seg.kind === "Added"
@@ -73,24 +85,21 @@ function DiffLineRow({ line }: { line: AnnotatedDiffLine }) {
                 }
               >
                 {seg.text}
-              </Text>
+              </MonoText>
             ))
           : line.content}
-      </Text>
+      </MonoText>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    height: 360,
+    flex: 1,
     backgroundColor: colors.bg,
-    borderRadius: radii.md,
-    borderWidth: 1,
-    borderColor: colors.border,
-    overflow: "hidden",
   },
   empty: {
+    margin: spacing.lg,
     padding: spacing.lg,
     backgroundColor: colors.surface,
     borderRadius: radii.md,
@@ -108,15 +117,17 @@ const styles = StyleSheet.create({
   },
   gutter: {
     width: 56,
-    fontFamily: "Courier",
     fontSize: 11,
     color: colors.textDim,
   },
   code: {
     flex: 1,
-    fontFamily: "Courier",
     fontSize: 12,
     color: colors.text,
+  },
+  metaCode: {
+    fontWeight: "700",
+    color: colors.accent,
   },
   wordAdd: {
     backgroundColor: colors.diffAddWordBg,

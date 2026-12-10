@@ -11,6 +11,7 @@ import {
 } from "@/protocol/types";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
+import { Button, Chip, MonoText, ScreenLayout } from "@/ui";
 
 type InboxFilter = "all" | "approvals" | "attention" | "gaps" | HarnessKind;
 
@@ -44,28 +45,26 @@ export default function UnifiedInboxScreen() {
   }, [state.sessions, filter]);
 
   return (
-    <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
+    <ScreenLayout keyboardAvoiding={false}>
       {/* Connection & Header Bar */}
       <View style={styles.topBar}>
-        <View>
-          <Text style={styles.connStatus}>
+        <View style={styles.connWrap}>
+          <Text style={styles.connStatus} numberOfLines={1}>
             Relay: {state.connectionState.toUpperCase()}
             {state.resyncing ? " • RESYNCING" : ""}
           </Text>
-          <Text style={styles.epochMeta}>
+          <MonoText style={styles.epochMeta} numberOfLines={1}>
             epoch {state.hostEpoch} • seq {state.lastSeq}
-          </Text>
+          </MonoText>
         </View>
         <View style={styles.topActions}>
-          <Pressable style={styles.smallBtn} onPress={resyncNow}>
-            <Text style={styles.smallBtnText}>Resync</Text>
-          </Pressable>
-          <Pressable
-            style={[styles.smallBtn, styles.accentBtn]}
+          <Button size="sm" variant="secondary" label="Resync" onPress={resyncNow} />
+          <Button
+            size="sm"
+            variant="secondaryAccent"
+            label="Pair / Devices"
             onPress={() => router.push("/pair")}
-          >
-            <Text style={styles.smallBtnText}>Pair / Devices</Text>
-          </Pressable>
+          />
         </View>
       </View>
 
@@ -84,9 +83,12 @@ export default function UnifiedInboxScreen() {
         >
           <View style={styles.bannerHeader}>
             <Text style={styles.bannerTitle}>{banner.title}</Text>
-            <Pressable onPress={() => dismissBanner(banner.id)}>
-              <Text style={styles.dismiss}>Dismiss</Text>
-            </Pressable>
+            <Button
+              size="sm"
+              variant="ghost"
+              label="Dismiss"
+              onPress={() => dismissBanner(banner.id)}
+            />
           </View>
           <Text style={styles.bannerMsg}>{banner.message}</Text>
         </View>
@@ -99,27 +101,33 @@ export default function UnifiedInboxScreen() {
             Pending Hardware-Signed Approvals ({state.openTickets.length})
           </Text>
           {state.openTickets.map((ticket) => (
-            <Pressable
-              key={ticket.ticket_id}
-              style={styles.ticketCard}
-              onPress={() =>
-                router.push({
-                  pathname: "/approvals/[ticketId]",
-                  params: { ticketId: ticket.ticket_id },
-                })
-              }
-            >
+            <View key={ticket.ticket_id} style={styles.ticketCard}>
               <View style={styles.rowBetween}>
-                <Text style={styles.ticketTool}>{ticket.tool_name}</Text>
+                <Text style={styles.ticketTool} numberOfLines={1}>
+                  {ticket.tool_name}
+                </Text>
                 <Text style={styles.ticketHarness}>{ticket.harness.toUpperCase()}</Text>
               </View>
               <Text style={styles.ticketSummary} numberOfLines={2}>
                 {ticket.summary ?? ticket.cwd}
               </Text>
-              <Text style={styles.ticketHash}>
-                sha256: {ticket.input_sha256.slice(0, 16)}… • Tap to inspect full bytes
-              </Text>
-            </Pressable>
+              <MonoText style={styles.ticketHash} numberOfLines={1} ellipsizeMode="middle">
+                sha256: {ticket.input_sha256.slice(0, 16)}…
+              </MonoText>
+              <Button
+                size="sm"
+                variant="warning"
+                fullWidth
+                style={styles.ticketAction}
+                label="Inspect Full Bytes & Decide"
+                onPress={() =>
+                  router.push({
+                    pathname: "/approvals/[ticketId]",
+                    params: { ticketId: ticket.ticket_id },
+                  })
+                }
+              />
+            </View>
           ))}
         </View>
       )}
@@ -142,15 +150,12 @@ export default function UnifiedInboxScreen() {
         contentContainerStyle={styles.filterRow}
       >
         {FILTERS.map((f) => (
-          <Pressable
+          <Chip
             key={f.id}
-            style={[styles.filterChip, filter === f.id && styles.filterChipActive]}
+            label={f.label}
+            selected={filter === f.id}
             onPress={() => setFilter(f.id)}
-          >
-            <Text style={[styles.filterText, filter === f.id && styles.filterTextActive]}>
-              {f.label}
-            </Text>
-          </Pressable>
+          />
         ))}
       </ScrollView>
 
@@ -173,6 +178,8 @@ export default function UnifiedInboxScreen() {
             return (
               <Pressable
                 key={session.session_key}
+                accessibilityRole="button"
+                accessibilityLabel={`Open session ${session.repo_label}: ${session.title}`}
                 style={styles.sessionCard}
                 onPress={() =>
                   router.push({
@@ -182,16 +189,22 @@ export default function UnifiedInboxScreen() {
                 }
               >
                 <View style={styles.rowBetween}>
-                  <Text style={styles.repoName}>{session.repo_label}</Text>
-                  <Text style={styles.harnessTag}>
+                  <Text style={styles.repoName} numberOfLines={1}>
+                    {session.repo_label}
+                  </Text>
+                  <Text style={styles.harnessTag} numberOfLines={1}>
                     {session.harness.toUpperCase()} • {session.presence}
                   </Text>
                 </View>
 
                 <Text style={styles.sessionTitle}>{session.title}</Text>
-                <Text style={styles.branchText}>
+                <MonoText
+                  style={styles.branchText}
+                  numberOfLines={1}
+                  ellipsizeMode="middle"
+                >
                   {session.branch ?? "detached"} • {session.worktree_path}
-                </Text>
+                </MonoText>
 
                 <View style={styles.badgesWrap}>
                   {badges.map((badge) => (
@@ -212,32 +225,23 @@ export default function UnifiedInboxScreen() {
           })
         )}
       </View>
-    </ScrollView>
+    </ScreenLayout>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: colors.bg },
-  content: { padding: spacing.lg, paddingBottom: 48 },
   topBar: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    flexWrap: "wrap",
+    gap: spacing.sm,
     marginBottom: spacing.md,
   },
+  connWrap: { flexShrink: 1 },
   connStatus: { fontSize: 12, fontWeight: "800", color: colors.accent },
-  epochMeta: { fontSize: 11, fontFamily: "Courier", color: colors.textDim },
-  topActions: { flexDirection: "row", gap: spacing.sm },
-  smallBtn: {
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs + 2,
-  },
-  accentBtn: { borderColor: colors.accent },
-  smallBtnText: { color: colors.text, fontSize: 12, fontWeight: "700" },
+  epochMeta: { fontSize: 11, color: colors.textMuted, marginTop: 2 },
+  topActions: { flexDirection: "row", flexWrap: "wrap", gap: spacing.sm },
   banner: {
     borderRadius: radii.md,
     borderWidth: 1,
@@ -247,9 +251,14 @@ const styles = StyleSheet.create({
   bannerWarn: { backgroundColor: colors.warningBg, borderColor: colors.warning },
   bannerError: { backgroundColor: colors.dangerBg, borderColor: colors.danger },
   bannerInfo: { backgroundColor: colors.infoBg, borderColor: colors.info },
-  bannerHeader: { flexDirection: "row", justifyContent: "space-between", marginBottom: 4 },
-  bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13 },
-  dismiss: { color: colors.textMuted, fontSize: 12 },
+  bannerHeader: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+    marginBottom: 4,
+  },
+  bannerTitle: { color: colors.text, fontWeight: "800", fontSize: 13, flex: 1, flexShrink: 1 },
   bannerMsg: { color: colors.text, fontSize: 12, lineHeight: 17 },
   section: { marginTop: spacing.md },
   sectionTitle: {
@@ -268,23 +277,13 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.sm,
   },
-  ticketTool: { color: colors.warning, fontWeight: "800", fontSize: 15 },
-  ticketHarness: { color: colors.textMuted, fontWeight: "700", fontSize: 11 },
+  ticketTool: { color: colors.warning, fontWeight: "800", fontSize: 15, flexShrink: 1 },
+  ticketHarness: { color: colors.textMuted, fontWeight: "700", fontSize: 11, flexShrink: 0 },
   ticketSummary: { color: colors.text, fontSize: 13, marginTop: 4 },
-  ticketHash: { color: colors.textMuted, fontFamily: "Courier", fontSize: 11, marginTop: 6 },
+  ticketHash: { color: colors.textMuted, fontSize: 11, marginTop: 6 },
+  ticketAction: { marginTop: spacing.sm },
   filterScroll: { marginTop: spacing.sm },
   filterRow: { gap: spacing.xs },
-  filterChip: {
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.pill,
-    paddingHorizontal: spacing.md,
-    paddingVertical: 6,
-  },
-  filterChipActive: { backgroundColor: colors.infoBg, borderColor: colors.accent },
-  filterText: { color: colors.textMuted, fontSize: 12, fontWeight: "600" },
-  filterTextActive: { color: colors.text },
   sessionCard: {
     backgroundColor: colors.surface,
     borderWidth: 1,
@@ -293,11 +292,16 @@ const styles = StyleSheet.create({
     padding: spacing.md,
     marginBottom: spacing.md,
   },
-  rowBetween: { flexDirection: "row", justifyContent: "space-between", alignItems: "center" },
-  repoName: { color: colors.text, fontWeight: "800", fontSize: 15 },
-  harnessTag: { color: colors.accent, fontSize: 11, fontWeight: "700" },
+  rowBetween: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+    gap: spacing.sm,
+  },
+  repoName: { color: colors.text, fontWeight: "800", fontSize: 15, flexShrink: 1 },
+  harnessTag: { color: colors.accent, fontSize: 11, fontWeight: "700", flexShrink: 0 },
   sessionTitle: { color: colors.text, fontSize: 13, marginTop: 4 },
-  branchText: { color: colors.textDim, fontFamily: "Courier", fontSize: 11, marginTop: 2 },
+  branchText: { color: colors.textMuted, fontSize: 11, marginTop: 2 },
   badgesWrap: { flexDirection: "row", flexWrap: "wrap", gap: spacing.xs, marginTop: spacing.sm },
   attentionLine: { color: colors.warning, fontSize: 12, marginTop: spacing.sm, fontWeight: "600" },
   emptyCard: {

@@ -17,10 +17,14 @@ export function SubagentTree({ subagents }: { subagents: readonly SubagentSummar
           <View style={styles.branchLine} />
           <View style={styles.body}>
             <View style={styles.titleRow}>
-              <Text style={styles.name}>{sub.label ?? sub.agent_id}</Text>
-              <Text style={styles.status}>{sub.status.toUpperCase()}</Text>
+              <Text style={styles.name} numberOfLines={1} ellipsizeMode="tail">
+                {sub.label ?? sub.agent_id}
+              </Text>
+              <Text style={styles.status} numberOfLines={1}>
+                {sub.status.toUpperCase()}
+              </Text>
             </View>
-            <Text style={styles.meta}>
+            <Text style={styles.meta} numberOfLines={2}>
               {sub.kind} • {sub.agent_id}
               {sub.attention_observed === false ? " • attention unobserved" : ""}
             </Text>
@@ -59,24 +63,30 @@ const styles = StyleSheet.create({
   },
   body: {
     flex: 1,
+    flexShrink: 1,
   },
   titleRow: {
     flexDirection: "row",
     justifyContent: "space-between",
     alignItems: "center",
+    gap: spacing.sm,
   },
   name: {
+    flex: 1,
+    flexShrink: 1,
     fontSize: 13,
     fontWeight: "600",
     color: colors.text,
   },
   status: {
+    flexShrink: 0,
     fontSize: 10,
     fontWeight: "700",
     color: colors.accent,
   },
   meta: {
     fontSize: 11,
-    color: colors.textDim,
+    color: colors.textMuted,
+    flexShrink: 1,
   },
 });

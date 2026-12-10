@@ -1,6 +1,8 @@
 import { useState } from "react";
-import { Pressable, StyleSheet, Text, View } from "react-native";
-import { colors, radii, spacing } from "../theme/tokens";
+import { StyleSheet, View } from "react-native";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { colors, spacing } from "../theme/tokens";
+import { Button } from "../ui";
 
 export interface PtyAccessoryBarProps {
   readonly enabled: boolean;
@@ -19,29 +21,43 @@ const KEYS: ReadonlyArray<{ label: string; seq: string }> = [
 
 export function PtyAccessoryBar({ enabled, onSendSequence }: PtyAccessoryBarProps) {
   const [ctrlArmed, setCtrlArmed] = useState(false);
+  const insets = useSafeAreaInsets();
 
   return (
-    <View style={[styles.bar, !enabled && styles.barDisabled]}>
-      <Pressable
-        style={[styles.key, ctrlArmed && styles.keyArmed]}
+    <View
+      style={[
+        styles.bar,
+        {
+          paddingBottom: Math.max(spacing.sm, insets.bottom),
+          paddingLeft: Math.max(spacing.sm, insets.left),
+          paddingRight: Math.max(spacing.sm, insets.right),
+        },
+        !enabled && styles.barDisabled,
+      ]}
+    >
+      <Button
+        size="sm"
+        variant="secondary"
+        mono
+        active={ctrlArmed}
         disabled={!enabled}
+        label="Ctrl"
         onPress={() => setCtrlArmed((prev) => !prev)}
-      >
-        <Text style={styles.keyText}>Ctrl</Text>
-      </Pressable>
+      />
 
       {KEYS.map((item) => (
-        <Pressable
+        <Button
           key={item.label}
-          style={styles.key}
+          size="sm"
+          variant="secondary"
+          mono
           disabled={!enabled}
+          label={item.label}
           onPress={() => {
             setCtrlArmed(false);
             onSendSequence(item.seq);
           }}
-        >
-          <Text style={styles.keyText}>{item.label}</Text>
-        </Pressable>
+        />
       ))}
     </View>
   );
@@ -52,30 +68,12 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     flexWrap: "wrap",
     gap: spacing.xs,
-    padding: spacing.sm,
+    paddingTop: spacing.sm,
     backgroundColor: colors.surface,
     borderTopWidth: 1,
     borderTopColor: colors.border,
   },
   barDisabled: {
-    opacity: 0.35,
-  },
-  key: {
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    borderRadius: radii.sm,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.sm,
-  },
-  keyArmed: {
-    borderColor: colors.accent,
-    backgroundColor: colors.infoBg,
-  },
-  keyText: {
-    color: colors.text,
-    fontFamily: "Courier",
-    fontSize: 12,
-    fontWeight: "700",
+    opacity: 0.45,
   },
 });

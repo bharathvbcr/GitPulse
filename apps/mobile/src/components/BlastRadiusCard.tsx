@@ -1,23 +1,28 @@
 import { StyleSheet, Text, View } from "react-native";
 import type { BlastRadiusSummary } from "../protocol/types";
 import { colors, radii, spacing } from "../theme/tokens";
+import { MonoText } from "../ui";
 
 export function BlastRadiusCard({ summary }: { summary: BlastRadiusSummary }) {
   return (
     <View style={styles.card}>
       <Text style={styles.title}>DevMap Blast Radius</Text>
-      <Text style={styles.symbol}>{summary.target_symbol}</Text>
+      <View style={styles.symbolPill}>
+        <MonoText style={styles.symbol} numberOfLines={2}>
+          {summary.target_symbol}
+        </MonoText>
+      </View>
 
       <View style={styles.statsRow}>
-        <Text style={styles.stat}>
-          Callers: <Text style={styles.statVal}>{summary.direct_callers}</Text>
-        </Text>
-        <Text style={styles.stat}>
-          Files: <Text style={styles.statVal}>{summary.impacted_files.length}</Text>
-        </Text>
-        <Text style={styles.stat}>
-          Tests: <Text style={styles.statVal}>{summary.affected_tests.length}</Text>
-        </Text>
+        <MonoText style={styles.stat}>
+          Callers: <MonoText style={styles.statVal}>{summary.direct_callers}</MonoText>
+        </MonoText>
+        <MonoText style={styles.stat}>
+          Files: <MonoText style={styles.statVal}>{summary.impacted_files.length}</MonoText>
+        </MonoText>
+        <MonoText style={styles.stat}>
+          Tests: <MonoText style={styles.statVal}>{summary.affected_tests.length}</MonoText>
+        </MonoText>
       </View>
 
       {(summary.unattributed_count > 0 || summary.walk_incomplete || summary.truncated) && (
@@ -38,9 +43,14 @@ export function BlastRadiusCard({ summary }: { summary: BlastRadiusSummary }) {
       )}
 
       {summary.impacted_files.slice(0, 6).map((file) => (
-        <Text key={file} style={styles.fileRow} numberOfLines={1}>
+        <MonoText
+          key={file}
+          style={styles.fileRow}
+          numberOfLines={1}
+          ellipsizeMode="middle"
+        >
           • {file}
-        </Text>
+        </MonoText>
       ))}
     </View>
   );
@@ -58,22 +68,33 @@ const styles = StyleSheet.create({
   title: {
     fontSize: 12,
     fontWeight: "800",
-    color: colors.accent,
-    textTransform: "uppercase",
+    color: colors.textMuted,
     letterSpacing: 0.4,
   },
+  symbolPill: {
+    alignSelf: "flex-start",
+    maxWidth: "100%",
+    marginTop: spacing.sm,
+    backgroundColor: colors.bg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: radii.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs + 2,
+  },
   symbol: {
-    marginTop: 2,
-    fontFamily: "Courier",
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: "700",
-    color: colors.text,
+    color: colors.accent,
+    flexShrink: 1,
   },
   statsRow: {
     flexDirection: "row",
-    gap: spacing.lg,
-    marginTop: spacing.sm,
-    marginBottom: spacing.sm,
+    flexWrap: "wrap",
+    columnGap: spacing.lg,
+    rowGap: spacing.xs,
+    marginTop: spacing.md,
+    marginBottom: spacing.xs,
   },
   stat: {
     fontSize: 12,
@@ -89,7 +110,8 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderRadius: radii.sm,
     padding: spacing.sm,
-    marginBottom: spacing.sm,
+    marginTop: spacing.sm,
+    marginBottom: spacing.xs,
   },
   warningText: {
     fontSize: 12,
@@ -97,9 +119,9 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   fileRow: {
-    fontFamily: "Courier",
     fontSize: 11,
     color: colors.textMuted,
     marginTop: 2,
+    flexShrink: 1,
   },
 });
