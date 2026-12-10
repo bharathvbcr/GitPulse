@@ -14,13 +14,11 @@
     GitCommitHorizontal,
     GitPullRequest,
     PanelLeftOpen,
-    X,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import { shortHash } from "../../format";
-  import { LAYERS } from "../../ui/layers";
   import { splitUnifiedPatch } from "../../diff/unifiedPatch";
   import { buildUnifiedPatchRail, type RailEntry } from "../../diff/fileRail";
   import {
@@ -40,6 +38,7 @@
   import DiffFileRail from "../DiffFileRail.svelte";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import Skeleton from "../Skeleton.svelte";
+  import Dialog from "../Dialog.svelte";
 
   let {
     repoPath,
@@ -280,13 +279,17 @@
     }
   }
 
+  /**
+   * Dialog.svelte owns Escape (and closes the drawer on it); an Escape typed in
+   * a review-comment editor or the commit selector belongs to that control and
+   * must not discard the drawer, so it is marked handled before the shell sees it.
+   */
+  function keepEscapeInEditors(event: KeyboardEvent) {
+    if (event.key === "Escape" && isEditableTarget(event.target)) event.preventDefault();
+  }
+
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && !event.defaultPrevented) {
-      if (isEditableTarget(event.target)) return;
-      event.preventDefault();
-      onClose();
-      return;
-    }
+    if (event.key === "Escape") return;
     if (event.metaKey || event.ctrlKey || event.altKey || isEditableTarget(event.target)) {
       return;
     }
@@ -336,268 +339,252 @@
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
-<div
-  class="fixed inset-0 flex justify-end bg-black/50 backdrop-blur-[1px]"
-  style="z-index: {LAYERS.MODAL}"
-  data-testid="pr-review-drawer-backdrop"
-  role="presentation"
-  onclick={(e) => {
-    if (e.target === e.currentTarget) onClose();
-  }}
+{#snippet drawerTitle()}
+  <span class="flex min-w-0 items-center gap-2">
+    <GitPullRequest size={15} class="shrink-0 text-accent" />
+    <span class="font-mono text-xs text-textMuted shrink-0">#{number}</span>
+    <span class="truncate text-sm font-semibold text-textPrimary">
+      {detail?.title || initialTitle || `Pull request #${number}`}
+    </span>
+    {#if detail?.is_draft}
+      <span class="gp-chip shrink-0" data-tone="neutral">draft</span>
+    {/if}
+  </span>
+{/snippet}
+
+{#snippet drawerSubtitle()}
+  <span class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-micro font-mono">
+    <span>{slug}</span>
+    {#if detail}
+      <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+      <span>
+        <span class="text-ok">+{detail.additions}</span>
+        <span class="text-danger ml-1">−{detail.deletions}</span>
+        <span class="ml-1">in {detail.changed_files} files</span>
+      </span>
+    {/if}
+  </span>
+{/snippet}
+
+<Dialog
+  open={true}
+  size="sheet"
+  edge="right"
+  title={drawerTitle}
+  subtitle={drawerSubtitle}
+  onclose={onClose}
+  onkeydown={keepEscapeInEditors}
+  testid="pr-review-drawer"
+  cardClass="w-[min(96vw,1360px)]! max-w-none! bg-background"
+  bodyClass="flex min-h-0 flex-1 flex-col p-0!"
 >
-  <div
-    class="flex h-full w-[min(96vw,1360px)] flex-col border-l border-edge bg-background shadow-float"
-    role="dialog"
-    aria-modal="true"
-    aria-label={`Review pull request #${number}`}
-    data-testid="pr-review-drawer"
-  >
-    <!-- Header -->
-    <header class="flex flex-wrap items-center justify-between gap-2 border-b border-edge bg-surface px-4 py-2.5 shrink-0">
-      <div class="flex min-w-0 items-center gap-2">
-        {#if !railOpen}
+  {#snippet headerActions()}
+    <div class="flex flex-wrap items-center gap-2 shrink-0">
+      {#if !railOpen}
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          data-size="sm"
+          title="Show file list"
+          aria-label="Show file list"
+          onclick={() => (railOpen = true)}
+        >
+          <PanelLeftOpen size={13} />
+        </button>
+      {/if}
+      <!-- Commit selector -->
+      <label class="flex items-center gap-1.5 text-micro text-textMuted">
+        <GitCommitHorizontal size={12} class="shrink-0 text-accent" />
+        <span class="sr-only">Select commit</span>
+        <select
+          class="gp-select max-w-64 font-mono text-micro"
+          aria-label="Select commit to inspect"
+          data-testid="pr-commit-selector"
+          value={selectedCommit}
+          disabled={detailLoading && !detail}
+          onchange={(e) => selectCommit((e.currentTarget as HTMLSelectElement).value)}
+        >
+          <option value="">
+            All changes{detail ? ` (${detail.commits.length} commit${detail.commits.length === 1 ? "" : "s"})` : ""}
+          </option>
+          {#if detail}
+            {#each detail.commits as commit (commit.oid)}
+              <option value={commit.oid}>
+                {shortHash(commit.oid)} — {commit.message_headline || "(no message)"}
+              </option>
+            {/each}
+          {/if}
+        </select>
+      </label>
+
+      <!-- Viewed progress & [f / ]f stepper -->
+      {#if rail.entries.length > 0}
+        <div class="flex items-center gap-1 rounded border border-edge bg-background px-1.5 py-0.5 text-micro font-mono text-textMuted">
+          <span data-testid="pr-viewed-progress" class="tabular-nums">
+            {viewedCount}/{rail.entries.length} viewed
+          </span>
           <button
             type="button"
-            class="gp-icon-btn shrink-0"
+            class="gp-icon-btn"
             data-size="sm"
-            title="Show file list"
-            aria-label="Show file list"
-            onclick={() => (railOpen = true)}
+            title="Previous unviewed file ([f)"
+            aria-label="Previous unviewed file"
+            data-testid="pr-prev-unviewed"
+            onclick={() => stepUnviewed(-1)}
           >
-            <PanelLeftOpen size={13} />
+            <ChevronLeft size={12} />
           </button>
-        {/if}
-        <GitPullRequest size={15} class="shrink-0 text-accent" />
-        <div class="min-w-0">
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="font-mono text-xs text-textMuted shrink-0">#{number}</span>
-            <h2 class="truncate text-sm font-semibold text-textPrimary">
-              {detail?.title || initialTitle || `Pull request #${number}`}
-            </h2>
-            {#if detail?.is_draft}
-              <span class="gp-chip shrink-0" data-tone="neutral">draft</span>
-            {/if}
-          </div>
-          <div class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-micro font-mono text-textMuted">
-            <span>{slug}</span>
-            {#if detail}
-              <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
-              <span>
-                <span class="text-ok">+{detail.additions}</span>
-                <span class="text-danger ml-1">−{detail.deletions}</span>
-                <span class="ml-1">in {detail.changed_files} files</span>
-              </span>
-            {/if}
-          </div>
-        </div>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2 shrink-0">
-        <!-- Commit selector -->
-        <label class="flex items-center gap-1.5 text-micro text-textMuted">
-          <GitCommitHorizontal size={12} class="shrink-0 text-accent" />
-          <span class="sr-only">Select commit</span>
-          <select
-            class="gp-select max-w-64 font-mono text-micro"
-            aria-label="Select commit to inspect"
-            data-testid="pr-commit-selector"
-            value={selectedCommit}
-            disabled={detailLoading && !detail}
-            onchange={(e) => selectCommit((e.currentTarget as HTMLSelectElement).value)}
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            title="Next unviewed file (]f)"
+            aria-label="Next unviewed file"
+            data-testid="pr-next-unviewed"
+            onclick={() => stepUnviewed(1)}
           >
-            <option value="">
-              All changes{detail ? ` (${detail.commits.length} commit${detail.commits.length === 1 ? "" : "s"})` : ""}
-            </option>
-            {#if detail}
-              {#each detail.commits as commit (commit.oid)}
-                <option value={commit.oid}>
-                  {shortHash(commit.oid)} — {commit.message_headline || "(no message)"}
-                </option>
-              {/each}
-            {/if}
-          </select>
-        </label>
-
-        <!-- Viewed progress & [f / ]f stepper -->
-        {#if rail.entries.length > 0}
-          <div class="flex items-center gap-1 rounded border border-edge bg-background px-1.5 py-0.5 text-micro font-mono text-textMuted">
-            <span data-testid="pr-viewed-progress" class="tabular-nums">
-              {viewedCount}/{rail.entries.length} viewed
-            </span>
-            <button
-              type="button"
-              class="gp-icon-btn"
-              data-size="sm"
-              title="Previous unviewed file ([f)"
-              aria-label="Previous unviewed file"
-              data-testid="pr-prev-unviewed"
-              onclick={() => stepUnviewed(-1)}
-            >
-              <ChevronLeft size={12} />
-            </button>
-            <button
-              type="button"
-              class="gp-icon-btn"
-              data-size="sm"
-              title="Next unviewed file (]f)"
-              aria-label="Next unviewed file"
-              data-testid="pr-next-unviewed"
-              onclick={() => stepUnviewed(1)}
-            >
-              <ChevronRight size={12} />
-            </button>
-          </div>
-        {/if}
-
-        <button
-          type="button"
-          class="gp-icon-btn"
-          title="Close review drawer (Esc)"
-          aria-label="Close review drawer"
-          data-testid="pr-review-drawer-close"
-          onclick={onClose}
-        >
-          <X size={15} />
-        </button>
-      </div>
-    </header>
-
-    {#if detailError}
-      <div class="gp-notice mx-4 mt-2 flex items-center justify-between gap-2 shrink-0" data-tone="danger" role="alert">
-        <span class="min-w-0 flex-1">{detailError}</span>
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDetail()}>Try again</button>
-      </div>
-    {/if}
-
-    {#if prComments.length > 0}
-      <div
-        class="mx-4 mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro shrink-0"
-        data-testid="pr-drawer-comments-bar"
-      >
-        <span class="gp-chip" data-tone="accent">
-          {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-        </span>
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="primary"
-          data-size="sm"
-          disabled={sendingComments}
-          onclick={() => void sendPrCommentsToAgent("terminal")}
-        >
-          Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-        </button>
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          disabled={sendingComments}
-          onclick={() => void sendPrCommentsToAgent("mavi")}
-        >
-          Send to Mavi
-        </button>
-        <button
-          type="button"
-          class="gp-btn ml-auto"
-          data-variant="ghost"
-          data-size="sm"
-          onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-        >
-          Clear
-        </button>
-      </div>
-    {/if}
-
-    <!-- Body: DiffFileRail + Diff Pane -->
-    <div class="flex min-h-0 flex-1 overflow-hidden">
-      {#if railOpen}
-        <div class="flex h-full shrink-0 border-r border-edge">
-          <DiffFileRail
-            {rail}
-            currentPath={selectedFilePath}
-            currentIsStaged={false}
-            {changeLabel}
-            onOpen={openRailEntry}
-            onCollapse={() => (railOpen = false)}
-            width={railWidth}
-            onResize={(next) => (railWidth = next)}
-            viewedPaths={viewedFiles}
-            bind:collapseViewed
-            commentCounts={fileCommentCounts}
-          />
+            <ChevronRight size={12} />
+          </button>
         </div>
       {/if}
+    </div>
+  {/snippet}
 
-      <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {#if diffLoading && !diff}
-          <div class="p-4">
-            <Skeleton variant="text" count={6} />
+  {#if detailError}
+    <div class="gp-notice mx-4 mt-2 flex items-center justify-between gap-2 shrink-0" data-tone="danger" role="alert">
+      <span class="min-w-0 flex-1">{detailError}</span>
+      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDetail()}>Try again</button>
+    </div>
+  {/if}
+
+  {#if prComments.length > 0}
+    <div
+      class="mx-4 mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro shrink-0"
+      data-testid="pr-drawer-comments-bar"
+    >
+      <span class="gp-chip" data-tone="accent">
+        {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+      </span>
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="primary"
+        data-size="sm"
+        disabled={sendingComments}
+        onclick={() => void sendPrCommentsToAgent("terminal")}
+      >
+        Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={sendingComments}
+        onclick={() => void sendPrCommentsToAgent("mavi")}
+      >
+        Send to Mavi
+      </button>
+      <button
+        type="button"
+        class="gp-btn ml-auto"
+        data-variant="ghost"
+        data-size="sm"
+        onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+      >
+        Clear
+      </button>
+    </div>
+  {/if}
+
+  <!-- Body: DiffFileRail + Diff Pane -->
+  <div class="flex min-h-0 flex-1 overflow-hidden">
+    {#if railOpen}
+      <div class="flex h-full shrink-0 bg-surface/40">
+        <DiffFileRail
+          {rail}
+          currentPath={selectedFilePath}
+          currentIsStaged={false}
+          {changeLabel}
+          onOpen={openRailEntry}
+          onCollapse={() => (railOpen = false)}
+          width={railWidth}
+          onResize={(next) => (railWidth = next)}
+          viewedPaths={viewedFiles}
+          bind:collapseViewed
+          commentCounts={fileCommentCounts}
+        />
+      </div>
+    {/if}
+
+    <div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+      {#if diffLoading && !diff}
+        <div class="p-4">
+          <Skeleton variant="text" count={6} />
+        </div>
+      {:else if diffError}
+        <div class="p-4">
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{diffError}</span>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              onclick={() => void loadDiffForSelection(selectedCommit)}
+            >
+              Try again
+            </button>
           </div>
-        {:else if diffError}
-          <div class="p-4">
-            <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
-              <span>{diffError}</span>
+        </div>
+      {:else if diff}
+        {#if selectedFile}
+          <div class="flex flex-wrap items-center justify-between gap-2 bg-surface/60 px-4 py-2 shrink-0">
+            <div class="flex min-w-0 items-center gap-2 font-mono text-xs text-textPrimary">
+              <FileDiff size={13} class="shrink-0 text-accent" />
+              <span class="truncate">
+                {#if selectedFile.oldPath && selectedFile.status === "renamed"}
+                  {selectedFile.oldPath} → {selectedFile.path}
+                {:else}
+                  {selectedFile.path}
+                {/if}
+              </span>
+              {#if selectedFile.status !== "modified"}
+                <span class="gp-chip shrink-0" data-tone="neutral">{selectedFile.status}</span>
+              {/if}
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              {#if diffLoading}
+                <span class="text-micro text-textMuted">Refreshing…</span>
+              {/if}
               <button
                 type="button"
-                class="gp-btn shrink-0"
+                class="gp-btn flex items-center gap-1.5 {isSelectedViewed ? 'border-ok/35 bg-ok/10 text-ok' : ''}"
                 data-size="sm"
-                onclick={() => void loadDiffForSelection(selectedCommit)}
+                aria-pressed={isSelectedViewed}
+                data-testid="pr-file-viewed-toggle"
+                onclick={toggleSelectedViewed}
               >
-                Try again
+                <Check size={12} />
+                <span>{isSelectedViewed ? "Viewed" : "Mark viewed"}</span>
               </button>
             </div>
           </div>
-        {:else if diff}
-          {#if selectedFile}
-            <div class="flex flex-wrap items-center justify-between gap-2 border-b border-edge bg-surface/60 px-4 py-2 shrink-0">
-              <div class="flex min-w-0 items-center gap-2 font-mono text-xs text-textPrimary">
-                <FileDiff size={13} class="shrink-0 text-accent" />
-                <span class="truncate">
-                  {#if selectedFile.oldPath && selectedFile.status === "renamed"}
-                    {selectedFile.oldPath} → {selectedFile.path}
-                  {:else}
-                    {selectedFile.path}
-                  {/if}
-                </span>
-                {#if selectedFile.status !== "modified"}
-                  <span class="gp-chip shrink-0" data-tone="neutral">{selectedFile.status}</span>
-                {/if}
-              </div>
-              <div class="flex items-center gap-2 shrink-0">
-                {#if diffLoading}
-                  <span class="text-micro text-textMuted">Refreshing…</span>
-                {/if}
-                <button
-                  type="button"
-                  class="gp-btn flex items-center gap-1.5 {isSelectedViewed ? 'border-ok/40 bg-ok/10 text-ok' : ''}"
-                  data-size="sm"
-                  aria-pressed={isSelectedViewed}
-                  data-testid="pr-file-viewed-toggle"
-                  onclick={toggleSelectedViewed}
-                >
-                  <Check size={12} />
-                  <span>{isSelectedViewed ? "Viewed" : "Mark viewed"}</span>
-                </button>
-              </div>
-            </div>
-          {/if}
-
-          <div class="min-h-0 flex-1 overflow-y-auto gp-scroll p-4">
-            <UnifiedPatchView
-              files={selectedFile ? [selectedFile] : []}
-              {repoPath}
-              truncated={diff.truncated}
-              totalBytes={diff.total_bytes}
-              emptyMessage={selectedCommit
-                ? "No textual file changes in this commit."
-                : "No textual file changes in this pull request."}
-              comments={prComments}
-              onAddComment={addPrComment}
-              onRemoveComment={removePrComment}
-            />
-          </div>
         {/if}
-      </div>
+
+        <div class="min-h-0 flex-1 overflow-y-auto gp-scroll p-4">
+          <UnifiedPatchView
+            files={selectedFile ? [selectedFile] : []}
+            {repoPath}
+            truncated={diff.truncated}
+            totalBytes={diff.total_bytes}
+            emptyMessage={selectedCommit
+              ? "No textual file changes in this commit."
+              : "No textual file changes in this pull request."}
+            comments={prComments}
+            onAddComment={addPrComment}
+            onRemoveComment={removePrComment}
+          />
+        </div>
+      {/if}
     </div>
   </div>
-</div>
+</Dialog>
