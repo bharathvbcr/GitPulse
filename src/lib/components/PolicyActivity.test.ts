@@ -1,10 +1,11 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
+import { get, writable } from "svelte/store";
 import { ledgerStatus } from "../ledger/types";
-import type { HarnessStatus } from "../stores/harnessStore";
+import { harnessStore, type HarnessState, type HarnessStatus } from "../stores/harnessStore";
 import {
   activityHistoryPresentations,
   ADOPT_LEDGER_LABEL,
@@ -21,6 +22,16 @@ const source = readFileSync(
 
 const harness = (over: Partial<HarnessStatus>): HarnessStatus =>
   ({ available: true, error: "", error_code: "", ...over }) as HarnessStatus;
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+function renderCollapsedWith(overrides: Partial<HarnessState>) {
+  const state = writable({ ...get(harnessStore), ...overrides });
+  vi.spyOn(harnessStore, "subscribe").mockImplementation(state.subscribe);
+  return render(PolicyActivity, { props: { open: false } }).body;
+}
 
 describe("PolicyActivity rendering", () => {
   it("is present and collapsed by default", () => {
@@ -41,6 +52,24 @@ describe("PolicyActivity rendering", () => {
     const anchor = 'id={manviSectionId("activity")}';
     expect(source).toContain(anchor);
     expect(source.slice(source.indexOf(anchor)).slice(0, 200)).toContain('tabindex="-1"');
+  });
+
+  it("shows cached active grant count and refused ledger warning on collapsed header", () => {
+    const clean = renderCollapsedWith({ activeGrantCount: 0, grantsError: null });
+    expect(clean).not.toContain("policy-activity-grant-count");
+    expect(clean).not.toContain("policy-activity-grants-warning");
+
+    vi.restoreAllMocks();
+    const active = renderCollapsedWith({
+      activeGrantCount: 2,
+      grantsError: "line 5: refused record",
+    });
+    expect(active).toContain('aria-expanded="false"');
+    expect(active).toContain('data-testid="policy-activity-grant-count"');
+    expect(active).toContain("2 active grants");
+    expect(active).toContain('data-testid="policy-activity-grants-warning"');
+    expect(active).toContain("Refused grant records");
+    expect(active).toContain('title="line 5: refused record"');
   });
 });
 

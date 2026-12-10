@@ -3,6 +3,9 @@ import { invoke, readIpcError } from "../ipc/invoke";
 import { askConfirm, type ConfirmPromptOptions } from "./modalStore";
 import { clean } from "../terminal/sessionActivity";
 import { formatDisplayFailure } from "../diagnostics/report";
+import { redactDiagnosticText } from "../diagnostics/diagnostics";
+import { activeGrants as selectActiveGrants } from "../grants/model";
+import type { GrantView } from "../grants/types";
 import { mergeEvents } from "../ledger/projection";
 import {
   claudeCredentialProblem,
@@ -328,6 +331,10 @@ export interface HarnessState {
    * happened. Without this the two are the same picture.
    */
   ledger: LedgerStatus | null;
+  /** Number of currently active override grants for the active repository. */
+  activeGrantCount: number;
+  /** Non-empty when `cmd_grants_view` reported refused grant records or a read error. */
+  grantsError: string | null;
 }
 
 const STORAGE_KEY_MODEL = "gitpulse_ai_model";
@@ -336,7 +343,7 @@ const RETIRED_KEY_MANVI_CLAUDE = "gitpulse_manvi_claude_model";
 
 type RepositoryProjectionState = Pick<
   HarnessState,
-  "lastVerdict" | "actions" | "ledgerCursor" | "catchUp" | "ledger"
+  "lastVerdict" | "actions" | "ledgerCursor" | "catchUp" | "ledger" | "activeGrantCount" | "grantsError"
 >;
 
 interface LedgerBucket extends RepositoryProjectionState {
@@ -348,6 +355,8 @@ interface LedgerBucket extends RepositoryProjectionState {
   generation: number;
   /** Independent because catch-up writes trigger their own tail notifications. */
   catchUpGeneration: number;
+  /** Invalidates late `cmd_grants_view` responses for this repository. */
+  grantsGeneration: number;
 }
 
 interface LedgerRun {
@@ -365,11 +374,14 @@ function emptyLedgerBucket(repoPath: string): LedgerBucket {
     verdictGeneration: 0,
     generation: 0,
     catchUpGeneration: 0,
+    grantsGeneration: 0,
     lastVerdict: null,
     actions: [],
     ledgerCursor: 0,
     catchUp: null,
     ledger: null,
+    activeGrantCount: 0,
+    grantsError: null,
   };
 }
 
@@ -380,6 +392,8 @@ function ledgerProjection(bucket: LedgerBucket): RepositoryProjectionState {
     ledgerCursor: bucket.ledgerCursor,
     catchUp: bucket.catchUp,
     ledger: bucket.ledger,
+    activeGrantCount: bucket.activeGrantCount,
+    grantsError: bucket.grantsError,
   };
 }
 
@@ -537,6 +551,7 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
   let nextLedgerGeneration = 0;
   let nextCatchUpGeneration = 0;
   let nextVerdictGeneration = 0;
+  let nextGrantsGeneration = 0;
   const { subscribe, update } = writable<HarnessState>({
     harness: null,
     ai: null,
@@ -549,6 +564,8 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     ledgerCursor: 0,
     catchUp: null,
     ledger: null,
+    activeGrantCount: 0,
+    grantsError: null,
   });
 
   /**
@@ -649,6 +666,8 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       source.catchUpGeneration >= target.catchUpGeneration;
     const sourceVerdictIsNewer =
       source.verdictGeneration >= target.verdictGeneration;
+    const sourceGrantsIsNewer =
+      source.grantsGeneration >= target.grantsGeneration;
     const merged: LedgerBucket = {
       repoPath: canonicalPath,
       verdictGeneration: Math.max(
@@ -659,6 +678,10 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
       catchUpGeneration: Math.max(
         source.catchUpGeneration,
         target.catchUpGeneration,
+      ),
+      grantsGeneration: Math.max(
+        source.grantsGeneration,
+        target.grantsGeneration,
       ),
       actions: mergeActionEntries(
         target.actions,
@@ -673,6 +696,12 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
         ? source.lastVerdict
         : target.lastVerdict,
       ledger: sourceLedgerIsNewer ? status : target.ledger,
+      activeGrantCount: sourceGrantsIsNewer
+        ? source.activeGrantCount
+        : target.activeGrantCount,
+      grantsError: sourceGrantsIsNewer
+        ? source.grantsError
+        : target.grantsError,
     };
 
     repositoryAliases.set(run.key, canonicalKey);
@@ -754,6 +783,94 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     return true;
   }
 
+  function beginGrantsRun(repoPath: string): LedgerRun {
+    const { key, bucket } = bucketFor(repoPath);
+    const next = {
+      ...bucket,
+      grantsGeneration: ++nextGrantsGeneration,
+    };
+    ledgerBuckets.set(key, next);
+    return {
+      key,
+      repoPath: next.repoPath,
+      generation: next.grantsGeneration,
+    };
+  }
+
+  function mutateGrantsBucket(
+    run: LedgerRun,
+    mutate: (bucket: LedgerBucket) => LedgerBucket,
+  ): boolean {
+    const key = resolvedRepositoryKey(run.key);
+    const current = ledgerBuckets.get(key);
+    if (!current || current.grantsGeneration !== run.generation) return false;
+    const next = mutate(current);
+    ledgerBuckets.set(key, next);
+    publishBucket(key, next);
+    return true;
+  }
+
+  function grantMetadataFromView(
+    view: GrantView,
+    now: number = Date.now(),
+  ): { activeGrantCount: number; grantsError: string | null } {
+    const activeGrantCount = view.available
+      ? selectActiveGrants(view.grants ?? [], now).length
+      : 0;
+    const trimmedError = (view.error ?? "").trim();
+    const grantsError = trimmedError ? redactDiagnosticText(trimmedError) : null;
+    return { activeGrantCount, grantsError };
+  }
+
+  /**
+   * Fetches lightweight grant metadata (`activeGrantCount` and `grantsError`)
+   * via `cmd_grants_view` for the given repository. Called on repository switch,
+   * window focus, and after guarded Git actions — never on a background timer.
+   */
+  async function refreshGrants(
+    repoPath: string,
+    now?: number,
+  ): Promise<void> {
+    if (!repoPath) return;
+    const run = beginGrantsRun(repoPath);
+    try {
+      const view = await invokeFn<GrantView>("cmd_grants_view", {
+        repoPath: run.repoPath,
+      });
+      const meta = grantMetadataFromView(view, now);
+      mutateGrantsBucket(run, (bucket) => ({
+        ...bucket,
+        activeGrantCount: meta.activeGrantCount,
+        grantsError: meta.grantsError,
+      }));
+    } catch (err: unknown) {
+      mutateGrantsBucket(run, (bucket) => ({
+        ...bucket,
+        grantsError: statusFailure(err),
+      }));
+    }
+  }
+
+  /**
+   * Projects a freshly fetched `GrantView` (e.g. from an open `PolicyActivity`
+   * disclosure) into the repository's cached grant metadata without issuing a
+   * second IPC request.
+   */
+  function syncGrantView(
+    repoPath: string,
+    view: GrantView,
+    now?: number,
+  ): void {
+    if (!repoPath) return;
+    const run = beginGrantsRun(repoPath);
+    const meta = grantMetadataFromView(view, now);
+    mutateGrantsBucket(run, (bucket) => ({
+      ...bucket,
+      activeGrantCount: meta.activeGrantCount,
+      grantsError: meta.grantsError,
+    }));
+  }
+
   function activateRepository(repoPath: string | null): void {
     if (!repoPath) {
       if (activeRepositoryKey === UNSCOPED_REPOSITORY) return;
@@ -772,8 +889,18 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     // repoStore.setError: publishing identity is how a forwarding effect
     // becomes effect_update_depth_exceeded.
     if (key === activeRepositoryKey) return;
+    // Clear cached grant metadata immediately on repository switch so stale
+    // cross-repository counts or warnings never flash while the new ledger loads.
+    const cleared: LedgerBucket = {
+      ...bucket,
+      activeGrantCount: 0,
+      grantsError: null,
+      grantsGeneration: ++nextGrantsGeneration,
+    };
+    ledgerBuckets.set(key, cleared);
     activeRepositoryKey = key;
-    publishBucket(key, bucket);
+    publishBucket(key, cleared);
+    void refreshGrants(cleared.repoPath);
   }
 
   function currentPreferred(): AiSelection | null {
@@ -1039,6 +1166,12 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     /** Projects only this canonical repository's ledger bucket into the UI. */
     activateRepository,
 
+    /** Refreshes cached grant metadata (`activeGrantCount`, `grantsError`) for a repository. */
+    refreshGrants,
+
+    /** Syncs an already-fetched `GrantView` into the cached grant metadata. */
+    syncGrantView,
+
     /** Handshakes the sidecar and sweeps for local model servers. */
     refresh: async () => {
       const token = ++probeToken;
@@ -1123,6 +1256,9 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
         lastVerdict: verdict,
         verdictGeneration: ++nextVerdictGeneration,
       }));
+      if (verdict !== null && target.bucket.repoPath) {
+        void refreshGrants(target.bucket.repoPath);
+      }
     },
 
     /**

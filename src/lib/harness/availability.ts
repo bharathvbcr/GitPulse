@@ -55,3 +55,28 @@ export function harnessPostureLabel(posture: string | null | undefined): string 
       return value.replace(/[_-]+/g, " ").toLowerCase();
   }
 }
+
+/**
+ * Compact posture tag for narrow global chrome (status bar chip), shortened
+ * from [`harnessPostureLabel`] without changing the underlying vocabulary.
+ */
+export function harnessPostureShortLabel(posture: string | null | undefined): string | null {
+  const value = (posture ?? "").trim();
+  if (!value) return null;
+  switch (value.toLowerCase()) {
+    case "host":
+      return "No task";
+    case "devcouncil":
+      return "Task required";
+    default:
+      return value.replace(/[_-]+/g, " ").toLowerCase();
+  }
+}
+
+/**
+ * Whether Manvi is running in a relaxed posture (`host` demotes missing-task
+ * denials to allows) that should never present as a strict clean state.
+ */
+export function isRelaxedPosture(posture: string | null | undefined): boolean {
+  return (posture ?? "").trim().toLowerCase() === "host";
+}
