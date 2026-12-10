@@ -125,10 +125,42 @@ describe("a child agent process", () => {
     const actions = agentRowActions(child, parent, "shell");
     expect(actions.map((action) => action.kind)).toEqual(["terminal", "task", "checkout"]);
     expect(actions[0].label).toBe("Show parent terminal");
+    expect(actions[0].ariaLabel).toBe(`Show parent terminal (${parent.session}) for ${child.session}`);
     expect(actions[0].target).toBe(parent);
+    expect(actions[1].label).toBe("Open parent task");
+    expect(actions[1].ariaLabel).toBe(`Open parent task (${parent.session}) for ${child.session}`);
     expect(actions[1].target).toBe(parent);
     // Never offered a start: the child is already an agent working there.
     expect(actions.some((action) => action.kind === "start")).toBe(false);
+  });
+
+  it("ensures every action ariaLabel starts with its visible label (WCAG 2.5.3 Label in Name)", () => {
+    const dirty = project({ probes: [probe({ snapshot: snapshot({ worktrees: listing([worktree({ dirty_files: 3 })]) }) })], tasks: null });
+    const checkoutRow = only(dirty.rows, (item) => item.origin === "checkout");
+
+    const attempt = project({ tasks: tasks({ tasks: [task({ disconnected: true, tone: "problem" })] }) });
+    const attemptRow = only(attempt.rows, (item) => item.taskRunId === "run-1");
+
+    const nested = project({
+      probes: [probe({ snapshot: withLive([live(100, { tree: "session:s1" }), live(101, { tree: "session:s1", parent_pid: 100 })]) })],
+      terminals: [terminal({ key: "t1", sessionId: "s1", cwd: ALPHA, taskRunId: "run-1" })],
+      tasks: tasks({ tasks: [task()] }),
+    });
+    const parentRow = only(nested.rows, (item) => item.liveKey === "t1");
+    const childRow = parentRow.children[0];
+
+    const allActions = [
+      ...agentRowActions(checkoutRow, null, "shell"),
+      ...agentRowActions(checkoutRow, null, "codex"),
+      ...agentRowActions(attemptRow, null, "shell"),
+      ...agentRowActions(parentRow, null, "shell"),
+      ...agentRowActions(childRow, parentRow, "shell"),
+    ];
+    expect(allActions.length).toBeGreaterThan(0);
+    for (const action of allActions) {
+      expect(action.ariaLabel.toLowerCase()).toContain(action.label.toLowerCase());
+      expect(action.ariaLabel.startsWith(action.label)).toBe(true);
+    }
   });
 
   it("offers nothing of the parent's when the parent has neither terminal nor run", () => {

@@ -2548,7 +2548,7 @@
         data-size="sm"
         aria-pressed={turnsShowing}
         onclick={toggleTurns}
-        aria-label="Turn checkpoints"
+        aria-label="Turns checkpoints"
         title="{turnsShowing ? 'Back to the file list' : 'Agent turn checkpoints'} ({shortcutTextLabel('⌥T', $hostPlatform.os)})"
         data-diff-turns-toggle
       >

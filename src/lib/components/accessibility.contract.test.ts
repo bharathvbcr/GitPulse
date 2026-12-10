@@ -71,3 +71,53 @@ describe("segmented-control semantics", () => {
     expect(text).toContain('alt={`After version of ${filePath}`}');
   });
 });
+
+describe("label-in-name contract", () => {
+  it("aligns CoverageAgentPrompt button aria-labels with visible text", () => {
+    const text = source("CoverageAgentPrompt.svelte");
+    expect(text).toContain('aria-label={`${actionLabel} in ${PROVIDER_LABELS[launcher]}`}');
+    expect(text).toContain('aria-label={copied ? "Copied coverage agent prompt" : "Copy prompt for coverage agent"}');
+  });
+
+  it("aligns HealthPanel copy button aria-label with visible text", () => {
+    const text = source("HealthPanel.svelte");
+    expect(text).toContain('aria-label={agentCopied ? "Copied health agent prompt" : "Copy prompt for health agent"}');
+  });
+
+  it("aligns DiffViewer Turns button aria-label with visible text", () => {
+    const text = source("DiffViewer.svelte");
+    expect(text).toContain('aria-label="Turns checkpoints"');
+    expect(text).not.toContain('aria-label="Turn checkpoints"');
+  });
+
+  it("aligns AgentsView busy Starting… aria-label with visible text", () => {
+    const text = source("AgentsView.svelte");
+    expect(text).toContain('aria-label={isStarting ? `Starting… ${action.ariaLabel}` : action.ariaLabel}');
+  });
+
+  it("aligns TaskEditor copy button aria-labels with visible text", () => {
+    const text = source("TaskEditor.svelte");
+    expect(text).toContain('aria-label={copying ? "Copying… task for an AI agent" : copied ? "Copied task for an AI agent" : "Copy for agent — task packet"}');
+    expect(text).toContain('aria-label="Copy logs (raw)"');
+  });
+
+  it("derives CommandPalette option accessible names from visible content without aria-label override", () => {
+    const text = source("CommandPalette.svelte");
+    expect(text).not.toContain("aria-label={cmd.label}");
+    expect(text).not.toContain('aria-describedby={`${idp}-description-${i}`}');
+    expect(text).toContain('<span class="palette-icon" aria-hidden="true">');
+    expect(text).toContain('<ArrowRight size={13} aria-hidden="true" />');
+  });
+
+  it("hides numeric count badges with aria-hidden while announcing counts in Diagnostics, Inbox, and Archive aria-labels", () => {
+    const app = source("../../App.svelte");
+    expect(app).toContain('aria-label={diagnosticErrorCount > 0 ? `Open Diagnostics, ${diagnosticErrorCount} ${diagnosticErrorCount === 1 ? "error" : "errors"}` : "Open Diagnostics"}');
+    expect(app).toMatch(/\{#if diagnosticErrorCount > 0\}\s*<span\s+aria-hidden="true"/);
+
+    const board = source("TaskBoard.svelte");
+    expect(board).toContain('aria-label={!unreadError && unread > 0 ? `Inbox, ${unread} unread` : "Inbox"}');
+    expect(board).toContain('<span class="gp-attention-badge bg-accent text-onAccent!" aria-hidden="true">{unread}</span>');
+    expect(board).toContain('aria-label={archivedCount > 0 ? `Archive, ${archivedCount} archived` : "Archive"}');
+    expect(board).toContain('<span class="tally" aria-hidden="true">{archivedCount}</span>');
+  });
+});

@@ -120,7 +120,7 @@
       class="gp-btn"
       data-variant="primary"
       data-size="sm"
-      aria-label={`Run in ${PROVIDER_LABELS[launcher]}`}
+      aria-label={`${actionLabel} in ${PROVIDER_LABELS[launcher]}`}
       title="Runs in Waylode’s terminal with this repository as the working directory"
       disabled={!repoPath || launching}
       onclick={() => void runAgent(launcher)}
@@ -134,7 +134,7 @@
       title="Copy the prompt for an agent session you already have open"
       disabled={!repoPath || copying}
       onclick={() => void copyPrompt()}
-      aria-label={copied ? "Agent prompt copied" : "Copy agent prompt"}
+      aria-label={copied ? "Copied coverage agent prompt" : "Copy prompt for coverage agent"}
     >
       {#if copying}<LoaderCircle size={12} class="animate-spin" />{:else if copied}<Check size={12} />{:else}<Clipboard size={12} />{/if}
       {copied ? "Copied" : "Copy prompt"}
