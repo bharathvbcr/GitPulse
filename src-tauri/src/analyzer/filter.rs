@@ -23,12 +23,13 @@ pub struct CommitFilter {
 }
 
 impl CommitFilter {
-    /// Parses queries such as `author:alice path:src/ feat: sha:abc123 oauth`.
+    /// Parses queries such as `author:alice path:"dir/my file.ts" feat: sha:abc123 oauth`.
     pub fn parse(query: &str) -> Self {
         let mut filter = CommitFilter::default();
         let mut free = Vec::new();
 
-        for token in query.split_whitespace() {
+        for token in tokenize_query(query) {
+            let token = token.as_str();
             if let Some(value) = token.strip_prefix("author:") {
                 if !value.is_empty() {
                     filter.author = Some(value.to_lowercase());
@@ -184,4 +185,68 @@ mod tests {
         assert!(filter.matches_commit(&commit("feat: oauth flow", "Alice", "aaa111")));
         assert!(!filter.matches_commit(&commit("feat: oauth flow", "Bob", "aaa111")));
     }
+
+    #[test]
+    fn test_parse_quoted_path_with_spaces() {
+        let filter = CommitFilter::parse(r#"path:"dir/my file.ts" author:"Jane Doe" fix:"#);
+        assert_eq!(filter.path.as_deref(), Some("dir/my file.ts"));
+        assert_eq!(filter.author.as_deref(), Some("jane doe"));
+        assert_eq!(filter.commit_type.as_deref(), Some("fix"));
+        assert!(filter.text.is_empty());
+    }
+
+    #[test]
+    fn test_parse_quoted_path_with_escaped_quote_and_free_text() {
+        let filter = CommitFilter::parse(r#"path:"docs/a \"quoted\" file.md" oauth"#);
+        assert_eq!(filter.path.as_deref(), Some(r#"docs/a "quoted" file.md"#));
+        assert_eq!(filter.text, "oauth");
+    }
+
+    #[test]
+    fn test_parse_unclosed_quote_consumes_rest_of_token() {
+        let filter = CommitFilter::parse(r#"path:"dir/my file.ts"#);
+        assert_eq!(filter.path.as_deref(), Some("dir/my file.ts"));
+        assert!(filter.text.is_empty());
+    }
+}
+
+/// Splits a filter query on whitespace while keeping quoted segments (`"..."`
+/// or `'...'`) intact inside a token, so `path:"dir/my file.ts"` yields a
+/// single `path:dir/my file.ts` token.
+fn tokenize_query(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = query.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if next == q || next == '\\' {
+                        current.push(chars.next().unwrap());
+                        continue;
+                    }
+                }
+                current.push(ch);
+            } else if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else {
+            current.push(ch);
+        }
+    }
+
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
 }

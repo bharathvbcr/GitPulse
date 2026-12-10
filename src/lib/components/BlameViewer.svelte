@@ -1,13 +1,14 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import type { BlameLine } from "../files/types";
+  import type { BlameLine, BlameOptions, LineHistoryReport } from "../files/types";
   import { densityStore } from "../stores/densityStore";
   import { rowHeight } from "../ui/density";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
-  import { Bug, CornerLeftUp, FileCode, Search, Undo2, X } from "@lucide/svelte";
+  import { Bug, CornerLeftUp, FileCode, History, Search, Undo2, X } from "@lucide/svelte";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { formatError } from "../ui/formatError";
   import { coverageHitClass } from "../coverage/format";
   import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
   import { plural, shortHash } from "../format";
@@ -90,12 +91,135 @@
   let errorMsg = $state<string | null>(null);
   let inflight: AsyncGuard | null = null;
   const contentRevisions = repoStore.contentRevisions;
+  /** Blame investigation flags; preserved across parent-stepping revisions. */
+  let ignoreWhitespace = $state(false);
+  let detectMoves = $state(false);
+  let detectCopies = $state(false);
+  let useIgnoreRevs = $state(false);
+
+  const DEFAULT_IGNORE_REVS_FILE = ".git-blame-ignore-revs";
+
+  function currentBlameOptions(): BlameOptions | null {
+    if (!ignoreWhitespace && !detectMoves && !detectCopies && !useIgnoreRevs) {
+      return null;
+    }
+    return {
+      ignore_whitespace: ignoreWhitespace,
+      detect_moves: detectMoves,
+      detect_copies: detectCopies,
+      ignore_revs_file: useIgnoreRevs ? DEFAULT_IGNORE_REVS_FILE : null,
+    };
+  }
+
+  function optionsKey(opts: BlameOptions | null): string {
+    if (!opts) return "0000";
+    return `${opts.ignore_whitespace ? 1 : 0}${opts.detect_moves ? 1 : 0}${opts.detect_copies ? 1 : 0}${opts.ignore_revs_file ?? ""}`;
+  }
+
+  /** Line-range selection and adjacent Line History (`git log -L`) drawer. */
+  let selectedRange = $state<{ anchor: number; start: number; end: number } | null>(null);
+  let lineHistoryOpen = $state(false);
+  let lineHistoryLoading = $state(false);
+  let lineHistoryError = $state<string | null>(null);
+  let lineHistoryReport = $state.raw<LineHistoryReport | null>(null);
+  let lineHistoryGuard: AsyncGuard | null = null;
+  let lineHistoryRequestId: string | null = null;
+  let lineHistorySeq = 0;
+
+  function cancelLineHistory() {
+    lineHistoryGuard?.cancel();
+    lineHistoryGuard = null;
+    if (lineHistoryRequestId) {
+      const id = lineHistoryRequestId;
+      lineHistoryRequestId = null;
+      void invoke("cmd_cancel_read", { requestId: id }).catch(() => false);
+    }
+    lineHistoryLoading = false;
+  }
+
+  function closeLineHistory() {
+    cancelLineHistory();
+    lineHistoryOpen = false;
+  }
+
+  function selectBlameLine(lineNo: number, shiftKey: boolean) {
+    if (shiftKey && selectedRange) {
+      const anchor = selectedRange.anchor;
+      selectedRange = {
+        anchor,
+        start: Math.min(anchor, lineNo),
+        end: Math.max(anchor, lineNo),
+      };
+    } else if (selectedRange && selectedRange.start === lineNo && selectedRange.end === lineNo) {
+      selectedRange = null;
+      closeLineHistory();
+      return;
+    } else {
+      selectedRange = { anchor: lineNo, start: lineNo, end: lineNo };
+    }
+    if (lineHistoryOpen) {
+      void loadLineHistory();
+    }
+  }
+
+  async function loadLineHistory() {
+    const repo = $currentRepoPath;
+    const targetPath = atRevision?.path ?? filePath;
+    const range = selectedRange;
+    if (!repo || !targetPath || !range) return;
+    cancelLineHistory();
+    const guard = createAsyncGuard();
+    lineHistoryGuard = guard;
+    const reqId = `line-history-${Date.now()}-${++lineHistorySeq}`;
+    lineHistoryRequestId = reqId;
+    lineHistoryOpen = true;
+    lineHistoryLoading = true;
+    lineHistoryError = null;
+    try {
+      const report = await invoke<LineHistoryReport>("cmd_get_line_history", {
+        repoPath: repo,
+        filePath: targetPath,
+        startLine: range.start,
+        endLine: range.end,
+        revision: atRevision?.revision ?? null,
+        maxEntries: 25,
+        requestId: reqId,
+      });
+      if (!guard.isLive()) return;
+      lineHistoryReport = report;
+    } catch (err: unknown) {
+      if (!guard.isLive()) return;
+      lineHistoryError = formatError(err);
+      lineHistoryReport = null;
+    } finally {
+      if (lineHistoryRequestId === reqId) {
+        lineHistoryRequestId = null;
+        lineHistoryLoading = false;
+      }
+    }
+  }
+
+  function reloadWithCurrentOptions() {
+    const repo = $currentRepoPath;
+    const path = atRevision?.path ?? $repoStore.selectedFilePath;
+    if (!repo || !path) return;
+    void loadBlameFor(repo, path, atRevision?.revision ?? null);
+  }
+
+  function toggleBlameOption(kind: "ws" | "moves" | "copies" | "ignoreRevs") {
+    if (kind === "ws") ignoreWhitespace = !ignoreWhitespace;
+    else if (kind === "moves") detectMoves = !detectMoves;
+    else if (kind === "copies") detectCopies = !detectCopies;
+    else useIgnoreRevs = !useIgnoreRevs;
+    reloadWithCurrentOptions();
+  }
+
   /**
    * One blame request: a path, and the revision it is read at — `null` for
    * the working tree. The path differs from the selected file once a step
    * crosses a rename, which is why it travels with the revision.
    */
-  type BlameTarget = { repo: string; path: string; revision: string | null };
+  type BlameTarget = { repo: string; path: string; revision: string | null; options: BlameOptions | null };
   let running: BlameTarget | null = null;
   let queued: BlameTarget | null = null;
   /**
@@ -112,13 +236,24 @@
   let requestCount = 0;
   let loadedSubject: string | null = null;
 
-  async function loadBlameFor(repo: string, path: string, revision: string | null = null) {
+  async function loadBlameFor(
+    repo: string,
+    path: string,
+    revision: string | null = null,
+    explicitOptions: BlameOptions | null = currentBlameOptions(),
+  ) {
     if (!repo || !path) return;
-    const subject = `${repo}\u0000${path}\u0000${revision ?? ""}`;
+    const optKey = optionsKey(explicitOptions);
+    const subject = `${repo}\u0000${path}\u0000${revision ?? ""}\u0000${optKey}`;
     if (running) {
       // One IPC pair at a time, plus the latest requested refresh. Content
       // storms cannot cancel/restart the same slow request indefinitely.
-      if (running.repo !== repo || running.path !== path || running.revision !== revision) {
+      if (
+        running.repo !== repo ||
+        running.path !== path ||
+        running.revision !== revision ||
+        optionsKey(running.options) !== optKey
+      ) {
         inflight?.cancel();
         if (loadedSubject !== subject) {
           blameLines = [];
@@ -129,7 +264,7 @@
           coverageFailed = false;
         }
       }
-      queued = { repo, path, revision };
+      queued = { repo, path, revision, options: explicitOptions };
       if (loadedSubject !== subject || blameLines.length === 0) {
         isLoading = true;
       }
@@ -137,7 +272,7 @@
       coverageFailed = false;
       return;
     }
-    running = { repo, path, revision };
+    running = { repo, path, revision, options: explicitOptions };
     detailScope.update(repo, "blame", { blame: ++requestCount });
     inflight?.cancel();
     const guard = createAsyncGuard();
@@ -150,12 +285,16 @@
     // old lines linger until the guard applies, so clear eagerly.
     coverageFailed = false;
     try {
+      const blameArgs: Record<string, unknown> = {
+        repoPath: repo,
+        filePath: path,
+        revision,
+      };
+      if (explicitOptions) {
+        blameArgs.options = explicitOptions;
+      }
       const [next, coverage] = await Promise.all([
-        invoke<BlameLine[]>("cmd_get_file_blame", {
-          repoPath: repo,
-          filePath: path,
-          revision,
-        }),
+        invoke<BlameLine[]>("cmd_get_file_blame", blameArgs),
         // Coverage describes the working tree; a historical blame has none,
         // and that is not a failed lookup.
         revision !== null
@@ -204,7 +343,7 @@
       running = null;
       const next = queued;
       queued = null;
-      if (next && !disposed) void loadBlameFor(next.repo, next.path, next.revision);
+      if (next && !disposed) void loadBlameFor(next.repo, next.path, next.revision, next.options);
     }
   }
 
@@ -262,7 +401,13 @@
   }
 
   $effect(() => {
-    return () => { disposed = true; queued = null; inflight?.cancel(); detailScope.dispose(); };
+    return () => {
+      disposed = true;
+      queued = null;
+      inflight?.cancel();
+      cancelLineHistory();
+      detailScope.dispose();
+    };
   });
 
   // Selection- and freshness-driven blame load, memoized on a fingerprint of
@@ -316,10 +461,12 @@
         loadedSubject = null;
         return;
       }
-      const subject = `${repo}\u0000${selected}\u0000`;
+      const subject = `${repo}\u0000${selected}\u0000\u0000${optionsKey(currentBlameOptions())}`;
       if (loadedSubject !== subject) {
         blameLines = [];
         selection = null;
+        selectedRange = null;
+        closeLineHistory();
         listScroll = 0;
         hoverCommit = null;
         coverageHits = new Map();
@@ -620,6 +767,65 @@
          down to nothing. -->
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-textMuted min-w-0 max-w-full">
       {#if filePath}
+        <div class="flex items-center gap-1 font-sans shrink-0" role="group" aria-label="Blame options" data-blame-options>
+          <button
+            type="button"
+            data-blame-opt-ws
+            aria-pressed={ignoreWhitespace}
+            onclick={() => toggleBlameOption("ws")}
+            class="gp-btn text-micro! {ignoreWhitespace ? 'bg-accent/15 text-accent border-accent!' : 'text-textMuted'}"
+            data-size="sm"
+            title="Ignore whitespace changes (-w)"
+          >
+            -w
+          </button>
+          <button
+            type="button"
+            data-blame-opt-moves
+            aria-pressed={detectMoves}
+            onclick={() => toggleBlameOption("moves")}
+            class="gp-btn text-micro! {detectMoves ? 'bg-accent/15 text-accent border-accent!' : 'text-textMuted'}"
+            data-size="sm"
+            title="Detect moved lines within this file (-M)"
+          >
+            -M
+          </button>
+          <button
+            type="button"
+            data-blame-opt-copies
+            aria-pressed={detectCopies}
+            onclick={() => toggleBlameOption("copies")}
+            class="gp-btn text-micro! {detectCopies ? 'bg-accent/15 text-accent border-accent!' : 'text-textMuted'}"
+            data-size="sm"
+            title="Detect lines copied from other files (-C)"
+          >
+            -C
+          </button>
+          <button
+            type="button"
+            data-blame-opt-ignore-revs
+            aria-pressed={useIgnoreRevs}
+            onclick={() => toggleBlameOption("ignoreRevs")}
+            class="gp-btn text-micro! {useIgnoreRevs ? 'bg-accent/15 text-accent border-accent!' : 'text-textMuted'}"
+            data-size="sm"
+            title="Ignore revisions listed in .git-blame-ignore-revs (--ignore-revs-file)"
+          >
+            Ignore revs
+          </button>
+          {#if selectedRange}
+            <button
+              type="button"
+              data-blame-line-history-btn
+              onclick={() => void loadLineHistory()}
+              class="gp-btn text-micro! flex items-center gap-1 {lineHistoryOpen ? 'bg-accent/15 text-accent border-accent!' : 'text-info'}"
+              data-size="sm"
+              title="Inspect git log -L history for selected lines {selectedRange.start}–{selectedRange.end}"
+            >
+              <History size={11} />
+              <span>L{selectedRange.start}{selectedRange.end !== selectedRange.start ? `–${selectedRange.end}` : ""}</span>
+            </button>
+          {/if}
+        </div>
         <div class="flex min-w-0 shrink items-center gap-1">
           <FindField
             bind:this={blameFindFieldRef}
@@ -848,6 +1054,7 @@
               {@const grouped = index > 0 && visibleLines[index - 1]?.commit_id === line.commit_id}
               {@const inHoveredCommit = !uncommitted && hoverCommit === line.commit_id}
               {@const isTargetLine = highlightedLineNo === line.line_no}
+              {@const isRangeSelected = selectedRange !== null && line.line_no >= selectedRange.start && line.line_no <= selectedRange.end}
               {@const rowMatches = blameMatchesByRow.get(index) ?? []}
               {@const contentSpans = rowMatches.length > 0
                 ? sliceTokensWithMatches(line.content, [{ text: line.content }], rowMatches, (text) => ({ text }))
@@ -869,10 +1076,13 @@
                 data-blame-grouped={grouped ? "true" : undefined}
                 data-blame-block={inHoveredCommit ? "true" : undefined}
                 data-blame-target-line={isTargetLine ? "true" : undefined}
+                data-blame-range-selected={isRangeSelected ? "true" : undefined}
+                data-blame-ignored={line.ignored ? "true" : undefined}
+                data-blame-origin={line.origin_path ?? undefined}
                 class="flex items-center w-full rounded-r-md pl-0.5 pr-1"
                 style:height={`${ROW}px`}
-                style:box-shadow={isTargetLine ? "inset 2px 0 0 rgb(var(--c-accent))" : inHoveredCommit ? "inset 2px 0 0 rgb(var(--c-accent) / 0.7)" : undefined}
-                style:background-color={isTargetLine ? "rgb(var(--c-accent) / 0.14)" : blameRowTint(line, timeline.nowMs)}
+                style:box-shadow={isRangeSelected ? "inset 2px 0 0 rgb(var(--c-info))" : isTargetLine ? "inset 2px 0 0 rgb(var(--c-accent))" : inHoveredCommit ? "inset 2px 0 0 rgb(var(--c-accent) / 0.7)" : undefined}
+                style:background-color={isRangeSelected ? "rgb(var(--c-info) / 0.14)" : isTargetLine ? "rgb(var(--c-accent) / 0.14)" : blameRowTint(line, timeline.nowMs)}
                 onmouseenter={() => (hoverCommit = line.commit_id)}
                 onmouseleave={() => (hoverCommit = null)}
               >
@@ -886,11 +1096,11 @@
                     type="button"
                     class="w-16 px-2 text-micro text-accent font-mono select-none cursor-pointer hover:underline text-left shrink-0 transition-opacity
                            {grouped ? 'opacity-0 hover:opacity-100 focus-visible:opacity-100' : ''}"
-                    title="{shortHash(line.commit_id)} — {line.author_name}, {$timestampFormat.title(line.timestamp)}"
+                    title="{shortHash(line.commit_id)} — {line.author_name}, {$timestampFormat.title(line.timestamp)}{line.origin_path ? ` (from ${line.origin_path})` : ''}{line.ignored ? ' · ignored revision bypassed' : ''}"
                     onclick={() => {
                       repoStore.inspectCommitInHistory(line.commit_id);
                     }}
-                  >{shortHash(line.commit_id)}</button>
+                  >{shortHash(line.commit_id)}{line.ignored ? "*" : ""}</button>
                 {/if}
                 {#if line.previous_commit && !grouped}
                   <button
@@ -904,12 +1114,27 @@
                 {:else}
                   <span class="w-4 shrink-0"></span>
                 {/if}
-                <span class="w-24 px-2 text-micro text-textMuted truncate font-sans shrink-0">{grouped ? "" : line.author_name}</span>
+                <span class="w-24 px-2 text-micro text-textMuted truncate font-sans shrink-0">
+                  {grouped ? "" : line.author_name}
+                  {#if !grouped && line.origin_path}
+                    <span class="text-info font-mono ml-1" title="Origin: {line.origin_path}">←</span>
+                  {/if}
+                </span>
                 <span
                   class="w-[74px] px-1.5 text-micro text-faint truncate font-sans shrink-0 tabular-nums"
                   title={$timestampFormat.title(line.timestamp) || undefined}
                 >{grouped ? "" : $timestampFormat.text(line.timestamp)}</span>
-                <span class="w-8 px-2 text-right text-faint text-micro select-none shrink-0">{line.line_no}</span>
+                {#if uncommitted}
+                  <span class="w-8 px-2 text-right text-micro text-faint select-none shrink-0">{line.line_no}</span>
+                {:else}
+                  <button
+                    type="button"
+                    data-blame-line-select={line.line_no}
+                    class="w-8 px-2 text-right text-micro select-none shrink-0 cursor-pointer hover:text-accent {isRangeSelected ? 'text-info font-semibold' : 'text-faint'}"
+                    title="Click to select line {line.line_no} (Shift+click to extend range for Line History)"
+                    onclick={(e) => selectBlameLine(line.line_no, e.shiftKey)}
+                  >{line.line_no}</button>
+                {/if}
                 <span class={hitBadgeClass(coverageHits.get(line.line_no))}>{coverageHits.get(line.line_no) ?? "·"}</span>
                 <span class="gp-diff-text px-3 whitespace-pre text-textPrimary {coverageHitClass(coverageHits.get(line.line_no))}">{#if contentSpans}{#each contentSpans as span}<span class={span.match === 'active' ? 'rounded-sm bg-warn text-onWarn' : span.match === 'match' ? 'rounded-sm bg-warn/30' : ''}>{span.text}</span>{/each}{:else}{line.content}{/if}</span>
               </div>
@@ -980,5 +1205,72 @@
         />
       {/if}
     </div>
+
+    {#if lineHistoryOpen && selectedRange}
+      <aside
+        data-blame-line-history-drawer
+        aria-label="Line history for lines {selectedRange.start} to {selectedRange.end}"
+        class="w-96 max-w-[45%] shrink-0 border-l border-border bg-surface flex flex-col min-h-0 font-sans"
+      >
+        <div class="px-3 py-2 border-b border-border flex items-center justify-between gap-2 shrink-0">
+          <div class="min-w-0">
+            <div class="text-xs font-medium text-textPrimary truncate">
+              Line History · L{selectedRange.start}{selectedRange.end !== selectedRange.start ? `–${selectedRange.end}` : ""}
+            </div>
+            <div class="text-micro font-mono text-textMuted truncate">{atRevision?.path ?? filePath}</div>
+          </div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            aria-label="Close line history"
+            onclick={closeLineHistory}
+          >
+            <X size={12} />
+          </button>
+        </div>
+
+        <div class="flex-1 min-h-0 overflow-auto p-2 flex flex-col gap-2">
+          {#if lineHistoryLoading}
+            <p class="text-meta text-textMuted px-1" role="status">Loading line history…</p>
+          {:else if lineHistoryError}
+            <div class="p-2 text-meta text-danger" role="alert">{lineHistoryError}</div>
+          {:else if lineHistoryReport}
+            {#if lineHistoryReport.truncated && lineHistoryReport.truncation_reason}
+              <div class="px-2 py-1 rounded bg-warn/10 text-warn text-micro" role="status">
+                Partial history: {lineHistoryReport.truncation_reason}
+              </div>
+            {/if}
+            {#if lineHistoryReport.entries.length === 0}
+              <p class="text-meta text-textMuted px-1">No commits found for this line range.</p>
+            {:else}
+              {#each lineHistoryReport.entries as entry (entry.commit_id)}
+                <article class="rounded border border-border/70 bg-background/60 overflow-hidden" data-line-history-entry={entry.commit_id}>
+                  <div class="px-2.5 py-1.5 border-b border-border/50 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      class="font-mono text-micro text-accent hover:underline font-semibold shrink-0"
+                      title="Open commit diff for {entry.path}"
+                      onclick={() => void repoStore.selectCommitFileDiff(entry.commit_id, entry.path)}
+                    >
+                      {shortHash(entry.commit_id)}
+                    </button>
+                    <span class="text-micro text-textMuted truncate">{entry.author_name}</span>
+                    <span class="text-micro text-faint tabular-nums shrink-0">{$timestampFormat.text(entry.timestamp)}</span>
+                  </div>
+                  <div class="px-2.5 py-1 text-meta text-textPrimary truncate" title={entry.summary}>
+                    {entry.summary || "(no message)"}
+                  </div>
+                  {#if entry.patch}
+                    <pre class="px-2 py-1.5 text-micro font-mono overflow-x-auto bg-background/90 border-t border-border/40 leading-relaxed select-text">{#each entry.patch.split("\n") as patchLine}<div class={patchLine.startsWith("+") && !patchLine.startsWith("+++") ? "text-success" : patchLine.startsWith("-") && !patchLine.startsWith("---") ? "text-danger" : patchLine.startsWith("@@") ? "text-accent" : "text-textMuted"}>{patchLine}</div>{/each}</pre>
+                  {/if}
+                </article>
+              {/each}
+            {/if}
+          {/if}
+        </div>
+      </aside>
+    {/if}
   </div>
 </div>

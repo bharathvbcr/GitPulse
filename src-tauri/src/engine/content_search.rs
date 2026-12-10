@@ -75,6 +75,47 @@ pub struct ContentSearchOptions {
     pub max_matches: Option<usize>,
 }
 
+/// Options for [`search_history`] (`git log -S` / `git log -G`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistorySearchOptions {
+    /// True uses `git log -S` (pickaxe literal); false uses `git log -G` (diff regex).
+    #[serde(default)]
+    pub fixed_strings: bool,
+    #[serde(default)]
+    pub ignore_case: bool,
+    /// Optional starting revision; defaults to `HEAD`.
+    #[serde(default)]
+    pub revision: Option<String>,
+    /// Maximum matching commits to return; defaults to 100, clamped to 500.
+    #[serde(default)]
+    pub max_matches: Option<usize>,
+}
+
+/// One matching commit/file hunk from [`search_history`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistorySearchMatch {
+    pub commit_id: String,
+    pub author_name: String,
+    pub timestamp: i64,
+    pub summary: String,
+    pub path: String,
+    pub snippet: String,
+    pub snippet_clipped: bool,
+}
+
+/// Bounded result of [`search_history`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistorySearchReport {
+    pub matches: Vec<HistorySearchMatch>,
+    /// Distinct commits among `matches`.
+    pub commits: usize,
+    pub truncated: bool,
+    /// `match_limit`, `output_cap`, `deadline` or `cancelled`; `None` when complete.
+    pub truncated_reason: Option<String>,
+    /// The starting revision peeled to a commit oid, if one was requested.
+    pub revision: Option<String>,
+}
+
 /// Counts complete records as they stream and stops git one past the limit,
 /// or as soon as the caller's cancel flag trips.
 struct SearchObserver<'a> {
@@ -665,6 +706,284 @@ fn report_from_run(
     })
 }
 
+const DEFAULT_HISTORY_MAX_MATCHES: usize = 100;
+const MAX_HISTORY_MATCHES_CEILING: usize = 500;
+
+struct HistorySearchObserver<'a> {
+    limit: usize,
+    commits: usize,
+    over_limit: bool,
+    user_cancel: &'a dyn Fn() -> bool,
+    user_cancelled: bool,
+}
+
+impl ProcessObserver for HistorySearchObserver<'_> {
+    fn cancelled(&self) -> bool {
+        self.over_limit || self.user_cancelled || (self.user_cancel)()
+    }
+
+    fn cancellation(&self) -> Option<CommandError> {
+        if self.user_cancelled || (self.user_cancel)() {
+            Some(crate::engine::process::read_cancel::cancelled())
+        } else {
+            None
+        }
+    }
+
+    fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
+        if !matches!(stream, OutputStream::Stdout) {
+            return;
+        }
+        self.commits += bytes.iter().filter(|&&b| b == 0x1e).count();
+        if self.commits > self.limit {
+            self.over_limit = true;
+        }
+        if (self.user_cancel)() {
+            self.user_cancelled = true;
+        }
+    }
+}
+
+fn cancelled_history_report(revision: Option<String>) -> HistorySearchReport {
+    HistorySearchReport {
+        matches: Vec::new(),
+        commits: 0,
+        truncated: true,
+        truncated_reason: Some("cancelled".into()),
+        revision,
+    }
+}
+
+/// Searches commit diffs across repository history using `git log -S` (literal
+/// pickaxe) or `git log -G` (diff regex). Runs through [`git_cli::git_observed`]
+/// (`BoundedRun` + `ProcessObserver`) with [`SEARCH_TIMEOUT`],
+/// [`MAX_SEARCH_OUTPUT_BYTES`], and mid-flight cancellation.
+///
+/// Deliberately separate from `history_log_args`.
+pub fn search_history(
+    repo_path: &str,
+    pattern: &str,
+    options: &HistorySearchOptions,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<HistorySearchReport, CommandError> {
+    validate_pattern(pattern)?;
+    let repo = validate_repo(repo_path)?;
+    let limit = options
+        .max_matches
+        .unwrap_or(DEFAULT_HISTORY_MAX_MATCHES)
+        .clamp(1, MAX_HISTORY_MATCHES_CEILING);
+    let revision = match options
+        .revision
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        Some(rev) => Some(peel_commit(&repo, rev)?),
+        None => None,
+    };
+    if cancelled() {
+        return Ok(cancelled_history_report(revision));
+    }
+
+    // Attach pattern directly to `-S` / `-G` so a pattern starting with `-` is
+    // never parsed as a git flag.
+    let pickaxe_flag = if options.fixed_strings {
+        format!("-S{pattern}")
+    } else {
+        format!("-G{pattern}")
+    };
+    let max_count = format!("-n{}", limit.saturating_add(1));
+    let mut args: Vec<&str> = vec![
+        "-c",
+        "core.quotepath=off",
+        "log",
+        "-p",
+        "--no-color",
+        "-U0",
+        max_count.as_str(),
+        "--format=format:%x1e%H%x01%ct%x01%an%x01%s%x1f",
+        pickaxe_flag.as_str(),
+    ];
+    if options.ignore_case {
+        args.push("-i");
+    }
+    if let Some(ref rev) = revision {
+        args.push(rev.as_str());
+    }
+    args.push("--");
+
+    let mut observer = HistorySearchObserver {
+        limit,
+        commits: 0,
+        over_limit: false,
+        user_cancel: cancelled,
+        user_cancelled: false,
+    };
+    let run = match git_cli::git_observed(
+        &repo,
+        &args,
+        SEARCH_TIMEOUT,
+        MAX_SEARCH_OUTPUT_BYTES,
+        &mut observer,
+    ) {
+        Ok(run) => run,
+        Err(_) if cancelled() => return Ok(cancelled_history_report(revision)),
+        Err(error) => return Err(error),
+    };
+    let user_cancelled =
+        observer.user_cancelled || (run.cancelled && !observer.over_limit && cancelled());
+    if !user_cancelled && !observer.over_limit && run.incomplete.is_none() && !run.success {
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("History search failed (exit {})", run.status_code).into()
+        } else {
+            format!("History search failed: {stderr}").into()
+        });
+    }
+
+    let text = String::from_utf8_lossy(&run.stdout);
+    let cut_short = user_cancelled || observer.over_limit || run.incomplete.is_some();
+    let (matches, hit_limit) = parse_history_search(&text, limit, cut_short);
+    let truncated_reason = if user_cancelled {
+        Some("cancelled")
+    } else if observer.over_limit || hit_limit {
+        Some("match_limit")
+    } else {
+        match &run.incomplete {
+            Some(Incomplete::Deadline { .. }) => Some("deadline"),
+            Some(Incomplete::OverCap(_)) | Some(Incomplete::Unread(_)) => Some("output_cap"),
+            None => None,
+        }
+    };
+    let commits = matches
+        .iter()
+        .map(|m| m.commit_id.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
+    Ok(HistorySearchReport {
+        matches,
+        commits,
+        truncated: truncated_reason.is_some(),
+        truncated_reason: truncated_reason.map(String::from),
+        revision,
+    })
+}
+
+fn parse_history_search(
+    stdout: &str,
+    commit_limit: usize,
+    cut_short: bool,
+) -> (Vec<HistorySearchMatch>, bool) {
+    let records: Vec<&str> = stdout.split('\x1e').skip(1).collect();
+    let hit_limit = records.len() > commit_limit;
+    let total = records.len();
+    let mut matches = Vec::new();
+    let mut commits_taken = 0usize;
+
+    for (idx, record) in records.into_iter().enumerate() {
+        if commits_taken >= commit_limit {
+            break;
+        }
+        // If stdout was cut mid-stream, drop the potentially incomplete trailing record
+        // unless it already contains a complete header + diff hunk.
+        if cut_short && idx + 1 == total && !record.contains('\x1f') {
+            break;
+        }
+        let Some((header, diff_body)) = record.split_once('\x1f') else {
+            continue;
+        };
+        let mut fields = header.splitn(4, '\x01');
+        let (Some(commit_id), Some(ts), Some(author_name), Some(summary)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let commit_id = commit_id.trim();
+        if commit_id.is_empty() {
+            continue;
+        }
+        let timestamp = ts.trim().parse::<i64>().unwrap_or(0);
+        commits_taken += 1;
+
+        let mut current_path = String::new();
+        let mut added_for_commit = false;
+        let mut snippet_for_file: Option<String> = None;
+
+        let flush_file = |matches: &mut Vec<HistorySearchMatch>,
+                          added_for_commit: &mut bool,
+                          path: &str,
+                          snippet: Option<String>| {
+            if path.is_empty() {
+                return;
+            }
+            let raw = snippet.unwrap_or_default();
+            let (clipped, was_clipped) = clip_match_text(&raw);
+            matches.push(HistorySearchMatch {
+                commit_id: commit_id.to_string(),
+                author_name: author_name.to_string(),
+                timestamp,
+                summary: summary.to_string(),
+                path: path.to_string(),
+                snippet: clipped,
+                snippet_clipped: was_clipped,
+            });
+            *added_for_commit = true;
+        };
+
+        for line in diff_body.lines() {
+            if line.starts_with("diff --git ") {
+                if !current_path.is_empty() {
+                    flush_file(
+                        &mut matches,
+                        &mut added_for_commit,
+                        &current_path,
+                        snippet_for_file.take(),
+                    );
+                }
+                current_path.clear();
+                snippet_for_file = None;
+            } else if let Some(rest) = line.strip_prefix("+++ b/") {
+                let p = rest.trim_end_matches('\t');
+                if !p.is_empty() {
+                    current_path = p.to_string();
+                }
+            } else if let Some(rest) = line.strip_prefix("--- a/") {
+                if current_path.is_empty() {
+                    let p = rest.trim_end_matches('\t');
+                    if !p.is_empty() {
+                        current_path = p.to_string();
+                    }
+                }
+            } else if snippet_for_file.is_none()
+                && ((line.starts_with('+') && !line.starts_with("+++"))
+                    || (line.starts_with('-') && !line.starts_with("---")))
+            {
+                snippet_for_file = Some(line.to_string());
+            }
+        }
+        if !current_path.is_empty() {
+            flush_file(
+                &mut matches,
+                &mut added_for_commit,
+                &current_path,
+                snippet_for_file.take(),
+            );
+        }
+        if !added_for_commit {
+            matches.push(HistorySearchMatch {
+                commit_id: commit_id.to_string(),
+                author_name: author_name.to_string(),
+                timestamp,
+                summary: summary.to_string(),
+                path: String::new(),
+                snippet: String::new(),
+                snippet_clipped: false,
+            });
+        }
+    }
+    (matches, hit_limit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,5 +1213,127 @@ mod tests {
             .iter()
             .any(|m| m.path == "sub/.devcouncil/config.yaml"));
         assert!(!report.matches.iter().any(|m| m.path.contains("dcgrep")));
+    }
+
+    #[test]
+    fn search_history_supports_pickaxe_regex_cancellation_and_truncation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if args.first() == Some(&"init") {
+                crate::test_support::trust_repo(root);
+            }
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "Ann"]);
+
+        std::fs::write(root.join("app.rs"), "fn alpha() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "add alpha"]);
+
+        std::fs::write(root.join("app.rs"), "fn alpha() {}\nlet token_123 = 1;\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "add token_123"]);
+
+        std::fs::write(root.join("app.rs"), "fn alpha() {}\nlet -flag = 2;\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "replace with -flag"]);
+
+        let repo_str = root.to_str().unwrap();
+
+        // Literal pickaxe (-S)
+        let literal = search_history(
+            repo_str,
+            "token_123",
+            &HistorySearchOptions {
+                fixed_strings: true,
+                ignore_case: false,
+                revision: None,
+                max_matches: Some(10),
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(literal.commits, 2);
+        assert!(!literal.truncated);
+        assert!(literal.matches.iter().any(|m| m.summary == "add token_123"));
+        assert!(literal
+            .matches
+            .iter()
+            .any(|m| m.summary == "replace with -flag"));
+
+        // Pattern starting with '-' works safely with -S
+        let dash = search_history(
+            repo_str,
+            "-flag",
+            &HistorySearchOptions {
+                fixed_strings: true,
+                ignore_case: false,
+                revision: None,
+                max_matches: Some(10),
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(dash.commits, 1);
+        assert_eq!(dash.matches[0].summary, "replace with -flag");
+
+        // Regex diff search (-G) + ignore_case
+        let regex = search_history(
+            repo_str,
+            "TOKEN_[0-9]+",
+            &HistorySearchOptions {
+                fixed_strings: false,
+                ignore_case: true,
+                revision: None,
+                max_matches: Some(10),
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(regex.commits, 2);
+
+        // Match limit truncation
+        let limited = search_history(
+            repo_str,
+            "token_123",
+            &HistorySearchOptions {
+                fixed_strings: true,
+                ignore_case: false,
+                revision: None,
+                max_matches: Some(1),
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(limited.commits, 1);
+        assert!(limited.truncated);
+        assert_eq!(limited.truncated_reason.as_deref(), Some("match_limit"));
+
+        // Immediate cancellation reports cancelled explicitly
+        let cancelled = search_history(
+            repo_str,
+            "token_123",
+            &HistorySearchOptions {
+                fixed_strings: true,
+                ..Default::default()
+            },
+            &|| true,
+        )
+        .unwrap();
+        assert!(cancelled.truncated);
+        assert_eq!(cancelled.truncated_reason.as_deref(), Some("cancelled"));
     }
 }
