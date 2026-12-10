@@ -11,6 +11,9 @@ pub struct CommitGraphPayload {
     pub rows: Vec<VisualCommitRow>,
     pub head_id: Option<String>,
     /// Branches, remotes and tags pointing at rows in this graph.
+    /// Empty when batched ref fetching is active (`refs_batched == true`);
+    /// `default` keeps payloads omitting this field deserializable.
+    #[serde(default)]
     pub refs: Vec<crate::graph::RefDecoration>,
     /// True when the walk hit its row cap and older commits exist. The client
     /// offers "load more" instead of silently hiding the rest of history.
@@ -59,6 +62,11 @@ pub struct CommitGraphPayload {
     /// Any difference in what the walk returned is a full page instead.
     #[serde(default)]
     pub window_unchanged: bool,
+    /// True when ref decorations are served on demand via `cmd_get_commit_refs`
+    /// rather than bundled in `refs`. `default` keeps legacy payloads
+    /// deserializable with inline `refs`.
+    #[serde(default)]
+    pub refs_batched: bool,
 }
 
 /// What a graph load has to say about itself, in the two kinds that must not
@@ -283,7 +291,28 @@ pub fn assemble_commit_graph(
         graph_token: None,
         unchanged: false,
         window_unchanged: false,
+        refs_batched: false,
     }
+}
+
+/// Returns bounded ref decorations for a batch of `commit_ids` from the cached
+/// backend ref index, with per-commit overflow counts when a commit carries
+/// more refs than `per_commit_cap`.
+///
+/// Passing `per_commit_cap = Some(0)` returns all indexed refs for the
+/// requested commits (on-demand overflow expansion).
+#[tauri::command(async)]
+pub async fn cmd_get_commit_refs(
+    repo_path: String,
+    commit_ids: Vec<String>,
+    ref_scope: Option<RefScope>,
+    per_commit_cap: Option<usize>,
+) -> Result<crate::graph::CommitRefsBatchPayload, IpcError> {
+    let scope = ref_scope.unwrap_or_default();
+    off_thread(move || {
+        crate::graph::get_commit_refs(&repo_path, &commit_ids, scope, per_commit_cap)
+    })
+    .await
 }
 
 /// One page of solved graph rows, with the refs that decorate them.
@@ -406,15 +435,19 @@ pub(super) fn view_key(
 /// be vouched for (any warning).
 fn content_key(
     head_id: Option<&str>,
-    refs: &[RefDecoration],
+    refs_fingerprint: u64,
     default_branch: Option<&str>,
     notes: &GraphNotes,
 ) -> Option<u64> {
     if !notes.warnings.is_empty() {
         return None;
     }
-    let refs = serde_json::to_vec(refs).ok()?;
-    Some(hash_of((head_id, &refs, default_branch, &notes.notices)))
+    Some(hash_of((
+        head_id,
+        refs_fingerprint,
+        default_branch,
+        &notes.notices,
+    )))
 }
 
 fn issued_token(view: u64, stamp: u64, content: u64, window: u64, issued: u64) -> String {
@@ -617,24 +650,24 @@ pub(super) fn commit_graph_page(
                 ref_scope,
             )
         };
-        let (history, head, refs, default_branch, hidden) = std::thread::scope(|scope| {
+        let (history, head, ref_index, default_branch, hidden) = std::thread::scope(|scope| {
             let history = (!probe_first).then(|| scope.spawn(walk));
             let repo2 = repo_path.clone();
             let head = scope.spawn(move || GitReader::head_id(&repo2));
             let repo3 = repo_path.clone();
-            let refs = scope.spawn(move || crate::graph::list_ref_decorations(&repo3, ref_scope));
+            let ref_index = scope.spawn(move || crate::graph::load_ref_index(&repo3));
             let repo4 = repo_path.clone();
             let default_branch = scope.spawn(move || GitReader::default_branch_name(&repo4));
             let repo5 = repo_path.clone();
             let hidden = scope.spawn(move || {
                 probe_hidden
-                    .then(|| crate::graph::probe_hidden_history(&repo5))
+                    .then(|| crate::graph::probe_hidden_commits(&repo5))
                     .transpose()
             });
             (
                 history.map(|walk| walk.join()),
                 head.join(),
-                refs.join(),
+                ref_index.join(),
                 default_branch.join(),
                 hidden.join(),
             )
@@ -664,24 +697,23 @@ pub(super) fn commit_graph_page(
                 None
             }
         };
-        let refs = match refs {
-            Ok(Ok(listing)) => {
-                // A capped label set must not pass for a complete one: the
-                // rows are still drawn, so silence here would leave a chip
-                // missing with nothing to explain it. A notice rather than a
-                // warning — the listing succeeded and the cap is ours, so
-                // there is nothing here for anyone to fix.
-                if let Some(note) = listing.truncation_warning() {
-                    notes.notices.push(note);
+        let ref_index = match ref_index {
+            Ok(Ok(index)) => {
+                if index.refs_scan_capped() {
+                    notes.notices.push(format!(
+                        "Ref index reached its {}-ref scan ceiling; some ref labels may not be \
+                         shown. Rows they point at are still drawn, just unlabelled.",
+                        crate::graph::MAX_INDEXED_REFS
+                    ));
                 }
-                listing.decorations
+                Some(index)
             }
             Ok(Err(err)) => {
                 notes.warnings.push(format!(
                     "ref decorations unavailable ({err}); branches/tags will not be labeled",
                     err = err.message()
                 ));
-                Vec::new()
+                None
             }
             Err(_) => {
                 notes.warnings.push(
@@ -689,9 +721,16 @@ pub(super) fn commit_graph_page(
                      branches/tags will not be labeled"
                         .into(),
                 );
-                Vec::new()
+                None
             }
         };
+        let branch_refs: Vec<RefDecoration> = ref_index
+            .as_ref()
+            .map(|idx| idx.branch_refs().to_vec())
+            .unwrap_or_default();
+        let refs_fingerprint = ref_index
+            .as_ref()
+            .map_or(0, |idx| idx.scope_fingerprint(ref_scope));
         // The default-branch probe only picks WHICH branch is kept straight;
         // losing it degrades to the conventional names, then HEAD — recorded
         // so a mainline anchored on the wrong branch is never a silent guess.
@@ -720,12 +759,22 @@ pub(super) fn commit_graph_page(
         // "this does not exist" — the same reason a dangling edge draws a stub
         // instead of a line to whatever sits on the next row.
         match hidden {
-            Ok(Ok(Some(hidden))) => {
+            Ok(Ok(Some((commits, capped)))) if commits > 0 => {
+                let (namespaces, refs_scan_capped) = ref_index.as_ref().map_or_else(
+                    || (std::collections::BTreeMap::new(), false),
+                    |idx| (idx.hidden_namespaces().clone(), idx.refs_scan_capped()),
+                );
+                let hidden = crate::graph::HiddenHistory {
+                    commits,
+                    capped,
+                    namespaces,
+                    refs_scan_capped,
+                };
                 if let Some(note) = crate::graph::hidden_ref_warning(&hidden) {
                     notes.notices.push(note);
                 }
             }
-            Ok(Ok(None)) => {}
+            Ok(Ok(_)) => {}
             Ok(Err(err)) => notes.warnings.push(format!(
                 "hidden-ref probe failed ({err}); refs outside branches, remotes and tags may \
                  hold history this graph does not draw",
@@ -744,8 +793,12 @@ pub(super) fn commit_graph_page(
         let current = tokenable
             .then(|| {
                 let stamp = stamp_before?;
-                let content =
-                    content_key(head_id.as_deref(), &refs, default_branch.as_deref(), &notes)?;
+                let content = content_key(
+                    head_id.as_deref(),
+                    refs_fingerprint,
+                    default_branch.as_deref(),
+                    &notes,
+                )?;
                 Some((stamp, content))
             })
             .flatten();
@@ -765,6 +818,7 @@ pub(super) fn commit_graph_page(
                     graph_token: Some(known.to_string()),
                     unchanged: true,
                     window_unchanged: false,
+                    refs_batched: true,
                 });
             }
         }
@@ -786,7 +840,7 @@ pub(super) fn commit_graph_page(
         let window = filter.is_empty().then(|| {
             window_key(
                 &raw_commits,
-                &refs,
+                &branch_refs,
                 default_branch.as_deref(),
                 head_id.as_deref(),
             )
@@ -813,7 +867,7 @@ pub(super) fn commit_graph_page(
                 return Ok(CommitGraphPayload {
                     rows: Vec::new(),
                     head_id,
-                    refs,
+                    refs: Vec::new(),
                     has_more: false,
                     warnings: notes.warnings,
                     notices: notes.notices,
@@ -822,6 +876,7 @@ pub(super) fn commit_graph_page(
                     graph_token: token,
                     unchanged: false,
                     window_unchanged: true,
+                    refs_batched: true,
                 });
             }
         }
@@ -829,11 +884,16 @@ pub(super) fn commit_graph_page(
             raw_commits,
             max_commits,
             &filter,
-            refs,
+            branch_refs,
             default_branch.as_deref(),
             head_id,
             notes,
         );
+        // Decorations are served on demand via `cmd_get_commit_refs` from the
+        // cached backend ref index, so full-repository branch lists are never
+        // serialized into `CommitGraphPayload.refs`.
+        payload.refs.clear();
+        payload.refs_batched = true;
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp
         // and the decorations in the same window, so an unchanged stamp ties

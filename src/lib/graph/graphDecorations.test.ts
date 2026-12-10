@@ -6,6 +6,7 @@ import {
   buildCloseTargets,
   buildRefsByCommit,
   countCommitsByAuthor,
+  enrichRefsByCommit,
 } from "./graphDecorations";
 
 const ref = (name: string, kind: RefDecoration["kind"], commit_id: string, is_head = false): RefDecoration => ({
@@ -73,6 +74,37 @@ describe("buildRefsByCommit", () => {
   it("keeps one chip per name and kind", () => {
     const map = buildRefsByCommit([ref("main", "local", "c1"), ref("main", "local", "c1")], []);
     expect(map.get("c1")).toHaveLength(1);
+  });
+});
+
+describe("enrichRefsByCommit", () => {
+  it("enriches a commit-keyed ref map with tag standing, deduplicates, and skips empty commits", () => {
+    const indexed = new Map<string, readonly RefDecoration[]>([
+      [
+        "c1",
+        [
+          ref("HEAD", "head", "c1"),
+          ref("main", "local", "c1", true),
+          ref("main", "local", "c1", true),
+          ref("v1", "tag", "c1"),
+        ],
+      ],
+      ["c2", [ref("v1", "local", "c2"), ref("v2", "tag", "c2")]],
+      ["c3", []],
+    ]);
+    const map = enrichRefsByCommit(indexed, [
+      { name: "v1", commits_ahead_of_base: 4, compared_to: "main" },
+    ]);
+    expect(map.get("c1")?.map((r) => [r.name, r.kind, r.aheadOfBase, r.comparedTo])).toEqual([
+      ["HEAD", "head", null, null],
+      ["main", "current-branch", null, null],
+      ["v1", "tag", 4, "main"],
+    ]);
+    expect(map.get("c2")?.map((r) => [r.name, r.kind, r.aheadOfBase, r.comparedTo])).toEqual([
+      ["v1", "local-branch", null, null],
+      ["v2", "tag", null, null],
+    ]);
+    expect(map.has("c3")).toBe(false);
   });
 });
 

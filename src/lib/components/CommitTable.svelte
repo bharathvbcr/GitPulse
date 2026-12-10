@@ -24,8 +24,8 @@
   import {
     authorCountFor as authorCountIn,
     buildCloseTargets,
-    buildRefsByCommit,
     countCommitsByAuthor,
+    enrichRefsByCommit,
   } from "../graph/graphDecorations";
   import { formatTimestamp } from "../ui/timestampStyle";
   import { acquireGpu2dContext } from "../canvas/gpuContext";
@@ -330,7 +330,7 @@
     schedulePaint();
   }
 
-  let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
+  let refsByCommit = $derived(enrichRefsByCommit($graphStore.refsByCommit, $repoStore.tags));
 
   let totalCommits = $derived(filteredRows.length);
 
@@ -367,6 +367,13 @@
   let startIndex = $derived(commitWindow.start);
   let endIndex = $derived(commitWindow.end);
   let visibleRows = $derived(filteredRows.slice(startIndex, endIndex));
+
+  $effect(() => {
+    const path = $currentRepoPath;
+    if (!path || visibleRows.length === 0) return;
+    const ids = visibleRows.map((r) => r.id);
+    untrack(() => graphStore.requestVisibleRefs(path, ids));
+  });
 
   /**
    * The loaded GitHub picture for a row's author, or null for the initials

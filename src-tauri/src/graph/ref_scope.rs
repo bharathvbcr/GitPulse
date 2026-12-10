@@ -169,6 +169,10 @@ pub struct HiddenHistory {
     pub capped: bool,
     /// Ref count per top-level namespace (`refs/cmux` => 18).
     pub namespaces: BTreeMap<String, usize>,
+    /// True when the ref-index scan stopped at its safety ceiling, so
+    /// `namespaces` is a lower-bound partial census (and may be empty if
+    /// named refs filled the scan window before any hidden namespace).
+    pub refs_scan_capped: bool,
 }
 
 /// One sentence naming what a named-scope walk left out, or `None` when it
@@ -191,6 +195,13 @@ pub fn hidden_ref_warning(hidden: &HiddenHistory) -> Option<String> {
     let tail = "Set the graph's ref scope to \"All refs\" to include them.";
 
     if hidden.namespaces.is_empty() {
+        if hidden.refs_scan_capped {
+            // The ref scan hit its safety ceiling before reaching any hidden
+            // namespace — do not claim the refs could not be attributed.
+            return Some(format!(
+                "{head} The ref scan reached its cap before locating their namespaces. {tail}"
+            ));
+        }
         // Should be unreachable: the probe counts commits and the census reads
         // the same repository's refs. If it ever happens, say what is known
         // rather than trailing off after "live in:" — a sentence that names
@@ -218,16 +229,28 @@ pub fn hidden_ref_warning(hidden: &HiddenHistory) -> Option<String> {
             // No `/*` suffix: `refs/stash` is a ref, not a directory, and
             // writing `refs/stash/*` describes children it does not have.
             let plural = if **count == 1 { "ref" } else { "refs" };
-            format!("{namespace} ({count} {plural})")
+            if hidden.refs_scan_capped {
+                format!("{namespace} (at least {count} {plural})")
+            } else {
+                format!("{namespace} ({count} {plural})")
+            }
         })
         .collect();
     if ranked.len() > MAX_NAMED {
         shown.push(format!("and {} more", ranked.len() - MAX_NAMED));
     }
-    Some(format!(
-        "{head} Those refs live in: {}. {tail}",
-        shown.join(", ")
-    ))
+    if hidden.refs_scan_capped {
+        Some(format!(
+            "{head} Those refs include at least: {} (ref scan capped; additional refs or \
+             namespaces may exist). {tail}",
+            shown.join(", ")
+        ))
+    } else {
+        Some(format!(
+            "{head} Those refs live in: {}. {tail}",
+            shown.join(", ")
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +368,7 @@ mod tests {
             commits: 3,
             capped: false,
             namespaces: BTreeMap::new(),
+            refs_scan_capped: false,
         };
         let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
         assert!(warning.contains("3 commit(s)"), "{warning}");
@@ -352,6 +376,46 @@ mod tests {
             !warning.contains("live in: ."),
             "trailing-off sentence: {warning}"
         );
+    }
+
+    #[test]
+    fn capped_ref_scan_with_empty_namespaces_avoids_unattributable_wording() {
+        let hidden = HiddenHistory {
+            commits: 12,
+            capped: false,
+            namespaces: BTreeMap::new(),
+            refs_scan_capped: true,
+        };
+        let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
+        assert!(warning.contains("12 commit(s)"), "{warning}");
+        assert!(
+            !warning.contains("could not be attributed"),
+            "capped scan must not claim unattributable: {warning}"
+        );
+        assert!(
+            warning.contains("ref scan reached its cap"),
+            "must explain why namespaces were not located: {warning}"
+        );
+    }
+
+    #[test]
+    fn capped_ref_scan_qualifies_namespace_counts_as_lower_bounds() {
+        let hidden = HiddenHistory {
+            commits: 40,
+            capped: false,
+            namespaces: hidden_ref_namespaces(["refs/pull/1/head", "refs/pull/2/head"]),
+            refs_scan_capped: true,
+        };
+        let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
+        assert!(
+            warning.contains("refs/pull (at least 2 refs)"),
+            "counts must be qualified as lower bounds: {warning}"
+        );
+        assert!(
+            !warning.contains("refs/pull (2 refs)"),
+            "must not present capped count as exact: {warning}"
+        );
+        assert!(warning.contains("ref scan capped"), "{warning}");
     }
 
     #[test]
@@ -389,6 +453,7 @@ mod tests {
             commits: 0,
             capped: false,
             namespaces: hidden_ref_namespaces(["refs/archive/v1"]),
+            refs_scan_capped: false,
         };
         assert_eq!(
             hidden.namespaces.len(),
@@ -404,6 +469,7 @@ mod tests {
             commits: 36,
             capped: false,
             namespaces: hidden_ref_namespaces(["refs/cmux/a", "refs/cmux/b", "refs/stash"]),
+            refs_scan_capped: false,
         };
         let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
         assert!(warning.contains("36 commit(s)"), "{warning}");
@@ -420,6 +486,7 @@ mod tests {
             commits: 5_000,
             capped: true,
             namespaces: hidden_ref_namespaces(["refs/pull/1/head"]),
+            refs_scan_capped: false,
         };
         let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
         assert!(warning.contains("5000 or more commit(s)"), "{warning}");
@@ -432,6 +499,7 @@ mod tests {
             commits: 20,
             capped: false,
             namespaces: hidden_ref_namespaces(names.iter().map(String::as_str)),
+            refs_scan_capped: false,
         };
         let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
         assert!(warning.contains("and 14 more"), "{warning}");

@@ -71,6 +71,7 @@ export const SHARED_READ_COMMANDS: ReadonlySet<string> = new Set([
   "cmd_last_fetch_at",
   "cmd_branch_stats",
   "cmd_get_commit_graph",
+  "cmd_get_commit_refs",
   "cmd_get_commit_details",
   // The history rail's hover card: `git log --no-walk`, pure reads.
   "cmd_get_commit_notes",

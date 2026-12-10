@@ -380,19 +380,23 @@ fn a_ref_change_that_leaves_the_window_alone_is_answered_without_rows() {
         crate::test_support::git_in(repo.path(), &["branch", "old", "win~250"]);
         let full = page(&root, 100, None).expect("first load");
         assert_eq!(full.rows.len(), 100);
+        assert!(
+            full.refs.is_empty() && full.refs_batched,
+            "full page omits full-repo refs when batched mode is active"
+        );
         let full_bytes = payload_bytes(&full);
         let mut token = full
             .graph_token
             .clone()
             .expect("a settled load issues a token");
 
-        // (change, a ref name the answer must now carry)
-        let changes: [(&[&str], &str); 3] = [
-            (&["branch", "side", "win~40"], "side"),
-            (&["tag", "v1", "win~5"], "v1"),
-            (&["branch", "-f", "old", "win~260"], "old"),
+        // (change, a ref name the batched lookup must now carry, target rev)
+        let changes: [(&[&str], &str, &str); 3] = [
+            (&["branch", "side", "win~40"], "side", "win~40"),
+            (&["tag", "v1", "win~5"], "v1", "win~5"),
+            (&["branch", "-f", "old", "win~260"], "old", "win~260"),
         ];
-        for (change, name) in changes {
+        for (change, name, target_rev) in changes {
             crate::test_support::git_in(repo.path(), change);
             let answer = page(&root, 100, Some(&token)).expect("reload");
             assert!(
@@ -405,8 +409,28 @@ fn a_ref_change_that_leaves_the_window_alone_is_answered_without_rows() {
                 "{change:?}: said so, and is not the unchanged answer"
             );
             assert!(
-                answer.refs.iter().any(|r| r.name == name),
-                "{change:?}: the refreshed decorations name {name}"
+                answer.refs.is_empty() && answer.refs_batched,
+                "{change:?}: window_unchanged does not inline full-repo refs"
+            );
+            let target_oid =
+                crate::engine::git_cli::git_text(repo.path(), &["rev-parse", target_rev])
+                    .expect("rev-parse")
+                    .trim()
+                    .to_string();
+            let batch = crate::graph::get_commit_refs(
+                &root,
+                std::slice::from_ref(&target_oid),
+                RefScope::Named,
+                None,
+            )
+            .expect("batched ref lookup");
+            assert!(
+                batch
+                    .commits
+                    .iter()
+                    .flat_map(|c| c.refs.iter())
+                    .any(|r| r.name == name),
+                "{change:?}: the refreshed ref index must name {name}"
             );
             assert!(
                 payload_bytes(&answer) * 20 < full_bytes,
@@ -524,9 +548,25 @@ fn a_refs_only_answer_with_an_unsettled_stamp_never_carries_the_held_token() {
     crate::test_support::git_in(repo.path(), &["branch", "side", "win~40"]);
     let moved = page(&root, 100, Some(&held)).unwrap();
     assert!(
-        moved.window_unchanged && moved.refs.iter().any(|r| r.name == "side"),
-        "the window is untouched, so this is the refs-only answer"
+        moved.window_unchanged && moved.refs.is_empty() && moved.refs_batched,
+        "the window is untouched, so this is the window-unchanged batched answer"
     );
+    let side_oid = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "win~40"])
+        .expect("rev-parse")
+        .trim()
+        .to_string();
+    let batch = crate::graph::get_commit_refs(
+        &root,
+        std::slice::from_ref(&side_oid),
+        RefScope::Named,
+        None,
+    )
+    .unwrap();
+    assert!(batch
+        .commits
+        .iter()
+        .flat_map(|c| c.refs.iter())
+        .any(|r| r.name == "side"));
     assert_ne!(
         moved.graph_token.as_deref(),
         Some(held.as_str()),
