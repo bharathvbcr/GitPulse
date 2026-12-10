@@ -6,8 +6,10 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  applyWorkspaceImport,
   exportDiagnosticsBundle,
   listCustomLaunchers,
+  planWorkspaceImport,
   previewWorkspaceImport,
   saveCustomLaunchers,
   validateCustomLauncherProfile,
@@ -69,6 +71,46 @@ describe("settings/platformOps & windowing/popout", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_preview", {
       sourceKind: "cursor",
       customPath: "/tmp/ws.code-workspace",
+    });
+
+    await planWorkspaceImport({
+      mcp_servers: [{ name: "github", command: "npx", args: ["-y", "github-mcp"], source: "cursor" }],
+      targets: ["waylode", "claude_code", "codex"],
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_plan", {
+      request: {
+        mcp_servers: [{ name: "github", command: "npx", args: ["-y", "github-mcp"], source: "cursor" }],
+        targets: ["waylode", "claude_code", "codex"],
+      },
+    });
+
+    await applyWorkspaceImport({
+      mcp_servers: [{ name: "github", command: "npx", args: ["-y", "github-mcp"], source: "cursor" }],
+      targets: ["claude_code"],
+      resolutions: [
+        {
+          target: "claude_code",
+          server_name: "github",
+          source: "cursor",
+          resolution: "rename",
+          rename_to: "github-cursor",
+        },
+      ],
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_apply", {
+      request: {
+        mcp_servers: [{ name: "github", command: "npx", args: ["-y", "github-mcp"], source: "cursor" }],
+        targets: ["claude_code"],
+        resolutions: [
+          {
+            target: "claude_code",
+            server_name: "github",
+            source: "cursor",
+            resolution: "rename",
+            rename_to: "github-cursor",
+          },
+        ],
+      },
     });
 
     await exportDiagnosticsBundle("/repo", null);

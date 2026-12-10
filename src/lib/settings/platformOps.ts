@@ -34,6 +34,74 @@ export interface WorkspaceImportPreview {
   warnings: string[];
 }
 
+export type ImportTargetKind = "waylode" | "claude_code" | "codex" | "cursor";
+
+export type PlannedServerAction = "add" | "skip" | "conflict";
+
+export type ConflictResolution = "skip" | "rename" | "overwrite";
+
+export interface WorkspaceImportPlanRequest {
+  mcp_servers: ImportedMcpEntry[];
+  targets: ImportTargetKind[];
+}
+
+export interface PlannedMcpServerItem {
+  name: string;
+  command: string;
+  args: string[];
+  source: string;
+  action: PlannedServerAction;
+  existing_command: string | null;
+  suggested_rename: string | null;
+  reason: string | null;
+}
+
+export interface TargetImportPlan {
+  target: ImportTargetKind;
+  target_label: string;
+  config_path: string;
+  exists: boolean;
+  blocked: boolean;
+  warning: string | null;
+  items: PlannedMcpServerItem[];
+}
+
+export interface WorkspaceImportPlan {
+  targets: TargetImportPlan[];
+  warnings: string[];
+}
+
+export interface McpConflictChoice {
+  target: ImportTargetKind;
+  server_name: string;
+  source: string;
+  resolution: ConflictResolution;
+  rename_to: string | null;
+}
+
+export interface WorkspaceImportApplyRequest {
+  mcp_servers: ImportedMcpEntry[];
+  targets: ImportTargetKind[];
+  resolutions: McpConflictChoice[];
+}
+
+export interface TargetApplyResult {
+  target: ImportTargetKind;
+  target_label: string;
+  config_path: string;
+  backup_path: string | null;
+  added: string[];
+  overwritten: string[];
+  renamed: string[];
+  skipped: string[];
+  warning: string | null;
+}
+
+export interface WorkspaceImportApplyResult {
+  targets: TargetApplyResult[];
+  warnings: string[];
+}
+
 export interface DiagnosticsBundleReceipt {
   generated_at: string;
   output_path: string | null;
@@ -80,6 +148,20 @@ export function previewWorkspaceImport(
     sourceKind: sourceKind?.trim() ? sourceKind.trim() : null,
     customPath: customPath?.trim() ? customPath.trim() : null,
   });
+}
+
+/** Runs a read-only dry-run plan for syncing selected MCP servers into target agent configs. */
+export function planWorkspaceImport(
+  request: WorkspaceImportPlanRequest,
+): Promise<WorkspaceImportPlan> {
+  return invoke<WorkspaceImportPlan>("cmd_workspace_import_plan", { request });
+}
+
+/** Applies a user-confirmed MCP migration plan atomically with timestamped backups. */
+export function applyWorkspaceImport(
+  request: WorkspaceImportApplyRequest,
+): Promise<WorkspaceImportApplyResult> {
+  return invoke<WorkspaceImportApplyResult>("cmd_workspace_import_apply", { request });
 }
 
 export function exportDiagnosticsBundle(
