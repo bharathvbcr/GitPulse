@@ -50,6 +50,8 @@ export interface ModsSnapshot {
   readonly modsDir: string;
   /** Set when the saved approvals could not be read: every mod is then off. */
   readonly stateError?: string | null;
+  /** Notices from quarantining invalid or duplicate legacy unpacked mod directories. */
+  readonly migrationNotices?: string[];
   readonly mods: InstalledModView[];
 }
 

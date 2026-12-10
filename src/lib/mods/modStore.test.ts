@@ -51,10 +51,13 @@ vi.mock("../ipc/invoke", () => ({
 import {
   createGeneration,
   activeModPaletteCommands,
+  dedupeById,
+  dedupeMods,
   failClosedSnapshot,
   featureChangeDetector,
   modStore,
 } from "./modStore";
+import { buildModPaletteItems } from "../palette/actionRegistry";
 
 beforeEach(() => {
   calls.list = [];
@@ -151,5 +154,65 @@ describe("an older answer never overwrites a newer one", () => {
     await slow;
     expect(get(modStore).mods.length).toBe(1);
     expect(get(modStore).error ?? null).toBeNull();
+  });
+});
+
+describe("defensive deduplication for Svelte 5 keyed lists", () => {
+  it("deduplicates duplicate mods, commands, and slots across unexpected snapshots", () => {
+    const modA = {
+      manifest: {
+        schema: "waylode-mod/1" as const,
+        id: "dup-mod",
+        name: "Dup Mod",
+        version: "1.0.0",
+        description: "",
+        author: "",
+        tier: 1,
+        requires_features: [],
+        palette_commands: [
+          { id: "go", label: "Go 1", action_id: "view.code" },
+          { id: "go", label: "Go 2", action_id: "view.work" },
+          { id: "   ", label: "Blank", action_id: "view.work" },
+        ],
+        slots: [
+          { id: "badge", slot: "status-bar.right", node: { kind: "text", text: "1" } },
+          { id: "badge", slot: "status-bar.right", node: { kind: "text", text: "2" } },
+        ],
+      },
+      enabled: true,
+      active: true,
+      contentSha256: "a",
+      needsConsent: false,
+      consentReason: null,
+      sanitizedCss: null,
+      cssWarnings: [],
+      blockedByFeatures: [],
+      error: null,
+      installDir: "/mods/bundles/dup-mod.wmod",
+    };
+
+    const snapshot = {
+      safeMode: false,
+      safeModeReason: null,
+      modsDir: "/mods",
+      mods: [modA, { ...modA, contentSha256: "b" }],
+    };
+
+    expect(dedupeMods(snapshot.mods)).toHaveLength(1);
+    expect(dedupeById(modA.manifest.palette_commands).map((c) => c.id)).toEqual(["go"]);
+    expect(dedupeById(modA.manifest.slots).map((s) => s.id)).toEqual(["badge"]);
+
+    const active = activeModPaletteCommands(snapshot);
+    expect(active.map((c) => c.id)).toEqual(["dup-mod:go"]);
+
+    const paletteItems = buildModPaletteItems(
+      [
+        { id: "dup-mod:go", label: "Go 1", actionId: "view.code", modName: "Dup Mod" },
+        { id: "dup-mod:go", label: "Go 2", actionId: "view.work", modName: "Dup Mod" },
+        { id: "", label: "Empty", actionId: "view.work", modName: "Dup Mod" },
+      ],
+      [],
+    );
+    expect(paletteItems.map((i) => i.id)).toEqual(["mod:dup-mod:go"]);
   });
 });

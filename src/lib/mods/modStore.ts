@@ -67,12 +67,16 @@ function applyInjectedCss(snapshot: ModsSnapshot) {
 function projectSlots(snapshot: ModsSnapshot): SlotContribution[] {
   if (snapshot.safeMode) return [];
   const out: SlotContribution[] = [];
+  const seen = new Set<string>();
   for (const mod of snapshot.mods) {
     if (!mod.active) continue;
     for (const entry of mod.manifest.slots) {
-      if (!isSlotId(entry.slot)) continue;
+      if (!entry.id.trim() || !isSlotId(entry.slot)) continue;
+      const compositeId = `${mod.manifest.id}:${entry.id}`;
+      if (seen.has(compositeId)) continue;
+      seen.add(compositeId);
       out.push({
-        id: `${mod.manifest.id}:${entry.id}`,
+        id: compositeId,
         modId: mod.manifest.id,
         slot: entry.slot,
         priority: entry.priority ?? undefined,
@@ -188,14 +192,53 @@ function createModStore() {
 
 export const modStore = createModStore();
 
+/**
+ * Defensively deduplicates items that carry an `id` field, preserving the
+ * first occurrence so Svelte 5 keyed `{#each}` blocks cannot crash on
+ * unexpected snapshots.
+ */
+export function dedupeById<T extends { readonly id: string }>(items: readonly T[]): T[] {
+  const out: T[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!item.id.trim() || seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Defensively deduplicates installed mod views by `manifest.id`, preserving
+ * the first occurrence.
+ */
+export function dedupeMods<T extends { readonly manifest: { readonly id: string } }>(
+  mods: readonly T[],
+): T[] {
+  const out: T[] = [];
+  const seen = new Set<string>();
+  for (const mod of mods) {
+    const id = mod.manifest.id;
+    if (!id.trim() || seen.has(id)) continue;
+    seen.add(id);
+    out.push(mod);
+  }
+  return out;
+}
+
 export function activeModPaletteCommands(snapshot: ModsSnapshot): ModPaletteCommandInput[] {
   if (snapshot.safeMode) return [];
   const items: ModPaletteCommandInput[] = [];
+  const seen = new Set<string>();
   for (const mod of snapshot.mods) {
     if (!mod.active) continue;
     for (const cmd of mod.manifest.palette_commands) {
+      if (!cmd.id.trim()) continue;
+      const compositeId = `${mod.manifest.id}:${cmd.id}`;
+      if (seen.has(compositeId)) continue;
+      seen.add(compositeId);
       items.push({
-        id: `${mod.manifest.id}:${cmd.id}`,
+        id: compositeId,
         label: cmd.label,
         description: cmd.description ?? undefined,
         actionId: cmd.action_id,

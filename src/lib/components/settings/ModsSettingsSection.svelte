@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { ShieldAlert, ShieldCheck, RefreshCw, Plus, Trash2, CheckCircle2 } from "@lucide/svelte";
-  import { modStore } from "../../mods/modStore";
+  import { dedupeById, dedupeMods, modStore } from "../../mods/modStore";
   import Checkbox from "../Checkbox.svelte";
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
   import type { InstalledModView } from "../../mods/types";
@@ -10,6 +10,7 @@
   let busy = $state(false);
   let feedback = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
+  const visibleMods = $derived(dedupeMods($modStore.mods));
 
   onMount(() => {
     void modStore.refresh();
@@ -141,6 +142,16 @@
         {$modStore.stateError}. Every mod is off until you enable it again.
       </div>
     {/if}
+    {#if $modStore.migrationNotices && $modStore.migrationNotices.length > 0}
+      <div class="rounded-lg border border-warn bg-warn/10 p-2.5 text-micro text-warn flex flex-col gap-1" data-testid="mods-migration-notices">
+        <div class="font-medium">Legacy mod migration notices</div>
+        <ul class="list-disc pl-4">
+          {#each $modStore.migrationNotices as notice, noticeIdx (`notice:${noticeIdx}`)}
+            <li>{notice}</li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
     {#if $modStore.modsDir}
       <div class="text-micro text-textMuted font-mono truncate" title={$modStore.modsDir}>
         Directory: {$modStore.modsDir}
@@ -148,13 +159,13 @@
     {/if}
   </section>
 
-  {#if $modStore.mods.length === 0}
+  {#if visibleMods.length === 0}
     <div class="gp-card p-4 text-meta text-textMuted">
       No mods installed yet. Install a declarative <code class="font-mono">waylode-mod/1</code> bundle or directory above.
     </div>
   {:else}
     <div class="flex flex-col gap-2.5">
-      {#each $modStore.mods as mod (mod.manifest.id)}
+      {#each visibleMods as mod, modIdx (`${mod.manifest.id}:${mod.installDir}:${modIdx}`)}
         <div class="gp-card p-4 flex flex-col gap-2">
           <div class="flex items-start justify-between gap-3">
             <div class="min-w-0">
@@ -230,7 +241,7 @@
                   <span class="text-textMuted">none</span>
                 {:else}
                   <ul class="list-disc pl-4 text-textMuted">
-                    {#each mod.manifest.palette_commands as cmd (cmd.id)}
+                    {#each dedupeById(mod.manifest.palette_commands) as cmd, cmdIdx (`${mod.manifest.id}:cmd:${cmd.id}:${cmdIdx}`)}
                       <li>{cmd.label} → <span class="font-mono">{cmd.action_id}</span></li>
                     {/each}
                   </ul>
@@ -242,7 +253,7 @@
                   <span class="text-textMuted">none</span>
                 {:else}
                   <ul class="list-disc pl-4 text-textMuted">
-                    {#each mod.manifest.slots as slot (slot.id)}
+                    {#each dedupeById(mod.manifest.slots) as slot, slotIdx (`${mod.manifest.id}:slot:${slot.id}:${slotIdx}`)}
                       <li><span class="font-mono">{slot.slot}</span>: {describeSlotNode(slot.node)}</li>
                     {/each}
                   </ul>

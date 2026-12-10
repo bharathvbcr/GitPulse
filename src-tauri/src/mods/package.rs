@@ -1,156 +1,28 @@
-use super::schema::{is_safe_relative_path, validate_manifest_json, ModManifest};
+use super::bundle::{parse_stored_zip_entries, publish_bundle};
+use super::css_sanitizer::MAX_MOD_CSS_BYTES;
+use super::schema::{
+    is_safe_relative_path, validate_manifest_json, ModManifest, MAX_MOD_MANIFEST_BYTES,
+};
+use crate::engine::git_cli::git_bytes_capped;
 use crate::engine::git_writer::{CloneOptions, GitWriter};
+use crate::fs_entry::{read_bounded_nofollow, BoundedRead};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_ARCHIVE_ENTRIES: usize = 64;
+const MAX_ARCHIVE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_UNCOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TREE_ENTRIES: usize = 512;
+const MAX_LS_TREE_OUTPUT_BYTES: usize = 512 * 1024;
 
-/// Pure-Rust stored-ZIP (.wmod) extractor with bomb guards: enforces max entry
-/// count, max total uncompressed size, method=0 (stored), no `..` traversal,
-/// and no symlinks.
-fn extract_stored_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
-    let meta = fs::metadata(archive_path).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_ARCHIVE_BYTES {
-        return Err(format!(
-            "Archive exceeds {MAX_ARCHIVE_BYTES} byte size limit"
-        ));
-    }
-    let data = fs::read(archive_path).map_err(|e| e.to_string())?;
-    let mut offset = 0usize;
-    let mut count = 0usize;
-    let mut total_uncompressed = 0usize;
-
-    while offset + 30 <= data.len() {
-        let sig = &data[offset..offset + 4];
-        if sig == [0x50, 0x4b, 0x01, 0x02] || sig == [0x50, 0x4b, 0x05, 0x06] {
-            break; // reached central directory / EOCD
-        }
-        if sig != [0x50, 0x4b, 0x03, 0x04] {
-            return Err("Invalid ZIP/wmod local file header signature".into());
-        }
-        count += 1;
-        if count > MAX_ARCHIVE_ENTRIES {
-            return Err("Archive exceeds maximum entry count (64)".into());
-        }
-
-        let flags = u16::from_le_bytes([data[offset + 6], data[offset + 7]]);
-        let method = u16::from_le_bytes([data[offset + 8], data[offset + 9]]);
-        let compressed_size = u32::from_le_bytes([
-            data[offset + 18],
-            data[offset + 19],
-            data[offset + 20],
-            data[offset + 21],
-        ]) as usize;
-        let uncompressed_size = u32::from_le_bytes([
-            data[offset + 22],
-            data[offset + 23],
-            data[offset + 24],
-            data[offset + 25],
-        ]) as usize;
-        let name_len = u16::from_le_bytes([data[offset + 26], data[offset + 27]]) as usize;
-        let extra_len = u16::from_le_bytes([data[offset + 28], data[offset + 29]]) as usize;
-
-        if (flags & 0x08) != 0 {
-            return Err("Streaming data-descriptor ZIP entries are not supported".into());
-        }
-        if method != 0 {
-            return Err(format!(
-                "Unsupported ZIP compression method {method}; store .wmod entries uncompressed (method 0) or unpack before installing"
-            ));
-        }
-
-        let header_end = offset + 30;
-        let name_end = header_end
-            .checked_add(name_len)
-            .and_then(|v| v.checked_add(extra_len))
-            .ok_or_else(|| "Corrupt ZIP entry bounds".to_string())?;
-        if name_end > data.len() {
-            return Err("Truncated ZIP entry header".into());
-        }
-        let name = std::str::from_utf8(&data[header_end..header_end + name_len])
-            .map_err(|_| "Non-UTF-8 entry name in archive".to_string())?;
-        let payload_end = name_end
-            .checked_add(compressed_size)
-            .ok_or_else(|| "Archive payload overflow".to_string())?;
-        if payload_end > data.len() {
-            return Err("Truncated ZIP payload".into());
-        }
-
-        total_uncompressed = total_uncompressed
-            .checked_add(uncompressed_size)
-            .ok_or_else(|| "Archive uncompressed size overflow".to_string())?;
-        if total_uncompressed > MAX_UNCOMPRESSED_BYTES || compressed_size != uncompressed_size {
-            return Err("Archive exceeds uncompressed size safety budget".into());
-        }
-
-        let clean_name = name.trim_end_matches('/');
-        if !clean_name.is_empty() {
-            if !is_safe_relative_path(clean_name) {
-                return Err(format!("Unsafe archive path rejected: '{name}'"));
-            }
-            let target = dest_dir.join(clean_name);
-            // Belt and braces behind the name check: whatever a host's `join`
-            // makes of the name, nothing is written outside the staging dir.
-            if !target.starts_with(dest_dir) {
-                return Err(format!("Unsafe archive path rejected: '{name}'"));
-            }
-            if name.ends_with('/') {
-                fs::create_dir_all(&target).map_err(|e| e.to_string())?;
-            } else {
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                fs::write(&target, &data[name_end..payload_end]).map_err(|e| e.to_string())?;
-            }
-        }
-        offset = payload_end;
-    }
-
-    if count == 0 {
-        return Err("Archive contains no entries".into());
-    }
-    Ok(())
+/// Validated mod payload ready to be sealed into a canonical `.wmod` bundle.
+pub struct PreparedMod {
+    pub manifest: ModManifest,
+    pub manifest_raw: String,
+    pub css: Option<(String, Vec<u8>)>,
 }
 
-fn copy_dir_no_symlinks(
-    src: &Path,
-    dst: &Path,
-    depth: usize,
-    total_bytes: &mut usize,
-) -> Result<(), String> {
-    if depth > 6 {
-        return Err("Mod directory nesting exceeds maximum depth (6)".into());
-    }
-    fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let meta = entry.metadata().map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() {
-            return Err("Symlinks are disallowed inside installed mods".into());
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str == ".git" {
-            continue;
-        }
-        let target = dst.join(&name);
-        if meta.is_dir() {
-            copy_dir_no_symlinks(&entry.path(), &target, depth + 1, total_bytes)?;
-        } else {
-            *total_bytes = total_bytes.saturating_add(meta.len() as usize);
-            if *total_bytes > MAX_UNCOMPRESSED_BYTES {
-                return Err("Mod directory exceeds 2 MiB size limit".into());
-            }
-            fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
-struct StageDir(std::path::PathBuf);
+struct StageDir(PathBuf);
 
 impl StageDir {
     fn create_in(parent: &Path) -> Result<Self, String> {
@@ -175,72 +47,63 @@ impl Drop for StageDir {
     }
 }
 
-pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModManifest, String> {
-    fs::create_dir_all(mods_root).map_err(|e| e.to_string())?;
-    let staging = StageDir::create_in(mods_root)?;
-    let stage_path = staging.path();
-
-    let trimmed = source.trim();
-    // Where the package's files are once fetched: the staging directory for a
-    // local source, the clone inside it for a repository.
-    let mut content_root: PathBuf = stage_path.to_path_buf();
-    if trimmed.starts_with("https://") {
-        // The repository's guarded git seam: the URL is validated, git runs
-        // through `engine::process` with a scrubbed environment, a deadline and
-        // an output cap, and the clone is published only when it succeeded.
-        // Submodules are never fetched, and Git LFS objects are not smudged in
-        // (GIT_LFS_SKIP_SMUDGE=1 reaches git through the guarded seam). A
-        // repository that asks for LFS (a `filter=lfs` attribute) is also
-        // refused after the clone by `check_tree_budget`.
-        let options = CloneOptions {
-            depth: Some(1),
-            recurse_submodules: false,
-            skip_lfs_smudge: true,
-            ..CloneOptions::default()
-        };
-        let cloned = GitWriter::clone_repo_with(
-            trimmed,
-            &stage_path.to_string_lossy(),
-            &options,
-            &mut |_| {},
-        )
-        .map_err(|error| format!("git clone failed: {}", error.into_message()))?;
-        content_root = PathBuf::from(cloned);
-    } else {
-        let src_path = Path::new(trimmed);
-        if !src_path.exists() {
-            return Err(format!("Mod source path does not exist: '{trimmed}'"));
+fn map_bounded_read_error(err: BoundedRead, label: &str, cap_msg: &str) -> String {
+    match err {
+        BoundedRead::TooLarge | BoundedRead::Grew => cap_msg.to_string(),
+        BoundedRead::NotRegular => {
+            format!("Symlinks and non-regular files are disallowed inside installed mods ({label})")
         }
-        if src_path.is_dir() {
-            let mut total = 0usize;
-            copy_dir_no_symlinks(src_path, stage_path, 0, &mut total)?;
-        } else if trimmed.ends_with(".json") {
-            let raw = fs::read_to_string(src_path).map_err(|e| e.to_string())?;
-            fs::write(stage_path.join("manifest.json"), raw).map_err(|e| e.to_string())?;
-        } else if trimmed.ends_with(".wmod") || trimmed.ends_with(".zip") {
-            extract_stored_zip(src_path, stage_path)?;
-        } else {
-            return Err(
-                "Unsupported mod source (expected directory, .json, .wmod/.zip, or https:// repo)"
-                    .into(),
-            );
+        BoundedRead::Io(e) => {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return "Symlinks are disallowed inside installed mods".into();
+            }
+            format!("Cannot read {label}: {e}")
         }
     }
-
-    let manifest_path = content_root.join("manifest.json");
-    let raw = fs::read_to_string(&manifest_path)
-        .map_err(|_| "Mod package must contain a root manifest.json".to_string())?;
-    let manifest = validate_manifest_json(&raw).map_err(|errs| errs.join("; "))?;
-
-    check_tree_budget(&content_root)?;
-    publish_dir(&content_root, &mods_root.join(&manifest.id))?;
-    Ok(manifest)
 }
 
-/// Refuses a fetched tree before any of it is copied: more entries or bytes
-/// than a declarative mod can need, a symlink, a submodule, or a Git LFS
-/// filter. `.git` is not part of the package and is not counted.
+/// Ensures every intermediate component of `rel` under `root` is a real
+/// directory (never a symlink) and reads the leaf via `read_bounded_nofollow`.
+fn read_relative_file_nofollow(
+    root: &Path,
+    rel: &str,
+    cap: usize,
+    label: &str,
+    cap_msg: &str,
+) -> Result<Vec<u8>, String> {
+    if !is_safe_relative_path(rel) {
+        return Err(format!("Unsafe relative path rejected: '{rel}'"));
+    }
+    let mut cur = root.to_path_buf();
+    let segments: Vec<&str> = rel.split('/').collect();
+    for seg in &segments[..segments.len().saturating_sub(1)] {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur)
+            .map_err(|e| format!("Cannot inspect path component '{seg}' for {label}: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err("Symlinks are disallowed inside installed mods".into());
+        }
+        if !meta.is_dir() {
+            return Err(format!("Expected directory at '{seg}' for {label}"));
+        }
+    }
+    cur.push(segments[segments.len() - 1]);
+    read_bounded_nofollow(&cur, cap).map_err(|err| map_bounded_read_error(err, label, cap_msg))
+}
+
+/// Refuses a local directory tree before reading its mod payload: more entries
+/// or bytes than a declarative mod can need, a symlink, a submodule, or a Git
+/// LFS filter. `.git` is not part of the package and is not counted.
 fn check_tree_budget(root: &Path) -> Result<(), String> {
+    let root_meta = fs::symlink_metadata(root).map_err(|e| e.to_string())?;
+    if root_meta.file_type().is_symlink() {
+        return Err("Symlinks are disallowed inside installed mods".into());
+    }
+    if !root_meta.is_dir() {
+        return Err("Mod source directory is not a directory".into());
+    }
+
     fn walk(dir: &Path, depth: usize, entries: &mut usize, bytes: &mut u64) -> Result<(), String> {
         if depth > 6 {
             return Err("Mod directory nesting exceeds maximum depth (6)".into());
@@ -251,7 +114,12 @@ fn check_tree_budget(root: &Path) -> Result<(), String> {
             if name == ".git" {
                 continue;
             }
-            let meta = entry.metadata().map_err(|e| e.to_string())?;
+            let file_type = entry.file_type().map_err(|e| e.to_string())?;
+            if file_type.is_symlink() {
+                return Err("Symlinks are disallowed inside installed mods".into());
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
             if meta.file_type().is_symlink() {
                 return Err("Symlinks are disallowed inside installed mods".into());
             }
@@ -260,8 +128,8 @@ fn check_tree_budget(root: &Path) -> Result<(), String> {
                 return Err(format!("Mod has more than {MAX_TREE_ENTRIES} files"));
             }
             if meta.is_dir() {
-                walk(&entry.path(), depth + 1, entries, bytes)?;
-            } else {
+                walk(&path, depth + 1, entries, bytes)?;
+            } else if meta.is_file() {
                 *bytes = bytes.saturating_add(meta.len());
                 if *bytes > MAX_UNCOMPRESSED_BYTES as u64 {
                     return Err("Mod directory exceeds 2 MiB size limit".into());
@@ -270,11 +138,21 @@ fn check_tree_budget(root: &Path) -> Result<(), String> {
                     return Err("Mods may not use Git submodules".into());
                 }
                 if name == ".gitattributes" {
-                    let text = fs::read_to_string(entry.path()).unwrap_or_default();
+                    let raw =
+                        read_bounded_nofollow(&path, MAX_MOD_MANIFEST_BYTES).map_err(|err| {
+                            map_bounded_read_error(
+                                err,
+                                ".gitattributes",
+                                "Mod .gitattributes exceeds size limit",
+                            )
+                        })?;
+                    let text = String::from_utf8_lossy(&raw);
                     if text.to_ascii_lowercase().contains("filter=lfs") {
                         return Err("Mods may not use Git LFS".into());
                     }
                 }
+            } else {
+                return Err("Non-regular files are disallowed inside installed mods".into());
             }
         }
         Ok(())
@@ -282,51 +160,394 @@ fn check_tree_budget(root: &Path) -> Result<(), String> {
     walk(root, 0, &mut 0, &mut 0)
 }
 
-/// Puts `content_root` at `final_dir` without ever leaving `final_dir` empty:
-/// the copy lands in a sibling directory first, and only a complete copy is
-/// renamed over the old one. When anything fails the old install is untouched.
-fn publish_dir(content_root: &Path, final_dir: &Path) -> Result<(), String> {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let parent = final_dir.parent().ok_or("Mod directory has no parent")?;
-    let name = final_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("Mod directory has no name")?;
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tag = format!("{name}-{}-{n}", std::process::id());
-    let incoming = parent.join(format!(".incoming-{tag}"));
-    let previous = parent.join(format!(".previous-{tag}"));
-    let _ = fs::remove_dir_all(&incoming);
+/// Validates and reads a mod from a local directory using bounded nofollow I/O.
+/// Shared by `install_mod_from_source` and legacy unpacked directory migration.
+pub fn read_mod_from_local_dir(dir: &Path) -> Result<PreparedMod, String> {
+    check_tree_budget(dir)?;
+    let manifest_bytes = read_relative_file_nofollow(
+        dir,
+        "manifest.json",
+        MAX_MOD_MANIFEST_BYTES,
+        "manifest.json",
+        &format!("Manifest exceeds {MAX_MOD_MANIFEST_BYTES} byte maximum"),
+    )
+    .map_err(|err| {
+        if err.contains("No such file") || err.contains("not found") || err.contains("cannot find")
+        {
+            "Mod package must contain a root manifest.json".to_string()
+        } else {
+            err
+        }
+    })?;
+    let manifest_raw = String::from_utf8(manifest_bytes)
+        .map_err(|_| "Mod manifest.json is not valid UTF-8".to_string())?;
+    let manifest = validate_manifest_json(&manifest_raw).map_err(|errs| errs.join("; "))?;
 
-    let mut copied = 0usize;
-    if let Err(error) = copy_dir_no_symlinks(content_root, &incoming, 0, &mut copied) {
-        let _ = fs::remove_dir_all(&incoming);
-        return Err(error);
+    let css = match manifest.css_file.as_deref() {
+        Some(rel) => {
+            let bytes = read_relative_file_nofollow(
+                dir,
+                rel,
+                MAX_MOD_CSS_BYTES,
+                rel,
+                "Mod CSS file exceeds 64 KiB limit",
+            )?;
+            Some((rel.to_string(), bytes))
+        }
+        None => None,
+    };
+
+    Ok(PreparedMod {
+        manifest,
+        manifest_raw,
+        css,
+    })
+}
+
+fn read_mod_from_json_file(src_path: &Path) -> Result<PreparedMod, String> {
+    let manifest_bytes =
+        read_bounded_nofollow(src_path, MAX_MOD_MANIFEST_BYTES).map_err(|err| {
+            map_bounded_read_error(
+                err,
+                "manifest.json",
+                &format!("Manifest exceeds {MAX_MOD_MANIFEST_BYTES} byte maximum"),
+            )
+        })?;
+    let manifest_raw = String::from_utf8(manifest_bytes)
+        .map_err(|_| "Mod manifest.json is not valid UTF-8".to_string())?;
+    let manifest = validate_manifest_json(&manifest_raw).map_err(|errs| errs.join("; "))?;
+    if let Some(rel) = &manifest.css_file {
+        return Err(format!(
+            "Standalone .json mod cannot reference css_file '{rel}'; install a directory or .wmod bundle"
+        ));
     }
-    let had_old = final_dir.exists();
-    if had_old {
-        if let Err(error) = fs::rename(final_dir, &previous) {
-            let _ = fs::remove_dir_all(&incoming);
-            return Err(format!("Cannot replace the installed mod: {error}"));
+    Ok(PreparedMod {
+        manifest,
+        manifest_raw,
+        css: None,
+    })
+}
+
+fn read_mod_from_archive_file(src_path: &Path) -> Result<PreparedMod, String> {
+    let data = read_bounded_nofollow(src_path, MAX_ARCHIVE_BYTES).map_err(|err| {
+        map_bounded_read_error(
+            err,
+            "archive",
+            &format!("Archive exceeds {MAX_ARCHIVE_BYTES} byte size limit"),
+        )
+    })?;
+    let mut entries = parse_stored_zip_entries(&data, MAX_UNCOMPRESSED_BYTES)?;
+
+    for (path, payload) in &entries {
+        let depth = path.matches('/').count();
+        if depth > 6 {
+            return Err("Mod directory nesting exceeds maximum depth (6)".into());
+        }
+        if path == ".gitmodules" || path.ends_with("/.gitmodules") {
+            return Err("Mods may not use Git submodules".into());
+        }
+        if path == ".gitattributes" || path.ends_with("/.gitattributes") {
+            let text = String::from_utf8_lossy(payload);
+            if text.to_ascii_lowercase().contains("filter=lfs") {
+                return Err("Mods may not use Git LFS".into());
+            }
         }
     }
-    if let Err(error) = fs::rename(&incoming, final_dir) {
-        if had_old {
-            let _ = fs::rename(&previous, final_dir);
+
+    let manifest_bytes = entries
+        .remove("manifest.json")
+        .ok_or_else(|| "Mod package must contain a root manifest.json".to_string())?;
+    if manifest_bytes.len() > MAX_MOD_MANIFEST_BYTES {
+        return Err(format!(
+            "Manifest exceeds {} byte maximum ({} bytes)",
+            MAX_MOD_MANIFEST_BYTES,
+            manifest_bytes.len()
+        ));
+    }
+    let manifest_raw = String::from_utf8(manifest_bytes)
+        .map_err(|_| "Mod manifest.json is not valid UTF-8".to_string())?;
+    let manifest = validate_manifest_json(&manifest_raw).map_err(|errs| errs.join("; "))?;
+
+    let css = match manifest.css_file.as_deref() {
+        Some(rel) => {
+            let bytes = entries
+                .remove(rel)
+                .ok_or_else(|| format!("Missing mod CSS file '{rel}' in archive"))?;
+            if bytes.len() > MAX_MOD_CSS_BYTES {
+                return Err("Mod CSS file exceeds 64 KiB limit".into());
+            }
+            Some((rel.to_string(), bytes))
         }
-        let _ = fs::remove_dir_all(&incoming);
-        return Err(format!("Cannot install the mod: {error}"));
+        None => None,
+    };
+
+    Ok(PreparedMod {
+        manifest,
+        manifest_raw,
+        css,
+    })
+}
+
+struct GitTreeBlob {
+    oid: String,
+    size: u64,
+}
+
+/// Inspects `HEAD` of a `--no-checkout` Git repository via `git ls-tree -r -l -z HEAD`
+/// and reads `.gitattributes`, `manifest.json`, and optional `css_file` directly
+/// from Git object storage via bounded `git cat-file` calls without ever checking
+/// out a working tree.
+fn read_mod_from_git_repo(repo_dir: &Path) -> Result<PreparedMod, String> {
+    let (tree_bytes, incomplete) = git_bytes_capped(
+        repo_dir,
+        &["ls-tree", "-r", "-l", "-z", "HEAD"],
+        MAX_LS_TREE_OUTPUT_BYTES,
+    )
+    .map_err(|err| {
+        format!(
+            "Failed to inspect Git repository tree: {}",
+            err.into_message()
+        )
+    })?;
+    if incomplete.is_some() {
+        return Err("Mod repository tree listing exceeded safety budget".into());
     }
-    if had_old {
-        let _ = fs::remove_dir_all(&previous);
+
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+    let mut blobs: HashMap<String, GitTreeBlob> = HashMap::new();
+    let mut gitattributes_oids: Vec<(String, u64)> = Vec::new();
+
+    for record in tree_bytes.split(|&b| b == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        entries += 1;
+        if entries > MAX_TREE_ENTRIES {
+            return Err(format!("Mod has more than {MAX_TREE_ENTRIES} files"));
+        }
+        let Some(tab_pos) = record.iter().position(|&b| b == b'\t') else {
+            return Err("Malformed git ls-tree output".into());
+        };
+        let meta_str = std::str::from_utf8(&record[..tab_pos])
+            .map_err(|_| "Non-UTF-8 git ls-tree metadata".to_string())?;
+        let path = std::str::from_utf8(&record[tab_pos + 1..])
+            .map_err(|_| "Non-UTF-8 path in Git repository".to_string())?;
+
+        if !is_safe_relative_path(path) {
+            return Err(format!("Unsafe repository path rejected: '{path}'"));
+        }
+        if path.matches('/').count() > 6 {
+            return Err("Mod directory nesting exceeds maximum depth (6)".into());
+        }
+
+        let parts: Vec<&str> = meta_str.split_whitespace().collect();
+        if parts.len() != 4 {
+            return Err("Malformed git ls-tree metadata".into());
+        }
+        let (mode, kind, oid, size_str) = (parts[0], parts[1], parts[2], parts[3]);
+
+        if mode == "120000" {
+            return Err("Symlinks are disallowed inside installed mods".into());
+        }
+        if mode == "160000" || kind == "commit" {
+            return Err("Mods may not use Git submodules".into());
+        }
+        if path == ".gitmodules" || path.ends_with("/.gitmodules") {
+            return Err("Mods may not use Git submodules".into());
+        }
+        if kind != "blob" {
+            continue;
+        }
+
+        let size: u64 = size_str
+            .parse()
+            .map_err(|_| format!("Invalid blob size in git ls-tree for '{path}'"))?;
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_UNCOMPRESSED_BYTES as u64 {
+            return Err("Mod directory exceeds 2 MiB size limit".into());
+        }
+
+        if path == ".gitattributes" || path.ends_with("/.gitattributes") {
+            gitattributes_oids.push((oid.to_string(), size));
+        }
+        blobs.insert(
+            path.to_string(),
+            GitTreeBlob {
+                oid: oid.to_string(),
+                size,
+            },
+        );
     }
-    Ok(())
+
+    for (oid, size) in gitattributes_oids {
+        if size > MAX_MOD_MANIFEST_BYTES as u64 {
+            return Err("Mod .gitattributes exceeds size limit".into());
+        }
+        let (raw, cut) = git_bytes_capped(
+            repo_dir,
+            &["cat-file", "blob", &oid],
+            MAX_MOD_MANIFEST_BYTES + 1,
+        )
+        .map_err(|e| {
+            format!(
+                "Failed to read .gitattributes from Git object store: {}",
+                e.into_message()
+            )
+        })?;
+        if cut.is_some() || raw.len() > MAX_MOD_MANIFEST_BYTES {
+            return Err("Mod .gitattributes exceeds size limit".into());
+        }
+        let text = String::from_utf8_lossy(&raw);
+        if text.to_ascii_lowercase().contains("filter=lfs") {
+            return Err("Mods may not use Git LFS".into());
+        }
+    }
+
+    let manifest_blob = blobs
+        .get("manifest.json")
+        .ok_or_else(|| "Mod package must contain a root manifest.json".to_string())?;
+    if manifest_blob.size > MAX_MOD_MANIFEST_BYTES as u64 {
+        return Err(format!(
+            "Manifest exceeds {} byte maximum ({} bytes)",
+            MAX_MOD_MANIFEST_BYTES, manifest_blob.size
+        ));
+    }
+    let (manifest_bytes, cut) = git_bytes_capped(
+        repo_dir,
+        &["cat-file", "blob", &manifest_blob.oid],
+        MAX_MOD_MANIFEST_BYTES + 1,
+    )
+    .map_err(|e| {
+        format!(
+            "Failed to read manifest.json from Git object store: {}",
+            e.into_message()
+        )
+    })?;
+    if cut.is_some() || manifest_bytes.len() > MAX_MOD_MANIFEST_BYTES {
+        return Err(format!(
+            "Manifest exceeds {MAX_MOD_MANIFEST_BYTES} byte maximum"
+        ));
+    }
+    let manifest_raw = String::from_utf8(manifest_bytes)
+        .map_err(|_| "Mod manifest.json is not valid UTF-8".to_string())?;
+    let manifest = validate_manifest_json(&manifest_raw).map_err(|errs| errs.join("; "))?;
+
+    let css = match manifest.css_file.as_deref() {
+        Some(rel) => {
+            let css_blob = blobs
+                .get(rel)
+                .ok_or_else(|| format!("Missing mod CSS file '{rel}' in repository"))?;
+            if css_blob.size > MAX_MOD_CSS_BYTES as u64 {
+                return Err("Mod CSS file exceeds 64 KiB limit".into());
+            }
+            let (css_bytes, cut) = git_bytes_capped(
+                repo_dir,
+                &["cat-file", "blob", &css_blob.oid],
+                MAX_MOD_CSS_BYTES + 1,
+            )
+            .map_err(|e| {
+                format!(
+                    "Failed to read '{rel}' from Git object store: {}",
+                    e.into_message()
+                )
+            })?;
+            if cut.is_some() || css_bytes.len() > MAX_MOD_CSS_BYTES {
+                return Err("Mod CSS file exceeds 64 KiB limit".into());
+            }
+            Some((rel.to_string(), css_bytes))
+        }
+        None => None,
+    };
+
+    Ok(PreparedMod {
+        manifest,
+        manifest_raw,
+        css,
+    })
+}
+
+/// Clones a Git repository with `-c core.symlinks=false` and `--no-checkout`,
+/// inspects `HEAD` purely from object storage, and publishes a sealed `.wmod`
+/// bundle without ever checking out a working tree to disk.
+fn install_mod_from_git_url(url: &str, mods_root: &Path) -> Result<ModManifest, String> {
+    fs::create_dir_all(mods_root).map_err(|e| e.to_string())?;
+    let staging = StageDir::create_in(mods_root)?;
+    let options = CloneOptions {
+        depth: Some(1),
+        recurse_submodules: false,
+        skip_lfs_smudge: true,
+        disable_symlinks: true,
+        no_checkout: true,
+        ..CloneOptions::default()
+    };
+    let cloned = GitWriter::clone_repo_with(
+        url,
+        &staging.path().to_string_lossy(),
+        &options,
+        &mut |_| {},
+    )
+    .map_err(|error| format!("git clone failed: {}", error.into_message()))?;
+    let prepared = read_mod_from_git_repo(Path::new(&cloned))?;
+    publish_bundle(
+        mods_root,
+        &prepared.manifest,
+        &prepared.manifest_raw,
+        prepared
+            .css
+            .as_ref()
+            .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())),
+    )?;
+    Ok(prepared.manifest)
+}
+
+pub fn install_mod_from_source(source: &str, mods_root: &Path) -> Result<ModManifest, String> {
+    fs::create_dir_all(mods_root).map_err(|e| e.to_string())?;
+    let trimmed = source.trim();
+    if trimmed.starts_with("https://") {
+        return install_mod_from_git_url(trimmed, mods_root);
+    }
+
+    let src_path = Path::new(trimmed);
+    let meta = fs::symlink_metadata(src_path)
+        .map_err(|_| format!("Mod source path does not exist: '{trimmed}'"))?;
+    if meta.file_type().is_symlink() {
+        return Err("Symlinks are disallowed inside installed mods".into());
+    }
+
+    let prepared = if meta.is_dir() {
+        read_mod_from_local_dir(src_path)?
+    } else if trimmed.ends_with(".json") {
+        read_mod_from_json_file(src_path)?
+    } else if trimmed.ends_with(".wmod") || trimmed.ends_with(".zip") {
+        read_mod_from_archive_file(src_path)?
+    } else {
+        return Err(
+            "Unsupported mod source (expected directory, .json, .wmod/.zip, or https:// repo)"
+                .into(),
+        );
+    };
+
+    publish_bundle(
+        mods_root,
+        &prepared.manifest,
+        &prepared.manifest_raw,
+        prepared
+            .css
+            .as_ref()
+            .map(|(rel, bytes)| (rel.as_str(), bytes.as_slice())),
+    )?;
+    Ok(prepared.manifest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mods::bundle::{
+        bundle_path_for_id, bundles_dir, load_registry_lock, read_sealed_bundle_file,
+    };
     use crate::mods::schema::MOD_SCHEMA_ID;
+    use std::process::Command;
 
     #[test]
     fn a_malformed_repository_url_is_refused_by_the_clone_seam_before_any_spawn() {
@@ -335,14 +556,14 @@ mod tests {
         let error = install_mod_from_source("https://example.invalid/x\ny", &mods_root)
             .expect_err("a control character in the URL must be refused");
         assert!(error.contains("Invalid clone URL"), "{error}");
-        assert!(!mods_root.join("x").exists());
+        assert!(!bundles_dir(&mods_root).join("x.wmod").exists());
     }
 
     /// One stored (method 0) ZIP local entry.
     fn stored_entry(name: &str, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![0x50, 0x4b, 0x03, 0x04];
-        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // version, flags, method, time, date
-        out.extend_from_slice(&[0; 4]); // crc is not checked by the extractor
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&[0; 4]);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -354,23 +575,20 @@ mod tests {
 
     #[test]
     fn a_drive_qualified_archive_entry_is_refused_before_anything_is_written() {
-        // Windows `Path::join` discards the base for `C:/x`, so the entry would
-        // land anywhere. The refusal must hold on every host.
         for name in ["C:/x.txt", "C:x.txt", "dir/a:b", "\\\\?\\C:\\x"] {
             let tmp = tempfile::tempdir().unwrap();
             let archive = tmp.path().join("evil.wmod");
             fs::write(&archive, stored_entry(name, b"pwn")).unwrap();
-            let dest = tmp.path().join("stage");
-            fs::create_dir_all(&dest).unwrap();
-            let err = extract_stored_zip(&archive, &dest)
+            let mods_root = tmp.path().join("mods");
+            let err = install_mod_from_source(archive.to_str().unwrap(), &mods_root)
                 .expect_err("a drive-qualified entry name must be refused");
             assert!(err.contains("Unsafe archive path"), "{name:?}: {err}");
-            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "{name:?}");
+            assert!(!bundles_dir(&mods_root).exists(), "{name:?}");
         }
     }
 
     #[test]
-    fn installs_valid_single_json_manifest_mod() {
+    fn installs_valid_single_json_manifest_mod_as_sealed_bundle() {
         let tmp = tempfile::tempdir().unwrap();
         let src_json = tmp.path().join("nord.waylode-mod.json");
         let manifest = serde_json::json!({
@@ -384,7 +602,14 @@ mod tests {
         let mods_root = tmp.path().join("mods");
         let installed = install_mod_from_source(src_json.to_str().unwrap(), &mods_root).unwrap();
         assert_eq!(installed.id, "nord-clean");
-        assert!(mods_root.join("nord-clean/manifest.json").exists());
+        let bundle_path = bundle_path_for_id(&mods_root, "nord-clean").unwrap();
+        assert!(bundle_path.exists());
+        assert!(!mods_root.join("nord-clean").exists());
+        let sealed = read_sealed_bundle_file(&bundle_path).unwrap();
+        assert_eq!(sealed.manifest.id, "nord-clean");
+        assert!(sealed.css.is_none());
+        let lock = load_registry_lock(&mods_root).unwrap();
+        assert!(lock.mods.contains_key("nord-clean"));
     }
 
     fn write_mod_dir(root: &Path, name: &str, css: &str) -> PathBuf {
@@ -399,8 +624,11 @@ mod tests {
         dir
     }
 
-    fn leftovers(mods_root: &Path) -> Vec<String> {
-        fs::read_dir(mods_root)
+    fn leftovers(dir: &Path) -> Vec<String> {
+        if !dir.exists() {
+            return Vec::new();
+        }
+        fs::read_dir(dir)
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -409,32 +637,65 @@ mod tests {
     }
 
     #[test]
-    fn a_reinstall_replaces_the_old_copy_and_leaves_no_temporary_directories() {
+    fn a_reinstall_replaces_the_old_bundle_and_leaves_no_temporary_files() {
         let tmp = tempfile::tempdir().unwrap();
         let mods_root = tmp.path().join("mods");
         let v1 = write_mod_dir(tmp.path(), "src-v1", ".gp-card { color: red }");
         install_mod_from_source(v1.to_str().unwrap(), &mods_root).unwrap();
         let v2 = write_mod_dir(tmp.path(), "src-v2", ".gp-card { color: blue }");
         install_mod_from_source(v2.to_str().unwrap(), &mods_root).unwrap();
-        let css = fs::read_to_string(mods_root.join("keeper/theme.css")).unwrap();
+        let sealed =
+            read_sealed_bundle_file(&bundle_path_for_id(&mods_root, "keeper").unwrap()).unwrap();
+        let css = String::from_utf8(sealed.css.unwrap()).unwrap();
         assert!(css.contains("blue"));
-        assert!(leftovers(&mods_root).is_empty());
+        assert!(leftovers(&bundles_dir(&mods_root)).is_empty());
     }
 
     #[test]
-    fn a_failed_reinstall_keeps_the_old_install() {
+    fn a_failed_reinstall_keeps_the_old_bundle() {
         let tmp = tempfile::tempdir().unwrap();
         let mods_root = tmp.path().join("mods");
         let v1 = write_mod_dir(tmp.path(), "src-v1", ".gp-card { color: red }");
         install_mod_from_source(v1.to_str().unwrap(), &mods_root).unwrap();
 
-        // Too big: refused before anything of the old install is touched.
+        // Too big: refused before anything of the old bundle is touched.
         let big = write_mod_dir(tmp.path(), "src-big", ".gp-card { color: blue }");
         fs::write(big.join("blob.bin"), vec![0u8; 3 * 1024 * 1024]).unwrap();
         let error = install_mod_from_source(big.to_str().unwrap(), &mods_root).unwrap_err();
         assert!(error.contains("2 MiB"), "{error}");
 
-        // A copy that fails part way (a symlink) must not cost the old copy.
+        // Oversized CSS: refused before anything of the old bundle is touched.
+        let big_css = write_mod_dir(
+            tmp.path(),
+            "src-big-css",
+            &"a".repeat(MAX_MOD_CSS_BYTES + 1),
+        );
+        let error = install_mod_from_source(big_css.to_str().unwrap(), &mods_root).unwrap_err();
+        assert!(error.contains("64 KiB"), "{error}");
+
+        // Oversized manifest: refused before publishing.
+        let big_json = tmp.path().join("huge.json");
+        fs::write(&big_json, " ".repeat(MAX_MOD_MANIFEST_BYTES + 10)).unwrap();
+        let error = install_mod_from_source(big_json.to_str().unwrap(), &mods_root).unwrap_err();
+        assert!(error.contains("Manifest exceeds"), "{error}");
+
+        // Duplicate command IDs: refused before publishing.
+        let dup = tmp.path().join("src-dup");
+        fs::create_dir_all(&dup).unwrap();
+        let dup_manifest = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "keeper",
+            "name": "Keeper",
+            "version": "2.0.0",
+            "palette_commands": [
+                { "id": "same", "label": "A", "action_id": "view.code" },
+                { "id": "same", "label": "B", "action_id": "view.work" }
+            ]
+        });
+        fs::write(dup.join("manifest.json"), dup_manifest.to_string()).unwrap();
+        let error = install_mod_from_source(dup.to_str().unwrap(), &mods_root).unwrap_err();
+        assert!(error.contains("Duplicate palette_command id"), "{error}");
+
         #[cfg(unix)]
         {
             let linked = write_mod_dir(tmp.path(), "src-link", ".gp-card { color: blue }");
@@ -442,37 +703,16 @@ mod tests {
             let error = install_mod_from_source(linked.to_str().unwrap(), &mods_root).unwrap_err();
             assert!(error.contains("Symlinks"), "{error}");
         }
-        let css = fs::read_to_string(mods_root.join("keeper/theme.css")).unwrap();
-        assert!(css.contains("red"), "the old install survived");
-        assert!(mods_root.join("keeper/manifest.json").exists());
-        assert!(leftovers(&mods_root).is_empty());
+
+        let sealed =
+            read_sealed_bundle_file(&bundle_path_for_id(&mods_root, "keeper").unwrap()).unwrap();
+        let css = String::from_utf8(sealed.css.unwrap()).unwrap();
+        assert!(css.contains("red"), "the old bundle survived");
+        assert!(leftovers(&bundles_dir(&mods_root)).is_empty());
     }
 
     #[test]
-    fn publish_dir_restores_the_old_copy_when_the_swap_cannot_complete() {
-        let tmp = tempfile::tempdir().unwrap();
-        let old = tmp.path().join("mods/keeper");
-        fs::create_dir_all(&old).unwrap();
-        fs::write(old.join("manifest.json"), "old").unwrap();
-        let src = tmp.path().join("src");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("manifest.json"), "new").unwrap();
-        // A source that vanished mid-install fails the copy, not the swap.
-        let missing = tmp.path().join("gone");
-        assert!(publish_dir(&missing, &old).is_err());
-        assert_eq!(
-            fs::read_to_string(old.join("manifest.json")).unwrap(),
-            "old"
-        );
-        publish_dir(&src, &old).unwrap();
-        assert_eq!(
-            fs::read_to_string(old.join("manifest.json")).unwrap(),
-            "new"
-        );
-    }
-
-    #[test]
-    fn a_fetched_tree_with_submodules_lfs_or_too_many_files_is_refused_before_copying() {
+    fn a_fetched_tree_with_submodules_lfs_or_too_many_files_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let sub = tmp.path().join("sub");
         fs::create_dir_all(&sub).unwrap();
@@ -497,5 +737,152 @@ mod tests {
         fs::write(ok.join(".git/pack"), vec![0u8; 3 * 1024 * 1024]).unwrap();
         fs::write(ok.join("manifest.json"), "{}").unwrap();
         check_tree_budget(&ok).unwrap();
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git must run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn git_install_packs_bundle_from_no_checkout_clone_without_working_tree_or_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("remote-mod");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        let manifest = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "git-packed",
+            "name": "Git Packed",
+            "version": "1.0.0",
+            "css_file": "styles/theme.css"
+        });
+        fs::create_dir_all(repo.join("styles")).unwrap();
+        fs::write(repo.join("manifest.json"), manifest.to_string()).unwrap();
+        fs::write(repo.join("styles/theme.css"), ".gp-card { color: green }").unwrap();
+        fs::write(repo.join("README.md"), "not packed into sealed bundle").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        // First verify the clone itself creates zero working-tree files.
+        let inspect_stage = tmp.path().join("inspect-stage");
+        fs::create_dir_all(&inspect_stage).unwrap();
+        let url = format!("file://{}", repo.display());
+        let cloned = GitWriter::clone_repo_with(
+            &url,
+            &inspect_stage.to_string_lossy(),
+            &CloneOptions {
+                depth: Some(1),
+                recurse_submodules: false,
+                skip_lfs_smudge: true,
+                disable_symlinks: true,
+                no_checkout: true,
+                ..CloneOptions::default()
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        let cloned_path = Path::new(&cloned);
+        let top_entries: Vec<String> = fs::read_dir(cloned_path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(top_entries, vec![".git"], "no working tree checked out");
+
+        // Now run the full git install pipeline.
+        let mods_root = tmp.path().join("mods");
+        let installed = install_mod_from_git_url(&url, &mods_root).unwrap();
+        assert_eq!(installed.id, "git-packed");
+        let bundle =
+            read_sealed_bundle_file(&bundle_path_for_id(&mods_root, "git-packed").unwrap())
+                .unwrap();
+        assert_eq!(bundle.manifest.id, "git-packed");
+        assert_eq!(
+            String::from_utf8(bundle.css.unwrap()).unwrap(),
+            ".gp-card { color: green }"
+        );
+    }
+
+    #[test]
+    fn git_install_rejects_symlinks_submodules_and_lfs_in_object_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mods_root = tmp.path().join("mods");
+
+        // 1. Symlink entry (120000) in HEAD tree.
+        #[cfg(unix)]
+        {
+            let repo = tmp.path().join("symlink-repo");
+            fs::create_dir_all(&repo).unwrap();
+            run_git(&repo, &["init", "-b", "main"]);
+            let manifest = serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "sym-mod",
+                "name": "Sym Mod",
+                "version": "1.0.0"
+            });
+            fs::write(repo.join("manifest.json"), manifest.to_string()).unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", repo.join("leak")).unwrap();
+            run_git(&repo, &["add", "."]);
+            run_git(&repo, &["commit", "-m", "sym"]);
+            let err = install_mod_from_git_url(&format!("file://{}", repo.display()), &mods_root)
+                .unwrap_err();
+            assert!(err.contains("Symlinks"), "{err}");
+            assert!(!bundle_path_for_id(&mods_root, "sym-mod").unwrap().exists());
+        }
+
+        // 2. .gitattributes with filter=lfs.
+        {
+            let repo = tmp.path().join("lfs-repo");
+            fs::create_dir_all(&repo).unwrap();
+            run_git(&repo, &["init", "-b", "main"]);
+            let manifest = serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "lfs-mod",
+                "name": "LFS Mod",
+                "version": "1.0.0"
+            });
+            fs::write(repo.join("manifest.json"), manifest.to_string()).unwrap();
+            fs::write(repo.join(".gitattributes"), "*.css filter=lfs diff=lfs").unwrap();
+            run_git(&repo, &["add", "."]);
+            run_git(&repo, &["commit", "-m", "lfs"]);
+            let err = install_mod_from_git_url(&format!("file://{}", repo.display()), &mods_root)
+                .unwrap_err();
+            assert!(err.contains("LFS"), "{err}");
+            assert!(!bundle_path_for_id(&mods_root, "lfs-mod").unwrap().exists());
+        }
+
+        // 3. .gitmodules.
+        {
+            let repo = tmp.path().join("sub-repo");
+            fs::create_dir_all(&repo).unwrap();
+            run_git(&repo, &["init", "-b", "main"]);
+            let manifest = serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "sub-mod",
+                "name": "Sub Mod",
+                "version": "1.0.0"
+            });
+            fs::write(repo.join("manifest.json"), manifest.to_string()).unwrap();
+            fs::write(repo.join(".gitmodules"), "[submodule \"x\"]\n").unwrap();
+            run_git(&repo, &["add", "."]);
+            run_git(&repo, &["commit", "-m", "sub"]);
+            let err = install_mod_from_git_url(&format!("file://{}", repo.display()), &mods_root)
+                .unwrap_err();
+            assert!(err.contains("submodules"), "{err}");
+            assert!(!bundle_path_for_id(&mods_root, "sub-mod").unwrap().exists());
+        }
     }
 }
