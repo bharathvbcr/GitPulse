@@ -51,11 +51,11 @@
     ChevronRight,
     X,
     Layers,
-    GitCommit,
+    GitCommitHorizontal,
     ShieldAlert,
     Activity,
     Columns2,
-    XCircle,
+    CircleX,
   } from "@lucide/svelte";
   import { describeError } from "../ui/copy/describeFailure";
   import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
@@ -1007,7 +1007,7 @@
           title="Close all tabs"
           class="gp-icon-btn text-textMuted hover:text-danger" data-size="sm"
         >
-          <XCircle size={13} />
+          <CircleX size={13} />
         </button>
         <div class="h-3.5 w-1 rounded-full bg-border/50 shrink-0" aria-hidden="true"></div>
       {/if}
@@ -1134,7 +1134,7 @@
           class="gp-btn px-1.5! text-micro flex items-center gap-1 {$explorerLens.lens === 'blame' ? 'text-accent bg-accent/15 border-accent!' : 'text-accent'}" data-size="sm"
           title={$explorerLens.lens === "blame" ? "Back to the editor" : "Show Git blame for this file"}
         >
-          <GitCommit size={11} />
+          <GitCommitHorizontal size={11} />
           <span>Blame</span>
         </button>
         {:else}

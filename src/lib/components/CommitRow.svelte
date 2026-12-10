@@ -18,7 +18,7 @@
     Check,
     Plus,
     Filter,
-    GitCommit,
+    GitCommitHorizontal,
     Undo2,
     Hash,
     RotateCcw,
@@ -494,7 +494,7 @@
       class="gp-menu-item"
       onclick={() => { closeMenu(); void repoStore.cherryPick([row.id]); }}
     >
-      <GitCommit size={12} class="text-textMuted" />
+      <GitCommitHorizontal size={12} class="text-textMuted" />
       <span>Cherry-pick onto current branch</span>
     </button>
     <button

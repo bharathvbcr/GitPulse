@@ -5,7 +5,7 @@
    * "nothing here yet" renders through this so the quiet screens speak the same
    * language as the busy ones.
    */
-  import { Loader2 } from "@lucide/svelte";
+  import { LoaderCircle } from "@lucide/svelte";
 
   export interface EmptyStateAction {
     label: string;
@@ -63,7 +63,7 @@
           class="{action.variant === 'secondary' ? 'gp-btn' : 'gp-btn-primary'} py-1.5! px-3.5! text-xs! inline-flex items-center gap-1.5"
         >
           {#if action.busy}
-            <Loader2 size={13} class="animate-spin" aria-hidden="true" />
+            <LoaderCircle size={13} class="animate-spin" aria-hidden="true" />
           {:else if ActionIcon}
             <ActionIcon size={13} />
           {/if}

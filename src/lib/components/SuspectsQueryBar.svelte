@@ -13,7 +13,7 @@
    * primary button with a verb (UI_RULES §3) and no magnifier.
    */
   import { tick } from "svelte";
-  import { Loader2 } from "@lucide/svelte";
+  import { LoaderCircle } from "@lucide/svelte";
   import { currentRepoPath } from "../stores/repoStore";
   import {
     suspectsQuery,
@@ -92,7 +92,7 @@
   />
   <button type="submit" class="gp-btn h-7 shrink-0" data-variant="primary" disabled={!canRun}>
     {#if $suspectsQuery.loading}
-      <Loader2 size={13} class="animate-spin" />
+      <LoaderCircle size={13} class="animate-spin" />
     {/if}
     <span>Rank suspects</span>
   </button>

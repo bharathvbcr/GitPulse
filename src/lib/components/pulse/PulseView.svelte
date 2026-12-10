@@ -24,10 +24,10 @@
   import { coverageMetric, locMetric, totalCodeLines } from "../../metrics/repoMetrics";
   import type { MetricSnapshot } from "../../metrics/freshness";
   import {
-    AlertCircle,
+    CircleAlert,
     Download,
     Flame,
-    GitCommit,
+    GitCommitHorizontal,
     Mail,
     RefreshCw,
     Rocket,
@@ -362,7 +362,7 @@
   {#if report?.truncated}
     <div class="mx-6 mt-4">
       <div class="gp-notice" data-tone="warn" role="status">
-        <AlertCircle size={15} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
+        <CircleAlert size={15} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
         <div class="min-w-0 flex-1 flex flex-wrap items-center gap-x-2">
           {#if report.payload_truncated}
             <!-- Named, not assumed: the flag is also set by a stream we could
@@ -395,7 +395,7 @@
   {#if error}
     <div class="m-6">
       <div class="gp-notice" data-tone="danger" role="alert">
-        <AlertCircle size={16} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+        <CircleAlert size={16} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
         <div class="flex-1 min-w-0">
           <p class="font-semibold text-danger">{pulseFailure.headline}</p>
           <p class="mt-1 font-mono text-meta wrap-break-word">{error}</p>
@@ -439,7 +439,7 @@
   {:else if report && report.commits.length === 0}
     <div class="flex-1 flex items-center justify-center p-8">
       <EmptyState
-        icon={GitCommit}
+        icon={GitCommitHorizontal}
         title="No commit activity found"
         hint="This repository does not have any commits yet, or the history couldn't be reached."
         action={{

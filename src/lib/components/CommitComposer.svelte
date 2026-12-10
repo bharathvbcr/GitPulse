@@ -10,7 +10,7 @@
     type AiGeneration,
     type PolicyVerdict,
   } from "../stores/harnessStore";
-  import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader } from "@lucide/svelte";
+  import { Send, Sparkles, TriangleAlert, ShieldCheck, ShieldAlert, Loader } from "@lucide/svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import Checkbox from "./Checkbox.svelte";
@@ -466,7 +466,7 @@
     </div>
     {#each generation.warnings as warning, index (index)}
       <div class="text-micro text-warn flex items-start gap-1">
-        <AlertTriangle size={11} class="mt-px shrink-0" />
+        <TriangleAlert size={11} class="mt-px shrink-0" />
         <span>{warning}</span>
       </div>
     {/each}
@@ -474,7 +474,7 @@
 
   {#if aiError}
     <div role="alert" class="text-micro text-danger flex items-start gap-1">
-      <AlertTriangle size={11} class="mt-px shrink-0" />
+      <TriangleAlert size={11} class="mt-px shrink-0" />
       <span>{aiError}</span>
     </div>
   {/if}

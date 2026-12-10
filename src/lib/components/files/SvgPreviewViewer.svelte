@@ -22,7 +22,7 @@
     Play,
     Info,
     Shield,
-    AlertTriangle,
+    TriangleAlert,
     FileImage,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
@@ -1108,7 +1108,7 @@
           class="m-auto flex flex-col items-center justify-center p-6 text-center gap-3 max-w-md"
           data-testid="svg-too-large"
         >
-          <AlertTriangle size={24} class="text-warn" />
+          <TriangleAlert size={24} class="text-warn" />
           <div class="space-y-1">
             <p class="text-sm font-semibold text-textPrimary">This SVG file is too large for inline live preview</p>
             <p class="text-meta text-textMuted">
@@ -1135,7 +1135,7 @@
           role="alert"
           data-testid="svg-parse-error"
         >
-          <AlertTriangle size={24} class="text-danger" />
+          <TriangleAlert size={24} class="text-danger" />
           <div class="space-y-1">
             <p class="text-sm font-semibold text-textPrimary">Couldn't render SVG markup</p>
             <p class="text-meta font-mono text-textMuted wrap-break-word">{effectiveParseError}</p>

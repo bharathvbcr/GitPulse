@@ -9,7 +9,7 @@
    * component means one vocabulary — a value, a hollow "not scanned", or a
    * red "could not read" carrying its reason — across every column.
    */
-  import { AlertTriangle } from "@lucide/svelte";
+  import { TriangleAlert } from "@lucide/svelte";
   import { formatAge } from "../storage/format";
   import { describeDelta, deltaTone, formatDelta, type DeltaGoal, type DeltaUnit } from "../fleet/format";
   import type { Cell } from "../fleet/types";
@@ -188,7 +188,7 @@
     data-testid="fleet-cell"
     data-state="failed"
   >
-    <AlertTriangle size={11} class="shrink-0" />
+    <TriangleAlert size={11} class="shrink-0" />
     <span class="truncate">couldn't read</span>
   </svelte:element>
 {/if}

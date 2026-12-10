@@ -82,11 +82,11 @@
     SIDEBAR_RESIZE_STEP,
   } from "../sidebar/metrics";
   import {
-    AlertTriangle,
+    TriangleAlert,
     Archive,
     ArrowDownToLine,
     ArrowUpFromLine,
-    CheckCircle2,
+    CircleCheck,
     ChevronDown,
     ChevronRight,
     DownloadCloud,
@@ -615,7 +615,7 @@
         <div class="space-y-1">
           {#if dirtyCount === 0}
             <div class="flex items-center gap-1.5 text-faint" title="No uncommitted changes">
-              <CheckCircle2 size={12} class="text-ok/80 shrink-0" />
+              <CircleCheck size={12} class="text-ok/80 shrink-0" />
               <span>Working tree clean</span>
             </div>
           {:else}
@@ -636,7 +636,7 @@
                     class="ml-auto flex items-center gap-1 shrink-0 text-micro font-mono font-semibold px-1 py-0 rounded-full bg-warn/15 text-warn border border-warn/35"
                     title={`${conflictedCount} file${conflictedCount === 1 ? "" : "s"} with merge conflicts`}
                   >
-                    <AlertTriangle size={10} class="shrink-0" />
+                    <TriangleAlert size={10} class="shrink-0" />
                     {conflictedCount} conflict{conflictedCount === 1 ? "" : "s"}
                   </span>
                 {/if}

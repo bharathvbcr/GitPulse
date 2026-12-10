@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { AlertTriangle, RefreshCw, Shield, ShieldAlert, ShieldCheck } from "@lucide/svelte";
+  import { TriangleAlert, RefreshCw, Shield, ShieldAlert, ShieldCheck } from "@lucide/svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import {
     auditDevcontainer,
@@ -173,7 +173,7 @@
 
   {#if view.error}
     <div class="flex items-center gap-1.5 text-micro text-danger">
-      <AlertTriangle size={12} class="shrink-0" />
+      <TriangleAlert size={12} class="shrink-0" />
       <span>{view.error}</span>
     </div>
   {/if}

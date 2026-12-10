@@ -6,7 +6,7 @@
   import { currentHeadTip } from "../../stores/headTip";
   import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import {
-    AlertCircle,
+    CircleAlert,
     ArrowLeft,
     ChevronDown,
     ChevronRight,
@@ -19,12 +19,12 @@
     FolderPlus,
     Copy,
     ExternalLink,
-    GitCommit,
+    GitCommitHorizontal,
     Layers,
     FileCode,
     Eye,
     Columns,
-    MoreVertical,
+    EllipsisVertical,
     Check,
     Undo2,
     FoldVertical,
@@ -1660,7 +1660,7 @@
             class="px-2 py-1.5 rounded-lg border border-warn/35 bg-warn/10 text-meta text-warn space-y-1"
           >
             <div class="flex items-center gap-1.5">
-              <AlertCircle size={12} class="shrink-0" />
+              <CircleAlert size={12} class="shrink-0" />
               <span class="font-medium">Path not found</span>
             </div>
             <div class="text-micro text-textMuted font-mono truncate" title={target.canonicalPath}>
@@ -1682,7 +1682,7 @@
           </div>
         {:else if probe?.status === "error"}
           <div role="alert" data-testid="explorer-path-error" class="px-2 py-1.5 rounded-lg border border-danger/35 bg-danger/10 text-meta text-danger flex items-start gap-1.5">
-            <AlertCircle size={12} class="shrink-0 mt-0.5" />
+            <CircleAlert size={12} class="shrink-0 mt-0.5" />
             <span class="wrap-break-word">{probe.error}</span>
           </div>
         {:else}
@@ -2026,7 +2026,7 @@
                     class="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 p-0.5 rounded hover:bg-surface text-textMuted hover:text-textPrimary transition-opacity"
                     title="Actions"
                   >
-                    <MoreVertical size={11} />
+                    <EllipsisVertical size={11} />
                   </button>
                 </div>
               </div>
@@ -2185,7 +2185,7 @@
           <span>View in diff tab</span>
         </button>
         <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('code', 'blame'); closeContextMenu(); }}>
-          <GitCommit size={13} class="text-accent" />
+          <GitCommitHorizontal size={13} class="text-accent" />
           <span>View Git blame</span>
         </button>
 

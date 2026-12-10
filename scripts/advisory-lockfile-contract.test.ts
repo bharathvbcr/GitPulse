@@ -133,6 +133,43 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
     expect(PKG.dependencies?.["lucide-svelte"]).toBeUndefined();
   });
 
+  it("imports canonical v1 @lucide/svelte icon names rather than deprecated aliases", () => {
+    const deprecatedAliases = new Set([
+      "AlertCircle",
+      "AlertTriangle",
+      "CheckCircle2",
+      "CircleHelp",
+      "Edit3",
+      "GitCommit",
+      "HelpCircle",
+      "Loader2",
+      "MoreHorizontal",
+      "MoreVertical",
+      "PauseCircle",
+      "ShieldQuestion",
+      "Sliders",
+      "Unlock",
+      "XCircle",
+    ]);
+    const files = repoFiles("src").filter((p) => /\.(svelte|ts|js|mts|cts)$/.test(p));
+    expect(files.length, "scanned src/ files").toBeGreaterThan(0);
+
+    const importPattern = /import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+["']@lucide\/svelte["']/g;
+    const violations: string[] = [];
+    for (const file of files) {
+      const source = readFileSync(join(REPO, file), "utf8");
+      for (const match of source.matchAll(importPattern)) {
+        for (const specifier of match[1].split(",")) {
+          const imported = specifier.trim().replace(/^type\s+/, "").split(/\s+as\s+/)[0]?.trim();
+          if (imported && deprecatedAliases.has(imported)) {
+            violations.push(`${file}: ${imported}`);
+          }
+        }
+      }
+    }
+    expect(violations, "deprecated @lucide/svelte aliases found in src/").toEqual([]);
+  });
+
   it("compares versions numerically, so the floor check below cannot pass vacuously", () => {
     expect(atLeast("1.48.0", "1.47.0")).toBe(true);
     expect(atLeast("1.47.0", "1.47.0")).toBe(true);

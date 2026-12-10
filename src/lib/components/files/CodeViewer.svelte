@@ -26,10 +26,10 @@
     WrapText,
     Copy,
     Check,
-    Edit3,
+    PenLine,
     Save,
     RotateCcw,
-    Loader2,
+    LoaderCircle,
     Send,
     ChevronDown,
     ListPlus,
@@ -1148,7 +1148,7 @@
           title={editBlockedReason ?? undefined}
           class="gp-btn px-2.5! flex items-center gap-1 text-meta" data-size="sm"
         >
-          <Edit3 size={12} class="text-accent" />
+          <PenLine size={12} class="text-accent" />
           <span>Edit</span>
         </button>
       {:else if isEditing && !readOnly}
@@ -1167,7 +1167,7 @@
           class="gp-btn-primary px-3! flex items-center gap-1 text-meta" data-size="sm"
         >
           {#if isSaving}
-            <Loader2 size={12} class="animate-spin" />
+            <LoaderCircle size={12} class="animate-spin" />
           {:else}
             <Save size={12} />
           {/if}
