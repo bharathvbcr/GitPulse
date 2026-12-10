@@ -191,7 +191,7 @@
     chooseSplitReplacementSlot,
     classifyTabStripDropZone,
     coLocateTabsForGroups,
-    computeSplitLayout,
+    computeConstrainedSplitLayout,
     computeTabDropHint,
     cycleSplitGroup,
     cycleVisibleSplitPane,
@@ -617,7 +617,9 @@
    */
   let browsers = $state<Record<string, BrowserSession | undefined>>({});
   let filePanes = $state<Record<string, TerminalFilePane | undefined>>({});
+  let panesViewportEl = $state<HTMLDivElement | null>(null);
   let panesContainerEl = $state<HTMLDivElement | null>(null);
+  let panesViewportHeight = $state(0);
   /** The session types this host can open; browser sessions are macOS-only. */
   const sessionTypes = $derived(sessionTypesFor($hostPlatform.browser_sessions));
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
@@ -871,7 +873,9 @@
     });
   });
   const splitIds = $derived(splitRoot ? visibleIds : null);
-  const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
+  const splitLayout = $derived(
+    computeConstrainedSplitLayout(splitRoot, activeId, zoomedPaneId, panesViewportHeight),
+  );
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
   /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
   const broadcastEligible = $derived(
@@ -3651,10 +3655,26 @@
   });
   $effect(() => {
     const canvas = panesContainerEl;
+    const viewport = panesViewportEl ?? canvas?.parentElement ?? null;
+    if (viewport) {
+      const initialHeight = Math.max(0, Math.round(viewport.clientHeight));
+      untrack(() => {
+        if (initialHeight !== panesViewportHeight) panesViewportHeight = initialHeight;
+      });
+    }
     if (!canvas || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => scheduleSplitGridReport());
+    const observer = new ResizeObserver((entries) => {
+      if (viewport) {
+        for (const entry of entries) {
+          if (entry.target === viewport) {
+            panesViewportHeight = Math.max(0, Math.round(entry.contentRect.height));
+          }
+        }
+      }
+      scheduleSplitGridReport();
+    });
     observer.observe(canvas);
-    if (canvas.parentElement) observer.observe(canvas.parentElement);
+    if (viewport) observer.observe(viewport);
     return () => observer.disconnect();
   });
 
@@ -4903,6 +4923,8 @@
 
   function startSashDrag(event: PointerEvent, sash: SashDescriptor) {
     if (event.button !== 0 || !panesContainerEl) return;
+    const startRect = panesContainerEl.getBoundingClientRect();
+    if (startRect.width <= 0 || startRect.height <= 0) return;
     event.preventDefault();
     event.stopPropagation();
     const handle = event.currentTarget as HTMLElement | null;
@@ -4915,20 +4937,21 @@
     }
     sashDragging = true;
 
-    // One measurement and one re-normalisation per frame, from the newest pointer
-    // position: pointer events outrun frames, and each forced layout the screen
-    // never shows is wasted. Release applies the last position before it ends.
+    // Snapshot the rendered parent branch box once on pointerdown: vertical canvas
+    // height is decoupled from split ratios, so pointer coordinates map directly
+    // onto the branch box without forced layout reads on every frame.
+    const branchLeft = startRect.left + sash.parentBox.left * startRect.width;
+    const branchWidth = sash.parentBox.width * startRect.width;
+    const branchTop = startRect.top + sash.parentBox.top * startRect.height;
+    const branchHeight = sash.parentBox.height * startRect.height;
+
     const moves = createMoveCoalescer<{ clientX: number; clientY: number }>((moveEvent) => {
-      if (!panesContainerEl || !splitRoot) return;
-      const rect = panesContainerEl.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
+      if (!splitRoot) return;
       if (sash.direction === "row") {
-        const relX = (moveEvent.clientX - rect.left) / rect.width;
-        const localRatio = sash.parentBox.width > 0 ? (relX - sash.parentBox.left) / sash.parentBox.width : 0.5;
+        const localRatio = branchWidth > 0 ? (moveEvent.clientX - branchLeft) / branchWidth : 0.5;
         setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, localRatio));
       } else {
-        const relY = (moveEvent.clientY - rect.top) / rect.height;
-        const localRatio = sash.parentBox.height > 0 ? (relY - sash.parentBox.top) / sash.parentBox.height : 0.5;
+        const localRatio = branchHeight > 0 ? (moveEvent.clientY - branchTop) / branchHeight : 0.5;
         setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, localRatio));
       }
     });
@@ -7792,7 +7815,7 @@
           <span class="pointer-events-none w-px h-full transition-colors bg-border group-hover:bg-accent/70 group-hover:w-0.5 group-focus-visible:bg-accent"></span>
         </div>
       {/if}
-    <div class="terminal-panes flex-1 min-h-0 min-w-0 relative" data-split={splitRoot !== null ? "true" : "false"}>
+    <div bind:this={panesViewportEl} class="terminal-panes flex-1 min-h-0 min-w-0 relative" data-split={splitRoot !== null ? "true" : "false"}>
       <!-- Pane boxes are fractions of this canvas, which is never shorter
            than every pane's minimum: a short dock scrolls its panes instead
            of squeezing a split to grids with no rows. Sash drags measure it. -->

@@ -600,15 +600,13 @@ export function computeSplitLayout(
 export const MIN_PANE_HEIGHT_PX = 200;
 
 /**
- * The height the pane area must be for every visible pane of
- * `computeSplitLayout` to get at least `minPanePx`.
+ * The least canvas height needed for every visible pane to receive at least
+ * `minPanePx`.
  *
- * Pane boxes are fractions of the pane area, so on their own they can only
- * shrink with it: a short dock would squeeze each pane of a split down to a
- * grid of no rows. Laying the panes out on a canvas at least this tall lets
- * the pane area scroll instead. A split right needs its taller side; a split
- * down needs each side's minimum at its own share of the height, which an
- * uneven ratio makes larger than the sum.
+ * A split right needs its taller side; a split down needs the sum of its two
+ * sides' minimums, independent of stored branch ratios. When a branch has an
+ * uneven ratio on a tight canvas, `computeConstrainedSplitLayout` clamps the
+ * pixel allocation to each side's minimum instead of inflating the canvas.
  */
 export function minimumSplitHeight(
   root: SplitNode | null,
@@ -621,11 +619,110 @@ export function minimumSplitHeight(
     if (node.kind === "leaf") return minPanePx;
     const a = need(node.a);
     const b = need(node.b);
-    if (node.direction === "row") return Math.max(a, b);
-    const r = clampSplitRatio(node.ratio);
-    return Math.max(a / r, b / (1 - r));
+    return node.direction === "row" ? Math.max(a, b) : a + b;
   };
   return need(root);
+}
+
+export interface ConstrainedSplitLayout {
+  readonly panes: Record<string, NormalizedBox>;
+  readonly sashes: SashDescriptor[];
+  readonly canvasHeight: number;
+}
+
+/**
+ * Projects `root` onto normalized `[0, 1]` pane boxes and sashes over a
+ * resolved vertical canvas height `H = Math.max(viewportHeight, minimumSplitHeight(...))`.
+ *
+ * Each `col` branch of pixel height `branchH` allocates
+ * `hA = clamp(branchH * ratio, minA, branchH - minB)` and `hB = branchH - hA`,
+ * guaranteeing every leaf pane at least `minPanePx` pixels without coupling
+ * total canvas height to branch ratios. Stored ratios remain unchanged and take
+ * full effect whenever the viewport is tall enough to satisfy both minimums.
+ */
+export function computeConstrainedSplitLayout(
+  root: SplitNode | null,
+  activeId: string | null,
+  zoomedPaneId: string | null = null,
+  viewportHeight: number = 0,
+  minPanePx: number = MIN_PANE_HEIGHT_PX,
+): ConstrainedSplitLayout {
+  const safeViewport = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 0;
+  const minH = minimumSplitHeight(root, activeId, zoomedPaneId, minPanePx);
+  const canvasHeight = Math.max(safeViewport, minH);
+
+  if (canvasHeight <= 0) {
+    return { ...computeSplitLayout(root, activeId, zoomedPaneId), canvasHeight: 0 };
+  }
+
+  const panes: Record<string, NormalizedBox> = {};
+  const sashes: SashDescriptor[] = [];
+
+  if (zoomedPaneId && zoomApplies(root, activeId, zoomedPaneId)) {
+    panes[zoomedPaneId] = FULL_BOX;
+    return { panes, sashes, canvasHeight };
+  }
+
+  if (!root || root.kind === "leaf") {
+    const id = root?.kind === "leaf" ? root.paneId : activeId;
+    if (id) panes[id] = FULL_BOX;
+    return { panes, sashes, canvasHeight };
+  }
+
+  const minHeights = new Map<SplitNode, number>();
+  const measureMin = (node: SplitNode): number => {
+    if (node.kind === "leaf") {
+      minHeights.set(node, minPanePx);
+      return minPanePx;
+    }
+    const a = measureMin(node.a);
+    const b = measureMin(node.b);
+    const needed = node.direction === "row" ? Math.max(a, b) : a + b;
+    minHeights.set(node, needed);
+    return needed;
+  };
+  measureMin(root);
+
+  const walk = (node: SplitNode, left: number, width: number, topPx: number, heightPx: number) => {
+    const normTop = topPx / canvasHeight;
+    const normHeight = heightPx / canvasHeight;
+    if (node.kind === "leaf") {
+      panes[node.paneId] = { left, top: normTop, width, height: normHeight };
+      return;
+    }
+    const r = clampSplitRatio(node.ratio);
+    const parentBox: NormalizedBox = { left, top: normTop, width, height: normHeight };
+    if (node.direction === "row") {
+      const splitX = left + width * r;
+      sashes.push({
+        branchId: node.id,
+        direction: "row",
+        ratio: r,
+        box: { left: splitX, top: normTop, width: 0, height: normHeight },
+        parentBox,
+      });
+      walk(node.a, left, width * r, topPx, heightPx);
+      walk(node.b, splitX, width * (1 - r), topPx, heightPx);
+    } else {
+      const minA = minHeights.get(node.a) ?? minPanePx;
+      const minB = minHeights.get(node.b) ?? minPanePx;
+      const hA = Math.min(heightPx - minB, Math.max(minA, heightPx * r));
+      const hB = heightPx - hA;
+      const splitYPx = topPx + hA;
+      sashes.push({
+        branchId: node.id,
+        direction: "col",
+        ratio: heightPx > 0 ? hA / heightPx : r,
+        box: { left, top: splitYPx / canvasHeight, width, height: 0 },
+        parentBox,
+      });
+      walk(node.a, left, width, topPx, hA);
+      walk(node.b, left, width, splitYPx, hB);
+    }
+  };
+
+  walk(root, 0, 1, 0, canvasHeight);
+  return { panes, sashes, canvasHeight };
 }
 
 /**
