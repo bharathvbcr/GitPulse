@@ -53,6 +53,10 @@ fn main() {
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
+    #[cfg(unix)]
+    if let Some(code) = hooks::gate_wrapper::maybe_run() {
+        std::process::exit(code);
+    }
     // The one deadline for the whole process starts here, before anything that
     // can block, so every later wait is cut to what the host's timeout leaves.
     hooks::start_deadline();

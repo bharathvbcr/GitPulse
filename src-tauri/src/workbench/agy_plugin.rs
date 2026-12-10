@@ -470,6 +470,20 @@ fn rewrite_agy_hooks_for(
     wrapper_hook_path: &Path,
     windows: bool,
 ) -> Result<String, String> {
+    rewrite_agy_hooks_with_pre_tool_use(raw_hooks_json, wrapper_hook_path, windows, false)
+}
+
+/// Rewrites `plugins/waylode/hooks.json` with the installed wrapper path, and
+/// optionally registers a `PreToolUse` `command-gate` hook for Antigravity CLI
+/// sessions that accept empty `{}` pass responses via `render_antigravity`.
+/// Antigravity IDE `<= 2.32.1` keeps `include_pre_tool_use = false` and relies
+/// on `gate-bin` PATH wrappers instead.
+pub(crate) fn rewrite_agy_hooks_with_pre_tool_use(
+    raw_hooks_json: &str,
+    wrapper_hook_path: &Path,
+    windows: bool,
+    include_pre_tool_use: bool,
+) -> Result<String, String> {
     let mut parsed: Value = serde_json::from_str(raw_hooks_json)
         .map_err(|e| format!("plugins/waylode/hooks.json is invalid JSON: {e}"))?;
     let quoted_hook = if windows {
@@ -505,6 +519,24 @@ fn rewrite_agy_hooks_for(
                 }
             }
         }
+    }
+
+    if include_pre_tool_use {
+        root.insert(
+            "PreToolUse".to_owned(),
+            json!([
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": format!("{quoted_hook} --host=agy command-gate"),
+                            "timeout": 10
+                        }
+                    ]
+                }
+            ]),
+        );
     }
 
     let mut out = serde_json::to_string_pretty(&parsed)
@@ -735,6 +767,21 @@ pub(crate) fn sync_under_home_with(
     mcp_bin: Option<&Path>,
     hook_bin: Option<&Path>,
 ) -> Result<(), String> {
+    sync_under_home_with_pre_tool_use(home_root, agy_home, enabled, mcp_bin, hook_bin, false)
+}
+
+/// Synchronizes `<gemini_config>/plugins/waylode`, optionally registering
+/// `PreToolUse` (`waylode-hook --host=agy command-gate`) when the target
+/// Antigravity CLI session accepts empty `{}` pass responses via
+/// `render_antigravity`.
+pub(crate) fn sync_under_home_with_pre_tool_use(
+    home_root: Option<&Path>,
+    agy_home: Option<&Path>,
+    enabled: bool,
+    mcp_bin: Option<&Path>,
+    hook_bin: Option<&Path>,
+    include_pre_tool_use: bool,
+) -> Result<(), String> {
     let config_dir = resolve_antigravity_config_dir(home_root, agy_home)?;
     let plugins_dir = config_dir.join("plugins");
     let plugin_dir = plugins_dir.join("waylode");
@@ -824,7 +871,12 @@ pub(crate) fn sync_under_home_with(
         false,
     )?;
 
-    let rewritten_hooks = rewrite_agy_hooks_for(HOOKS_JSON, &wrapper_hook, cfg!(windows))?;
+    let rewritten_hooks = rewrite_agy_hooks_with_pre_tool_use(
+        HOOKS_JSON,
+        &wrapper_hook,
+        cfg!(windows),
+        include_pre_tool_use,
+    )?;
     write_regular_file(
         &plugin_dir.join("hooks.json"),
         rewritten_hooks.as_bytes(),
@@ -1670,5 +1722,54 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".waylode-tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn antigravity_cli_pre_tool_use_registers_command_gate_and_accepts_empty_pass_response() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mcp = tmp.path().join("waylode-mcp");
+        let hook = tmp.path().join("waylode-hook");
+        std::fs::write(&mcp, "#!/bin/sh\n").unwrap();
+        std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+
+        sync_under_home_with_pre_tool_use(Some(&home), None, true, Some(&mcp), Some(&hook), true)
+            .expect("stage Antigravity CLI plugin with PreToolUse");
+
+        let hooks_path = home.join(".gemini/config/plugins/waylode/hooks.json");
+        let hooks_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
+        let pre = hooks_json["waylode"]["PreToolUse"]
+            .as_array()
+            .expect("PreToolUse registered for Antigravity CLI");
+        assert_eq!(pre.len(), 1);
+        assert_eq!(pre[0]["matcher"], "*");
+        let cmd = pre[0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(
+            cmd.ends_with(" --host=agy command-gate"),
+            "unexpected Antigravity PreToolUse command: {cmd}"
+        );
+
+        // Verify `render_antigravity` emits `{}` for clean pass and `decision: deny` on refusal.
+        let pass = crate::hooks::HookOutput::silent()
+            .render_for_host_kind(crate::hooks::HostKind::Antigravity, "PreToolUse")
+            .unwrap();
+        assert_eq!(pass, "{}");
+
+        let denied = crate::hooks::HookOutput {
+            hook_specific_output: Some(crate::hooks::HookSpecificOutput {
+                hook_event_name: "PreToolUse".to_string(),
+                permission_decision: Some(crate::hooks::PermissionDecision::Deny),
+                permission_decision_reason: Some("blocked by policy".into()),
+                additional_context: None,
+            }),
+            system_message: None,
+        }
+        .render_for_host_kind(crate::hooks::HostKind::Antigravity, "PreToolUse")
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&denied).unwrap();
+        assert_eq!(parsed["decision"], "deny", "{parsed}");
+        assert_eq!(parsed["reason"], "blocked by policy", "{parsed}");
     }
 }

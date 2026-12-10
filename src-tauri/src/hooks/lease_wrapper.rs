@@ -770,7 +770,7 @@ pub fn resolve_program(
 }
 
 /// Replaces this process with `program`. Returns only if that failed.
-fn exec(
+pub(super) fn exec(
     program: &Path,
     argv0: &str,
     args: &[OsString],
