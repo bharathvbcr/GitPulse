@@ -1895,7 +1895,8 @@
         <div class="w-full flex gap-3">
           <button
             onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            class="gp-btn flex-1 py-2.5! px-4! text-xs!"
+            data-variant="primary"
           >
             <FolderOpen size={15} />
             <span>Open repository</span>

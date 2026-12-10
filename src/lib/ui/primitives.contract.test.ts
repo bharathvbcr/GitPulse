@@ -76,9 +76,9 @@ describe("gp-notice", () => {
     expect(notice).not.toMatch(/transition|animation|@keyframes/);
   });
 
-  it("keeps the bare form and the legacy modifiers working for the call sites that still use them", () => {
+  it("keeps the bare form working and retires the legacy gp-notice-* modifier utilities", () => {
     expect(notice).toContain("@apply mx-3 mt-2 rounded-xl border border-border/65 bg-surface/60 px-3 py-2 text-xs;");
-    for (const legacy of ["gp-notice-error", "gp-notice-warn"]) expect(css).toMatch(new RegExp(`^@utility ${legacy} \\{`, "m"));
+    for (const legacy of ["gp-notice-error", "gp-notice-warn"]) expect(css).not.toMatch(new RegExp(`^@utility ${legacy} \\{`, "m"));
   });
 });
 

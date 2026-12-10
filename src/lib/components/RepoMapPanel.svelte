@@ -1085,7 +1085,7 @@
   {/if}
 
   {#if cliKnownAbsent}
-    <div class="gp-notice gp-notice-warn shrink-0 space-y-2">
+    <div class="gp-notice shrink-0 space-y-2" data-tone="warn">
       <p class="text-xs text-textPrimary">{mapFailureMessage("no_cli")}</p>
       <button
         type="button"
@@ -1103,7 +1103,7 @@
       />
     </div>
   {:else if load && !load.available && mapFailureMode !== "other"}
-    <div class={["gp-notice shrink-0 space-y-1", !indexActivity && "gp-notice-warn"]}>
+    <div class="gp-notice shrink-0 space-y-1" data-tone={!indexActivity ? "warn" : undefined}>
       {#if indexActivity}
         <p class="text-xs text-textMuted" data-testid="map-index-activity">{indexActivity}</p>
       {:else}
@@ -1111,7 +1111,7 @@
       {/if}
     </div>
   {:else if indexPaused}
-    <div class="gp-notice gp-notice-warn shrink-0">
+    <div class="gp-notice shrink-0" data-tone="warn">
       <p class="text-xs text-textPrimary" data-testid="map-index-paused">{indexPaused}</p>
     </div>
   {/if}
@@ -1155,7 +1155,7 @@
   </div>
 
   {#if actionNote}
-    <div class={["gp-notice shrink-0", actionNoteKind === "error" ? "gp-notice-error" : "text-textMuted"]} role="status">
+    <div class={["gp-notice shrink-0", actionNoteKind !== "error" && "text-textMuted"]} data-tone={actionNoteKind === "error" ? "danger" : undefined} role="status">
       {boundStrip(actionNote)}
     </div>
   {/if}

@@ -10,15 +10,11 @@
     validateKeybinding,
   } from "../keyboard/keymapEditing";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import Dialog from "./Dialog.svelte";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
-  import { LAYERS } from "../ui/layers";
   import { Keyboard, X, Search, Layers, GitBranch, LayoutGrid, FileDiff, SquareTerminal } from "@lucide/svelte";
   import { terminalGuideShortcuts } from "../terminal/shortcutGuide";
   import { isImeComposition } from "../keyboard/imeGuard";
-  import { isDialogEscape } from "../keyboard/dialogEscape";
   import { isModalOccupied } from "../keyboard/modalOccupied";
   import type { HostOS } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
@@ -274,26 +270,14 @@
   });
 </script>
 
-{#if isOpen}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-label="Keyboard shortcuts"
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && close()}
-    onkeydown={(e) => isDialogEscape(e) && close()}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.MODAL};"
-  >
-    <!-- Modal Card -->
-    <div
-      use:trapFocus
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
-      class="w-full max-w-2xl max-h-[85vh] gp-card shadow-float rounded-2xl overflow-hidden flex flex-col gp-gpu bg-surface border border-edgeStrong"
-    >
+<Dialog
+  open={isOpen}
+  bare
+  size="lg"
+  ariaLabel="Keyboard shortcuts"
+  onclose={close}
+  cardClass="max-w-2xl bg-surface border border-edgeStrong"
+>
       <!-- Header -->
       <div class="p-4 gp-section-edge flex items-center justify-between bg-surfaceHover/30">
         <div class="flex items-center gap-2.5">
@@ -432,6 +416,4 @@
         <span>Tip: Press <kbd class="gp-keycap">?</kbd> anywhere to reopen</span>
         <button type="button" class="gp-btn px-3!" data-size="sm" onclick={close}>Done</button>
       </div>
-    </div>
-  </div>
-{/if}
+</Dialog>

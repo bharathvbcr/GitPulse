@@ -15,12 +15,9 @@
    */
   import { onMount, tick, untrack } from "svelte";
   import { Merge, X } from "@lucide/svelte";
-  import { portal } from "../dom/portal";
-  import { trapFocus } from "../ui/focusTrap";
+  import Dialog from "./Dialog.svelte";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { LAYERS } from "../ui/layers";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { explainError, mergeTasks, type MergeResult, type TaskCard } from "../workbench/client";
 
   let { cards, repositoryId, onClose, onMerged }: {
@@ -54,14 +51,22 @@
     } finally { busy = false; }
   }
   function close() { if (!busy) onClose(); }
-  function key(event: KeyboardEvent) {
-    event.stopPropagation();
-    if (event.key === "Escape") { event.preventDefault(); close(); }
-  }
 </script>
 
-<div use:portal class="merge-backdrop gp-scrim bg-black/50" role="presentation" style="z-index:{LAYERS.PROMPT}" in:fade={backdropFade()} out:fade={backdropFadeOut()}>
-  <div class="merge-dialog gp-card gp-glass shadow-float" in:scale={cardScale()} out:scale={cardScaleOut()} role="dialog" aria-modal="true" aria-label="Merge tasks" tabindex="-1" onkeydown={key} use:trapFocus={{initial: () => cancelButton}} data-testid="task-merge-dialog">
+<Dialog
+  open={true}
+  bare
+  portal
+  size="md"
+  layer={LAYERS.PROMPT}
+  ariaLabel="Merge tasks"
+  testId="task-merge-dialog"
+  dismissable={!busy}
+  onclose={close}
+  initialFocus={() => cancelButton}
+  onkeydown={(event) => event.stopPropagation()}
+  cardClass="max-w-130"
+>
     <header><h2>Merge {cards.length} tasks</h2><button type="button" class="gp-icon-btn" data-size="md" aria-label="Close merge" disabled={busy} onclick={close}><X size={16} /></button></header>
     <div class="body" data-dialog-body use:scrollEdgeFade>
       {#if result === null}
@@ -94,11 +99,8 @@
         <button type="button" class="gp-btn" data-variant="primary" disabled={busy} onclick={() => { result = null; }}>Review and run again</button>
       {/if}
     </footer>
-  </div>
-</div>
+</Dialog>
 <style>
-  .merge-backdrop{position:fixed;inset:0;display:grid;place-items:center;padding:20px;color:rgb(var(--c-text))}
-  .merge-dialog{width:min(520px,100%);max-height:calc(100dvh - 40px);display:flex;flex-direction:column;border-radius:var(--gp-r-xl);overflow:hidden}
   header,footer{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:16px 20px;flex-shrink:0}
   h2{font-size:var(--text-base);font-weight:600;margin:0}
   .body{padding:0 20px;overflow:auto;scroll-padding-block:2rem;font-size:var(--text-xs)}

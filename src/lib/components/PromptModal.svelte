@@ -1,8 +1,6 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale } from "../ui/transitions";
-  import { trapFocus } from "../ui/focusTrap";
+  import Dialog from "./Dialog.svelte";
   import { LAYERS } from "../ui/layers";
   import {
     ALTERNATE_ANSWER,
@@ -53,36 +51,19 @@
     typed = false;
     completePrompt(isConfirm ? true : value);
   }
-
-  function handleKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      cancelPrompt();
-    }
-  }
 </script>
 
-{#if pending && options}
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-label={options.title}
-    tabindex="-1"
-    onclick={(e) => e.target === e.currentTarget && cancelPrompt()}
-    onkeydown={handleKeydown}
-    in:fade={backdropFade()}
-    out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
-    style="z-index: {LAYERS.PROMPT}"
-  >
-    <!-- autofocus:false — the $effect below focuses the input or confirm
-         button by prompt mode; the trap still cycles Tab and restores focus
-         on close. -->
-    <div
-      use:trapFocus={{ autofocus: false }}
-      in:scale={cardScale()}
-      class="w-full max-w-md gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
-    >
+<Dialog
+  open={Boolean(pending && options)}
+  bare
+  size="md"
+  layer={LAYERS.PROMPT}
+  ariaLabel={options?.title}
+  onclose={cancelPrompt}
+  initialFocus={() => (isConfirm ? confirmEl : inputEl) ?? null}
+  cardClass="max-w-md font-sans text-xs"
+>
+  {#if pending && options}
       <div class="p-4 gp-section-edge flex items-center justify-between">
         <span class="text-sm font-semibold text-textPrimary">{options.title}</span>
       </div>
@@ -115,19 +96,19 @@
             {options.cancelLabel ?? "Cancel"}
           </button>
           {#if options.mode === "confirm" && options.alternateLabel}
-            <button type="button" onclick={() => completePrompt(ALTERNATE_ANSWER)} class="gp-btn-danger">
+            <button type="button" onclick={() => completePrompt(ALTERNATE_ANSWER)} class="gp-btn" data-variant="danger">
               {options.alternateLabel}
             </button>
           {/if}
           <button
             bind:this={confirmEl}
             type="submit"
-            class={isConfirm && options.mode === "confirm" && options.destructive ? "gp-btn-danger" : "gp-btn-primary"}
+            class="gp-btn"
+            data-variant={isConfirm && options.mode === "confirm" && options.destructive ? "danger" : "primary"}
           >
             {options.confirmLabel ?? "OK"}
           </button>
         </div>
       </form>
-    </div>
-  </div>
-{/if}
+  {/if}
+</Dialog>

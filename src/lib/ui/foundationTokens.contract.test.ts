@@ -253,22 +253,20 @@ describe("LAYERS", () => {
 describe("nothing the sheet defined before the vocabulary was lost", () => {
   /** Every `@utility` at the Wave 1 base (overhaul/wave-1 = 13127387). */
   const BASE_UTILITIES = [
-    "gp-btn", "gp-btn-primary", "gp-btn-danger", "gp-icon-btn", "gp-pill", "gp-card", "gp-scrim",
+    "gp-btn", "gp-icon-btn", "gp-pill", "gp-card", "gp-scrim",
     "gp-scroll-cue", "gp-scroll-cue-start", "gp-scroll-cue-end", "gp-scroll-cue-y", "gp-scroll-cue-top",
     "gp-scroll-cue-bottom", "gp-scroll-cue-btn", "gp-menu", "gp-menu-item", "gp-separator", "gp-menu-sep",
-    "gp-section-edge", "gp-segmented", "gp-surface-title", "gp-notice", "gp-notice-error",
-    "gp-notice-warn", "gp-seg-btn", "gp-field", "gp-field-multi", "gp-chip", "gp-floor", "gp-select", "gp-keycap",
+    "gp-section-edge", "gp-segmented", "gp-surface-title", "gp-notice",
+    "gp-seg-btn", "gp-field", "gp-field-multi", "gp-chip", "gp-floor", "gp-select", "gp-keycap",
   ];
 
   it.each(BASE_UTILITIES)("still defines @utility %s", (name) => {
     expect(css).toMatch(new RegExp(`^@utility ${name} \\{`, "m"));
   });
 
-  it("keeps the gp-btn-* aliases as standalone working utilities (Wave 2 empties them, not this wave)", () => {
-    for (const alias of ["gp-btn-primary", "gp-btn-danger"]) {
-      const body = blockOf(`@utility ${alias} {`);
-      expect(body, alias).toContain("rounded-full");
-      expect(body, alias).toContain("background-image");
+  it("retires the legacy gp-btn-* and gp-notice-* aliases in favor of data-variant and data-tone", () => {
+    for (const retired of ["gp-btn-primary", "gp-btn-danger", "gp-notice-error", "gp-notice-warn"]) {
+      expect(css, retired).not.toMatch(new RegExp(`^@utility ${retired} \\{`, "m"));
     }
   });
 

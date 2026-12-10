@@ -136,9 +136,33 @@ describe("design-lint rules: one positive and one negative fixture each", () => 
     expect(lintSource("src/lib/ui/copy/vocabulary.ts", 'export const n = "border-red-500/60!";\n').filter((v) => v.rule === 3)).toHaveLength(1);
   });
 
-  it("TypeScript files run no rule but 1, 3, 9, 10 and 14 (strings only)", () => {
+  it("TypeScript files run no rule but 1, 3, 9, 10, 14 and 21 (strings only)", () => {
     const ts = lintSource("src/lib/x.ts", 'export const c = "text-[10px] border-t z-50 rounded-3xl text-amber-400 uppercase tracking-wide";\n');
     expect([...new Set(ts.map((v) => v.rule))]).toEqual([1, 3]);
+  });
+
+  it("rule 20 flags gp-scrim outside Dialog.svelte and CommandPalette.svelte", () => {
+    const scrim = '<div class="gp-scrim fixed inset-0"></div>\n';
+    expect(lintSource("src/lib/components/CustomModal.svelte", scrim).filter((v) => v.rule === 20)).toHaveLength(1);
+    expect(lintSource("src/lib/components/Dialog.svelte", scrim).filter((v) => v.rule === 20)).toEqual([]);
+    expect(lintSource("src/lib/components/CommandPalette.svelte", scrim).filter((v) => v.rule === 20)).toEqual([]);
+  });
+
+  it("rule 21 rejects any reintroduction of the four retired gp-* aliases in markup, scripts, or CSS", () => {
+    const markup = '<button class="gp-btn-primary">A</button><button class="gp-btn-danger">B</button><div class="gp-notice gp-notice-error"></div><div class="gp-notice gp-notice-warn"></div>\n';
+    const markupHits = lintSource("src/lib/components/Example.svelte", markup).filter((v) => v.rule === 21);
+    expect(markupHits.map((v) => v.term)).toEqual(["gp-btn-primary", "gp-btn-danger", "gp-notice-error", "gp-notice-warn"]);
+
+    const clean = '<button class="gp-btn" data-variant="primary">A</button><button class="gp-btn" data-variant="danger">B</button><div class="gp-notice" data-tone="danger"></div><div class="gp-notice" data-tone="warn"></div>\n';
+    expect(lintSource("src/lib/components/Example.svelte", clean).filter((v) => v.rule === 21)).toEqual([]);
+
+    const css = "@utility gp-btn-primary { color: inherit; }\n.gp-notice-warn { opacity: 1; }\n";
+    const cssHits = lintSource("src/app.css", css).filter((v) => v.rule === 21);
+    expect(cssHits.map((v) => v.term)).toEqual(["gp-btn-primary", "gp-notice-warn"]);
+
+    const ts = 'export const cls = "gp-btn-danger gp-notice-error";\n';
+    const tsHits = lintSource("src/lib/helper.ts", ts).filter((v) => v.rule === 21);
+    expect(tsHits.map((v) => v.term)).toEqual(["gp-btn-danger", "gp-notice-error"]);
   });
 });
 
@@ -421,8 +445,8 @@ describe("design-lint precision: the tricky negatives, one by one", () => {
 });
 
 describe("design-lint registry", () => {
-  it("has one entry per rule 1-19, rule 14 being the single banned-terms entry", () => {
-    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+  it("has one entry per rule 1-21, rule 14 being the single banned-terms entry", () => {
+    expect(RULES.map((r) => r.id)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]);
     for (const r of RULES) expect(Boolean(r.run) !== Boolean(r.runRepo), `rule ${r.id} has exactly one of run and runRepo`).toBe(true);
     expect(new Set(RULES.map((r) => r.name)).size).toBe(RULES.length);
     for (const r of RULES) expect(r.summary).not.toBe("");

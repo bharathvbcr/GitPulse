@@ -6,12 +6,8 @@
   import { toastStore } from "../stores/toastStore";
   import { MERGE_MODES, mergeBlockedReason, mergeCandidates, mergeRef, type MergeRequest } from "../branches/mergeSelection";
   import HookRunNotice from "./HookRunNotice.svelte";
-  import { trapFocus } from "../ui/focusTrap";
-  import { portal } from "../dom/portal";
-  import { LAYERS } from "../ui/layers";
+  import Dialog from "./Dialog.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { fade, scale } from "svelte/transition";
-  import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
 
   let { request, onClose }: { request: MergeRequest; onClose: () => void } = $props();
   let selectedRef = $state(untrack(() => request.sourceRef));
@@ -109,27 +105,19 @@
   }
 </script>
 
-<div
-  use:portal={"body"}
-  role="dialog"
-  aria-modal="true"
-  aria-labelledby="merge-branch-title"
-  aria-describedby="merge-branch-description"
-  aria-busy={busy}
-  tabindex="-1"
-  in:fade|global={backdropFade()}
-  out:fade|global={backdropFadeOut()}
-  class="gp-scrim bg-black/40 flex items-center justify-center p-4 gp-gpu"
-  style="z-index: {LAYERS.MODAL}"
-  onclick={(event) => event.target === event.currentTarget && close()}
-  onkeydown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); } }}
+<Dialog
+  open={true}
+  bare
+  portal="body"
+  size="md"
+  titleId="merge-branch-title"
+  ariaDescribedBy="merge-branch-description"
+  ariaBusy={busy}
+  dismissable={!busy}
+  onclose={close}
+  initialFocus={() => searchInput ?? null}
+  cardClass="max-w-lg max-h-[90vh] text-textPrimary text-xs"
 >
-  <div
-    use:trapFocus={{ autofocus: false }}
-    in:scale|global={cardScale()}
-    out:scale|global={cardScaleOut()}
-    class="gp-card gp-gpu w-full max-w-lg max-h-[90vh] rounded-2xl shadow-float flex flex-col overflow-hidden text-textPrimary text-xs"
-  >
     <div class="p-5 pb-3 flex items-start justify-between gap-3">
       <div>
         <h2 id="merge-branch-title" class="flex items-center gap-2 text-base font-semibold"><GitMerge size={18} class="text-accent" /> Merge branches</h2>
@@ -213,5 +201,4 @@
         <button type="button" class="gp-btn" data-variant="primary" disabled={busy || !!blocked || !source} onclick={() => void submit()}>{busy ? "Merging…" : "Merge branch"}</button>
       </div>
     </div>
-  </div>
-</div>
+</Dialog>

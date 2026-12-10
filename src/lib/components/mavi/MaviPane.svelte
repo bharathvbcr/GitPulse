@@ -767,7 +767,7 @@
         />
       {/key}
       {#if maviStore.errors[record.key]}
-        <p class="gp-notice gp-notice-error text-meta" role="alert">{maviStore.errors[record.key]}</p>
+        <p class="gp-notice text-meta" data-tone="danger" role="alert">{maviStore.errors[record.key]}</p>
       {/if}
       {#if thread}
         <MaviProgress {thread} />
