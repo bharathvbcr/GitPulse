@@ -83,16 +83,14 @@ const KEPT_SHAPES = [
 
 /**
  * Exact standalone `"GitPulse"` string literals kept on purpose: OS profile,
- * log, and cache directory names, synthetic test fixtures, legacy identity
- * migration probes, and the sentence-case proper-noun table (which also keeps
- * `"GitPulse"` alongside `"Waylode"`).
+ * log, and cache directory names, synthetic test fixtures, and legacy identity
+ * migration probes.
  */
 const KEPT_STANDALONE_PATHS = new Set([
   "src-tauri/src/alerts/stress.rs",
   "src-tauri/src/logging.rs",
   "src-tauri/src/tool_config.rs",
   "src-tauri/src/workbench/verification_driver_measure.rs",
-  "src/lib/ui/copy/sentenceCase.ts",
   "src-tauri/src/desktop/identity_migration.rs",
   "src-tauri/src/desktop/launch.rs",
   "src-tauri/src/desktop/launch_agent.rs",
