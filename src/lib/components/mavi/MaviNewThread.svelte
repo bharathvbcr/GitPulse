@@ -686,7 +686,7 @@
         startPoint: null,
         detach: false,
         cowCaches: true,
-        runHooks: false,
+        runHooks: true,
         zeroCopyDevmap: false,
         seedDevmap: true,
         sparsePaths: null,
