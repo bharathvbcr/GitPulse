@@ -59,7 +59,9 @@
   } from "../diff/historyRail";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
+  import HistoryPaneStatus from "./HistoryPaneStatus.svelte";
   import MarkdownBody from "./MarkdownBody.svelte";
+  import { resolveHistoryPaneState } from "../history/paneState";
 
   let {
     rows,
@@ -69,6 +71,9 @@
     idPrefix = "diff-history",
     headId = null,
     mainlineName = null,
+    isLoading = false,
+    error = null,
+    hasActiveFilter = false,
     hasMore = false,
     loadingMore = false,
     loadError = null,
@@ -81,6 +86,8 @@
     onHover,
     onVisible,
     onLoadMore,
+    onRetry,
+    onClearFilter,
     onOpenCommit,
     onCompare,
     onExitCompare,
@@ -95,6 +102,12 @@
     idPrefix?: string;
     headId?: string | null;
     mainlineName?: string | null;
+    /** True while the commit graph is loading. */
+    isLoading?: boolean;
+    /** Why the last graph load failed, when it did. */
+    error?: string | null;
+    /** True when a search or branch filter is active on the graph. */
+    hasActiveFilter?: boolean;
     /** Older history exists past the loaded rows. */
     hasMore?: boolean;
     loadingMore?: boolean;
@@ -117,11 +130,22 @@
     /** The commits now in view, so their provenance can be read in one batch. */
     onVisible: (commitIds: string[]) => void;
     onLoadMore: () => void;
+    onRetry?: () => void;
+    onClearFilter?: () => void;
     onOpenCommit: (commitId: string) => void;
     onCompare: (base: string, target: string) => void;
     onExitCompare: () => void;
     onPickWorkingTree: () => void;
   } = $props();
+
+  const paneState = $derived(
+    resolveHistoryPaneState({
+      isLoading,
+      error,
+      rowCount: rows.length,
+      hasActiveFilter,
+    }),
+  );
 
   const ROW = HISTORY_ROW_HEIGHT;
   const OVERSCAN = 8;
@@ -526,8 +550,18 @@
     </p>
   {/if}
 
-  {#if rows.length === 0}
-    <p class="px-2.5 py-3 text-meta text-textMuted">No commits loaded yet.</p>
+  {#if paneState.kind !== "ready"}
+    <HistoryPaneStatus
+      state={paneState}
+      compact
+      errorPrefix="Couldn't load commits."
+      emptyTitle="No commits yet"
+      emptyHint="This repository has no commits. Make one and it shows up here."
+      filteredTitle="No commits match the filters"
+      filteredHint="Clear the search or the branch filter to see the full history."
+      {onRetry}
+      {onClearFilter}
+    />
   {/if}
 
   <div class="relative min-h-0 flex-1" class:hidden={rows.length === 0}>

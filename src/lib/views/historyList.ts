@@ -19,7 +19,7 @@ import { writable } from "svelte/store";
  * path (`repoStore.selectHistoryCommit`), the details pane stays underneath,
  * and switching lists keeps the selection.
  */
-export type HistoryList = "commits" | "moves" | "suspects";
+export type HistoryList = "commits" | "moves" | "ops" | "suspects";
 
 /** The toggle above the list, in order. Read by History and the palette. */
 export const HISTORY_LISTS: readonly { value: HistoryList; label: string; title: string }[] = [
@@ -28,6 +28,11 @@ export const HISTORY_LISTS: readonly { value: HistoryList; label: string; title:
     value: "moves",
     label: "HEAD moves",
     title: "Reflog: every movement of HEAD, with recovery points after a reset, checkout or amend",
+  },
+  {
+    value: "ops",
+    label: "Agent ops",
+    title: "Pre-write snapshots recorded under refs/gitpulse/ops, with restorable undo",
   },
   {
     value: "suspects",
@@ -49,7 +54,7 @@ export const RETIRED_SUSPECTS_SECTION = "suspects";
  * where History opens by default.
  */
 export function sanitizeHistoryList(raw: unknown): HistoryList {
-  return raw === "moves" || raw === "suspects" ? raw : "commits";
+  return raw === "moves" || raw === "ops" || raw === "suspects" ? raw : "commits";
 }
 
 /**

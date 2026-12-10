@@ -7,7 +7,7 @@ const source = readFileSync(new URL("./ReflogViewer.svelte", import.meta.url), "
 describe("ReflogViewer interaction contract", () => {
   it("keeps the entry table inside a scrollable body", () => {
     const tableBranch = source.slice(
-      source.indexOf("{:else if entries.length === 0}"),
+      source.indexOf("{#if reflogPaneState.kind !== \"ready\"}"),
       source.indexOf("</table>"),
     );
 
@@ -66,8 +66,9 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("Older reflog history may exist");
   });
 
-  it("offers Agent ops snapshot listing and CAS undo review without auto-overwriting dirty worktrees", () => {
-    expect(source).toContain('label: "Agent ops"');
+  it("offers Agent ops snapshot listing and CAS undo review without a nested SettingSegment", () => {
+    expect(source).not.toContain("SettingSegment");
+    expect(source).toContain('let { mode = "reflog" }: { mode?: ReflogMode } = $props();');
     expect(source).toContain('invoke<OpSnapshotList>("cmd_list_op_snapshots"');
     expect(source).toContain('invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot"');
     expect(source).toContain("expected_refs: snap.refs.map((r) => ({");
@@ -76,5 +77,8 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("<Checkbox");
     expect(source).toContain("checked={confirmDirty}");
     expect(source).toContain('onclick={confirmUndo}');
+    // Both HEAD moves and Agent ops render filtered-empty Clear filter actions through HistoryPaneStatus.
+    expect(source.match(/clearLabel="Clear filter"/g)).toHaveLength(2);
+    expect(source.match(/onClearFilter=\{\(\) => filterStore\.clear\(\)\}/g)).toHaveLength(2);
   });
 });

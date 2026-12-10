@@ -30,21 +30,25 @@ describe("HistoryView", () => {
     expect(history).not.toContain('section === "reflog"');
     expect(history).toContain('{#if section === "graph"}');
     expect(history).toContain("onselect={(next) => repoStore.setHistoryList(next)}");
-    const graphPane = history.slice(history.indexOf('{#if list === "moves"}'));
-    expect(graphPane.indexOf("<LazyView load={loadReflog}")).toBeGreaterThan(-1);
+    const graphPane = history.slice(history.indexOf('{#if list === "moves" || list === "ops"}'));
+    expect(graphPane).toContain("<LazyView");
+    expect(graphPane).toContain("load={loadReflog}");
+    expect(graphPane).toContain('props={{ mode: list === "ops" ? "ops" : "reflog" }}');
     expect(graphPane.indexOf("<CommitTable />")).toBeGreaterThan(graphPane.indexOf("{:else}"));
     expect(graphPane.indexOf("<CommitDetails />")).toBeGreaterThan(graphPane.indexOf("{/if}"));
-    // The word "reflog" stays findable on the control that replaced the tab.
+    // The word "reflog" stays findable on the control that replaced the tab, and
+    // Agent ops sits alongside HEAD moves in the same single segmented control.
     expect(historyList).toMatch(/title: "Reflog: every movement of HEAD/);
+    expect(historyList).toMatch(/value: "ops", *\n? *label: "Agent ops"/);
     expect(history).toContain("import { HISTORY_LISTS }");
   });
 
-  it("draws Suspects inside Graph, as its third list, not as a section", () => {
+  it("draws Suspects inside Graph, as its fourth list, not as a section", () => {
     // Suspects folded into Graph the way the reflog did: its ranking is a
     // list of commits feeding the same details pane, and as a section a click
     // left it for Diff.
     expect(history).not.toContain('section === "suspects"');
-    const graphPane = history.slice(history.indexOf('{#if list === "moves"}'));
+    const graphPane = history.slice(history.indexOf('{#if list === "moves" || list === "ops"}'));
     const suspectsBranch = graphPane.indexOf('{:else if list === "suspects"}');
     expect(suspectsBranch).toBeGreaterThan(-1);
     expect(graphPane.indexOf("<LazyView load={loadSuspects}")).toBeGreaterThan(suspectsBranch);

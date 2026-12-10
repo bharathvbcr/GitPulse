@@ -119,4 +119,35 @@ describe("graphStore failed reloads", () => {
     expect(get(store).error).toBeNull();
     expect(get(store).errorRequest).toBeNull();
   });
+
+  it("retry() replays the failed request's limit (including a raised loadMore limit)", async () => {
+    let shouldFail = false;
+    const base = flaky("unused");
+    const asked: Array<Record<string, unknown>> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        asked.push(args ?? {});
+        if (shouldFail) throw new Error("boom");
+        return PAYLOAD as never;
+      }
+      return base.invoke(cmd, args);
+    };
+    const store = createGraphStore({ invoke, diagnostics: { warn: () => {} } });
+    store.showRepo("/r");
+    await store.loadGraph("/r");
+    const bigger = nextLoadLimit(DEFAULT_MAX_COMMITS);
+    expect(bigger).not.toBeNull();
+
+    shouldFail = true;
+    await store.loadMore("/r", "needle", "main");
+    expect(get(store).errorRequest).toEqual({ limit: bigger, refining: true });
+
+    shouldFail = false;
+    await store.retry("/r", "needle", "main");
+    expect(asked.at(-1)?.maxCommits).toBe(bigger);
+    expect(asked.at(-1)?.query).toBe("needle");
+    expect(asked.at(-1)?.revision).toBe("main");
+    expect(get(store).error).toBeNull();
+    expect(get(store).errorRequest).toBeNull();
+  });
 });

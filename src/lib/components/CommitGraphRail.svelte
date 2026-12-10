@@ -57,9 +57,18 @@
   const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
+  const hasActiveFilter = $derived(
+    $filterStore.searchQuery.trim() !== "" || Boolean($filterStore.selectedBranch),
+  );
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);
   let loadingMore = $state(false);
   let loadError = $state<string | null>(null);
+
+  function retryGraph(): void {
+    const path = $repoStore.currentPath;
+    if (!path) return;
+    void graphStore.retry(path, $filterStore.searchQuery, $filterStore.selectedBranch);
+  }
 
   async function loadOlderHistory(): Promise<void> {
     const path = $repoStore.currentPath;
@@ -135,6 +144,9 @@
   {idPrefix}
   headId={$graphStore.headId}
   mainlineName={$graphStore.mainlineName}
+  isLoading={$graphStore.isLoading}
+  error={$graphStore.error}
+  {hasActiveFilter}
   {hasMore}
   {loadingMore}
   {loadError}
@@ -147,6 +159,8 @@
   onHover={hoverCommit}
   onVisible={visible}
   onLoadMore={() => void loadOlderHistory()}
+  onRetry={retryGraph}
+  onClearFilter={() => filterStore.clear()}
   {onOpenCommit}
   {onCompare}
   {onExitCompare}
