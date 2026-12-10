@@ -454,6 +454,7 @@ impl HookInput {
         // is the safe direction.
         let file_path = first_non_empty([
             string_at(tool_input, "file_path"),
+            string_at(tool_input, "path"),
             string_at(tool_input, "notebook_path"),
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
@@ -2407,7 +2408,8 @@ fn write_op(tool_name: &str, file: &Path) -> &'static str {
         | "replace_file_content"
         | "multi_edit"
         | "multi_replace_file_content"
-        | "notebook_edit" => "modify",
+        | "notebook_edit"
+        | "StrReplace" => "modify",
         t if FILE_WRITE_TOOLS.contains(&t) => "modify",
         _ => "write",
     }
@@ -7794,6 +7796,77 @@ mod tests {
             input.is_cursor,
             "cursor_version must select the Cursor stdout schema"
         );
+    }
+
+    #[test]
+    fn cursor_pre_tool_use_renders_deny_and_ask_and_never_emits_allow() {
+        let edit_input = parse_input(
+            &json!({
+                "hook_event_name": "preToolUse",
+                "cursor_version": "3.20.7",
+                "tool_name": "StrReplace",
+                "tool_input": { "path": "/repo/src/lib.rs" },
+                "workspace_roots": ["/repo"],
+            })
+            .to_string(),
+        )
+        .expect("Cursor preToolUse edit payload parses");
+        assert_eq!(edit_input.host, HostKind::Cursor);
+        assert_eq!(edit_input.file_path, "/repo/src/lib.rs");
+        assert_eq!(
+            write_op(&edit_input.tool_name, Path::new("/repo/src/lib.rs")),
+            "modify"
+        );
+
+        let ask_out = HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Ask,
+                "Another worktree holds src/lib.rs dirty.".to_string(),
+            )),
+            system_message: None,
+        };
+        let rendered_ask: Value = serde_json::from_str(
+            &ask_out
+                .render_for_host(HostKind::Cursor, PRE_TOOL_USE)
+                .expect("Cursor ask renders JSON"),
+        )
+        .unwrap();
+        assert_eq!(rendered_ask["permission"], "ask");
+        assert!(rendered_ask["user_message"]
+            .as_str()
+            .unwrap()
+            .contains("src/lib.rs"));
+        assert!(rendered_ask["agent_message"]
+            .as_str()
+            .unwrap()
+            .contains("src/lib.rs"));
+
+        let deny_out = HookOutput {
+            hook_specific_output: Some(decision(
+                PRE_TOOL_USE,
+                PermissionDecision::Deny,
+                "Command blocked by Manvi policy.".to_string(),
+            )),
+            system_message: None,
+        };
+        let rendered_deny: Value = serde_json::from_str(
+            &deny_out
+                .render_for_host(HostKind::Cursor, PRE_TOOL_USE)
+                .expect("Cursor deny renders JSON"),
+        )
+        .unwrap();
+        assert_eq!(rendered_deny["permission"], "deny");
+        assert!(rendered_deny["agent_message"]
+            .as_str()
+            .unwrap()
+            .contains("Manvi policy"));
+
+        // Fail-safe invariant: clean / no-decision outputs never emit "allow".
+        let clean = HookOutput::default();
+        assert!(clean
+            .render_for_host(HostKind::Cursor, PRE_TOOL_USE)
+            .is_none());
     }
 
     /// `cwd` is the documented Claude field and must still win when both land.

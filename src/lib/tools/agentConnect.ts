@@ -48,6 +48,18 @@ export interface AgentCommand {
   verify: string;
 }
 
+export type HostGuardStatus = "hook_gated" | "canary_gated" | "ungated";
+
+export interface HostGuardCoverage {
+  agent: string;
+  label: string;
+  status: HostGuardStatus;
+  badge: string;
+  gating_label: string;
+  gated: boolean;
+  reason: string;
+}
+
 export interface ConnectPlan {
   available: boolean;
   reason: string;
@@ -57,6 +69,7 @@ export interface ConnectPlan {
   agents_found: string[];
   agent_commands: AgentCommand[];
   actions: ConnectAction[];
+  host_guards: HostGuardCoverage[];
 }
 
 export interface ConnectResult {

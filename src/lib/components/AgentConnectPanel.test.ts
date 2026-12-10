@@ -21,6 +21,7 @@ function samplePlan(): ConnectPlan {
     },
     agents_found: ["claude", "antigravity", "cursor", "codex", "opencode", "grok"],
     agent_commands: [],
+    host_guards: [],
     actions: [
       {
         id: "link:waylode-mcp",

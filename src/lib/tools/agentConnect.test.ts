@@ -75,6 +75,53 @@ function plan(over: Partial<ConnectPlan> = {}): ConnectPlan {
       },
     ],
     actions: [action({})],
+    host_guards: [
+      {
+        agent: "claude",
+        label: "Claude Code",
+        status: "hook_gated",
+        badge: "Hook-gated",
+        gating_label: "hook_gated",
+        gated: true,
+        reason: "Command gate, Signal Guard, and edit collision hooks active.",
+      },
+      {
+        agent: "codex",
+        label: "Codex",
+        status: "hook_gated",
+        badge: "Hook-gated",
+        gating_label: "hook_gated",
+        gated: true,
+        reason: "PreToolUse guard hooks injected on launch.",
+      },
+      {
+        agent: "cursor",
+        label: "Cursor",
+        status: "hook_gated",
+        badge: "Hook-gated",
+        gating_label: "hook_gated",
+        gated: true,
+        reason: "PreToolUse guard hooks wired in cursor-hooks.json.",
+      },
+      {
+        agent: "antigravity",
+        label: "Antigravity",
+        status: "canary_gated",
+        badge: "Canary-gated (Ungated)",
+        gating_label: "ungated",
+        gated: false,
+        reason: "IDE 2.32.1 detected. PreToolUse unlocks automatically above 2.32.1 after passthrough check.",
+      },
+      {
+        agent: "grok",
+        label: "Grok",
+        status: "ungated",
+        badge: "Ungated",
+        gating_label: "ungated",
+        gated: false,
+        reason: "Terminal launcher only. No native PreToolUse hook API supported.",
+      },
+    ],
     ...over,
   };
 }
@@ -218,6 +265,8 @@ describe("connect UI wiring", () => {
     expect(panel).not.toContain("window.confirm");
     expect(panel).toContain("Copy setup prompt");
     expect(panel).toContain("buildSetupPrompt(plan");
+    expect(panel).toContain('data-testid="host-guard-badge"');
+    expect(panel).toContain('data-testid="host-guard-row"');
   });
 
   it("is reachable from Settings, the Agents empty state, the contextual agent setup banner, the Getting started checklist and the streamlined setup wizard without a floating first-run card", () => {

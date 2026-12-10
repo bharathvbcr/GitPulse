@@ -32,6 +32,7 @@
     type ConnectAction,
     type ConnectPlan,
     type ConnectResult,
+    type HostGuardCoverage,
   } from "../tools/agentConnect";
 
   let {
@@ -263,6 +264,23 @@
     );
   }
 
+  function guardFor(agent: string | null): HostGuardCoverage | undefined {
+    if (!agent || !effectivePlan?.host_guards) return undefined;
+    return effectivePlan.host_guards.find((g) => g.agent === agent);
+  }
+
+  /** Guard coverage for hosts that have no agent row of their own. */
+  function unlistedHostGuards(current: ConnectPlan, rows: AgentRow[]): HostGuardCoverage[] {
+    const listed = new Set(rows.map((row) => row.agent));
+    return (current.host_guards ?? []).filter((g) => !listed.has(g.agent));
+  }
+
+  function guardBadgeClass(guard: HostGuardCoverage): string {
+    return guard.gated
+      ? "shrink-0 rounded border border-ok/35 bg-ok/10 px-1.5 py-0.5 font-mono text-micro text-ok"
+      : "shrink-0 rounded border border-warn/35 bg-warn/10 px-1.5 py-0.5 font-mono text-micro text-warn";
+  }
+
   $effect(() => {
     if (active && !loaded && !initialPlan) {
       void refresh();
@@ -380,6 +398,7 @@
             {@const res = agentResult(row.agent, primary?.id)}
             {@const isConflict = primary?.kind === "resolve_conflict" && primary?.state === "blocked"}
             {@const isGrok = row.agent === "grok"}
+            {@const guard = guardFor(row.agent)}
             <li
               class="rounded-lg border border-border bg-background/60 px-3 py-2 text-micro leading-snug"
               data-testid="connect-agent-row"
@@ -389,7 +408,7 @@
                 <div class="flex items-start gap-2 min-w-0">
                   {#if isGrok}
                     <Terminal size={14} class="text-textMuted mt-0.5 shrink-0" />
-                  {:else if primary?.state === "blocked" || (res && !res.ok)}
+                  {:else if primary?.state === "blocked" || (res && !res.ok) || (guard && !guard.gated)}
                     <AlertTriangle size={14} class="text-warn mt-0.5 shrink-0" />
                   {:else if primary?.state === "done"}
                     <CheckCircle2 size={14} class="text-ok mt-0.5 shrink-0" />
@@ -399,6 +418,11 @@
                   <div class="min-w-0">
                     <div class="flex flex-wrap items-center gap-1.5">
                       <span class="text-meta font-medium {isGrok ? 'text-textMuted' : 'text-textPrimary'}">{row.label}</span>
+                      {#if guard}
+                        <span class={guardBadgeClass(guard)} data-testid="host-guard-badge" data-agent={guard.agent}>
+                          {guard.badge}
+                        </span>
+                      {/if}
                       {#if isConflict}
                         <span class="text-micro font-medium text-warn">Duplicate server conflict</span>
                       {:else if primary?.kind === "plugin_install" && primary?.state === "todo"}
@@ -407,6 +431,9 @@
                     </div>
                     {#if primary}
                       <p class="text-textMuted mt-0.5 break-words">{primary.detail}</p>
+                    {/if}
+                    {#if guard}
+                      <p class="text-textMuted mt-0.5 break-words" data-testid="host-guard-reason">{guard.reason}</p>
                     {/if}
                     {#if row.agent === "claude" && primary?.state === "todo"}
                       <div class="mt-1.5">
@@ -505,6 +532,30 @@
                   {/if}
                 </div>
               {/each}
+            </li>
+          {/each}
+          {#each unlistedHostGuards(effectivePlan, agentRows) as guard (guard.agent)}
+            <li
+              class="rounded-lg border border-border bg-background/60 px-3 py-2 text-micro leading-snug"
+              data-testid="host-guard-row"
+              data-agent={guard.agent}
+            >
+              <div class="flex items-start justify-between gap-3">
+                <div class="flex items-start gap-2 min-w-0">
+                  {#if guard.gated}
+                    <CheckCircle2 size={14} class="text-ok mt-0.5 shrink-0" />
+                  {:else}
+                    <AlertTriangle size={14} class="text-warn mt-0.5 shrink-0" />
+                  {/if}
+                  <div class="min-w-0">
+                    <span class="text-textPrimary text-meta font-medium">{guard.label}</span>
+                    <p class="text-textMuted mt-0.5 break-words" data-testid="host-guard-reason">{guard.reason}</p>
+                  </div>
+                </div>
+                <span class={guardBadgeClass(guard)} data-testid="host-guard-badge" data-agent={guard.agent}>
+                  {guard.badge}
+                </span>
+              </div>
             </li>
           {/each}
         </ul>

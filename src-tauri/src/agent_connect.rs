@@ -132,6 +132,36 @@ impl PathStatus {
     }
 }
 
+/// Guard coverage tier for an agent host, aligned with
+/// `engine::agent_bus::default_capabilities_for_peer` and
+/// `workbench::agy_plugin::runtime_capabilities`.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostGuardStatus {
+    HookGated,
+    CanaryGated,
+    Ungated,
+}
+
+/// Per-host `PreToolUse` safety guard coverage surfaced in Settings.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct HostGuardCoverage {
+    /// Canonical host key (`claude`, `codex`, `cursor`, `antigravity`, `grok`).
+    pub agent: String,
+    /// Human-readable host name.
+    pub label: String,
+    /// Guard coverage tier (`hook_gated`, `canary_gated`, or `ungated`).
+    pub status: HostGuardStatus,
+    /// Short badge label rendered in Settings.
+    pub badge: String,
+    /// Aligned with `PeerCapabilities::gating_label` (`hook_gated`, `canary_gated`, `ungated`).
+    pub gating_label: String,
+    /// Whether `PreToolUse` hooks actively gate tool calls for this host.
+    pub gated: bool,
+    /// Brief explanation shown under the host row in Settings.
+    pub reason: String,
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct ConnectPlan {
     /// False when nothing can be offered (no bundled binary was found).
@@ -147,6 +177,9 @@ pub struct ConnectPlan {
     /// on this machine or not. Empty when the server binary was not found.
     pub agent_commands: Vec<AgentCommand>,
     pub actions: Vec<ConnectAction>,
+    /// Per-host `PreToolUse` guard coverage for Claude Code, Codex, Cursor,
+    /// Antigravity, and Grok.
+    pub host_guards: Vec<HostGuardCoverage>,
 }
 
 impl ConnectPlan {
@@ -1866,6 +1899,84 @@ fn opencode_has_server(home: &Path, server_name: &str) -> bool {
     false
 }
 
+/// Builds per-host `PreToolUse` guard coverage metadata aligned with
+/// `engine::agent_bus::default_capabilities_for_peer` and
+/// `workbench::agy_plugin::runtime_capabilities`.
+pub fn build_host_guards(
+    agy_caps: &crate::workbench::agy_plugin::AgyRuntimeCapabilities,
+) -> Vec<HostGuardCoverage> {
+    let agy_canary = &agy_caps.pre_tool_use_canary;
+    let (agy_badge, agy_reason) = if agy_canary.enabled {
+        let ver = agy_canary.detected_version.as_deref().unwrap_or("> 2.32.1");
+        (
+            "Canary-gated".to_owned(),
+            format!("IDE {ver} verified via passthrough check. PreToolUse guard hooks active."),
+        )
+    } else {
+        let reason = match (
+            agy_canary.version_surface,
+            agy_canary.detected_version.as_deref(),
+        ) {
+            ("ide", Some(ver)) => format!(
+                "IDE {ver} detected. PreToolUse unlocks automatically above 2.32.1 after passthrough check."
+            ),
+            ("cli", Some(ver)) => format!(
+                "{ver} (CLI) detected. PreToolUse unlocks only on Antigravity IDE above 2.32.1 after passthrough check."
+            ),
+            _ => "PreToolUse unlocks automatically on Antigravity IDE above 2.32.1 after passthrough check.".to_owned(),
+        };
+        ("Canary-gated (Ungated)".to_owned(), reason)
+    };
+
+    vec![
+        HostGuardCoverage {
+            agent: "claude".into(),
+            label: "Claude Code".into(),
+            status: HostGuardStatus::HookGated,
+            badge: "Hook-gated".into(),
+            gating_label: "hook_gated".into(),
+            gated: true,
+            reason: "Command gate, Signal Guard, and edit collision hooks active.".into(),
+        },
+        HostGuardCoverage {
+            agent: "codex".into(),
+            label: "Codex".into(),
+            status: HostGuardStatus::HookGated,
+            badge: "Hook-gated".into(),
+            gating_label: "hook_gated".into(),
+            gated: true,
+            reason: "PreToolUse guard hooks injected on launch.".into(),
+        },
+        HostGuardCoverage {
+            agent: "cursor".into(),
+            label: "Cursor".into(),
+            status: HostGuardStatus::HookGated,
+            badge: "Hook-gated".into(),
+            gating_label: "hook_gated".into(),
+            gated: true,
+            reason: "PreToolUse guard hooks wired in cursor-hooks.json.".into(),
+        },
+        HostGuardCoverage {
+            agent: "antigravity".into(),
+            label: "Antigravity".into(),
+            status: HostGuardStatus::CanaryGated,
+            badge: agy_badge,
+            gating_label: agy_caps.gating_label.to_owned(),
+            gated: agy_canary.enabled,
+            reason: agy_reason,
+        },
+        HostGuardCoverage {
+            agent: "grok".into(),
+            label: "Grok".into(),
+            status: HostGuardStatus::Ungated,
+            badge: "Ungated".into(),
+            gating_label: "ungated".into(),
+            gated: false,
+            reason: "Terminal launcher only. No native PreToolUse hook API supported.".into(),
+        },
+    ]
+}
+
 /// Builds the plan. Reads the filesystem and runs the agents' read-only
 /// `mcp get`; changes nothing.
 pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
@@ -1874,6 +1985,10 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         .clone()
         .unwrap_or_else(|| probe_login_shell_path(&env.home, &env.cargo_bin));
     let path_note = link_path_note(&path_status);
+    let agy_caps = crate::workbench::agy_plugin::cached_runtime_capabilities(
+        env.home.is_absolute().then_some(env.home.as_path()),
+        env.antigravity_home.as_deref(),
+    );
     let mut plan = ConnectPlan {
         available: false,
         reason: String::new(),
@@ -1883,6 +1998,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         agents_found: Vec::new(),
         agent_commands: Vec::new(),
         actions: Vec::new(),
+        host_guards: build_host_guards(&agy_caps),
     };
     // Without an absolute home every link path would resolve against the
     // process's working directory, so refuse rather than write there.

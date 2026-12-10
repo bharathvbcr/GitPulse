@@ -4225,6 +4225,23 @@ pub fn default_capabilities_for_peer(peer: &PeerRecord) -> PeerCapabilities {
             }),
             max_continuations: Some(crate::agent_mailbox::MAX_CONTINUATIONS),
         }
+    } else if provider == "cursor" || (provider == "codex" && is_waylode_pty) {
+        // Cursor carries PreToolUse guards in cursor-hooks.json; Codex gets them
+        // injected at launch only when Waylode starts it (a Waylode PTY or a
+        // managed run). External Codex sessions fall through to the shim/ungated
+        // labels below.
+        let idle_wake = peer.auto_wake || peer.surface == "managed";
+        PeerCapabilities {
+            supports_idle_wake: idle_wake,
+            ungated: false,
+            gating_label: Some("hook_gated".to_string()),
+            idle_wake_label: Some(if idle_wake {
+                "Managed wake".to_string()
+            } else {
+                "Queued (next turn)".to_string()
+            }),
+            max_continuations: Some(crate::agent_mailbox::MAX_CONTINUATIONS),
+        }
     } else {
         let idle_wake = peer.auto_wake || peer.surface == "managed";
         PeerCapabilities {
@@ -12570,8 +12587,24 @@ mod tests {
         assert!(!claude.ungated);
         assert_eq!(claude.gating_label.as_deref(), Some("hook_gated"));
 
-        // Waylode-launched codex / agy / grok PTYs are shim_gated on Unix.
-        for provider in ["codex", "agy", "grok"] {
+        // Waylode-launched codex gets PreToolUse hooks injected at launch, so it
+        // is hook_gated on every platform (the guard-bin shim also applies).
+        for surface in ["terminal", "managed"] {
+            let codex = default_capabilities_for_peer(&make_peer(
+                "codex",
+                surface,
+                (surface == "terminal").then_some("t2"),
+            ));
+            assert!(!codex.ungated, "codex {surface} should not be ungated");
+            assert_eq!(
+                codex.gating_label.as_deref(),
+                Some("hook_gated"),
+                "codex {surface} should be hook_gated"
+            );
+        }
+
+        // Waylode-launched agy / grok PTYs are shim_gated on Unix.
+        for provider in ["agy", "grok"] {
             let pty = default_capabilities_for_peer(&make_peer(provider, "terminal", Some("t2")));
             let managed = default_capabilities_for_peer(&make_peer(provider, "managed", None));
             if cfg!(unix) {
@@ -12602,8 +12635,9 @@ mod tests {
         assert!(codex_ext.ungated);
         assert_eq!(codex_ext.gating_label.as_deref(), Some("ungated"));
 
+        // Cursor's PreToolUse guards ship in cursor-hooks.json, so it is hook_gated.
         let cursor_ide = default_capabilities_for_peer(&make_peer("cursor", "ide", None));
-        assert!(cursor_ide.ungated);
-        assert_eq!(cursor_ide.gating_label.as_deref(), Some("ungated"));
+        assert!(!cursor_ide.ungated);
+        assert_eq!(cursor_ide.gating_label.as_deref(), Some("hook_gated"));
     }
 }
