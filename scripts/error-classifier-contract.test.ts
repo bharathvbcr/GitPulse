@@ -79,6 +79,7 @@ const REMAINING_TEXT_READERS: readonly Entry[] = [
   { file: "lib/coverage/report.ts", line: "/no YES option/i.test(output)", why: "classifies npx's own output" },
   { file: "lib/coverage/report.ts", line: "/Cannot find dependency '@vitest\\/coverage-v8'/i.test(output) ||", why: "classifies vitest's own output" },
   { file: "lib/coverage/report.ts", line: "if (/wrapper ['`].*['`] is not a repository file/i.test(output)) {", why: "classifies the command gate's refusal text for a coverage run; no typed channel" },
+  { file: "lib/diff/turnCheckpoints.ts", line: "return DIRTY_WORKTREE_RESTORE_PATTERNS.some((pattern) => pattern.test(text));", why: "reads restore_turn_checkpoint's dirty-worktree refusal wording to offer a destructive force=true confirmation; restore_turn_checkpoint returns plain strings and has no typed IpcErrorKind for dirty worktree yet" },
   { file: "lib/health/githubAlerts.ts", line: "text.includes(\"code scanning is not enabled\") ||", why: "reads `gh api`'s own wording to tell a disabled product from a failure; `unavailable_reason` on the report is the typed channel and this is its fallback" },
   { file: "lib/health/githubAlerts.ts", line: "text.includes(\"code scanning is disabled\") ||", why: "`gh api` wording; see the first githubAlerts entry" },
   { file: "lib/health/githubAlerts.ts", line: "text.includes(\"advanced security must be enabled\") ||", why: "`gh api` wording; see the first githubAlerts entry" },

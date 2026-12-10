@@ -2,6 +2,13 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { invoke } from "../ipc/invoke";
+import { shortHash } from "../format";
+import { formatError } from "../ui/formatError";
+import type { ConfirmPromptOptions } from "../stores/modalStore";
+
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -93,6 +100,100 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
+}
+
+const DIRTY_WORKTREE_RESTORE_PATTERNS = [
+  /working tree has uncommitted changes/i,
+  /working tree became dirty before restore/i,
+];
+
+/**
+ * True when `cmd_restore_turn_checkpoint` refused because the working tree has
+ * uncommitted edits and requires an explicit destructive confirmation (`force: true`).
+ */
+export function isDirtyWorktreeRestoreError(err: unknown): boolean {
+  const text = formatError(err);
+  return DIRTY_WORKTREE_RESTORE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+export type TurnCheckpointRestoreOutcome =
+  | { status: "cancelled" }
+  | { status: "restored"; result: TurnCheckpointRestore };
+
+export interface TurnCheckpointRestoreDeps {
+  confirm: (options: Omit<ConfirmPromptOptions, "mode">) => Promise<boolean>;
+  restore: (
+    repoPath: string,
+    checkpointRef: string,
+    options?: { worktreePath?: string | null; force?: boolean },
+  ) => Promise<TurnCheckpointRestore>;
+  refreshRepo: (repoPath: string) => Promise<void>;
+  refreshTurns: () => Promise<void>;
+  notifySuccess: (message: string) => void;
+}
+
+/**
+ * Runs the two-step confirmed turn checkpoint restore flow:
+ * 1. Confirms restore (noting the undoable pre-restore snapshot).
+ * 2. Calls `restore(..., { force: false })`.
+ * 3. If the backend refuses a dirty working tree, prompts with a destructive
+ *    confirmation and retries with `{ force: true }`.
+ * 4. Refreshes repository status and turn checkpoints, then notifies via toast.
+ */
+export async function executeTurnCheckpointRestore(
+  repoPath: string,
+  turn: Pick<TurnCheckpointSummary, "id" | "label" | "ref_name" | "commit">,
+  deps: TurnCheckpointRestoreDeps,
+): Promise<TurnCheckpointRestoreOutcome> {
+  const turnLabel = turn.label || turn.id;
+  const confirmed = await deps.confirm({
+    title: "Restore turn checkpoint?",
+    message:
+      `Restore tracked files to "${turnLabel}" (${shortHash(turn.commit)})?\n\n` +
+      "An undoable pre-restore snapshot is saved before updating files, and HEAD stays on its current branch.",
+    confirmLabel: "Restore",
+    cancelLabel: "Cancel",
+  });
+  if (!confirmed) {
+    return { status: "cancelled" };
+  }
+
+  let result: TurnCheckpointRestore;
+  try {
+    result = await deps.restore(repoPath, turn.ref_name, { force: false });
+  } catch (err) {
+    if (!isDirtyWorktreeRestoreError(err)) {
+      throw err;
+    }
+    const forceConfirmed = await deps.confirm({
+      title: "Overwrite uncommitted changes?",
+      message:
+        `The working tree has uncommitted changes. Overwrite tracked files with "${turnLabel}" (${shortHash(turn.commit)})?\n\n` +
+        "A pre-restore snapshot is still saved before overwriting so you can undo.",
+      confirmLabel: "Overwrite and restore",
+      cancelLabel: "Cancel",
+      destructive: true,
+    });
+    if (!forceConfirmed) {
+      return { status: "cancelled" };
+    }
+    result = await deps.restore(repoPath, turn.ref_name, { force: true });
+  }
+
+  await deps.refreshRepo(repoPath);
+  await deps.refreshTurns();
+  deps.notifySuccess(`Restored "${turnLabel}" (snapshot #${result.op_snapshot_seq}).`);
+  return { status: "restored", result };
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {
