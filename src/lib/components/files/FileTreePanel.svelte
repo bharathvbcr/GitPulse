@@ -1,7 +1,8 @@
 <script lang="ts">
   import { tick, untrack, type Snippet } from "svelte";
-  import { densityStore } from "../../stores/densityStore";
-  import { rowHeight } from "../../ui/density";
+  import { interfaceStore } from "../../stores/interfaceStore";
+  import { rowHeightFor } from "../../ui/density";
+  import { cssFallbackScale, pageZoom } from "../../ui/uiScale";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
   import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
@@ -155,7 +156,15 @@
   const isBrowseFolder = $derived(activeBrowseFolder !== null);
   const effectiveRepoPath = $derived(activeBrowseFolder?.folderPath ?? baseRepoPath);
 
-  let ROW_HEIGHT = $derived(rowHeight("fileTree", $densityStore));
+  let ROW_HEIGHT = $derived(
+    Math.max(
+      1,
+      Math.round(
+        rowHeightFor("fileTree", $interfaceStore.density) *
+          cssFallbackScale($interfaceStore.uiFontScale, $pageZoom),
+      ),
+    ),
+  );
   const OVERSCAN = 12;
   /**
    * Row height tracks the app-wide density switch instead of a private

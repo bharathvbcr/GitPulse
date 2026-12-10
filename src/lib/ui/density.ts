@@ -70,6 +70,20 @@ export function rowHeightFor(surface: DensitySurface, density: Density): number 
   return row[density] ?? row.comfortable;
 }
 
+const DENSITY_FACTORS: Record<Density, number> = {
+  compact: 0.85,
+  comfortable: 1,
+  spacious: 1.15,
+};
+
+/**
+ * Uniform 3-step density multiplier matching `--gp-density` in `src/app.css`
+ * (`0.85` compact, `1` comfortable, `1.15` spacious).
+ */
+export function densityFactor(density: Density): number {
+  return DENSITY_FACTORS[density] ?? 1;
+}
+
 /** Zoom stops the code viewer’s own controls already enforce. */
 export const CODE_ZOOM_MIN = 70;
 export const CODE_ZOOM_MAX = 160;

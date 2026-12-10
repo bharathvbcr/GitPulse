@@ -35,6 +35,7 @@
   import { escalateDeleteDecision } from "../branches/deleteEscalation";
   import { branchTooltip, tagTooltip } from "../branches/branchTooltip";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { cssFallbackScale, pageZoom } from "../ui/uiScale";
   import { LAYERS } from "../ui/layers";
   import BranchHealthDot from "./BranchHealthDot.svelte";
   import ScrollCue from "./ScrollCue.svelte";
@@ -106,10 +107,16 @@
   // height: a row drawn too tall is untidy, a row drawn too short clips its
   // own content and desynchronises the window.
   let rowLayout = $derived($interfaceStore.branchRowLayout);
+  let rowScale = $derived(
+    ($interfaceStore.density === "spacious" ? 1.15 : 1) *
+      cssFallbackScale($interfaceStore.uiFontScale, $pageZoom),
+  );
   /** Section headers, folder headers and tag rows: always one line. */
-  let HEADER_HEIGHT = $derived(branchRowHeight($densityStore));
+  let HEADER_HEIGHT = $derived(Math.max(1, Math.round(branchRowHeight($densityStore) * rowScale)));
   /** Branch rows: three lines unless the reader asked for a denser list. */
-  let BRANCH_HEIGHT = $derived(sidebarRowHeight("branch", $densityStore, rowLayout));
+  let BRANCH_HEIGHT = $derived(
+    Math.max(1, Math.round(sidebarRowHeight("branch", $densityStore, rowLayout) * rowScale)),
+  );
   /** The same answer `sidebarRowHeight` reads, so markup and height agree. */
   let rowLines = $derived(branchRowLines(rowLayout));
   let multiLine = $derived(rowLines > 1);
@@ -213,8 +220,11 @@
   // spacer, the slice transform, keyboard navigation and "locate branch".
   // A second source of geometry is exactly how a variable-height list starts
   // scrolling to the wrong row.
-  let rowHeights = $derived(
+  let baseRowHeights = $derived(
     allRows.map((row) => sidebarRowHeight(row.kind, $densityStore, rowLayout))
+  );
+  let rowHeights = $derived(
+    baseRowHeights.map((h) => Math.max(1, Math.round(h * rowScale)))
   );
   let rowOffsets = $derived(buildRowOffsets(rowHeights));
 

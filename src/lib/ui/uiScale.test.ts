@@ -1,9 +1,12 @@
+import { get } from "svelte/store";
 import { describe, expect, it, vi } from "vitest";
 import {
   applyUiScale,
+  cssFallbackScale,
   MAX_UI_SCALE,
   MIN_UI_SCALE,
   normalizeUiScale,
+  pageZoom,
 } from "./uiScale";
 
 function fakeRoot() {
@@ -78,6 +81,34 @@ describe("applyUiScale", () => {
     const setZoom = vi.fn(async () => {});
     await applyUiScale(12, { setZoom, root: fakeRoot() });
     expect(setZoom).toHaveBeenCalledWith(MAX_UI_SCALE);
+  });
+});
+
+describe("cssFallbackScale", () => {
+  it("returns 1 when native webview zoom is active so row heights do not double-scale", () => {
+    expect(cssFallbackScale(1.25, 1.25)).toBe(1);
+    expect(cssFallbackScale(0.75, 0.75)).toBe(1);
+    expect(cssFallbackScale(1.5, 1.2)).toBe(1);
+  });
+
+  it("returns normalized uiFontScale when pageZoom is 1 (css-fallback)", () => {
+    expect(cssFallbackScale(1.25, 1)).toBe(1.25);
+    expect(cssFallbackScale(1, 1)).toBe(1);
+    expect(cssFallbackScale(0.1, 1)).toBe(MIN_UI_SCALE);
+    expect(cssFallbackScale(9, 1)).toBe(MAX_UI_SCALE);
+    expect(cssFallbackScale(Number.NaN, 1)).toBe(1);
+    expect(cssFallbackScale(Number.POSITIVE_INFINITY, 1)).toBe(1);
+  });
+
+  it("integrates with applyUiScale and pageZoom across webview-zoom and css-fallback", async () => {
+    const root = fakeRoot();
+    await applyUiScale(1.25, { setZoom: async () => {}, root });
+    expect(get(pageZoom)).toBe(1.25);
+    expect(cssFallbackScale(1.25, get(pageZoom))).toBe(1);
+
+    await applyUiScale(1.25, { setZoom: null, root });
+    expect(get(pageZoom)).toBe(1);
+    expect(cssFallbackScale(1.25, get(pageZoom))).toBe(1.25);
   });
 });
 

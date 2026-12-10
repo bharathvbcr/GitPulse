@@ -58,6 +58,20 @@ export function normalizeUiScale(scale: number): number {
   return Math.min(MAX_UI_SCALE, Math.max(MIN_UI_SCALE, scale));
 }
 
+/**
+ * Multiplier for JS-computed virtualized row heights.
+ *
+ * When native webview zoom is active (`currentPageZoom !== 1`), the webview
+ * already scales CSS pixels, so row heights stay unscaled (`1`) to avoid
+ * double-scaling. Under CSS fallback (`currentPageZoom === 1`), root font-size
+ * scales rem typography while JS pixel heights do not, so callers multiply by
+ * the normalized `uiFontScale`.
+ */
+export function cssFallbackScale(uiFontScale: number, currentPageZoom: number): number {
+  if (Number.isFinite(currentPageZoom) && currentPageZoom !== 1) return 1;
+  return normalizeUiScale(uiFontScale);
+}
+
 /** Which mechanism actually carried the scale, so callers can report it. */
 export type UiScaleMode = "webview-zoom" | "css-fallback";
 

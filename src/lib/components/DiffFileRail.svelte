@@ -38,6 +38,9 @@
     X,
   } from "@lucide/svelte";
   import { churnLabel, truncationNote, type FileRail, type RailEntry } from "../diff/fileRail";
+  import { interfaceStore } from "../stores/interfaceStore";
+  import { densityFactor } from "../ui/density";
+  import { cssFallbackScale, pageZoom } from "../ui/uiScale";
   import {
     activeRowIndex,
     buildRailRows,
@@ -109,7 +112,17 @@
   } = $props();
 
   /** Row height for the windowed file list; must match the row's own height. */
-  const ROW_HEIGHT = 22;
+  const BASE_ROW_HEIGHT = 22;
+  const ROW_HEIGHT = $derived(
+    Math.max(
+      1,
+      Math.round(
+        BASE_ROW_HEIGHT *
+          densityFactor($interfaceStore.density) *
+          cssFallbackScale($interfaceStore.uiFontScale, $pageZoom),
+      ),
+    ),
+  );
   /**
    * Below this the list fits on screen and windowing only costs a wrapper.
    * Above it, every row is a DOM node and a tab stop.
