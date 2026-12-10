@@ -315,6 +315,37 @@ pub(crate) fn stamp(repo: &Path, namespaces: &[&str]) -> Option<Stamp> {
     RefStamp::read(repo, namespaces).map(Stamp::new)
 }
 
+/// Stamp of the repository inputs that affect `git blame` independently of
+/// `HEAD` moving: config files, `packed-refs`, `shallow`, `info/grafts`, and
+/// `refs/replace`. Intentionally excludes `HEAD` and `reftable` so a normal
+/// fast-forward commit does not invalidate the per-file blame summary cache,
+/// while config, replace-ref, shallow, or graft changes do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BlameEnvStamp(Vec<(PathBuf, Option<FileIdentity>)>);
+
+/// Reads [`BlameEnvStamp`] for `repo`; returns `None` when any stamped path
+/// cannot be walked safely (symlink, unreadable entry, or too many entries).
+pub(crate) fn blame_env_stamp(repo: &Path) -> Option<BlameEnvStamp> {
+    let (private, common) = crate::repository_trust::git_directories(repo).ok()?;
+    let mut walk = Walk::default();
+    for file in [
+        private.join("config.worktree"),
+        common.join("config"),
+        common.join("packed-refs"),
+        common.join("shallow"),
+        common.join("info").join("grafts"),
+    ] {
+        walk.leaf(file)?;
+    }
+    for path in user_config_paths() {
+        walk.leaf(path)?;
+    }
+    walk.tree(common.join("refs").join("replace"))?;
+    walk.entries.sort_by(|a, b| a.0.cmp(&b.0));
+    walk.entries.dedup_by(|a, b| a.0 == b.0);
+    Some(BlameEnvStamp(walk.entries))
+}
+
 impl Stamp {
     /// A hash of the state this stamp describes, for a caller that carries it
     /// to a later ask, or `None` while a write inside the same timestamp tick
