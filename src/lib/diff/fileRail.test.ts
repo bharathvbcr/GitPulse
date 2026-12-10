@@ -239,6 +239,7 @@ describe("buildUnifiedPatchRail", () => {
           additions: 12,
           deletions: 0,
           binary: false,
+          totalLines: 0,
           hunks: [],
         },
         {
@@ -248,6 +249,7 @@ describe("buildUnifiedPatchRail", () => {
           additions: 3,
           deletions: 1,
           binary: false,
+          totalLines: 0,
           hunks: [],
         },
         {
@@ -257,6 +259,7 @@ describe("buildUnifiedPatchRail", () => {
           additions: 0,
           deletions: 8,
           binary: false,
+          totalLines: 0,
           hunks: [],
         },
         {
@@ -266,6 +269,7 @@ describe("buildUnifiedPatchRail", () => {
           additions: 0,
           deletions: 0,
           binary: true,
+          totalLines: 0,
           hunks: [],
         },
       ],
@@ -293,6 +297,7 @@ describe("buildUnifiedPatchRail", () => {
           additions: 2,
           deletions: 1,
           binary: false,
+          totalLines: 0,
           hunks: [],
         },
       ],

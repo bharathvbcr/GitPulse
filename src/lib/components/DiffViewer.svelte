@@ -290,7 +290,6 @@
   } from "../diff/reviewCommentAnchor";
   import ReviewCommentComposer from "./diff/ReviewCommentComposer.svelte";
   import { toastStore } from "../stores/toastStore";
-  import { askConfirm } from "../stores/modalStore";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
