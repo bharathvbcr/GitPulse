@@ -239,10 +239,13 @@ fn remember_clean_facets(repo: &str, facets: &AppFacets) {
         && facets.worktrees.is_some()
         && facets.agents.is_some()
         && facets.changes.is_some()
-        && facets
-            .collisions
-            .as_ref()
-            .is_some_and(|c| c.overlapping_files == 0 && c.shared_worktree_files == 0);
+        && facets.collisions.as_ref().is_some_and(|c| {
+            c.ok && c.unscanned_worktrees == 0
+                && c.failed_worktrees == 0
+                && !c.truncated
+                && c.overlapping_files == 0
+                && c.shared_worktree_files == 0
+        });
     if !is_clean_whole {
         return;
     }

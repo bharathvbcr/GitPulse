@@ -1037,10 +1037,16 @@ fn warm_clean_cache_hit_returns_before_spawning_worker_or_observing_sessions() {
     // without spawning a worker thread, invoking live_sessions::observe*, or
     // touching git.
     let mark = marks(&farm);
+    let obs_calls_before = super::super::live_sessions::observe_cached_calls();
     let warm = serve(&farm.repo).expect("warm serve succeeds");
     assert!(
         !last_serve_spawned_worker(),
         "warm clean cache hit must return before spawning a worker or observing sessions"
+    );
+    assert_eq!(
+        super::super::live_sessions::observe_cached_calls(),
+        obs_calls_before,
+        "warm clean cache hit must not invoke live_sessions::observe_cached"
     );
     assert_eq!(
         spawned(&farm, &mark),

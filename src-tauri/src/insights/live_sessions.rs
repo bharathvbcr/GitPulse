@@ -208,6 +208,7 @@ impl ObservationCache {
                 return (obs.clone(), age);
             }
         }
+        let started = Instant::now();
         match scan() {
             Ok(obs)
                 if crate::engine::process::read_cancel::current()
@@ -217,7 +218,7 @@ impl ObservationCache {
                 (obs, Duration::ZERO)
             }
             Ok(obs) => {
-                *held = Some((Instant::now(), obs.clone()));
+                *held = Some((started, obs.clone()));
                 (obs, Duration::ZERO)
             }
             Err(failed) => {
@@ -269,6 +270,15 @@ fn observe_uncached() -> Result<Observation, Observation> {
     }
 }
 
+#[cfg(test)]
+static OBSERVE_CACHED_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn observe_cached_calls() -> usize {
+    OBSERVE_CACHED_CALLS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Observes every agent kind on this machine, reusing a process-wide
 /// singleflight cache while the cached observation is younger than `ttl`.
 ///
@@ -276,6 +286,8 @@ fn observe_uncached() -> Result<Observation, Observation> {
 /// or fixture read. Debug builds with `WAYLODE_TEST_SESSION_OBSERVATION` set
 /// always bypass the cache so end-to-end tests stay deterministic.
 pub(crate) fn observe_cached(ttl: Duration) -> (Observation, Duration) {
+    #[cfg(test)]
+    OBSERVE_CACHED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
         return (fixture_observation(Path::new(&path)), Duration::ZERO);

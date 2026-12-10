@@ -324,25 +324,29 @@ impl CollisionMemo {
         }
 
         // Fail-closed collision honesty: never serve a positive file overlap
-        // (or dirty shared worktree) from memory without re-reading the named
-        // worktrees fresh.
-        let mut contended: Vec<String> = risk
-            .items
-            .iter()
-            .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
-            .chain(
-                risk.shared_worktrees
-                    .iter()
-                    .filter(|shared| shared.scanned && !shared.files.is_empty())
-                    .map(|shared| shared.path.clone()),
-            )
-            .collect();
-        contended.sort_unstable();
-        contended.dedup();
-        if !contended.is_empty() {
+        // (or dirty shared worktree) from memory without re-reading every
+        // named worktree fresh. Loop in case a fresh read reveals a newly
+        // contending party that was previously read from memory.
+        const MAX_REFRESH_ROUNDS: usize = 4;
+        let mut refreshed: Vec<String> = Vec::new();
+        for _ in 0..MAX_REFRESH_ROUNDS {
+            let mut next = contended_worktrees(&risk);
+            next.retain(|path| !refreshed.contains(path));
+            if next.is_empty() {
+                break;
+            }
+            refreshed.extend(next);
+            refreshed.sort_unstable();
+            refreshed.dedup();
             risk = self
-                .assemble_repo_wide(&key, repo_path, observation, deadline, &oldest, &contended)
+                .assemble_repo_wide(&key, repo_path, observation, deadline, &oldest, &refreshed)
                 .0;
+        }
+        let unrefreshed = contended_worktrees(&risk)
+            .into_iter()
+            .any(|path| !refreshed.contains(&path));
+        if unrefreshed {
+            risk = empty_collisions("collision refresh did not settle across changing worktrees");
         }
 
         super::attach_file_claims(&mut risk, repo_path, None);
@@ -517,15 +521,42 @@ pub fn collision_for_path_memoized(repo_path: &str, path: &str) -> MemoizedColli
 /// [`super::collision_risk`], answered from the app's memory where it is young
 /// enough and bounded by [`super::SNAPSHOT_DEADLINE`].
 ///
-/// Reuses the shared live-session observation cache, worktree listing memo, and
-/// status cells within [`TTL`]. Any positive overlap is re-read fresh from the
-/// named worktrees before being returned, and file claims are attached.
+/// Validates repository trust before consulting any memoized listing or status
+/// cells. Reuses the shared live-session observation cache, worktree listing
+/// memo, and status cells within [`TTL`]. Any positive overlap is re-read fresh
+/// from the named worktrees before being returned, and file claims are attached.
 pub fn collision_risk_memoized(repo_path: &str) -> MemoizedCollision {
+    let canonical = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(err) => {
+            return MemoizedCollision {
+                risk: empty_collisions(err.into_message()),
+                age_ms: 0,
+            };
+        }
+    };
     let (observation, obs_age) = live_sessions::observe_cached(TTL);
     let clock = worktree::ScanDeadline::after(Instant::now(), super::SNAPSHOT_DEADLINE);
-    let mut memoized = shared().risk_repo_wide(repo_path, &observation, Some(&clock));
+    let mut memoized = shared().risk_repo_wide(&canonical, &observation, Some(&clock));
     memoized.age_ms = memoized.age_ms.max(obs_age.as_millis() as u64);
     memoized
+}
+
+fn contended_worktrees(risk: &CollisionRisk) -> Vec<String> {
+    let mut contended: Vec<String> = risk
+        .items
+        .iter()
+        .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
+        .chain(
+            risk.shared_worktrees
+                .iter()
+                .filter(|shared| shared.scanned && !shared.files.is_empty())
+                .map(|shared| shared.path.clone()),
+        )
+        .collect();
+    contended.sort_unstable();
+    contended.dedup();
+    contended
 }
 
 #[cfg(test)]

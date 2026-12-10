@@ -1964,6 +1964,9 @@
     if (session) void goToSession(session);
   }
 
+  let collisionPollInFlight: ReturnType<typeof getCollisionRisk> | null = null;
+  let collisionPollInFlightRepo: string | null = null;
+
   $effect(() => {
     const here = repoPath;
     if (!visible || !here) {
@@ -1975,7 +1978,21 @@
     const poll = () => {
       if (inFlight) return;
       inFlight = true;
-      void getCollisionRisk(here)
+      let pending: ReturnType<typeof getCollisionRisk>;
+      if (collisionPollInFlight && collisionPollInFlightRepo === here) {
+        pending = collisionPollInFlight;
+      } else {
+        pending = getCollisionRisk(here);
+        collisionPollInFlight = pending;
+        collisionPollInFlightRepo = here;
+        void pending.finally(() => {
+          if (collisionPollInFlight === pending) {
+            collisionPollInFlight = null;
+            collisionPollInFlightRepo = null;
+          }
+        });
+      }
+      void pending
         .then((risk) => {
           if (!cancelled) collisionSummary = risk;
         })
