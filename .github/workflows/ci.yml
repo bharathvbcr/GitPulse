@@ -255,11 +255,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            src-tauri
-            crates/waylode-worktree
-            crates/waylode-gate-proxy
-            src-tauri/crates/waylode-vt
+          workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
@@ -306,40 +302,144 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: bun run check:headless-tests
 
-      # crates/waylode-worktree is its own workspace with its own Cargo.lock and
-      # its own target dir (crates/waylode-worktree/target), so it never contends
-      # with src-tauri/target. Nothing else builds it: before these steps the
-      # zero-copy build cache (waylode-rustc) shipped with no CI at all. The
-      # subprocess tests it ships are Unix-only, hence no Windows run.
-      - name: Worktree Crate Format Check
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        run: cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check
+  # Lightweight standalone Rust crates outside the src-tauri workspace
+  # (waylode-protocol, waylode-gate-proxy, waylode-vt), defined in
+  # scripts/standalone-crates.json. Runs format, strict clippy, and unit tests
+  # without GTK, WebKit, Vite, or devmap setup so PR feedback arrives quickly
+  # and waylode-protocol's cryptographic KAT tests run across Linux, macOS, and
+  # Windows.
+  rust-standalone-crates:
+    name: Rust Standalone Crates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - name: Worktree Crate Clippy
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        run: cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
 
-      # crates/waylode-gate-proxy is likewise its own workspace and Cargo.lock.
-      # It is the fail-closed verdict relay a remote agent host runs, and
-      # nothing else builds it.
-      - name: Gate Proxy Crate Format Check
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        run: cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml -- --check
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          components: clippy, rustfmt
 
-      - name: Gate Proxy Crate Clippy
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        run: cargo clippy --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
 
-      # src-tauri/crates/waylode-vt (the terminal state core, wired into the app
-      # in a later milestone) is a path crate with its own Cargo.lock; nothing
-      # else builds it. Its Windows build is unverified, so it is not run there.
-      - name: Terminal State Crate Format Check
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        run: cargo fmt --manifest-path src-tauri/crates/waylode-vt/Cargo.toml -- --check
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: |
+            crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          shared-key: rust-standalone-${{ runner.os }}
+          cache-on-failure: true
 
-      - name: Terminal State Crate Clippy
-        if: ${{ !cancelled() && runner.os != 'Windows' }}
-        run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Check Standalone Crates (fmt, clippy, test)
+        if: ${{ !cancelled() }}
+        run: node scripts/check-standalone-crates.mjs --group lightweight
+
+  # Standalone Rust crates that depend on src-tauri and the pinned devmap CLI
+  # (waylode-worktree), defined in scripts/standalone-crates.json. Kept in its
+  # own matrix so lightweight crates do not wait for GTK/WebKit, Vite, or devmap.
+  rust-standalone-tauri-crates:
+    name: Rust Standalone Tauri Crates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install System Dependencies (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+          components: clippy, rustfmt
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: crates/waylode-worktree
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+          shared-key: rust-standalone-tauri-${{ runner.os }}
+          cache-on-failure: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+      # The worktree crate's `cli_e2e` tests drive the real `devmap`; without it
+      # they fail with "devmap is not installed". Built and kept as in rust-test-linux.
+      - name: Cache devmap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install devmap
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/devmap"
+          if [ ! -x "$root/bin/devmap" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          "$root/bin/devmap" --version
+
+      - name: Installed devmap matches the vendored schema
+        run: bun run check:vendor-schema
+
+      - name: Keep the verified devmap build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Check Standalone Tauri Crates (fmt, clippy, test)
+        if: ${{ !cancelled() }}
+        run: node scripts/check-standalone-crates.mjs --group tauri
 
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
@@ -391,11 +491,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            src-tauri
-            crates/waylode-worktree
-            crates/waylode-gate-proxy
-            src-tauri/crates/waylode-vt
+          workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -541,11 +637,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            src-tauri
-            crates/waylode-worktree
-            crates/waylode-gate-proxy
-            src-tauri/crates/waylode-vt
+          workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -571,46 +663,8 @@ jobs:
       - name: Frontend Vite Build
         run: bun run build
 
-      - name: Cache devmap
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/devmap
-          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
-
-      - name: Install devmap
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/devmap"
-          if [ ! -x "$root/bin/devmap" ]; then
-            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
-          fi
-          echo "$root/bin" >> "$GITHUB_PATH"
-          "$root/bin/devmap" --version
-
-      - name: Installed devmap matches the vendored schema
-        run: bun run check:vendor-schema
-
-      - name: Keep the verified devmap build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/devmap
-          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
-
       - name: Rust Doctests
         run: xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
-
-      - name: Worktree Crate Tests
-        if: ${{ !cancelled() }}
-        run: cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1
-
-      - name: Gate Proxy Crate Tests
-        if: ${{ !cancelled() }}
-        run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
-
-      - name: Terminal State Crate Tests
-        if: ${{ !cancelled() }}
-        run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Descriptor inheritance under concurrent spawns
         # The test is #[ignore]d out of the suite above: it is a 12,003-spawn,
@@ -903,11 +957,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            src-tauri
-            crates/waylode-worktree
-            crates/waylode-gate-proxy
-            src-tauri/crates/waylode-vt
+          workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -1147,9 +1197,9 @@ jobs:
           path: src-tauri/target/nextest/ci/junit.xml
           if-no-files-found: error
 
-  # What nextest does not run, once: doctests, the worktree crate and the
-  # descriptor burst, all serial like the gate, plus the whole suite listed
-  # unpartitioned for the completeness job to hold the shard reports against.
+  # What nextest does not run, once: doctests and the descriptor burst, all
+  # serial like the gate, plus the whole suite listed unpartitioned for the
+  # completeness job to hold the shard reports against.
   rust-test-macos-extras:
     name: Rust Tests (macOS, doctests and one-off checks)
     runs-on: macos-latest
@@ -1172,11 +1222,7 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: |
-            src-tauri
-            crates/waylode-worktree
-            crates/waylode-gate-proxy
-            src-tauri/crates/waylode-vt
+          workspaces: src-tauri
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -1202,49 +1248,9 @@ jobs:
       - name: Frontend Vite Build
         run: bun run build
 
-      # The worktree crate's `cli_e2e` tests drive the real `devmap`; without it
-      # both fail with "devmap is not installed". Built and kept as in rust-test-linux.
-      - name: Cache devmap
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/devmap
-          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
-
-      - name: Install devmap
-        shell: bash
-        run: |
-          set -euo pipefail
-          root="$HOME/.cache/gitpulse-ci/devmap"
-          if [ ! -x "$root/bin/devmap" ]; then
-            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
-          fi
-          echo "$root/bin" >> "$GITHUB_PATH"
-          "$root/bin/devmap" --version
-
-      - name: Installed devmap matches the vendored schema
-        run: bun run check:vendor-schema
-
-      - name: Keep the verified devmap build
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/gitpulse-ci/devmap
-          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
-
       # nextest does not run doctests.
       - name: Rust Doctests
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --doc -- --test-threads=1
-
-      - name: Worktree Crate Tests
-        if: ${{ !cancelled() }}
-        run: cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1
-
-      - name: Gate Proxy Crate Tests
-        if: ${{ !cancelled() }}
-        run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
-
-      - name: Terminal State Crate Tests
-        if: ${{ !cancelled() }}
-        run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Descriptor inheritance under concurrent spawns
         # As in rust-test-linux-extras: the #[ignore]d burst, run by name,
@@ -1282,7 +1288,7 @@ jobs:
   # green, it always runs.
   rust-test-complete:
     name: Rust Tests (every OS shard ran)
-    needs: [rust-test-linux, rust-test-linux-extras, rust-test-windows, rust-test-windows-extras, rust-test-macos, rust-test-macos-extras]
+    needs: [rust-test-linux, rust-test-linux-extras, rust-test-windows, rust-test-windows-extras, rust-test-macos, rust-test-macos-extras, rust-standalone-crates, rust-standalone-tauri-crates]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

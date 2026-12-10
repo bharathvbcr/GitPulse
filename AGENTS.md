@@ -100,6 +100,18 @@ Use these unified Waylode plugin skills (`plugins/waylode/skills/`, installed as
 Cursor loads the unified plugin from `plugins/waylode/.cursor-plugin/plugin.json` and DevMap rules from `.cursor/rules/devmap.mdc` (generated locally by `devmap integrate cursor`).
 Do not add DevMap's whole-file ownership marker to this mixed, maintained guide.
 
+## Standalone Rust crates
+
+Standalone Rust crates outside the `src-tauri` Cargo workspace (`waylode-worktree`, `waylode-gate-proxy`, `waylode-vt`, and `waylode-protocol`) are registered in one shared manifest at `scripts/standalone-crates.json` and executed by `scripts/check-standalone-crates.mjs`. `.github/workflows/ci.yml` (`rust-standalone-crates` and `rust-standalone-tauri-crates`), `.github/workflows/release.yml` (`tests`), and `scripts/ci-local.mjs` all consume this registry. Keep `src-tauri/crates/waylode-protocol/fuzz` out of the registry so nightly `cargo-fuzz` remains isolated in `.github/workflows/fuzz.yml`.
+
+Local verification commands:
+
+- List registered standalone crates and commands: `node scripts/check-standalone-crates.mjs --list`
+- Run format, strict clippy, and tests for all standalone crates supported on this host: `bun run check:standalone-crates`
+- Run checks for one crate (for example, `waylode-protocol` and its 14 cryptographic KAT tests): `node scripts/check-standalone-crates.mjs --crate waylode-protocol`
+- Run only lightweight (non-Tauri, no `devmap`) standalone crates: `node scripts/check-standalone-crates.mjs --group lightweight`
+- Inspect all local CI gates (including generated standalone crate gates): `bun run ci:local -- --list`
+
 ## Pull request review (Sourcery)
 
 Sourcery reviews pull requests in this repository. After opening or pushing to a pull request, wait for the `Sourcery review` check to finish, read its summary, and follow the `<agent_instructions>` in it. If no `Sourcery review` check appears within 5 minutes, or it appears but has not finished within 15 minutes, carry on without it and say so.

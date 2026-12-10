@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { expectedAssetNames, supplementNames } from "./check-release-assets.mjs";
+import { loadStandaloneCrates } from "./check-standalone-crates.mjs";
 import { BUNDLE_CHECK_BUDGET_MS, COMMAND_TIMEOUT_MS, DOWNLOAD_TIMEOUT_MS, formatChecksumsManifest, runReleaseStage, type Runner } from "./release-state.mjs";
 
 const stateScript = readFileSync(new URL("./release-state.mjs", import.meta.url), "utf8");
@@ -158,9 +159,24 @@ describe("release workflow contracts", () => {
     expect(tests).toContain("run: bun run check:ipc");
     expect(tests).toContain("run: bun run check:types");
     expect(tests).toContain("run: bun run check:brand-assets");
-    expect(tests).toContain("cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check");
-    expect(tests).toContain("cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings");
-    expect(tests).toContain("cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1");
+    expect(tests).toContain("run: node scripts/check-standalone-crates.mjs");
+    // Every non-fuzz standalone Cargo.toml under crates/ and src-tauri/crates/
+    // must be in the shared registry and cached by the release tests job.
+    const repoRoot = new URL("../", import.meta.url);
+    const trackedManifests = execFileSync(
+      "git",
+      ["ls-files", "--cached", "--others", "--exclude-standard", "--", "crates/*/Cargo.toml", "src-tauri/crates/*/Cargo.toml"],
+      { cwd: repoRoot, encoding: "utf8", timeout: 10_000 },
+    )
+      .split("\n")
+      .filter((line) => line !== "" && !line.includes("/fuzz/"))
+      .sort();
+    const registered = loadStandaloneCrates();
+    expect(registered.map((crate) => crate.manifest).sort()).toEqual(trackedManifests);
+    for (const crate of registered) {
+      expect(crate.os, `${crate.name} must run on Linux release preflight`).toContain("linux");
+      expect(tests, `${crate.dir} cached in release.yml tests`).toContain(crate.dir);
+    }
     expect(tests).toContain("cargo test --manifest-path src-tauri/Cargo.toml --locked --no-fail-fast -- --nocapture --test-threads=1");
     // The version and changelog gates are all of preflight, the job every other
     // job needs: a wrong version stops the run before a build or a test starts.

@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -17,6 +17,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { loadStandaloneCrates } from "./check-standalone-crates.mjs";
 import {
   EXIT_SCRATCH_NOT_REMOVED,
   EXIT_TREE_UNSTABLE,
@@ -129,40 +130,67 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(cargo.some((line) => line.startsWith("cargo fmt"))).toBe(true);
     expect(cargo.some((line) => line.startsWith("cargo clippy"))).toBe(true);
     expect(cargo.some((line) => line.includes("llvm-cov"))).toBe(true);
-    const manifests = [
-      "src-tauri/Cargo.toml",
-      "crates/waylode-worktree/Cargo.toml",
-      "crates/waylode-gate-proxy/Cargo.toml",
-      "src-tauri/crates/waylode-vt/Cargo.toml",
-    ];
+    const manifests = ["src-tauri/Cargo.toml", ...loadStandaloneCrates().map((crate) => crate.manifest)];
     for (const line of cargo) {
       expect(manifests.some((manifest) => line.includes(manifest))).toBe(true);
     }
   });
 
-  // Before these gates nothing in CI or ci:local built the zero-copy build
-  // cache (waylode-worktree) or the remote verdict relay (waylode-gate-proxy).
-  it.each(["crates/waylode-worktree", "crates/waylode-gate-proxy", "src-tauri/crates/waylode-vt"])(
-    "builds and tests %s, which is not a src-tauri workspace member",
-    (crateDir) => {
-      const manifest = `${crateDir}/Cargo.toml`;
-      const crate = GATES.filter((gate) => gate.program === "cargo")
-        .map(commandLine)
-        .filter((line) => line.includes(manifest));
+  // Every non-fuzz standalone crate under crates/ and src-tauri/crates/ must
+  // appear in scripts/standalone-crates.json so CI, release preflight, and
+  // ci:local cannot omit a crate (as happened with waylode-protocol).
+  it("registers every non-fuzz standalone Cargo.toml under crates/ and src-tauri/crates/ and enforces it in CI, release, and ci:local", () => {
+    const repoRoot = new URL("../", import.meta.url);
+    const trackedManifests = execFileSync(
+      "git",
+      ["ls-files", "--cached", "--others", "--exclude-standard", "--", "crates/*/Cargo.toml", "src-tauri/crates/*/Cargo.toml"],
+      { cwd: repoRoot, encoding: "utf8", timeout: 10_000 },
+    )
+      .split("\n")
+      .filter((line) => line !== "" && !line.includes("/fuzz/"))
+      .sort();
+
+    const registered = loadStandaloneCrates();
+    const registeredManifests = registered.map((crate) => crate.manifest).sort();
+    expect(registeredManifests).toEqual(trackedManifests);
+    // Fuzz crate stays isolated in fuzz.yml, never in the shared registry.
+    expect(registeredManifests.some((manifest) => manifest.includes("/fuzz/"))).toBe(false);
+    // Waylode protocol must run on all three OSes.
+    const protocol = registered.find((crate) => crate.name === "waylode-protocol");
+    expect(protocol?.os).toEqual(["linux", "macos", "windows"]);
+    expect(protocol?.needsTauriDeps).toBe(false);
+
+    const ci = workflow("ci.yml");
+    const release = workflow("release.yml");
+    expect(ci).toContain("rust-standalone-crates:");
+    expect(ci).toContain("node scripts/check-standalone-crates.mjs --group lightweight");
+    expect(ci).toContain("node scripts/check-standalone-crates.mjs --group tauri");
+    expect(release).toContain("node scripts/check-standalone-crates.mjs");
+
+    for (const crate of registered) {
+      const gates = GATES.filter((g) => g.program === "cargo" && commandLine(g).includes(crate.manifest));
+      const lines = gates.map(commandLine);
       for (const verb of ["fmt", "clippy", "test"]) {
-        expect(crate.some((line) => line.startsWith(`cargo ${verb} `))).toBe(true);
+        expect(lines.some((line) => line.startsWith(`cargo ${verb} `)), `${crate.name} missing cargo ${verb}`).toBe(true);
       }
       // Locked, so the crate's own Cargo.lock is what CI resolves.
-      for (const line of crate.filter((l) => !l.startsWith("cargo fmt"))) {
-        expect(line).toContain("--locked");
+      for (const line of lines.filter((l) => !l.startsWith("cargo fmt"))) {
+        expect(line, `${crate.name} not locked`).toContain("--locked");
       }
-      // Each gate states the exact workflow step it covers, and ci.yml still has it.
-      const ci = workflow("ci.yml");
-      for (const gate of GATES.filter((g) => commandLine(g).includes(manifest))) {
-        for (const covered of gate.covers ?? []) expect(ci).toContain(covered);
+      const testLine = lines.find((l) => l.startsWith("cargo test "));
+      expect(testLine, `${crate.name} test flags`).toContain("--no-fail-fast");
+      expect(testLine, `${crate.name} test threads`).toContain("--test-threads=1");
+      // Each gate declares its workflow cover and both workflows cache the crate.
+      for (const gate of gates) {
+        expect(gate.covers?.length ?? 0, `${gate.id} has covers`).toBeGreaterThan(0);
+        for (const covered of gate.covers ?? []) {
+          expect(ci.includes(covered) || release.includes(covered), `stale cover on ${gate.id}: ${covered}`).toBe(true);
+        }
       }
-    },
-  );
+      expect(ci, `${crate.dir} cached in ci.yml`).toContain(crate.dir);
+      expect(release, `${crate.dir} cached in release.yml`).toContain(crate.dir);
+    }
+  });
 
   it("runs the WKWebView sweep CI runs, and only where it can", () => {
     expect(workflow("ci.yml")).toContain("bun run test:webkit:all");

@@ -175,6 +175,7 @@ jobs:
             crates/waylode-worktree
             crates/waylode-gate-proxy
             src-tauri/crates/waylode-vt
+            src-tauri/crates/waylode-protocol
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           # A manual dispatch runs in the default branch's cache scope while building
           # a tagged commit; only a tag push (cache scoped to its own ref) may save.
@@ -293,32 +294,8 @@ jobs:
       - name: Rust Cargo Clippy
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
-      - name: Worktree Crate Format Check
-        run: cargo fmt --manifest-path crates/waylode-worktree/Cargo.toml -- --check
-
-      - name: Worktree Crate Clippy
-        run: cargo clippy --manifest-path crates/waylode-worktree/Cargo.toml --locked --all-targets -- -D warnings
-
-      - name: Worktree Crate Tests
-        run: cargo test --manifest-path crates/waylode-worktree/Cargo.toml --locked --no-fail-fast -- --test-threads=1
-
-      - name: Gate Proxy Crate Format Check
-        run: cargo fmt --manifest-path crates/waylode-gate-proxy/Cargo.toml -- --check
-
-      - name: Gate Proxy Crate Clippy
-        run: cargo clippy --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --all-targets -- -D warnings
-
-      - name: Gate Proxy Crate Tests
-        run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
-
-      - name: Terminal State Crate Format Check
-        run: cargo fmt --manifest-path src-tauri/crates/waylode-vt/Cargo.toml -- --check
-
-      - name: Terminal State Crate Clippy
-        run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
-
-      - name: Terminal State Crate Tests
-        run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+      - name: Standalone Rust Crates (fmt, clippy, test)
+        run: node scripts/check-standalone-crates.mjs
 
       - name: Rust Unit & Integration Tests
         # Match ci.yml: --locked refuses a lockfile the tree would rewrite,
