@@ -237,7 +237,11 @@
     event.preventDefault();
     const repo = $currentRepoPath;
     if (!repo || grantSubmitting) return;
-    const reason = grantReason.trim() || "Scoped operator grant";
+    const reason = grantReason.trim();
+    if (!reason) {
+      grantError = "Provide a reason for this capability grant.";
+      return;
+    }
     const pathGlobs = parseScopeList(grantPathGlobs);
     const argvPrefixes = parseScopeList(grantArgvPrefixes);
     if (argvPrefixes.length === 0 && pathGlobs.length === 0) {
@@ -731,6 +735,7 @@
           class="gp-field text-xs"
           bind:value={grantReason}
           placeholder="Why this scoped capability is granted"
+          aria-required="true"
           data-testid="policy-grant-reason"
         />
       </label>
