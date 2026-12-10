@@ -2991,6 +2991,143 @@ html.light .gp-markdown {
   color: rgb(var(--md-tip));
   border-color: rgb(var(--md-tip) / 0.65);
 }
+.gp-markdown .gp-md-mermaid {
+  margin: 0 0 1em;
+  border: 1px solid rgb(var(--c-border) / 0.65);
+  border-radius: var(--gp-r-md);
+  background: rgb(var(--c-surface));
+  overflow: hidden;
+}
+.gp-markdown .gp-md-mermaid-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75em;
+  padding: 0.4em 0.75em;
+  border-bottom: 1px solid rgb(var(--c-border) / 0.65);
+  background: rgb(var(--c-surface-hover) / 0.55);
+}
+.gp-markdown .gp-md-mermaid-label {
+  font-family: var(--gp-font-mono, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace);
+  color: rgb(var(--c-text-muted));
+  @apply text-micro;
+}
+.gp-markdown .gp-md-mermaid-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+}
+.gp-markdown .gp-md-mermaid-toggle {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid rgb(var(--c-border) / 0.65);
+  border-radius: var(--gp-r-sm);
+  background: rgb(var(--c-surface));
+}
+.gp-markdown .gp-md-mermaid-tab {
+  padding: 2px 8px;
+  border-radius: var(--gp-r-xs);
+  color: rgb(var(--c-text-muted));
+  @apply text-micro;
+  cursor: pointer;
+}
+.gp-markdown .gp-md-mermaid-tab[aria-pressed="true"] {
+  background: rgb(var(--c-surface-hover));
+  color: rgb(var(--c-accent));
+  font-weight: 600;
+}
+.gp-markdown .gp-md-mermaid-bar .gp-md-copy {
+  position: static;
+  opacity: 1;
+  padding: 2px 8px;
+  border-radius: var(--gp-r-sm);
+  cursor: pointer;
+}
+.gp-markdown .gp-md-mermaid-error {
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  padding: 0.55em 0.85em;
+  border-left: 3px solid rgb(var(--md-warning));
+  border-bottom: 1px solid rgb(var(--c-border) / 0.65);
+  background: rgb(var(--md-warning) / 0.12);
+  color: rgb(var(--c-text));
+  @apply text-meta;
+}
+.gp-markdown .gp-md-mermaid-error[hidden] {
+  display: none;
+}
+.gp-markdown .gp-md-mermaid-canvas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.25em;
+  overflow-x: auto;
+  background: rgb(var(--c-bg) / 0.55);
+}
+.gp-markdown .gp-md-mermaid-canvas[hidden] {
+  display: none;
+}
+.gp-markdown .gp-md-mermaid-canvas svg {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+.gp-markdown .gp-md-mermaid-source[hidden] {
+  display: none;
+}
+.gp-markdown .gp-md-mermaid-source > pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+.gp-markdown .mermaid-diagram {
+  margin: 0 0 1em;
+  border: 1px solid rgb(var(--c-border) / 0.65);
+  border-radius: var(--gp-r-md);
+  background: rgb(var(--c-surface));
+  overflow: hidden;
+}
+.gp-markdown .mermaid-svg {
+  padding: 1.25em;
+  overflow-x: auto;
+  text-align: center;
+}
+.gp-markdown .mermaid-svg svg {
+  max-width: 100%;
+  height: auto;
+  display: inline-block;
+}
+.gp-markdown .mermaid-source {
+  border-top: 1px solid rgb(var(--c-border) / 0.65);
+}
+.gp-markdown .mermaid-source > summary {
+  cursor: pointer;
+  padding: 0.45em 0.85em;
+  color: rgb(var(--c-text-muted));
+  @apply text-micro;
+}
+.gp-markdown .mermaid-source > pre,
+.gp-markdown .mermaid-fallback > pre {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid rgb(var(--c-border) / 0.65);
+  border-radius: 0;
+}
+.gp-markdown .mermaid-fallback {
+  margin: 0 0 1em;
+  border: 1px solid rgb(var(--c-border) / 0.65);
+  border-radius: var(--gp-r-md);
+  overflow: hidden;
+}
+.gp-markdown .mermaid-error {
+  padding: 0.55em 0.85em;
+  border-left: 3px solid rgb(var(--md-warning));
+  background: rgb(var(--md-warning) / 0.12);
+  color: rgb(var(--c-text));
+  @apply text-meta;
+}
 .gp-markdown table {
   display: block;
   max-width: 100%;

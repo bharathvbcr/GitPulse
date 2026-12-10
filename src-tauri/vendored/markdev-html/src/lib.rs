@@ -62,8 +62,17 @@ pub enum HTMLExportError {
     OutputTooLarge { actual: usize, maximum: usize },
 }
 
+/// Host-supplied callback that turns Mermaid diagram source into an SVG string.
+///
+/// Returned SVG is never trusted directly: [`sanitize_svg`] validates every
+/// element, attribute, URL, and inline `<style>` block against a strict
+/// allowlist before it reaches the exported page. Return `Err(message)` on
+/// syntax or render errors so the page shows an inline error notice above the
+/// preserved Mermaid source.
+pub type MermaidSvgRenderer<'a> = &'a (dyn Fn(&str) -> Result<String, String> + Sync);
+
 /// Optional behaviour for [`render_document_with_options`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct ExportOptions<'a> {
     /// The folder the note lives in. When set, local images referenced with
     /// Markdown image syntax are read, identified by their bytes, and copied
@@ -106,6 +115,30 @@ pub struct ExportOptions<'a> {
     /// Pictures past the budget keep their relative destination. Never more
     /// than [`MAX_EMBEDDED_TOTAL_BYTES`], whatever is asked.
     pub max_embedded_bytes: Option<usize>,
+    /// Optional pre-rendered SVG callback for fenced `mermaid` blocks.
+    ///
+    /// When provided, each Mermaid block is handed to this callback, sanitized
+    /// by [`sanitize_svg`], and embedded inside `<figure class="mermaid-diagram">`
+    /// alongside a collapsible `<details class="mermaid-source">` disclosure.
+    /// When absent, or on parse failure or sanitizer rejection, an inline error
+    /// notice is emitted above the preserved `<pre><code class="language-mermaid">`
+    /// source block.
+    pub mermaid_renderer: Option<MermaidSvgRenderer<'a>>,
+}
+
+impl std::fmt::Debug for ExportOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportOptions")
+            .field("asset_base", &self.asset_base)
+            .field("vault_root", &self.vault_root)
+            .field("link_base", &self.link_base)
+            .field("site", &self.site)
+            .field("file_access", &self.file_access)
+            .field("remote_media", &self.remote_media)
+            .field("max_embedded_bytes", &self.max_embedded_bytes)
+            .field("mermaid_renderer", &self.mermaid_renderer.is_some())
+            .finish()
+    }
 }
 
 /// Which files a render may read.
@@ -823,8 +856,523 @@ fn math_html(latex: &str, display: bool) -> String {
     }
 }
 
+/// Maximum byte size of a single pre-rendered Mermaid SVG accepted by [`sanitize_svg`].
+const MAX_MERMAID_SVG_BYTES: usize = 4 * 1_048_576;
+
+/// Static SVG elements permitted inside an exported Mermaid diagram.
+///
+/// Active elements (`script`, `iframe`, `object`, `embed`, `animate`, `set`,
+/// `a`, `img`, `handler`, `listener`) are deliberately excluded.
+const SVG_ELEMENTS: &[&str] = &[
+    "svg",
+    "g",
+    "defs",
+    "symbol",
+    "marker",
+    "clippath",
+    "mask",
+    "pattern",
+    "lineargradient",
+    "radialgradient",
+    "stop",
+    "title",
+    "desc",
+    "style",
+    "path",
+    "rect",
+    "circle",
+    "ellipse",
+    "line",
+    "polyline",
+    "polygon",
+    "text",
+    "tspan",
+    "textpath",
+    "use",
+    "switch",
+    "foreignobject",
+];
+
+/// Inert HTML phrasing/container elements permitted inside `<foreignObject>`
+/// for Mermaid HTML labels. Active elements (`script`, `iframe`, `img`, `a`,
+/// `form`, `input`, `button`, `video`, `audio`, `object`, `embed`) are refused.
+const FOREIGN_OBJECT_ELEMENTS: &[&str] = &[
+    "div", "span", "p", "br", "b", "i", "em", "strong", "code", "small", "sub", "sup", "ul", "ol",
+    "li",
+];
+
+/// Inert SVG/HTML attributes permitted on allowlisted elements.
+const SVG_SAFE_ATTRIBUTES: &[&str] = &[
+    "id",
+    "class",
+    "role",
+    "style",
+    "viewbox",
+    "width",
+    "height",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "dx",
+    "dy",
+    "d",
+    "points",
+    "transform",
+    "fill",
+    "fill-opacity",
+    "fill-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-opacity",
+    "stroke-dasharray",
+    "stroke-dashoffset",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "opacity",
+    "color",
+    "visibility",
+    "display",
+    "overflow",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "font-style",
+    "text-anchor",
+    "text-decoration",
+    "dominant-baseline",
+    "alignment-baseline",
+    "letter-spacing",
+    "word-spacing",
+    "direction",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "markerwidth",
+    "markerheight",
+    "markerunits",
+    "refx",
+    "refy",
+    "orient",
+    "preserveaspectratio",
+    "clip-path",
+    "clip-rule",
+    "mask",
+    "offset",
+    "stop-color",
+    "stop-opacity",
+    "gradientunits",
+    "gradienttransform",
+    "patternunits",
+    "patterntransform",
+    "patterncontentunits",
+    "spreadmethod",
+    "version",
+    "xml:space",
+    "xmlns",
+    "xmlns:xlink",
+    "href",
+    "xlink:href",
+    "tabindex",
+    "focusable",
+    "shape-rendering",
+    "text-rendering",
+    "paint-order",
+    "vector-effect",
+    "startoffset",
+    "method",
+    "spacing",
+    "textlength",
+    "lengthadjust",
+    "pathlength",
+];
+
+/// Validates and sanitizes a pre-rendered SVG diagram against a strict allowlist.
+///
+/// Modeled on `sanitize_mathml`: every tag must be an allowlisted SVG element
+/// (or an inert text element inside `<foreignObject>`), every attribute must be
+/// allowlisted with safe quoted values, `<use href>`/`xlink:href` and `url(...)`
+/// references must be fragment-only (`#id`), and inline `<style>` blocks must
+/// not contain external URLs, `@import`, or active expressions. Returns `None`
+/// on any violation so the caller falls back to an error notice + raw source.
+pub fn sanitize_svg(markup: &str) -> Option<String> {
+    let trimmed = markup.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MERMAID_SVG_BYTES || trimmed.contains('\0') {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut out = String::with_capacity(trimmed.len() + 32);
+    let mut i = 0;
+    let mut stack: Vec<String> = Vec::new();
+    let mut foreign_depth = 0usize;
+    let mut saw_root_svg = false;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                // Strip XML comments cleanly; reject DOCTYPE / ENTITY / processing instructions.
+                if trimmed[i..].starts_with("<!--") {
+                    let close = trimmed[i + 4..].find("-->")?;
+                    i = i + 4 + close + 3;
+                    continue;
+                }
+                if trimmed[i..].starts_with("<!") || trimmed[i..].starts_with("<?") {
+                    return None;
+                }
+
+                let closing = bytes.get(i + 1) == Some(&b'/');
+                let name_start = i + 1 + usize::from(closing);
+                let mut j = name_start;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'-' || bytes[j] == b':')
+                {
+                    j += 1;
+                }
+                let raw_name = &trimmed[name_start..j];
+                if raw_name.is_empty() {
+                    return None;
+                }
+                let lower_name = raw_name.to_ascii_lowercase();
+
+                let allowed = if foreign_depth > 0 {
+                    SVG_ELEMENTS.contains(&lower_name.as_str())
+                        || FOREIGN_OBJECT_ELEMENTS.contains(&lower_name.as_str())
+                } else {
+                    SVG_ELEMENTS.contains(&lower_name.as_str())
+                };
+                if !allowed {
+                    return None;
+                }
+
+                let end = find_tag_end(trimmed, j)?;
+                let tag_body = &trimmed[j..end];
+                let self_closing = !closing && tag_body.trim_end().ends_with('/');
+                let attributes = if self_closing {
+                    tag_body.trim_end().trim_end_matches('/').trim()
+                } else {
+                    tag_body.trim()
+                };
+
+                if closing {
+                    if !attributes.is_empty() {
+                        return None;
+                    }
+                    let expected = stack.pop()?;
+                    if expected != lower_name {
+                        return None;
+                    }
+                    if lower_name == "foreignobject" {
+                        foreign_depth = foreign_depth.saturating_sub(1);
+                    }
+                    out.push_str(&trimmed[i..=end]);
+                    i = end + 1;
+                    continue;
+                }
+
+                if stack.is_empty() {
+                    if saw_root_svg || lower_name != "svg" {
+                        return None;
+                    }
+                    saw_root_svg = true;
+                }
+
+                if !svg_attributes_are_safe(&lower_name, attributes) {
+                    return None;
+                }
+
+                // Inline `<style>` inside `<svg>`: validate CSS body and forbid breakout.
+                if lower_name == "style" && !self_closing {
+                    let content_start = end + 1;
+                    let close_rel = trimmed[content_start..]
+                        .to_ascii_lowercase()
+                        .find("</style")?;
+                    let css = &trimmed[content_start..content_start + close_rel];
+                    if !svg_css_is_safe(css) {
+                        return None;
+                    }
+                    let close_tag_start = content_start + close_rel;
+                    let close_tag_end = close_tag_start + trimmed[close_tag_start..].find('>')?;
+                    if !trimmed[close_tag_start + 7..close_tag_end]
+                        .trim()
+                        .is_empty()
+                    {
+                        return None;
+                    }
+                    out.push_str(&trimmed[i..=end]);
+                    out.push_str(css);
+                    out.push_str("</style>");
+                    i = close_tag_end + 1;
+                    continue;
+                }
+
+                out.push_str(&trimmed[i..=end]);
+                if !self_closing && lower_name != "br" {
+                    if lower_name == "foreignobject" {
+                        foreign_depth += 1;
+                    }
+                    stack.push(lower_name);
+                }
+                i = end + 1;
+            }
+            b'>' => {
+                if stack.is_empty() {
+                    return None;
+                }
+                out.push_str("&gt;");
+                i += 1;
+            }
+            b'&' => {
+                if stack.is_empty() {
+                    return None;
+                }
+                let entity = trimmed[i + 1..].find(';').filter(|&n| {
+                    n > 0
+                        && n <= 10
+                        && trimmed[i + 1..i + 1 + n]
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'#')
+                });
+                match entity {
+                    Some(_) => out.push('&'),
+                    None => out.push_str("&amp;"),
+                }
+                i += 1;
+            }
+            _ => {
+                let next = trimmed[i..]
+                    .find(['<', '>', '&'])
+                    .map_or(trimmed.len(), |n| i + n);
+                let chunk = &trimmed[i..next];
+                if stack.is_empty() && !chunk.trim().is_empty() {
+                    return None;
+                }
+                out.push_str(chunk);
+                i = next;
+            }
+        }
+    }
+
+    if !saw_root_svg || !stack.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Finds the closing `>` of an opening/closing tag while respecting quoted attribute values.
+fn find_tag_end(markup: &str, start: usize) -> Option<usize> {
+    let bytes = markup.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut idx = start;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None if b == b'<' => return None,
+            None => {}
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn svg_attributes_are_safe(element: &str, attributes: &str) -> bool {
+    let mut rest = attributes.trim();
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else {
+            return false;
+        };
+        let raw_name = rest[..eq].trim();
+        let name = raw_name.to_ascii_lowercase();
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b':')
+            || name.starts_with("on")
+        {
+            return false;
+        }
+        let is_allowed_name = SVG_SAFE_ATTRIBUTES.contains(&name.as_str())
+            || (name.starts_with("aria-") && name.len() > 5)
+            || (name.starts_with("data-") && name.len() > 5);
+        if !is_allowed_name {
+            return false;
+        }
+
+        let after = rest[eq + 1..].trim_start();
+        let (quote, value_and_rest) = if let Some(s) = after.strip_prefix('"') {
+            ('"', s)
+        } else if let Some(s) = after.strip_prefix('\'') {
+            ('\'', s)
+        } else {
+            return false;
+        };
+        let Some(close) = value_and_rest.find(quote) else {
+            return false;
+        };
+        let value = &value_and_rest[..close];
+        let trimmed_value = value.trim();
+        let lower_value = trimmed_value.to_ascii_lowercase();
+
+        if value.contains(['<', '>', '\0']) {
+            return false;
+        }
+        if lower_value.contains("javascript:")
+            || lower_value.contains("vbscript:")
+            || lower_value.contains("data:text/html")
+            || lower_value.contains("expression(")
+            || lower_value.contains("-moz-binding")
+            || lower_value.contains("@import")
+        {
+            return false;
+        }
+
+        match name.as_str() {
+            "href" | "xlink:href" => {
+                // Only internal fragment references (`#id`) on `<use>` or `<textPath>` / gradients.
+                if !matches!(
+                    element,
+                    "use" | "textpath" | "lineargradient" | "radialgradient" | "pattern"
+                ) {
+                    return false;
+                }
+                if !is_fragment_reference(trimmed_value) {
+                    return false;
+                }
+            }
+            "xmlns" => {
+                if !matches!(
+                    trimmed_value,
+                    "http://www.w3.org/2000/svg" | "http://www.w3.org/1999/xhtml"
+                ) {
+                    return false;
+                }
+            }
+            "xmlns:xlink" => {
+                if trimmed_value != "http://www.w3.org/1999/xlink" {
+                    return false;
+                }
+            }
+            _ => {
+                if !svg_urls_are_fragment_only(trimmed_value) {
+                    return false;
+                }
+            }
+        }
+
+        rest = value_and_rest[close + 1..].trim_start();
+    }
+    true
+}
+
+fn is_fragment_reference(value: &str) -> bool {
+    let Some(id) = value.strip_prefix('#') else {
+        return false;
+    };
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+fn svg_urls_are_fragment_only(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    let mut search = lower.as_str();
+    while let Some(pos) = search.find("url(") {
+        let after = &search[pos + 4..];
+        let Some(close) = after.find(')') else {
+            return false;
+        };
+        let target = after[..close].trim().trim_matches(['"', '\'']).trim();
+        if !is_fragment_reference(target) {
+            return false;
+        }
+        search = &after[close + 1..];
+    }
+    true
+}
+
+fn svg_css_is_safe(css: &str) -> bool {
+    if css.contains(['<', '>', '\0']) {
+        return false;
+    }
+    let lower = css.to_ascii_lowercase();
+    if lower.contains("@import")
+        || lower.contains("expression(")
+        || lower.contains("javascript:")
+        || lower.contains("vbscript:")
+        || lower.contains("data:")
+        || lower.contains("-moz-binding")
+        || lower.contains("behavior:")
+    {
+        return false;
+    }
+    svg_urls_are_fragment_only(css)
+}
+
+fn mermaid_fallback_html(source: &str, kind: &str, role: &str, message: &str) -> String {
+    let escaped_msg = escape_html(message);
+    let escaped_source = escape_html(source);
+    format!(
+        "<div class=\"mermaid-fallback\" data-mermaid-error=\"{kind}\">\n\
+         <div class=\"mermaid-error\" role=\"{role}\">{escaped_msg}</div>\n\
+         <pre><code class=\"language-mermaid\">{escaped_source}</code></pre>\n\
+         </div>\n"
+    )
+}
+
+fn mermaid_html(source: &str, renderer: Option<MermaidSvgRenderer<'_>>) -> String {
+    let Some(render) = renderer else {
+        return mermaid_fallback_html(
+            source,
+            "unavailable",
+            "status",
+            "Mermaid diagram renderer unavailable; showing source.",
+        );
+    };
+    match render(source) {
+        Ok(raw_svg) => match sanitize_svg(&raw_svg) {
+            Some(clean_svg) => {
+                let escaped_source = escape_html(source);
+                format!(
+                    "<figure class=\"mermaid-diagram\">\n\
+                     <div class=\"mermaid-svg\">{clean_svg}</div>\n\
+                     <details class=\"mermaid-source\"><summary>Mermaid source</summary><pre><code class=\"language-mermaid\">{escaped_source}</code></pre></details>\n\
+                     </figure>\n"
+                )
+            }
+            None => mermaid_fallback_html(
+                source,
+                "sanitizer",
+                "alert",
+                "Mermaid diagram could not be sanitized; showing source.",
+            ),
+        },
+        Err(err) => {
+            let trimmed = err.trim();
+            let message = if trimmed.is_empty() {
+                "Mermaid syntax error; showing source."
+            } else {
+                trimmed
+            };
+            mermaid_fallback_html(source, "parse", "alert", message)
+        }
+    }
+}
+
 /// State shared by the top-level render and every transcluded note.
-struct ExportContext {
+struct ExportContext<'b> {
     images: ImageEmbedder,
     transclusion_remaining: usize,
     depth: usize,
@@ -845,10 +1393,11 @@ struct ExportContext {
     /// then nothing is read.
     vault_canonical: Option<PathBuf>,
     remote_media: bool,
+    mermaid_renderer: Option<MermaidSvgRenderer<'b>>,
 }
 
-impl ExportContext {
-    fn new(export: &ExportOptions<'_>) -> Self {
+impl<'b> ExportContext<'b> {
+    fn new(export: &ExportOptions<'b>) -> Self {
         let base = export.asset_base;
         let (link_from, file_urls) = match export.link_base {
             LinkBase::NoteFolder => (base.map(absolute_path), false),
@@ -891,6 +1440,7 @@ impl ExportContext {
             access: export.file_access,
             vault_canonical,
             remote_media: export.remote_media,
+            mermaid_renderer: export.mermaid_renderer,
         }
     }
 
@@ -1254,13 +1804,13 @@ enum Quote {
 /// when the opening tag is written, and it is derived from the text inside. A
 /// heading is a single block, so the buffer is bounded by the longest heading
 /// rather than by the document.
-struct ExportEvents<'a, 'c> {
+struct ExportEvents<'a, 'b, 'c> {
     inner: pulldown_cmark::OffsetIter<'a, pulldown_cmark::DefaultBrokenLinkCallback>,
     source: &'a str,
     /// Formulas lifted out by [`prepare_source`], by placeholder index.
     math: Vec<MathToken>,
     base: Option<PathBuf>,
-    context: &'c mut ExportContext,
+    context: &'c mut ExportContext<'b>,
     /// Events already pulled from the parser, to be processed again.
     replay: VecDeque<(Event<'a>, Range<usize>)>,
     /// Events handled, awaiting [`Self::balance_marks`].
@@ -1282,12 +1832,12 @@ struct ExportEvents<'a, 'c> {
     frontmatter: Option<String>,
 }
 
-impl<'a, 'c> ExportEvents<'a, 'c> {
+impl<'a, 'b, 'c> ExportEvents<'a, 'b, 'c> {
     fn new(
         source: &'a str,
         math: Vec<MathToken>,
         base: Option<PathBuf>,
-        context: &'c mut ExportContext,
+        context: &'c mut ExportContext<'b>,
     ) -> Self {
         Self {
             inner: Parser::new_ext(source, options()).into_offset_iter(),
@@ -1586,6 +2136,22 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
                         self.pending.extend(body);
                     }
                 }
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(language)))
+                if language.trim().eq_ignore_ascii_case("mermaid") =>
+            {
+                let mut diagram_source = String::new();
+                while let Some((event, _)) = self.pull() {
+                    let end = matches!(event, Event::End(TagEnd::CodeBlock));
+                    if let Event::Text(value) = &event {
+                        diagram_source.push_str(value);
+                    }
+                    if end {
+                        break;
+                    }
+                }
+                let html = mermaid_html(&diagram_source, self.context.mermaid_renderer);
+                self.html(html);
             }
             Event::Start(Tag::MetadataBlock(kind)) => {
                 // The writer prints nothing inside a metadata block; keep its
@@ -2000,7 +2566,7 @@ impl<'a, 'c> ExportEvents<'a, 'c> {
     }
 }
 
-impl<'a> Iterator for ExportEvents<'a, '_> {
+impl<'a> Iterator for ExportEvents<'a, '_, '_> {
     type Item = Event<'a>;
 
     fn next(&mut self) -> Option<Event<'a>> {
@@ -2026,7 +2592,7 @@ impl<'a> Iterator for ExportEvents<'a, '_> {
     }
 }
 
-impl<'a> ExportEvents<'a, '_> {
+impl<'a> ExportEvents<'a, '_, '_> {
     /// Collects each highlight's events so [`place_marks`] can see its whole
     /// extent before any `<mark>` is written.
     fn balance_marks(&mut self, event: Event<'a>) {
@@ -2800,6 +3366,18 @@ pre code { padding: 0; background: none; font-size: .85em; }
 pre:has(> code[class*="language-"]) { position: relative; }
 pre > code[class*="language-"]::before { position: absolute; top: .35rem; right: .6rem; color: var(--muted); font: 600 .68rem/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; letter-spacing: .04em; text-transform: uppercase; }
 pre > code.language-mermaid::before { content: "Mermaid"; }
+.mermaid-diagram { margin: 0 0 1.2em; border: 1px solid var(--border); border-radius: 10px; background: var(--subtle); overflow: hidden; }
+.mermaid-svg { padding: 1.25rem; background: var(--bg); overflow-x: auto; text-align: center; }
+.mermaid-svg svg { max-width: 100%; height: auto; display: inline-block; vertical-align: middle; }
+.mermaid-source { border-top: 1px solid var(--border); background: var(--subtle); }
+.mermaid-source > summary { cursor: pointer; padding: .55rem 1rem; font-size: .82em; font-weight: 600; color: var(--muted); list-style: none; user-select: none; }
+.mermaid-source > summary::-webkit-details-marker { display: none; }
+.mermaid-source > summary::before { content: "▸ "; display: inline-block; }
+.mermaid-source[open] > summary::before { content: "▾ "; }
+.mermaid-source > pre { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; }
+.mermaid-fallback { margin: 0 0 1.2em; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+.mermaid-error { padding: .6rem 1rem; border-inline-start: 3px solid var(--warning); background: color-mix(in srgb, var(--warning) 12%, var(--subtle)); color: var(--text); font-size: .88em; line-height: 1.45; }
+.mermaid-fallback > pre { margin: 0; border: 0; border-top: 1px solid var(--border); border-radius: 0; }
 pre > code.language-math::before, pre > code.language-latex::before, pre > code.language-tex::before { content: "Math"; }
 kbd { font-size: .8em; padding: .1em .4em; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 5px; background: var(--subtle); }
 .math { font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", "Times New Roman", serif; }
@@ -2866,7 +3444,8 @@ sup { line-height: 0; }
   .anchor { display: none; }
   a[href^="http"]::after { content: " (" attr(href) ")"; font-size: .85em; color: var(--muted); overflow-wrap: anywhere; }
   pre { white-space: pre-wrap; }
-  pre, blockquote, table, img, figure { break-inside: avoid; }
+  pre, blockquote, table, img, figure, .mermaid-diagram, .mermaid-fallback { break-inside: avoid; }
+  .mermaid-source { display: none; }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
 }
 </style>
@@ -2917,5 +3496,118 @@ mod mathml_tests {
             Some("<mi>a &amp; b &amp; c</mi>")
         );
         assert!(sanitize_mathml("<mrow style=\"color: rgb(255 0 0)\"><mi>x</mi></mrow>").is_some());
+    }
+}
+
+#[cfg(test)]
+mod mermaid_tests {
+    use super::{render_document_with_options, sanitize_svg, ExportOptions};
+
+    #[test]
+    fn sanitize_svg_accepts_static_diagram_markup() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 80" role="img" aria-label="Flow">
+            <style>.node rect { fill: #fff; stroke: #333; }</style>
+            <defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5"><path d="M 0 0 L 10 5 L 0 10 z"/></marker></defs>
+            <g class="node"><rect x="10" y="10" width="80" height="40" rx="6"/><text x="50" y="34" text-anchor="middle">A &amp; B</text></g>
+            <line x1="90" y1="30" x2="140" y2="30" marker-end="url(#arrow)"/>
+            <use href="#arrow"/>
+            <foreignObject x="10" y="55" width="80" height="20"><div xmlns="http://www.w3.org/1999/xhtml"><span>Label</span><br/></div></foreignObject>
+        </svg>"##;
+        let clean = sanitize_svg(svg).expect("valid SVG must pass allowlist");
+        assert!(clean.contains("<svg"));
+        assert!(clean.contains("marker-end=\"url(#arrow)\""));
+        assert!(clean.contains("A &amp; B"));
+    }
+
+    #[test]
+    fn sanitize_svg_rejects_active_content_and_external_refs() {
+        let malicious = [
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><rect width="10" height="10"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><a href="javascript:alert(1)"><text>x</text></a></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.example/a.svg#x"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><use xlink:href="https://evil.example/a.svg#x"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><rect fill="url(https://evil.example/x.svg#g)"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><style>@import url(https://evil.example/a.css);</style></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><script>alert(1)</script></foreignObject></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><img src="x" onerror="alert(1)"/></foreignObject></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><foreignObject><iframe src="https://evil.example"></iframe></foreignObject></svg>"#,
+            r#"<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg>&xxe;</svg>"#,
+        ];
+        for payload in malicious {
+            assert_eq!(
+                sanitize_svg(payload),
+                None,
+                "payload must be rejected: {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn mermaid_fence_renders_figure_details_and_error_fallbacks() {
+        let md = "```mermaid\ngraph LR\n  A --> B\n```\n";
+
+        // 1. Pre-rendered valid SVG
+        let ok_renderer = |src: &str| -> Result<String, String> {
+            assert!(src.contains("A --> B"));
+            Ok(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 40"><rect width="100" height="40"/></svg>"#.to_owned())
+        };
+        let doc = render_document_with_options(
+            md,
+            "Diagram",
+            &ExportOptions {
+                mermaid_renderer: Some(&ok_renderer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(doc.contains("default-src 'none'"));
+        assert!(doc.contains("<figure class=\"mermaid-diagram\">"));
+        assert!(doc.contains("<div class=\"mermaid-svg\"><svg"));
+        assert!(doc.contains("<details class=\"mermaid-source\">"));
+        assert!(doc.contains("<code class=\"language-mermaid\">graph LR\n  A --&gt; B\n</code>"));
+
+        // 2. Parse error
+        let err_renderer = |_: &str| -> Result<String, String> {
+            Err("Mermaid syntax error: unexpected token on line 2".to_owned())
+        };
+        let err_doc = render_document_with_options(
+            md,
+            "Diagram",
+            &ExportOptions {
+                mermaid_renderer: Some(&err_renderer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(err_doc.contains("data-mermaid-error=\"parse\""));
+        assert!(err_doc.contains("Mermaid syntax error: unexpected token on line 2"));
+        assert!(err_doc.contains(
+            "<pre><code class=\"language-mermaid\">graph LR\n  A --&gt; B\n</code></pre>"
+        ));
+
+        // 3. Sanitizer rejection
+        let bad_renderer = |_: &str| -> Result<String, String> {
+            Ok(r#"<svg onload="alert(1)"><script>alert(1)</script></svg>"#.to_owned())
+        };
+        let bad_doc = render_document_with_options(
+            md,
+            "Diagram",
+            &ExportOptions {
+                mermaid_renderer: Some(&bad_renderer),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(bad_doc.contains("data-mermaid-error=\"sanitizer\""));
+        assert!(!bad_doc.contains("<script>"));
+        assert!(!bad_doc.contains("onload="));
+        assert!(bad_doc.contains("<pre><code class=\"language-mermaid\">"));
+
+        // 4. Missing callback
+        let none_doc =
+            render_document_with_options(md, "Diagram", &ExportOptions::default()).unwrap();
+        assert!(none_doc.contains("data-mermaid-error=\"unavailable\""));
+        assert!(none_doc.contains("<pre><code class=\"language-mermaid\">"));
     }
 }

@@ -83,12 +83,15 @@
     "@xterm/addon-serialize": "0.15.0-beta.334",
     "@xterm/addon-unicode11": "0.10.0-beta.334",
     "@xterm/addon-webgl": "0.20.0-beta.333",
-    "@xterm/xterm": "6.1.0-beta.340"
+    "@xterm/xterm": "6.1.0-beta.340",
+    "dompurify": "^3.5.1",
+    "mermaid": "^12.4.1"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@tailwindcss/vite": "^4.3.5",
     "@tauri-apps/cli": "^2.13.0",
+    "@types/dompurify": "^3.2.0",
     "@types/node": "^26.6.11",
     "@typescript/native": "npm:typescript@^7.0.2",
     "@vitest/coverage-v8": "^5.1.2",
