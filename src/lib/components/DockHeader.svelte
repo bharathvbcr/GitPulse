@@ -13,6 +13,7 @@
   import {
     Bot,
     ChevronDown,
+    ChevronRight,
     ChevronsUpDown,
     FolderTree,
     ListChecks,
@@ -89,6 +90,7 @@
     sessionListOpen?: boolean;
     onToggleSessionList: () => void;
     dockMode?: "docked" | "overlay";
+    dockPosition?: "bottom" | "right";
     onToggleDockMode?: () => void;
     canTabOptions?: boolean;
     tabOptionsOpen?: boolean;
@@ -133,6 +135,7 @@
     sessionListOpen = false,
     onToggleSessionList,
     dockMode = "docked",
+    dockPosition = "bottom",
     onToggleDockMode,
     canTabOptions = false,
     tabOptionsOpen = false,
@@ -266,7 +269,7 @@
     disabled={entry.id === "files" && explorerDisabled}
     onclick={() => onSection(entry.id)}
   >
-    <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
+    <Icon size={13} class="shrink-0" /><span class={entry.id === section ? "@max-[26rem]:sr-only" : "@max-[38rem]:sr-only"}>{entry.label}</span>
     {#if entry.id === "agents" && agentAttention > 0}
       <span class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0" aria-hidden="true" data-testid="dock-agents-attention"></span>
       <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
@@ -303,7 +306,7 @@
     </div>
 
     <span
-      class="min-w-0 max-w-64 truncate font-mono text-micro text-textMuted @max-[34rem]:hidden"
+      class="min-w-0 max-w-64 truncate font-mono text-micro text-textMuted @max-[26rem]:hidden"
       data-testid="terminal-checkout-pill"
       title={contextTitle ?? repoPath ?? "No repository"}
     >{contextParts.join(" · ")}</span>
@@ -405,7 +408,7 @@
         aria-label="Hide the dock"
         title="Hide the dock ({shortcutTextLabel('⌃`', os)}) — sessions keep running"
         onclick={onClose}
-      ><ChevronDown size={13} /></button>
+      >{#if dockPosition === "right"}<ChevronRight size={13} />{:else}<ChevronDown size={13} />{/if}</button>
     {/if}
   </div>
 </div>
@@ -467,7 +470,11 @@
         class="gp-menu-item"
         aria-checked={dockMode === "overlay"}
         data-terminal-dock-mode-toggle
-        title={dockMode === "overlay" ? "Give the dock its own row under the view" : "Let the dock float over the view"}
+        title={dockMode === "overlay"
+          ? dockPosition === "right"
+            ? "Give the dock its own column beside the view"
+            : "Give the dock its own row under the view"
+          : "Let the dock float over the view"}
         onclick={() => runItem(onToggleDockMode)}
       >
         <Pin size={13} class="shrink-0 text-textMuted" />

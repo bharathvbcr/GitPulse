@@ -319,6 +319,7 @@
     expanded = false,
     onToggleExpanded,
     dockMode = "docked",
+    dockPosition = "bottom",
     onToggleDockMode,
     onGoToSession,
     onOpenInCodeView,
@@ -337,6 +338,8 @@
     onToggleExpanded?: () => void;
     /** Whether the dock floats over the view or takes its own row; the dock owns the choice. */
     dockMode?: "docked" | "overlay";
+    /** Which edge of the workspace the dock is attached to. */
+    dockPosition?: "bottom" | "right";
     onToggleDockMode?: () => void;
     /**
      * Brings a session from the cross-repository Sessions list on screen,
@@ -5277,6 +5280,7 @@
     {sessionListOpen}
     onToggleSessionList={toggleSessionList}
     {dockMode}
+    {dockPosition}
     onToggleDockMode={onToggleDockMode}
     canTabOptions={Boolean(activeId) && section === "shell"}
     tabOptionsOpen={tabOptions}

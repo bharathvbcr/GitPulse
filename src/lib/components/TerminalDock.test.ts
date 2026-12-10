@@ -4,7 +4,16 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
-import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
+import {
+  TERMINAL_DOCK_DEFAULT_HEIGHT,
+  TERMINAL_DOCK_DEFAULT_WIDTH,
+  TERMINAL_DOCK_MAX_HEIGHT,
+  TERMINAL_DOCK_MAX_WIDTH,
+  TERMINAL_DOCK_MIN_WIDTH,
+  terminalDockCssHeight,
+  terminalDockCssWidth,
+} from "../terminal/dockMetrics";
+import { interfaceStore } from "../stores/interfaceStore";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
@@ -100,10 +109,12 @@ describe("TerminalDock", () => {
     expect(bridge).not.toMatch(/record\.reveal\(\)/);
   });
 
-  it("sizes itself through the clamp rather than trusting the stored height", () => {
+  it("sizes itself through the clamp rather than trusting the stored height or width", () => {
     expect(source).toContain("fitTerminalDockHeight($interfaceStore.terminalDockHeight");
     expect(source).toContain("fitTerminalDockHeight(TERMINAL_DOCK_MAX_HEIGHT, containerHeight, 0)");
-    expect(source).toContain("aria-valuemax={heightCeiling}");
+    expect(source).toContain("fitTerminalDockWidth($interfaceStore.terminalDockWidth");
+    expect(source).toContain("fitTerminalDockWidth(TERMINAL_DOCK_MAX_WIDTH, containerWidth, 0)");
+    expect(source).toContain("aria-valuemax={isRight ? widthCeiling : heightCeiling}");
   });
 
   it("renders its height as CSS against the column, so a window resize moves it with the width", () => {
@@ -153,17 +164,30 @@ describe("TerminalDock", () => {
     expect(start).toBeGreaterThan(-1);
     const drag = source.slice(start, stop);
     // The capture / move / end / cancel plumbing and the clamp are ui/paneHeight's
-    // (its test pins them); the dock's part is what the callbacks do with a height.
+    // (its test pins them); the dock's part is what the callbacks do with a height or width.
+    expect(drag).toContain("startPaneWidthDrag(event, startWidth, TERMINAL_DOCK_WIDTH_BOUNDS, {");
+    const widthOnWidth = drag.indexOf("onWidth:");
+    const widthOnEnd = drag.indexOf("onEnd:", widthOnWidth);
+    const widthMove = drag.slice(widthOnWidth, widthOnEnd);
+    expect(widthMove).toContain("dragWidth = px");
+    expect(widthMove).not.toContain("interfaceStore.");
+    const widthEnd = drag.slice(widthOnEnd, drag.indexOf("const startHeight"));
+    expect(widthEnd).toContain("commitDragWidth();");
     expect(drag).toContain("startPaneDrag(event, startHeight, TERMINAL_DOCK_BOUNDS, {");
-    const move = drag.slice(drag.indexOf("onHeight:"), drag.indexOf("onEnd:"));
+    const heightOnHeight = drag.indexOf("onHeight:");
+    const heightOnEnd = drag.indexOf("onEnd:", heightOnHeight);
+    const move = drag.slice(heightOnHeight, heightOnEnd);
     expect(move).toContain("dragHeight = px");
     expect(move).not.toContain("interfaceStore.");
-    const end = drag.slice(drag.indexOf("onEnd:"));
+    const end = drag.slice(heightOnEnd);
     expect(end).toContain("commitDragHeight();");
-    // The rendered height follows the pending drag value while one exists.
+    // The rendered height and width follow the pending drag value while one exists.
     expect(source).toContain("fitTerminalDockHeight(dragHeight, containerHeight)");
+    expect(source).toContain("fitTerminalDockWidth(dragWidth, containerWidth)");
     // Keyboard nudges still write straight through.
     const keys = source.slice(stop);
+    expect(keys).toContain("nudgedPaneWidth(event.key, currentWidth, TERMINAL_DOCK_RESIZE_STEP)");
+    expect(keys).toContain("interfaceStore.setTerminalDockWidth(next)");
     expect(keys).toContain("nudgedPaneHeight(event.key, currentHeight, TERMINAL_DOCK_RESIZE_STEP)");
     expect(keys).toContain("interfaceStore.setTerminalDockHeight(next)");
   });
@@ -188,7 +212,7 @@ describe("TerminalDock modes", () => {
   });
 
   it("floats over the view in overlay mode, held for its exit and then hidden", () => {
-    expect(source).toContain("{overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}");
+    expect(source).toContain("{overlay ? (isRight ? 'absolute inset-y-0 right-0' : 'absolute inset-x-0 bottom-0') : 'shrink-0'}");
     expect(source).toContain('const phase = $derived(leaving ? "slide-out" : "slide-in");');
     expect(source).toContain("class:hidden={!open && !leaving}");
     // The dock's exit is the `fast` duration, not the 70 ms backdrop-safe exit cap.
@@ -199,6 +223,34 @@ describe("TerminalDock modes", () => {
     expect(source).not.toMatch(/data-terminal-dock[\s\S]{0,40}overflow-hidden/);
     // Never unmounted: hiding is display:none, so the PTY survives the exit.
     expect(source).toContain("{#if mounted}");
+  });
+
+  it("renders a vertical left-edge separator, persisted CSS width, left rounding, and m41 tracking when right-docked", () => {
+    try {
+      interfaceStore.setTerminalDockPosition("right");
+      const body = render(TerminalDock, {
+        props: { open: true, onClose: () => {}, load: loader },
+      }).body;
+      expect(body).toContain('data-dock-position="right"');
+      expect(body).toContain(`style="width: ${terminalDockCssWidth(TERMINAL_DOCK_DEFAULT_WIDTH)};`);
+      expect(body).toContain("rounded-l-lg");
+      expect(body).not.toContain("rounded-t-lg");
+      expect(body).toContain('aria-orientation="vertical"');
+      expect(body).toContain(`aria-valuemin="${TERMINAL_DOCK_MIN_WIDTH}"`);
+      expect(body).toContain("cursor-col-resize");
+      expect(body).toContain("Drag to resize · ←/→ to nudge");
+      expect(body).toContain("lucide-chevron-right");
+
+      const expandedBody = render(TerminalDock, {
+        props: { open: true, expanded: true, onClose: () => {}, load: loader },
+      }).body;
+      expect(expandedBody).toContain(`style="width: ${terminalDockCssWidth(TERMINAL_DOCK_MAX_WIDTH, 0)};`);
+
+      expect(source).toContain("matrix.m41");
+      expect(source).toContain("dockPosition: $interfaceStore.terminalDockPosition");
+    } finally {
+      interfaceStore.setTerminalDockPosition("bottom");
+    }
   });
 
   it("resumes an interrupted slide from where the sheet is, read before the DOM changes", () => {
