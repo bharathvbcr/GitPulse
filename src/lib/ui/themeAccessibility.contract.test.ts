@@ -19,50 +19,43 @@ function block(header: string): string {
 
 describe("focus is visible when the system paints the colours", () => {
   /**
-   * The base rule is `outline: none` plus a box-shadow ring. Forced-colours
-   * mode suppresses box-shadow and does not restore the outline, which left
-   * keyboard focus with no indicator at all on Windows High Contrast.
+   * Keyboard focus uses a real CSS outline in @layer utilities so utility
+   * box-shadow declarations never override it, and forced-colours mode swaps
+   * the colour to Highlight so Windows High Contrast stays visible.
    */
   it("restores a real outline under forced colours", () => {
     const forced = block("@media (forced-colors: active)");
     expect(forced).toMatch(/outline:\s*2px solid Highlight/);
   });
 
-  it("rings every operated control, and forced colours outline those plus every text field", () => {
-    const base = block("  button:focus-visible");
+  it("outlines every focusable control, including links, tabindex, options, and text inputs", () => {
+    const focusRule = block("  button:focus-visible");
     const forced = block("@media (forced-colors: active)");
+    expect(focusRule).toMatch(/outline:\s*2px solid rgb\(var\(--c-accent\)\);/);
+    expect(focusRule).toContain("outline-offset: 2px;");
+    expect(focusRule).not.toContain("box-shadow");
     for (const role of [
       "button:focus-visible",
       '[role="button"]:focus-visible',
       '[role="tab"]:focus-visible',
-      'input[type="checkbox"]:focus-visible',
-      'input[type="radio"]:focus-visible',
-      'input[type="range"]:focus-visible',
-      'input[type="color"]:focus-visible',
-      'input[type="file"]:focus-visible',
-      "select:focus-visible",
-    ]) {
-      expect(base).toContain(role);
-    }
-    for (const role of [
-      "button:focus-visible",
-      '[role="button"]:focus-visible',
-      '[role="tab"]:focus-visible',
+      '[role="option"]:focus-visible',
+      "a:focus-visible",
+      "[tabindex]:focus-visible",
       "input:focus-visible",
       "textarea:focus-visible",
       "select:focus-visible",
     ]) {
+      expect(focusRule).toContain(role);
       expect(forced).toContain(role);
     }
   });
 
-  it("draws no ring on a text box being typed in (owner decision 2026-11-11)", () => {
-    // A focused text box always matches :focus-visible, so the base ring drew
-    // a box inside every search pill while typing. The caret marks it; the
-    // forced-colours outline above still applies.
-    const base = block("  button:focus-visible");
-    expect(base).not.toMatch(/^\s*input:focus-visible,?$/m);
-    expect(base).not.toMatch(/^\s*textarea:focus-visible,?$/m);
+  it("keeps accessible :focus-visible outlines on gp-field and gp-select", () => {
+    const field = block("@utility gp-field {");
+    const select = block("@utility gp-select {");
+    expect(field).toMatch(/&:focus-visible\s*\{[^}]*outline:\s*2px solid rgb\(var\(--c-accent\)\);[^}]*outline-offset:\s*2px;/);
+    expect(select).toMatch(/&:focus-visible\s*\{[^}]*outline:\s*2px solid rgb\(var\(--c-accent\)\);[^}]*outline-offset:\s*2px;/);
+    expect(select).not.toContain("box-shadow: var(--ring-focus)");
   });
 
   it("uses system colour keywords rather than theme tokens", () => {
@@ -73,8 +66,10 @@ describe("focus is visible when the system paints the colours", () => {
     expect(forced).toContain("CanvasText");
   });
 
-  it("thickens the ring for a stated contrast preference", () => {
-    expect(block("@media (prefers-contrast: more)")).toContain("--ring-focus");
+  it("thickens the focus outline to 3px for a stated contrast preference", () => {
+    const more = block("@media (prefers-contrast: more)");
+    expect(more).toContain("--ring-focus");
+    expect(more).toMatch(/outline:\s*3px solid rgb\(var\(--c-accent\)\);/);
   });
 });
 

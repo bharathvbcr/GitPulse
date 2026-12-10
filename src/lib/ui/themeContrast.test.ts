@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
 import { ACCENTS } from "./accents";
-import { TEXT_MIN } from "./color/guard";
+import { NON_TEXT_MIN, TEXT_MIN } from "./color/guard";
 import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
 import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
 
@@ -222,6 +222,30 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       const ink = triplet(theme, "c-on-accent");
       for (const preset of ACCENTS) {
         expect(contrastRatio(ink, preset.rgb[theme]), `${preset.id} (${theme})`).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    });
+
+    it("keeps --gp-control-edge at 3:1 (WCAG 1.4.11) on every surface", () => {
+      expect(css).toMatch(/--gp-control-edge:\s*rgb\(var\(--c-text-faint\)\);/);
+      const controlEdge = triplet(theme, "c-text-faint");
+      for (const surface of surfaces) {
+        expect(contrastRatio(controlEdge, surface)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
+    });
+
+    it("keeps opaque --field-focus-edge and --c-accent focus outlines at 3:1 on every surface and accent preset", () => {
+      expect(blocks[theme]).toMatch(/--field-focus-edge:\s*rgb\(var\(--c-accent\)\);/);
+      const defaultAccent = triplet(theme, "c-accent");
+      for (const surface of surfaces) {
+        expect(contrastRatio(defaultAccent, surface)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
+      for (const preset of ACCENTS) {
+        for (const surface of surfaces) {
+          expect(
+            contrastRatio(preset.rgb[theme], surface),
+            `${preset.id} (${theme}) on rgb(${surface.join(" ")})`,
+          ).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+        }
       }
     });
 

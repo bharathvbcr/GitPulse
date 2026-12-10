@@ -160,21 +160,21 @@ describe("gp-field-multi", () => {
     expect(field).toContain("resize: none;");
   });
 
-  // Owner, 2026-11-11: "make the focus ring less annoying". A text field
-  // being typed in shows its caret; the focus is an edge leaning toward the
-  // accent, not a halo. The ring stays for operated controls.
-  it("focuses a field by its edge (--field-focus-edge), with no halo, inherited by multi, not restated", () => {
+  it("focuses a field with an opaque accent edge (--field-focus-edge) and :focus-visible outline, inherited by multi", () => {
     const code = (block: string) => block.replace(/\/\*[\s\S]*?\*\//g, "");
     const focus = /&:focus \{([^}]*)\}/.exec(code(single))?.[1] ?? "";
+    const focusVisible = /&:focus-visible \{([^}]*)\}/.exec(code(single))?.[1] ?? "";
     expect(focus).toContain("border-color: var(--field-focus-edge);");
     expect(focus).not.toContain("box-shadow");
+    expect(focusVisible).toContain("outline: 2px solid rgb(var(--c-accent));");
+    expect(focusVisible).toContain("outline-offset: 2px;");
     expect(code(single)).not.toContain("--ring-focus");
     expect(code(field)).not.toMatch(/--ring-focus|--field-focus-edge/);
   });
 
-  it("derives the field's focus edge from the accent in both themes, so a user-picked accent carries", () => {
+  it("derives the field's opaque focus edge from the accent in both themes, so a user-picked accent carries", () => {
     for (const theme of ["html.dark {", "html.light {"]) {
-      expect(blockOf(theme)).toMatch(/--field-focus-edge:\s*rgb\(var\(--c-accent\) \/ 0\.\d+\);/);
+      expect(blockOf(theme)).toMatch(/--field-focus-edge:\s*rgb\(var\(--c-accent\)\);/);
     }
   });
 

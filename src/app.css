@@ -191,7 +191,7 @@
   @apply inline-flex select-none items-center gap-1.5 whitespace-nowrap rounded-full border bg-surface px-3 py-0 text-xs font-medium text-textPrimary shadow-xs;
   /* Unmarked, it is 24px (DESIGN_LANGUAGE §8), the height of data-size="sm" with the wider pill padding; data-size="md" is the 28px opt-in. No vertical padding, so the line box cannot push it past 24. */
   min-height: 24px;
-  border-color: var(--gp-edge);
+  border-color: var(--gp-control-edge);
   transition-property: color, background-color, border-color, transform;
   transition-duration: var(--gp-dur-instant);
   transition-timing-function: var(--gp-ease-effect);
@@ -528,7 +528,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
    chip as the chevron, widened to carry the word, and kept inside the 2rem
    band (h-6) so it never sits on a row. */
 @utility gp-scroll-cue-pill {
-  @apply pointer-events-auto inline-flex h-6 max-w-[calc(100%-1.5rem)] cursor-pointer items-center gap-1 rounded-full border border-edge bg-surface/90 pr-2 pl-2.5 text-micro font-medium text-textMuted;
+  @apply pointer-events-auto inline-flex h-6 max-w-[calc(100%-1.5rem)] cursor-pointer items-center gap-1 rounded-full border bg-surface/90 pr-2 pl-2.5 text-micro font-medium text-textMuted;
+  border-color: var(--gp-control-edge);
   box-shadow: var(--shadow-bubble-lift);
   &:hover {
     @apply bg-surfaceHover text-textPrimary;
@@ -593,7 +594,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
 
 @utility gp-segmented {
   /* Segmented control: a pill track with a raised active bubble. */
-  @apply inline-flex select-none items-center gap-0.5 rounded-full border border-edge bg-background/70 p-0.5;
+  @apply inline-flex select-none items-center gap-0.5 rounded-full border bg-background/70 p-0.5;
+  border-color: var(--gp-control-edge);
 }
 
 @utility gp-surface-title {
@@ -881,19 +883,24 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
 
 @utility gp-field {
   /* Rounded input field. */
-  @apply rounded-full border border-edge bg-background px-3 py-0 text-xs text-textPrimary placeholder:text-faint;
+  @apply rounded-full border bg-background px-3 py-0 text-xs text-textPrimary placeholder:text-faint;
   /* Unmarked, it is 24px (DESIGN_LANGUAGE §8), a button's height; data-size="sm" keeps the height and narrows the padding. */
   min-height: 24px;
+  border-color: var(--gp-control-edge);
   transition: color var(--gp-dur-fast) var(--gp-ease-effect), background-color var(--gp-dur-fast) var(--gp-ease-effect), border-color var(--gp-dur-fast) var(--gp-ease-effect);
   /* WKWebView ignores `color` on form controls when the page is a transparent
      window (macOSPrivateApi). The fill colour is what actually paints, so a
      missing plate cannot revert typed text and placeholders to black. */
   -webkit-text-fill-color: rgb(var(--c-text));
-  /* No halo: the edge leans toward the accent and the caret does the rest
-     (--field-focus-edge). Increase Contrast restores the ring below. */
+  /* Focus pairs an opaque accent edge (--field-focus-edge) with a keyboard
+     :focus-visible outline so focus stays visible without hiding the caret. */
   &:focus {
     @apply outline-hidden;
     border-color: var(--field-focus-edge);
+  }
+  &:focus-visible {
+    outline: 2px solid rgb(var(--c-accent));
+    outline-offset: 2px;
   }
   &::placeholder {
     -webkit-text-fill-color: rgb(var(--c-text-faint));
@@ -1047,7 +1054,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   @apply cursor-pointer truncate rounded-full border bg-background py-0 pl-3 pr-7 text-xs text-textPrimary;
   /* Unmarked, it is 24px (DESIGN_LANGUAGE §8), a button's and a field's height; data-size="sm" keeps the height and narrows the padding. */
   min-height: 24px;
-  border-color: var(--gp-edge);
+  border-color: var(--gp-control-edge);
   -webkit-text-fill-color: rgb(var(--c-text));
   appearance: none;
   background-image:
@@ -1062,12 +1069,13 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   background-repeat: no-repeat;
 
   &:hover {
-    @apply border-border;
+    border-color: rgb(var(--c-text-muted));
   }
 
   &:focus-visible {
-    @apply border-accent/65 outline-hidden;
-    box-shadow: var(--ring-focus);
+    border-color: var(--field-focus-edge);
+    outline: 2px solid rgb(var(--c-accent));
+    outline-offset: 2px;
   }
 
   /* The compact select, the height of a `data-size="sm"` button and field. */
@@ -1173,10 +1181,9 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
      literal here would leave a teal window wearing a blue focus ring. */
     --shadow-glow: 0 6px 22px -8px rgb(var(--c-accent) / 0.55);
     --ring-focus: 0 0 0 3px rgb(var(--c-accent) / 0.28);
-    /* A text field's focus: its edge leans toward the accent, with no halo.
-       The caret already says where typing goes (owner, 2026-11-11: "make the
-       focus ring less annoying"); the ring stays for operated controls. */
-    --field-focus-edge: rgb(var(--c-accent) / 0.45);
+    /* Opaque accent edge for focused fields so boundary contrast meets 3:1
+       (WCAG 2.2 SC 1.4.11) across every surface in both themes. */
+    --field-focus-edge: rgb(var(--c-accent));
     --brand-gradient: linear-gradient(
       135deg,
       #7dd3fc 0%,
@@ -1260,8 +1267,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
      indicator rather than weakening it. */
     --shadow-glow: 0 6px 22px -8px rgb(var(--c-accent) / 0.45);
     --ring-focus: 0 0 0 3px rgb(var(--c-accent) / 0.22);
-    /* Light plates wash a pale tint out, so the edge is a little stronger. */
-    --field-focus-edge: rgb(var(--c-accent) / 0.55);
+    /* Opaque accent edge for focused fields so boundary contrast meets 3:1. */
+    --field-focus-edge: rgb(var(--c-accent));
     --brand-gradient: linear-gradient(
       135deg,
       #0284c7 0%,
@@ -1280,6 +1287,10 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --gp-edge-soft: rgb(var(--c-border) / 0.35);
     --gp-edge: rgb(var(--c-border) / 0.65);
     --gp-edge-strong: rgb(var(--c-border) / 0.9);
+    /* Interactive control boundary (WCAG 2.2 SC 1.4.11 >= 3:1): backed by the
+       guarded --c-text-faint role, matching .gp-check, while decorative cards
+       and dividers stay on --gp-edge-soft and --gp-edge. */
+    --gp-control-edge: rgb(var(--c-text-faint));
 
     /* Density (§7): comfortable is the default; `html[data-density]` below
        overrides it. `--gp-pad` is a container's inner padding and the input to
@@ -1409,44 +1420,31 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   ::selection {
     background-color: rgb(var(--c-accent) / 0.32);
   }
-
-  /* Keyboard focus is a ring on the controls you operate: buttons, tabs,
-     boxes, sliders, colour and file pickers, selects. A text box you type
-     into (text, search, number, time…) carries none; its
-     caret marks it (owner decision 2026-11-11: "don't highlight this when
-     typing", then "turn off the global highlighting rule"). A focused text
-     box always matches :focus-visible, so this rule used to draw a box
-     inside every search pill while typing. Forced colours below still
-     outline every focused field, text included. */
-  button:focus-visible,
-  [role="button"]:focus-visible,
-  [role="tab"]:focus-visible,
-  input[type="checkbox"]:focus-visible,
-  input[type="radio"]:focus-visible,
-  input[type="range"]:focus-visible,
-  input[type="color"]:focus-visible,
-  input[type="file"]:focus-visible,
-  select:focus-visible {
-    outline: none;
-    box-shadow: var(--ring-focus);
-  }
-
-  input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"], [type="file"]):focus-visible,
-  textarea:focus-visible {
-    outline: none;
-  }
 }
 
 @layer utilities {
+  /* Keyboard focus uses CSS outline (WCAG 2.2 SC 2.4.7 / Technique G195) in
+     @layer utilities so utility box-shadow rules (e.g. .gp-btn, .gp-btn-primary,
+     .gp-btn-danger, .gp-scroll-cue-pill, active .gp-seg-btn) never override it. */
+  button:focus-visible,
+  [role="button"]:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="option"]:focus-visible,
+  a:focus-visible,
+  [tabindex]:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  select:focus-visible {
+    outline: 2px solid rgb(var(--c-accent));
+    outline-offset: 2px;
+  }
+
   /*
  * Forced colours (Windows High Contrast) and high-contrast preferences.
  *
- * The base focus style is `outline: none` plus a `box-shadow` ring. Forced
- * colours suppress box-shadow, and the removed outline is not restored — so
- * keyboard focus became invisible on a platform GitPulse ships to. The shadow
- * ring is the enhancement; a real outline is the floor, and it is drawn in the
- * system's own Highlight colour rather than a token, because in forced-colours
- * mode the palette belongs to the user, not to us.
+ * Under forced-colors mode the palette belongs to the user, so the focus
+ * outline switches to the system Highlight colour and structural edges use
+ * CanvasText rather than theme tokens.
  */
   @media (forced-colors: active) {
     button:focus-visible,
@@ -1458,6 +1456,8 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     input:focus-visible,
     textarea:focus-visible,
     select:focus-visible,
+    .gp-field:focus-visible,
+    .gp-select:focus-visible,
     .gp-focus-flash:focus-visible {
       outline: 2px solid Highlight;
       outline-offset: 2px;
@@ -1492,12 +1492,25 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     }
   }
 
-  /* A user asking for more contrast gets a thicker, opaque ring rather than the
-   soft translucent halo the default theme uses. */
+  /* A user asking for more contrast gets a thicker 3px outline and opaque ring. */
   @media (prefers-contrast: more) {
     :root {
       --ring-focus: 0 0 0 3px rgb(var(--c-accent));
       --field-focus-edge: rgb(var(--c-accent));
+    }
+    button:focus-visible,
+    [role="button"]:focus-visible,
+    [role="tab"]:focus-visible,
+    [role="option"]:focus-visible,
+    a:focus-visible,
+    [tabindex]:focus-visible,
+    input:focus-visible,
+    textarea:focus-visible,
+    select:focus-visible,
+    .gp-field:focus-visible,
+    .gp-select:focus-visible {
+      outline: 3px solid rgb(var(--c-accent));
+      outline-offset: 2px;
     }
     /* System accessibility wins (DESIGN_LANGUAGE rule 8): a user who asked
        for more contrast gets the field's ring back, opaque. */
@@ -2308,7 +2321,6 @@ html.macos .gp-liquid-tabs .gp-seg-btn:focus-visible {
 .gp-view-flyout-item:focus-visible {
   background-color: rgb(var(--c-surface-hover));
   color: rgb(var(--c-accent));
-  outline: none;
 }
 
 .gp-view-flyout-item[data-remembered="true"] {
