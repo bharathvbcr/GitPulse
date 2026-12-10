@@ -459,24 +459,33 @@ export const hostRelief: Readable<ReliefOutcome | null> = readable<ReliefOutcome
   (set) => {
     if (!isTauri()) return () => {};
     let live = true;
+    let inFlight = false;
+    let seq = 0;
     const read = () => {
+      if (!live || inFlight) return;
+      inFlight = true;
+      const token = ++seq;
       void loadHostRelief()
         .then((outcome) => {
-          if (live) set(outcome);
+          if (live && token === seq) set(outcome);
         })
         .catch((cause: unknown) => {
-          if (live) {
+          if (live && token === seq) {
             set({
               state: "unreadable",
               reason: cause instanceof Error ? cause.message : String(cause),
             });
           }
+        })
+        .finally(() => {
+          if (token === seq) inFlight = false;
         });
     };
     read();
     const stop = createAdaptiveTimer(read, HOST_RELIEF_POLL_MS);
     return () => {
       live = false;
+      seq += 1;
       stop();
     };
   },

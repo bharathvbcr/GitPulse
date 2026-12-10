@@ -129,6 +129,8 @@
 
   let copiedCmd = $state<"install" | "uninstall" | null>(null);
   let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  let refreshingStatus = false;
+  let statusSeq = 0;
 
   function syncDrafts(next: AwakeConfig) {
     config = next;
@@ -141,6 +143,7 @@
   async function refreshAll() {
     if (!isMac || !isTauri() || loading) return;
     loading = true;
+    const token = ++statusSeq;
     try {
       const [statusResult, settingsResult, setupResult, appsResult] = await Promise.all([
         awakeStatus(),
@@ -148,27 +151,33 @@
         awakeSetupCommands(),
         awakeRunningApps(),
       ]);
+      if (token !== statusSeq) return;
       snapshot = statusResult;
       setupInfo = setupResult;
       runningApps = appsResult;
       syncDrafts(settingsResult);
       error = null;
     } catch (cause) {
-      error = formatError(cause);
+      if (token === statusSeq) error = formatError(cause);
     } finally {
       loading = false;
     }
   }
 
   async function refreshStatusAndApps() {
-    if (!isMac || !isTauri()) return;
+    if (!isMac || !isTauri() || loading || refreshingStatus) return;
+    refreshingStatus = true;
+    const token = ++statusSeq;
     try {
       const [nextStatus, nextApps] = await Promise.all([awakeStatus(), awakeRunningApps()]);
+      if (token !== statusSeq) return;
       snapshot = nextStatus;
       setupInfo = nextStatus.sudoers;
       runningApps = nextApps;
     } catch (cause) {
-      error = formatError(cause);
+      if (token === statusSeq) error = formatError(cause);
+    } finally {
+      refreshingStatus = false;
     }
   }
 
@@ -414,6 +423,7 @@
       if (snapshot?.active) void refreshStatusAndApps();
     }, 5_000);
     return () => {
+      statusSeq += 1;
       stopTimer();
     };
   });
