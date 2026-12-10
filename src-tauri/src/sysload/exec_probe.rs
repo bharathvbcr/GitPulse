@@ -210,6 +210,7 @@ pub(super) fn probe_once(
 pub struct ExecProbe {
     window: Arc<Mutex<Window>>,
     stop: Arc<AtomicBool>,
+    coordinator: &'static crate::lifecycle::LifecycleCoordinator,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -224,6 +225,7 @@ impl ExecProbe {
     /// bounded by [`DEADLINE`].
     pub fn stop(mut self) {
         self.stop.store(true, Ordering::Release);
+        self.coordinator.wake_all();
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
             let _ = thread.join();
@@ -251,39 +253,76 @@ fn probe_program() -> Option<std::path::PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Runs the exec-probe loop against `coordinator`, parking indefinitely while
+/// hibernated with no active work and waking immediately on un-hibernation,
+/// active work, or shutdown.
+pub(super) fn run_loop(
+    window: &Mutex<Window>,
+    stop: &AtomicBool,
+    coordinator: &crate::lifecycle::LifecycleCoordinator,
+    cadence: Duration,
+    now: &dyn Fn() -> Instant,
+    run: &mut dyn FnMut() -> Outcome,
+) {
+    while !stop.load(Ordering::Acquire) {
+        let snap = coordinator.snapshot();
+        if snap.shutting_down {
+            break;
+        }
+        if snap.hibernated && !snap.active_work {
+            coordinator.wait_indefinitely(snap.generation);
+            continue;
+        }
+        let began = Instant::now();
+        probe_once(window, now, run);
+        while !stop.load(Ordering::Acquire) {
+            let current = coordinator.snapshot();
+            if current.shutting_down {
+                return;
+            }
+            if current.hibernated && !current.active_work {
+                break;
+            }
+            let left = cadence.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                break;
+            }
+            coordinator.wait_timeout(current.generation, left);
+        }
+    }
+}
+
 /// Starts the probe on its own supervised thread, or `None` when this
-/// platform has no program to start. The first probe runs at once.
+/// platform has no program to start. The first probe runs at once unless the
+/// app is already hibernated with no active work.
 pub fn start() -> Option<ExecProbe> {
     let program = probe_program()?;
     let window = Arc::new(Mutex::new(Window::default()));
     let stop = Arc::new(AtomicBool::new(false));
+    let coordinator = crate::lifecycle::global();
     let (body_window, body_stop) = (window.clone(), stop.clone());
     let thread = crate::supervisor::spawn_service(SUBSYSTEM, move || {
-        while !body_stop.load(Ordering::Acquire) {
-            let began = Instant::now();
-            probe_once(&body_window, &Instant::now, &mut || {
+        run_loop(
+            &body_window,
+            &body_stop,
+            coordinator,
+            CADENCE,
+            &Instant::now,
+            &mut || {
                 use crate::engine::process::ExecProbeRun;
                 match crate::engine::process::time_exec_probe(&program, DEADLINE) {
                     ExecProbeRun::Ran(took) => Outcome::Sample(took),
                     ExecProbeRun::DeadlineHit => Outcome::Sample(DEADLINE),
                     ExecProbeRun::Failed => Outcome::Failed,
                 }
-            });
-            // Parked rather than slept so a stop wakes it; spurious wakeups
-            // just re-check the clock.
-            while !body_stop.load(Ordering::Acquire) {
-                let left = CADENCE.saturating_sub(began.elapsed());
-                if left.is_zero() {
-                    break;
-                }
-                std::thread::park_timeout(left);
-            }
-        }
+            },
+        );
     })
     .ok()?;
     Some(ExecProbe {
         window,
         stop,
+        coordinator,
         thread: Some(thread),
     })
 }

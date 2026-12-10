@@ -308,6 +308,19 @@ const FEATURE_ID: &str = "bg:ci-watch";
 const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
 
 impl Watcher {
+    /// Whether any repository with an active attempt branch or pending CI
+    /// record retry is currently tracked.
+    pub(crate) fn has_active_work(&self) -> bool {
+        !self.repos.is_empty() || !self.retry.is_empty()
+    }
+
+    /// Drops the cached run list so the next sweep re-queries the store
+    /// immediately (e.g. after a new attempt branch is registered while
+    /// hibernated).
+    pub(crate) fn invalidate_watch_cache(&mut self) {
+        self.watch = None;
+    }
+
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
     /// repository the user has not trusted is a choice and is not a fault;
     /// `gh` missing, signed out or failing, and a trust store that cannot be
@@ -1051,24 +1064,74 @@ pub(crate) fn watcher_store<'a>(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// Runs the CI watch loop against `coordinator`, parking indefinitely while
+/// hibernated with zero tracked attempt branches or retries, and waking
+/// immediately on CI attempt-branch registration, workbench writes,
+/// un-hibernation, or shutdown.
+pub(crate) fn drive_with_coordinator(
+    host: &WorkbenchState,
+    coordinator: &crate::lifecycle::LifecycleCoordinator,
+    sweep_period: Duration,
+    mut on_tick: impl FnMut(&mut Watcher, &mut Option<(Store, super::store_probe::FileId)>),
+) {
+    let mut watcher = Watcher::default();
+    let mut held: Option<(Store, super::store_probe::FileId)> = None;
+    let mut last_ci_gen = coordinator.snapshot().ci_watch_gen;
+    let mut initial_tick_done = false;
+    while host.check_open().is_ok() {
+        let snap = coordinator.snapshot();
+        if snap.shutting_down {
+            break;
+        }
+        let domain_woke = snap.ci_watch_gen != last_ci_gen;
+        if domain_woke {
+            watcher.invalidate_watch_cache();
+        }
+        if snap.hibernated
+            && !watcher.has_active_work()
+            && !snap.active_work
+            && initial_tick_done
+            && !domain_woke
+        {
+            coordinator.wait_indefinitely(snap.generation);
+            continue;
+        }
+        last_ci_gen = snap.ci_watch_gen;
+        initial_tick_done = true;
+        on_tick(&mut watcher, &mut held);
+        if host.check_open().is_err() {
+            break;
+        }
+        let after = coordinator.snapshot();
+        if after.shutting_down {
+            break;
+        }
+        if after.hibernated
+            && !watcher.has_active_work()
+            && !after.active_work
+            && after.ci_watch_gen == last_ci_gen
+        {
+            coordinator.wait_indefinitely(after.generation);
+        } else {
+            coordinator.wait_timeout(snap.generation, sweep_period);
+        }
+    }
+}
+
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
 pub(crate) fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
         let backend = HostBackend(host.clone());
-        let mut watcher = Watcher::default();
-        // Its own connection, like the verification driver's: a sweep waits on
-        // `gh`, and the board's reads must not queue behind that.
-        let mut held: Option<(Store, super::store_probe::FileId)> = None;
-        while host.check_open().is_ok() {
+        let coordinator = crate::lifecycle::global();
+        drive_with_coordinator(&host, coordinator, SWEEP_PERIOD, |watcher, held| {
             let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
-            let open = watcher_store(&host, &mut held);
+            let open = watcher_store(&host, held);
             let report = watcher.tick(enabled, open, &backend);
             if let Some(report) = report.filter(|report| *report != Report::default()) {
                 log::info!(target: "workbench", "ci watch: {report:?}");
             }
-            std::thread::sleep(SWEEP_PERIOD);
-        }
+        });
     }) {
         log::warn!(target: "workbench", "ci watch did not start: {error}");
     }
@@ -1128,5 +1191,68 @@ mod watcher_store_tests {
             assert!(watcher_store(&host, &mut held).is_none());
             assert!(held.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn hibernated_idle_parks_with_zero_ticks_and_wakes_on_ci_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let host = WorkbenchState::for_profile(&path);
+        let coordinator = Arc::new(crate::lifecycle::LifecycleCoordinator::new(false));
+        coordinator.set_hibernated(true);
+        let ticks = Arc::new(AtomicUsize::new(0));
+
+        let worker_host = host.clone();
+        let worker_coord = Arc::clone(&coordinator);
+        let worker_ticks = Arc::clone(&ticks);
+        let handle = std::thread::spawn(move || {
+            drive_with_coordinator(
+                &worker_host,
+                &worker_coord,
+                Duration::from_millis(15),
+                |_watcher, _held| {
+                    worker_ticks.fetch_add(1, Ordering::SeqCst);
+                },
+            );
+        });
+
+        // Wait for the initial startup tick, then verify the hibernated idle loop
+        // parks indefinitely with zero additional ticks over > 8x sweep_period.
+        let start = Instant::now();
+        while ticks.load(Ordering::SeqCst) < 1 && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ticks.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(140));
+        assert_eq!(
+            ticks.load(Ordering::SeqCst),
+            1,
+            "hibernated idle ci_watch must not tick periodically"
+        );
+
+        // Signaling a CI attempt-branch registration wakes the loop immediately.
+        coordinator.wake_ci_watch();
+        let wake_start = Instant::now();
+        while ticks.load(Ordering::SeqCst) < 2 && wake_start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(ticks.load(Ordering::SeqCst), 2);
+        assert!(
+            wake_start.elapsed() < Duration::from_millis(500),
+            "wake_ci_watch should wake hibernated ci_watch immediately"
+        );
+
+        // Shutdown exits the loop promptly.
+        coordinator.set_shutting_down();
+        handle.join().unwrap();
     }
 }

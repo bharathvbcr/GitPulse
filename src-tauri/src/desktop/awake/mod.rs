@@ -67,8 +67,9 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MONITOR_TICK: Duration = Duration::from_secs(2);
-const IDLE_TICK: Duration = Duration::from_secs(15);
-const IDLE_AUTO_AGENTS_TICK: Duration = Duration::from_secs(5);
+/// Coarse safety reconciliation interval for `AutoAgents` mode so out-of-band
+/// crashes cannot leave sleep disabled or miss an agent launch.
+const AUTO_AGENTS_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 const SUDOERS_CACHE_TTL: Duration = Duration::from_secs(60);
 const PRIMARY_WIFI_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -166,6 +167,8 @@ struct AwakeInner {
     root_domain_watcher: Option<lid::mac::RootDomainInterestWatcher>,
     auto_idle_since: Option<Instant>,
     auto_start_suppressed_until_idle: bool,
+    last_work_reconcile_at: Option<Instant>,
+    last_work_busy: bool,
     lid_actions_applied: bool,
     cached_sudoers_installed: Option<(bool, Instant)>,
     last_primary_ssid: Option<String>,
@@ -203,6 +206,8 @@ impl AwakeInner {
             root_domain_watcher: None,
             auto_idle_since: None,
             auto_start_suppressed_until_idle: false,
+            last_work_reconcile_at: None,
+            last_work_busy: false,
             lid_actions_applied: false,
             cached_sudoers_installed: None,
             last_primary_ssid: None,
@@ -1233,36 +1238,130 @@ impl AwakeManager {
     }
 
     fn monitor_loop(self: Arc<Self>) {
+        self.monitor_loop_with_coordinator(crate::lifecycle::global(), None);
+    }
+
+    /// Runs the awake monitor loop subscribed to `coordinator`, optionally
+    /// invoking `on_idle_tick` on each idle pass (used by tests to assert zero
+    /// periodic wakeups while hibernated with no active work).
+    fn monitor_loop_with_coordinator(
+        self: Arc<Self>,
+        coordinator: &'static crate::lifecycle::LifecycleCoordinator,
+        on_idle_tick: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         let config_dir = { self.lock_inner().config_dir.clone() };
         let mut sensor = OsSensor::new(&config_dir);
+        let _file_watcher =
+            match crate::lifecycle::WorkFileWatcher::start_static(&config_dir, coordinator) {
+                Ok(w) => Some(w),
+                Err(err) => {
+                    log::debug!(
+                        target: "awake",
+                        "work file watcher unavailable for {}: {err}",
+                        config_dir.display()
+                    );
+                    None
+                }
+            };
+        let weak_self = Arc::downgrade(&self);
+        let _coord_guard = coordinator.register_wake_listener_static(Arc::new(move || {
+            if let Some(mgr) = weak_self.upgrade() {
+                mgr.notify_monitor();
+            }
+        }));
+
+        let mut last_work_gen: Option<u64> = None;
         while !self.shutdown_flag.load(Ordering::Acquire) {
+            let wake_gen = *self
+                .wake_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let snap = coordinator.snapshot();
+            if snap.shutting_down {
+                break;
+            }
+            let work_dirty = last_work_gen != Some(snap.work_gen);
+            last_work_gen = Some(snap.work_gen);
+
             if self.audio_reconnect_pending.swap(false, Ordering::AcqRel) {
                 self.restore_reconnected_audio();
             }
             let active = self.lock_inner().session.is_some();
             if active {
-                self.monitor_tick(&mut sensor);
+                self.monitor_tick(&mut sensor, work_dirty);
             } else {
-                self.idle_tick();
+                self.idle_tick(work_dirty, snap.active_work);
+                if let Some(ref cb) = on_idle_tick {
+                    cb();
+                }
             }
 
-            let still_active = self.lock_inner().session.is_some();
-            let timeout = if still_active {
-                MONITOR_TICK
-            } else if crate::tool_config::awake_settings().auto_agents_enabled {
-                IDLE_AUTO_AGENTS_TICK
-            } else {
-                IDLE_TICK
+            if self.shutdown_flag.load(Ordering::Acquire) {
+                break;
+            }
+            let (still_active, next_reassert, has_waiting_audio) = {
+                let inner = self.lock_inner();
+                (
+                    inner.session.is_some(),
+                    inner.brightness.next_reassert_in(Instant::now()),
+                    !inner.waiting_audio_devices.is_empty(),
+                )
             };
-            let guard = self
+            let after_snap = coordinator.snapshot();
+            if after_snap.shutting_down {
+                break;
+            }
+            let auto_agents_enabled = crate::tool_config::awake_settings().auto_agents_enabled;
+            let timeout: Option<Duration> = if still_active {
+                Some(MONITOR_TICK)
+            } else if let Some(reassert_in) = next_reassert {
+                Some(reassert_in.max(Duration::from_millis(50)))
+            } else if after_snap.hibernated && !after_snap.active_work && !has_waiting_audio {
+                // Park indefinitely while hibernated with no active work:
+                // coordinator pushes from sampler scans, workbench writes, and
+                // WorkFileWatcher wake `wake_cvar` immediately when work starts.
+                None
+            } else if auto_agents_enabled {
+                // Coarse safety reconciliation timer while awake/unhibernated.
+                Some(AUTO_AGENTS_RECONCILE_INTERVAL)
+            } else if has_waiting_audio {
+                Some(AUTO_AGENTS_RECONCILE_INTERVAL)
+            } else {
+                None
+            };
+
+            let mut guard = self
                 .wake_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let _ = self.wake_cvar.wait_timeout(guard, timeout);
+            match timeout {
+                None => {
+                    while *guard == wake_gen && !self.shutdown_flag.load(Ordering::Acquire) {
+                        guard = self
+                            .wake_cvar
+                            .wait(guard)
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                }
+                Some(limit) => {
+                    let deadline = Instant::now() + limit;
+                    while *guard == wake_gen && !self.shutdown_flag.load(Ordering::Acquire) {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        guard = self
+                            .wake_cvar
+                            .wait_timeout(guard, left)
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .0;
+                    }
+                }
+            }
         }
     }
 
-    fn idle_tick(self: &Arc<Self>) {
+    fn idle_tick(self: &Arc<Self>, work_dirty: bool, coordinator_active_work: bool) {
         self.restore_reconnected_audio();
         let display = PlatformDisplayDimmer::default();
         let keyboard = PlatformKeyboardBacklight::default();
@@ -1280,8 +1379,27 @@ impl AwakeManager {
 
         let config = crate::tool_config::awake_settings();
         if config.auto_agents_enabled && cfg!(target_os = "macos") {
-            let config_dir = { self.lock_inner().config_dir.clone() };
-            let busy = crate::sysload::sampler::active_agent_work_present(&config_dir);
+            let now = Instant::now();
+            let (config_dir, should_reconcile) = {
+                let inner = self.lock_inner();
+                let due = inner.last_work_reconcile_at.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= AUTO_AGENTS_RECONCILE_INTERVAL
+                });
+                (
+                    inner.config_dir.clone(),
+                    work_dirty || coordinator_active_work || due,
+                )
+            };
+            let busy = if should_reconcile {
+                let live_busy = coordinator_active_work
+                    || crate::sysload::sampler::active_agent_work_present(&config_dir);
+                let mut inner = self.lock_inner();
+                inner.last_work_reconcile_at = Some(now);
+                inner.last_work_busy = live_busy;
+                live_busy
+            } else {
+                self.lock_inner().last_work_busy
+            };
             let should_start = {
                 let mut inner = self.lock_inner();
                 if !busy {
@@ -1299,7 +1417,7 @@ impl AwakeManager {
         }
     }
 
-    fn monitor_tick(&self, sensor: &mut OsSensor) {
+    fn monitor_tick(&self, sensor: &mut OsSensor, work_dirty: bool) {
         let config = crate::tool_config::awake_settings();
         let config_dir = { self.lock_inner().config_dir.clone() };
         let sample = sensor.sample();
@@ -1350,7 +1468,27 @@ impl AwakeManager {
             idle_grace_secs, ..
         } = auto_mode_info
         {
-            let busy = crate::sysload::sampler::active_agent_work_present(&config_dir);
+            let reconcile_interval =
+                AUTO_AGENTS_RECONCILE_INTERVAL.min(Duration::from_secs(idle_grace_secs.max(1)));
+            let should_reconcile = {
+                let inner = self.lock_inner();
+                work_dirty
+                    || inner
+                        .last_work_reconcile_at
+                        .is_none_or(|at| now.saturating_duration_since(at) >= reconcile_interval)
+                    || inner.auto_idle_since.is_some_and(|since| {
+                        now.saturating_duration_since(since) >= Duration::from_secs(idle_grace_secs)
+                    })
+            };
+            let busy = if should_reconcile {
+                let live_busy = crate::sysload::sampler::active_agent_work_present(&config_dir);
+                let mut inner = self.lock_inner();
+                inner.last_work_reconcile_at = Some(now);
+                inner.last_work_busy = live_busy;
+                live_busy
+            } else {
+                self.lock_inner().last_work_busy
+            };
             let mut inner = self.lock_inner();
             if busy {
                 inner.auto_idle_since = None;
@@ -2659,5 +2797,62 @@ mod tests {
                 Some(EndOutcome::Restored)
             );
         }
+    }
+
+    #[test]
+    fn hibernated_idle_monitor_parks_with_zero_periodic_ticks_and_wakes_on_work_file_event() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mgr = Arc::new(AwakeManager::new(dir.path().to_path_buf()));
+        let coord: &'static crate::lifecycle::LifecycleCoordinator =
+            Box::leak(Box::new(crate::lifecycle::LifecycleCoordinator::new(false)));
+        coord.set_hibernated(true);
+
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let t_mgr = Arc::clone(&mgr);
+        let t_ticks = Arc::clone(&ticks);
+        let handle = std::thread::spawn(move || {
+            t_mgr.monitor_loop_with_coordinator(
+                coord,
+                Some(Arc::new(move || {
+                    t_ticks.fetch_add(1, Ordering::AcqRel);
+                })),
+            );
+        });
+
+        let wait_for = |target: usize| {
+            let start = Instant::now();
+            while ticks.load(Ordering::Acquire) < target && start.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                ticks.load(Ordering::Acquire) >= target,
+                "expected at least {target} idle ticks, got {}",
+                ticks.load(Ordering::Acquire)
+            );
+        };
+
+        // Initial idle tick runs once, then parks indefinitely while hibernated with no active work.
+        wait_for(1);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            ticks.load(Ordering::Acquire),
+            1,
+            "awake idle monitor must not tick periodically while hibernated with no active work"
+        );
+
+        // Writing session-ledger.jsonl wakes WorkFileWatcher -> LifecycleCoordinator -> awake's wake_cvar.
+        std::fs::write(
+            dir.path()
+                .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE),
+            b"{\"row_id\":\"agent-1\",\"end_state\":\"running\",\"launcher\":\"claude\"}\n",
+        )
+        .expect("write session ledger");
+        wait_for(2);
+
+        mgr.shutdown_manager();
+        handle.join().expect("awake monitor thread joined");
     }
 }

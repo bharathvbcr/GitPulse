@@ -331,6 +331,12 @@ fn could_not_run_record(item_id: &str, request: &str, target: &Target, why: &str
 }
 
 impl Driver {
+    /// Whether any verification attempt is in flight or a landed-commit pass is
+    /// awaiting its retry window.
+    pub(crate) fn has_in_flight(&self) -> bool {
+        !self.attempts.is_empty() || !self.landed_held.is_empty()
+    }
+
     /// One pass over the held cards. Never panics on a bad card: each card's
     /// failure is that card's only.
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
@@ -1144,19 +1150,66 @@ pub(crate) fn driver_store(
     held.as_ref().map(|(store, _)| store)
 }
 
+/// Runs the verification driver loop against `coordinator`, parking
+/// indefinitely while hibernated with zero in-flight verifications and waking
+/// immediately on domain wake signals, store writes, un-hibernation, or shutdown.
+pub(crate) fn drive_with_coordinator(
+    host: &WorkbenchState,
+    coordinator: &crate::lifecycle::LifecycleCoordinator,
+    sweep_period: Duration,
+    mut on_sweep: impl FnMut(&mut Driver, &mut Option<(Store, FileId)>),
+) {
+    let mut driver = Driver::default();
+    let mut own: Option<(Store, FileId)> = None;
+    let mut last_verification_gen = coordinator.snapshot().verification_gen;
+    let mut initial_sweep_done = false;
+    while host.check_open().is_ok() {
+        let snap = coordinator.snapshot();
+        if snap.shutting_down {
+            break;
+        }
+        let domain_woke = snap.verification_gen != last_verification_gen;
+        if snap.hibernated
+            && !driver.has_in_flight()
+            && !snap.active_work
+            && initial_sweep_done
+            && !domain_woke
+        {
+            coordinator.wait_indefinitely(snap.generation);
+            continue;
+        }
+        last_verification_gen = snap.verification_gen;
+        initial_sweep_done = true;
+        on_sweep(&mut driver, &mut own);
+        if host.check_open().is_err() {
+            break;
+        }
+        let after = coordinator.snapshot();
+        if after.shutting_down {
+            break;
+        }
+        if after.hibernated
+            && !driver.has_in_flight()
+            && !after.active_work
+            && after.verification_gen == last_verification_gen
+        {
+            coordinator.wait_indefinitely(after.generation);
+        } else {
+            coordinator.wait_timeout(snap.generation, sweep_period);
+        }
+    }
+}
+
 /// Start the driver thread. A thread that fails to start costs automatic
 /// verification only: the Verify action still works.
 pub(crate) fn install(host: WorkbenchState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-verification", move || {
         let backend = HostBackend(host.clone());
-        let mut driver = Driver::default();
-        // Its own connection: a sweep waits on the sidecar, and the
-        // board's reads must not queue behind that.
-        let mut own: Option<(Store, FileId)> = None;
-        while host.check_open().is_ok() {
+        let coordinator = crate::lifecycle::global();
+        drive_with_coordinator(&host, coordinator, SWEEP_PERIOD, |driver, own| {
             match host.ensure_existing_profile_upgraded() {
                 Ok(true) => {
-                    if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
+                    if let Some(open) = driver_store(host.profile_path().ok(), own) {
                         let report = driver.sweep(open, &backend);
                         if report != Report::default() {
                             log::info!(target: "workbench", "verification driver: {report:?}");
@@ -1164,10 +1217,10 @@ pub(crate) fn install(host: WorkbenchState) {
                     }
                 }
                 Ok(false) => {
-                    own = None;
+                    *own = None;
                 }
                 Err(error) => {
-                    own = None;
+                    *own = None;
                     log::warn!(
                         target: "workbench",
                         "verification driver waiting on profile gate: {}: {}",
@@ -1176,8 +1229,7 @@ pub(crate) fn install(host: WorkbenchState) {
                     );
                 }
             }
-            std::thread::sleep(SWEEP_PERIOD);
-        }
+        });
     }) {
         log::warn!(target: "workbench", "verification driver did not start: {error}");
     }
@@ -1186,3 +1238,65 @@ pub(crate) fn install(host: WorkbenchState) {
 #[cfg(test)]
 #[path = "verification_driver_measure.rs"]
 mod measure;
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn hibernated_idle_parks_with_zero_sweeps_and_wakes_on_review_signal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = WorkbenchState::for_profile(&dir.path().join("workbench.sqlite"));
+        let coord = Arc::new(crate::lifecycle::LifecycleCoordinator::new(false));
+        coord.set_hibernated(true);
+        let sweeps = Arc::new(AtomicUsize::new(0));
+
+        let t_host = host.clone();
+        let t_coord = Arc::clone(&coord);
+        let t_sweeps = Arc::clone(&sweeps);
+        let handle = std::thread::spawn(move || {
+            drive_with_coordinator(&t_host, &t_coord, Duration::from_millis(25), |_, _| {
+                t_sweeps.fetch_add(1, Ordering::AcqRel);
+            });
+        });
+
+        let wait_for = |target: usize| {
+            let start = Instant::now();
+            while sweeps.load(Ordering::Acquire) < target
+                && start.elapsed() < Duration::from_millis(500)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                sweeps.load(Ordering::Acquire) >= target,
+                "expected at least {target} sweeps within 500ms, got {}",
+                sweeps.load(Ordering::Acquire)
+            );
+        };
+
+        // Initial sweep runs once, then parks indefinitely while hibernated with zero in-flight work.
+        wait_for(1);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            sweeps.load(Ordering::Acquire),
+            1,
+            "verification_driver must not tick periodically while hibernated with no in-flight work"
+        );
+
+        // Domain wake (e.g. task moved to review) wakes immediately (< 500 ms).
+        coord.wake_verification();
+        wait_for(2);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(sweeps.load(Ordering::Acquire), 2);
+
+        // Workbench WAL / store write wake also wakes immediately.
+        coord.wake_workbench();
+        wait_for(3);
+
+        host.shutdown();
+        coord.wake_all();
+        handle.join().expect("verification_driver thread joined");
+    }
+}

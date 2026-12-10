@@ -58,6 +58,7 @@ pub mod isolation;
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
+pub mod lifecycle;
 pub mod limits;
 pub mod listeners;
 #[cfg(unix)]

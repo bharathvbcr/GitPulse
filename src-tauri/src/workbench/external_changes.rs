@@ -33,8 +33,6 @@ pub mod bench_seam;
 use super::store_probe::{ChangeProbe, FileId};
 use super::WorkbenchState;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tauri::{Emitter, Manager};
 
@@ -51,102 +49,18 @@ const VERIFY_EVERY: Duration = Duration::from_secs(30);
 /// "racy" rule git applies to its index.
 const RACY: Duration = Duration::from_secs(2);
 
-/// What the loop waits on: the window's state as events have said it, and a
-/// counter that moves on every such event (and on shutdown).
-///
-/// The counter is what makes a wait safe. The loop reads it *before* it looks
-/// at the window and waits for it to differ from what it read, so an event that
-/// lands anywhere after that read either shows in the look or ends the wait at
-/// once; there is no gap for it to fall through. The wait runs to a deadline
-/// around a condition variable, so a spurious wakeup is only a re-check.
-pub(crate) struct Beacon {
-    on_screen: AtomicBool,
-    /// Moves on every event. Held while `on_screen` is written, so the two
-    /// are never seen out of step by [`Beacon::correct`].
-    generation: Mutex<u64>,
-    moved: Condvar,
-}
-
-impl Beacon {
-    /// `on_screen` is the state before any event has said otherwise.
-    pub(crate) const fn new(on_screen: bool) -> Self {
-        Self {
-            on_screen: AtomicBool::new(on_screen),
-            generation: Mutex::new(0),
-            moved: Condvar::new(),
-        }
-    }
-
-    /// An event said the window is, or is not, on screen. Every event counts,
-    /// including one that repeats the current state, because a real query that
-    /// is in flight may have read the state before it.
-    pub(crate) fn set_on_screen(&self, on_screen: bool) {
-        let mut generation = crate::supervisor::lock_or_recover(&self.generation);
-        self.on_screen.store(on_screen, Ordering::Release);
-        *generation = generation.wrapping_add(1);
-        self.moved.notify_all();
-    }
-
-    /// Ends the wait without a window event: the host is shutting down.
-    pub(crate) fn wake(&self) {
-        let mut generation = crate::supervisor::lock_or_recover(&self.generation);
-        *generation = generation.wrapping_add(1);
-        self.moved.notify_all();
-    }
-
-    fn on_screen(&self) -> bool {
-        self.on_screen.load(Ordering::Acquire)
-    }
-
-    fn generation(&self) -> u64 {
-        *crate::supervisor::lock_or_recover(&self.generation)
-    }
-
-    /// Replaces the state with a real query's answer, unless an event arrived
-    /// after `seen`: that event is newer than the answer.
-    fn correct(&self, seen: u64, real: bool) {
-        let generation = crate::supervisor::lock_or_recover(&self.generation);
-        if *generation == seen {
-            self.on_screen.store(real, Ordering::Release);
-        }
-    }
-
-    /// Blocks until the counter differs from `seen` or `timeout` passes, and
-    /// says whether it moved.
-    fn wait(&self, seen: u64, timeout: Duration) -> bool {
-        let deadline = Instant::now().checked_add(timeout);
-        let mut generation = crate::supervisor::lock_or_recover(&self.generation);
-        loop {
-            if *generation != seen {
-                return true;
-            }
-            let left = deadline.map_or(timeout, |at| at.saturating_duration_since(Instant::now()));
-            if left.is_zero() {
-                return false;
-            }
-            generation = self
-                .moved
-                .wait_timeout(generation, left)
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .0;
-        }
-    }
-}
-
-/// The window's state as events have last said it. Starts true because the
-/// window is created visible; `--background` launches say otherwise as soon as
-/// they hide it.
-static BEACON: Beacon = Beacon::new(true);
+/// Shared lifecycle coordinator used as the external-changes wait beacon.
+pub(crate) type Beacon = crate::lifecycle::LifecycleCoordinator;
 
 /// Records that the main window was shown, focused or hidden, and wakes the
 /// loop if it is waiting out a hidden window.
 pub(crate) fn note_main_window_on_screen(on_screen: bool) {
-    BEACON.set_on_screen(on_screen);
+    crate::lifecycle::global().set_window_on_screen(on_screen);
 }
 
 /// Wakes the loop so it sees that the host closed.
 pub(crate) fn wake() {
-    BEACON.wake();
+    crate::lifecycle::global().wake_all();
 }
 
 /// The window's state for the polling loop: the last event's word, replaced by
@@ -192,7 +106,7 @@ pub(crate) fn install(app: &tauri::AppHandle) {
                 watcher: Watcher::default(),
                 retention: super::retention::Retention::new(),
             },
-            &BEACON,
+            crate::lifecycle::global(),
         )
     }) {
         log::warn!(target: "workbench", "external change watcher did not start: {error}");
@@ -221,6 +135,10 @@ pub(crate) trait Env {
     fn wait(&mut self, beacon: &Beacon, seen: u64, timeout: Duration) {
         beacon.wait(seen, timeout);
     }
+    /// Parks indefinitely while hibernated until `beacon` moves past `seen`.
+    fn wait_hibernated(&mut self, beacon: &Beacon, seen: u64) {
+        beacon.wait_indefinitely(seen);
+    }
 }
 
 /// The loop: retention, then a presence check, then either a pass or a wait.
@@ -241,6 +159,10 @@ pub(crate) fn drive(env: &mut impl Env, beacon: &Beacon) {
         let seen = beacon.generation();
         if !env.is_open() {
             break;
+        }
+        if beacon.is_hibernated() {
+            env.wait_hibernated(beacon, seen);
+            continue;
         }
         let now = env.now();
         env.retention_tick(now);
@@ -970,7 +892,7 @@ mod tests {
     #[test]
     fn the_counter_wraps_without_losing_a_wakeup() {
         let beacon = Beacon::new(false);
-        *beacon.generation.lock().unwrap() = u64::MAX;
+        beacon.set_generation_for_test(u64::MAX);
         let seen = beacon.generation();
         beacon.wake();
         assert_eq!(beacon.generation(), 0);
@@ -980,13 +902,8 @@ mod tests {
     #[test]
     fn a_poisoned_beacon_still_wakes_and_waits() {
         let beacon = std::sync::Arc::new(Beacon::new(false));
-        let poisoner = std::sync::Arc::clone(&beacon);
-        let _ = std::thread::spawn(move || {
-            let _held = poisoner.generation.lock().unwrap();
-            panic!("poison the beacon");
-        })
-        .join();
-        assert!(beacon.generation.is_poisoned());
+        beacon.poison_for_test();
+        assert!(beacon.is_poisoned_for_test());
         let seen = beacon.generation();
         assert!(!beacon.wait(seen, Duration::from_millis(5)));
         beacon.set_on_screen(true);
@@ -1191,5 +1108,70 @@ mod tests {
             "the show after the burst was slept through"
         );
         looped.stop();
+    }
+
+    #[test]
+    fn hibernated_parks_indefinitely_without_polling_or_querying_window() {
+        let beacon = std::sync::Arc::new(Beacon::new(false));
+        beacon.set_hibernated(true);
+        let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        struct HibEnv {
+            open: std::sync::Arc<std::sync::atomic::AtomicBool>,
+            polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Env for HibEnv {
+            fn is_open(&self) -> bool {
+                self.open.load(std::sync::atomic::Ordering::Acquire)
+            }
+            fn now(&self) -> Instant {
+                Instant::now()
+            }
+            fn retention_tick(&mut self, _now: Instant) {}
+            fn retention_next_in(&self, _now: Instant) -> Duration {
+                Duration::from_secs(60)
+            }
+            fn query_window(&self) -> bool {
+                self.queries
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                true
+            }
+            fn poll(&mut self) -> Result<bool, String> {
+                self.polls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(false)
+            }
+            fn announce(&self) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let t_beacon = std::sync::Arc::clone(&beacon);
+        let mut env = HibEnv {
+            open: std::sync::Arc::clone(&open),
+            polls: std::sync::Arc::clone(&polls),
+            queries: std::sync::Arc::clone(&queries),
+        };
+        let handle = std::thread::spawn(move || super::drive(&mut env, &t_beacon));
+
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::Acquire), 0);
+        assert_eq!(queries.load(std::sync::atomic::Ordering::Acquire), 0);
+
+        beacon.set_hibernated(false);
+        beacon.set_on_screen(true);
+        let start = Instant::now();
+        while polls.load(std::sync::atomic::Ordering::Acquire) == 0
+            && start.elapsed() < Duration::from_millis(500)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(polls.load(std::sync::atomic::Ordering::Acquire) >= 1);
+
+        open.store(false, std::sync::atomic::Ordering::Release);
+        beacon.wake();
+        handle.join().expect("external_changes thread joined");
     }
 }

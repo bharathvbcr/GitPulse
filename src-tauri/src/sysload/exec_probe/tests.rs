@@ -214,3 +214,79 @@ fn the_latency_serializes_with_its_median_count_and_flag() {
         serde_json::json!({ "median_ms": 1360, "n": 12, "slow": true })
     );
 }
+
+#[test]
+fn hibernated_idle_parks_with_zero_probes_and_wakes_immediately_on_active_work_or_resume() {
+    use std::sync::atomic::AtomicUsize;
+
+    let coord = Arc::new(crate::lifecycle::LifecycleCoordinator::new(false));
+    coord.set_hibernated(true);
+    let window = Arc::new(Mutex::new(Window::default()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let probes = Arc::new(AtomicUsize::new(0));
+
+    let t_coord = Arc::clone(&coord);
+    let t_window = Arc::clone(&window);
+    let t_stop = Arc::clone(&stop);
+    let t_probes = Arc::clone(&probes);
+    let handle = std::thread::spawn(move || {
+        run_loop(
+            &t_window,
+            &t_stop,
+            &t_coord,
+            Duration::from_millis(25),
+            &Instant::now,
+            &mut || {
+                t_probes.fetch_add(1, Ordering::AcqRel);
+                ms(5)
+            },
+        );
+    });
+
+    // While hibernated with no active work, zero probes run even over multiple cadences.
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        probes.load(Ordering::Acquire),
+        0,
+        "exec_probe must not tick while hibernated with no active work"
+    );
+
+    // Signaling active work wakes exec_probe immediately (< 500 ms).
+    let wake_start = Instant::now();
+    coord.set_active_work(true);
+    while probes.load(Ordering::Acquire) == 0 && wake_start.elapsed() < Duration::from_millis(500) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        probes.load(Ordering::Acquire) >= 1,
+        "exec_probe should wake within 500ms when active_work becomes true"
+    );
+
+    // Clearing active work while still hibernated re-parks exec_probe.
+    coord.set_active_work(false);
+    std::thread::sleep(Duration::from_millis(40));
+    let parked_count = probes.load(Ordering::Acquire);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        probes.load(Ordering::Acquire),
+        parked_count,
+        "exec_probe should re-park when active_work clears while hibernated"
+    );
+
+    // Un-hibernating wakes exec_probe immediately.
+    let resume_start = Instant::now();
+    coord.set_hibernated(false);
+    while probes.load(Ordering::Acquire) == parked_count
+        && resume_start.elapsed() < Duration::from_millis(500)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        probes.load(Ordering::Acquire) > parked_count,
+        "exec_probe should wake within 500ms on resume from hibernation"
+    );
+
+    stop.store(true, Ordering::Release);
+    coord.wake_all();
+    handle.join().expect("exec_probe thread joined cleanly");
+}
