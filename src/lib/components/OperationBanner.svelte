@@ -173,6 +173,97 @@
   </div>
 {:else if operation}
   {@const guidance = nextStep(operation, { inConflictEditor })}
+  {#snippet warningsList(marginClass: string)}
+    {#if operation?.warnings && operation.warnings.length > 0}
+      <!--
+        A degraded read is shown, not swallowed: the difference between
+        "no conflicts" and "the conflict list could not be read" decides
+        whether continuing is safe.
+      -->
+      <ul class="{marginClass} space-y-0.5">
+        {#each keyedList(operation.warnings, (warning) => warning) as { item: warning, key: renderKey } (renderKey)}
+          <li class="flex items-start gap-1.5 text-meta text-warn">
+            <TriangleAlert size={11} class="mt-0.5 shrink-0" />
+            <span class="min-w-0 wrap-break-word">{warning}</span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  {/snippet}
+
+  {#snippet actionButtons(op: NonNullable<typeof operation>)}
+    {#if op.kind === "Bisect"}
+      <button
+        type="button"
+        onclick={() => void markBisect("good")}
+        disabled={busy !== null || bisectBusy !== null}
+        data-testid="bisect-good"
+        title="Mark current commit as good (git bisect good)"
+        class="gp-btn"
+        data-size="sm"
+        data-variant="primary"
+      >
+        {#if bisectBusy === "good"}<LoaderCircle size={11} class="animate-spin" />{/if}
+        <span>Good</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => void markBisect("bad")}
+        disabled={busy !== null || bisectBusy !== null}
+        data-testid="bisect-bad"
+        title="Mark current commit as bad (git bisect bad)"
+        class="gp-btn"
+        data-size="sm"
+        data-variant="danger"
+      >
+        {#if bisectBusy === "bad"}<LoaderCircle size={11} class="animate-spin" />{/if}
+        <span>Bad</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => void markBisect("skip")}
+        disabled={busy !== null || bisectBusy !== null}
+        data-testid="bisect-skip"
+        title="Skip untestable commit (git bisect skip)"
+        class="gp-btn"
+        data-size="sm"
+      >
+        {#if bisectBusy === "skip"}<LoaderCircle size={11} class="animate-spin" />{/if}
+        <span>Skip</span>
+      </button>
+    {/if}
+    {#each actions as action (action)}
+      {@const label = actionLabel(op.kind, action)}
+      {@const isArmed = armed === action}
+      <button
+        type="button"
+        onclick={() => activate(action)}
+        disabled={busy !== null || bisectBusy !== null}
+        title={actionConsequence(op.kind, action)}
+        aria-label={armedLabel(label, isArmed)}
+        class="gp-btn"
+        data-size="sm"
+        data-variant={action === 'continue' ? 'primary' : isArmed ? 'danger' : undefined}
+      >
+        {#if busy === action}
+          <LoaderCircle size={11} class="animate-spin" />
+        {/if}
+        <span>{armedLabel(label, isArmed)}</span>
+      </button>
+    {/each}
+
+    {#if armed}
+      <button
+        type="button"
+        onclick={() => (armed = null)}
+        class="gp-btn"
+        data-size="sm"
+      >
+        Cancel
+      </button>
+    {/if}
+  {/snippet}
+
   {#if compact}
     <div
       class="gp-card gp-pop rounded-lg bg-accent/6 px-3 py-1.5"
@@ -194,89 +285,11 @@
           {guidance}
         </span>
         <div class="ml-auto flex shrink-0 flex-wrap items-center gap-1.5">
-          {#if operation.kind === "Bisect"}
-            <button
-              type="button"
-              onclick={() => void markBisect("good")}
-              disabled={busy !== null || bisectBusy !== null}
-              data-testid="bisect-good"
-              title="Mark current commit as good (git bisect good)"
-              class="gp-btn"
-              data-size="sm"
-              data-variant="primary"
-            >
-              {#if bisectBusy === "good"}<LoaderCircle size={11} class="animate-spin" />{/if}
-              <span>Good</span>
-            </button>
-            <button
-              type="button"
-              onclick={() => void markBisect("bad")}
-              disabled={busy !== null || bisectBusy !== null}
-              data-testid="bisect-bad"
-              title="Mark current commit as bad (git bisect bad)"
-              class="gp-btn"
-              data-size="sm"
-              data-variant="danger"
-            >
-              {#if bisectBusy === "bad"}<LoaderCircle size={11} class="animate-spin" />{/if}
-              <span>Bad</span>
-            </button>
-            <button
-              type="button"
-              onclick={() => void markBisect("skip")}
-              disabled={busy !== null || bisectBusy !== null}
-              data-testid="bisect-skip"
-              title="Skip untestable commit (git bisect skip)"
-              class="gp-btn"
-              data-size="sm"
-            >
-              {#if bisectBusy === "skip"}<LoaderCircle size={11} class="animate-spin" />{/if}
-              <span>Skip</span>
-            </button>
-          {/if}
-          {#each actions as action (action)}
-            {@const label = actionLabel(operation.kind, action)}
-            {@const isArmed = armed === action}
-            <button
-              type="button"
-              onclick={() => activate(action)}
-              disabled={busy !== null || bisectBusy !== null}
-              title={actionConsequence(operation.kind, action)}
-              aria-label={armedLabel(label, isArmed)}
-              class="gp-btn"
-              data-size="sm"
-              data-variant={action === 'continue' ? 'primary' : isArmed ? 'danger' : undefined}
-            >
-              {#if busy === action}
-                <LoaderCircle size={11} class="animate-spin" />
-              {/if}
-              <span>{armedLabel(label, isArmed)}</span>
-            </button>
-          {/each}
-
-          {#if armed}
-            <button
-              type="button"
-              onclick={() => (armed = null)}
-              class="gp-btn"
-              data-size="sm"
-            >
-              Cancel
-            </button>
-          {/if}
+          {@render actionButtons(operation)}
         </div>
       </div>
 
-      {#if operation.warnings && operation.warnings.length > 0}
-        <ul class="mt-1 space-y-0.5">
-          {#each keyedList(operation.warnings, (warning) => warning) as { item: warning, key: renderKey } (renderKey)}
-            <li class="flex items-start gap-1.5 text-meta text-warn">
-              <TriangleAlert size={11} class="mt-0.5 shrink-0" />
-              <span class="min-w-0 wrap-break-word">{warning}</span>
-            </li>
-          {/each}
-        </ul>
-      {/if}
+      {@render warningsList("mt-1")}
 
       {#if bisectMessage}
         <pre class="mt-1 max-h-24 overflow-auto rounded border border-edge bg-background/70 px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap" data-testid="bisect-output">{bisectMessage}</pre>
@@ -314,21 +327,7 @@
             </p>
           {/if}
 
-          {#if operation.warnings && operation.warnings.length > 0}
-            <!--
-              A degraded read is shown, not swallowed: the difference between
-              "no conflicts" and "the conflict list could not be read" decides
-              whether continuing is safe.
-            -->
-            <ul class="mt-1.5 space-y-0.5">
-              {#each keyedList(operation.warnings, (warning) => warning) as { item: warning, key: renderKey } (renderKey)}
-                <li class="flex items-start gap-1.5 text-meta text-warn">
-                  <TriangleAlert size={11} class="mt-0.5 shrink-0" />
-                  <span class="min-w-0 wrap-break-word">{warning}</span>
-                </li>
-              {/each}
-            </ul>
-          {/if}
+          {@render warningsList("mt-1.5")}
 
           {#if bisectMessage}
             <pre class="mt-1.5 max-h-24 overflow-auto rounded border border-edge bg-background/70 px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap" data-testid="bisect-output">{bisectMessage}</pre>
@@ -339,76 +338,7 @@
           {/if}
 
           <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
-            {#if operation.kind === "Bisect"}
-              <button
-                type="button"
-                onclick={() => void markBisect("good")}
-                disabled={busy !== null || bisectBusy !== null}
-                data-testid="bisect-good"
-                title="Mark current commit as good (git bisect good)"
-                class="gp-btn"
-                data-size="sm"
-                data-variant="primary"
-              >
-                {#if bisectBusy === "good"}<LoaderCircle size={11} class="animate-spin" />{/if}
-                <span>Good</span>
-              </button>
-              <button
-                type="button"
-                onclick={() => void markBisect("bad")}
-                disabled={busy !== null || bisectBusy !== null}
-                data-testid="bisect-bad"
-                title="Mark current commit as bad (git bisect bad)"
-                class="gp-btn"
-                data-size="sm"
-                data-variant="danger"
-              >
-                {#if bisectBusy === "bad"}<LoaderCircle size={11} class="animate-spin" />{/if}
-                <span>Bad</span>
-              </button>
-              <button
-                type="button"
-                onclick={() => void markBisect("skip")}
-                disabled={busy !== null || bisectBusy !== null}
-                data-testid="bisect-skip"
-                title="Skip untestable commit (git bisect skip)"
-                class="gp-btn"
-                data-size="sm"
-              >
-                {#if bisectBusy === "skip"}<LoaderCircle size={11} class="animate-spin" />{/if}
-                <span>Skip</span>
-              </button>
-            {/if}
-            {#each actions as action (action)}
-              {@const label = actionLabel(operation.kind, action)}
-              {@const isArmed = armed === action}
-              <button
-                type="button"
-                onclick={() => activate(action)}
-                disabled={busy !== null || bisectBusy !== null}
-                title={actionConsequence(operation.kind, action)}
-                aria-label={armedLabel(label, isArmed)}
-                class="gp-btn"
-                data-size="sm"
-                data-variant={action === 'continue' ? 'primary' : isArmed ? 'danger' : undefined}
-              >
-                {#if busy === action}
-                  <LoaderCircle size={11} class="animate-spin" />
-                {/if}
-                <span>{armedLabel(label, isArmed)}</span>
-              </button>
-            {/each}
-
-            {#if armed}
-              <button
-                type="button"
-                onclick={() => (armed = null)}
-                class="gp-btn"
-                data-size="sm"
-              >
-                Cancel
-              </button>
-            {/if}
+            {@render actionButtons(operation)}
           </div>
 
           {#if armed}
