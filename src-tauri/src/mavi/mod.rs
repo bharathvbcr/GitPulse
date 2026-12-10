@@ -44,7 +44,7 @@ use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 pub use session::MaviBackend;
 use session::{MaviSummary, MaviTarget, Session};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -355,6 +355,72 @@ fn ssh_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
     command
 }
 
+/// Injects the minted Mavi session identity and build-lease wrapper overrides
+/// onto a local `Command` after [`command_for`] has stripped inherited session
+/// credentials.
+fn apply_local_command_env(
+    command: &mut Command,
+    session_id: &str,
+    config_dir: Option<&Path>,
+    lease_enabled: bool,
+) {
+    command.env(crate::alerts::bridge::SESSION_ENV, session_id);
+    command.env(crate::alerts::bridge::LEGACY_SESSION_ENV, session_id);
+    let existing_path = command
+        .get_envs()
+        .find(|(name, _)| *name == "PATH")
+        .and_then(|(_, value)| value.map(std::ffi::OsStr::to_os_string))
+        .or_else(|| std::env::var_os("PATH"));
+    for (name, value) in
+        crate::sysload::lease::launch_env(config_dir, existing_path.as_deref(), lease_enabled)
+    {
+        match value {
+            Some(value) => {
+                command.env(name, value);
+            }
+            None => {
+                command.env_remove(name);
+            }
+        }
+    }
+}
+
+/// Injects the minted Mavi session identity and build-lease wrapper overrides
+/// into a local backend environment map (Codex or ACP).
+fn apply_local_map_env(
+    env: &mut BTreeMap<String, String>,
+    session_id: &str,
+    fallback_path: Option<&std::ffi::OsStr>,
+    config_dir: Option<&Path>,
+    lease_enabled: bool,
+) {
+    env.insert(
+        crate::alerts::bridge::SESSION_ENV.to_owned(),
+        session_id.to_owned(),
+    );
+    env.insert(
+        crate::alerts::bridge::LEGACY_SESSION_ENV.to_owned(),
+        session_id.to_owned(),
+    );
+    let existing_path = env
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| fallback_path.map(std::ffi::OsStr::to_os_string))
+        .or_else(|| std::env::var_os("PATH"));
+    for (name, value) in
+        crate::sysload::lease::launch_env(config_dir, existing_path.as_deref(), lease_enabled)
+    {
+        match value {
+            Some(value) => {
+                env.insert(name.to_owned(), value.to_string_lossy().into_owned());
+            }
+            None => {
+                env.remove(name);
+            }
+        }
+    }
+}
+
 fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     let dir =
         std::fs::canonicalize(repo_path).map_err(|_| "That folder does not exist.".to_string())?;
@@ -405,6 +471,8 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
+            crate::sysload::admit(crate::sysload::Site::MaviStart, &root_text)
+                .map_err(|refused| CommandError::plain(refused.message()))?;
             let cmd = if let Some(args) = &claude_command_args {
                 let (program, path) = resolve("claude")?;
                 let mut command = command_for(&program, path);
@@ -532,10 +600,16 @@ fn start(
         crate::workbench::terminal_command::validate_model_id("model", m)?;
     }
 
+    let lease_config = crate::tool_config::default_config_dir();
+    let lease_enabled = crate::sysload::lease::should_inject_for_launch();
+
     let session = match request.backend {
         MaviBackend::Claude => {
             let args = claude_command_args.expect("claude args built");
-            let command = claude_command.expect("claude command built");
+            let mut command = claude_command.expect("claude command built");
+            if matches!(target, MaviTarget::Local { .. }) {
+                apply_local_command_env(&mut command, &id, lease_config.as_deref(), lease_enabled);
+            }
             let mut history = earlier_turns(&request, &target)?;
             history.resumed = resume_id;
             let reconnect = match &target {
@@ -589,12 +663,19 @@ fn start(
                 .or_else(|| resume_id.clone());
             let (cfg, transport) = match &target {
                 MaviTarget::Local { root } => {
-                    let (program, _) = resolve("codex")?;
+                    let (program, path) = resolve("codex")?;
                     let mut cfg =
                         crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
                     cfg.program = PathBuf::from(program);
                     cfg.approval_policy = approval_policy;
                     cfg.sandbox_mode = sandbox_mode;
+                    apply_local_map_env(
+                        &mut cfg.env,
+                        &id,
+                        path.as_deref(),
+                        lease_config.as_deref(),
+                        lease_enabled,
+                    );
                     (cfg, codex::CodexTransport::Local)
                 }
                 MaviTarget::Ssh { host, dir } => {
@@ -647,7 +728,7 @@ fn start(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .or_else(|| resume_id.clone());
-            let (cfg, transport, cwd) = if let Some(launcher_id) = launcher_id {
+            let (mut cfg, transport, cwd) = if let Some(launcher_id) = launcher_id {
                 let profile =
                     crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
                         CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
@@ -706,6 +787,22 @@ fn start(
                     "Select an ACP harness or custom launcher profile first.",
                 ));
             };
+            // Local ACP agents carry the session id and build-lease env; SSH
+            // ones run on the remote host and are not gated here.
+            if matches!(target, MaviTarget::Local { .. }) {
+                let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+                let fallback_path = crate::engine::process::extended_child_path(
+                    std::env::var_os("PATH").as_deref(),
+                    home.as_deref(),
+                );
+                apply_local_map_env(
+                    &mut cfg.env,
+                    &id,
+                    fallback_path.as_deref(),
+                    lease_config.as_deref(),
+                    lease_enabled,
+                );
+            }
             Session::spawn_acp(
                 id.clone(),
                 launcher_id.map(str::to_owned),
@@ -1794,5 +1891,153 @@ mod tests {
                 "{mode} must be refused on SSH"
             );
         }
+    }
+
+    #[test]
+    fn local_mavi_start_is_refused_under_critical_host_pressure() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init"]);
+        let repo_str = repo.to_string_lossy().into_owned();
+        let preview = crate::repository_trust::inspect(&repo_str).unwrap();
+        crate::repository_trust::grant(&repo_str, &preview.identity, false).unwrap();
+
+        let _pressed = crate::sysload::inject_governor(
+            crate::sysload::GovernorInput::test_pressure(crate::sysload::Level::Critical),
+        );
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+
+        for backend in [MaviBackend::Claude, MaviBackend::Codex, MaviBackend::Acp] {
+            let mut req = request("ask", false);
+            req.repo_path = Some(repo_str.clone());
+            req.backend = backend;
+            let err = start(&state, req, emit.clone()).expect_err("must refuse under pressure");
+            assert!(
+                err.message().contains("mavi_start"),
+                "refusal should name Site::MaviStart for {backend:?}: {}",
+                err.message()
+            );
+            assert!(
+                err.message().contains("Agent launch refused"),
+                "refusal should reuse governor message for {backend:?}: {}",
+                err.message()
+            );
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn local_launch_env_injects_session_ids_that_procscan_attributes() {
+        let session_id = "mavi-1700000000000-7";
+
+        // Local Claude Command after command_for strips inherited session vars.
+        let mut cmd = command_for("claude", Some("/usr/bin:/bin".into()));
+        apply_local_command_env(&mut cmd, session_id, None, false);
+        let env_pairs: Vec<String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| {
+                v.map(|val| format!("{}={}", k.to_string_lossy(), val.to_string_lossy()))
+            })
+            .collect();
+        assert!(env_pairs
+            .iter()
+            .any(|e| e == &format!("{}={session_id}", crate::alerts::bridge::SESSION_ENV)));
+        assert!(env_pairs
+            .iter()
+            .any(|e| e == &format!("{}={session_id}", crate::alerts::bridge::LEGACY_SESSION_ENV)));
+        let key =
+            crate::sysload::procscan::LaunchKey::from_env(env_pairs.iter().map(String::as_str))
+                .expect("procscan must attribute local Claude Mavi launch");
+        assert_eq!(key.session_id.as_deref(), Some(session_id));
+
+        // Local Codex / ACP map env.
+        let mut map = BTreeMap::new();
+        map.insert(
+            crate::alerts::bridge::SESSION_ENV.to_owned(),
+            "stale-id".to_owned(),
+        );
+        apply_local_map_env(
+            &mut map,
+            session_id,
+            Some(std::ffi::OsStr::new("/usr/bin")),
+            None,
+            false,
+        );
+        assert_eq!(
+            map.get(crate::alerts::bridge::SESSION_ENV)
+                .map(String::as_str),
+            Some(session_id)
+        );
+        assert_eq!(
+            map.get(crate::alerts::bridge::LEGACY_SESSION_ENV)
+                .map(String::as_str),
+            Some(session_id)
+        );
+        let map_pairs: Vec<String> = map.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let map_key =
+            crate::sysload::procscan::LaunchKey::from_env(map_pairs.iter().map(String::as_str))
+                .expect("procscan must attribute local Codex/ACP Mavi launch");
+        assert_eq!(map_key.session_id.as_deref(), Some(session_id));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_launch_env_prepends_lease_bin_on_unix_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let hook = dir.path().join("waylode-hook");
+        crate::test_support::fake_lease_hook(&hook);
+        crate::sysload::lease::ensure_links(&config, &hook).unwrap();
+        let expected_bin = crate::sysload::lease::bin_dir(&config);
+
+        // Local Claude Command.
+        let mut cmd = command_for("claude", Some("/usr/bin:/bin".into()));
+        apply_local_command_env(&mut cmd, "mavi-1-0", Some(&config), true);
+        let cmd_path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "PATH")
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+            .expect("PATH set");
+        let first = std::env::split_paths(&cmd_path).next().unwrap();
+        assert_eq!(first, expected_bin);
+        let lease_bin = cmd
+            .get_envs()
+            .find(|(k, _)| *k == crate::hooks::lease_env::BIN_ENV)
+            .and_then(|(_, v)| v.map(std::ffi::OsStr::to_os_string))
+            .expect("WAYLODE_LEASE_BIN set");
+        assert_eq!(PathBuf::from(lease_bin), expected_bin);
+
+        // Local Codex / ACP map env.
+        let mut map = BTreeMap::new();
+        apply_local_map_env(
+            &mut map,
+            "mavi-1-1",
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(&config),
+            true,
+        );
+        let map_path = std::ffi::OsString::from(map.get("PATH").expect("PATH set"));
+        assert_eq!(
+            std::env::split_paths(&map_path).next().unwrap(),
+            expected_bin
+        );
+        assert_eq!(
+            map.get(crate::hooks::lease_env::BIN_ENV).map(PathBuf::from),
+            Some(expected_bin.clone())
+        );
+
+        // When disabled, stale lease bin entries are stripped.
+        apply_local_map_env(
+            &mut map,
+            "mavi-1-2",
+            Some(std::ffi::OsStr::new("/usr/bin:/bin")),
+            Some(&config),
+            false,
+        );
+        assert!(!map.contains_key(crate::hooks::lease_env::BIN_ENV));
+        assert!(!map.contains_key(crate::hooks::lease_env::LEGACY_BIN_ENV));
     }
 }

@@ -451,7 +451,7 @@ impl AcpClient {
         let path_var = std::env::var_os("PATH");
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
 
-        let cmd = crate::engine::process::build_capture_command(
+        let mut cmd = crate::engine::process::build_capture_command(
             &config.program,
             &arg_refs,
             Some(&config.cwd),
@@ -459,6 +459,14 @@ impl AcpClient {
             path_var.as_deref(),
             home.as_deref(),
         );
+        for name in [
+            crate::hooks::lease_env::BIN_ENV,
+            crate::hooks::lease_env::LEGACY_BIN_ENV,
+        ] {
+            if !config.env.contains_key(name) {
+                cmd.env_remove(name);
+            }
+        }
         Self::spawn_command(config, cmd, permission_callback)
     }
 
