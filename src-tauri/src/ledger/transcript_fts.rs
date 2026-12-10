@@ -394,13 +394,17 @@ pub fn build_fts5_match_query(raw: &str) -> Option<String> {
     Some(quoted.join(" OR "))
 }
 
-/// Helper opening an existing or fresh FTS5 store for `repo_path`, syncing
-/// recent ledger & turn-checkpoint entries, and executing `query`.
+/// Helper opening an existing or fresh FTS5 store for `repo_path`, running
+/// coalesced catch-up, syncing recent ledger & turn-checkpoint entries, and
+/// executing `query`.
 pub fn search_repo_provenance(
     repo_path: &str,
     query: &str,
     limit: usize,
 ) -> Result<Vec<TranscriptFtsHit>, String> {
+    // Bounded by CATCH_UP_DEADLINE and single-flight coalesced so provenance
+    // search never lags behind the periodic wayloded interval or stalls UI IPC.
+    let _ = crate::ingest::catch_up_coalesced(repo_path);
     let db = fts_db_path(repo_path);
     let mut store = TranscriptFtsStore::open(&db)?;
     let _ = store.sync_repo_sources(repo_path);
@@ -571,5 +575,81 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-ledger-1");
         assert_eq!(hits[0].file_path.as_deref(), Some("src/auth.rs"));
+    }
+
+    #[test]
+    fn search_repo_provenance_runs_catch_up_before_querying_fts5() {
+        let _env = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("src/checkout.rs"), "pub fn charge() {}\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "src/checkout.rs"]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "seed checkout"]);
+        let canonical = repo.canonicalize().unwrap();
+        let repo_str = canonical.to_string_lossy().into_owned();
+        let target_file = canonical.join("src/checkout.rs");
+
+        let transcripts = tempfile::tempdir().unwrap();
+        let project_dir = transcripts.path().join("proj-search-sync");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let fresh_ts = crate::ledger::ids::iso8601_utc(
+            crate::ledger::ids::now_millis().saturating_add(60_000),
+        );
+        let line = serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-fresh-search-sync",
+            "timestamp": fresh_ts,
+            "version": "2.1.241",
+            "cwd": repo_str,
+            "gitBranch": "main",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_search_sync_1",
+                    "name": "Edit",
+                    "input": {
+                        "file_path": target_file.to_string_lossy(),
+                        "old_string": "charge",
+                        "new_string": "charge_idempotent"
+                    }
+                }]
+            }
+        });
+        let result_line = serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-fresh-search-sync",
+            "timestamp": fresh_ts,
+            "message": {
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_search_sync_1",
+                    "content": "updated src/checkout.rs",
+                    "is_error": false
+                }]
+            }
+        });
+        std::fs::write(
+            project_dir.join("session.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&line).unwrap(),
+                serde_json::to_string(&result_line).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let _override = crate::test_support::env::bind_env(&_env)
+            .set("GITPULSE_TRANSCRIPT_ROOT", transcripts.path());
+        // No manual catch_up call beforehand: search_repo_provenance must
+        // ingest the freshly written transcript edit immediately.
+        let hits = search_repo_provenance(&repo_str, "checkout.rs", 10).unwrap();
+        assert!(
+            hits.iter()
+                .any(|h| h.session_id == "sess-fresh-search-sync"),
+            "expected freshly ingested transcript hit in {hits:?}"
+        );
     }
 }

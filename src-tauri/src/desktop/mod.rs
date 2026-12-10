@@ -22,6 +22,7 @@ pub mod state;
 #[cfg(target_os = "macos")]
 pub mod terminate;
 mod tray;
+pub mod wayloded;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
@@ -428,6 +429,7 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
                 if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                     workbench.shutdown();
                 }
+                wayloded::shutdown();
                 crate::harness::sidecar::shutdown();
             }
         }
@@ -439,6 +441,7 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                 workbench.shutdown();
             }
+            wayloded::shutdown();
             crate::harness::sidecar::shutdown();
         }
         _ => {}
