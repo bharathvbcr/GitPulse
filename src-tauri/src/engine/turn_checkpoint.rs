@@ -1161,6 +1161,28 @@ fn create_ref_exclusive(
     }
 }
 
+/// All currently live turn-checkpoint refs and stamp ids across every worktree
+/// key in `repo_path`.
+pub(crate) struct LiveCheckpoints {
+    pub refs: std::collections::HashSet<String>,
+    pub ids: std::collections::HashSet<String>,
+}
+
+/// Lists all live `refs/gitpulse/turns/<key>/<stamp>` refs in `repo_path`.
+///
+/// Used by off-IPC `transcript_fts` maintenance to identify orphaned `turn:*`
+/// rows whose Git refs were removed by [`prune`].
+pub(crate) fn live_checkpoint_refs(repo_path: &str) -> Result<LiveCheckpoints, String> {
+    let tips = list_tips(Path::new(repo_path), TURN_REF_PREFIX)?;
+    let mut refs = std::collections::HashSet::with_capacity(tips.len());
+    let mut ids = std::collections::HashSet::with_capacity(tips.len());
+    for tip in tips {
+        refs.insert(tip.ref_name);
+        ids.insert(tip.stamp);
+    }
+    Ok(LiveCheckpoints { refs, ids })
+}
+
 /// Deletes checkpoints beyond `cfg.max_keep` for `key` (oldest first) and any
 /// checkpoint of any key older than `cfg.expiry_secs`, never `keep_ref`.
 /// Returns how many were deleted, or the first failure.
