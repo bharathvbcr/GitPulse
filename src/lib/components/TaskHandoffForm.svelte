@@ -21,7 +21,16 @@
   import Checkbox from "./Checkbox.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
-  import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
+  import { admitAnyway, HOST_PRESSURE_REFUSAL, hostLoadPulse } from "../stores/hostLoadStore";
+  import {
+    cancelLaunchWait,
+    enqueueLaunchWait,
+    formatElapsed,
+    formatWaitCause,
+    getLaunchWait,
+    verifyRevisionForReplay,
+    type LaunchWaitEntry,
+  } from "../stores/launchWaitStore";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
   import { bounded, WORKTREE_PREPARE_TIMEOUT_MS } from "../workbench/taskActions";
   import {
@@ -81,6 +90,7 @@
     onGate,
     onBusy,
     onPending,
+    onWaiting,
     onPreparing,
   }: {
     taskId: string;
@@ -107,6 +117,8 @@
     onBusy?: (busy: boolean) => void;
     /** True while a preparation outcome is unknown and must be retried as-is. */
     onPending?: (pending: boolean) => void;
+    /** True while waiting for `host-load-pulse` to clear a pressure refusal. */
+    onWaiting?: (waiting: boolean) => void;
     /**
      * A preparation is being asked for (its id is the run's id), then null
      * once it is accepted or refused — so a host can show the attempt from
@@ -122,9 +134,14 @@
   let acknowledged = $state(false);
   let provisionWorktree = $state(false);
   let busy = $state(false);
+  let admitting = $state(false);
   let error = $state("");
-  /** The last launch was refused by the load governor: offer Retry and Admit anyway. */
+  /** The last launch was refused by the load governor and queued for pulse-driven retry. */
   let refusedByPressure = $state(false);
+  let waitEntry = $state<LaunchWaitEntry | null>(null);
+  let waitStartedAt = $state<number | null>(null);
+  let waitElapsedMs = $state(0);
+  let queuedReplay: RunPreparation | null = null;
   let note = $state("");
   /** Restored for this task when an earlier form's preparation is still unanswered: closing a sheet must not forget it. */
   let pending = $state<RunPreparation | null>(untrack(() => pendingPreparationFor(taskId)));
@@ -155,8 +172,10 @@
    * believing it retries what the form now shows. It does not, and cannot —
    * changing the request would risk a second run for the same attempt.
    */
-  const locked = $derived(busy || disabled || pending !== null);
-  const gate = $derived(handoffGate({ checkout, settings, acknowledgedBypass: acknowledged, dirty, busy: busy || disabled, model: modelOverride }));
+  const waiting = $derived(waitEntry !== null);
+  const waitCause = $derived(formatWaitCause($hostLoadPulse));
+  const locked = $derived(busy || disabled || pending !== null || waiting);
+  const gate = $derived(handoffGate({ checkout, settings, acknowledgedBypass: acknowledged, dirty, busy: busy || disabled || waiting, model: modelOverride }));
   const overrideFields = $derived(settings.kind === "managed" ? [] : modelOverrideFields(settings.provider));
   const repositoryName = $derived(repositories.find((repo) => repo.id === selected)?.name ?? selected);
   /**
@@ -214,7 +233,39 @@
 
   export function launchState(): HandoffGate { return gate; }
 
-  onDestroy(() => { disposed = true; });
+  onDestroy(() => {
+    disposed = true;
+    if (waitEntry) {
+      cancelLaunchWait(waitEntry.id);
+      waitEntry = null;
+    }
+  });
+
+  $effect(() => {
+    if (!waiting || waitStartedAt === null) {
+      waitElapsedMs = 0;
+      return;
+    }
+    const started = waitStartedAt;
+    waitElapsedMs = Math.max(0, Date.now() - started);
+    const interval = setInterval(() => {
+      waitElapsedMs = Math.max(0, Date.now() - started);
+    }, 1000);
+    return () => clearInterval(interval);
+  });
+
+  // Cancel any waiting auto-retry cleanly if the task changes or becomes dirty.
+  $effect(() => {
+    const currentTaskId = taskId;
+    const currentRevision = revision;
+    const isDirty = dirty;
+    untrack(() => {
+      if (!waitEntry) return;
+      if (isDirty || currentTaskId !== waitEntry.taskId || currentRevision !== waitEntry.expectedRevision) {
+        cancelWait();
+      }
+    });
+  });
 
   // A model typed for one agent names nothing for another, and a managed
   // attempt takes none, so a change of either clears it — however `settings`
@@ -228,6 +279,7 @@
   $effect(() => { onGate?.(gate); });
   $effect(() => { onBusy?.(busy); });
   $effect(() => { onPending?.(pending !== null); });
+  $effect(() => { onWaiting?.(waiting); });
 
   // The checkout follows the repository. A reader who typed one keeps it; an
   // untouched field takes the best candidate for whatever is now selected.
@@ -250,6 +302,7 @@
   });
 
   function choose(next: Partial<HandoffSettings>) {
+    if (waitEntry) cancelWait();
     settings = reconcileHandoff({ ...settings, ...next });
     if (settings.permission !== "bypass") acknowledged = false;
     // The message described a launch with the *previous* settings, so once
@@ -260,6 +313,30 @@
     // this cannot discard the warning for an in-flight retry.
     error = "";
     note = "";
+  }
+
+  /** Stops pulse-driven auto-retry and unlocks the form with no orphaned preparation. */
+  function cancelWait() {
+    if (busy) return;
+    if (waitEntry) {
+      cancelLaunchWait(waitEntry.id);
+      waitEntry = null;
+    }
+    waitStartedAt = null;
+    refusedByPressure = false;
+    error = "";
+    note = "";
+  }
+
+  async function replayWaitingLaunch(preparation: RunPreparation) {
+    if (disposed || busy) return;
+    waitEntry = null;
+    queuedReplay = preparation;
+    try {
+      await launch();
+    } finally {
+      queuedReplay = null;
+    }
   }
 
   /**
@@ -290,13 +367,32 @@
    * cannot answer, then the launch again. A No leaves the refusal standing.
    */
   async function admitAndRetry() {
+    if (busy || admitting) return;
+    const savedPrep = waitEntry?.preparation ?? null;
+    const savedId = waitEntry?.id ?? null;
+    admitting = true;
     try {
       await admitAnyway();
     } catch (cause) {
       error = explainError(cause);
       return;
+    } finally {
+      if (!disposed) admitting = false;
     }
-    await launch();
+    if (disposed) return;
+    if (savedId !== null) {
+      const stillQueued = getLaunchWait(savedId) !== null;
+      cancelLaunchWait(savedId);
+      waitEntry = null;
+      // If a pulse already dequeued and started this preparation while the
+      // dialog was open, do not launch a second time.
+      if (!stillQueued) return;
+    }
+    if (savedPrep) {
+      await replayWaitingLaunch(savedPrep);
+    } else {
+      await launch();
+    }
   }
 
   /**
@@ -314,7 +410,9 @@
    * writes.
    */
   export async function launch() {
-    if (!gate.ok || busy) return;
+    const replay = queuedReplay;
+    queuedReplay = null;
+    if (busy || disabled || (!replay && !gate.ok)) return;
     // Read once, before anything is handed back. `onLaunched` lets the host
     // drop this form — the board's sheet nulls the state its props come from —
     // and the component outlives that call until the next flush, so a prop
@@ -329,7 +427,18 @@
     let sent: RunPreparation | null = null;
     busy = true; error = ""; note = ""; refusedByPressure = false;
     try {
-      if (!pending) {
+      if (replay) {
+        await verifyRevisionForReplay({
+          taskId,
+          expectedRevision: revision,
+          sourceRevision: replay.source_revision,
+          dirty,
+          readTask: (id) => bounded(getTask(id)),
+        });
+        if (disposed) return;
+        holdPendingPreparation(replay);
+        pending = replay;
+      } else if (!pending) {
         const path = normalizeCheckout(checkout);
         if (!path) throw new Error("Choose the working checkout this agent should run in.");
         const latest = await bounded(getTask(taskId));
@@ -372,6 +481,7 @@
       const run = await bounded(prepareTaskRun(preparation), preparation.worktree ? WORKTREE_PREPARE_TIMEOUT_MS : undefined);
       releasePendingPreparation(preparation.task_id, preparation.id);
       pending = null;
+      waitStartedAt = null;
       // Accepted: from here on the attempt exists, and its start belongs to
       // the module owner — begun before any check of whether this form still
       // exists, so a closed sheet cannot abandon it.
@@ -397,9 +507,23 @@
       const settled = cause instanceof WorkbenchError && !["transport_error", "worker_error", "store_error"].includes(cause.code);
       if (settled && sent) releasePendingPreparation(sent.task_id, sent.id);
       if (disposed) return;
-      error = explainError(cause);
       refusedByPressure = cause instanceof WorkbenchError && cause.code === HOST_PRESSURE_REFUSAL;
       if (settled) pending = null;
+      if (refusedByPressure && sent) {
+        error = "";
+        const startedAt = waitStartedAt ?? Date.now();
+        waitStartedAt = startedAt;
+        waitEntry = enqueueLaunchWait({
+          preparation: $state.snapshot(sent),
+          expectedRevision: revision,
+          refusalMessage: explainError(cause),
+          startedAt,
+          onReplay: (prep) => replayWaitingLaunch(prep),
+        });
+      } else {
+        waitStartedAt = null;
+        error = explainError(cause);
+      }
       // The store answered and the reply could not be read: it committed or
       // refused, and replaying gets the same unreadable answer, so the retry
       // is dropped — but the attempt may well exist.
@@ -423,6 +547,7 @@
 </script>
 
 <div class="handoff-form" data-testid="task-handoff-form">
+  <div class="controls" class:is-waiting={waiting}>
   <div class="pair">
     <div class="gp-segmented" role="group" aria-label="Coding agent">
       {#each PROVIDER_CHOICES as provider (provider)}
@@ -567,6 +692,7 @@
       I authorize bypass for this run. Worktrees do not isolate host access.
     </label>
   {/if}
+  </div>
 
   {#if pending}
     <p role="status" class="warn">
@@ -576,18 +702,26 @@
   {/if}
   {#if note}<p role="status" class="meta">{note}</p>{/if}
   {#if error}<p role="alert" class="error">{error}</p>{/if}
-  {#if refusedByPressure}
-    <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). Retry
-         asks again; Admit anyway asks in a system dialog, then asks again. -->
-    <p class="meta" data-testid="handoff-pressure-actions">
-      <button type="button" class="gp-btn" disabled={locked} onclick={() => void launch()}>Try again</button>
-      <button type="button" class="gp-btn" disabled={locked} onclick={() => void admitAndRetry()}>Admit anyway</button>
-    </p>
+  {#if waiting}
+    <!-- The load governor refused the launch (docs/LOAD_GOVERNOR.md). The form
+         subscribes to host-load-pulse and replays automatically when admission
+         opens; Cancel unlocks the form, Admit anyway asks in a native dialog. -->
+    <div class="wait-banner" role="status" aria-live="polite" data-testid="handoff-pressure-waiting">
+      <p class="wait-copy">
+        {waitCause ? `Waiting for host load to clear (${waitCause})` : "Waiting for host load to clear"} · Checking every 2&nbsp;s · <span class="wait-timer" data-testid="handoff-wait-timer">{formatElapsed(waitElapsedMs)}</span>
+      </p>
+      <div class="wait-actions" data-testid="handoff-pressure-actions">
+        <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={cancelWait}>Cancel</button>
+        <button type="button" class="gp-btn wait-admit" data-size="sm" disabled={busy || admitting} onclick={() => void admitAndRetry()}>Admit anyway</button>
+      </div>
+    </div>
   {/if}
 </div>
 
 <style>
   .handoff-form{display:flex;flex-direction:column;gap:12px;font-size:var(--text-xs);min-width:0}
+  .controls{display:flex;flex-direction:column;gap:12px;min-width:0}
+  .controls.is-waiting{opacity:.6}
   .pair{display:flex;gap:8px;flex-wrap:wrap}
   .model{border:0;padding:0;margin:0;display:flex;flex-direction:column;gap:6px;min-width:0}
   .model .pair > *{flex:1 1 8rem;width:auto}
@@ -601,4 +735,10 @@
   .error{margin:0;font-size:var(--text-meta);color:rgb(var(--c-danger))}
   .warn{margin:0;font-size:var(--text-meta);color:rgb(var(--c-warn))}
   .discard{margin-left:6px}
+  .wait-banner{display:flex;flex-direction:column;gap:8px;padding:8px 10px 8px 12px;border-left:2px solid rgb(var(--c-warn));border-radius:0 var(--gp-r-sm) var(--gp-r-sm) 0;background:rgb(var(--c-warn) / .1)}
+  .wait-copy{margin:0;font-size:var(--text-xs);color:rgb(var(--c-text));line-height:1.45;font-variant-numeric:tabular-nums}
+  .wait-timer{font-variant-numeric:tabular-nums}
+  .wait-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .wait-admit{border-color:rgb(var(--c-warn) / .35);background:rgb(var(--c-warn) / .15);color:rgb(var(--c-warn))}
+  .wait-admit:hover:not(:disabled){border-color:rgb(var(--c-warn) / .65);background:rgb(var(--c-warn) / .24)}
 </style>

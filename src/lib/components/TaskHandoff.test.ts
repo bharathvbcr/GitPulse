@@ -1,6 +1,20 @@
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { compile } from "svelte/compiler";
+import {
+  publishHostLoadPulseForTests,
+  resetHostLoadForTests,
+  type HostLoadPulse,
+} from "../stores/hostLoadStore";
+import {
+  REPLAY_STAGGER_MS,
+  cancelLaunchWait,
+  enqueueLaunchWait,
+  getLaunchWait,
+  resetLaunchWaitForTests,
+  verifyRevisionForReplay,
+} from "../stores/launchWaitStore";
+import type { RunPreparation } from "../workbench/client";
 
 const read = (name: string) => readFileSync(new URL(`./${name}.svelte`, import.meta.url), "utf8");
 const form = read("TaskHandoffForm");
@@ -22,16 +36,26 @@ describe("the agent handoff has one implementation", () => {
     expect(form).not.toContain('choose({ provider: "codex" })');
   });
 
-  it("answers a launch the load governor refused with Retry and a human-only Admit anyway", () => {
-    // The refusal is a typed `host_pressure` error. Retry asks again with no
-    // queue (a queue is card 1d's); Admit anyway goes through the one command
-    // that asks in a native dialog, and a No leaves the refusal standing
-    // rather than launching.
+  it("answers a launch the load governor refused with an inline waiting banner, Cancel, and a human-only Admit anyway", () => {
+    // The refusal is a typed `host_pressure` error. The form enqueues the
+    // exact RunPreparation in launchWaitStore to auto-replay when
+    // host-load-pulse reports admission is open; Cancel unlocks the form, and
+    // Admit anyway goes through the one command that asks in a native dialog,
+    // leaving the refusal standing on a No.
     expect(form).toContain("HOST_PRESSURE_REFUSAL");
-    expect(form).toContain("refusedByPressure");
-    expect(form).toContain(">Try again</button>");
+    expect(form).toContain("enqueueLaunchWait(");
+    expect(form).toContain('data-testid="handoff-pressure-waiting"');
+    expect(form).toContain("Waiting for host load to clear");
+    expect(form).toContain(">Cancel</button>");
     expect(form).toContain(">Admit anyway</button>");
     expect(form).toMatch(/await admitAnyway\(\);\s*\} catch \(cause\) \{\s*error = explainError\(cause\);\s*return;/);
+    // Closing an unsubmitted form or editing settings/task revision clears the wait.
+    expect(form).toContain("cancelLaunchWait(waitEntry.id)");
+    expect(form).toContain("verifyRevisionForReplay(");
+    // Sheet and panel reflect the waiting state in their launch controls.
+    expect(sheet).toContain("Keep this sheet open to auto-launch when pressure clears");
+    expect(sheet).toContain(">Waiting…</button>");
+    expect(panel).toContain('waiting ? "Waiting…"');
   });
 
   it("leaves the launch to the form, so neither host can grow a second one", () => {
@@ -165,18 +189,27 @@ describe("the agent handoff has one implementation", () => {
     expect(form).toContain("if (latest.revision !== revision)");
   });
 
-  it("keeps one preparation identity across a retry and locks the form while it is unknown", () => {
+  it("keeps one preparation identity across a retry and locks the form while it is unknown or waiting", () => {
     expect(form).toContain("if (!pending)");
     expect(form).toContain("request_id: newID()");
-    expect(form).toContain("const locked = $derived(busy || disabled || pending !== null)");
+    expect(form).toContain("const locked = $derived(busy || disabled || pending !== null || waiting)");
     // Every control obeys the lock — derived from the markup rather than
     // counted by hand, because a control added later is exactly the one that
     // would be missed, and one editable control makes "Retry preparation" a lie.
-    // One named exception: Discard is the way out of the lock, so it is
-    // usable exactly while the lock holds, and refused only mid-request.
+    // Named exceptions: Discard is the way out of the unknown-outcome lock,
+    // and Cancel / Admit anyway are the ways out of the pressure-wait lock,
+    // so they stay usable while waiting and are refused only mid-request.
     const discard = '<button type="button" class="gp-btn discard" data-size="sm" disabled={busy} onclick={discard}>Discard it</button>';
+    const cancelWaiting = '<button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={cancelWait}>Cancel</button>';
+    const admitWaiting = '<button type="button" class="gp-btn wait-admit" data-size="sm" disabled={busy || admitting} onclick={() => void admitAndRetry()}>Admit anyway</button>';
     expect(form).toContain(discard);
-    const markup = form.slice(form.indexOf("</script>")).replace(discard, "");
+    expect(form).toContain(cancelWaiting);
+    expect(form).toContain(admitWaiting);
+    const markup = form
+      .slice(form.indexOf("</script>"))
+      .replace(discard, "")
+      .replace(cancelWaiting, "")
+      .replace(admitWaiting, "");
     const gates = markup.match(/\sdisabled=\{[^}]*\}/g) ?? [];
     expect(gates.length).toBeGreaterThanOrEqual(9);
     expect(gates.filter((gate) => !gate.includes("locked"))).toEqual([]);
@@ -263,6 +296,157 @@ describe("the agent handoff has one implementation", () => {
     expect(form).toContain(
       'settings = reconcileHandoff({ provider: pending.provider, kind: pending.kind ?? "external_terminal", permission: pending.permission_mode, keepWarm: settings.keepWarm });'
     );
+  });
+});
+
+describe("host-load-pulse auto-retry queue behavior", () => {
+  const pulse = (admit: boolean, overridden = false): HostLoadPulse => ({
+    state: "fresh",
+    pressure: admit ? "normal" : "critical",
+    level: admit ? "normal" : "critical",
+    age_ms: 150,
+    enabled: true,
+    compressor_thrash: false,
+    role: "writer",
+    governor: {
+      admit,
+      shed_background: !admit,
+      shed_reactive: !admit,
+      binding: admit ? null : "memory_pressure",
+      refusing_for_s: admit ? null : 14,
+      notice: false,
+      overridden,
+      largest_foreign: null,
+    },
+  });
+
+  const preparation = (id: string, sourceRevision = 4): RunPreparation => ({
+    kind: "external_terminal",
+    id,
+    request_id: `req-${id}`,
+    task_id: "task-1",
+    source_revision: sourceRevision,
+    repository_id: "repo-1",
+    repository_revision: 1,
+    repo_path: "/Users/dev/repos/waylode",
+    provider: "claude",
+    permission_mode: "ask",
+    acknowledge_bypass: false,
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetLaunchWaitForTests();
+    resetHostLoadForTests();
+  });
+
+  afterEach(() => {
+    resetLaunchWaitForTests();
+    resetHostLoadForTests();
+    vi.useRealTimers();
+  });
+
+  it("auto-retries a refused preparation once when host-load-pulse reports governor.admit === true", async () => {
+    const prep = preparation("run-auto-1", 4);
+    const replayed: RunPreparation[] = [];
+
+    enqueueLaunchWait({
+      preparation: prep,
+      expectedRevision: 4,
+      refusalMessage: "Host load refused launch",
+      onReplay: (next) => { replayed.push(next); },
+    });
+
+    publishHostLoadPulseForTests(pulse(false));
+    await Promise.resolve();
+    expect(replayed).toHaveLength(0);
+
+    publishHostLoadPulseForTests(pulse(true));
+    await Promise.resolve();
+    expect(replayed).toHaveLength(1);
+    expect(replayed[0].id).toBe(prep.id);
+    expect(replayed[0].request_id).toBe(prep.request_id);
+
+    // Further open pulses do not replay again.
+    publishHostLoadPulseForTests(pulse(true));
+    await Promise.resolve();
+    expect(replayed).toHaveLength(1);
+  });
+
+  it("cancelling stops auto-retry and leaves no queued preparation", async () => {
+    const prep = preparation("run-cancel-1", 4);
+    const onReplay = vi.fn();
+
+    enqueueLaunchWait({
+      preparation: prep,
+      expectedRevision: 4,
+      refusalMessage: "Host load refused launch",
+      onReplay,
+    });
+
+    expect(cancelLaunchWait(prep.id)).toBe(true);
+    expect(getLaunchWait(prep.id)).toBeNull();
+
+    publishHostLoadPulseForTests(pulse(true));
+    await Promise.resolve();
+    expect(onReplay).not.toHaveBeenCalled();
+  });
+
+  it("re-verifies task revision before replaying and blocks stale or dirty edits", async () => {
+    const prep = preparation("run-rev-1", 4);
+    const launched: RunPreparation[] = [];
+    const errors: string[] = [];
+
+    enqueueLaunchWait({
+      preparation: prep,
+      expectedRevision: 4,
+      refusalMessage: "Host load refused launch",
+      onReplay: async (next) => {
+        try {
+          await verifyRevisionForReplay({
+            taskId: next.task_id,
+            expectedRevision: 4,
+            sourceRevision: next.source_revision,
+            dirty: false,
+            readTask: async () => ({ revision: 5 }),
+          });
+          launched.push(next);
+        } catch (cause) {
+          errors.push(cause instanceof Error ? cause.message : String(cause));
+        }
+      },
+    });
+
+    publishHostLoadPulseForTests(pulse(true));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(launched).toHaveLength(0);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toContain("This task changed since it was loaded");
+  });
+
+  it("serializes multiple waiting forms with a stagger delay", async () => {
+    const fired: string[] = [];
+    enqueueLaunchWait({
+      preparation: preparation("run-seq-1", 4),
+      expectedRevision: 4,
+      refusalMessage: "refused",
+      onReplay: (next) => { fired.push(next.id); },
+    });
+    enqueueLaunchWait({
+      preparation: preparation("run-seq-2", 4),
+      expectedRevision: 4,
+      refusalMessage: "refused",
+      onReplay: (next) => { fired.push(next.id); },
+    });
+
+    publishHostLoadPulseForTests(pulse(true));
+    await Promise.resolve();
+    expect(fired).toEqual(["run-seq-1"]);
+
+    await vi.advanceTimersByTimeAsync(REPLAY_STAGGER_MS);
+    expect(fired).toEqual(["run-seq-1", "run-seq-2"]);
   });
 });
 
