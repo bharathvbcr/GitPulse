@@ -98,6 +98,11 @@
   /** Whether the last commit attempt was a commit-all, so "Commit anyway" repeats that one. */
   let lastAttemptQuick = false;
   let isCommitting = $state(false);
+  const mutationActivity = repoStore.mutationActivity;
+  let commitActivityBusy = $derived(
+    Boolean($currentRepoPath && ($mutationActivity[$currentRepoPath] ?? []).includes("commit")),
+  );
+  let commitBusy = $derived(isCommitting || commitActivityBusy);
   let lastVerdict = $state<PolicyVerdict | null>(null);
 
   let quickCommit = $derived(includeUnstaged && !isAmending);
@@ -107,18 +112,22 @@
   );
   let amendKeepMessage = $derived(isAmending && !commitMessage.trim());
   let commitDisabled = $derived(
-    isCommitting || (!commitMessage.trim() && !isAmending) || conflictedCount > 0 || nothingToCommit,
+    commitBusy || (!commitMessage.trim() && !isAmending) || conflictedCount > 0 || nothingToCommit,
   );
   let commitTitle = $derived(
-    nothingToCommit
-      ? AGENT_COMMIT_CLEAN
-      : amendKeepMessage
-        ? `Amend HEAD keeping its commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
-        : isAmending
-          ? `Amend HEAD with this commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
-          : quickCommit
-            ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-            : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+    commitBusy
+      ? isAmending
+        ? "Amending…"
+        : "Committing…"
+      : nothingToCommit
+        ? AGENT_COMMIT_CLEAN
+        : amendKeepMessage
+          ? `Amend HEAD keeping its commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+          : isAmending
+            ? `Amend HEAD with this commit message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+            : quickCommit
+              ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+              : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -375,7 +384,7 @@
    * (or could not read) and commits past those exact reviewed findings.
    */
   async function handleCommit(forceQuick = false, overrideApproval?: SecretOverrideApproval) {
-    if (isCommitting) return;
+    if (commitBusy) return;
     const message = commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
@@ -408,7 +417,7 @@
     if (isImeComposition(event)) return;
     if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
     event.preventDefault();
-    if (isCommitting) return;
+    if (commitBusy) return;
     if (event.shiftKey && !isAmending) {
       includeUnstaged = true;
       void handleCommit(true);
@@ -629,7 +638,7 @@
     </div>
   {/if}
 
-  {#if isCommitting}
+  {#if commitBusy}
     <HookRunNotice />
   {/if}
 
@@ -646,7 +655,7 @@
             class="gp-btn"
             data-size="sm"
             data-variant="danger"
-            disabled={isCommitting}
+            disabled={commitBusy}
             title="Commit without the secret scan's approval. Anything credential-shaped stays in history even after it is removed."
             onclick={() => { commitError = null; void handleCommit(lastAttemptQuick, approval); }}
           >
@@ -789,13 +798,13 @@
         type="button"
         onclick={() => void handleCommit()}
         disabled={commitDisabled}
-        aria-busy={isCommitting}
+        aria-busy={commitBusy}
         title={commitTitle}
         class="gp-btn min-w-0 flex-1 justify-center rounded-none shadow-none whitespace-nowrap"
         data-variant="primary"
       >
-        {#if isCommitting}
-          <Loader size={12} class="animate-spin" />
+        {#if commitBusy}
+          <Loader size={12} class="animate-spin" aria-hidden="true" />
           <span>{isAmending ? "Amending…" : quickCommit ? "Committing all…" : "Committing…"}</span>
         {:else}
           <Send size={12} />

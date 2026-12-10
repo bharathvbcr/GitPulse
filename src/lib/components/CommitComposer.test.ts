@@ -283,7 +283,7 @@ describe("CommitComposer", () => {
 
     const aiBlock = source.slice(
       source.indexOf("{#if aiError}"),
-      source.indexOf("{#if isCommitting}"),
+      source.indexOf("{#if commitBusy}"),
     );
     expect(aiBlock).toContain('role="alert"');
     expect(aiBlock).toContain('data-testid={aiSecretBlocked ? "ai-secret-scan-blocked" : undefined}');
@@ -333,19 +333,19 @@ describe("CommitComposer", () => {
       source.indexOf("let commitDisabled = $derived("),
       source.indexOf("let commitTitle = $derived("),
     );
-    expect(disabledDecl).toContain("isCommitting");
+    expect(disabledDecl).toContain("commitBusy");
 
     const handleCommitFn = source.slice(
       source.indexOf("async function handleCommit("),
       source.indexOf("async function focusMessage()"),
     );
-    expect(handleCommitFn).toMatch(/async function handleCommit\([^)]*\)\s*\{\s*if \(isCommitting\) return;/);
+    expect(handleCommitFn).toMatch(/async function handleCommit\([^)]*\)\s*\{\s*if \(commitBusy\) return;/);
 
     const keydownFn = source.slice(
       source.indexOf("function onMessageKeydown("),
       source.indexOf("function duration("),
     );
-    const guardIdx = keydownFn.indexOf("if (isCommitting) return;");
+    const guardIdx = keydownFn.indexOf("if (commitBusy) return;");
     expect(guardIdx).toBeGreaterThan(-1);
     expect(guardIdx).toBeLessThan(keydownFn.indexOf("includeUnstaged = true;"));
     expect(guardIdx).toBeLessThan(keydownFn.indexOf("void handleCommit("));
@@ -354,7 +354,7 @@ describe("CommitComposer", () => {
       source.indexOf('{#if commitError?.kind === "secret_scan_blocked"}'),
       source.indexOf('{:else if commitError?.kind === "identity_missing"}'),
     );
-    expect(secretBranch).toContain("disabled={isCommitting}");
+    expect(secretBranch).toContain("disabled={commitBusy}");
   });
 
   it("shows a spinning Loader, active label, and aria-busy on the Commit button while committing", () => {
@@ -362,9 +362,9 @@ describe("CommitComposer", () => {
       source.indexOf('data-commit-split'),
       source.indexOf('data-commit-split-divider'),
     );
-    expect(commitBtn).toContain("aria-busy={isCommitting}");
-    expect(commitBtn).toContain("{#if isCommitting}");
-    expect(commitBtn).toContain('<Loader size={12} class="animate-spin" />');
+    expect(commitBtn).toContain("aria-busy={commitBusy}");
+    expect(commitBtn).toContain("{#if commitBusy}");
+    expect(commitBtn).toContain('<Loader size={12} class="animate-spin" aria-hidden="true" />');
     expect(commitBtn).toContain('"Committing all…"');
     expect(commitBtn).toContain('"Committing…"');
 
@@ -381,5 +381,32 @@ describe("CommitComposer", () => {
     expect(hookNoticeSource).toContain("afterMs = 1500");
     expect(hookNoticeSource).toContain("afterMs?: number");
     expect(hookNoticeSource).not.toContain("afterMs = 4000");
+  });
+
+  it("guards commit triggers and renders busy feedback while committing", () => {
+    expect(source).toContain("const mutationActivity = repoStore.mutationActivity;");
+    expect(source).toContain('($mutationActivity[$currentRepoPath] ?? []).includes("commit")');
+    expect(source).toContain("let commitBusy = $derived(isCommitting || commitActivityBusy);");
+    expect(source).toContain("commitBusy || (!commitMessage.trim() && !isAmending) || conflictedCount > 0 || nothingToCommit");
+
+    const handleCommitFn = source.slice(
+      source.indexOf("async function handleCommit("),
+      source.indexOf("async function focusMessage()"),
+    );
+    expect(handleCommitFn).toContain("if (commitBusy) return;");
+
+    const keydownFn = source.slice(
+      source.indexOf("function onMessageKeydown("),
+      source.indexOf("function duration("),
+    );
+    expect(keydownFn).toContain("if (commitBusy) return;");
+    expect(keydownFn.indexOf("if (commitBusy) return;")).toBeLessThan(
+      keydownFn.indexOf("includeUnstaged = true;"),
+    );
+
+    expect(source).toContain("{#if commitBusy}\n    <HookRunNotice />");
+    expect(source).toContain("aria-busy={commitBusy}");
+    expect(source).toContain('<Loader size={12} class="animate-spin" aria-hidden="true" />');
+    expect(source).toContain('"Committing…"');
   });
 });

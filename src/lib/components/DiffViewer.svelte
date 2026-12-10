@@ -814,6 +814,20 @@
   let whitespaceView = $derived($repoStore.selectedIgnoreWhitespace);
   /** Hunk and line staging is off. Stage File works from the path, not these rows, so it stays on. */
   let stagingBlocked = $derived(truncatedSource || whitespaceView);
+  const mutationActivity = repoStore.mutationActivity;
+  let localPatchStaging = $state<{ repo: string | null; kind: "stage" | "unstage" } | null>(null);
+  let activePatchMutations = $derived(
+    $currentRepoPath ? ($mutationActivity[$currentRepoPath] ?? []) : [],
+  );
+  let isStagingPatch = $derived(
+    (localPatchStaging?.repo === $currentRepoPath && localPatchStaging.kind === "stage") ||
+      activePatchMutations.includes("stage-patch"),
+  );
+  let isUnstagingPatch = $derived(
+    (localPatchStaging?.repo === $currentRepoPath && localPatchStaging.kind === "unstage") ||
+      activePatchMutations.includes("unstage-patch"),
+  );
+  let isPatchStaging = $derived(isStagingPatch || isUnstagingPatch);
   let stagingBlockedReason = $derived(
     whitespaceView
       ? "Turn off Ignore whitespace to stage — this view hides whitespace-only changes"
@@ -2310,12 +2324,12 @@
         stepChange(-1);
         return true;
       case "diff.stage_line":
-        if (!isWorkingTreeFile || isStaged || stagingBlocked) return false;
+        if (!isWorkingTreeFile || isStaged || stagingBlocked || isPatchStaging) return false;
         if (selectedLines.size > 0) void stageSelected(true);
         else if (currentHunk) void stageHunk(currentHunk.index);
         return true;
       case "diff.unstage_line":
-        if (!isWorkingTreeFile || !isStaged || stagingBlocked) return false;
+        if (!isWorkingTreeFile || !isStaged || stagingBlocked || isPatchStaging) return false;
         if (selectedLines.size > 0) void stageSelected(false);
         else if (currentHunk) void stageHunk(currentHunk.index);
         return true;
@@ -2513,13 +2527,13 @@
         void openActiveInPreferredEditor();
         return;
       }
-      if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked) {
+      if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked && !isPatchStaging) {
         event.preventDefault();
         if (selectedLines.size > 0) void stageSelected(true);
         else if (currentHunk) void stageHunk(currentHunk.index);
         return;
       }
-      if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked) {
+      if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked && !isPatchStaging) {
         event.preventDefault();
         if (selectedLines.size > 0) void stageSelected(false);
         else if (currentHunk) void stageHunk(currentHunk.index);
@@ -2708,11 +2722,26 @@
 
   async function stageHunk(hunkIndex: number) {
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
+    if (isPatchStaging) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, !isStaged);
-    if (!outcome.ok) return;
-    selectedLines = new Set();
+    const repo = $currentRepoPath;
+    const unstaging = isStaged;
+    localPatchStaging = { repo, kind: unstaging ? "unstage" : "stage" };
+    try {
+      const outcome = await repoStore.stageSelectivePatch(patch, !unstaging);
+      if (
+        !reportFailure(
+          outcome,
+          unstaging ? "Couldn't unstage the hunk" : "Couldn't stage the hunk",
+        )
+      ) {
+        return;
+      }
+      if ($currentRepoPath === repo) selectedLines = new Set();
+    } finally {
+      if (localPatchStaging?.repo === repo) localPatchStaging = null;
+    }
   }
 
   async function discardHunk(hunkIndex: number) {
@@ -2759,12 +2788,25 @@
   }
 
   async function stageSelected(isStaging: boolean) {
-    if (stagingBlocked || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
+    if (stagingBlocked || isPatchStaging || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
     const patch = buildFilePatchFromLines(lines, $repoStore.selectedFilePath, selectedLines);
     if (!patch) return;
-    const outcome = await repoStore.stageSelectivePatch(patch, isStaging);
-    if (!outcome.ok) return;
-    selectedLines = new Set();
+    const repo = $currentRepoPath;
+    localPatchStaging = { repo, kind: isStaging ? "stage" : "unstage" };
+    try {
+      const outcome = await repoStore.stageSelectivePatch(patch, isStaging);
+      if (
+        !reportFailure(
+          outcome,
+          isStaging ? "Couldn't stage the selected lines" : "Couldn't unstage the selected lines",
+        )
+      ) {
+        return;
+      }
+      if ($currentRepoPath === repo) selectedLines = new Set();
+    } finally {
+      if (localPatchStaging?.repo === repo) localPatchStaging = null;
+    }
   }
 
   async function discardSelected() {
@@ -4154,9 +4196,17 @@
         </button>
         {#if isWorkingTreeFile}
           {#if isStaged}
-            <button onclick={() => stageSelected(false)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+            <button
+              onclick={() => stageSelected(false)}
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={stagingBlocked || isPatchStaging}
+              aria-busy={isPatchStaging}
+              title={isPatchStaging ? "Unstaging…" : stagingBlockedReason}
+            >
               <Check size={12} />
-              <span>Unstage selected ({selectedLines.size})</span>
+              <span>{isPatchStaging ? "Unstaging…" : `Unstage selected (${selectedLines.size})`}</span>
             </button>
           {:else}
             <button
@@ -4172,9 +4222,17 @@
               <Trash size={12} />
               <span>Discard selected ({selectedLines.size})</span>
             </button>
-            <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+            <button
+              onclick={() => stageSelected(true)}
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              disabled={stagingBlocked || isPatchStaging}
+              aria-busy={isPatchStaging}
+              title={isPatchStaging ? "Staging…" : stagingBlockedReason}
+            >
               <Check size={12} />
-              <span>Stage selected ({selectedLines.size})</span>
+              <span>{isPatchStaging ? "Staging…" : `Stage selected (${selectedLines.size})`}</span>
             </button>
           {/if}
         {/if}
@@ -4430,12 +4488,13 @@
             {/if}
             <button
               onclick={() => stageHunk(index)}
-              disabled={stagingBlocked}
-              title={stagingBlockedReason}
+              disabled={stagingBlocked || isPatchStaging}
+              aria-busy={isPatchStaging}
+              title={isPatchStaging ? (isStaged ? "Unstaging…" : "Staging…") : stagingBlockedReason}
               class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
               data-variant="ghost"
             >
-              {isStaged ? "Unstage hunk" : "Stage hunk"}
+              {isPatchStaging ? (isStaged ? "Unstaging…" : "Staging…") : isStaged ? "Unstage hunk" : "Stage hunk"}
             </button>
           </span>
         {/if}
@@ -4709,12 +4768,13 @@
             {/if}
             <button
               onclick={() => stageHunk(row.index)}
-              disabled={stagingBlocked}
-              title={stagingBlockedReason}
+              disabled={stagingBlocked || isPatchStaging}
+              aria-busy={isPatchStaging}
+              title={isPatchStaging ? (isStaged ? "Unstaging…" : "Staging…") : stagingBlockedReason}
               class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
               data-variant="ghost"
             >
-              {isStaged ? "Unstage hunk" : "Stage hunk"}
+              {isPatchStaging ? (isStaged ? "Unstaging…" : "Staging…") : isStaged ? "Unstage hunk" : "Stage hunk"}
             </button>
           </span>
         {/if}
