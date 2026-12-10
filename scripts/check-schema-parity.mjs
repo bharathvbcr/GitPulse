@@ -1556,8 +1556,8 @@ export function compareLiveToolsList(waylodeTools, devmapTools) {
     for (const k of ourKeys) {
       if (!(k in upProps)) diffs.push(`${name}: extra property "${k}"`);
     }
-    const ourReq = (Array.isArray(ours?.required) ? ours.required : []).filter((k) => k !== "repo_path").sort().join(",");
-    const upReq = (Array.isArray(up?.required) ? up.required : []).filter((k) => k !== "repo_path").sort().join(",");
+    const ourReq = (Array.isArray(ours?.required) ? ours.required : []).filter((/** @type {string} */ k) => k !== "repo_path").sort().join(",");
+    const upReq = (Array.isArray(up?.required) ? up.required : []).filter((/** @type {string} */ k) => k !== "repo_path").sort().join(",");
     if (ourReq !== upReq) {
       diffs.push(`${name}: required [${ourReq}] != devmap [${upReq}]`);
     }
