@@ -24,6 +24,7 @@ pub async fn cmd_clone_repo(
     off_thread(move || {
         use tauri::Emitter;
         let options = options.unwrap_or_default();
+        let cancel_id = progress_id.clone();
         let mut on_progress = |progress: &CloneProgress| {
             if let Some(id) = &progress_id {
                 let event = CloneProgressEvent {
@@ -35,9 +36,24 @@ pub async fn cmd_clone_repo(
                 }
             }
         };
-        GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)
+        GitWriter::clone_repo_cancellable(
+            &url,
+            &target_dir,
+            &options,
+            cancel_id.as_deref(),
+            &mut on_progress,
+        )
     })
     .await
+}
+
+/// Stops the repository clone identified by `progress_id` and removes its
+/// temporary staging directory. Returns `true` when an in-flight clone was
+/// signalled, or `false` when a short-lived stop intent was recorded ahead of
+/// registration.
+#[tauri::command(async)]
+pub async fn cmd_cancel_clone(progress_id: String) -> Result<bool, IpcError> {
+    off_thread(move || Ok(GitWriter::cancel_clone(&progress_id))).await
 }
 
 /// Whether a usable git is installed: missing, older than 2.36, or broken,

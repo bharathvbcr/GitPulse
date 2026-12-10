@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { ipcErrorKind } from "../ipc/invoke";
   import { guardedDismiss } from "./modalGuard";
   import { graphStore } from "../stores/graphStore";
   import { fade, scale } from "svelte/transition";
@@ -35,7 +36,10 @@
   let items = $state<EditableRebaseItem[]>([]);
   let ontoBranch = $state("main");
   let isExecuting = $state(false);
+  let isStopping = $state(false);
+  let activeRepoPath = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
+  let statusMsg = $state<string | null>(null);
 
   let planRepoPath = $state<string | null>(null);
   let planGeneration = $state(0);
@@ -63,6 +67,7 @@
         planRepoPath = $currentRepoPath;
         planGeneration = repoGeneration;
         errorMsg = null;
+        statusMsg = null;
         ontoBranch = defaultBranch || "main";
         items = seedRebasePlan($graphStore.commits);
         seededSignature = current;
@@ -79,7 +84,10 @@
     const repoPath = $repoStore.currentPath;
     if (!repoPath || items.length === 0 || isExecuting || !planCurrent || planProblem !== null) return;
     isExecuting = true;
+    isStopping = false;
+    activeRepoPath = repoPath;
     errorMsg = null;
+    statusMsg = null;
 
     try {
       const steps = items.map((it) => {
@@ -93,6 +101,11 @@
 
       const result = await repoStore.rebaseInteractive(ontoBranch, steps);
       if (!result.ok) {
+        if (ipcErrorKind(result.cause) === "operation_cancelled") {
+          statusMsg = result.error || "Rebase cancelled. Repository returned to its prior state.";
+          void repoStore.refresh(repoPath);
+          return;
+        }
         const failure = describeFailure({ verb: "complete", object: "the rebase" }, result.error ?? "");
         errorMsg = result.error ? `${failure.headline} ${failure.detail ?? result.error}` : failure.headline;
         return;
@@ -103,6 +116,19 @@
       errorMsg = `${describeFailure({ verb: "complete", object: "the rebase" }, err).headline} ${reported}`;
     } finally {
       isExecuting = false;
+      isStopping = false;
+      activeRepoPath = null;
+    }
+  }
+
+  async function stopRebase() {
+    if (!isExecuting || isStopping || !activeRepoPath) return;
+    isStopping = true;
+    try {
+      await repoStore.cancelRebase(activeRepoPath);
+    } catch (err: unknown) {
+      isStopping = false;
+      errorMsg = reportPanelError("rebase", err);
     }
   }
 
@@ -149,6 +175,7 @@
       out:scale={cardScaleOut()}
       class="w-full max-w-xl gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
+      <fieldset disabled={isExecuting} class="border-0 p-0 m-0 min-w-0">
       <div class="p-4 flex items-center justify-between">
         <h2 id="rebase-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
           <GitMerge size={16} class="text-accent" />
@@ -165,7 +192,7 @@
         </div>
       </div>
 
-      {#if !planCurrent || planProblem || errorMsg}
+      {#if !planCurrent || planProblem || errorMsg || statusMsg}
         <div class="flex flex-col gap-2 px-4 pb-1">
           {#if !planCurrent}
             <p role="alert" class="gp-notice" data-tone="warn">Repository changed. Close and reopen this plan before rebasing.</p>
@@ -173,8 +200,11 @@
           {#if planProblem}
             <p role="alert" class="gp-notice" data-tone="warn">{planProblem}</p>
           {/if}
+          {#if statusMsg}
+            <p role="status" aria-live="polite" class="gp-notice" data-tone="neutral">{statusMsg}</p>
+          {/if}
           {#if errorMsg}
-            <div class="gp-notice" data-tone="danger">
+            <div role="alert" class="gp-notice" data-tone="danger">
               <AlertCircle size={14} class="shrink-0" style="color: var(--gp-notice-ink)" />
               <span class="min-w-0 flex-1 break-words">{errorMsg}</span>
             </div>
@@ -197,6 +227,7 @@
             data-rebase-id={commit.id}
             tabindex="-1"
             onkeydown={(e) => {
+              if (isExecuting) return;
               if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -252,9 +283,22 @@
         {/each}
       </div>
       </div>
+      </fieldset>
 
       <div class="p-4 bg-surfaceHover/30 flex justify-end gap-2">
-        <button type="button" onclick={requestClose} disabled={isExecuting} class="gp-btn" data-variant="secondary">Cancel</button>
+        {#if isExecuting}
+          <button
+            type="button"
+            onclick={stopRebase}
+            disabled={isStopping}
+            class="gp-btn"
+            data-variant="secondary"
+          >
+            {isStopping ? "Stopping…" : "Stop rebase"}
+          </button>
+        {:else}
+          <button type="button" onclick={requestClose} class="gp-btn" data-variant="secondary">Cancel</button>
+        {/if}
         <button
           type="button"
           onclick={executeRebase}

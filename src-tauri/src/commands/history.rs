@@ -41,6 +41,14 @@ pub async fn cmd_rebase_interactive(
     .await
 }
 
+/// Requests cooperative cancellation of the interactive rebase running in
+/// `repo_path`, aborting any active cherry-pick and rolling back to the
+/// original branch or `HEAD`.
+#[tauri::command(async)]
+pub async fn cmd_cancel_rebase(repo_path: String) -> Result<bool, IpcError> {
+    off_thread(move || GitWriter::cancel_rebase(&repo_path)).await
+}
+
 /// Merges `branch_name` into the checked-out branch as `mode` says
 /// (default, fast-forward only, always a merge commit, or squash). The
 /// writer asks the gate about each command as it is about to run it, so a
