@@ -17,6 +17,7 @@ import {
   type InvokeFn,
 } from "../repoStore";
 import type { RepoChange } from "../../repos/events";
+import { readRepoChange, routeRepoChange } from "../../repos/changeScope";
 import { memoryStorage } from "../../repos/persist";
 
 type CommandCounters = {
@@ -155,11 +156,19 @@ function makeHarness(config: {
     }
   };
 
+  const graphLoads: string[] = [];
+
   const store = createRepoStore({
     invoke,
     storage: memoryStorage(),
     caseInsensitive: true,
-    graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+    graph: {
+      showRepo: () => {},
+      loadGraph: async (repoPath: string) => {
+        graphLoads.push(repoPath);
+      },
+      evict: () => {},
+    },
     filter: {
       subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
       setSearch: () => {},
@@ -169,7 +178,7 @@ function makeHarness(config: {
     terminals: { countFor: () => 0, hostedFor: () => 0 },
   });
 
-  return { store, counters, invoke };
+  return { store, counters, invoke, graphLoads };
 }
 
 describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
@@ -390,6 +399,146 @@ describe("Faceted Hydration Pipeline Adversarial Stress Tests", () => {
       expect(mergeFacets("status", "metadata")).toBe("all");
       expect(mergeFacets("all", "status")).toBe("all");
       expect(mergeFacets("status", "all")).toBe("all");
+    });
+  });
+
+  describe("Production Routing Integration (readRepoChange -> routeRepoChange -> handleRepoChanged)", () => {
+    function dispatchRawRepoChanged(
+      store: ReturnType<typeof makeHarness>["store"],
+      path: string | undefined,
+      rawChange: unknown,
+    ) {
+      const parsed = readRepoChange(rawChange);
+      routeRepoChange(path, parsed, false, {
+        repoState: (repo, touched) => void store.handleRepoChanged(repo, touched),
+        metrics: () => {},
+        codeIndex: () => {},
+        docs: () => {},
+      });
+    }
+
+    it("worktree-only event routed through readRepoChange and routeRepoChange invokes only cmd_get_status and does not bump contentRevisions or reload graph", async () => {
+      vi.useFakeTimers();
+      const { store, counters, graphLoads } = makeHarness();
+
+      await store.openRepo("/repo/routed-worktree");
+      await vi.advanceTimersByTimeAsync(300);
+
+      const before = {
+        status: counters.calls.cmd_get_status ?? 0,
+        branches: counters.calls.cmd_list_branches ?? 0,
+        tags: counters.calls.cmd_list_tags ?? 0,
+        stash: counters.calls.cmd_stash_list ?? 0,
+        ops: counters.calls.cmd_repo_operation ?? 0,
+        fetch: counters.calls.cmd_last_fetch_at ?? 0,
+        stats: counters.calls.cmd_branch_stats ?? 0,
+        graph: graphLoads.length,
+        revision: get(store.contentRevisions)["/repo/routed-worktree"],
+      };
+
+      dispatchRawRepoChanged(store, "/repo/routed-worktree", {
+        kinds: ["worktree"],
+        paths: ["src/App.svelte"],
+        paths_truncated: false,
+      });
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect((counters.calls.cmd_get_status ?? 0) - before.status).toBe(1);
+      expect((counters.calls.cmd_list_branches ?? 0) - before.branches).toBe(0);
+      expect((counters.calls.cmd_list_tags ?? 0) - before.tags).toBe(0);
+      expect((counters.calls.cmd_stash_list ?? 0) - before.stash).toBe(0);
+      expect((counters.calls.cmd_repo_operation ?? 0) - before.ops).toBe(0);
+      expect((counters.calls.cmd_last_fetch_at ?? 0) - before.fetch).toBe(0);
+      expect((counters.calls.cmd_branch_stats ?? 0) - before.stats).toBe(0);
+      expect(graphLoads.length - before.graph).toBe(0);
+      expect(get(store.contentRevisions)["/repo/routed-worktree"]).toBe(before.revision);
+    });
+
+    it("refs-only event routed through readRepoChange and routeRepoChange runs only branches facet, reloads graph, and advances contentRevisions", async () => {
+      vi.useFakeTimers();
+      const { store, counters, graphLoads } = makeHarness();
+
+      await store.openRepo("/repo/routed-refs");
+      await vi.advanceTimersByTimeAsync(300);
+
+      const before = {
+        status: counters.calls.cmd_get_status ?? 0,
+        branches: counters.calls.cmd_list_branches ?? 0,
+        tags: counters.calls.cmd_list_tags ?? 0,
+        stash: counters.calls.cmd_stash_list ?? 0,
+        ops: counters.calls.cmd_repo_operation ?? 0,
+        fetch: counters.calls.cmd_last_fetch_at ?? 0,
+        graph: graphLoads.length,
+        revision: get(store.contentRevisions)["/repo/routed-refs"],
+      };
+
+      dispatchRawRepoChanged(store, "/repo/routed-refs", {
+        kinds: ["refs"],
+        paths: [".git/refs/heads/main"],
+        paths_truncated: false,
+      });
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect((counters.calls.cmd_list_branches ?? 0) - before.branches).toBe(1);
+      expect(graphLoads.length - before.graph).toBe(1);
+      expect(get(store.contentRevisions)["/repo/routed-refs"]).not.toBe(before.revision);
+      expect((counters.calls.cmd_get_status ?? 0) - before.status).toBe(0);
+      expect((counters.calls.cmd_list_tags ?? 0) - before.tags).toBe(0);
+      expect((counters.calls.cmd_stash_list ?? 0) - before.stash).toBe(0);
+      expect((counters.calls.cmd_repo_operation ?? 0) - before.ops).toBe(0);
+      expect((counters.calls.cmd_last_fetch_at ?? 0) - before.fetch).toBe(0);
+    });
+
+    it("git_state (merge) event routed through readRepoChange and routeRepoChange advances contentRevisions for subscribers", async () => {
+      vi.useFakeTimers();
+      const { store, graphLoads } = makeHarness();
+
+      await store.openRepo("/repo/routed-merge");
+      await vi.advanceTimersByTimeAsync(300);
+
+      const revisionBefore = get(store.contentRevisions)["/repo/routed-merge"];
+      const graphBefore = graphLoads.length;
+
+      dispatchRawRepoChanged(store, "/repo/routed-merge", {
+        kinds: ["git_state"],
+        paths: [".git/MERGE_HEAD"],
+        paths_truncated: false,
+      });
+      await vi.advanceTimersByTimeAsync(500);
+
+      expect(graphLoads.length - graphBefore).toBe(1);
+      expect(get(store.contentRevisions)["/repo/routed-merge"]).not.toBe(revisionBefore);
+    });
+
+    it("null, malformed, or unknown change payloads fail safe to full 'all' hydration", async () => {
+      vi.useFakeTimers();
+      const { store, counters, graphLoads } = makeHarness();
+
+      await store.openRepo("/repo/routed-fallback");
+      await vi.advanceTimersByTimeAsync(300);
+
+      for (const payload of [
+        null,
+        { kinds: ["unrecognized_future_kind"], paths: [], paths_truncated: false },
+        { kinds: ["unknown"], paths: [], paths_truncated: false },
+      ]) {
+        const before = {
+          status: counters.calls.cmd_get_status ?? 0,
+          branches: counters.calls.cmd_list_branches ?? 0,
+          tags: counters.calls.cmd_list_tags ?? 0,
+          graph: graphLoads.length,
+          revision: get(store.contentRevisions)["/repo/routed-fallback"],
+        };
+
+        dispatchRawRepoChanged(store, "/repo/routed-fallback", payload);
+        await vi.advanceTimersByTimeAsync(500);
+
+        expect((counters.calls.cmd_get_status ?? 0) - before.status).toBe(1);
+        expect((counters.calls.cmd_list_branches ?? 0) - before.branches).toBe(1);
+        expect((counters.calls.cmd_list_tags ?? 0) - before.tags).toBe(1);
+        expect(graphLoads.length - before.graph).toBe(1);
+        expect(get(store.contentRevisions)["/repo/routed-fallback"]).not.toBe(before.revision);
+      }
     });
   });
 });
