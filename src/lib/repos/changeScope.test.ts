@@ -19,43 +19,46 @@ function route(touched: RepoChange | null, blocked = false, path: string | null 
     metrics: (repo, given) => calls.push(`metrics:${repo}:${given === touched}`),
     codeIndex: (repo) => calls.push(`index:${repo}`),
     docs: (repo) => calls.push(`docs:${repo}`),
+    openDocuments: (repo, given) => calls.push(`openDocuments:${repo}:${given === touched}`),
   });
   return calls;
 }
 
 describe("routing a repository change to the views that depend on it", () => {
-  it("a coverage artifact write routes to metrics without waking the code index or document vault", () => {
+  it("a coverage artifact write routes to metrics without waking the code index, open documents, or document vault", () => {
     expect(route(change(["coverage"], ["coverage/lcov.info"]))).toEqual([
-      `state:${REPO}`, `metrics:${REPO}:true`,
+      `state:${REPO}:true`, `metrics:${REPO}:true`,
     ]);
   });
 
-  it("a fetch refreshes repository state but neither the code index nor the documents", () => {
+  it("a fetch refreshes repository state but neither the code index, open documents, nor the document vault", () => {
     expect(route(change(["refs", "objects"]))).toEqual([`state:${REPO}:true`, `metrics:${REPO}:true`]);
   });
 
-  it("a source edit reaches the code index but not the document vault", () => {
+  it("a source edit reaches the code index and open documents but not the document vault", () => {
     expect(route(change(["worktree"], ["src"]))).toEqual([
-      `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`,
+      `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `openDocuments:${REPO}:true`,
     ]);
   });
 
-  it("a document edit reaches the vault", () => {
+  it("a document edit reaches the vault and open documents", () => {
     expect(route(change(["worktree", "documents"], ["README.md"]))).toEqual([
-      `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+      `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `openDocuments:${REPO}:true`, `docs:${REPO}`,
     ]);
   });
 
   it("an index write may have rewritten any tracked file, so it reaches every content view", () => {
     for (const kinds of [["index"], ["ignore"]] as ChangeKind[][]) {
       expect(route(change(kinds))).toEqual([
-        `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`,
+        `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `openDocuments:${REPO}:true`, `docs:${REPO}`,
       ]);
     }
   });
 
   it("an unknown change, or none, refreshes every view", () => {
-    const all = [`state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`];
+    const all = [
+      `state:${REPO}:true`, `metrics:${REPO}:true`, `index:${REPO}`, `openDocuments:${REPO}:true`, `docs:${REPO}`,
+    ];
     expect(route(change(["config", "unknown"]))).toEqual(all);
     expect(route(null)).toEqual(all);
   });
@@ -155,6 +158,7 @@ describe("routing repository state changes into repoStore.handleRepoChanged", ()
         metrics: () => {},
         codeIndex: () => {},
         docs: () => {},
+        openDocuments: () => {},
       });
     };
 
