@@ -1077,6 +1077,25 @@ describe("attest stage", () => {
     runReleaseStage(attest, run);
     expect(runReleaseStage(finalizing, run).release_id).toBe("42");
   });
+
+  it("writes the verified SHA256SUMS manifest to checksumsOut after GitHub confirmation", () => {
+    const {run, uploadedBytes} = fixture({release: installersOnly()});
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-attest-sums-"));
+    scratch.push(dir);
+    const checksumsOut = path.join(dir, "nested", "SHA256SUMS.txt");
+    runReleaseStage({...attest, checksumsOut}, run);
+    expect(existsSync(checksumsOut)).toBe(true);
+    expect(readFileSync(checksumsOut, "utf8")).toBe(uploadedBytes.get(names.checksums)?.toString("utf8"));
+  });
+
+  it("does not write checksumsOut when upload or digest verification fails", () => {
+    const {run} = fixture({release: installersOnly(), corruptUpload: true});
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-attest-sums-fail-"));
+    scratch.push(dir);
+    const checksumsOut = path.join(dir, "SHA256SUMS.txt");
+    expect(() => runReleaseStage({...attest, checksumsOut}, run)).toThrow(/does not match its local SHA-256/);
+    expect(existsSync(checksumsOut)).toBe(false);
+  });
 });
 
 /**

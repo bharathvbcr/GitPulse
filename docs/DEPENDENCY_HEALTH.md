@@ -227,11 +227,11 @@ check` → `advisories ok, bans ok, licenses ok, sources ok`, exit 0. Removing
 MPL-2.0 from the allow-list made `check licenses` fail with exit 4 and 10
 rejections, so the licence gate is live.
 
-### Release SBOMs and checksums
+### Release SBOMs, checksums, and provenance attestations
 
-A new `attest` job in `release.yml` runs after every platform has uploaded and
+The `attest` job in `release.yml` runs after every platform has uploaded and
 before `verify`. It adds three assets, which the exact-asset manifest
-(`scripts/check-release-assets.mjs`) now requires:
+(`scripts/check-release-assets.mjs`) requires:
 
 - `Waylode_<v>_sbom.spdx.json`: Syft (`anchore/sbom-action`) over the checked-out
   tree with installed `node_modules`. Syft's `bun.lock` reader alone produced
@@ -246,7 +246,19 @@ before `verify`. It adds three assets, which the exact-asset manifest
   lines are hashed locally and must equal GitHub's digest after upload, or the
   stage fails. A rerun replaces only these three files.
 
-Check a download with `sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`.
+After `scripts/release-state.mjs attest` confirms the uploaded digests and
+exports the verified manifest, the same job publishes cryptographic Sigstore
+attestations to GitHub Attestations (using `id-token: write` and
+`attestations: write`, scoped only to `attest`):
+
+- **SLSA Build Provenance v1** (`actions/attest-build-provenance`) over the
+  verified `SHA256SUMS.txt` subjects.
+- **Signed SBOM attestations** (`actions/attest-sbom`) attaching both the SPDX
+  and CycloneDX SBOMs to those release subjects.
+
+Verify a download cryptographically with
+`gh attestation verify <installer> --repo bharathvbcr/GitPulse`, or offline with
+`sha256sum -c --ignore-missing Waylode_<v>_SHA256SUMS.txt`.
 
 ### ARM release targets — decided yes
 
