@@ -1946,6 +1946,56 @@ where
     )
 }
 
+fn lenient_gitlab_hosts<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let Some(items) = raw.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut hosts = Vec::new();
+    for item in items {
+        if let Some(s) = item.as_str() {
+            if let Ok(normalized) = normalize_gitlab_host_entry(s) {
+                if !hosts.contains(&normalized) {
+                    hosts.push(normalized);
+                }
+            }
+        }
+    }
+    Ok(hosts)
+}
+
+fn normalize_gitlab_host_entry(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("GitLab hostname cannot be empty".to_string());
+    }
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let host = without_scheme
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 128
+        || host.starts_with('-')
+        || host.starts_with('.')
+        || host.contains(':')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err(format!("Invalid GitLab hostname '{raw}'"));
+    }
+    Ok(host)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolConfig {
     pub version: u32,
@@ -2140,6 +2190,13 @@ pub struct ToolConfig {
         skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
     )]
     pub awake: crate::desktop::awake::model::AwakeConfig,
+    /// Configured self-hosted GitLab hostnames (e.g. `git.corp.example`).
+    #[serde(
+        default,
+        deserialize_with = "lenient_gitlab_hosts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub gitlab_hosts: Vec<String>,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
@@ -2246,6 +2303,7 @@ impl Default for ToolConfig {
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
             awake: crate::desktop::awake::model::AwakeConfig::default(),
+            gitlab_hosts: Vec::new(),
             unknown: serde_json::Map::new(),
         }
     }
@@ -3253,6 +3311,35 @@ fn read_disk(path: &Path) -> Result<ToolConfig, String> {
 
 pub fn load_or_default() -> ToolConfig {
     load().unwrap_or_default()
+}
+
+/// Returns persisted self-hosted GitLab hostnames from app config.
+pub fn gitlab_hosts() -> Vec<String> {
+    load_or_default().gitlab_hosts
+}
+
+/// Adds a normalized self-hosted GitLab hostname to app config and returns the updated list.
+pub fn add_gitlab_host(raw_host: &str) -> Result<Vec<String>, String> {
+    let host = normalize_gitlab_host_entry(raw_host)?;
+    update(|cfg| {
+        if !cfg
+            .gitlab_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&host))
+        {
+            cfg.gitlab_hosts.push(host);
+        }
+        Ok(cfg.gitlab_hosts.clone())
+    })
+}
+
+/// Removes a self-hosted GitLab hostname from app config and returns the updated list.
+pub fn remove_gitlab_host(raw_host: &str) -> Result<Vec<String>, String> {
+    let host = normalize_gitlab_host_entry(raw_host)?;
+    update(|cfg| {
+        cfg.gitlab_hosts.retain(|h| !h.eq_ignore_ascii_case(&host));
+        Ok(cfg.gitlab_hosts.clone())
+    })
 }
 
 /// A tool family a person can switch off in the `mcp` block of `tools.json`.

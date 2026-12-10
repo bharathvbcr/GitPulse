@@ -41,7 +41,8 @@
       const C = "/fixture/gamma";
       const D = "/fixture/delta";
       const E = "/fixture/epsilon";
-      const BRANCH = { [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main" };
+      const F = "/fixture/gitlab-app";
+      const BRANCH = { [A]: "feat/search", [B]: "main", [C]: "main", [D]: "main", [E]: "main", [F]: "feat/stack" };
       // What the Outgoing commits card reads: A is two commits ahead of its upstream,
       // B and C are level with theirs, D tracks nothing (so its count is unknown).
       const TRACKING = {
@@ -50,6 +51,7 @@
         [C]: { upstream: "origin/main", ahead_count: 0, behind_count: 0 },
         [D]: { upstream: null, ahead_count: 0, behind_count: 0 },
         [E]: { upstream: "origin/main", ahead_count: 3, behind_count: 0 },
+        [F]: { upstream: "origin/feat/stack", ahead_count: 1, behind_count: 0 },
       };
       const branches = (path) => {
         const current = BRANCH[path];
@@ -157,15 +159,159 @@
       const repoId = (path) => `repo-${path.split("/").pop()}`;
       const workbenchPage = (items) => JSON.stringify({ ok: true, items, total: items.length, shown: items.length, has_more: false, next_cursor: null });
 
+      let gitlabTokenSaved = false;
+      const gitlabConfiguredHosts = [];
+      const gitlabForgeRef = {
+        kind: "git_lab",
+        host: "git.corp.example",
+        owner: "acme/platform",
+        name: "core",
+        full_path: "acme/platform/core",
+      };
+      const gitlabLiveContext = () => ({
+        available: true,
+        cli_present: true,
+        host: "git.corp.example",
+        owner: "acme/platform",
+        repo: "core",
+        html_url: "https://git.corp.example/acme/platform/core",
+        pull_requests: [
+          pr(42, {
+            title: "Stacked merge requests",
+            head_ref: "feat/stack",
+            base_ref: "main",
+            url: "https://git.corp.example/acme/platform/core/-/merge_requests/42",
+            ci_status: "failure",
+            review_decision: "",
+            first_review_at: "",
+          }),
+          pr(43, {
+            title: "Normalize pipeline status",
+            head_ref: "fix/ci-status",
+            base_ref: "main",
+            url: "https://git.corp.example/acme/platform/core/-/merge_requests/43",
+            ci_status: "success",
+            review_decision: "",
+            first_review_at: "",
+          }),
+        ],
+        prs_truncated: false,
+        prs_error: null,
+        issues: [
+          {
+            number: 7,
+            title: "Fix pipeline timeout",
+            state: "OPEN",
+            url: "https://git.corp.example/acme/platform/core/-/issues/7",
+            labels: ["ci", "bug"],
+            updated_at: iso(15),
+            author: "grace",
+          },
+        ],
+        issues_truncated: false,
+        issues_error: null,
+        workflow_runs: [
+          run(99, {
+            name: "Pipeline #99",
+            title: "Pipeline #99",
+            status: "completed",
+            conclusion: "failure",
+            head_branch: "feat/stack",
+            url: "https://git.corp.example/acme/platform/core/-/pipelines/99",
+          }),
+          run(100, {
+            name: "Pipeline #100",
+            title: "Pipeline #100",
+            status: "completed",
+            conclusion: "success",
+            head_branch: "main",
+            url: "https://git.corp.example/acme/platform/core/-/pipelines/100",
+          }),
+        ],
+        runs_error: null,
+        runs_truncated: false,
+        releases: [],
+        releases_truncated: false,
+        releases_error: null,
+        warnings: [],
+        error: null,
+      });
+
       const fixtures = {
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
         cmd_list_branches: (a) => branches(a.repoPath),
         // The panel asks which forge the origin remote names, to offer GitLab or Bitbucket
-        // imports; every fixture repository is on github.com, so it names GitHub.
+        // imports; A..E are on github.com and F is on self-hosted GitLab.
         cmd_forge_discover: (a) => {
+          if (a.repoPath === F) return structuredClone(gitlabForgeRef);
           const c = contexts[a.repoPath];
           return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
         },
+        cmd_forge_load_context: (a) => {
+          if (!gitlabTokenSaved) {
+            const msg = `GitLab authentication required for ${a.repo.host} (HTTP 401). Store a token in Keychain or set GITLAB_TOKEN.`;
+            return {
+              available: false,
+              cli_present: true,
+              host: a.repo.host,
+              owner: a.repo.owner,
+              repo: a.repo.name,
+              html_url: `https://${a.repo.host}/${a.repo.full_path}`,
+              pull_requests: [],
+              prs_truncated: false,
+              prs_error: msg,
+              issues: [],
+              issues_truncated: false,
+              issues_error: msg,
+              workflow_runs: [],
+              runs_error: msg,
+              runs_truncated: false,
+              releases: [],
+              releases_truncated: false,
+              releases_error: null,
+              warnings: [`GitLab pull requests: ${msg}`],
+              error: msg,
+            };
+          }
+          return gitlabLiveContext();
+        },
+        cmd_forge_gitlab_connection_status: (a) => ({
+          configured_hosts: [...gitlabConfiguredHosts],
+          host: a.host || "gitlab.com",
+          has_keychain_token: gitlabTokenSaved,
+          has_env_token: false,
+        }),
+        cmd_forge_gitlab_save_connection: (a) => {
+          if (a.saveHost && a.host && !gitlabConfiguredHosts.includes(a.host)) {
+            gitlabConfiguredHosts.push(a.host);
+          }
+          if (a.token) gitlabTokenSaved = true;
+          return {
+            configured_hosts: [...gitlabConfiguredHosts],
+            host: a.host,
+            has_keychain_token: gitlabTokenSaved,
+            has_env_token: false,
+          };
+        },
+        cmd_forge_gitlab_delete_connection: (a) => {
+          gitlabTokenSaved = false;
+          if (a.removeHost) {
+            const idx = gitlabConfiguredHosts.indexOf(a.host);
+            if (idx >= 0) gitlabConfiguredHosts.splice(idx, 1);
+          }
+          return {
+            configured_hosts: [...gitlabConfiguredHosts],
+            host: a.host,
+            has_keychain_token: false,
+            has_env_token: false,
+          };
+        },
+        cmd_forge_post_note: (a) => ({
+          id: "555",
+          url: null,
+          body: a.body,
+        }),
+        cmd_forge_checkout_mr: (a) => `Checked out GitLab merge request !${a.mrIid} on branch mr-${a.mrIid}.`,
         cmd_get_status: () => [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
         cmd_repo_operation: () => null,
@@ -882,6 +1028,66 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- GitLab: inline connection setup, live context, note posting, checkout, web handoff ----
+          const githubBeforeGitLab = count("cmd_github_context");
+          const workflowsBeforeGitLab = count("cmd_github_workflows");
+          await repoStore.openRepo(F);
+          await until(() => !!$('[data-testid="gitlab-connection-form"]'));
+          await settle();
+          check("opening a GitLab repo loads via cmd_forge_load_context and never calls GitHub context or workflows", () =>
+            count("cmd_forge_load_context") >= 1 &&
+            count("cmd_github_context") === githubBeforeGitLab &&
+            count("cmd_github_workflows") === workflowsBeforeGitLab);
+          check("GitLab auth failure shows the inline connection card instead of 'Couldn't read the remote.' or modal banner", () =>
+            !text().includes("Couldn't read the remote.") &&
+            !$('[data-testid="non-github-forge-banner"]') &&
+            !!$('[data-testid="gitlab-auth-warning"]') &&
+            !!$('[data-testid="gitlab-connection-form"]'));
+
+          await input($('[data-testid="gitlab-host-input"]'), "git.corp.example");
+          await input($('[data-testid="gitlab-token-input"]'), "glpat-live-123");
+          $('[data-testid="gitlab-save-keychain-btn"]').click();
+          await until(() => text().includes("!42 Stacked merge requests"));
+          await settle();
+          check("saving self-hosted GitLab host and PAT reloads live MRs, issues, and pipelines directly in Remote", () =>
+            lastArgs("cmd_forge_gitlab_save_connection")?.host === "git.corp.example" &&
+            lastArgs("cmd_forge_gitlab_save_connection")?.token === "glpat-live-123" &&
+            !!section("Open merge requests") &&
+            !!section("Pipelines") &&
+            !heading("Workflows") &&
+            text().includes("!42 Stacked merge requests") &&
+            text().includes("#7 Fix pipeline timeout") &&
+            text().includes("Pipeline #99"));
+
+          // Expand !42 and verify inline note posting, checkout, and web handoff URLs.
+          $('button[aria-label="Show details for merge request !42"]').click();
+          await until(() => !!$('[data-testid="gitlab-mr-detail-42"]'));
+          await settle();
+          await input($('[data-testid="gitlab-mr-note-input-42"]'), "LGTM from Remote panel");
+          $('[data-testid="gitlab-mr-note-submit-42"]').click();
+          await until(() => text().includes("Posted note #555 on merge request !42."));
+          check("posting a GitLab review note works inline via cmd_forge_post_note", () =>
+            lastArgs("cmd_forge_post_note")?.prNumber === 42 &&
+            lastArgs("cmd_forge_post_note")?.body === "LGTM from Remote panel");
+
+          $('[data-testid="gitlab-mr-checkout-42"]').click();
+          await until(() => text().includes("Checked out GitLab merge request !42 on branch mr-42."));
+          check("checking out a GitLab merge request works inline via cmd_forge_checkout_mr", () =>
+            lastArgs("cmd_forge_checkout_mr")?.repoPath === F &&
+            lastArgs("cmd_forge_checkout_mr")?.mrIid === 42);
+
+          opened.length = 0;
+          $('[data-testid="gitlab-new-mr-btn"]').click();
+          $('[data-testid="gitlab-mr-diff-42"]').click();
+          $('[data-testid="gitlab-mr-approve-42"]').click();
+          $('[data-testid="gitlab-mr-merge-42"]').click();
+          await settle();
+          check("create, diff, approve, and merge actions open the exact GitLab web URLs", () =>
+            opened[0] === "https://git.corp.example/acme/platform/core/-/merge_requests/new?merge_request[source_branch]=feat%2Fstack&merge_request[target_branch]=main" &&
+            opened[1] === "https://git.corp.example/acme/platform/core/-/merge_requests/42/diffs" &&
+            opened[2] === "https://git.corp.example/acme/platform/core/-/merge_requests/42" &&
+            opened[3] === "https://git.corp.example/acme/platform/core/-/merge_requests/42");
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

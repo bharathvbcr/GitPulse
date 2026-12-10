@@ -19,6 +19,13 @@ export interface ForgeNoteReceipt {
   body: string;
 }
 
+export interface GitLabConnectionStatus {
+  configured_hosts: string[];
+  host: string;
+  has_keychain_token: boolean;
+  has_env_token: boolean;
+}
+
 export type TrackerKind = "linear" | "jira";
 
 export interface WorkbenchOutboxSeed {
@@ -79,6 +86,75 @@ export function postForgeNote(
     prNumber,
     body,
   });
+}
+
+export function getGitLabConnectionStatus(
+  host?: string | null,
+): Promise<GitLabConnectionStatus> {
+  return invoke<GitLabConnectionStatus>("cmd_forge_gitlab_connection_status", {
+    host: host?.trim() ? host.trim() : null,
+  });
+}
+
+export function saveGitLabConnection(params: {
+  host: string;
+  token?: string | null;
+  saveHost?: boolean;
+}): Promise<GitLabConnectionStatus> {
+  return invoke<GitLabConnectionStatus>("cmd_forge_gitlab_save_connection", {
+    host: params.host.trim(),
+    token: params.token?.trim() ? params.token.trim() : null,
+    saveHost: params.saveHost ?? true,
+  });
+}
+
+export function deleteGitLabConnection(
+  host: string,
+  removeHost = false,
+): Promise<GitLabConnectionStatus> {
+  return invoke<GitLabConnectionStatus>("cmd_forge_gitlab_delete_connection", {
+    host: host.trim(),
+    removeHost,
+  });
+}
+
+export function checkoutForgeMr(repoPath: string, mrIid: number): Promise<string> {
+  return invoke<string>("cmd_forge_checkout_mr", {
+    repoPath,
+    mrIid,
+  });
+}
+
+const HTTPS_FORGE_REPO_URL = /^https:\/\/[^/\s]+\/[^/\s]+(?:\/[^/\s]+)+$/i;
+
+/** Builds the GitLab web URL for creating a merge request, supporting nested subgroups. */
+export function gitlabMergeRequestCreateUrl(
+  htmlUrl: string,
+  base?: string | null,
+  head?: string | null,
+): string | null {
+  const repo = htmlUrl.trim().replace(/\/+$/, "");
+  if (!HTTPS_FORGE_REPO_URL.test(repo)) return null;
+  const cleanHead = head?.trim() ?? "";
+  const cleanBase = base?.trim() ?? "";
+  if (cleanHead && cleanBase && cleanHead !== cleanBase && !/\s/.test(cleanHead) && !/\s/.test(cleanBase)) {
+    return `${repo}/-/merge_requests/new?merge_request[source_branch]=${encodeURIComponent(cleanHead)}&merge_request[target_branch]=${encodeURIComponent(cleanBase)}`;
+  }
+  return `${repo}/-/merge_requests/new`;
+}
+
+/** Builds the GitLab web URL for a merge request's Changes (diff) tab. */
+export function gitlabMergeRequestDiffUrl(mrUrl: string): string | null {
+  const clean = mrUrl.trim().replace(/\/+$/, "");
+  if (!clean.startsWith("https://")) return null;
+  return clean.endsWith("/diffs") ? clean : `${clean}/diffs`;
+}
+
+/** Builds the GitLab web URL for a project's CI/CD pipelines page. */
+export function gitlabPipelinesUrl(htmlUrl: string): string | null {
+  const repo = htmlUrl.trim().replace(/\/+$/, "");
+  if (!HTTPS_FORGE_REPO_URL.test(repo)) return null;
+  return `${repo}/-/pipelines`;
 }
 
 export function importLinearIssues(

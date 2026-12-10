@@ -52,6 +52,20 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
+    /// Reports whether a GitLab token is available in OS Keychain or env without exposing the secret.
+    pub fn token_status(host: &str) -> (bool, bool) {
+        let has_keychain = super::keychain::load_non_interactive(GITLAB_KEYCHAIN_SERVICE, host)
+            .ok()
+            .flatten()
+            .is_some_and(|secret| super::validate_forge_token(&secret).is_ok());
+        let has_env = GITLAB_TOKEN_ENVS.iter().any(|var| {
+            std::env::var(var)
+                .ok()
+                .is_some_and(|val| super::validate_forge_token(&val).is_ok())
+        });
+        (has_keychain, has_env)
+    }
+
     fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
@@ -136,6 +150,12 @@ struct GitLabUser {
 }
 
 #[derive(Debug, Deserialize)]
+struct GitLabMrPipelineRef {
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GitLabMrRaw {
     iid: u64,
     #[serde(default)]
@@ -160,6 +180,10 @@ struct GitLabMrRaw {
     author: Option<GitLabUser>,
     #[serde(default)]
     detailed_merge_status: String,
+    #[serde(default)]
+    head_pipeline: Option<GitLabMrPipelineRef>,
+    #[serde(default)]
+    pipeline: Option<GitLabMrPipelineRef>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,18 +232,26 @@ pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandEr
         .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
     Ok(raw
         .into_iter()
-        .map(|mr| ForgePullRequest {
-            number: mr.iid,
-            title: mr.title,
-            state: normalize_gitlab_mr_state(&mr.state),
-            head_ref: mr.source_branch,
-            base_ref: mr.target_branch,
-            url: mr.web_url,
-            is_draft: mr.draft || mr.work_in_progress,
-            ci_status: mr.detailed_merge_status,
-            created_at: mr.created_at,
-            updated_at: mr.updated_at,
-            author: mr.author.map(|u| u.username).unwrap_or_default(),
+        .map(|mr| {
+            let pipeline_status = mr
+                .head_pipeline
+                .as_ref()
+                .or(mr.pipeline.as_ref())
+                .map(|p| p.status.as_str());
+            ForgePullRequest {
+                number: mr.iid,
+                title: mr.title,
+                state: normalize_gitlab_mr_state(&mr.state),
+                head_ref: mr.source_branch,
+                base_ref: mr.target_branch,
+                url: mr.web_url,
+                is_draft: mr.draft || mr.work_in_progress,
+                ci_status: normalize_gitlab_ci_status(pipeline_status, &mr.detailed_merge_status)
+                    .to_string(),
+                created_at: mr.created_at,
+                updated_at: mr.updated_at,
+                author: mr.author.map(|u| u.username).unwrap_or_default(),
+            }
         })
         .collect())
 }
@@ -275,6 +307,36 @@ pub fn parse_gitlab_note(bytes: &[u8]) -> Result<ForgeNoteReceipt, CommandError>
         url: None,
         body: raw.body,
     })
+}
+
+fn normalize_gitlab_ci_status(
+    pipeline_status: Option<&str>,
+    detailed_merge_status: &str,
+) -> &'static str {
+    if let Some(status) = pipeline_status
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return match status.to_ascii_lowercase().as_str() {
+            "success" => "success",
+            "failed" | "canceled" | "cancelled" => "failure",
+            "running"
+            | "pending"
+            | "created"
+            | "preparing"
+            | "waiting_for_resource"
+            | "waiting_for_callback"
+            | "scheduled" => "pending",
+            _ => "unknown",
+        };
+    }
+
+    match detailed_merge_status.trim().to_ascii_lowercase().as_str() {
+        "ci_must_pass" => "failure",
+        "ci_still_running" => "pending",
+        "mergeable" => "success",
+        _ => "unknown",
+    }
 }
 
 fn normalize_gitlab_mr_state(state: &str) -> String {
@@ -351,6 +413,7 @@ mod tests {
         assert_eq!(mrs[0].state, "OPEN");
         assert!(mrs[0].is_draft);
         assert_eq!(mrs[0].author, "ada");
+        assert_eq!(mrs[0].ci_status, "pending");
 
         let pipes_json = br#"[{
             "id": 99,
@@ -381,5 +444,37 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn normalizes_gitlab_mr_ci_status_from_pipeline_and_merge_status() {
+        let mrs_json = br#"[
+            {"iid": 1, "state": "opened", "detailed_merge_status": "ci_must_pass"},
+            {"iid": 2, "state": "opened", "detailed_merge_status": "ci_still_running"},
+            {"iid": 3, "state": "opened", "detailed_merge_status": "mergeable"},
+            {"iid": 4, "state": "opened", "detailed_merge_status": "not_approved"},
+            {"iid": 5, "state": "opened", "detailed_merge_status": "mergeable", "head_pipeline": {"status": "failed"}},
+            {"iid": 6, "state": "opened", "detailed_merge_status": "ci_must_pass", "head_pipeline": {"status": "success"}},
+            {"iid": 7, "state": "opened", "detailed_merge_status": "conflict", "pipeline": {"status": "running"}},
+            {"iid": 8, "state": "opened", "detailed_merge_status": "", "head_pipeline": {"status": "skipped"}}
+        ]"#;
+        let mrs = parse_gitlab_mrs(mrs_json).unwrap();
+        let statuses: Vec<(u64, &str)> = mrs
+            .iter()
+            .map(|mr| (mr.number, mr.ci_status.as_str()))
+            .collect();
+        assert_eq!(
+            statuses,
+            vec![
+                (1, "failure"),
+                (2, "pending"),
+                (3, "success"),
+                (4, "unknown"),
+                (5, "failure"),
+                (6, "success"),
+                (7, "pending"),
+                (8, "unknown"),
+            ]
+        );
     }
 }

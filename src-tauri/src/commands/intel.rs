@@ -593,6 +593,42 @@ pub async fn cmd_forge_post_note(
     .await
 }
 
+/// Inspect GitLab connection status (configured self-hosted hosts and credential presence).
+#[tauri::command(async)]
+pub async fn cmd_forge_gitlab_connection_status(
+    host: Option<String>,
+) -> Result<crate::github::forge::GitLabConnectionStatus, IpcError> {
+    off_thread(move || crate::github::forge::gitlab_connection_status(host.as_deref())).await
+}
+
+/// Save a self-hosted GitLab host to app config and/or personal access token to OS Keychain.
+#[tauri::command(async)]
+pub async fn cmd_forge_gitlab_save_connection(
+    host: String,
+    token: Option<String>,
+    save_host: bool,
+) -> Result<crate::github::forge::GitLabConnectionStatus, IpcError> {
+    off_thread(move || {
+        crate::github::forge::save_gitlab_connection(&host, token.as_deref(), save_host)
+    })
+    .await
+}
+
+/// Delete a stored GitLab token from OS Keychain and optionally remove the self-hosted domain.
+#[tauri::command(async)]
+pub async fn cmd_forge_gitlab_delete_connection(
+    host: String,
+    remove_host: bool,
+) -> Result<crate::github::forge::GitLabConnectionStatus, IpcError> {
+    off_thread(move || crate::github::forge::delete_gitlab_connection(&host, remove_host)).await
+}
+
+/// Check out a GitLab merge request locally via `git fetch <remote> merge-requests/<iid>/head`.
+#[tauri::command(async)]
+pub async fn cmd_forge_checkout_mr(repo_path: String, mr_iid: u64) -> Result<String, IpcError> {
+    off_thread(move || crate::github::forge::checkout_gitlab_mr(&repo_path, mr_iid)).await
+}
+
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(

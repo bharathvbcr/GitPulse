@@ -7,14 +7,21 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
+  checkoutForgeMr,
+  deleteGitLabConnection,
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  getGitLabConnectionStatus,
+  gitlabMergeRequestCreateUrl,
+  gitlabMergeRequestDiffUrl,
+  gitlabPipelinesUrl,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
   loadForgeContext,
   postForgeNote,
+  saveGitLabConnection,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -113,5 +120,71 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
+  });
+
+  it("invokes GitLab connection and MR checkout IPCs with exact Rust arg names", async () => {
+    invokeMock.mockResolvedValueOnce({
+      configured_hosts: ["git.corp.example"],
+      host: "git.corp.example",
+      has_keychain_token: true,
+      has_env_token: false,
+    });
+    await getGitLabConnectionStatus(" git.corp.example ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_gitlab_connection_status", {
+      host: "git.corp.example",
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      configured_hosts: ["git.corp.example"],
+      host: "git.corp.example",
+      has_keychain_token: true,
+      has_env_token: false,
+    });
+    await saveGitLabConnection({
+      host: " git.corp.example ",
+      token: " glpat-secret ",
+      saveHost: true,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_gitlab_save_connection", {
+      host: "git.corp.example",
+      token: "glpat-secret",
+      saveHost: true,
+    });
+
+    invokeMock.mockResolvedValueOnce({
+      configured_hosts: [],
+      host: "git.corp.example",
+      has_keychain_token: false,
+      has_env_token: false,
+    });
+    await deleteGitLabConnection("git.corp.example", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_gitlab_delete_connection", {
+      host: "git.corp.example",
+      removeHost: true,
+    });
+
+    invokeMock.mockResolvedValueOnce("Checked out GitLab merge request !42 on branch mr-42.");
+    await checkoutForgeMr("/repo", 42);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_checkout_mr", {
+      repoPath: "/repo",
+      mrIid: 42,
+    });
+  });
+
+  it("builds GitLab web handoff URLs for nested subgroups, diffs, and pipelines", () => {
+    expect(
+      gitlabMergeRequestCreateUrl("https://gitlab.com/acme/platform/core", "main", "feat/stack"),
+    ).toBe(
+      "https://gitlab.com/acme/platform/core/-/merge_requests/new?merge_request[source_branch]=feat%2Fstack&merge_request[target_branch]=main",
+    );
+    expect(gitlabMergeRequestCreateUrl("https://gitlab.com/acme/core", "main", "main")).toBe(
+      "https://gitlab.com/acme/core/-/merge_requests/new",
+    );
+    expect(gitlabMergeRequestDiffUrl("https://gitlab.com/acme/core/-/merge_requests/42")).toBe(
+      "https://gitlab.com/acme/core/-/merge_requests/42/diffs",
+    );
+    expect(gitlabPipelinesUrl("https://git.corp.example/eng/service")).toBe(
+      "https://git.corp.example/eng/service/-/pipelines",
+    );
   });
 });
