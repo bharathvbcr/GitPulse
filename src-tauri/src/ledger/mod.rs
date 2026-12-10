@@ -4904,10 +4904,143 @@ pub const RETAIN_EVENT_DAYS: u32 = 365;
 /// Rows one prune deletes, so it holds the write lock for a bounded time.
 const PRUNE_BATCH: i64 = 5_000;
 
+/// Filename for the per-Space audit export cursor inside the user config dir.
+const AUDIT_CURSOR_FILE: &str = "audit-upload-cursor.json";
+/// Maximum size of [`AUDIT_CURSOR_FILE`] accepted before failing safe.
+const MAX_AUDIT_CURSOR_FILE_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, Deserialize)]
+struct AuditSpaceCursor {
+    #[serde(default)]
+    last_ulid: Option<String>,
+    #[serde(default)]
+    last_ts_utc: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    head_seq: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    head_sha256: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditUploadCursorFile {
+    #[serde(default)]
+    spaces: std::collections::BTreeMap<String, AuditSpaceCursor>,
+}
+
+/// Retention ceiling derived from [`AUDIT_CURSOR_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AuditPruneBound {
+    /// No cursor file or no configured Spaces: apply standard age/count retention.
+    Unrestricted,
+    /// At least one configured Space has never uploaded any event yet: preserve all rows.
+    BlockAll,
+    /// Only delete rows strictly older than the oldest exported cursor across all Spaces.
+    StrictlyBefore {
+        max_ulid: Option<String>,
+        max_ts_utc: Option<String>,
+    },
+}
+
+fn resolve_audit_prune_bound(config_dir: Option<&Path>) -> Result<AuditPruneBound, LedgerError> {
+    use std::io::Read as _;
+
+    let Some(dir) = config_dir else {
+        return Ok(AuditPruneBound::Unrestricted);
+    };
+    let path = dir.join(AUDIT_CURSOR_FILE);
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(AuditPruneBound::Unrestricted);
+        }
+        Err(e) => {
+            return Err(LedgerError::new(
+                "audit_cursor_invalid",
+                format!("Could not read {AUDIT_CURSOR_FILE}: {e}"),
+            ));
+        }
+    };
+    if !meta.is_file() || meta.len() > MAX_AUDIT_CURSOR_FILE_BYTES {
+        return Err(LedgerError::new(
+            "audit_cursor_invalid",
+            format!("{AUDIT_CURSOR_FILE} is not a regular file under 64 KiB."),
+        ));
+    }
+    let file = std::fs::File::open(&path).map_err(|e| {
+        LedgerError::new(
+            "audit_cursor_invalid",
+            format!("Could not open {AUDIT_CURSOR_FILE}: {e}"),
+        )
+    })?;
+    let mut buf = Vec::new();
+    file.take(MAX_AUDIT_CURSOR_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            LedgerError::new(
+                "audit_cursor_invalid",
+                format!("Could not read {AUDIT_CURSOR_FILE}: {e}"),
+            )
+        })?;
+    if buf.len() as u64 > MAX_AUDIT_CURSOR_FILE_BYTES {
+        return Err(LedgerError::new(
+            "audit_cursor_invalid",
+            format!("{AUDIT_CURSOR_FILE} exceeds 64 KiB."),
+        ));
+    }
+    let cursor_file: AuditUploadCursorFile = serde_json::from_slice(&buf).map_err(|e| {
+        LedgerError::new(
+            "audit_cursor_invalid",
+            format!("{AUDIT_CURSOR_FILE} is malformed: {e}"),
+        )
+    })?;
+
+    if cursor_file.spaces.is_empty() {
+        return Ok(AuditPruneBound::Unrestricted);
+    }
+
+    let mut min_ulid: Option<String> = None;
+    let mut min_ts_utc: Option<String> = None;
+    for space in cursor_file.spaces.values() {
+        let ulid = space
+            .last_ulid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ts = space
+            .last_ts_utc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if ulid.is_none() && ts.is_none() {
+            return Ok(AuditPruneBound::BlockAll);
+        }
+        if let Some(u) = ulid {
+            if min_ulid.as_deref().is_none_or(|cur| u < cur) {
+                min_ulid = Some(u.to_string());
+            }
+        }
+        if let Some(t) = ts {
+            if min_ts_utc.as_deref().is_none_or(|cur| t < cur) {
+                min_ts_utc = Some(t.to_string());
+            }
+        }
+    }
+
+    Ok(AuditPruneBound::StrictlyBefore {
+        max_ulid: min_ulid,
+        max_ts_utc: min_ts_utc,
+    })
+}
+
 /// Deletes events older than `older_than_days`, never the newest
-/// `keep_newest`, and never a worktree bind or unbind (they are what a
-/// worktree's task scope is enforced from, however old). One bounded batch per
-/// call; returns how many were deleted, so a caller loops until it is 0.
+/// `keep_newest`, never a worktree bind or unbind (they are what a
+/// worktree's task scope is enforced from, however old), and never any row
+/// at or newer than the minimum exported cursor in `audit-upload-cursor.json`.
+/// One bounded batch per call; returns how many were deleted, so a caller
+/// loops until it is 0.
 ///
 /// "Older" is the append clock, `ts_utc`, never `detail_json.occurred_at`.
 /// [`recorded_reflog_objects`] rebuilds the reflog's already-seen set from the
@@ -4922,14 +5055,65 @@ pub fn prune_events(
     older_than_days: u32,
     keep_newest: i64,
 ) -> Result<usize, LedgerError> {
+    let config_dir = crate::insights::spend::effective_config_dir();
+    prune_events_with_config_dir(
+        repo_path,
+        older_than_days,
+        keep_newest,
+        config_dir.as_deref(),
+    )
+}
+
+/// [`prune_events`] with an explicit config directory for `audit-upload-cursor.json`.
+pub(crate) fn prune_events_with_config_dir(
+    repo_path: &str,
+    older_than_days: u32,
+    keep_newest: i64,
+    config_dir: Option<&Path>,
+) -> Result<usize, LedgerError> {
+    let bound = resolve_audit_prune_bound(config_dir)?;
+    prune_events_with_bound(repo_path, older_than_days, keep_newest, &bound)
+}
+
+fn prune_events_with_bound(
+    repo_path: &str,
+    older_than_days: u32,
+    keep_newest: i64,
+    bound: &AuditPruneBound,
+) -> Result<usize, LedgerError> {
+    let (max_ulid, max_ts_utc) = match bound {
+        AuditPruneBound::BlockAll => return Ok(0),
+        AuditPruneBound::Unrestricted => (None, None),
+        AuditPruneBound::StrictlyBefore {
+            max_ulid,
+            max_ts_utc,
+        } => (max_ulid.as_deref(), max_ts_utc.as_deref()),
+    };
     let keep_newest = keep_newest.max(1);
     let age_ms = u64::from(older_than_days).saturating_mul(86_400_000);
-    let cutoff = ids::iso8601_utc(ids::now_millis().saturating_sub(age_ms));
+    let mut cutoff = ids::iso8601_utc(ids::now_millis().saturating_sub(age_ms));
+    if let Some(cursor_ts) = max_ts_utc {
+        if cursor_ts < cutoff.as_str() {
+            cutoff = cursor_ts.to_string();
+        }
+    }
     with_conn(repo_path, |conn| {
         let failed = |e: rusqlite::Error| LedgerError::new("prune_failed", e.to_string());
         let tx = write_tx(conn).map_err(failed)?;
-        let deleted = tx
-            .execute(
+        let deleted = if let Some(cursor_ulid) = max_ulid {
+            tx.execute(
+                "DELETE FROM events WHERE id IN (
+                     SELECT id FROM events
+                     WHERE ts_utc < ?1
+                       AND ulid < ?2
+                       AND action NOT IN ('worktree.bind', 'worktree.unbind')
+                       AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?3
+                     ORDER BY id LIMIT ?4)",
+                params![cutoff, cursor_ulid, keep_newest, PRUNE_BATCH],
+            )
+            .map_err(failed)?
+        } else {
+            tx.execute(
                 "DELETE FROM events WHERE id IN (
                      SELECT id FROM events
                      WHERE ts_utc < ?1
@@ -4938,7 +5122,8 @@ pub fn prune_events(
                      ORDER BY id LIMIT ?3)",
                 params![cutoff, keep_newest, PRUNE_BATCH],
             )
-            .map_err(failed)?;
+            .map_err(failed)?
+        };
         tx.commit().map_err(failed)?;
         Ok(deleted)
     })
@@ -4962,7 +5147,30 @@ pub struct PruneReport {
 /// rows, no batch starts once `deadline` has passed, and a ledger a pass
 /// left with nothing to prune is not scanned again for [`PRUNE_CLEAN_INTERVAL`].
 pub fn prune_expired(repo_path: &str, deadline: Option<std::time::Instant>) -> PruneReport {
-    prune_with_policy(repo_path, RETAIN_EVENT_DAYS, RETAIN_NEWEST_EVENTS, deadline)
+    let config_dir = crate::insights::spend::effective_config_dir();
+    prune_with_policy_in_dir(
+        repo_path,
+        RETAIN_EVENT_DAYS,
+        RETAIN_NEWEST_EVENTS,
+        deadline,
+        config_dir.as_deref(),
+    )
+}
+
+/// [`prune_expired`] with an explicit config directory for `audit-upload-cursor.json`.
+#[cfg(test)]
+pub(crate) fn prune_expired_with_config_dir(
+    repo_path: &str,
+    deadline: Option<std::time::Instant>,
+    config_dir: Option<&Path>,
+) -> PruneReport {
+    prune_with_policy_in_dir(
+        repo_path,
+        RETAIN_EVENT_DAYS,
+        RETAIN_NEWEST_EVENTS,
+        deadline,
+        config_dir,
+    )
 }
 
 /// How long a ledger a pass left with nothing to prune is not scanned again by
@@ -4978,35 +5186,66 @@ fn prune_clean_at() -> &'static Mutex<HashMap<PathBuf, std::time::Instant>> {
     CLEAN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[cfg(test)]
 fn prune_with_policy(
     repo_path: &str,
     older_than_days: u32,
     keep_newest: i64,
     deadline: Option<std::time::Instant>,
 ) -> PruneReport {
+    let config_dir = crate::insights::spend::effective_config_dir();
+    prune_with_policy_in_dir(
+        repo_path,
+        older_than_days,
+        keep_newest,
+        deadline,
+        config_dir.as_deref(),
+    )
+}
+
+fn prune_with_policy_in_dir(
+    repo_path: &str,
+    older_than_days: u32,
+    keep_newest: i64,
+    deadline: Option<std::time::Instant>,
+    config_dir: Option<&Path>,
+) -> PruneReport {
     let mut report = PruneReport::default();
+    let bound = match resolve_audit_prune_bound(config_dir) {
+        Ok(bound) => bound,
+        Err(error) => {
+            log::error!(target: "ledger", "event retention failed for {repo_path}: {error}");
+            report.error = format!("ledger retention failed: {error}");
+            return report;
+        }
+    };
     let db_path = ledger_path(repo_path);
-    let clean = prune_clean_at()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&db_path)
-        .is_some_and(|at| at.elapsed() < PRUNE_CLEAN_INTERVAL);
-    if clean {
-        return report;
+    if bound == AuditPruneBound::Unrestricted {
+        let clean = prune_clean_at()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&db_path)
+            .is_some_and(|at| at.elapsed() < PRUNE_CLEAN_INTERVAL);
+        if clean {
+            return report;
+        }
     }
     for _ in 0..PRUNE_MAX_BATCHES {
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             break;
         }
-        match prune_events(repo_path, older_than_days, keep_newest) {
-            // Only a pass that reached the end is remembered; one cut short by
-            // its deadline, its batch cap or an error leaves the rest to the
-            // next pass.
+        match prune_events_with_bound(repo_path, older_than_days, keep_newest, &bound) {
+            // Only a pass that reached the end (with no active upload cursor
+            // holding rows back) is remembered; one cut short by its deadline,
+            // its batch cap, a cursor ceiling, or an error leaves the rest to
+            // the next pass.
             Ok(0) => {
-                prune_clean_at()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(db_path, std::time::Instant::now());
+                if bound == AuditPruneBound::Unrestricted {
+                    prune_clean_at()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(db_path, std::time::Instant::now());
+                }
                 break;
             }
             Ok(n) => report.deleted += n,

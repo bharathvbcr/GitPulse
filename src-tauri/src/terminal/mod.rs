@@ -669,6 +669,161 @@ struct SessionEntry {
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
+    /// Per-session input line buffer used to record `terminal.command` ledger
+    /// rows on newline submission while skipping non-echoed prompts.
+    command_buffer: Arc<Mutex<CommandLineBuffer>>,
+}
+
+/// Cap on one buffered terminal command line so large pastes never grow
+/// unboundedly in memory.
+const MAX_COMMAND_LINE_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum EscState {
+    #[default]
+    None,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+/// Per-session line buffer that reconstructs submitted shell commands from raw
+/// PTY input bytes while stripping ANSI escape sequences and skipping input
+/// typed while PTY echo is disabled (e.g. password prompts).
+#[derive(Debug, Default)]
+struct CommandLineBuffer {
+    buf: Vec<u8>,
+    esc: EscState,
+    last_was_cr: bool,
+}
+
+impl CommandLineBuffer {
+    fn push(&mut self, data: &[u8], echo_enabled: bool) -> Vec<String> {
+        if !echo_enabled {
+            self.buf.clear();
+            self.esc = EscState::None;
+            self.last_was_cr = false;
+            return Vec::new();
+        }
+        let mut submitted = Vec::new();
+        for &byte in data {
+            match self.esc {
+                EscState::Esc => {
+                    self.esc = match byte {
+                        b'[' => EscState::Csi,
+                        b']' => EscState::Osc,
+                        _ => EscState::None,
+                    };
+                    continue;
+                }
+                EscState::Csi => {
+                    if (0x40..=0x7e).contains(&byte) {
+                        self.esc = EscState::None;
+                    }
+                    continue;
+                }
+                EscState::Osc => {
+                    if byte == 0x07 {
+                        self.esc = EscState::None;
+                    } else if byte == 0x1b {
+                        self.esc = EscState::OscEsc;
+                    }
+                    continue;
+                }
+                EscState::OscEsc => {
+                    self.esc = EscState::None;
+                    continue;
+                }
+                EscState::None => {}
+            }
+
+            match byte {
+                0x1b => {
+                    self.esc = EscState::Esc;
+                    self.last_was_cr = false;
+                }
+                b'\r' => {
+                    self.flush_line(&mut submitted);
+                    self.last_was_cr = true;
+                }
+                b'\n' => {
+                    if self.last_was_cr {
+                        self.last_was_cr = false;
+                    } else {
+                        self.flush_line(&mut submitted);
+                    }
+                }
+                0x03 | 0x15 => {
+                    // Ctrl-C / Ctrl-U cancels or clears the current line.
+                    self.buf.clear();
+                    self.last_was_cr = false;
+                }
+                0x08 | 0x7f => {
+                    // Backspace / DEL removes the last UTF-8 scalar value.
+                    while let Some(popped) = self.buf.pop() {
+                        if (popped & 0xC0) != 0x80 {
+                            break;
+                        }
+                    }
+                    self.last_was_cr = false;
+                }
+                b'\t' | 0x20..=0x7e | 0x80..=0xff => {
+                    if self.buf.len() < MAX_COMMAND_LINE_BYTES {
+                        self.buf.push(byte);
+                    }
+                    self.last_was_cr = false;
+                }
+                _ => {
+                    self.last_was_cr = false;
+                }
+            }
+        }
+        submitted
+    }
+
+    fn flush_line(&mut self, submitted: &mut Vec<String>) {
+        if self.buf.is_empty() {
+            return;
+        }
+        let line = String::from_utf8_lossy(&self.buf);
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            submitted.push(trimmed.to_string());
+        }
+        self.buf.clear();
+    }
+}
+
+/// Returns `true` when the PTY's line discipline has `ECHO` enabled.
+///
+/// Failing closed (`false`) ensures password prompts (`sudo`, `ssh`, `read -s`,
+/// `stty -echo`) or closing PTYs are never buffered or logged.
+#[cfg(unix)]
+fn is_pty_echo_enabled(master: &SharedMaster) -> bool {
+    let guard = master
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(open) = guard.as_ref() else {
+        return false;
+    };
+    let Some(fd) = open.as_raw_fd() else {
+        return true;
+    };
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::zeroed();
+    // SAFETY: `fd` is a live PTY master descriptor owned by `open` for the
+    // duration of `guard`, and `termios` is valid for writes.
+    if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `tcgetattr` succeeded and initialized `termios`.
+    let termios = unsafe { termios.assume_init() };
+    (termios.c_lflag & libc::ECHO) != 0
+}
+
+#[cfg(not(unix))]
+fn is_pty_echo_enabled(_master: &SharedMaster) -> bool {
+    true
 }
 
 struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
@@ -5618,6 +5773,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         container_lane: container_lane.clone(),
         os_sandbox_proxy: os_sandbox_proxy.clone(),
         last_output_ms: last_output_ms.clone(),
+        command_buffer: Arc::new(Mutex::new(CommandLineBuffer::default())),
     };
 
     {
@@ -6583,6 +6739,67 @@ pub(in crate::terminal) fn engine_write_pty_bytes(
     engine_write_pty_bytes_with_origin(engine, session_id, data, InputOrigin::Human)
 }
 
+/// Records a submitted `terminal.command` on a background thread so PTY input
+/// never blocks on git/SQLite locks. Passes through [`crate::ledger::record`]
+/// -> `ledger::prepare` so credentials in command lines are redacted.
+fn record_terminal_command(
+    repository: String,
+    shell: String,
+    session_id: String,
+    command: String,
+    is_agent: bool,
+) {
+    let work = move || {
+        let actor_kind = if is_agent {
+            crate::ledger::ActorKind::Agent
+        } else {
+            crate::ledger::ActorKind::Human
+        };
+        let address = crate::ledger::bindings::repository_address(&repository).ok();
+        let ledger_repo = address
+            .as_ref()
+            .map(|address| address.anchor.clone())
+            .unwrap_or_else(|| repository.clone());
+        let worktree_path = address.as_ref().and_then(|address| {
+            (address.worktree != address.anchor).then(|| address.worktree.clone())
+        });
+        let task_id = address.and_then(|address| {
+            crate::ledger::bindings::resolve(&address.anchor, &address.worktree)
+                .ok()
+                .flatten()
+        });
+        let argv: Vec<&str> = command.split_whitespace().collect();
+        let argv_json = (!argv.is_empty())
+            .then(|| serde_json::to_string(&argv).ok())
+            .flatten();
+        let _ = crate::ledger::record(crate::ledger::Draft {
+            repo_path: ledger_repo,
+            worktree_path,
+            actor_kind: Some(actor_kind),
+            actor_id: Some(shell),
+            session_id: Some(session_id),
+            task_id,
+            action: "terminal.command".to_string(),
+            object: Some(command),
+            argv_json,
+            outcome: Some(crate::ledger::Outcome::Ok),
+            verdict_json: None,
+            before_ref: None,
+            after_ref: None,
+            duration_ms: None,
+            detail_json: None,
+            event_stamp: None,
+        });
+    };
+    if let Err(error) = crate::supervisor::spawn_once(
+        "terminal-command-ledger",
+        "terminal command ledger record",
+        work,
+    ) {
+        log::warn!(target: "terminal", "terminal.command was not recorded: {error}");
+    }
+}
+
 pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
     engine: &Engine,
     session_id: &str,
@@ -6595,7 +6812,7 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
             data.len()
         ));
     }
-    let (writer, dead, telemetry) = {
+    let (writer, dead, telemetry, master, command_buffer, repo, shell) = {
         let guard = engine.lock_sessions();
         guard
             .get(session_id)
@@ -6604,11 +6821,18 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
                     session.writer.clone(),
                     session.dead.clone(),
                     session.telemetry.clone(),
+                    session.master.clone(),
+                    session.command_buffer.clone(),
+                    session.repo.to_string_lossy().into_owned(),
+                    session.spawned.shell.clone(),
                 )
             })
             .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?
     };
     note_erase_input(data);
+    // Sample PTY echo BEFORE writing `data`: submitting a password with `\r`
+    // lets the foreground process re-enable `ECHO` immediately after reading.
+    let echo_enabled = is_pty_echo_enabled(&master);
     // Only human keystrokes dismiss a standing permission dialog; agent/peer
     // writes are already refused while one is open and must never clear it.
     if origin == InputOrigin::Human && input_answers_prompt(data) {
@@ -6621,26 +6845,47 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
             cvar.notify_all();
         }
     }
-    #[cfg(unix)]
-    {
-        input::write(&writer, &dead, data)
-    }
-    #[cfg(not(unix))]
-    {
-        if dead.load(Ordering::Acquire) {
-            return Err("Terminal session is closed".into());
+    let write_res = {
+        #[cfg(unix)]
+        {
+            input::write(&writer, &dead, data)
         }
-        let mut writer = writer
-            .lock()
-            .map_err(|e| format!("Terminal writer lock error: {e}"))?;
-        writer
-            .write_all(data)
-            .map_err(|e| format!("Failed to write to terminal: {e}"))?;
-        writer
-            .flush()
-            .map_err(|e| format!("Failed to flush terminal: {e}"))?;
-        Ok(())
+        #[cfg(not(unix))]
+        {
+            if dead.load(Ordering::Acquire) {
+                Err("Terminal session is closed".into())
+            } else {
+                let mut writer = writer
+                    .lock()
+                    .map_err(|e| format!("Terminal writer lock error: {e}"))?;
+                writer
+                    .write_all(data)
+                    .map_err(|e| format!("Failed to write to terminal: {e}"))?;
+                writer
+                    .flush()
+                    .map_err(|e| format!("Failed to flush terminal: {e}"))?;
+                Ok(())
+            }
+        }
+    };
+    write_res?;
+    let submitted = command_buffer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(data, echo_enabled);
+    if !submitted.is_empty() {
+        let is_agent = origin != InputOrigin::Human || agent_launcher(&shell).is_some();
+        for command in submitted {
+            record_terminal_command(
+                repo.clone(),
+                shell.clone(),
+                session_id.to_string(),
+                command,
+                is_agent,
+            );
+        }
     }
+    Ok(())
 }
 
 /// Resizes a PTY session.
@@ -9872,7 +10117,7 @@ mod tests {
 
     /// Spawns `/bin/sh -c script` in a trusted scratch repo.
     #[cfg(unix)]
-    fn spawn_script(
+    pub(super) fn spawn_script(
         state: &TerminalSessions,
         dir: &std::path::Path,
         script: String,
@@ -15101,5 +15346,122 @@ mod tests {
         assert!(!clean_state.preserve_on_drop);
         drop(clean_state);
         assert!(!clean_lane_root.exists());
+    }
+}
+
+#[cfg(test)]
+mod terminal_command_audit_tests {
+    use super::*;
+
+    #[test]
+    fn command_line_buffer_handles_editing_escapes_and_non_echoed_prompts() {
+        let mut buf = CommandLineBuffer::default();
+        // Normal typing with backspace and CRLF submission.
+        assert!(buf.push(b"ecxh", true).is_empty());
+        assert!(buf.push(b"\x7f\x7fho hi\r\n", true) == vec!["echo hi".to_string()]);
+        // Bracketed paste escape sequences are stripped cleanly.
+        assert_eq!(
+            buf.push(b"\x1b[200~git status\x1b[201~\r", true),
+            vec!["git status".to_string()]
+        );
+        // Ctrl-C clears the buffered line.
+        assert!(buf.push(b"rm -rf /tmp/foo\x03\r", true).is_empty());
+        // Non-echoed password prompt clears buffer and never emits.
+        assert!(buf.push(b"partial", true).is_empty());
+        assert!(buf.push(b"supersecret\r", false).is_empty());
+        assert!(buf.push(b"\r", true).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_session_records_redacted_terminal_commands_and_skips_noecho_prompts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        let repo = dir.path().to_string_lossy().into_owned();
+
+        let state = TerminalSessions::default();
+        let ready_file = dir.path().join(".pty-ready");
+        let noecho_file = dir.path().join(".pty-noecho");
+        let script = format!(
+            ": > '{}'; read line1; stty -echo; : > '{}'; read secret; stty echo; exec sleep 10",
+            ready_file.display(),
+            noecho_file.display()
+        );
+        let spawned = tests::spawn_script(&state, dir.path(), script);
+
+        // Wait for shell to touch a marker file.
+        let wait_file = |path: &std::path::Path| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !path.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for marker {}",
+                    path.display()
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        wait_file(&ready_file);
+
+        // 1. Echoed command with a secret-shaped token: recorded and redacted.
+        let fake_pat = format!("ghp_{}", "f1e2d3c4b5a6".repeat(3));
+        let cmd = format!("export TOKEN={fake_pat}\r");
+        write_to_session(&state, &spawned.id, &cmd).expect("write echoed command");
+
+        // 2. Wait for `stty -echo` + marker, then type a password.
+        wait_file(&noecho_file);
+        let secret_pw = "my_hidden_password_98765";
+        write_to_session(&state, &spawned.id, &format!("{secret_pw}\r"))
+            .expect("write non-echoed password");
+
+        // Poll ledger briefly for the background `spawn_once` writer to commit.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let cmd_events = loop {
+            let events = crate::ledger::tail(&repo, 0, 50).unwrap_or_default();
+            let found: Vec<_> = events
+                .into_iter()
+                .filter(|ev| ev.action == "terminal.command")
+                .collect();
+            if !found.is_empty() {
+                break found;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for terminal.command row in ledger"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        };
+
+        // Give any stray write a moment to land so we can assert the password was skipped.
+        std::thread::sleep(Duration::from_millis(150));
+        let all_cmd_events: Vec<_> = crate::ledger::tail(&repo, 0, 50)
+            .expect("tail ledger")
+            .into_iter()
+            .filter(|ev| ev.action == "terminal.command")
+            .collect();
+
+        assert_eq!(
+            all_cmd_events.len(),
+            1,
+            "expected exactly 1 echoed terminal.command row (no password row), got {all_cmd_events:?}"
+        );
+        let recorded = &all_cmd_events[0];
+        let obj = recorded.object.as_deref().unwrap_or_default();
+        assert!(obj.contains("export TOKEN="), "unexpected object: {obj}");
+        assert!(
+            !obj.contains(&fake_pat),
+            "secret token leaked into terminal.command object: {obj}"
+        );
+        assert!(
+            !obj.contains(secret_pw),
+            "non-echoed password leaked into ledger: {obj}"
+        );
+        let _ = cmd_events;
+        let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
     }
 }

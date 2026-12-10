@@ -5705,16 +5705,136 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
+/// Records a production MCP tool invocation to the repository ledger.
+///
+/// Passes through [`crate::ledger::record`] -> `ledger::prepare` so arguments
+/// and error details are always redacted before touching SQLite. Skips paths
+/// that do not resolve to a Git repository or existing `.devcouncil` directory
+/// so invalid-path calls never leave stray `.devcouncil/ledger.sqlite` files.
+fn record_mcp_tool_call(
+    canonical_name: &str,
+    arguments: &Value,
+    outcome: crate::ledger::Outcome,
+    duration_ms: Option<i64>,
+    error_detail: Option<&str>,
+) {
+    let Some(raw_repo) = arguments
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+
+    let (ledger_repo, worktree_path, task_id) =
+        match crate::ledger::bindings::repository_address(raw_repo) {
+            Ok(address) => {
+                let wt = arguments
+                    .get("worktree_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        (address.worktree != address.anchor).then(|| address.worktree.clone())
+                    });
+                let task = crate::ledger::bindings::resolve(&address.anchor, &address.worktree)
+                    .ok()
+                    .flatten();
+                (address.anchor, wt, task)
+            }
+            Err(_) => {
+                let p = std::path::Path::new(raw_repo);
+                if !p.join(".devcouncil").is_dir() && !p.join(".git").exists() {
+                    return;
+                }
+                let wt = arguments
+                    .get("worktree_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                (raw_repo.to_string(), wt, None)
+            }
+        };
+
+    let actor_id = crate::env_compat::var_compat(
+        crate::hooks::AGENT_KIND_ENV,
+        crate::hooks::LEGACY_AGENT_KIND_ENV,
+    )
+    .filter(|s| !s.trim().is_empty())
+    .unwrap_or_else(|| "waylode-mcp".to_string());
+    let session_id = crate::env_compat::var_compat(
+        crate::terminal::TERMINAL_SESSION_ENV,
+        crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+    )
+    .filter(|s| !s.trim().is_empty());
+
+    let detail_json =
+        error_detail.and_then(|err| serde_json::to_string(&json!({ "error": err })).ok());
+
+    let _ = crate::ledger::record(crate::ledger::Draft {
+        repo_path: ledger_repo,
+        worktree_path,
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some(actor_id),
+        session_id,
+        task_id,
+        action: "mcp.tool_call".to_string(),
+        object: Some(canonical_name.to_string()),
+        argv_json: serde_json::to_string(arguments).ok(),
+        outcome: Some(outcome),
+        verdict_json: None,
+        before_ref: None,
+        after_ref: None,
+        duration_ms,
+        detail_json,
+        event_stamp: None,
+    });
+}
+
 pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
+    let started = std::time::Instant::now();
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
     // later would let an aliased call past it.
     let canonical = canonical_tool_name(requested);
     let name = canonical.as_ref();
     if let Some(refusal) = crate::tool_config::mcp_tool_refusal(name) {
+        let duration_ms = i64::try_from(started.elapsed().as_millis()).ok();
+        record_mcp_tool_call(
+            name,
+            arguments,
+            crate::ledger::Outcome::Blocked,
+            duration_ms,
+            Some(&refusal),
+        );
         return Err(refusal);
     }
-    let arguments = &*with_current_board_status(name, arguments);
+    let normalized_args = with_current_board_status(name, arguments);
+    let result = dispatch_tool_call(requested, name, &normalized_args);
+    let duration_ms = i64::try_from(started.elapsed().as_millis()).ok();
+    match &result {
+        Ok(_) => record_mcp_tool_call(
+            name,
+            &normalized_args,
+            crate::ledger::Outcome::Ok,
+            duration_ms,
+            None,
+        ),
+        Err(err) => record_mcp_tool_call(
+            name,
+            &normalized_args,
+            crate::ledger::Outcome::Failed,
+            duration_ms,
+            Some(err),
+        ),
+    }
+    result
+}
+
+fn dispatch_tool_call(requested: &str, name: &str, arguments: &Value) -> Result<Value, String> {
     // The schema refuses what it can say (bounds, enums, unknown keys); `parse`
     // then reads the accepted call into the tool's struct, and refuses what the
     // schema cannot (a number that is not exactly an integer). Neither step
@@ -18426,3 +18546,58 @@ mod a2a_tests;
 
 #[cfg(test)]
 mod orchestrate_identity_tests;
+
+#[cfg(test)]
+mod mcp_ledger_audit_tests {
+    use super::*;
+
+    #[test]
+    fn handle_tool_call_records_redacted_mcp_tool_call_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().to_string_lossy().into_owned();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(init.success());
+
+        // 1. Successful tool call records `mcp.tool_call` with canonical name and duration.
+        let ok = handle_tool_call("waylode_status", &json!({ "repo_path": repo }));
+        assert!(ok.is_ok(), "waylode_status failed: {ok:?}");
+
+        // 2. Failed tool call containing a secret-shaped token redacts the secret in argv_json.
+        let fake_pat = format!("ghp_{}", "a1b2c3d4e5f6".repeat(3));
+        let err = handle_tool_call(
+            "waylode_status",
+            &json!({ "repo_path": repo, "unexpected_secret": fake_pat }),
+        );
+        assert!(err.is_err(), "unknown argument must fail schema validation");
+
+        let events = crate::ledger::tail(&repo, 0, 50).expect("tail ledger");
+        let mcp_events: Vec<_> = events
+            .iter()
+            .filter(|ev| ev.action == "mcp.tool_call")
+            .collect();
+        assert!(
+            mcp_events.len() >= 2,
+            "expected at least 2 mcp.tool_call rows, got {mcp_events:?}"
+        );
+
+        let first = mcp_events[0];
+        assert_eq!(first.object.as_deref(), Some("waylode_status"));
+        assert_eq!(first.outcome, "ok");
+        assert!(first.duration_ms.is_some());
+
+        let second = mcp_events[1];
+        assert_eq!(second.object.as_deref(), Some("waylode_status"));
+        assert_eq!(second.outcome, "failed");
+        let argv = second.argv_json.as_deref().unwrap_or_default();
+        assert!(
+            !argv.contains(&fake_pat),
+            "secret token leaked into argv_json: {argv}"
+        );
+        let detail = second.detail_json.as_deref().unwrap_or_default();
+        assert!(!detail.is_empty(), "failed call should record error detail");
+    }
+}

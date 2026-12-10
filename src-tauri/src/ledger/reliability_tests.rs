@@ -556,3 +556,106 @@ fn writers_racing_to_create_one_ledger_all_open_it() {
         }
     }
 }
+
+#[test]
+fn prune_respects_oldest_audit_upload_cursor_across_spaces() {
+    let (_dir, repo) = repo_dir();
+    let cfg_dir = tempfile::tempdir().expect("config tempdir");
+
+    // Insert 4 old events with strictly increasing timestamps and ULIDs, plus 1 newest keep-floor row.
+    insert_events(&repo, 1, "2020-01-01T00:00:00.000Z", "ev1");
+    insert_events(&repo, 1, "2020-01-02T00:00:00.000Z", "ev2");
+    insert_events(&repo, 1, "2020-01-03T00:00:00.000Z", "ev3");
+    insert_events(&repo, 1, "2020-01-04T00:00:00.000Z", "ev4");
+    insert_events(&repo, 1, "2026-06-01T00:00:00.000Z", "ev5_new");
+
+    let read_ulids = |repo: &str| -> Vec<(String, String)> {
+        let db = ledger_path(repo);
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT ulid, ts_utc FROM events ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+
+    let events = read_ulids(&repo);
+    assert_eq!(events.len(), 5);
+    let (ev2_ulid, ev2_ts) = &events[1];
+    let (ev3_ulid, ev3_ts) = &events[2];
+
+    // Space A exported up to ev3, Space B only exported up to ev2 -> minimum cursor is ev2.
+    // Only rows strictly older than ev2 (i.e. ev1) may be pruned.
+    let cursor_json = serde_json::json!({
+        "spaces": {
+            "space-a": {
+                "last_ulid": ev3_ulid,
+                "last_ts_utc": ev3_ts,
+                "head_seq": 3,
+                "head_sha256": "a".repeat(64)
+            },
+            "space-b": {
+                "last_ulid": ev2_ulid,
+                "last_ts_utc": ev2_ts,
+                "head_seq": 2,
+                "head_sha256": "b".repeat(64)
+            }
+        }
+    });
+    std::fs::write(
+        cfg_dir.path().join(AUDIT_CURSOR_FILE),
+        serde_json::to_vec_pretty(&cursor_json).unwrap(),
+    )
+    .expect("write cursor file");
+
+    let deleted = prune_events_with_config_dir(&repo, 1, 1, Some(cfg_dir.path())).expect("prune");
+    assert_eq!(deleted, 1, "only ev1 is strictly older than min cursor ev2");
+    let remaining_ulids: Vec<String> = read_ulids(&repo).into_iter().map(|(u, _)| u).collect();
+    assert_eq!(remaining_ulids, vec!["ev21", "ev31", "ev41", "ev5_new1"]);
+
+    // When a configured Space has never uploaded (null cursors), zero rows are deleted.
+    let unexported_json = serde_json::json!({
+        "spaces": {
+            "space-a": {
+                "last_ulid": ev3_ulid,
+                "last_ts_utc": ev3_ts,
+                "head_seq": 3,
+                "head_sha256": "a".repeat(64)
+            },
+            "space-c": {
+                "last_ulid": null,
+                "last_ts_utc": null,
+                "head_seq": 0,
+                "head_sha256": "0".repeat(64)
+            }
+        }
+    });
+    std::fs::write(
+        cfg_dir.path().join(AUDIT_CURSOR_FILE),
+        serde_json::to_vec_pretty(&unexported_json).unwrap(),
+    )
+    .expect("write unexported cursor");
+    let deleted2 = prune_events_with_config_dir(&repo, 1, 1, Some(cfg_dir.path())).expect("prune");
+    assert_eq!(deleted2, 0, "unexported space must block all pruning");
+    assert_eq!(event_count(&repo), 4);
+}
+
+#[test]
+fn prune_expired_fails_safe_on_malformed_audit_upload_cursor() {
+    let (_dir, repo) = repo_dir();
+    let cfg_dir = tempfile::tempdir().expect("config tempdir");
+    insert_events(&repo, 10, "2001-01-01T00:00:00.000Z", "old");
+
+    std::fs::write(cfg_dir.path().join(AUDIT_CURSOR_FILE), b"{not valid json")
+        .expect("write malformed cursor");
+
+    let report = prune_expired_with_config_dir(&repo, None, Some(cfg_dir.path()));
+    assert_eq!(report.deleted, 0, "malformed cursor must delete zero rows");
+    assert!(
+        !report.error.is_empty(),
+        "malformed cursor must surface an error in PruneReport"
+    );
+    assert_eq!(event_count(&repo), 10, "all rows must be preserved");
+}
