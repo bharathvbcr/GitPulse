@@ -11,8 +11,11 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
   listTurnCheckpoints,
+  previewTurnCheckpointRestore,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -59,17 +62,32 @@ function sampleTurn(overrides: Partial<TurnCheckpointSummary> = {}): TurnCheckpo
 }
 
 describe("turnCheckpoints IPC wrappers", () => {
-  it("calls list, diff, and restore commands with exact parameter names", async () => {
+  it("calls list, diff, preview, restore, and settings commands with exact parameter names", async () => {
     invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings({ enabled: true });
     await listTurnCheckpoints("/tmp/repo", 25);
     await diffTurnCheckpoint("/tmp/repo", "turn-001", "turn-000");
+    await previewTurnCheckpointRestore("/tmp/repo", "refs/gitpulse/turns/key/001", {
+      worktreePath: "/tmp/wt",
+    });
     await restoreTurnCheckpoint("/tmp/repo", "refs/gitpulse/turns/key/001", {
       worktreePath: "/tmp/wt",
       force: true,
     });
     expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
       ["cmd_list_turn_checkpoints", { repoPath: "/tmp/repo", limit: 25 }],
       ["cmd_diff_turn_checkpoint", { repoPath: "/tmp/repo", id: "turn-001", against: "turn-000" }],
+      [
+        "cmd_preview_turn_checkpoint_restore",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: "/tmp/wt",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+        },
+      ],
       [
         "cmd_restore_turn_checkpoint",
         {

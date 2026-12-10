@@ -1446,3 +1446,97 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn preview_turn_checkpoint_restore_reports_clean_dirty_omitted_and_parked_without_op_snapshots() {
+    let dir = init();
+    let root = dir.path();
+
+    // Include an excluded `.env` file so the checkpoint records an omission.
+    std::fs::write(root.join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(root.join("extra.txt"), "extra-v1\n").unwrap();
+    git_ok(root, &["add", "extra.txt"]);
+    git_ok(root, &["commit", "-q", "-m", "add extra"]);
+
+    let rig = rig(5_000_000);
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let checkpoint_ref = captured.ref_name.clone().unwrap();
+    let checkpoint_tree = captured.tree.clone().unwrap();
+
+    // Remove `.env` before testing clean-tree preview.
+    std::fs::remove_file(root.join(".env")).unwrap();
+
+    // 1. Clean repository with committed changes since checkpoint.
+    std::fs::write(root.join("tracked.txt"), "changed-v2\n").unwrap();
+    git_ok(root, &["commit", "-q", "-am", "advance tracked"]);
+
+    let clean_preview = preview_turn_checkpoint_restore(root, root, &checkpoint_ref).unwrap();
+    assert_eq!(clean_preview.checkpoint_ref, checkpoint_ref);
+    assert_eq!(clean_preview.tree, checkpoint_tree);
+    assert_eq!(
+        clean_preview.current_branch.as_deref(),
+        Some("refs/heads/main")
+    );
+    assert!(clean_preview.parked_operation.is_none());
+    assert!(!clean_preview.dirty);
+    assert!(clean_preview.dirty_files.is_empty());
+    assert_eq!(clean_preview.changed_file_count, 1);
+    assert_eq!(clean_preview.changed_files, vec!["tracked.txt"]);
+    assert!(!clean_preview.changed_files_truncated);
+    assert!(clean_preview.has_omissions);
+    assert_eq!(clean_preview.omissions.env_files, 1);
+    assert!(
+        refs_under(root, crate::engine::git_writer::OP_REF_PREFIX).is_empty(),
+        "preview must never create op snapshots"
+    );
+
+    // 2. Dirty working tree (modified tracked file + untracked file).
+    std::fs::write(root.join("tracked.txt"), "dirty-line-1\ndirty-line-2\n").unwrap();
+    std::fs::write(root.join("notes.tmp"), "untracked\n").unwrap();
+
+    let dirty_preview = preview_turn_checkpoint_restore(root, root, &checkpoint_ref).unwrap();
+    assert!(dirty_preview.parked_operation.is_none());
+    assert!(dirty_preview.dirty);
+    let dirty_paths: Vec<&str> = dirty_preview
+        .dirty_files
+        .iter()
+        .map(|f| f.path.as_str())
+        .collect();
+    assert!(dirty_paths.contains(&"tracked.txt"), "{dirty_paths:?}");
+    assert!(dirty_paths.contains(&"notes.tmp"), "{dirty_paths:?}");
+    let tracked_dirty = dirty_preview
+        .dirty_files
+        .iter()
+        .find(|f| f.path == "tracked.txt")
+        .unwrap();
+    assert_eq!(tracked_dirty.additions, Some(2));
+    assert_eq!(tracked_dirty.deletions, Some(1));
+    assert!(
+        refs_under(root, crate::engine::git_writer::OP_REF_PREFIX).is_empty(),
+        "dirty preview must never create op snapshots"
+    );
+
+    // Clean up dirty state before triggering a parked merge conflict.
+    git_ok(root, &["checkout", "--", "tracked.txt"]);
+    std::fs::remove_file(root.join("notes.tmp")).unwrap();
+
+    // 3. Parked merge operation in progress.
+    git_ok(root, &["checkout", "-q", "-b", "other-preview"]);
+    std::fs::write(root.join("tracked.txt"), "other-branch\n").unwrap();
+    git_ok(root, &["commit", "-q", "-am", "other branch"]);
+    git_ok(root, &["checkout", "-q", "main"]);
+    std::fs::write(root.join("tracked.txt"), "main-branch\n").unwrap();
+    git_ok(root, &["commit", "-q", "-am", "main branch"]);
+    assert!(
+        crate::test_support::git_merge_in(root, &["merge", "other-preview"]),
+        "expected merge conflict"
+    );
+
+    let parked_preview = preview_turn_checkpoint_restore(root, root, &checkpoint_ref).unwrap();
+    assert_eq!(parked_preview.parked_operation.as_deref(), Some("merge"));
+    assert!(
+        refs_under(root, crate::engine::git_writer::OP_REF_PREFIX).is_empty(),
+        "parked preview must never create op snapshots"
+    );
+}

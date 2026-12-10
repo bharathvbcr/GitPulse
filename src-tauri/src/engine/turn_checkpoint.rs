@@ -1469,6 +1469,41 @@ pub fn diff_turn_checkpoint(
 
 // ── restore ───────────────────────────────────────────────────────────────────
 
+/// Maximum file paths returned in a restore preview list before truncating.
+const MAX_PREVIEW_FILES: usize = 200;
+
+/// One uncommitted working-tree file that would be overwritten by a restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRestoreDirtyFile {
+    pub path: String,
+    /// Two-character porcelain status code (e.g. `" M"`, `"M "`, `"??"`, `" D"`).
+    pub status: String,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+}
+
+/// Strictly read-only preflight impact report for restoring a turn checkpoint.
+///
+/// Computed without creating `refs/gitpulse/ops/*` snapshots or mutating the
+/// index or working tree so the UI can show exact impact before confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointRestorePreview {
+    pub checkpoint_ref: String,
+    pub commit: String,
+    pub tree: String,
+    pub current_branch: Option<String>,
+    pub head_oid: Option<String>,
+    pub parked_operation: Option<String>,
+    pub dirty: bool,
+    pub dirty_files: Vec<TurnRestoreDirtyFile>,
+    pub dirty_files_truncated: bool,
+    pub changed_files: Vec<String>,
+    pub changed_file_count: usize,
+    pub changed_files_truncated: bool,
+    pub omissions: Omissions,
+    pub has_omissions: bool,
+}
+
 /// Result of restoring a worktree's tracked tree to a turn checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnCheckpointRestore {
@@ -1546,29 +1581,161 @@ fn resolve_exact_turn_ref(repo: &Path, checkpoint_ref: &str) -> Result<String, S
     found.ok_or_else(|| format!("checkpoint ref {checkpoint_ref} does not exist"))
 }
 
+fn is_tool_untracked(status: &str, path: &str) -> bool {
+    status == "??"
+        && (path == ".devcouncil"
+            || path.starts_with(".devcouncil/")
+            || path == ".devmap"
+            || path.starts_with(".devmap/"))
+}
+
 fn working_tree_has_user_changes(worktree: &Path) -> Result<bool, String> {
     let finished = run(worktree, &["status", "--porcelain=v1", "-z"])?;
     if !finished.success {
         return Err(format!("git status failed: {}", stderr_text(&finished)));
     }
     let raw = String::from_utf8_lossy(&finished.stdout);
-    for entry in raw.split('\0') {
+    let mut entries = raw.split('\0');
+    while let Some(entry) = entries.next() {
         if entry.len() < 4 {
             continue;
         }
         let status = &entry[..2];
         let path = &entry[3..];
-        if status == "??"
-            && (path == ".devcouncil"
-                || path.starts_with(".devcouncil/")
-                || path == ".devmap"
-                || path.starts_with(".devmap/"))
-        {
+        if status.contains('R') || status.contains('C') {
+            let _ = entries.next();
+        }
+        if is_tool_untracked(status, path) {
             continue;
         }
         return Ok(true);
     }
     Ok(false)
+}
+
+fn dirty_numstat_map(
+    worktree: &Path,
+    has_head: bool,
+) -> std::collections::HashMap<String, (u64, u64)> {
+    let mut map = std::collections::HashMap::new();
+    if !has_head {
+        return map;
+    }
+    let Ok((text, _)) = git_text_capped(
+        worktree,
+        &[
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "HEAD",
+            "--",
+        ],
+        MAX_STAT_BYTES,
+    ) else {
+        return map;
+    };
+    for line in text.lines() {
+        let mut fields = line.splitn(3, '\t');
+        let (Some(add), Some(del), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if let (Ok(a), Ok(d)) = (add.parse::<u64>(), del.parse::<u64>()) {
+            map.insert(path.to_string(), (a, d));
+        }
+    }
+    map
+}
+
+fn collect_dirty_files(
+    worktree: &Path,
+    has_head: bool,
+) -> Result<(bool, Vec<TurnRestoreDirtyFile>, bool), String> {
+    let finished = run(worktree, &["status", "--porcelain=v1", "-z"])?;
+    if !finished.success {
+        return Err(format!("git status failed: {}", stderr_text(&finished)));
+    }
+    let stats = dirty_numstat_map(worktree, has_head);
+    let raw = String::from_utf8_lossy(&finished.stdout);
+    let mut entries = raw.split('\0');
+    let mut dirty = false;
+    let mut files = Vec::new();
+    let mut truncated = false;
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let status = &entry[..2];
+        let path = &entry[3..];
+        if status.contains('R') || status.contains('C') {
+            let _ = entries.next();
+        }
+        if is_tool_untracked(status, path) {
+            continue;
+        }
+        dirty = true;
+        if files.len() >= MAX_PREVIEW_FILES {
+            truncated = true;
+            continue;
+        }
+        let (additions, deletions) = if status == "??" {
+            (None, None)
+        } else {
+            stats
+                .get(path)
+                .map_or((None, None), |(a, d)| (Some(*a), Some(*d)))
+        };
+        files.push(TurnRestoreDirtyFile {
+            path: path.to_string(),
+            status: status.to_string(),
+            additions,
+            deletions,
+        });
+    }
+    Ok((dirty, files, truncated))
+}
+
+fn collect_changed_files_against_tree(
+    worktree: &Path,
+    tree: &str,
+) -> Result<(Vec<String>, usize, bool), String> {
+    let finished = run(
+        worktree,
+        &[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            tree,
+            "--",
+        ],
+    )?;
+    if !finished.success {
+        return Err(format!(
+            "git diff against checkpoint tree failed: {}",
+            stderr_text(&finished)
+        ));
+    }
+    let raw = String::from_utf8_lossy(&finished.stdout);
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    let mut truncated = false;
+    for path in raw.split('\0') {
+        if path.is_empty() {
+            continue;
+        }
+        total += 1;
+        if files.len() < MAX_PREVIEW_FILES {
+            files.push(path.to_string());
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((files, total, truncated))
 }
 
 fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
@@ -1581,6 +1748,78 @@ fn ensure_no_parked_op(worktree: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Strictly read-only preflight check for restoring `checkpoint_ref` into
+/// `worktree_path`. Never writes refs, op snapshots, or index/working-tree
+/// state.
+pub fn preview_turn_checkpoint_restore(
+    repo: &Path,
+    worktree_path: &Path,
+    checkpoint_ref: &str,
+) -> Result<TurnCheckpointRestorePreview, String> {
+    validate_turn_checkpoint_ref(checkpoint_ref)?;
+
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+    let wt_str = worktree_path
+        .to_str()
+        .ok_or_else(|| "worktree path is not valid UTF-8".to_string())?;
+    let repo_canon = validate_repo(repo_str).map_err(|e| e.message().to_string())?;
+    let wt_canon = validate_repo(wt_str).map_err(|e| e.message().to_string())?;
+    if !wt_canon.join(".git").exists() {
+        return Err("cannot restore checkpoint into a bare repository".into());
+    }
+    let repo_common = resolve_git_common_dir(&repo_canon).map_err(|e| e.message().to_string())?;
+    let wt_common = resolve_git_common_dir(&wt_canon).map_err(|e| e.message().to_string())?;
+    if repo_common != wt_common {
+        return Err("worktree does not belong to the specified repository".into());
+    }
+
+    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
+    validate_oid(&tree).map_err(|e| e.message().to_string())?;
+
+    let contents = run_ok(&repo_canon, &["cat-file", "commit", &commit])?;
+    let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
+    let parsed = parse_message(body);
+    let omissions = parsed.omissions;
+    let has_omissions = omissions.is_partial()
+        || omissions.env_files > 0
+        || omissions.secret_flagged > 0
+        || omissions.unreadable_or_special > 0
+        || omissions.too_large > 0
+        || omissions.nested_repos > 0
+        || omissions.tool_state > 0;
+
+    let current_branch = resolve_branch(&wt_canon)?;
+    let head_oid = resolve_head(&wt_canon)?;
+    let parked_operation = crate::engine::repo_op::detect_kind(&wt_canon)
+        .map_err(|e| e.message().to_string())?
+        .map(|kind| kind.label().to_string());
+
+    let (dirty, dirty_files, dirty_files_truncated) =
+        collect_dirty_files(&wt_canon, head_oid.is_some())?;
+    let (changed_files, changed_file_count, changed_files_truncated) =
+        collect_changed_files_against_tree(&wt_canon, &tree)?;
+
+    Ok(TurnCheckpointRestorePreview {
+        checkpoint_ref: checkpoint_ref.to_string(),
+        commit,
+        tree,
+        current_branch,
+        head_oid,
+        parked_operation,
+        dirty,
+        dirty_files,
+        dirty_files_truncated,
+        changed_files,
+        changed_file_count,
+        changed_files_truncated,
+        omissions,
+        has_omissions,
+    })
 }
 
 /// Restores `worktree_path`'s tracked tree and index to `checkpoint_ref` while
