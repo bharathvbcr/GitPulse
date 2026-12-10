@@ -272,11 +272,7 @@ pub(crate) mod test_seam {
     }
 
     #[cfg(unix)]
-    fn arm_with(
-        root: &Path,
-        internal_roots: Vec<PathBuf>,
-        mode: notify::RecursiveMode,
-    ) -> Armed {
+    fn arm_with(root: &Path, internal_roots: Vec<PathBuf>, mode: notify::RecursiveMode) -> Armed {
         let root = root.canonicalize().expect("an armed root exists");
         let filter = EventFilter::new(Some(&root), internal_roots, mode);
         armed_map()

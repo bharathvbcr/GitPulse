@@ -5470,7 +5470,10 @@ fn command_gate_decided(
         ));
     };
     let output = command_gate_decision(&judged);
-    let output = if output.hook_specific_output.as_ref().and_then(|s| s.permission_decision)
+    let output = if output
+        .hook_specific_output
+        .as_ref()
+        .and_then(|s| s.permission_decision)
         != Some(PermissionDecision::Deny)
         && matches!(
             judged.verdict.status,
@@ -18415,8 +18418,8 @@ mod remote_push_gate_tests {
     }
 
     #[test]
-    fn gate_decision_blocks_remote_push_when_denied_unchecked_or_degraded_and_allows_granted_or_dry_run()
-    {
+    fn gate_decision_blocks_remote_push_when_denied_unchecked_or_degraded_and_allows_granted_or_dry_run(
+    ) {
         // 1. Manvi running and denies with command.remote_push -> Deny.
         let denied = gate_decision(
             &verdict_with(
@@ -18433,13 +18436,11 @@ mod remote_push_gate_tests {
             denied_specific.permission_decision,
             Some(PermissionDecision::Deny)
         );
-        assert!(
-            denied_specific
-                .permission_decision_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("command.remote_push")
-        );
+        assert!(denied_specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("command.remote_push"));
 
         // 2. Manvi absent (Unchecked / not_installed) -> fail-closed Deny.
         let unchecked = gate_decision(
@@ -18457,23 +18458,15 @@ mod remote_push_gate_tests {
             unchecked_specific.permission_decision,
             Some(PermissionDecision::Deny)
         );
-        assert!(
-            unchecked_specific
-                .permission_decision_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("command.remote_push")
-        );
+        assert!(unchecked_specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("command.remote_push"));
 
         // 3. Manvi degraded -> fail-closed Deny.
         let degraded = gate_decision(
-            &verdict_with(
-                PolicyStatus::Degraded,
-                "git push origin main",
-                "",
-                "",
-                "",
-            ),
+            &verdict_with(PolicyStatus::Degraded, "git push origin main", "", "", ""),
             Judged::Command,
         );
         assert_eq!(

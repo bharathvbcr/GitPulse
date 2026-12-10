@@ -83,16 +83,16 @@ pub use governor::{
     Input as GovernorInput, Observation, Reason, Refused, Shed, Site, Tier, ENTER_SAMPLES,
     EXIT_SAMPLES, OVERRIDE_WINDOW, REFUSAL_CODE, REFUSAL_NOTICE_AFTER,
 };
+#[cfg(test)]
+pub(crate) use governor::{
+    inject as inject_governor, inject_with_history as inject_governor_with_history,
+    injected_input as injected_governor_input,
+};
 pub use launch_queue::{
     admit_or_queue, cancel_ticket as cancel_queued_launch, snapshot as queued_launches,
     AdmitOrQueueError, CancellationToken, LaunchPriority, LaunchQueue, LaunchQueueOutcome,
     LaunchQueueRequest, QueuedLaunch, WaitOptions, CANCELLED_CODE, DEFAULT_WAIT_TIMEOUT,
     MAX_QUEUE_DEPTH, MIN_WAKE_PACING,
-};
-#[cfg(test)]
-pub(crate) use governor::{
-    inject as inject_governor, inject_with_history as inject_governor_with_history,
-    injected_input as injected_governor_input,
 };
 pub use procscan::{
     observe_sessions, observe_sessions_with_caller, process_start_us, terminate_orphan, AgentKind,

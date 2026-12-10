@@ -13798,7 +13798,8 @@ mod mapping_tests {
         };
         let root = repo.path().to_str().unwrap();
         SCAN_PARSE_COUNT.with(|c| c.set(0));
-        let (first, _, _) = CoverageScanner::scan_with_limits_full(root, limits.clone(), None).unwrap();
+        let (first, _, _) =
+            CoverageScanner::scan_with_limits_full(root, limits.clone(), None).unwrap();
         assert_eq!(first.stale_files.len(), 1);
         let parses_after_first = SCAN_PARSE_COUNT.with(|c| c.get());
         assert_eq!(parses_after_first, 1);

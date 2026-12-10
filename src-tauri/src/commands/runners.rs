@@ -9,9 +9,8 @@ use crate::runner::service::{BootstrapRequest, RunnerService};
 use crate::runner::transport::remote_ops::{BootstrapTool, BootstrapTrigger};
 use crate::runner::types::{
     ApprovalList, ApprovalView, BootstrapOutcome, DiscoveredHosts, IncrementalSyncResult,
-    ProvisionBudgetView, RunnerAliasPreflight,
-    RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView, StopOutcome,
-    TeardownOutcome,
+    ProvisionBudgetView, RunnerAliasPreflight, RunnerProbe, RunnerSession, RunnerStarted,
+    RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
 };
 use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
 

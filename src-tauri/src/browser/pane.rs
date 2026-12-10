@@ -4,8 +4,7 @@
 
 use super::{
     cap, policy, Bounds, BrowserError, BrowserPaneInfo, PageEvent, PaneEvent, PaneRegistry,
-    PaneScope,
-    MAX_TITLE_CHARS, MAX_URL_CHARS,
+    PaneScope, MAX_TITLE_CHARS, MAX_URL_CHARS,
 };
 use crate::repository_trust::DirectoryKey;
 use objc2::MainThreadMarker;

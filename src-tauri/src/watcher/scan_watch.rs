@@ -328,7 +328,10 @@ impl ScanWatches {
     }
 
     fn run_loop(&self) {
-        self.run_loop_with(|now| self.next_wait(now), |asked, now| self.step(asked, now));
+        self.run_loop_with(
+            |now| self.next_wait(now),
+            |asked, now| self.step(asked, now),
+        );
     }
 
     /// Drives the scan-watch thread with dynamic deadline sleeping: parks

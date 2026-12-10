@@ -439,10 +439,7 @@ impl WorkspaceTreeService {
             collapse_version: session.collapse_version,
         };
 
-        let cache_hit = session
-            .cached
-            .as_ref()
-            .is_some_and(|c| c.key == mat_key);
+        let cache_hit = session.cached.as_ref().is_some_and(|c| c.key == mat_key);
 
         if !cache_hit {
             let computed = materialize_rows(
@@ -467,7 +464,11 @@ impl WorkspaceTreeService {
         let cached = session.cached.as_ref().unwrap();
         let total_rows = cached.rows.len();
         let start = req.offset.min(total_rows);
-        let limit = if req.limit == 0 { 80 } else { req.limit.min(2000) };
+        let limit = if req.limit == 0 {
+            80
+        } else {
+            req.limit.min(2000)
+        };
         let end = start.saturating_add(limit).min(total_rows);
 
         Ok(TreeWindowResponse {
@@ -863,10 +864,8 @@ fn materialize_rows(
         };
     }
 
-    let status_map: HashMap<&str, &TreeFileStatusInput> = statuses
-        .iter()
-        .map(|s| (s.path.as_str(), s))
-        .collect();
+    let status_map: HashMap<&str, &TreeFileStatusInput> =
+        statuses.iter().map(|s| (s.path.as_str(), s)).collect();
 
     let pill_scope = FileStatusScope::from_pill(status_filter);
     let effective_scope = if parsed.status != FileStatusScope::All {
@@ -966,8 +965,10 @@ fn materialize_rows(
                 }
             }
             if effective_scope != FileStatusScope::All {
-                if !status_matches_scope(status_map.get(node.path.as_str()).copied(), effective_scope)
-                {
+                if !status_matches_scope(
+                    status_map.get(node.path.as_str()).copied(),
+                    effective_scope,
+                ) {
                     continue;
                 }
             }
@@ -1484,7 +1485,13 @@ mod tests {
         let collapsed_keys: Vec<&str> = collapsed_win.rows.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(
             collapsed_keys,
-            vec!["d:docs", "f:docs/api.md", "f:docs/guide.md", "f:README.md", "d:src"]
+            vec![
+                "d:docs",
+                "f:docs/api.md",
+                "f:docs/guide.md",
+                "f:README.md",
+                "d:src"
+            ]
         );
 
         // Churn sort: flat file list sorted descending by additions + deletions
@@ -1511,7 +1518,10 @@ mod tests {
         let churn_win = svc.get_tree_window(&churn_req, &|| false).unwrap();
         assert_eq!(churn_win.rows[0].path, "src/file2.ts");
         assert_eq!(churn_win.rows[1].path, "README.md");
-        assert!(churn_win.rows.iter().all(|r| r.kind == "file" && r.depth == 0));
+        assert!(churn_win
+            .rows
+            .iter()
+            .all(|r| r.kind == "file" && r.depth == 0));
     }
 
     #[test]

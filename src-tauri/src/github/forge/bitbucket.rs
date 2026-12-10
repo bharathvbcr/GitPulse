@@ -5,9 +5,8 @@
 
 use super::{
     forge_http_request, forge_http_request_with_accept, lookup_forge_token,
-    validate_https_api_base, ForgeCapabilities, ForgeIssue, ForgeKind, ForgeNoteReceipt,
-    ForgePage, ForgePipelineRun, ForgePrActionResult, ForgeProvider, ForgePullRequest,
-    ForgeRepoRef,
+    validate_https_api_base, ForgeCapabilities, ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePage,
+    ForgePipelineRun, ForgePrActionResult, ForgeProvider, ForgePullRequest, ForgeRepoRef,
 };
 use crate::github::{
     parse_pr_diff, PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff,

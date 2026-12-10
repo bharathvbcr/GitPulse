@@ -24,13 +24,13 @@ use super::ssh::{self, sh_quote, Run, SshEnv};
 use super::transport::auth_sock::{
     AuthSockBroker, AuthSockCandidate, AuthSockOutcome, AuthSockPolicy,
 };
+use super::transport::remote_ops::{
+    self, BootstrapPlanRequest, BootstrapTool, BootstrapTrigger, LinuxArch,
+};
 use super::transport::supervisor::{
     MachineConnectionState, MachineStatusSnapshot, MachineSupervisorRegistry, ReconnectDecision,
 };
 use super::transport::RemotePosture;
-use super::transport::remote_ops::{
-    self, BootstrapPlanRequest, BootstrapTool, BootstrapTrigger, LinuxArch,
-};
 use super::types::{
     ApprovalList, ApprovalView, BootstrapOutcome, CloudVmView, DiscoveredHosts, DiscoveredSshHost,
     DiscoveredTailscalePeer, EndedApproval, IncrementalSyncResult, ProvisionBudgetView,

@@ -1421,7 +1421,8 @@ mod contract_tests {
                 degraded: Vec::new(),
             },
         );
-        let matched = apply_capability_grant(&repo_str, "git push origin feat/ok", None, &mut verdict);
+        let matched =
+            apply_capability_grant(&repo_str, "git push origin feat/ok", None, &mut verdict);
         assert!(matched.is_some());
         assert_eq!(verdict.status, PolicyStatus::Granted);
         assert_eq!(verdict.grant_id, grant.id);

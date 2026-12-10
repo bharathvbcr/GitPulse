@@ -5890,16 +5890,16 @@ pub(crate) mod tests {
     #[test]
     fn missing_and_zero_generation_store_errors_include_build_command() {
         let missing_repo = git_repo();
-        let missing_err = open_local_store(missing_repo.path())
-            .expect_err("missing store must error");
+        let missing_err =
+            open_local_store(missing_repo.path()).expect_err("missing store must error");
         assert!(
             missing_err.contains("devmap build --manifest"),
             "missing store error must suggest devmap build --manifest: {missing_err}"
         );
 
         let empty_repo = repo_with_empty_store();
-        let empty_err = open_local_indexed_store(empty_repo.path())
-            .expect_err("0-generation store must error");
+        let empty_err =
+            open_local_indexed_store(empty_repo.path()).expect_err("0-generation store must error");
         assert!(
             empty_err.contains("devmap build --manifest"),
             "0-generation store error must suggest devmap build --manifest: {empty_err}"

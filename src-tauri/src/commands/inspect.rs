@@ -540,8 +540,8 @@ pub async fn cmd_query_workspace_files(
 #[tauri::command(async)]
 pub async fn cmd_evict_workspace_tree(repo_path: String) -> Result<bool, IpcError> {
     off_thread(move || {
-        let evicted_tree = crate::engine::workspace_tree::global_workspace_tree_service()
-            .evict_repo(&repo_path);
+        let evicted_tree =
+            crate::engine::workspace_tree::global_workspace_tree_service().evict_repo(&repo_path);
         let closed_docs = crate::engine::document_buffer::global_document_buffer_service()
             .close_repo_documents(&repo_path);
         Ok(evicted_tree || closed_docs > 0)
@@ -606,8 +606,10 @@ pub async fn cmd_search_document(
 #[tauri::command(async)]
 pub async fn cmd_close_document(handle_id: u64) -> Result<bool, IpcError> {
     off_thread(move || {
-        Ok(crate::engine::document_buffer::global_document_buffer_service()
-            .close_document(handle_id))
+        Ok(
+            crate::engine::document_buffer::global_document_buffer_service()
+                .close_document(handle_id),
+        )
     })
     .await
 }

@@ -210,9 +210,9 @@ impl DocumentBufferService {
             .sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session = guard
-            .get(&handle_id)
-            .ok_or_else(|| CommandError::from(format!("Document handle {handle_id} is not open")))?;
+        let session = guard.get(&handle_id).ok_or_else(|| {
+            CommandError::from(format!("Document handle {handle_id} is not open"))
+        })?;
 
         let total_lines = session.line_offsets.len();
         if start_line >= total_lines || count == 0 {
@@ -327,15 +327,18 @@ impl DocumentBufferService {
             (backing, session.line_offsets.clone(), session.byte_size)
         };
 
-        let cap = max_matches.unwrap_or(DEFAULT_MAX_SEARCH_MATCHES).clamp(1, 50_000);
+        let cap = max_matches
+            .unwrap_or(DEFAULT_MAX_SEARCH_MATCHES)
+            .clamp(1, 50_000);
         let mut matches = Vec::new();
         let mut truncated = false;
         let total_lines = line_offsets.len();
 
         match backing_clone {
             DocumentBacking::DiskFile(path) => {
-                let mut file = File::open(&path)
-                    .map_err(|e| CommandError::from(format!("Cannot open document for search: {e}")))?;
+                let mut file = File::open(&path).map_err(|e| {
+                    CommandError::from(format!("Cannot open document for search: {e}"))
+                })?;
                 let mut reader = BufReader::with_capacity(INDEX_CHUNK_BYTES, &mut file);
                 let mut buf = Vec::with_capacity(1024);
 
@@ -352,9 +355,9 @@ impl DocumentBufferService {
                     };
                     let len = (end - start) as usize;
                     buf.resize(len, 0);
-                    reader
-                        .read_exact(&mut buf)
-                        .map_err(|e| CommandError::from(format!("Read error during search: {e}")))?;
+                    reader.read_exact(&mut buf).map_err(|e| {
+                        CommandError::from(format!("Read error during search: {e}"))
+                    })?;
 
                     let trimmed = strip_line_ending(&buf);
                     let line_str = String::from_utf8_lossy(trimmed);
@@ -447,7 +450,11 @@ impl DocumentBufferService {
     }
 
     #[cfg(test)]
-    pub(crate) fn open_path_for_test(&self, repo_path: &str, path: &Path) -> Result<OpenDocumentResponse, CommandError> {
+    pub(crate) fn open_path_for_test(
+        &self,
+        repo_path: &str,
+        path: &Path,
+    ) -> Result<OpenDocumentResponse, CommandError> {
         let backing = DocumentBacking::DiskFile(path.to_path_buf());
         let stats = index_backing(&backing, true)?;
         let line_count = stats.line_offsets.len();
@@ -461,7 +468,11 @@ impl DocumentBufferService {
         let handle_id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let session = DocumentSession {
             repo_key: normalize_repo_key(repo_path),
-            rel_path: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            rel_path: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
             folder_mode: false,
             backing,
             line_offsets: stats.line_offsets,
@@ -511,7 +522,10 @@ fn evaluate_editability(
         return (false, Some("Read-only folder mode.".to_string()));
     }
     if is_binary {
-        return (false, Some("Binary files cannot be edited inline.".to_string()));
+        return (
+            false,
+            Some("Binary files cannot be edited inline.".to_string()),
+        );
     }
     if invalid_utf8 > 0 {
         let noun = if invalid_utf8 == 1 { "byte" } else { "bytes" };
@@ -544,7 +558,10 @@ fn evaluate_editability(
     (true, None)
 }
 
-fn index_backing(backing: &DocumentBacking, compute_base: bool) -> Result<IndexedStats, CommandError> {
+fn index_backing(
+    backing: &DocumentBacking,
+    compute_base: bool,
+) -> Result<IndexedStats, CommandError> {
     match backing {
         DocumentBacking::DiskFile(path) => index_disk_file(path, compute_base),
         DocumentBacking::InMemory(bytes) => Ok(index_bytes(bytes, compute_base)),
@@ -561,7 +578,11 @@ fn index_bytes(bytes: &[u8], compute_base: bool) -> IndexedStats {
         }
     }
     let eol = (!is_binary).then(|| line_ending(bytes));
-    let invalid_utf8 = if is_binary { 0 } else { invalid_utf8_bytes(bytes) };
+    let invalid_utf8 = if is_binary {
+        0
+    } else {
+        invalid_utf8_bytes(bytes)
+    };
     let disk_base = (compute_base && byte_size <= MAX_INLINE_EDIT_BYTES)
         .then(|| crate::diff::content_token(Some(bytes)));
     IndexedStats {
@@ -744,11 +765,17 @@ mod tests {
         let mut tmp = NamedTempFile::new().expect("temp file");
         for i in 0..250_000usize {
             if i == 195_432 {
-                writeln!(tmp, "line {i}: NEEDLE_DEEP_MATCH_42 payload padding 0123456789abcdef")
-                    .unwrap();
+                writeln!(
+                    tmp,
+                    "line {i}: NEEDLE_DEEP_MATCH_42 payload padding 0123456789abcdef"
+                )
+                .unwrap();
             } else {
-                writeln!(tmp, "line {i}: ordinary log record payload padding 0123456789abcdef")
-                    .unwrap();
+                writeln!(
+                    tmp,
+                    "line {i}: ordinary log record payload padding 0123456789abcdef"
+                )
+                .unwrap();
             }
         }
         tmp.flush().unwrap();

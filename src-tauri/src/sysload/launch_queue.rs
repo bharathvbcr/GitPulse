@@ -452,7 +452,11 @@ impl LaunchQueue {
         req: LaunchQueueRequest,
         opts: WaitOptions,
     ) -> LaunchQueueOutcome {
-        if opts.cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
             return LaunchQueueOutcome::Cancelled;
         }
 

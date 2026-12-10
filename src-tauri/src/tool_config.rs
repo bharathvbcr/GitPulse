@@ -3508,8 +3508,7 @@ pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {
     const WORKTREES: &[McpFamily] = &[Worktrees];
     match facet {
         "insights" | "collisions" | "elsewhere" | "changes" | "context" | "ledger" | "campaign"
-        | "forge"
-        | "refs" => Some(McpGate::Families(INSIGHTS)),
+        | "forge" | "refs" => Some(McpGate::Families(INSIGHTS)),
         "tasks" => Some(McpGate::Families(TASKS)),
         "codeintel" | "blast" => Some(McpGate::Families(DEVMAP)),
         "radar" => Some(McpGate::Families(WORKTREES)),

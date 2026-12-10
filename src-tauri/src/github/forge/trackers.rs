@@ -798,10 +798,15 @@ mod tests {
         let _token =
             super::super::test_env::ScopedEnvVar::set("JIRA_API_TOKEN", "jira-canary-inert-0000");
 
-        let jira_err =
-            fetch_jira_issues("https://jira.untrusted.invalid", "project = TEST", None, 1, None)
-                .expect_err("must reject untrusted host")
-                .into_message();
+        let jira_err = fetch_jira_issues(
+            "https://jira.untrusted.invalid",
+            "project = TEST",
+            None,
+            1,
+            None,
+        )
+        .expect_err("must reject untrusted host")
+        .into_message();
         assert!(
             jira_err.contains("requires a token"),
             "unexpected error: {jira_err}"
