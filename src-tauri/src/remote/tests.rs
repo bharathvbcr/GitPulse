@@ -32,14 +32,15 @@ use super::revocations::{
     TrustAnchorProvider,
 };
 use super::tunnel::{
-    build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once, sign_relay_request,
-    ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass,
-    HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
-    SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
-    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
-    RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
+    build_bounded_inbox_snapshot, build_host_tunnel_url, read_remote_approval_state,
+    run_host_tunnel_once, sign_relay_request, ApprovalChannel, ApprovalDecisionKind,
+    ApprovalTicket, ControlPlaneEvent, FrameClass, HostNoiseManager, HostTunnelParams,
+    NoiseHandshake, OuterFrame, ReconnectBackoff, SignedApprovalDecision, SignedSteeringConfirm,
+    StaticInboxSnapshotProvider, SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd,
+    MAX_CONTROL_FRAME_BYTES, RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY,
+    WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
-use super::{run_relay_mode, run_relay_with_trust_anchor};
+use super::{run_relay_mode, run_relay_mode_with_anchor, run_relay_with_trust_anchor};
 use crate::daemon_lock;
 use crate::procguard::LockedSpawn;
 use base64::Engine as _;
@@ -1978,14 +1979,19 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
         compute_manvi_action_sha256("/repo", "task-1", "scope.unplanned", "src/extra.rs")
     );
 
-    let make_decision = |cache_requested: bool, step_up: bool, nonce: &str| {
+    let make_decision = |ticket_id: &str,
+                         action_sha256: &str,
+                         kind: ApprovalDecisionKind,
+                         cache_requested: bool,
+                         step_up: bool,
+                         nonce: &str| {
         let signed = sign_approval_decision_software(
             &mob_p256_secret,
             "mob-iphone-1",
             "host-1",
-            &ticket.ticket_id,
-            &ticket.action_sha256,
-            ApprovalDecisionKind::AllowOnce,
+            ticket_id,
+            action_sha256,
+            kind,
             nonce,
             now,
             now + 60,
@@ -2001,7 +2007,14 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
 
     assert_eq!(
         bridge.apply_mobile_decision(
-            &make_decision(true, true, "mn-1"),
+            &make_decision(
+                &ticket.ticket_id,
+                &ticket.action_sha256,
+                ApprovalDecisionKind::AllowOnce,
+                true,
+                true,
+                "mn-1",
+            ),
             &mob_cert,
             &rev_cache,
             now
@@ -2010,17 +2023,31 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     );
     assert_eq!(
         bridge.apply_mobile_decision(
-            &make_decision(false, false, "mn-2"),
+            &make_decision(
+                &ticket.ticket_id,
+                &ticket.action_sha256,
+                ApprovalDecisionKind::AllowOnce,
+                false,
+                false,
+                "mn-2",
+            ),
             &mob_cert,
             &rev_cache,
             now
         ),
         Err(ManviTicketError::StepUpRequired)
     );
-
+    // A signed step-up confirmation (#504) mints a single-use, hash-bound grant under StepUp.
     let grant = match bridge
         .apply_mobile_decision(
-            &make_decision(false, true, "mn-3"),
+            &make_decision(
+                &ticket.ticket_id,
+                &ticket.action_sha256,
+                ApprovalDecisionKind::AllowOnce,
+                false,
+                true,
+                "mn-3",
+            ),
             &mob_cert,
             &rev_cache,
             now,
@@ -2078,6 +2105,72 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             now + 11
         ),
         Err(ManviTicketError::GrantAlreadyConsumed(grant.grant_id))
+    );
+
+    // Remote Deny and DenyAndInterrupt MUST continue working under StepUp.
+    let ticket_deny = bridge
+        .open_ticket(
+            "/repo",
+            "task-1",
+            "scope.unplanned",
+            "src/extra_deny.rs",
+            "ticket for deny",
+            120,
+            now,
+        )
+        .expect("soft rule opens deny ticket");
+    assert_eq!(
+        bridge
+            .apply_mobile_decision(
+                &make_decision(
+                    &ticket_deny.ticket_id,
+                    &ticket_deny.action_sha256,
+                    ApprovalDecisionKind::Deny,
+                    false,
+                    false,
+                    "mn-deny-1",
+                ),
+                &mob_cert,
+                &rev_cache,
+                now
+            )
+            .expect("Deny must be accepted under StepUp"),
+        ManviDecisionOutcome::Denied {
+            ticket_id: ticket_deny.ticket_id.clone(),
+            interrupt: false,
+        }
+    );
+    let ticket_stop = bridge
+        .open_ticket(
+            "/repo",
+            "task-1",
+            "scope.unplanned",
+            "src/extra2.rs",
+            "second ticket for deny_and_interrupt",
+            120,
+            now,
+        )
+        .expect("soft rule opens second ticket");
+    assert_eq!(
+        bridge
+            .apply_mobile_decision(
+                &make_decision(
+                    &ticket_stop.ticket_id,
+                    &ticket_stop.action_sha256,
+                    ApprovalDecisionKind::DenyAndInterrupt,
+                    false,
+                    false,
+                    "mn-deny-stop-1",
+                ),
+                &mob_cert,
+                &rev_cache,
+                now
+            )
+            .expect("DenyAndInterrupt must be accepted under StepUp"),
+        ManviDecisionOutcome::Denied {
+            ticket_id: ticket_stop.ticket_id,
+            interrupt: true,
+        }
     );
 
     let audit = bridge.audit_export();
@@ -4685,4 +4778,188 @@ async fn relay_runtime_fetches_srl_syncs_broker_keys_and_runs_tunnel() {
         .unwrap();
     assert_eq!(exit_code, 0);
     server.abort();
+}
+
+#[test]
+fn broadcast_event_rejects_oversized_payload_without_advancing_send_seq() {
+    let now = now_secs();
+    let (_, _, _, mob_x_secret, mob_cert, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x92u8; 32];
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 12);
+    let mut mob_session = handshake_mobile_and_host(
+        now,
+        &mut host_mgr,
+        &host_x_secret,
+        &mob_x_secret,
+        &mob_cert,
+        &rev_cache,
+    );
+
+    // First valid frame gets seq = 1.
+    let first = host_mgr
+        .broadcast_event(
+            FrameClass::Control,
+            60,
+            &ControlPlaneEvent::Ping { ts_ms: 1 },
+        )
+        .expect("small control frame succeeds");
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].seq, 1);
+
+    // Build an oversized ApprovalTicket payload (> 64 KiB).
+    let oversized = ControlPlaneEvent::InboxSnapshot {
+        host_id: "host-mac-1".into(),
+        host_epoch: 12,
+        seq: 2,
+        sessions: vec![],
+        open_approvals: vec![ApprovalTicket {
+            ticket_id: "tk-huge".into(),
+            host_id: "host-mac-1".into(),
+            session_id: "sess-1".into(),
+            dedup_key: "sess-1:huge".into(),
+            harness: "claude".into(),
+            channel: ApprovalChannel::PresenceGatedHook,
+            tool_name: "Bash".into(),
+            tool_input: json!({ "blob": "x".repeat(MAX_CONTROL_FRAME_BYTES) }),
+            cwd: "/repo".into(),
+            input_sha256: "0".repeat(64),
+            summary: None,
+            repo_label: None,
+            issued_at: now,
+            expires_at: now + 600,
+        }],
+        generated_at_ms: now * 1000,
+    };
+    let err = host_mgr
+        .broadcast_event(FrameClass::Control, 60, &oversized)
+        .expect_err("oversized control frame must fail");
+    assert!(
+        matches!(err, ProtocolError::TooLarge(_)),
+        "expected TooLarge, got {err:?}"
+    );
+
+    // Next valid frame MUST get seq = 2 (not 3!), proving send_seq was not incremented.
+    let second = host_mgr
+        .broadcast_event(
+            FrameClass::Control,
+            60,
+            &ControlPlaneEvent::Ping { ts_ms: 2 },
+        )
+        .expect("subsequent small frame succeeds");
+    assert_eq!(second.len(), 1);
+    assert_eq!(
+        second[0].seq, 2,
+        "oversized broadcast_event must not advance send_seq"
+    );
+
+    // Mobile decrypts both frames cleanly in sequence.
+    for frame in [
+        first.into_iter().next().unwrap(),
+        second.into_iter().next().unwrap(),
+    ] {
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(&frame.ciphertext_b64)
+            .unwrap();
+        mob_session.decrypt(&ct).expect("mobile decrypts frame");
+    }
+}
+
+#[test]
+fn bounded_inbox_snapshot_trims_oversized_payload_to_fit_max_control_frame_bytes() {
+    let now = now_secs();
+    let tickets: Vec<ApprovalTicket> = (0..120)
+        .map(|i| ApprovalTicket {
+            ticket_id: format!("tk-{i}"),
+            host_id: "host-mac-1".into(),
+            session_id: format!("sess-{i}"),
+            dedup_key: format!("sess-{i}:hash"),
+            harness: "claude".into(),
+            channel: ApprovalChannel::PresenceGatedHook,
+            tool_name: "Bash".into(),
+            tool_input: json!({ "cmd": "a".repeat(800) }),
+            cwd: "/repo".into(),
+            input_sha256: "0".repeat(64),
+            summary: Some("large command".into()),
+            repo_label: Some("repo".into()),
+            issued_at: now,
+            expires_at: now + 600,
+        })
+        .collect();
+
+    let bounded =
+        build_bounded_inbox_snapshot("host-mac-1", 1, 1, vec![], tickets.clone(), now * 1000);
+    let encoded_len = serde_json::to_vec(&bounded).unwrap().len();
+    assert!(
+        encoded_len + 24 <= MAX_CONTROL_FRAME_BYTES,
+        "bounded snapshot ({encoded_len} + 24) must fit MAX_CONTROL_FRAME_BYTES ({MAX_CONTROL_FRAME_BYTES})"
+    );
+    match bounded {
+        ControlPlaneEvent::InboxSnapshot { open_approvals, .. } => {
+            assert!(
+                !open_approvals.is_empty(),
+                "should keep as many tickets as fit"
+            );
+            assert!(
+                open_approvals.len() < tickets.len(),
+                "oversized list should have been trimmed"
+            );
+        }
+        other => panic!("expected InboxSnapshot, got {other:?}"),
+    }
+}
+
+#[test]
+fn run_relay_mode_with_anchor_verifies_enterprise_bundle_using_keychain_pinned_org_key() {
+    let now = now_secs();
+    let org_sk = SigningKey::from_bytes(&[0x71; 32]);
+    let org_vk = org_sk.verifying_key();
+    let wrong_sk = SigningKey::from_bytes(&[0x72; 32]);
+    let wrong_vk = wrong_sk.verifying_key();
+
+    let bundle = OrgPolicyBundle::sign(
+        &org_sk,
+        "acme-corp",
+        Some("wss://relay.acme.internal".into()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = RemoteControlConfig {
+        tier: Tier::Enterprise,
+        remote_control_enabled: true,
+        org_policy_bundle: Some(bundle),
+        ..Default::default()
+    };
+    std::fs::write(
+        dir.path().join(crate::remote::config::REMOTE_CONFIG_FILE),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    // Missing org key in anchor -> exit 1 (fail closed).
+    let no_org_anchor = InMemoryTrustAnchor::unlocked([0x11; 32], [0x22; 32], [0x33; 32]);
+    assert_eq!(
+        run_relay_mode_with_anchor(dir.path(), true, &no_org_anchor),
+        1
+    );
+
+    // Mismatched org key in anchor -> exit 1 (fail closed).
+    let wrong_org_anchor = InMemoryTrustAnchor::unlocked([0x11; 32], [0x22; 32], [0x33; 32])
+        .with_org_key(*wrong_vk.as_bytes());
+    assert_eq!(
+        run_relay_mode_with_anchor(dir.path(), true, &wrong_org_anchor),
+        1
+    );
+
+    // Matching Keychain-pinned org key -> exit 0 (--once startup succeeds).
+    let matching_anchor = InMemoryTrustAnchor::unlocked([0x11; 32], [0x22; 32], [0x33; 32])
+        .with_org_key(*org_vk.as_bytes());
+    assert_eq!(
+        run_relay_mode_with_anchor(dir.path(), true, &matching_anchor),
+        0
+    );
 }

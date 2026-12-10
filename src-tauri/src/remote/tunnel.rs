@@ -104,6 +104,10 @@ pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(15);
 /// Default interval between periodic SRL refresh & staleness checks inside an active host tunnel.
 pub const DEFAULT_REVOCATION_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Wire overhead added by `TunnelSession::encrypt`: 8-byte big-endian sequence
+/// prefix plus 16-byte Poly1305 AEAD tag.
+const TUNNEL_WIRE_OVERHEAD_BYTES: usize = 8 + 16;
+
 /// Maximum per-epoch cached msg1 digests in [`EpochHandshakeReplayGuard`].
 const MSG1_REPLAY_GUARD_CAPACITY: usize = 256;
 
@@ -1221,15 +1225,21 @@ impl HostNoiseManager {
     ) -> Result<Vec<OuterFrame>, ProtocolError> {
         let plaintext =
             serde_json::to_vec(event).map_err(|e| ProtocolError::Json(e.to_string()))?;
+        let max_wire = match class {
+            FrameClass::Pty => MAX_PTY_FRAME_BYTES,
+            FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
+            FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
+        };
+        let projected_wire_len = plaintext.len().saturating_add(TUNNEL_WIRE_OVERHEAD_BYTES);
+        if projected_wire_len > max_wire {
+            return Err(ProtocolError::TooLarge(format!(
+                "encrypted frame {projected_wire_len} bytes exceeds {max_wire}"
+            )));
+        }
         let stream_id = self.stream_id();
         let mut frames = Vec::with_capacity(self.sessions.len());
         for (peer_id, session) in self.sessions.iter_mut() {
             let wire_ct = session.encrypt(&plaintext)?;
-            let max_wire = match class {
-                FrameClass::Pty => MAX_PTY_FRAME_BYTES,
-                FrameClass::Control | FrameClass::Approval => MAX_CONTROL_FRAME_BYTES,
-                FrameClass::Workspace => MAX_WORKSPACE_FRAME_BYTES,
-            };
             if wire_ct.len() > max_wire {
                 return Err(ProtocolError::TooLarge(format!(
                     "encrypted frame {} bytes exceeds {max_wire}",
@@ -1877,6 +1887,20 @@ pub async fn run_host_tunnel_once_with_refresh_interval(
                                     "evicted revoked Noise sessions: {evicted:?}"
                                 );
                             }
+                            // Keep `remote-approval.state` in step with the refreshed SRL version.
+                            let next_version = rev.current_version();
+                            let cur_epoch = mgr.host_epoch();
+                            drop(mgr);
+                            drop(rev);
+                            let _ = write_remote_approval_state(
+                                &params.state_dir,
+                                &RemoteApprovalState::Active {
+                                    host_device: params.host_device_id.clone(),
+                                    host_epoch: cur_epoch,
+                                    revocation_version: next_version,
+                                    updated_at_ms: now_unix_ms(),
+                                },
+                            );
                         }
                     }
                     Err(err) => {
@@ -2341,6 +2365,89 @@ pub async fn run_host_tunnel_once_with_refresh_interval(
     }
 }
 
+fn fits_control_frame(event: &ControlPlaneEvent) -> bool {
+    serde_json::to_vec(event).is_ok_and(|bytes| {
+        bytes.len().saturating_add(TUNNEL_WIRE_OVERHEAD_BYTES) <= MAX_CONTROL_FRAME_BYTES
+    })
+}
+
+/// Constructs an [`ControlPlaneEvent::InboxSnapshot`] guaranteed to fit within
+/// [`MAX_CONTROL_FRAME_BYTES`] after Noise framing overhead (`+24` bytes).
+///
+/// Open approval tickets are prioritized over session snapshots: if the full
+/// snapshot exceeds `MAX_CONTROL_FRAME_BYTES`, `sessions` is trimmed first via
+/// binary search, and `open_approvals` is trimmed only if needed.
+pub(crate) fn build_bounded_inbox_snapshot(
+    host_device_id: &str,
+    host_epoch: u64,
+    seq: u64,
+    sessions: Vec<SessionSnapshot>,
+    open_approvals: Vec<ApprovalTicket>,
+    generated_at_ms: i64,
+) -> ControlPlaneEvent {
+    let make_snapshot =
+        |sess: &[SessionSnapshot], appr: &[ApprovalTicket]| ControlPlaneEvent::InboxSnapshot {
+            host_id: host_device_id.to_string(),
+            host_epoch,
+            seq,
+            sessions: sess.to_vec(),
+            open_approvals: appr.to_vec(),
+            generated_at_ms,
+        };
+
+    let full = make_snapshot(&sessions, &open_approvals);
+    if fits_control_frame(&full) {
+        return full;
+    }
+
+    let total_sessions = sessions.len();
+    let total_approvals = open_approvals.len();
+
+    // First, find the largest prefix of `open_approvals` that fits with zero sessions.
+    let kept_approvals = if fits_control_frame(&make_snapshot(&[], &open_approvals)) {
+        total_approvals
+    } else {
+        let mut lo = 0usize;
+        let mut hi = total_approvals;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if fits_control_frame(&make_snapshot(&[], &open_approvals[..mid])) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    };
+
+    // Next, if all approvals fit, pack as many `sessions` as fit alongside them.
+    let kept_sessions = if kept_approvals == total_approvals && total_sessions > 0 {
+        let mut lo = 0usize;
+        let mut hi = total_sessions;
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if fits_control_frame(&make_snapshot(&sessions[..mid], &open_approvals)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        lo
+    } else {
+        0
+    };
+
+    log::warn!(
+        target: "wayloded",
+        "bounded inbox_snapshot to fit MAX_CONTROL_FRAME_BYTES: kept {kept_approvals}/{total_approvals} approvals and {kept_sessions}/{total_sessions} sessions"
+    );
+
+    make_snapshot(
+        &sessions[..kept_sessions],
+        &open_approvals[..kept_approvals],
+    )
+}
+
 async fn emit_inbox_snapshot<S, E>(
     ws_sink: &mut S,
     host_device_id: &str,
@@ -2359,14 +2466,14 @@ where
         let mut mgr = noise_mgr
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snapshot = ControlPlaneEvent::InboxSnapshot {
-            host_id: host_device_id.to_string(),
-            host_epoch: mgr.host_epoch(),
+        let snapshot = build_bounded_inbox_snapshot(
+            host_device_id,
+            mgr.host_epoch(),
             seq,
             sessions,
             open_approvals,
-            generated_at_ms: now_unix_ms(),
-        };
+            now_unix_ms(),
+        );
         mgr.broadcast_event(FrameClass::Control, 300, &snapshot)
             .map_err(|e| e.to_string())?
     };

@@ -564,6 +564,7 @@ export function createNoiseRelayTransport(
       let outSeq = 0;
       let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
       const pendingOutbound: string[] = [];
+      let decryptQueue: Promise<void> = Promise.resolve();
 
       const clearHandshakeTimer = () => {
         if (handshakeTimer !== null) {
@@ -866,18 +867,25 @@ export function createNoiseRelayTransport(
                   }
                 : undefined;
 
-            void crypto
-              .tunnelDecrypt(tunnelSessionId, frame.ciphertext_b64)
-              .then((ptB64) => {
-                if (!closed) {
+            // Serialize inbound decrypts per connection so frames reach the Noise
+            // replay window (and handlers) strictly in arrival order.
+            const sessionId = tunnelSessionId;
+            const ciphertextB64 = frame.ciphertext_b64;
+            decryptQueue = decryptQueue.then(async () => {
+              if (closed || tunnelSessionId !== sessionId || !tunnelReady) return;
+              try {
+                const ptB64 = await crypto.tunnelDecrypt(sessionId, ciphertextB64);
+                if (!closed && tunnelSessionId === sessionId) {
                   const plaintext = base64ToUtf8(ptB64);
                   handleDecryptedTransportEvent(plaintext);
                   messageHandler?.({ data: plaintext, outerFrame: outerFrameMeta });
                 }
-              })
-              .catch((err) => {
-                errorHandler?.(err);
-              });
+              } catch (err) {
+                if (!closed) {
+                  errorHandler?.(err);
+                }
+              }
+            });
             return;
           }
 

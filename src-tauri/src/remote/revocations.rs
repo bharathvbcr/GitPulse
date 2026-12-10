@@ -43,6 +43,8 @@ pub const IDENTITY_SEED_ACCOUNT: &str = "account-identity-ed25519-seed";
 pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
 /// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
 pub const HOST_NOISE_X25519_ACCOUNT: &str = "host-noise-static-x25519";
+/// Keychain account name storing the 32-byte pinned Enterprise org Ed25519 verifying key.
+pub const ORG_VERIFYING_KEY_ACCOUNT: &str = "enterprise-org-ed25519-pub";
 
 /// Errors produced when loading trust anchors from the platform Keychain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +78,17 @@ pub trait TrustAnchorProvider: Send + Sync {
     fn host_device_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError>;
     /// This host device's static X25519 secret key (32 bytes) for Noise `IK`.
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError>;
+    /// Pinned Enterprise organization Ed25519 verifying key (32 bytes) used to
+    /// verify offline `OrgPolicyBundle` signatures.
+    fn pinned_org_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError>;
+
+    /// Decodes the pinned Enterprise organization Ed25519 verifying key from
+    /// [`Self::pinned_org_key_ed25519`].
+    fn pinned_org_verifying_key(&self) -> Result<ed25519_dalek::VerifyingKey, TrustAnchorError> {
+        let bytes = self.pinned_org_key_ed25519()?;
+        ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+            .map_err(|e| TrustAnchorError::InvalidKeyMaterial(format!("org verifying key: {e}")))
+    }
 
     /// Verifies that every required trust anchor and host secret is present and
     /// readable without prompting. Fails closed on locked/missing anchors.
@@ -291,6 +304,11 @@ impl TrustAnchorProvider for PlatformTrustAnchor {
 
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
         self.read_fixed_32(HOST_NOISE_X25519_ACCOUNT)
+    }
+
+    fn pinned_org_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError> {
+        let bytes = self.read_fixed_32(ORG_VERIFYING_KEY_ACCOUNT)?;
+        Ok(*bytes)
     }
 }
 
@@ -523,6 +541,7 @@ pub struct InMemoryTrustAnchor {
     pub identity_pub_ed25519: [u8; 32],
     pub host_ed25519_seed: Zeroizing<[u8; 32]>,
     pub host_noise_static_x25519: Zeroizing<[u8; 32]>,
+    pub org_pub_ed25519: Option<[u8; 32]>,
 }
 
 #[cfg(test)]
@@ -539,7 +558,13 @@ impl InMemoryTrustAnchor {
             identity_pub_ed25519,
             host_ed25519_seed: Zeroizing::new(host_ed25519_seed),
             host_noise_static_x25519: Zeroizing::new(host_noise_static_x25519),
+            org_pub_ed25519: None,
         }
+    }
+
+    pub fn with_org_key(mut self, org_pub_ed25519: [u8; 32]) -> Self {
+        self.org_pub_ed25519 = Some(org_pub_ed25519);
+        self
     }
 
     pub fn locked(reason: impl Into<String>) -> Self {
@@ -550,6 +575,7 @@ impl InMemoryTrustAnchor {
             identity_pub_ed25519: [0u8; 32],
             host_ed25519_seed: Zeroizing::new([0u8; 32]),
             host_noise_static_x25519: Zeroizing::new([0u8; 32]),
+            org_pub_ed25519: None,
         }
     }
 }
@@ -587,6 +613,20 @@ impl TrustAnchorProvider for InMemoryTrustAnchor {
     fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
         match &self.status {
             KeychainStatus::Unlocked { .. } => Ok(self.host_noise_static_x25519.clone()),
+            KeychainStatus::KeychainLocked { reason } => {
+                Err(TrustAnchorError::KeychainLocked(reason.clone()))
+            }
+            KeychainStatus::Unavailable { reason } => {
+                Err(TrustAnchorError::Unavailable(reason.clone()))
+            }
+        }
+    }
+
+    fn pinned_org_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError> {
+        match &self.status {
+            KeychainStatus::Unlocked { .. } => self.org_pub_ed25519.ok_or_else(|| {
+                TrustAnchorError::Unavailable("enterprise org verifying key not provisioned".into())
+            }),
             KeychainStatus::KeychainLocked { reason } => {
                 Err(TrustAnchorError::KeychainLocked(reason.clone()))
             }

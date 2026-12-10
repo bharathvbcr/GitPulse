@@ -2023,4 +2023,122 @@ describe("ControlPlaneClient canonical wire.rs field names", () => {
     expect(typeof frame?.request_id).toBe("string");
     expect(String(frame?.request_id).length).toBeGreaterThan(0);
   });
+
+  it("serializes inbound tunnelDecrypt calls so frames are delivered in arrival order", async () => {
+    let rawSocket: RawCarrierSocketLike | null = null;
+    let activeDecrypts = 0;
+    let maxConcurrentDecrypts = 0;
+    const decryptOrder: string[] = [];
+    const deliveredMessages: string[] = [];
+
+    const transport = createNoiseRelayTransport({
+      relayBaseUrl: "wss://relay.gitpulse.dev/v1/tunnel/ws",
+      getDeviceId: () => "ios-dev-42",
+      getHostEpoch: () => 7,
+      getAccountKey: () => "acct-serial",
+      revocationVersionStore: createMemoryRevocationVersionStore(),
+      getPairedHost: () => ({
+        hostId: "mac-studio-1",
+        accountId: "acct-serial",
+        remoteCertJson: '{"version":2,"device_id":"mac-studio-1"}',
+      }),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            version: 12,
+            issued_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+            revoked_device_ids: [],
+            identity_sig_b64: "sigV12==",
+          };
+        },
+      }),
+      createRawSocket: () => {
+        const sock: RawCarrierSocketLike = {
+          send() {},
+          close() {},
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+        };
+        rawSocket = sock;
+        return sock;
+      },
+      crypto: {
+        async signRelayRequest() {
+          return {
+            "X-GitPulse-Device": "ios-dev-42",
+            "X-GitPulse-Timestamp": "1700000000000",
+            "X-GitPulse-Signature": "ed25519SigB64==",
+          };
+        },
+        async tunnelInitiatorNew() {
+          return { session_id: "noise-sess-serial", handshake_init_b64: "init==" };
+        },
+        async tunnelHandshakeComplete(sessionId) {
+          return { session_id: sessionId, handshake_hash_b64: "hash==" };
+        },
+        async tunnelEncrypt(_sessionId, plaintextB64) {
+          return `enc(${plaintextB64})`;
+        },
+        async tunnelDecrypt(_sessionId, ciphertextB64) {
+          activeDecrypts += 1;
+          if (activeDecrypts > maxConcurrentDecrypts) {
+            maxConcurrentDecrypts = activeDecrypts;
+          }
+          const inner = ciphertextB64.replace(/^enc\(/, "").replace(/\)$/, "");
+          const decoded = base64ToUtf8(inner);
+          const seq = (JSON.parse(decoded) as { seq: number }).seq;
+          // Delay seq 1 longer than seq 2 so unserialized calls would overlap and invert order.
+          await new Promise((r) => setTimeout(r, seq === 1 ? 30 : 5));
+          decryptOrder.push(`seq:${seq}`);
+          activeDecrypts -= 1;
+          return inner;
+        },
+        async tunnelClose() {},
+      },
+    });
+
+    const sock = transport.connectEncrypted("/v1/tunnel/ws?role=client");
+    sock.onmessage = (ev) => deliveredMessages.push(ev.data);
+    await new Promise((r) => setTimeout(r, 15));
+    rawSocket!.onopen?.();
+    await new Promise((r) => setTimeout(r, 15));
+
+    rawSocket!.onmessage?.({
+      data: JSON.stringify({
+        type: "noise_ik_resp",
+        stream_id: "mac-studio-1:7",
+        handshake_resp_b64: "resp==",
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    for (const seq of [1, 2, 3]) {
+      const plain = JSON.stringify({ type: "serial_probe", seq });
+      rawSocket!.onmessage?.({
+        data: JSON.stringify({
+          v: 1,
+          frame_id: `mac-studio-1:7:${seq}`,
+          stream_id: "mac-studio-1:7",
+          seq,
+          from_device: "mac-studio-1",
+          to_devices: ["ios-dev-42"],
+          ttl_sec: 60,
+          class: "control",
+          ciphertext_b64: `enc(${utf8ToBase64(plain)})`,
+        }),
+      });
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    expect(maxConcurrentDecrypts).toBe(1);
+    expect(decryptOrder).toEqual(["seq:1", "seq:2", "seq:3"]);
+    expect(deliveredMessages.map((m) => (JSON.parse(m) as { seq: number }).seq)).toEqual([
+      1, 2, 3,
+    ]);
+    sock.close();
+  });
 });
