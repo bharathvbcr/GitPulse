@@ -2553,6 +2553,9 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     }
 
     if verdict.gate_failed() {
+        if what == Judged::Command && ref_guard::is_non_dry_run_git_push(&verdict.target, 0) {
+            return fail_closed_remote_push_denial(&verdict.gate_failure());
+        }
         return HookOutput::notice(format!(
             "{}\nThis {noun} ran UNGATED.",
             verdict.gate_failure()
@@ -2562,10 +2565,18 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
     match verdict.status {
         // Reached only when `gate_failed` said "not_installed": no harness on
         // this machine, which is documented, permanent, and still not a pass.
-        PolicyStatus::Unchecked => HookOutput::notice(format!(
-            "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
-             It ran UNGATED."
-        )),
+        // Remote pushes fail closed even when Manvi is absent.
+        PolicyStatus::Unchecked => {
+            if what == Judged::Command && ref_guard::is_non_dry_run_git_push(&verdict.target, 0) {
+                return fail_closed_remote_push_denial(
+                    "No MANVI harness is installed, so remote git pushes are blocked by default.",
+                );
+            }
+            HookOutput::notice(format!(
+                "No MANVI harness is installed, so GitPulse could not judge this {noun}. \
+                 It ran UNGATED."
+            ))
+        }
         // A rung fired and allowed with a note. The note is the whole value of
         // the rung; swallowing it would make a warned command look clean.
         PolicyStatus::Warned => HookOutput::notice(format!(
@@ -2575,11 +2586,19 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
         )),
         // Allowed, but some rungs could not run at all — the literal case this
         // repository's invariant is about, so it is surfaced even though the
-        // command proceeds.
-        PolicyStatus::Degraded => HookOutput::notice(format!(
-            "The MANVI harness allowed this {noun} with checks it could not run: {}.",
-            verdict.degraded.join(", ")
-        )),
+        // command proceeds. Remote pushes fail closed when the harness is degraded.
+        PolicyStatus::Degraded => {
+            if what == Judged::Command && ref_guard::is_non_dry_run_git_push(&verdict.target, 0) {
+                return fail_closed_remote_push_denial(&format!(
+                    "The MANVI harness was degraded ({}), so remote git pushes are blocked.",
+                    verdict.degraded.join(", ")
+                ));
+            }
+            HookOutput::notice(format!(
+                "The MANVI harness allowed this {noun} with checks it could not run: {}.",
+                verdict.degraded.join(", ")
+            ))
+        }
         // Demoted, Granted and Widened are allows that something deliberately
         // waived, and they are left silent on purpose.
         //
@@ -4337,8 +4356,69 @@ mod ref_guard {
         }
         None
     }
+
+    fn is_dry_run_push(rest: &[String]) -> bool {
+        let mut i = 0;
+        while i < rest.len() {
+            let arg = rest[i].as_str();
+            if arg == "--" {
+                break;
+            }
+            if arg == "--dry-run" || arg == "-n" {
+                return true;
+            }
+            if matches!(
+                arg,
+                "--receive-pack" | "--exec" | "-o" | "--push-option" | "--repo"
+            ) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Reports whether `command` invokes a non-dry-run `git push` in any
+    /// segment, nested `sh -c` script, or command substitution.
+    pub(super) fn is_non_dry_run_git_push(command: &str, depth: usize) -> bool {
+        if command.trim().is_empty() || depth > 8 {
+            return false;
+        }
+        let (segments, substitutions) = split_segments_and_substitutions(command);
+        for segment in segments {
+            let tokens = tokenize_segment(&segment);
+            if let Some((sub, rest)) = extract_git_subcommand(&tokens) {
+                if sub == "push" && !is_dry_run_push(rest) {
+                    return true;
+                }
+            }
+            if let Some(script) = extract_shell_c_script(&tokens) {
+                if is_non_dry_run_git_push(script, depth + 1) {
+                    return true;
+                }
+            }
+        }
+        for sub in substitutions {
+            if is_non_dry_run_git_push(&sub, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
 }
 // ref_guard:end
+
+fn fail_closed_remote_push_denial(detail: &str) -> HookOutput {
+    let reason = format!(
+        "Blocked by GitPulse fail-closed push guard [command.remote_push]: {detail}\n  \
+         Issue an explicit human grant for command.remote_push or push from the Waylode UI."
+    );
+    HookOutput {
+        hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+        system_message: None,
+    }
+}
 
 /// [`run_command_gate`] with the budgeted runner injected. The tests run the
 /// job on their own thread, because the sidecar's test serial guard is
@@ -4678,6 +4758,11 @@ fn command_gate_decided(
         );
     }
     if input.cwd.is_empty() {
+        if ref_guard::is_non_dry_run_git_push(&input.command, 0) {
+            return fail_closed_remote_push_denial(
+                "the hook payload carried no cwd, so GitPulse could not verify a grant for this remote push.",
+            );
+        }
         return HookOutput::notice(
             "GitPulse could not gate this command: the hook payload carried no cwd. \
              It ran UNGATED.",
@@ -4723,6 +4808,12 @@ fn command_gate_decided(
         );
     }
     let Some(judged) = judged else {
+        if ref_guard::is_non_dry_run_git_push(&input.command, 0) {
+            return fail_closed_remote_push_denial(&format!(
+                "The MANVI harness did not answer within {}s, so remote git pushes are blocked.",
+                BUDGET.as_secs()
+            ));
+        }
         return HookOutput::notice(format!(
             "The MANVI harness did not answer within {}s, so GitPulse could not judge \
              this command. It ran UNGATED.",
@@ -4730,6 +4821,20 @@ fn command_gate_decided(
         ));
     };
     let output = command_gate_decision(&judged);
+    let output = if output.hook_specific_output.as_ref().and_then(|s| s.permission_decision)
+        != Some(PermissionDecision::Deny)
+        && matches!(
+            judged.verdict.status,
+            PolicyStatus::Unchecked | PolicyStatus::Degraded
+        )
+        && ref_guard::is_non_dry_run_git_push(&input.command, 0)
+    {
+        fail_closed_remote_push_denial(
+            "The MANVI harness was unavailable or degraded, so remote git pushes are blocked.",
+        )
+    } else {
+        output
+    };
     announce_unscoped(output, judged.unscoped, Judged::Command, input)
 }
 
@@ -16780,5 +16885,211 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod remote_push_gate_tests {
+    use super::*;
+
+    fn verdict_with(
+        status: PolicyStatus,
+        target: &str,
+        rule: &str,
+        severity: &str,
+        detail_code: &str,
+    ) -> ScopedVerdict {
+        ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict: harness::PolicyVerdict {
+                status,
+                checked: status != PolicyStatus::Unchecked,
+                target: target.to_string(),
+                rule: rule.to_string(),
+                severity: severity.to_string(),
+                reason: if status == PolicyStatus::Blocked {
+                    "Remote git pushes require explicit authorization.".to_string()
+                } else {
+                    String::new()
+                },
+                demoted: String::new(),
+                grant_id: if status == PolicyStatus::Granted {
+                    "GRANT-PUSH-1".to_string()
+                } else {
+                    String::new()
+                },
+                granted_by: if status == PolicyStatus::Granted {
+                    "human".to_string()
+                } else {
+                    String::new()
+                },
+                widened: String::new(),
+                degraded: if status == PolicyStatus::Degraded {
+                    vec!["policy.hard_rules.disabled".to_string()]
+                } else {
+                    Vec::new()
+                },
+                task_id: String::new(),
+                detail: detail_code.to_string(),
+                detail_code: detail_code.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn gate_decision_blocks_remote_push_when_denied_unchecked_or_degraded_and_allows_granted_or_dry_run()
+    {
+        // 1. Manvi running and denies with command.remote_push -> Deny.
+        let denied = gate_decision(
+            &verdict_with(
+                PolicyStatus::Blocked,
+                "git push origin feat/ok",
+                "command.remote_push",
+                "soft",
+                "",
+            ),
+            Judged::Command,
+        );
+        let denied_specific = denied.hook_specific_output.expect("deny output");
+        assert_eq!(
+            denied_specific.permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        assert!(
+            denied_specific
+                .permission_decision_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("command.remote_push")
+        );
+
+        // 2. Manvi absent (Unchecked / not_installed) -> fail-closed Deny.
+        let unchecked = gate_decision(
+            &verdict_with(
+                PolicyStatus::Unchecked,
+                "git push origin feat/ok",
+                "",
+                "",
+                "not_installed",
+            ),
+            Judged::Command,
+        );
+        let unchecked_specific = unchecked.hook_specific_output.expect("fail-closed deny");
+        assert_eq!(
+            unchecked_specific.permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        assert!(
+            unchecked_specific
+                .permission_decision_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("command.remote_push")
+        );
+
+        // 3. Manvi degraded -> fail-closed Deny.
+        let degraded = gate_decision(
+            &verdict_with(
+                PolicyStatus::Degraded,
+                "git push origin main",
+                "",
+                "",
+                "",
+            ),
+            Judged::Command,
+        );
+        assert_eq!(
+            degraded
+                .hook_specific_output
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+
+        // 4. Valid grant for command.remote_push -> allowed (not denied).
+        let granted = gate_decision(
+            &verdict_with(
+                PolicyStatus::Granted,
+                "git push origin feat/ok",
+                "command.remote_push",
+                "soft",
+                "",
+            ),
+            Judged::Command,
+        );
+        assert_eq!(
+            granted
+                .hook_specific_output
+                .and_then(|s| s.permission_decision),
+            None
+        );
+
+        // 5. Dry-run push when Manvi is absent -> NOT blocked by fail-closed push guard.
+        let dry_run = gate_decision(
+            &verdict_with(
+                PolicyStatus::Unchecked,
+                "git push --dry-run origin feat/ok",
+                "",
+                "",
+                "not_installed",
+            ),
+            Judged::Command,
+        );
+        assert_eq!(
+            dry_run
+                .hook_specific_output
+                .and_then(|s| s.permission_decision),
+            None
+        );
+    }
+
+    #[test]
+    fn command_gate_with_fails_closed_on_remote_push_when_harness_times_out_or_unchecked() {
+        let input = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: "/tmp".to_string(),
+            tool_name: "Bash".to_string(),
+            command: "git push origin feat/ok".to_string(),
+            ..Default::default()
+        };
+
+        // Timeout (None) -> Deny with command.remote_push.
+        let timed_out = command_gate_with(&input, |_| None);
+        assert_eq!(
+            timed_out
+                .hook_specific_output
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+
+        // Unchecked -> Deny with command.remote_push.
+        let unchecked = command_gate_with(&input, |_| {
+            Some(verdict_with(
+                PolicyStatus::Unchecked,
+                "git push origin feat/ok",
+                "",
+                "",
+                "not_installed",
+            ))
+        });
+        assert_eq!(
+            unchecked
+                .hook_specific_output
+                .and_then(|s| s.permission_decision),
+            Some(PermissionDecision::Deny)
+        );
+
+        // Dry-run timeout -> notice only, not Deny.
+        let dry_input = HookInput {
+            command: "git push --dry-run origin feat/ok".to_string(),
+            ..input
+        };
+        let dry_out = command_gate_with(&dry_input, |_| None);
+        assert_eq!(
+            dry_out
+                .hook_specific_output
+                .and_then(|s| s.permission_decision),
+            None
+        );
     }
 }
