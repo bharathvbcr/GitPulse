@@ -54,7 +54,7 @@ describe("Honest capability badges across harnesses", () => {
     expect(badges.map((b) => b.label)).toEqual(["Universal Presence-Gated"]);
   });
 
-  it("labels Antigravity honestly as Ungated / Native Only + Queued — Next Turn", () => {
+  it("labels Antigravity ('agy') honestly as Ungated / Native Only + Queued — Next Turn", () => {
     const badges = deriveCapabilityBadges(
       makeSession({
         harness: "agy",
@@ -74,6 +74,7 @@ describe("Honest capability badges across harnesses", () => {
       "Ungated / Native Only",
       "Queued — Next Turn",
     ]);
+    expect(badges[0]?.detail).toContain("Antigravity tool calls are NOT gated remotely");
   });
 
   it("labels Codex Tier 1 as Codex App-Server and Manvi as Manvi Policy Authority", () => {

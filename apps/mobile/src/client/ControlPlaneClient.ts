@@ -113,11 +113,22 @@ export interface ControlPlaneState {
   readonly workspaceResults: Readonly<Record<string, WorkspaceTxResult>>;
 }
 
+/**
+ * Header metadata of a `GPTF` v1 `OuterFrame` that the transport authenticated
+ * (stream/host binding checked and Noise-decrypted) before handing up its plaintext.
+ */
+export interface VerifiedOuterFrameMeta {
+  readonly hostEpoch: number;
+  readonly seq: number;
+  readonly streamId: string;
+  readonly fromDevice: string;
+}
+
 export interface EncryptedTunnelSocket {
   sendEncryptedEvent(payload: Record<string, unknown>): void;
   close(code?: number, reason?: string): void;
   onopen: (() => void) | null;
-  onmessage: ((event: { data: string }) => void) | null;
+  onmessage: ((event: { data: string; outerFrame?: VerifiedOuterFrameMeta }) => void) | null;
   onclose: ((event: { code: number; reason?: string }) => void) | null;
   onerror: ((event: unknown) => void) | null;
 }
@@ -384,6 +395,12 @@ export class ControlPlaneClient {
       if (this.tunnel !== socket) return;
       this.recordInboundActivity(socket);
       this.handleRawMessage(event.data);
+      // Events without their own `seq` (session_delta, approval_created, ...) still move the
+      // relay resume cursor via the verified OuterFrame header; applied after the event so an
+      // authoritative inbox_snapshot cannot pull the cursor behind a frame already received.
+      if (event.outerFrame && this.tunnel === socket) {
+        this.setState(this.advanceCursor(event.outerFrame.hostEpoch, event.outerFrame.seq));
+      }
     };
 
     socket.onclose = (event) => {

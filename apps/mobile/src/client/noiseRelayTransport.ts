@@ -265,6 +265,18 @@ function assertCryptoFacadeAvailable(crypto: NoiseRelayCryptoFacade): void {
   }
 }
 
+/**
+ * Extracts `host_epoch` from a `"<host_id>:<host_epoch>"` stream id so verified
+ * `OuterFrame` headers can advance the relay resume cursor.
+ */
+function parseHostEpochFromStreamId(streamId: string): number | null {
+  const idx = streamId.lastIndexOf(":");
+  if (idx < 0 || idx === streamId.length - 1) return null;
+  const parsed = Number(streamId.slice(idx + 1));
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+  return parsed;
+}
+
 function normalizeRequestUri(urlOrPath: string): string {
   const trimmed = urlOrPath.trim();
   if (trimmed.startsWith("/")) {
@@ -529,7 +541,7 @@ export function createNoiseRelayTransport(
 
     connectEncrypted(urlOrUri: string, extraHeaders?: Record<string, string>): EncryptedTunnelSocket {
       let openHandler: (() => void) | null = null;
-      let messageHandler: ((event: { data: string }) => void) | null = null;
+      let messageHandler: EncryptedTunnelSocket["onmessage"] = null;
       let closeHandler: ((event: { code: number; reason?: string }) => void) | null = null;
       let errorHandler: ((error: unknown) => void) | null = null;
 
@@ -821,13 +833,25 @@ export function createNoiseRelayTransport(
               );
               return;
             }
+
+            const hostEpoch = parseHostEpochFromStreamId(frame.stream_id);
+            const outerFrameMeta =
+              hostEpoch !== null && Number.isSafeInteger(frame.seq) && frame.seq >= 0
+                ? {
+                    hostEpoch,
+                    seq: frame.seq,
+                    streamId: frame.stream_id,
+                    fromDevice: frame.from_device,
+                  }
+                : undefined;
+
             void crypto
               .tunnelDecrypt(tunnelSessionId, frame.ciphertext_b64)
               .then((ptB64) => {
                 if (!closed) {
                   const plaintext = base64ToUtf8(ptB64);
                   handleDecryptedTransportEvent(plaintext);
-                  messageHandler?.({ data: plaintext });
+                  messageHandler?.({ data: plaintext, outerFrame: outerFrameMeta });
                 }
               })
               .catch((err) => {
@@ -916,7 +940,7 @@ export function createNoiseRelayTransport(
         get onmessage() {
           return messageHandler;
         },
-        set onmessage(handler: ((event: { data: string }) => void) | null) {
+        set onmessage(handler: EncryptedTunnelSocket["onmessage"]) {
           messageHandler = handler;
         },
         get onclose() {

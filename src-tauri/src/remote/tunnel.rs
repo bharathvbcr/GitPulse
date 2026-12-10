@@ -421,6 +421,7 @@ pub struct HostNoiseManager {
     host_epoch: u64,
     sessions: HashMap<String, TunnelSession>,
     peer_x25519_pubs: HashMap<String, [u8; 32]>,
+    enrolled_certs: HashMap<String, DeviceCertificate>,
     msg1_guard: EpochHandshakeReplayGuard,
 }
 
@@ -431,6 +432,7 @@ impl HostNoiseManager {
             host_epoch,
             sessions: HashMap::new(),
             peer_x25519_pubs: HashMap::new(),
+            enrolled_certs: HashMap::new(),
             msg1_guard: EpochHandshakeReplayGuard::new(host_epoch, MSG1_REPLAY_GUARD_CAPACITY),
         }
     }
@@ -491,6 +493,14 @@ impl HostNoiseManager {
         self.host_epoch
     }
 
+    pub fn enroll_device_cert(&mut self, cert: DeviceCertificate) {
+        self.enrolled_certs.insert(cert.device_id.clone(), cert);
+    }
+
+    pub fn has_session(&self, device_id: &str) -> bool {
+        self.sessions.contains_key(device_id)
+    }
+
     pub fn stream_id(&self) -> String {
         format!("{}:{}", self.host_device_id, self.host_epoch)
     }
@@ -541,6 +551,91 @@ impl HostNoiseManager {
         }
         self.sessions.insert(cert.device_id.clone(), session);
         Ok(msg2)
+    }
+
+    /// Handles an inbound `GPTF` v1 [`OuterFrame`] carrying a Noise `IK` `msg1`
+    /// handshake (`class == Control`, `seq == 0`) for an enrolled mobile device
+    /// that does not yet have an active session, returning the `msg2` `OuterFrame`.
+    pub fn handle_handshake_frame(
+        &mut self,
+        frame: &OuterFrame,
+        host_noise_static_x25519: &[u8; 32],
+        revocations: &RevocationCache,
+        now_secs: i64,
+    ) -> Result<OuterFrame, ProtocolError> {
+        if frame.v != GPTF_VERSION {
+            return Err(ProtocolError::Malformed(format!(
+                "unsupported GPTF version {}",
+                frame.v
+            )));
+        }
+        if frame.class != FrameClass::Control || frame.seq != 0 {
+            return Err(ProtocolError::Malformed(
+                "Noise IK handshake OuterFrame must have class=control and seq=0".to_string(),
+            ));
+        }
+        if revocations.is_revoked(&frame.from_device) {
+            self.sessions.remove(&frame.from_device);
+            return Err(ProtocolError::Revoked(frame.from_device.clone()));
+        }
+        let expected_stream_id = self.stream_id();
+        if frame.stream_id != expected_stream_id {
+            return Err(ProtocolError::BindingMismatch(format!(
+                "stream_id mismatch: expected {expected_stream_id}, got {}",
+                frame.stream_id
+            )));
+        }
+        if !frame.to_devices.is_empty()
+            && !frame.to_devices.iter().any(|d| d == &self.host_device_id)
+        {
+            return Err(ProtocolError::BindingMismatch(format!(
+                "handshake OuterFrame not addressed to host '{}'",
+                self.host_device_id
+            )));
+        }
+        let cert = self
+            .enrolled_certs
+            .get(&frame.from_device)
+            .cloned()
+            .ok_or_else(|| {
+                ProtocolError::Noise(format!(
+                    "no enrolled DeviceCertificate for '{}'",
+                    frame.from_device
+                ))
+            })?;
+        if cert.device_id != frame.from_device {
+            return Err(ProtocolError::BindingMismatch(format!(
+                "certificate device_id '{}' != frame from_device '{}'",
+                cert.device_id, frame.from_device
+            )));
+        }
+        let msg1 = base64::engine::general_purpose::STANDARD
+            .decode(frame.ciphertext_b64.trim())
+            .map_err(|e| ProtocolError::Malformed(format!("handshake ciphertext_b64: {e}")))?;
+        if msg1.len() > MAX_CONTROL_FRAME_BYTES {
+            return Err(ProtocolError::TooLarge(format!(
+                "handshake msg1 size {} exceeds {MAX_CONTROL_FRAME_BYTES}",
+                msg1.len()
+            )));
+        }
+        let msg2 = self.accept_mobile(
+            host_noise_static_x25519,
+            &cert,
+            revocations,
+            &msg1,
+            now_secs,
+        )?;
+        Ok(OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{expected_stream_id}:hs2"),
+            stream_id: expected_stream_id,
+            seq: 0,
+            from_device: self.host_device_id.clone(),
+            to_devices: vec![frame.from_device.clone()],
+            ttl_sec: 30,
+            class: FrameClass::Control,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(&msg2),
+        })
     }
 
     /// Drops any session whose device ID appears in `revocations`.
@@ -1402,6 +1497,60 @@ pub async fn run_host_tunnel_once_with_tickets(
                                             }
                                         }
                                         RelayWireMessage::Frame(outer) => {
+                                            // GPTF v1 OuterFrame-wrapped Noise IK msg1 (`class: control`,
+                                            // `seq: 0`) from a device without a session yet. This is the
+                                            // alternative to `noise_ik_init` for devices whose
+                                            // DeviceCertificate was enrolled via `enroll_device_cert`.
+                                            let needs_handshake = outer.class == FrameClass::Control
+                                                && outer.seq == 0
+                                                && !noise_mgr
+                                                    .lock()
+                                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                                    .has_session(&outer.from_device);
+                                            if needs_handshake {
+                                                let hs_reply = match trust.host_noise_static_x25519() {
+                                                    Ok(host_x_secret) => {
+                                                        let rev = revocations
+                                                            .lock()
+                                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                        let mut mgr = noise_mgr
+                                                            .lock()
+                                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                                        mgr.handle_handshake_frame(
+                                                            &outer,
+                                                            &host_x_secret,
+                                                            &rev,
+                                                            now_unix_secs(),
+                                                        )
+                                                    }
+                                                    Err(err) => Err(ProtocolError::Noise(err.to_string())),
+                                                };
+                                                match hs_reply {
+                                                    Ok(hs2_frame) => {
+                                                        if let Ok(text) = serde_json::to_string(&hs2_frame) {
+                                                            if let Err(e) =
+                                                                ws_sink.send(Message::Text(text.into())).await
+                                                            {
+                                                                release_remote_approvals(
+                                                                    &params.state_dir,
+                                                                    format!("ws_noise_hs2_send_error: {e}"),
+                                                                );
+                                                                return TunnelSessionEnd::TransportError(
+                                                                    format!("send noise hs2: {e}"),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        log::warn!(
+                                                            target: "wayloded",
+                                                            "rejecting OuterFrame Noise IK handshake from '{}': {err}",
+                                                            outer.from_device
+                                                        );
+                                                    }
+                                                }
+                                                continue;
+                                            }
                                             let opened = {
                                                 let rev = revocations
                                                     .lock()
