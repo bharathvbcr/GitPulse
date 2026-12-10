@@ -329,25 +329,18 @@ fn reconnect_args(
     base: &StartRequest,
     observed_conv_id: Option<&str>,
     current_mode: &str,
+    current_model: Option<&str>,
+    current_effort: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let mut req = base.clone();
     if let Some(id) = observed_conv_id {
         req.resume = Some(id.to_owned());
     }
     req.mode = current_mode.to_owned();
+    req.model = current_model.map(str::to_owned);
+    req.effort = current_effort.map(str::to_owned);
     refuse_unattended_remote(&req.mode)?;
     claude_args(&req, None)
-}
-
-/// Validates a reasoning-effort level against the shared `EFFORT_LEVELS` table.
-fn validate_effort(effort: &str) -> Result<(), String> {
-    if crate::workbench::terminal_command::EFFORT_LEVELS.contains(&effort) {
-        return Ok(());
-    }
-    Err(format!(
-        "{effort:?} is not an effort level ({}).",
-        crate::workbench::terminal_command::EFFORT_LEVELS.join(", ")
-    ))
 }
 
 fn claude_args(request: &StartRequest, hook: Option<&Path>) -> Result<Vec<String>, String> {
@@ -427,7 +420,7 @@ fn claude_args_with_policy(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        validate_effort(effort)?;
+        crate::workbench::terminal_command::validate_effort_level(effort)?;
         args.push("--effort".into());
         args.push(effort.to_owned());
     }
@@ -820,7 +813,7 @@ fn start_with_policy(
         .filter(|e| !e.is_empty())
         .map(str::to_owned);
     if let Some(e) = effort.as_deref() {
-        validate_effort(e)?;
+        crate::workbench::terminal_command::validate_effort_level(e)?;
     }
 
     let lease_config = crate::tool_config::default_config_dir();
@@ -842,16 +835,21 @@ fn start_with_policy(
                     let dir = dir.clone();
                     let base_request = request.clone();
                     let _ = args;
-                    let factory: session::ReconnectFactory =
-                        Arc::new(move |observed_conv_id, current_mode| {
+                    let factory: session::ReconnectFactory = Arc::new(
+                        move |observed_conv_id, current_mode, current_model, current_effort| {
                             // An already-open ssh thread may not reconnect once a
                             // non-Native enterprise floor has become active.
                             let current_enforced =
                                 crate::isolation::effective::effective_isolation_policy_with_floor(
                                 )?;
                             refuse_ssh_under_floor(&current_enforced, "reconnect")?;
-                            let args =
-                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
+                            let args = reconnect_args(
+                                &base_request,
+                                observed_conv_id,
+                                current_mode,
+                                current_model,
+                                current_effort,
+                            )?;
                             let (program, path) = resolve("ssh")?;
                             let mut command = ssh_command(&program, path);
                             command.args(ssh::ssh_args(
@@ -860,7 +858,8 @@ fn start_with_policy(
                                 false,
                             ));
                             Ok(command)
-                        });
+                        },
+                    );
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
                         stable_after: ssh::SSH_RECONNECT_STABLE_AFTER,
@@ -1366,6 +1365,46 @@ pub async fn cmd_mavi_set_mode(
         let enforced = crate::isolation::effective::effective_isolation_policy_with_floor()
             .map_err(CommandError::plain)?;
         set_mode_with_policy(&state, &id, &mode, acknowledged.unwrap_or(false), &enforced)
+    })
+    .await
+}
+
+/// Changes a running Claude thread's model live over the control stream.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_model(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    model: Option<String>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let normalized = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned);
+        if let Some(m) = normalized.as_deref() {
+            crate::workbench::terminal_command::validate_model_id("model", m)?;
+        }
+        let session = state.get(&id)?;
+        Ok(session.set_model(normalized)?)
+    })
+    .await
+}
+
+/// Changes a running Claude thread's reasoning effort live over the control stream.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_effort(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    effort: String,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let trimmed = effort.trim().to_owned();
+        crate::workbench::terminal_command::validate_effort_level(&trimmed)?;
+        let session = state.get(&id)?;
+        Ok(session.set_effort(trimmed)?)
     })
     .await
 }
@@ -2213,22 +2252,27 @@ mod tests {
         // The person moved the thread from edit to inspect; the ssh link then
         // dropped. The relaunched agent runs in inspect, not edit.
         assert_eq!(
-            reconnect_args(&start, None, "inspect").unwrap(),
+            reconnect_args(&start, None, "inspect", None, None).unwrap(),
             inspect_args
         );
-        // The observed conversation is resumed in the current mode.
+        // The observed conversation is resumed in the current mode, model, and effort.
         let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
-        let resumed = reconnect_args(&start, Some(conv), "inspect").unwrap();
+        let resumed =
+            reconnect_args(&start, Some(conv), "inspect", Some("opus"), Some("high")).unwrap();
         assert!(resumed.iter().any(|a| a == conv), "{resumed:?}");
         let flag = |args: &[String]| {
             let at = args.iter().position(|a| a == "--permission-mode").unwrap();
             args[at + 1].clone()
         };
         assert_eq!(flag(&resumed), flag(&inspect_args));
+        let model_at = resumed.iter().position(|a| a == "--model").unwrap();
+        assert_eq!(resumed[model_at + 1], "opus");
+        let effort_at = resumed.iter().position(|a| a == "--effort").unwrap();
+        assert_eq!(resumed[effort_at + 1], "high");
         // A mode an ssh thread may not use is refused on reconnect too.
         for mode in ["bypass", "auto_review", "preapproved"] {
             assert_eq!(
-                reconnect_args(&start, None, mode).unwrap_err(),
+                reconnect_args(&start, None, mode, None, None).unwrap_err(),
                 SSH_UNGATED_REFUSAL,
                 "{mode}"
             );
@@ -2393,7 +2437,7 @@ mod tests {
             .iter()
             .any(|a| a == "--effort"));
 
-        for bad in ["turbo", "HIGH", "--model", "extreme"] {
+        for bad in ["turbo", "HIGH", "--model", "extreme", "minimal"] {
             let mut r = request("ask", false);
             r.effort = Some(bad.into());
             assert!(claude_args(&r, None).is_err(), "expected error for {bad:?}");
@@ -2408,6 +2452,15 @@ mod tests {
         }))
         .expect("effort deserializes on StartRequest");
         assert_eq!(parsed.effort.as_deref(), Some("xhigh"));
+        assert!(
+            serde_json::from_value::<StartRequest>(serde_json::json!({
+                "repoPath": "/r",
+                "mode": "ask",
+                "unknownField": 1
+            }))
+            .is_err(),
+            "deny_unknown_fields stays intact"
+        );
 
         // SSH reconnect preserves effort alongside --resume and current mode.
         let mut ssh_start = request("edit", false);
@@ -2416,7 +2469,8 @@ mod tests {
         ssh_start.model = Some("opus".into());
         ssh_start.effort = Some("max".into());
         let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
-        let reconnected = reconnect_args(&ssh_start, Some(conv), "inspect").unwrap();
+        let reconnected =
+            reconnect_args(&ssh_start, Some(conv), "inspect", Some("opus"), Some("max")).unwrap();
         let effort_at = reconnected
             .iter()
             .position(|a| a == "--effort")

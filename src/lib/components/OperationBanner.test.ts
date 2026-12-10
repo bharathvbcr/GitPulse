@@ -121,6 +121,31 @@ describe("OperationBanner", () => {
     expect(body).toContain("abc1234 add parser");
   });
 
+  it("renders edit-pause guidance alongside Continue rebase and Abort rebase", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({
+            kind: "Rebase",
+            current_step: 2,
+            total_steps: 4,
+            head_ref: "feature",
+            incoming_ref: "abc1234 tweak parser",
+            conflicted_total: 0,
+            paused_for_edit: true,
+            available: ["abort", "continue"],
+          }),
+        }),
+      },
+    });
+    expect(body).toContain("Rebase paused for editing");
+    expect(body).toContain("step 2 of 4");
+    expect(body).toContain("Paused for editing");
+    expect(body).toContain("Continue rebase");
+    expect(body).toContain("Abort rebase");
+    expect(body).not.toContain("Skip this commit");
+  });
+
   it("escapes hostile ref text rather than emitting it as markup", () => {
     const { body } = render(OperationBanner, {
       props: {

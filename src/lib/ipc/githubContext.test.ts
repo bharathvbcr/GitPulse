@@ -18,8 +18,10 @@ import {
   GITHUB_CONTEXT_FRESH_MS,
   githubContextDegraded,
   invalidateGitHubContext,
+  onGitHubContextInvalidated,
   readGitHubContext,
   sharedGitHubContext,
+  type GitHubContextInvalidationEvent,
 } from "./githubContext";
 
 const clean = { available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] };
@@ -100,6 +102,33 @@ describe("shared GitHub context read", () => {
     await sharedGitHubContext("/r", readUpstream, { remoteName: "upstream" });
     await sharedGitHubContext("/r", readOrigin, { remoteName: "origin" });
     expect(reads).toBe(5);
+  });
+  it("notifies subscribers on per-repo invalidation, ignores global clear, and isolates throwing listeners", () => {
+    const seen: GitHubContextInvalidationEvent[] = [];
+    const offThrowing = onGitHubContextInvalidated(() => {
+      throw new Error("listener boom");
+    });
+    const off = onGitHubContextInvalidated((event) => {
+      seen.push(event);
+    });
+    try {
+      invalidateGitHubContext();
+      expect(seen).toEqual([]);
+
+      invalidateGitHubContext("/repo-a", undefined, { reason: "push" });
+      invalidateGitHubContext("/repo-b", undefined, { reason: "fetch" });
+      expect(seen).toEqual([
+        { repoPath: "/repo-a", reason: "push" },
+        { repoPath: "/repo-b", reason: "fetch" },
+      ]);
+
+      off();
+      invalidateGitHubContext("/repo-a", undefined, { reason: "pull" });
+      expect(seen).toHaveLength(2);
+    } finally {
+      off();
+      offThrowing();
+    }
   });
 
   it("a failed read rejects every joiner and is not kept", async () => {

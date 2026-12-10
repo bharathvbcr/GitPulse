@@ -124,6 +124,29 @@ describe("runPassed", () => {
   });
 });
 
+describe("cancelled run formatting", () => {
+  it("labels cancelled runs in summary and keeps both partial streams in detail", () => {
+    const res = result({
+      cancelled: true,
+      exit_code: null,
+      stdout_tail: "running 12 tests...",
+      stderr_tail: "warning: slow test",
+      duration_ms: 4200,
+    });
+    expect(formatRunSummary(res)).toBe("Stopped after 4.2s.");
+    const detail = formatRunDetail(res);
+    expect(detail).toContain("Stopped after 4.2s.");
+    expect(detail).toContain("stderr:\nwarning: slow test");
+    expect(detail).toContain("stdout:\nrunning 12 tests...");
+  });
+
+  it("explains plainly when a stopped run captured no output", () => {
+    const detail = formatRunDetail(result({ cancelled: true, exit_code: null, duration_ms: 1500 }));
+    expect(detail).toContain("Stopped after 1.5s.");
+    expect(detail).toContain("No output was captured before it was stopped.");
+  });
+});
+
 describe("formatRunSummary stays a single usable line", () => {
   it("never returns empty, whatever the payload", () => {
     for (const res of [

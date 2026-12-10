@@ -8,34 +8,36 @@ pub async fn cmd_rebase_interactive(
     repo_path: String,
     onto_commit: String,
     steps: Vec<RebaseStep>,
-) -> Result<Guarded<()>, IpcError> {
+) -> Result<Guarded<crate::engine::git_writer::RebaseOutcome>, IpcError> {
     off_thread(move || {
-        // Gate the native `git rebase -i --onto <onto> <onto>` command that
-        // `GitWriter::execute_rebase_sequence` runs, after mirroring its input
-        // validations so invalid plans are refused before reaching the gate.
-        let planned = rebase_planned_commands(&repo_path, &onto_commit, &steps)?;
-        let fold = VerdictFold::default();
-        for argv in &planned {
-            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-            fold.record(guard(&repo_path, &refs)?);
-        }
-        GitWriter::execute_rebase_sequence(&repo_path, &onto_commit, &steps)?;
-        Ok(Guarded {
-            policy: fold
-                .finish()
-                .expect("at least one planned command is always gated"),
-            output: (),
-        })
+        // Gate the real `git rebase -i --onto <onto> <onto>` command under
+        // `repo_mutation_lock` inside `execute_rebase_sequence_with_gate` so
+        // the verdict describes the exact command that executes.
+        let (policy, output) = GitWriter::execute_rebase_sequence_with_gate(
+            &repo_path,
+            &onto_commit,
+            &steps,
+            |argv| Ok(guard(&repo_path, argv)?),
+        )?;
+        Ok(Guarded { policy, output })
     })
     .await
 }
 
 /// Requests cooperative cancellation of the interactive rebase running in
-/// `repo_path`, aborting any active cherry-pick and rolling back to the
-/// original branch or `HEAD`.
+/// `repo_path`: terminates the native `git rebase -i` run and rolls it back
+/// with `git rebase --abort` to the original branch or `HEAD`.
 #[tauri::command(async)]
 pub async fn cmd_cancel_rebase(repo_path: String) -> Result<bool, IpcError> {
     off_thread(move || GitWriter::cancel_rebase(&repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_rebase_plan_commits(
+    repo_path: String,
+    onto_commit: String,
+) -> Result<crate::engine::git_writer::RebasePlanRange, IpcError> {
+    off_thread(move || GitWriter::rebase_plan_commits(&repo_path, &onto_commit)).await
 }
 
 /// Merges `branch_name` into the checked-out branch as `mode` says
@@ -230,64 +232,30 @@ pub async fn cmd_reset(
 }
 
 /// The exact mutating command [`GitWriter::execute_rebase_sequence`] will run
-/// for this rebase: native `git rebase -i --onto <onto_oid> <onto_oid>`.
-///
-/// Mirrors the writer's input validations so an invalid plan never reaches the
-/// gate or the subprocess layer.
+/// for this interactive rebase after validating inputs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn rebase_planned_commands(
     repo_path: &str,
     onto_commit: &str,
     steps: &[RebaseStep],
 ) -> Result<Vec<Vec<String>>, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let _repo = validate_repo(repo_path)?;
     validate_oid_or_revision(onto_commit)?;
     if steps.is_empty() {
         return Err("Rebase sequence is empty".into());
     }
-    let mut has_kept_commit = false;
+    crate::engine::git_writer::validate_rebase_plan(steps)?;
     for step in steps {
         validate_oid_or_revision(&step.commit_id)?;
-        match step.action {
-            crate::engine::git_writer::RebaseActionKind::Squash if !has_kept_commit => {
-                return Err(format!(
-                    "Cannot 'squash' commit {} without a previous commit to combine into",
-                    step.commit_id
-                )
-                .into());
-            }
-            crate::engine::git_writer::RebaseActionKind::Fixup if !has_kept_commit => {
-                return Err(format!(
-                    "Cannot 'fixup' commit {} without a previous commit to combine into",
-                    step.commit_id
-                )
-                .into());
-            }
-            crate::engine::git_writer::RebaseActionKind::Pick
-            | crate::engine::git_writer::RebaseActionKind::Reword(_) => {
-                has_kept_commit = true;
-            }
-            _ => {}
-        }
     }
-    let onto_oid = git_text(
-        &repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{onto_commit}^{{commit}}"),
-        ],
-    )?
-    .trim()
-    .to_string();
 
     Ok(vec![vec![
         "git".into(),
         "rebase".into(),
         "-i".into(),
         "--onto".into(),
-        onto_oid.clone(),
-        onto_oid,
+        onto_commit.into(),
+        onto_commit.into(),
     ]])
 }
 

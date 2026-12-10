@@ -53,6 +53,7 @@ const SKILL_A2A: &str = include_str!("../../../plugins/waylode/skills/a2a/SKILL.
 const SKILL_COLLISIONS: &str = include_str!("../../../plugins/waylode/skills/collisions/SKILL.md");
 const SKILL_COMMIT_AND_MERGE: &str =
     include_str!("../../../plugins/waylode/skills/commit-and-merge/SKILL.md");
+const SKILL_COVERAGE: &str = include_str!("../../../plugins/waylode/skills/coverage/SKILL.md");
 const SKILL_INSIGHTS: &str = include_str!("../../../plugins/waylode/skills/insights/SKILL.md");
 const SKILL_LOAD: &str = include_str!("../../../plugins/waylode/skills/load/SKILL.md");
 const SKILL_MERGE_PRS: &str = include_str!("../../../plugins/waylode/skills/merge-prs/SKILL.md");
@@ -475,10 +476,11 @@ pub fn cached_runtime_capabilities(
 }
 
 /// Installed directory name, then the bundled `SKILL.md` it is written from.
-const SKILLS: [(&str, &str); 12] = [
+const SKILLS: [(&str, &str); 13] = [
     ("waylode-a2a", SKILL_A2A),
     ("waylode-collisions", SKILL_COLLISIONS),
     ("waylode-commit-and-merge", SKILL_COMMIT_AND_MERGE),
+    ("waylode-coverage", SKILL_COVERAGE),
     ("waylode-insights", SKILL_INSIGHTS),
     ("waylode-load", SKILL_LOAD),
     ("waylode-merge-prs", SKILL_MERGE_PRS),

@@ -13,7 +13,7 @@ use std::process::Command;
 use tempfile::TempDir;
 use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::terminal::{
-    cancel_manvi_action, run_manvi_action, run_manvi_action_with_id, run_terminal, ManviActionKind,
+    cancel_manvi_action, run_manvi_action, run_manvi_action_observed, run_terminal, ManviActionKind,
 };
 
 fn run_git(dir: &Path, args: &[&str]) {
@@ -230,14 +230,15 @@ fn cancel_manvi_action_stop_intent_cancels_before_spawn() {
     let repo = TestRepo::init();
     let run_id = "test-stop-intent-run-1";
     // Cancel arrives before the action registers -> recorded as a stop intent.
-    assert_eq!(cancel_manvi_action(run_id).expect("valid run_id"), false);
+    assert!(!cancel_manvi_action(run_id));
 
-    let result = run_manvi_action_with_id(
+    let result = run_manvi_action_observed(
         &repo.path(),
         &argv(&["npm", "test"]),
         ManviActionKind::Coverage,
         Some(30),
         Some(run_id),
+        None,
     )
     .expect("pre-cancelled action returns a cancelled result");
     assert!(result.cancelled, "stop intent must mark action cancelled");
@@ -247,9 +248,10 @@ fn cancel_manvi_action_stop_intent_cancels_before_spawn() {
 
 #[test]
 fn cancel_manvi_action_rejects_empty_or_control_run_id() {
-    assert!(cancel_manvi_action("").is_err());
-    assert!(cancel_manvi_action("   ").is_err());
-    assert!(cancel_manvi_action("bad\nrun-id").is_err());
+    // An invalid run_id names no run and is never recorded as a stop intent.
+    assert!(!cancel_manvi_action(""));
+    assert!(!cancel_manvi_action("   "));
+    assert!(!cancel_manvi_action("bad\nrun-id"));
 }
 
 #[cfg(unix)]
@@ -274,16 +276,17 @@ fn cancel_manvi_action_terminates_active_process_group_and_retains_tails() {
         assert!(ready_file.exists(), "child never reached ready.flag");
         // Brief pause so the parent runner drains the pipe buffers before stop.
         std::thread::sleep(std::time::Duration::from_millis(50));
-        cancel_manvi_action(run_id).expect("cancel_manvi_action succeeds")
+        cancel_manvi_action(run_id)
     });
 
     let started = std::time::Instant::now();
-    let result = run_manvi_action_with_id(
+    let result = run_manvi_action_observed(
         &repo_path,
         &argv(&["npm", "test"]),
         ManviActionKind::Coverage,
         Some(15),
         Some(run_id),
+        None,
     )
     .expect("cancelled action returns a TerminalRunResult");
 

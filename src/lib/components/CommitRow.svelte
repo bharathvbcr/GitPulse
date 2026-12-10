@@ -26,8 +26,12 @@
     FileCode2,
     SkipForward,
     X,
+    Pencil,
+    Layers,
+    Trash2,
   } from "@lucide/svelte";
   import { openPatchDrawer } from "../patches/types";
+  import type { QuickRebaseAction } from "../rebase/planner";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
@@ -67,6 +71,10 @@
     suspect = null,
     bisectBadges = [],
     bisectActive = false,
+    canRebaseFromHere = false,
+    canRewriteCommit = false,
+    canFoldIntoParent = false,
+    onRebaseAction,
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
@@ -106,6 +114,14 @@
     bisectBadges?: BisectRowBadge[];
     /** True when a `git bisect` session is active in this repository. */
     bisectActive?: boolean;
+    /** True when this commit is strictly behind HEAD on the current HEAD lineage. */
+    canRebaseFromHere?: boolean;
+    /** True when this commit is on HEAD lineage and has a parent (can Reword/Edit/Drop). */
+    canRewriteCommit?: boolean;
+    /** True when this commit is on HEAD lineage and its parent has a parent (can Squash/Fixup). */
+    canFoldIntoParent?: boolean;
+    /** Launches the interactive rebase dialog pre-targeted to this commit. */
+    onRebaseAction?: (action: QuickRebaseAction) => void;
   } = $props();
 
   let isCopied = $state(false);
@@ -609,6 +625,64 @@
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
     </button>
+    {#if onRebaseAction && (canRebaseFromHere || canRewriteCommit)}
+      <div class="gp-menu-sep" role="separator"></div>
+      {#if canRebaseFromHere}
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => { closeMenu(); onRebaseAction("Interactive"); }}
+        >
+          <GitMerge size={12} class="text-textMuted" />
+          <span>Interactive rebase from here…</span>
+        </button>
+      {/if}
+      {#if canRewriteCommit}
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => { closeMenu(); onRebaseAction("Reword"); }}
+        >
+          <Pencil size={12} class="text-textMuted" />
+          <span>Reword commit…</span>
+        </button>
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => { closeMenu(); onRebaseAction("Edit"); }}
+        >
+          <Pencil size={12} class="text-textMuted" />
+          <span>Edit commit…</span>
+        </button>
+        {#if canFoldIntoParent}
+          <button
+            role="menuitem"
+            class="gp-menu-item"
+            onclick={() => { closeMenu(); onRebaseAction("Squash"); }}
+          >
+            <Layers size={12} class="text-textMuted" />
+            <span>Squash into parent…</span>
+          </button>
+          <button
+            role="menuitem"
+            class="gp-menu-item"
+            onclick={() => { closeMenu(); onRebaseAction("Fixup"); }}
+          >
+            <Layers size={12} class="text-textMuted" />
+            <span>Fixup into parent…</span>
+          </button>
+        {/if}
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => { closeMenu(); onRebaseAction("Drop"); }}
+        >
+          <Trash2 size={12} class="text-textMuted" />
+          <span>Drop commit…</span>
+        </button>
+      {/if}
+    {/if}
+    <div class="gp-menu-sep" role="separator"></div>
     <button
       role="menuitem"
       class="gp-menu-item"

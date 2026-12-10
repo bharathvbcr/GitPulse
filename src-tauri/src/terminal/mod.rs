@@ -8,8 +8,8 @@ use crate::coverage_toolchain::{
 };
 use crate::engine::git_cli::{sandbox_join, sandbox_join_canonical, validate_repo};
 use crate::engine::process::{
-    extended_child_path, resolve_spawn_program_with, run_captured_observed, ProcessObserver,
-    RunOutcome,
+    extended_child_path, resolve_spawn_program_with, run_captured_observed, ExitFacts,
+    ObservedRunOutcome, OutputStream, ProcessObserver,
 };
 use crate::harness::{guard_command, PolicyVerdict};
 use crate::ipc_error::CommandError;
@@ -85,7 +85,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(feature = "gui")]
@@ -225,6 +225,13 @@ impl ManviActionKind {
             Self::CoverageGenerator => "coverage generation",
         }
     }
+}
+
+/// One throttled chunk of live stdout or stderr emitted while a Manvi action runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManviActionOutputChunk {
+    pub stream: String,
+    pub text: String,
 }
 
 /// Result of one-shot command execution.
@@ -8423,70 +8430,17 @@ fn reaped_within(
     }
 }
 
-/// Cancel flags of one-shot Manvi actions currently in flight, keyed by caller-supplied `run_id`.
-fn manvi_action_cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
-    static CANCELS: std::sync::OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> =
-        std::sync::OnceLock::new();
-    CANCELS.get_or_init(Default::default)
-}
+/// How long an unanswered cancel intent waits for its Manvi action to register,
+/// so a Stop sent in the window between clicking Stop and the blocking worker
+/// registering its run ID is not lost.
+const MANVI_ACTION_STOP_INTENT_LIFETIME: Duration = Duration::from_secs(10);
 
-/// Stop requests that arrived before their action registered, keyed by `run_id`.
-/// An action that registers within [`MANVI_STOP_INTENT_LIFETIME`] starts already
-/// stopped, so a Stop sent in the window between the click and registration is
-/// never lost.
-fn manvi_action_stop_intents() -> &'static Mutex<HashMap<String, Instant>> {
-    static INTENTS: std::sync::OnceLock<Mutex<HashMap<String, Instant>>> =
-        std::sync::OnceLock::new();
-    INTENTS.get_or_init(Default::default)
-}
-
-const MANVI_STOP_INTENT_LIFETIME: Duration = Duration::from_secs(30);
+/// Longest caller-generated Manvi `run_id` accepted. Bounds the memory a
+/// stream of stop intents for never-registered IDs can hold.
 const MANVI_RUN_ID_MAX_BYTES: usize = 128;
 
-struct ManviActionCancel(Arc<AtomicBool>);
-
-impl ProcessObserver for ManviActionCancel {
-    fn cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-/// Registers an active Manvi action's cancel flag (already set when a stop
-/// intent was waiting for it) and removes it on drop however the run ends.
-struct ManviCancelRegistration(String);
-
-impl ManviCancelRegistration {
-    fn register(run_id: &str) -> (Self, Arc<AtomicBool>) {
-        // Under the cancels lock, the same lock `cancel_manvi_action` holds
-        // before recording a stop intent: a stop is either seen here or finds
-        // this flag.
-        let mut flags = manvi_action_cancels()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let waiting = manvi_action_stop_intents()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(run_id)
-            .is_some_and(|asked| asked.elapsed() <= MANVI_STOP_INTENT_LIFETIME);
-        let flag = Arc::new(AtomicBool::new(waiting));
-        flags.insert(run_id.to_string(), Arc::clone(&flag));
-        (Self(run_id.to_string()), flag)
-    }
-}
-
-impl Drop for ManviCancelRegistration {
-    fn drop(&mut self) {
-        manvi_action_cancels()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
-        manvi_action_stop_intents()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&self.0);
-    }
-}
-
+/// Trims and validates a caller-supplied Manvi `run_id`: non-empty, at most
+/// [`MANVI_RUN_ID_MAX_BYTES`], and free of control characters.
 fn validate_manvi_run_id(run_id: &str) -> Result<&str, CommandError> {
     let trimmed = run_id.trim();
     if trimmed.is_empty() {
@@ -8501,26 +8455,211 @@ fn validate_manvi_run_id(run_id: &str) -> Result<&str, CommandError> {
     Ok(trimmed)
 }
 
-/// Signals the running Manvi action with `run_id` to stop. Returns `Ok(true)`
-/// if an active action was found and signalled, or `Ok(false)` if none was
-/// registered yet (in which case the stop intent is remembered for
-/// [`MANVI_STOP_INTENT_LIFETIME`] so a run registering shortly after starts
-/// already cancelled).
-pub fn cancel_manvi_action(run_id: &str) -> Result<bool, CommandError> {
-    let run_id = validate_manvi_run_id(run_id)?;
+/// Throttle cadence for live Manvi action output chunks over IPC.
+const MANVI_LIVE_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// Flush immediately once a pending stream buffer reaches this threshold so
+/// bursty output stays bounded without flooding the webview.
+const MANVI_LIVE_FLUSH_BYTES: usize = 16 * 1024;
+/// Hard cap on each pending stream buffer inside [`ManviActionObserver`].
+const MANVI_LIVE_PENDING_CAP_BYTES: usize = 64 * 1024;
+
+/// Cancel flags of in-flight Manvi actions, keyed by caller-generated `run_id`.
+fn manvi_action_cancels() -> &'static Mutex<HashMap<String, Arc<AtomicBool>>> {
+    static CANCELS: OnceLock<Mutex<HashMap<String, Arc<AtomicBool>>>> = OnceLock::new();
+    CANCELS.get_or_init(Default::default)
+}
+
+/// Stop intents that arrived before their `run_id` registered.
+fn manvi_action_stop_intents() -> &'static Mutex<HashMap<String, Instant>> {
+    static INTENTS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    INTENTS.get_or_init(Default::default)
+}
+
+/// Registers a Manvi action's cancel flag (already set if a stop intent was
+/// waiting for it) and removes it from both maps on drop.
+struct ManviActionCancelRegistration(String);
+
+impl ManviActionCancelRegistration {
+    fn register(run_id: &str) -> (Self, Arc<AtomicBool>) {
+        let mut flags = manvi_action_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let waiting = manvi_action_stop_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(run_id)
+            .is_some_and(|asked| asked.elapsed() <= MANVI_ACTION_STOP_INTENT_LIFETIME);
+        let flag = Arc::new(AtomicBool::new(waiting));
+        flags.insert(run_id.to_owned(), Arc::clone(&flag));
+        (Self(run_id.to_owned()), flag)
+    }
+}
+
+impl Drop for ManviActionCancelRegistration {
+    fn drop(&mut self) {
+        manvi_action_cancels()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+        manvi_action_stop_intents()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
+    }
+}
+
+/// Requests OS-level cancellation of a running Manvi action by `run_id`.
+///
+/// Returns `true` when an active run was signalled immediately, or `false` when
+/// no run is currently registered under `run_id` (in which case a short-lived
+/// stop intent is recorded so a run that registers moments later stops before
+/// spawning).
+pub fn cancel_manvi_action(run_id: &str) -> bool {
+    // An invalid ID can never name a registered run, and recording it as a
+    // stop intent would let a caller grow the intent map without bound.
+    let Ok(trimmed) = validate_manvi_run_id(run_id) else {
+        return false;
+    };
     let flags = manvi_action_cancels()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(flag) = flags.get(run_id) {
+    if let Some(flag) = flags.get(trimmed) {
         flag.store(true, Ordering::SeqCst);
-        return Ok(true);
+        return true;
     }
+    // Recorded under the flags lock so a run cannot register between the lookup
+    // above and this insert and miss the stop intent.
     let mut intents = manvi_action_stop_intents()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    intents.retain(|_, asked| asked.elapsed() <= MANVI_STOP_INTENT_LIFETIME);
-    intents.insert(run_id.to_string(), Instant::now());
-    Ok(false)
+    intents.retain(|_, asked| asked.elapsed() <= MANVI_ACTION_STOP_INTENT_LIFETIME);
+    intents.insert(trimmed.to_owned(), Instant::now());
+    false
+}
+
+/// Callback sink for throttled live output emitted by a Manvi action.
+pub type ManviOutputSink = Box<dyn FnMut(ManviActionOutputChunk) + Send>;
+
+struct ManviActionObserver {
+    cancel_flag: Option<Arc<AtomicBool>>,
+    sink: Option<ManviOutputSink>,
+    pending_stdout: Vec<u8>,
+    pending_stderr: Vec<u8>,
+    last_flush: Instant,
+}
+
+impl ManviActionObserver {
+    fn new(cancel_flag: Option<Arc<AtomicBool>>, sink: Option<ManviOutputSink>) -> Self {
+        Self {
+            cancel_flag,
+            sink,
+            pending_stdout: Vec::new(),
+            pending_stderr: Vec::new(),
+            last_flush: Instant::now() - MANVI_LIVE_FLUSH_INTERVAL,
+        }
+    }
+
+    fn append_bounded(buf: &mut Vec<u8>, bytes: &[u8]) {
+        if bytes.len() >= MANVI_LIVE_PENDING_CAP_BYTES {
+            buf.clear();
+            let start = bytes.len() - MANVI_LIVE_PENDING_CAP_BYTES;
+            buf.extend_from_slice(&bytes[start..]);
+            return;
+        }
+        let overflow = (buf.len() + bytes.len()).saturating_sub(MANVI_LIVE_PENDING_CAP_BYTES);
+        if overflow > 0 {
+            buf.drain(..overflow);
+        }
+        buf.extend_from_slice(bytes);
+    }
+
+    fn drain_utf8_prefix(buf: &mut Vec<u8>, flush_all: bool) -> String {
+        if buf.is_empty() {
+            return String::new();
+        }
+        if flush_all {
+            let text = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            return text;
+        }
+        match std::str::from_utf8(buf) {
+            Ok(valid) => {
+                let text = valid.to_owned();
+                buf.clear();
+                text
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if err.error_len().is_none() && valid_up_to > 0 {
+                    // Trailing incomplete multi-byte UTF-8 sequence: emit the
+                    // valid prefix and keep the trailing 1-3 bytes for the next
+                    // read so characters never split into replacement glyphs.
+                    let text = std::str::from_utf8(&buf[..valid_up_to])
+                        .unwrap_or_default()
+                        .to_owned();
+                    buf.drain(..valid_up_to);
+                    text
+                } else if err.error_len().is_none() && buf.len() < 4 {
+                    String::new()
+                } else {
+                    let text = String::from_utf8_lossy(buf).into_owned();
+                    buf.clear();
+                    text
+                }
+            }
+        }
+    }
+
+    fn flush(&mut self, flush_all: bool) {
+        let Some(sink) = self.sink.as_mut() else {
+            self.pending_stdout.clear();
+            self.pending_stderr.clear();
+            return;
+        };
+        let out_text = Self::drain_utf8_prefix(&mut self.pending_stdout, flush_all);
+        if !out_text.is_empty() {
+            sink(ManviActionOutputChunk {
+                stream: "stdout".to_owned(),
+                text: out_text,
+            });
+        }
+        let err_text = Self::drain_utf8_prefix(&mut self.pending_stderr, flush_all);
+        if !err_text.is_empty() {
+            sink(ManviActionOutputChunk {
+                stream: "stderr".to_owned(),
+                text: err_text,
+            });
+        }
+        self.last_flush = Instant::now();
+    }
+}
+
+impl ProcessObserver for ManviActionObserver {
+    fn cancelled(&self) -> bool {
+        self.cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn output(&mut self, stream: OutputStream, bytes: &[u8]) {
+        if self.sink.is_none() || bytes.is_empty() {
+            return;
+        }
+        match stream {
+            OutputStream::Stdout => Self::append_bounded(&mut self.pending_stdout, bytes),
+            OutputStream::Stderr => Self::append_bounded(&mut self.pending_stderr, bytes),
+        }
+        let pending_bytes = self.pending_stdout.len() + self.pending_stderr.len();
+        if pending_bytes >= MANVI_LIVE_FLUSH_BYTES
+            || self.last_flush.elapsed() >= MANVI_LIVE_FLUSH_INTERVAL
+        {
+            self.flush(false);
+        }
+    }
+
+    fn exited(&mut self, _facts: &ExitFacts) {
+        self.flush(true);
+    }
 }
 
 /// One-shot bounded command execution in `repo_path`.
@@ -8529,7 +8668,7 @@ pub fn run_terminal(
     args: &[String],
     timeout_secs: Option<u64>,
 ) -> Result<TerminalRunResult, CommandError> {
-    run_terminal_inner(repo_path, args, timeout_secs, None, None)
+    run_terminal_inner(repo_path, args, timeout_secs, None, None, None)
 }
 
 /// Executes one command proposed by MANVI's local-model plane.
@@ -8550,22 +8689,19 @@ pub fn run_manvi_action(
     action_kind: ManviActionKind,
     timeout_secs: Option<u64>,
 ) -> Result<TerminalRunResult, CommandError> {
-    run_manvi_action_with_id(repo_path, args, action_kind, timeout_secs, None)
+    run_manvi_action_observed(repo_path, args, action_kind, timeout_secs, None, None)
 }
 
-/// [`run_manvi_action`] with an optional caller-supplied `run_id` that can be
-/// cancelled via [`cancel_manvi_action`].
-pub fn run_manvi_action_with_id(
+/// [`run_manvi_action`] with optional run-ID cancellation registration and
+/// throttled live output streaming.
+pub fn run_manvi_action_observed(
     repo_path: &str,
     args: &[String],
     action_kind: ManviActionKind,
     timeout_secs: Option<u64>,
     run_id: Option<&str>,
+    on_output: Option<ManviOutputSink>,
 ) -> Result<TerminalRunResult, CommandError> {
-    let run_id = match run_id {
-        Some(raw) if !raw.trim().is_empty() => Some(validate_manvi_run_id(raw)?),
-        _ => None,
-    };
     validate_manvi_action(args, action_kind)?;
     let repo = validate_repo(repo_path)?;
     validate_manvi_paths(&repo, args, action_kind)?;
@@ -8598,6 +8734,7 @@ pub fn run_manvi_action_with_id(
         Some(action_kind),
         capture_cap,
         run_id,
+        on_output,
     )?;
 
     if let Some((output_rel, dest)) = lcov_output {
@@ -8627,6 +8764,7 @@ fn run_terminal_inner(
     timeout_secs: Option<u64>,
     manvi_action: Option<ManviActionKind>,
     run_id: Option<&str>,
+    on_output: Option<ManviOutputSink>,
 ) -> Result<TerminalRunResult, CommandError> {
     run_terminal_inner_with_cap(
         repo_path,
@@ -8635,6 +8773,7 @@ fn run_terminal_inner(
         manvi_action,
         TERMINAL_TAIL_CAP_BYTES,
         run_id,
+        on_output,
     )
 }
 
@@ -8645,6 +8784,7 @@ fn run_terminal_inner_with_cap(
     manvi_action: Option<ManviActionKind>,
     capture_cap_bytes: usize,
     run_id: Option<&str>,
+    on_output: Option<ManviOutputSink>,
 ) -> Result<TerminalRunResult, CommandError> {
     if args.is_empty() {
         return Err("No command provided".into());
@@ -8692,46 +8832,33 @@ fn run_terminal_inner_with_cap(
         .map(|s| Duration::from_secs(s).clamp(MIN_RUN_TIMEOUT, MAX_RUN_TIMEOUT))
         .unwrap_or(DEFAULT_RUN_TIMEOUT);
 
-    let started = Instant::now();
-    let registration = run_id.map(ManviCancelRegistration::register);
-    let outcome = match registration {
-        Some((_guard, flag)) => {
-            if flag.load(Ordering::SeqCst) {
-                Ok(RunOutcome::Cancelled(crate::engine::process::CapturedRun {
-                    stdout_tail: String::new(),
-                    stderr_tail: String::new(),
-                    success: false,
-                    status_code: -1,
-                    truncated: false,
-                    truncation_reason: None,
-                }))
-            } else {
-                let mut observer = ManviActionCancel(flag);
-                run_captured_observed(
-                    program,
-                    &arg_refs[1..],
-                    Some(&repo),
-                    timeout,
-                    &[],
-                    capture_cap_bytes,
-                    &mut observer,
-                )
-            }
-        }
-        None => run_captured_observed(
-            program,
-            &arg_refs[1..],
-            Some(&repo),
-            timeout,
-            &[],
-            capture_cap_bytes,
-            &mut (),
-        ),
+    let run_id = match run_id {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_manvi_run_id(raw)?),
+        _ => None,
     };
+    let (_cancel_guard, cancel_flag) = match run_id {
+        Some(id) => {
+            let (guard, flag) = ManviActionCancelRegistration::register(id);
+            (Some(guard), Some(flag))
+        }
+        None => (None, None),
+    };
+    let mut observer = ManviActionObserver::new(cancel_flag, on_output);
+
+    let started = Instant::now();
+    let outcome = run_captured_observed(
+        program,
+        &arg_refs[1..],
+        Some(&repo),
+        timeout,
+        &[],
+        capture_cap_bytes,
+        &mut observer,
+    );
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     match outcome {
-        Ok(RunOutcome::Finished(run)) => Ok(TerminalRunResult {
+        Ok(ObservedRunOutcome::Finished(run)) => Ok(TerminalRunResult {
             command: command_rendered,
             gated,
             policy: policy_verdict,
@@ -8744,30 +8871,30 @@ fn run_terminal_inner_with_cap(
             truncation_reason: run.truncation_reason,
             duration_ms,
         }),
-        Ok(RunOutcome::TimedOut(_dur, run)) => Ok(TerminalRunResult {
+        Ok(ObservedRunOutcome::TimedOut { captured, .. }) => Ok(TerminalRunResult {
             command: command_rendered,
             gated,
             policy: policy_verdict,
             timed_out: true,
             cancelled: false,
             exit_code: None,
-            stdout_tail: run.stdout_tail,
-            stderr_tail: run.stderr_tail,
-            truncated: run.truncated,
-            truncation_reason: run.truncation_reason,
+            stdout_tail: captured.stdout_tail,
+            stderr_tail: captured.stderr_tail,
+            truncated: captured.truncated,
+            truncation_reason: captured.truncation_reason,
             duration_ms,
         }),
-        Ok(RunOutcome::Cancelled(run)) => Ok(TerminalRunResult {
+        Ok(ObservedRunOutcome::Cancelled(captured)) => Ok(TerminalRunResult {
             command: command_rendered,
             gated,
             policy: policy_verdict,
             timed_out: false,
             cancelled: true,
             exit_code: None,
-            stdout_tail: run.stdout_tail,
-            stderr_tail: run.stderr_tail,
-            truncated: run.truncated,
-            truncation_reason: run.truncation_reason,
+            stdout_tail: captured.stdout_tail,
+            stderr_tail: captured.stderr_tail,
+            truncated: captured.truncated,
+            truncation_reason: captured.truncation_reason,
             duration_ms,
         }),
         Err(e) => Err(e),
@@ -17825,5 +17952,88 @@ mod tests {
                 "expected {bad:?} to be refused"
             );
         }
+    }
+
+    #[test]
+    fn manvi_run_id_validation_refuses_oversized_and_control_ids() {
+        let long = "x".repeat(super::MANVI_RUN_ID_MAX_BYTES + 1);
+        for bad in [long.as_str(), "run\nid", "   "] {
+            assert!(super::validate_manvi_run_id(bad).is_err(), "{bad:?}");
+            assert!(!super::cancel_manvi_action(bad));
+            assert!(!super::manvi_action_stop_intents()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(bad.trim()));
+        }
+        assert_eq!(super::validate_manvi_run_id("  ok-1  ").unwrap(), "ok-1");
+    }
+
+    #[test]
+    fn manvi_cancel_pre_registration_stop_intent_cancels_before_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(tmp.path(), &["init"]);
+        let repo = tmp.path().to_string_lossy().into_owned();
+        let run_id = format!("test-pre-reg-{}", std::process::id());
+
+        // Cancel arrives before the run registers its run_id.
+        assert!(!super::cancel_manvi_action(&run_id));
+
+        let args = vec!["git".to_owned(), "status".to_owned()];
+        let res = super::run_terminal_inner(&repo, &args, Some(5), None, Some(&run_id), None)
+            .expect("pre-registered stop intent must return cancelled result");
+        assert!(res.cancelled, "expected cancelled=true, got {res:?}");
+        assert!(!res.timed_out);
+        assert_eq!(res.exit_code, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manvi_action_observer_streams_chunks_and_cancels_live_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(tmp.path(), &["init"]);
+        let repo = tmp.path().to_string_lossy().into_owned();
+        let run_id = format!("test-live-cancel-{}", std::process::id());
+        let run_id_for_sink = run_id.clone();
+
+        let chunks: Arc<Mutex<Vec<super::ManviActionOutputChunk>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let chunks_sink = Arc::clone(&chunks);
+
+        let sink: super::ManviOutputSink = Box::new(move |chunk| {
+            let mut guard = chunks_sink.lock().unwrap();
+            guard.push(chunk);
+            if guard.iter().any(|c| c.text.contains("live-marker")) {
+                super::cancel_manvi_action(&run_id_for_sink);
+            }
+        });
+
+        let args = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "printf 'live-marker\\n'; printf 'err-marker\\n' >&2; sleep 20".to_owned(),
+        ];
+        let started = Instant::now();
+        let res =
+            super::run_terminal_inner(&repo, &args, Some(20), None, Some(&run_id), Some(sink))
+                .expect("live cancel run must return cancelled result");
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cancelled run should terminate promptly"
+        );
+        assert!(res.cancelled, "expected cancelled=true, got {res:?}");
+        assert!(
+            res.stdout_tail.contains("live-marker"),
+            "expected stdout_tail to keep partial output, got {:?}",
+            res.stdout_tail
+        );
+        assert!(
+            chunks
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.text.contains("live-marker")),
+            "expected live observer to receive streamed chunk"
+        );
     }
 }

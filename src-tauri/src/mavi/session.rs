@@ -165,6 +165,8 @@ pub struct MaviSummary {
     pub mode: String,
     pub model: Option<String>,
     pub effort: Option<String>,
+    #[serde(default)]
+    pub per_turn_effort_active: Option<bool>,
     pub phase: MaviPhase,
     pub conversation_id: Option<String>,
     pub pending: usize,
@@ -223,15 +225,27 @@ struct TurnUsageRecord {
     usage: crate::insights::spend::TokenUsage,
 }
 
+struct PendingModelSwitch {
+    request_id: String,
+    requested_model: Option<String>,
+    tx: SummaryReply,
+}
+
+struct PendingEffortSwitch {
+    request_id: String,
+    requested_effort: String,
+    tx: SummaryReply,
+}
+
 struct LineOutcome {
     entry: MaviEntry,
     kept: bool,
-    mode_entry: Option<MaviEntry>,
+    control_entry: Option<MaviEntry>,
     rate_limit_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     turn_usage: Option<TurnUsageRecord>,
-    mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    control_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
     schedule_rate_limit: Option<(u64, Duration)>,
 }
 
@@ -244,6 +258,9 @@ pub(crate) struct TurnTrees {
 
 struct Core {
     mode: String,
+    model: Option<String>,
+    effort: Option<String>,
+    per_turn_effort_active: Option<bool>,
     ring: VecDeque<MaviEntry>,
     ring_bytes: usize,
     next_seq: u64,
@@ -275,7 +292,11 @@ struct Core {
     stderr_tail: VecDeque<String>,
     interrupts: u64,
     mode_requests: u64,
+    model_requests: u64,
+    effort_requests: u64,
     pending_mode_switch: Option<PendingModeSwitch>,
+    pending_model_switch: Option<PendingModelSwitch>,
+    pending_effort_switch: Option<PendingEffortSwitch>,
     /// `stop` was called: a signal exit is then the one this host sent.
     stopped: bool,
     exit_ok: bool,
@@ -358,10 +379,12 @@ fn session_spend_cap_refusal(
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
 /// observed `conversation_id` (when known) so `--resume` continues the thread,
-/// and the thread's current mode (`Core::mode`, which a live `set_mode` may
-/// have changed since start) so the relaunched agent runs in that mode.
-pub(crate) type ReconnectFactory =
-    Arc<dyn Fn(Option<&str>, &str) -> Result<Command, String> + Send + Sync>;
+/// and the thread's current mode, model, and effort (`Core::{mode,model,effort}`,
+/// which live control requests may have changed since start) so the relaunched
+/// agent runs with the latest settings.
+pub(crate) type ReconnectFactory = Arc<
+    dyn Fn(Option<&str>, &str, Option<&str>, Option<&str>) -> Result<Command, String> + Send + Sync,
+>;
 
 /// Bounded auto-reconnect policy for transient transport drops (e.g. Mavi SSH
 /// over VPN/sleep-wake).
@@ -379,8 +402,6 @@ pub(crate) struct Session {
     pub launcher_id: Option<String>,
     pub command_gated: bool,
     pub target: MaviTarget,
-    pub model: Option<String>,
-    pub effort: Option<String>,
     pub started_at_ms: u64,
     /// Stable key for the local Mavi transcript archive (Codex / ACP).
     archive_key: Mutex<Option<String>>,
@@ -540,8 +561,6 @@ impl Session {
             launcher_id: None,
             command_gated,
             target,
-            model,
-            effort,
             started_at_ms: now,
             archive_key: Mutex::new(None),
             child: Arc::new(Mutex::new(None)),
@@ -558,6 +577,9 @@ impl Session {
             backend_ctrl: Mutex::new(None),
             core: Mutex::new(Core {
                 mode,
+                model,
+                effort,
+                per_turn_effort_active: None,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
                 next_seq: 1,
@@ -579,7 +601,11 @@ impl Session {
                 stderr_tail: VecDeque::new(),
                 interrupts: 0,
                 mode_requests: 0,
+                model_requests: 0,
+                effort_requests: 0,
                 pending_mode_switch: None,
+                pending_model_switch: None,
+                pending_effort_switch: None,
                 stopped: false,
                 exit_ok: false,
                 interrupting: false,
@@ -726,8 +752,6 @@ impl Session {
             launcher_id,
             command_gated: false,
             target,
-            model,
-            effort: None,
             started_at_ms: now,
             archive_key: Mutex::new(archive_key),
             child: Arc::new(Mutex::new(None)),
@@ -744,6 +768,9 @@ impl Session {
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
             core: Mutex::new(Core {
                 mode,
+                model,
+                effort: None,
+                per_turn_effort_active: None,
                 ring: VecDeque::new(),
                 ring_bytes: 0,
                 next_seq: 1,
@@ -765,7 +792,11 @@ impl Session {
                 stderr_tail: VecDeque::new(),
                 interrupts: 0,
                 mode_requests: 0,
+                model_requests: 0,
+                effort_requests: 0,
                 pending_mode_switch: None,
+                pending_model_switch: None,
+                pending_effort_switch: None,
                 stopped: false,
                 exit_ok: false,
                 interrupting: false,
@@ -977,11 +1008,21 @@ impl Session {
                     let _ = wait_tx.send(Msg::Exit(("stopped".into(), false)));
                     return;
                 }
-                let (conv_id, current_mode) = {
+                let (conv_id, current_mode, current_model, current_effort) = {
                     let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-                    (core.conversation_id.clone(), core.mode.clone())
+                    (
+                        core.conversation_id.clone(),
+                        core.mode.clone(),
+                        core.model.clone(),
+                        core.effort.clone(),
+                    )
                 };
-                let mut command = match (policy.factory)(conv_id.as_deref(), &current_mode) {
+                let mut command = match (policy.factory)(
+                    conv_id.as_deref(),
+                    &current_mode,
+                    current_model.as_deref(),
+                    current_effort.as_deref(),
+                ) {
                     Ok(cmd) => cmd,
                     Err(err) => {
                         log::warn!(target: "mavi", "SSH reconnect command build failed: {err}");
@@ -1048,8 +1089,9 @@ impl Session {
             command_gated: self.command_gated,
             target: self.target.clone(),
             mode: core.mode.clone(),
-            model: self.model.clone(),
-            effort: self.effort.clone(),
+            model: core.model.clone(),
+            effort: core.effort.clone(),
+            per_turn_effort_active: core.per_turn_effort_active,
             phase: core.phase,
             conversation_id: core.conversation_id.clone(),
             pending: core.pending.len(),
@@ -1855,6 +1897,141 @@ impl Session {
         }
     }
 
+    /// Changes the running Claude agent's model via `control_request`
+    /// `set_model`, waiting for the processor thread to apply Claude Code's
+    /// `control_response` before returning the updated `MaviSummary`.
+    pub(crate) fn set_model(&self, model: Option<String>) -> Result<MaviSummary, String> {
+        self.set_model_with_timeout(model, CONTROL_TIMEOUT)
+    }
+
+    fn set_model_with_timeout(
+        &self,
+        model: Option<String>,
+        timeout: Duration,
+    ) -> Result<MaviSummary, String> {
+        if self.has_backend_ctrl() || self.backend != MaviBackend::Claude {
+            return Err(
+                "This thread's agent cannot change model while running. Stop it and resume with the new model."
+                    .into(),
+            );
+        }
+        let (request_id, rx) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Choose the model and resume.".into());
+            }
+            if core.pending_model_switch.is_some() {
+                return Err("A model change is already in progress.".into());
+            }
+            if core.model == model {
+                return Ok(self.summary_of(&core));
+            }
+            core.model_requests += 1;
+            let request_id = format!("mavi-model-{}", core.model_requests);
+            let (tx, rx) = mpsc::sync_channel(1);
+            core.pending_model_switch = Some(PendingModelSwitch {
+                request_id: request_id.clone(),
+                requested_model: model.clone(),
+                tx,
+            });
+            (request_id, rx)
+        };
+        let clear_if_matching = || {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core
+                .pending_model_switch
+                .as_ref()
+                .is_some_and(|pending| pending.request_id == request_id)
+            {
+                core.pending_model_switch = None;
+            }
+        };
+        if let Err(e) = self.write(wire::set_model(&request_id, model.as_deref())) {
+            clear_if_matching();
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(outcome) => outcome,
+            Err(RecvTimeoutError::Timeout) => {
+                clear_if_matching();
+                Err("The agent did not confirm the model change in time.".into())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                clear_if_matching();
+                Err("The agent ended before confirming the model change.".into())
+            }
+        }
+    }
+
+    /// Changes the running Claude agent's reasoning effort via `control_request`
+    /// `apply_flag_settings`, waiting for the processor thread to apply Claude
+    /// Code's `control_response` before returning the updated `MaviSummary`.
+    pub(crate) fn set_effort(&self, effort: String) -> Result<MaviSummary, String> {
+        self.set_effort_with_timeout(effort, CONTROL_TIMEOUT)
+    }
+
+    fn set_effort_with_timeout(
+        &self,
+        effort: String,
+        timeout: Duration,
+    ) -> Result<MaviSummary, String> {
+        if self.has_backend_ctrl() || self.backend != MaviBackend::Claude {
+            return Err("This thread's agent cannot change reasoning effort while running.".into());
+        }
+        let (request_id, rx) = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Choose the reasoning effort and resume.".into());
+            }
+            if core.per_turn_effort_active == Some(false) {
+                return Err(
+                    "This Claude Code session does not support live reasoning effort changes. Stop and resume the thread with the new effort."
+                        .into(),
+                );
+            }
+            if core.pending_effort_switch.is_some() {
+                return Err("A reasoning effort change is already in progress.".into());
+            }
+            if core.effort.as_deref() == Some(effort.as_str()) {
+                return Ok(self.summary_of(&core));
+            }
+            core.effort_requests += 1;
+            let request_id = format!("mavi-effort-{}", core.effort_requests);
+            let (tx, rx) = mpsc::sync_channel(1);
+            core.pending_effort_switch = Some(PendingEffortSwitch {
+                request_id: request_id.clone(),
+                requested_effort: effort.clone(),
+                tx,
+            });
+            (request_id, rx)
+        };
+        let clear_if_matching = || {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core
+                .pending_effort_switch
+                .as_ref()
+                .is_some_and(|pending| pending.request_id == request_id)
+            {
+                core.pending_effort_switch = None;
+            }
+        };
+        if let Err(e) = self.write(wire::apply_effort_level(&request_id, &effort)) {
+            clear_if_matching();
+            return Err(e);
+        }
+        match rx.recv_timeout(timeout) {
+            Ok(outcome) => outcome,
+            Err(RecvTimeoutError::Timeout) => {
+                clear_if_matching();
+                Err("The agent did not confirm the reasoning effort change in time.".into())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                clear_if_matching();
+                Err("The agent ended before confirming the reasoning effort change.".into())
+            }
+        }
+    }
+
     /// Ends the agent: closes its input, asks its process group to stop,
     /// then kills the group if it is still there after [`STOP_GRACE`].
     pub(crate) fn stop(self: &Arc<Self>) {
@@ -2204,13 +2381,13 @@ impl Session {
                         self.archive_line(&outcome.entry.line);
                     }
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some()
-                        || outcome.mode_reply.is_some()
+                    let flush_now = outcome.control_entry.is_some()
+                        || outcome.control_reply.is_some()
                         || outcome.rate_limit_entry.is_some()
                         || outcome.schedule_rate_limit.is_some();
-                    if let Some(mode_entry) = outcome.mode_entry {
-                        self.archive_line(&mode_entry.line);
-                        batch.push(mode_entry);
+                    if let Some(control_entry) = outcome.control_entry {
+                        self.archive_line(&control_entry.line);
+                        batch.push(control_entry);
                     }
                     if let Some(rl_entry) = outcome.rate_limit_entry {
                         batch.push(rl_entry);
@@ -2229,7 +2406,7 @@ impl Session {
                     if let Some((gen, delay)) = outcome.schedule_rate_limit {
                         self.spawn_rate_limit_timer(gen, delay);
                     }
-                    if let Some((tx, reply)) = outcome.mode_reply {
+                    if let Some((tx, reply)) = outcome.control_reply {
                         let _ = tx.send(reply);
                     }
                 }
@@ -2360,6 +2537,17 @@ impl Session {
                                     .into(),
                             ));
                         }
+                        if let Some(pending) = core.pending_model_switch.take() {
+                            let _ = pending.tx.send(Err(
+                                "The agent ended before confirming the model change.".into(),
+                            ));
+                        }
+                        if let Some(pending) = core.pending_effort_switch.take() {
+                            let _ = pending.tx.send(Err(
+                                "The agent ended before confirming the reasoning effort change."
+                                    .into(),
+                            ));
+                        }
                         core.exit = Some(exit.clone());
                         core.exit_ok = success || core.stopped;
                         let ok = core.exit_ok;
@@ -2420,6 +2608,16 @@ impl Session {
                     "The agent ended before confirming the permission mode change.".into(),
                 ));
             }
+            if let Some(pending) = core.pending_model_switch.take() {
+                let _ = pending.tx.send(Err(
+                    "The agent ended before confirming the model change.".into()
+                ));
+            }
+            if let Some(pending) = core.pending_effort_switch.take() {
+                let _ = pending.tx.send(Err(
+                    "The agent ended before confirming the reasoning effort change.".into(),
+                ));
+            }
         }
         self.flush(&mut batch, &mut status_dirty);
     }
@@ -2448,9 +2646,38 @@ impl Session {
         ))
     }
 
+    fn apply_confirmed_model(core: &mut Core, next_model: Option<&str>) -> Option<MaviEntry> {
+        let next = next_model.map(str::to_owned);
+        if core.phase == MaviPhase::Ended || core.model == next {
+            return None;
+        }
+        let now = now_ms();
+        core.model = next.clone();
+        core.last_activity_ms = now;
+        Some(Self::push(
+            core,
+            wire::synthetic("mavi_model", json!({"model": next, "at": now})),
+            true,
+        ))
+    }
+
+    fn apply_confirmed_effort(core: &mut Core, next_effort: &str) -> Option<MaviEntry> {
+        if core.phase == MaviPhase::Ended || core.effort.as_deref() == Some(next_effort) {
+            return None;
+        }
+        let now = now_ms();
+        core.effort = Some(next_effort.to_owned());
+        core.last_activity_ms = now;
+        Some(Self::push(
+            core,
+            wire::synthetic("mavi_effort", json!({"effort": next_effort, "at": now})),
+            true,
+        ))
+    }
+
     /// Takes one stdout line into the session. Returns the entry, any synthetic
-    /// `mavi_mode` entry produced on the processor thread, whether the summary
-    /// changed, whether a turn just ended, and any pending mode-switch reply.
+    /// control entry produced on the processor thread, whether the summary
+    /// changed, whether a turn just ended, and any pending control-switch reply.
     fn take_line(&self, line: String) -> LineOutcome {
         let prepared = wire::prepare(line);
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -2471,8 +2698,10 @@ impl Session {
         let mut turn_ended = None;
         let mut turn_usage = None;
         let mut confirmed_mode: Option<String> = None;
+        let mut confirmed_model: Option<Option<String>> = None;
+        let mut confirmed_effort: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
-        let mut mode_reply = None;
+        let mut control_reply = None;
         let mut rate_limit_entry: Option<MaviEntry> = None;
         let mut schedule_rate_limit: Option<(u64, Duration)> = None;
         match &prepared.signal {
@@ -2592,7 +2821,7 @@ impl Session {
                 if cost_nano_usd > 0 || has_tokens {
                     let model = result_model
                         .or_else(|| core.last_model.clone())
-                        .or_else(|| self.model.clone());
+                        .or_else(|| core.model.clone());
                     let session_id = core
                         .conversation_id
                         .clone()
@@ -2674,9 +2903,18 @@ impl Session {
                     dirty = true;
                 }
             }
-            Signal::Init { session_id } => {
+            Signal::Init {
+                session_id,
+                per_turn_effort_active,
+            } => {
                 if core.conversation_id.as_deref() != Some(session_id) {
                     core.conversation_id = Some(session_id.clone());
+                    dirty = true;
+                }
+                if per_turn_effort_active.is_some()
+                    && core.per_turn_effort_active != *per_turn_effort_active
+                {
+                    core.per_turn_effort_active = *per_turn_effort_active;
                     dirty = true;
                 }
                 if self.backend != MaviBackend::Claude {
@@ -2700,10 +2938,12 @@ impl Session {
                 request_id,
                 ok,
                 mode,
+                model,
+                effort,
                 error,
                 ..
             } => {
-                let waiter = if core
+                let mode_waiter = if core
                     .pending_mode_switch
                     .as_ref()
                     .is_some_and(|pending| pending.request_id == *request_id)
@@ -2712,7 +2952,61 @@ impl Session {
                 } else {
                     None
                 };
-                if *ok {
+                let model_waiter = if mode_waiter.is_none()
+                    && core
+                        .pending_model_switch
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == *request_id)
+                {
+                    core.pending_model_switch.take()
+                } else {
+                    None
+                };
+                let effort_waiter = if mode_waiter.is_none()
+                    && model_waiter.is_none()
+                    && core
+                        .pending_effort_switch
+                        .as_ref()
+                        .is_some_and(|pending| pending.request_id == *request_id)
+                {
+                    core.pending_effort_switch.take()
+                } else {
+                    None
+                };
+
+                if let Some(pending) = model_waiter {
+                    if *ok {
+                        let applied = model.clone().or(pending.requested_model);
+                        confirmed_model = Some(applied);
+                        pending_reply = Some((pending.tx, Ok(())));
+                    } else {
+                        let reason = error
+                            .clone()
+                            .filter(|e| !e.trim().is_empty())
+                            .unwrap_or_else(|| "Claude refused the model change.".into());
+                        control_reply = Some((pending.tx, Err(reason)));
+                    }
+                } else if let Some(pending) = effort_waiter {
+                    if *ok {
+                        let applied = effort
+                            .as_deref()
+                            .filter(|e| {
+                                crate::workbench::terminal_command::validate_effort_level(e).is_ok()
+                            })
+                            .map(str::to_owned)
+                            .unwrap_or(pending.requested_effort);
+                        confirmed_effort = Some(applied);
+                        pending_reply = Some((pending.tx, Ok(())));
+                    } else {
+                        let reason = error
+                            .clone()
+                            .filter(|e| !e.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                "Claude refused the reasoning effort change.".into()
+                            });
+                        control_reply = Some((pending.tx, Err(reason)));
+                    }
+                } else if *ok {
                     match mode.as_deref() {
                         Some(raw_wire) => {
                             if let Some(mapped) =
@@ -2721,7 +3015,7 @@ impl Session {
                                 )
                             {
                                 confirmed_mode = Some(mapped.to_owned());
-                                if let Some(pending) = waiter {
+                                if let Some(pending) = mode_waiter {
                                     let outcome = if mapped != pending.requested_mode {
                                         Err(format!(
                                             "Claude kept permission mode at {mapped} instead of {}.",
@@ -2732,8 +3026,8 @@ impl Session {
                                     };
                                     pending_reply = Some((pending.tx, outcome));
                                 }
-                            } else if let Some(pending) = waiter {
-                                mode_reply = Some((
+                            } else if let Some(pending) = mode_waiter {
+                                control_reply = Some((
                                     pending.tx,
                                     Err(format!(
                                         "Claude returned unexpected permission mode {raw_wire:?} instead of {}.",
@@ -2743,18 +3037,18 @@ impl Session {
                             }
                         }
                         None => {
-                            if let Some(pending) = waiter {
+                            if let Some(pending) = mode_waiter {
                                 confirmed_mode = Some(pending.requested_mode);
                                 pending_reply = Some((pending.tx, Ok(())));
                             }
                         }
                     }
-                } else if let Some(pending) = waiter {
+                } else if let Some(pending) = mode_waiter {
                     let reason = error
                         .clone()
                         .filter(|e| !e.trim().is_empty())
                         .unwrap_or_else(|| "Claude refused the permission mode change.".into());
-                    mode_reply = Some((pending.tx, Err(reason)));
+                    control_reply = Some((pending.tx, Err(reason)));
                 }
             }
             Signal::Status {
@@ -2774,25 +3068,31 @@ impl Session {
             dirty |= self.track(&mut core, value);
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
-        let mode_entry = confirmed_mode
-            .as_deref()
-            .and_then(|mode| Self::apply_confirmed_mode(&mut core, mode));
-        if mode_entry.is_some() {
+        let control_entry = if let Some(mode) = confirmed_mode.as_deref() {
+            Self::apply_confirmed_mode(&mut core, mode)
+        } else if let Some(next_model) = confirmed_model.as_ref() {
+            Self::apply_confirmed_model(&mut core, next_model.as_deref())
+        } else if let Some(next_effort) = confirmed_effort.as_deref() {
+            Self::apply_confirmed_effort(&mut core, next_effort)
+        } else {
+            None
+        };
+        if control_entry.is_some() {
             dirty = true;
         }
         if let Some((tx, outcome)) = pending_reply {
             let reply = outcome.map(|()| self.summary_of(&core));
-            mode_reply = Some((tx, reply));
+            control_reply = Some((tx, reply));
         }
         LineOutcome {
             entry,
             kept: prepared.keep,
-            mode_entry,
+            control_entry,
             rate_limit_entry,
             dirty,
             turn_ended,
             turn_usage,
-            mode_reply,
+            control_reply,
             schedule_rate_limit,
         }
     }
@@ -3928,7 +4228,11 @@ read never
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("attempts.txt");
         let marker_first = marker.clone();
-        let make_cmd = move |conv_id: Option<&str>, _mode: &str| -> Result<Command, String> {
+        let make_cmd = move |conv_id: Option<&str>,
+                             _mode: &str,
+                             _model: Option<&str>,
+                             _effort: Option<&str>|
+              -> Result<Command, String> {
             let marker_path = marker_first.to_string_lossy().into_owned();
             let conv = conv_id.unwrap_or("none").to_owned();
             let script = format!(
@@ -3951,7 +4255,7 @@ read hold
             cmd.args(["-c", &script]).current_dir(dir.path());
             Ok(cmd)
         };
-        let initial = make_cmd(None, "ask").unwrap();
+        let initial = make_cmd(None, "ask", None, None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(20), Duration::from_millis(20)],
@@ -4013,7 +4317,11 @@ read hold
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("reconnecting-flag.txt");
         let marker_first = marker.clone();
-        let make_cmd = move |conv_id: Option<&str>, _mode: &str| -> Result<Command, String> {
+        let make_cmd = move |conv_id: Option<&str>,
+                             _mode: &str,
+                             _model: Option<&str>,
+                             _effort: Option<&str>|
+              -> Result<Command, String> {
             let marker_path = marker_first.to_string_lossy().into_owned();
             let conv = conv_id.unwrap_or("none").to_owned();
             let script = format!(
@@ -4034,7 +4342,7 @@ read hold
             cmd.args(["-c", &script]).current_dir(dir.path());
             Ok(cmd)
         };
-        let initial = make_cmd(None, "ask").unwrap();
+        let initial = make_cmd(None, "ask", None, None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(20)],
@@ -4157,7 +4465,11 @@ read hold
         let dir_path = dir.path().to_path_buf();
         let marker = dir.path().join("count.txt");
         let marker_clone = marker.clone();
-        let make_cmd = move |_conv_id: Option<&str>, _mode: &str| -> Result<Command, String> {
+        let make_cmd = move |_conv_id: Option<&str>,
+                             _mode: &str,
+                             _model: Option<&str>,
+                             _effort: Option<&str>|
+              -> Result<Command, String> {
             let p = marker_clone.to_string_lossy().into_owned();
             let script = format!(
                 r#"
@@ -4175,7 +4487,7 @@ read hold
             cmd.args(["-c", &script]).current_dir(&dir_path);
             Ok(cmd)
         };
-        let initial = make_cmd(None, "ask").unwrap();
+        let initial = make_cmd(None, "ask", None, None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             // Long enough to observe MaviPhase::Reconnecting while waiting.
@@ -4266,7 +4578,7 @@ exit 255
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let marker = marker.clone();
-                move |_, mode: &str| {
+                move |_, mode: &str, _, _| {
                     std::fs::write(&marker, mode).map_err(|e| e.to_string())?;
                     let mut cmd = Command::new("sh");
                     cmd.args(["-c", "read hold"]).current_dir(&root);
@@ -4321,7 +4633,7 @@ exit 255
             stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
-                move |_, _| {
+                move |_, _, _, _| {
                     let mut cmd = Command::new("sh");
                     cmd.args(["-c", "echo 'Network is unreachable' >&2; exit 255"])
                         .current_dir(&root);
@@ -4365,7 +4677,7 @@ exit 255
             stable_after: Duration::from_secs(30),
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
-                move |_, _| {
+                move |_, _, _, _| {
                     let mut cmd = Command::new("sh");
                     cmd.args(["-c", "exit 0"]).current_dir(&root);
                     Ok(cmd)
@@ -4446,7 +4758,7 @@ exit 255
             factory: Arc::new({
                 let root = dir.path().to_path_buf();
                 let retries = Arc::clone(&retries);
-                move |_, _| {
+                move |_, _, _, _| {
                     retries.fetch_add(1, Ordering::SeqCst);
                     let _ = retried.lock().unwrap().send(());
                     let mut cmd = Command::new("sh");
@@ -4507,7 +4819,7 @@ exit 255
         let make_cmd = {
             let root = dir.path().to_path_buf();
             let runs = Arc::clone(&runs);
-            move |_: Option<&str>, _: &str| {
+            move |_: Option<&str>, _: &str, _: Option<&str>, _: Option<&str>| {
                 let run = runs.fetch_add(1, Ordering::SeqCst);
                 let script = if run < 4 {
                     // Stay alive past `stable_after` (50ms), then drop like a transient SSH flap.
@@ -4520,7 +4832,7 @@ exit 255
                 Ok(cmd)
             }
         };
-        let initial = make_cmd(None, "ask").unwrap();
+        let initial = make_cmd(None, "ask", None, None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
@@ -4578,7 +4890,7 @@ exit 255
         let dir = tempfile::tempdir().unwrap();
         let make_cmd = {
             let root = dir.path().to_path_buf();
-            move |_: Option<&str>, _: &str| {
+            move |_: Option<&str>, _: &str, _: Option<&str>, _: Option<&str>| {
                 let mut cmd = Command::new("sh");
                 cmd.args([
                     "-c",
@@ -4588,7 +4900,7 @@ exit 255
                 Ok(cmd)
             }
         };
-        let initial = make_cmd(None, "ask").unwrap();
+        let initial = make_cmd(None, "ask", None, None).unwrap();
         let (emit, seen) = collector();
         let policy = ReconnectPolicy {
             delays: vec![Duration::from_millis(10), Duration::from_millis(10)],
@@ -4825,7 +5137,7 @@ exit 0
                 .into(),
         );
         assert!(
-            late_status.mode_entry.is_none(),
+            late_status.control_entry.is_none(),
             "ended session must not emit mavi_mode after mavi_exit"
         );
         assert_eq!(session.summary().mode, "edit");
@@ -5404,6 +5716,8 @@ done
             || { session.summary().conversation_id.as_deref() == Some("thr-codex-99") }
         ));
         assert_eq!(session.summary().backend, MaviBackend::Codex);
+        assert!(session.set_model(Some("opus".into())).is_err());
+        assert!(session.set_effort("high".into()).is_err());
 
         session.send("Update app.rs").unwrap();
         assert!(crate::test_support::wait_until(
@@ -6348,6 +6662,176 @@ done
         assert!(crate::test_support::wait_until(
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_model_and_set_effort_update_summary_handle_refusals_and_forward_on_reconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("reconnect-state.txt");
+        let script = r#"
+printf '{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","per_turn_effort_active":true}\n'
+read line1
+id1=$(printf '%s' "$line1" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"model":"claude-opus-5-5"}}}\n' "$id1"
+read line2
+id2=$(printf '%s' "$line2" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"settings":{"effortLevel":"high"}}}}\n' "$id2"
+read line3
+id3=$(printf '%s' "$line3" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+printf '{"type":"control_response","response":{"subtype":"error","request_id":"%s","error":"Model unavailable"}}\n' "$id3"
+read drop_line
+echo 'Connection closed by remote host' >&2
+exit 255
+"#;
+        let mut initial = Command::new("sh");
+        initial.args(["-c", script]).current_dir(dir.path());
+        let (emit, seen) = collector();
+        let policy = ReconnectPolicy {
+            delays: vec![Duration::from_millis(20)],
+            stable_after: Duration::from_secs(30),
+            factory: Arc::new({
+                let root = dir.path().to_path_buf();
+                let marker = marker.clone();
+                move |_, mode, model, effort| {
+                    let payload = format!(
+                        "mode={mode};model={};effort={}",
+                        model.unwrap_or(""),
+                        effort.unwrap_or("")
+                    );
+                    std::fs::write(&marker, payload).map_err(|e| e.to_string())?;
+                    let mut cmd = Command::new("sh");
+                    cmd.args(["-c", "read hold"]).current_dir(&root);
+                    Ok(cmd)
+                }
+            }),
+        };
+        let session = Session::spawn_with_reconnect(
+            "live-model-effort".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            Some("sonnet".into()),
+            Some("medium".into()),
+            initial,
+            emit,
+            super::super::history::History::default(),
+            Some(policy),
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().per_turn_effort_active == Some(true)
+        ));
+        assert_eq!(session.summary().model.as_deref(), Some("sonnet"));
+        assert_eq!(session.summary().effort.as_deref(), Some("medium"));
+
+        // No-op calls return immediately without sending a control_request.
+        assert_eq!(
+            session
+                .set_model(Some("sonnet".into()))
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("sonnet")
+        );
+        assert_eq!(
+            session
+                .set_effort("medium".into())
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("medium")
+        );
+
+        let updated_model = session.set_model(Some("opus".into())).unwrap();
+        assert_eq!(updated_model.model.as_deref(), Some("claude-opus-5-5"));
+
+        let updated_effort = session.set_effort("high".into()).unwrap();
+        assert_eq!(updated_effort.effort.as_deref(), Some("high"));
+
+        // CLI refusal leaves confirmed state intact.
+        let refused = session.set_model(Some("haiku".into())).unwrap_err();
+        assert!(refused.contains("Model unavailable"));
+        assert_eq!(session.summary().model.as_deref(), Some("claude-opus-5-5"));
+
+        // Drop triggers reconnect with latest confirmed model + effort.
+        let has_event = |kind: &str| {
+            seen.lock().unwrap().iter().any(|(name, payload)| {
+                *name == "mavi-event"
+                    && payload["entries"].as_array().is_some_and(|entries| {
+                        entries.iter().any(|e| {
+                            e["line"]
+                                .as_str()
+                                .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                                .is_some_and(|v| v["type"] == kind)
+                        })
+                    })
+            })
+        };
+        session.send("trigger drop").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || has_event("mavi_reconnected")
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "mode=ask;model=claude-opus-5-5;effort=high"
+        );
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || has_event("mavi_exit")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_effort_refuses_when_per_turn_effort_inactive_and_times_out_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"printf '{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","per_turn_effort_active":false}\n'; read hold"#,
+        ])
+        .current_dir(dir.path());
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "no-live-effort".into(),
+            MaviTarget::Local {
+                root: dir.path().to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().per_turn_effort_active == Some(false)
+        ));
+        let err = session.set_effort("high".into()).unwrap_err();
+        assert!(err.contains("does not support live reasoning effort"));
+        assert_eq!(session.summary().effort, None);
+
+        // Model switch timeout cleans up waiter and preserves model state.
+        let timeout_err = session
+            .set_model_with_timeout(Some("opus".into()), Duration::from_millis(40))
+            .unwrap_err();
+        assert!(timeout_err.contains("did not confirm the model change in time"));
+        assert_eq!(session.summary().model, None);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
         ));
     }
 }

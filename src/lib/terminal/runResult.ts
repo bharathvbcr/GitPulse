@@ -11,6 +11,12 @@ import type { PolicyVerdict } from "../stores/harnessStore";
  * panel and be caught in none of them. `scripts/check-coverage-types.mjs`
  * checks this declaration against the Rust struct in both directions.
  */
+/** One throttled chunk of live stdout/stderr emitted by `cmd_manvi_run_action`. */
+export interface ManviActionOutputChunk {
+  stream: string;
+  text: string;
+}
+
 export interface TerminalRunResult {
   command: string;
   gated: boolean;
@@ -58,8 +64,8 @@ function formatDuration(ms: unknown): string {
  * the word "stderr:".
  */
 export function formatRunSummary(res: TerminalRunResult): string {
-  if (res.timed_out) return `Timed out after ${formatDuration(res.duration_ms)} and was killed.`;
   if (res.cancelled) return `Stopped after ${formatDuration(res.duration_ms)}.`;
+  if (res.timed_out) return `Timed out after ${formatDuration(res.duration_ms)} and was killed.`;
   const err = stream(res.stderr_tail);
   const out = stream(res.stdout_tail);
   if (!runPassed(res)) {

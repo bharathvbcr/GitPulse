@@ -415,6 +415,107 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+/// Cap on the top uncovered files returned in a compact coverage summary
+/// (`waylode://coverage{+repo_path}` and opt-in `InsightsSnapshot.coverage`)
+/// so MCP payloads stay well below `MAX_DOCUMENT_BYTES`.
+pub const COVERAGE_FILES_CAP: usize = 50;
+
+/// Compact repository-level test coverage summary for MCP resource reads and
+/// opt-in `InsightsSnapshot.coverage`.
+///
+/// Omits per-line hit maps and caps `files` to the lowest-coverage entries so
+/// responses stay bounded. `ok: false` with a non-empty `error` reports why
+/// scanning could not run (for example `REPOSITORY_TRUST_REQUIRED` on an
+/// inert-only repository) rather than looking like an empty coverage report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoverageFacet {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overall: Option<crate::analyzer::coverage::CoverageTotals>,
+    #[serde(default)]
+    pub languages: Vec<crate::analyzer::coverage::CoverageLanguageSplit>,
+    #[serde(default)]
+    pub artifacts: Vec<crate::analyzer::coverage::CoverageArtifact>,
+    #[serde(default)]
+    pub families: Vec<crate::analyzer::coverage::CoverageFamilyStatus>,
+    #[serde(default)]
+    pub files: Vec<crate::analyzer::coverage::FileCoverageSummary>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub limit_notices: Vec<crate::analyzer::coverage::CoverageScanLimit>,
+}
+
+impl CoverageFacet {
+    /// Build a compact coverage summary from a completed [`CoverageReport`].
+    ///
+    /// `report.files` is already sorted lowest coverage percentage first, so
+    /// truncating to [`COVERAGE_FILES_CAP`] keeps the top uncovered files.
+    pub fn from_report(report: crate::analyzer::coverage::CoverageReport) -> Self {
+        let mut files = report.files;
+        let mut truncated = report.truncated;
+        let mut limit_notices = report.limit_notices;
+        if files.len() > COVERAGE_FILES_CAP {
+            let total = files.len();
+            files.truncate(COVERAGE_FILES_CAP);
+            truncated = true;
+            limit_notices.push(crate::analyzer::coverage::CoverageScanLimit {
+                resource: "summary files".to_string(),
+                kept: COVERAGE_FILES_CAP,
+                total,
+            });
+        }
+        Self {
+            ok: true,
+            error: String::new(),
+            overall: Some(report.overall),
+            languages: report.languages,
+            artifacts: report.artifacts,
+            families: report.families,
+            files,
+            truncated,
+            limit_notices,
+        }
+    }
+
+    /// Build a degraded `ok: false` coverage facet when scanning could not run.
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: error.into(),
+            overall: None,
+            languages: Vec::new(),
+            artifacts: Vec::new(),
+            families: Vec::new(),
+            files: Vec::new(),
+            truncated: false,
+            limit_notices: Vec::new(),
+        }
+    }
+
+    /// Scan repository coverage headlessly, degrading gracefully on trust
+    /// refusal or scan errors so an insights snapshot never fails as a whole.
+    pub fn scan(repo_path: &str) -> Self {
+        match crate::analyzer::coverage::CoverageScanner::scan(repo_path) {
+            Ok(report) => Self::from_report(report),
+            Err(err) => {
+                let is_trust_required = err.kind()
+                    == crate::ipc_error::IpcErrorKind::RepositoryTrustRequired
+                    || err.origin()
+                        == Some(crate::ipc_error::IpcErrorKind::RepositoryTrustRequired);
+                let error = if is_trust_required {
+                    crate::repository_trust::REQUIRED.to_string()
+                } else {
+                    err.into_message()
+                };
+                Self::failed(error)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InsightsSnapshot {
     pub repo_path: String,
@@ -429,6 +530,11 @@ pub struct InsightsSnapshot {
     pub collisions: CollisionRisk,
     pub ledger: LedgerStatus,
     pub codeintel: CodeintelStatus,
+    /// Opt-in repository test coverage summary, populated only when the caller
+    /// asks for `include_coverage: true` so default snapshots skip coverage
+    /// scanning with zero overhead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageFacet>,
     /// True when [`SNAPSHOT_DEADLINE`] stopped a stage that starts git
     /// children before it had read everything. The facets it would have filled
     /// say so themselves — unread worktrees carry `dirty_files: null`, an
@@ -473,6 +579,9 @@ pub struct StageTimings {
     pub ledger: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codeintel: Option<u64>,
+    /// Opt-in repository coverage scan (only when `include_coverage: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<u64>,
 }
 
 fn elapsed_ms(since: Instant) -> u64 {
@@ -1512,6 +1621,7 @@ fn complete_snapshot_with_codeintel(
         collisions,
         ledger,
         codeintel,
+        coverage: None,
         deadline_expired,
         duration_ms: elapsed_ms(started),
         stages_ms: stages,

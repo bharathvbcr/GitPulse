@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::git_writer::reworded_message;
 use crate::ipc_error::CommandError;
 use crate::procguard::LockedSpawn;
 
@@ -750,8 +751,8 @@ fn run_git(cwd: &std::path::Path, args: &[&str]) {
     );
 }
 
-/// The planned command for native interactive rebase gates `git rebase -i --onto <onto> <onto>`
-/// with resolved OIDs.
+/// The planned command for interactive rebase is the real native
+/// `git rebase -i --onto <onto> <onto>` invocation that the writer executes.
 #[test]
 fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
     let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
@@ -773,7 +774,7 @@ fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
     );
 }
 
-/// Detached sessions also run native `git rebase -i --onto <onto> <onto>`.
+/// Detached sessions run the same native `git rebase -i --onto <onto> <onto>`.
 #[test]
 fn rebase_planned_commands_detached_session_restores_to_head_oid() {
     let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
@@ -794,7 +795,7 @@ fn rebase_planned_commands_detached_session_restores_to_head_oid() {
         &[
             RebaseStep {
                 commit_id: c_a.clone(),
-                action: crate::engine::git_writer::RebaseActionKind::Pick,
+                action: crate::engine::git_writer::RebaseActionKind::Edit,
             },
             RebaseStep {
                 commit_id: c_b.clone(),
@@ -809,18 +810,10 @@ fn rebase_planned_commands_detached_session_restores_to_head_oid() {
     );
 }
 
-/// A reword step is executed inside native `git rebase -i --onto` via GIT_EDITOR.
+/// A reword step validates and plans the native `git rebase -i` invocation.
 #[test]
 fn rebase_planned_commands_reword_composes_the_real_message() {
     let (dir, base, _c_a, _c_b) = init_repo_with_branch_commits();
-    // Rewrite HEAD's message so it has a body worth preserving.
-    let output = std::process::Command::new("git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-        .args(["commit", "--amend", "-m", "A\n\nbody of A"])
-        .current_dir(dir.path())
-        .output_locked()
-        .unwrap();
-    assert!(output.status.success());
     let c_a = {
         let output = std::process::Command::new("git")
             .args(["rev-parse", "HEAD"])
@@ -833,7 +826,7 @@ fn rebase_planned_commands_reword_composes_the_real_message() {
         dir.path().to_str().unwrap(),
         &base,
         &[RebaseStep {
-            commit_id: c_a.clone(),
+            commit_id: c_a,
             action: crate::engine::git_writer::RebaseActionKind::Reword("renamed subject".into()),
         }],
     )

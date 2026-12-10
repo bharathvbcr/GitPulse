@@ -132,15 +132,16 @@ Show the owner the plan again with the fix branches added.
 
 ## 5. Review and verify every branch
 
-**Review.** For every candidate branch, the review model reads the diff (`<merge-base>..<pinned sha>`) against the branch's card and brief, with `waylode_provenance` and `devmap_impact` on the changed symbols. Ask it for:
+**Review.** For every candidate branch, the review model reads the diff (`<merge-base>..<pinned sha>`) against the branch's card and brief, with `waylode_provenance` and `devmap_impact` on the changed symbols. It also calls `waylode_coverage_report` and `waylode_coverage_file` for touched source files (see `waylode:coverage`). Ask it for:
 - correctness bugs;
 - regressions;
 - tests that would not fail without the change;
+- stale coverage artifacts (`stale_files > 0`), truncated coverage scans (`truncated: true` / `limit_notices`), or uncovered changed files and uncovered line ranges;
 - edits to files another lane holds.
 
 Each finding is critical (step 4, then re-review) or not (a card in step 8).
 
-**Verify** the approved batch with `waylode:commit-and-merge` step 4. That is `waylode:merge-train` for two or more branches, and you already hold `coordinator.lock`. It finds the branch behind each new failure and confirms it on a re-run.
+**Verify** the approved batch with `waylode:commit-and-merge` step 4. That is `waylode:merge-train` for two or more branches, and you already hold `coordinator.lock`. It finds the branch behind each new failure and confirms it on a re-run. During verification, read `waylode://coverage{+repo_path}` (or call `waylode_insights` with `include_coverage: true`) to check overall coverage totals, artifact staleness, toolchain plans, and top uncovered files; check `coverage.ok` so an untrusted or unscanned repository is reported rather than treated as covered.
 
 **Regressed** means one of two things:
 - merge-train confirmed the branch introduced a failure: it fails on the batch, passes on the default branch, and does so twice;

@@ -1151,3 +1151,78 @@ pub async fn cmd_ci_local(
     })
     .await
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn cmd_firebase_rollouts_reuses_cached_cli_probe_across_repeated_polls() {
+        let _sidecar = crate::harness::sidecar::test_serial();
+        let env_serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir(&repo_dir).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git init");
+        assert!(init.success(), "git init must succeed");
+        crate::test_support::trust_repo(&repo_dir);
+
+        let log_file = dir.path().join("firebase-invocations.log");
+        let stub = dir.path().join("fake-firebase");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" = \"--version\" ]; then\n  echo '15.34.2'\n  exit 0\nfi\necho '{{\"status\":\"success\",\"result\":{{\"rollouts\":[]}}}}'\n",
+            log_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let _env = crate::test_support::env::bind_env(&env_serial)
+            .set("GITPULSE_FIREBASE_BIN", stub.as_os_str());
+
+        let repo_str = repo_dir.to_str().unwrap().to_string();
+        let first = tauri::async_runtime::block_on(cmd_firebase_rollouts(
+            repo_str.clone(),
+            "acme-prod".to_string(),
+            "web-backend".to_string(),
+        ))
+        .expect("first cmd_firebase_rollouts poll must succeed");
+        assert!(first.output.checked, "first rollout poll must be checked");
+
+        let second = tauri::async_runtime::block_on(cmd_firebase_rollouts(
+            repo_str,
+            "acme-prod".to_string(),
+            "web-backend".to_string(),
+        ))
+        .expect("second cmd_firebase_rollouts poll must succeed");
+        assert!(second.output.checked, "second rollout poll must be checked");
+
+        let invocations: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        let version_calls = invocations
+            .iter()
+            .filter(|line| line.as_str() == "--version")
+            .count();
+        let rollout_calls = invocations
+            .iter()
+            .filter(|line| line.contains("apphosting:rollouts:list"))
+            .count();
+        assert_eq!(
+            version_calls, 1,
+            "repeated polls must reuse cached CLI probe: {invocations:?}"
+        );
+        assert_eq!(
+            rollout_calls, 2,
+            "each poll must still run rollout listing: {invocations:?}"
+        );
+    }
+}

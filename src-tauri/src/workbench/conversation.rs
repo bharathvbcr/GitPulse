@@ -15,12 +15,28 @@
 use super::{query, terminal_command::is_canonical_uuid, WorkbenchError, WorkbenchState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How many of Claude Code's per-project directories one answer will look in.
 /// One per checkout it has ever run in; a host past this is answered "could
 /// not check", never "no conversation".
 const MAX_PROJECTS: usize = 4096;
+
+/// Short TTL for cached Claude Code config directory resolution.
+const CONFIG_DIRS_TTL: Duration = Duration::from_secs(5);
+/// Short TTL for cached transcript probe results (Claude Code and Antigravity).
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Maximum cached config-directory environment snapshots.
+const MAX_CONFIG_DIR_CACHE_ENTRIES: usize = 16;
+/// Maximum cached `<config_dir>/projects` directory listings.
+const MAX_PROJECTS_CACHE_ENTRIES: usize = 64;
+/// Maximum cached transcript probe results across all providers/sessions.
+const MAX_PROBE_CACHE_ENTRIES: usize = 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,7 +45,7 @@ struct Request {
 }
 
 /// What the transcript search found.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Transcript {
     Found,
     Absent,
@@ -622,16 +638,506 @@ pub(crate) struct ClaudeConfigDirs {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ConfigDirsCacheKey {
+    config_dir: Option<PathBuf>,
+    extra: Option<OsString>,
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedConfigDirs {
+    dirs: ClaudeConfigDirs,
+    home_mtime: Option<SystemTime>,
+    accounts_mtime: Option<SystemTime>,
+    cached_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct CachedProjectsListing {
+    mtime: SystemTime,
+    entries: Vec<PathBuf>,
+    overflow_error: Option<String>,
+    cached_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ProbeProvider {
+    Claude,
+    Antigravity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProbeCacheKey {
+    provider: ProbeProvider,
+    roots: Vec<PathBuf>,
+    config_error: Option<String>,
+    session_id: String,
+}
+
+#[derive(Debug, Clone)]
+struct CachedProbeResult {
+    transcript: Transcript,
+    cached_at: Instant,
+}
+
+enum ProjectsListingOutcome {
+    NotFound,
+    Entries {
+        entries: Vec<PathBuf>,
+        overflow_error: Option<String>,
+    },
+    Error(String),
+}
+
+/// Shared, bounded, thread-safe cache for Claude Code config directories,
+/// mtime-keyed `projects` directory listings, and short-TTL transcript probe
+/// results for Claude Code and Antigravity.
+pub(crate) struct TranscriptCache {
+    config_dirs: Mutex<HashMap<ConfigDirsCacheKey, CachedConfigDirs>>,
+    projects: Mutex<HashMap<PathBuf, CachedProjectsListing>>,
+    probes: Mutex<HashMap<ProbeCacheKey, CachedProbeResult>>,
+    config_dirs_ttl: Duration,
+    probe_ttl: Duration,
+    max_probe_entries: usize,
+    projects_dir_reads: AtomicU64,
+    projects_cache_hits: AtomicU64,
+    probe_cache_hits: AtomicU64,
+}
+
+impl TranscriptCache {
+    fn new() -> Self {
+        Self::with_limits(CONFIG_DIRS_TTL, PROBE_CACHE_TTL, MAX_PROBE_CACHE_ENTRIES)
+    }
+
+    fn with_limits(
+        config_dirs_ttl: Duration,
+        probe_ttl: Duration,
+        max_probe_entries: usize,
+    ) -> Self {
+        Self {
+            config_dirs: Mutex::new(HashMap::new()),
+            projects: Mutex::new(HashMap::new()),
+            probes: Mutex::new(HashMap::new()),
+            config_dirs_ttl,
+            probe_ttl,
+            max_probe_entries: max_probe_entries.max(1),
+            projects_dir_reads: AtomicU64::new(0),
+            projects_cache_hits: AtomicU64::new(0),
+            probe_cache_hits: AtomicU64::new(0),
+        }
+    }
+
+    fn claude_config_dirs(
+        &self,
+        config_dir: Option<PathBuf>,
+        extra: Option<OsString>,
+        xdg_config_home: Option<PathBuf>,
+        home: Option<PathBuf>,
+    ) -> ClaudeConfigDirs {
+        let key = ConfigDirsCacheKey {
+            config_dir: config_dir.clone(),
+            extra: extra.clone(),
+            xdg_config_home: xdg_config_home.clone(),
+            home: home.clone(),
+        };
+        let home_mtime = home.as_deref().and_then(dir_mtime);
+        let accounts_mtime = home
+            .as_deref()
+            .and_then(|h| dir_mtime(&h.join(".claude-accounts")));
+        let now = Instant::now();
+
+        {
+            let guard = self
+                .config_dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get(&key) {
+                if now.saturating_duration_since(entry.cached_at) < self.config_dirs_ttl
+                    && entry.home_mtime == home_mtime
+                    && entry.accounts_mtime == accounts_mtime
+                {
+                    return entry.dirs.clone();
+                }
+            }
+        }
+
+        let fresh = config_dirs_in(config_dir, extra, xdg_config_home, home.as_deref());
+        // Never cache partial/error listings so unreadable homes always report Unknown accurately.
+        if fresh.error.is_none() {
+            let mut guard = self
+                .config_dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|_, v| now.saturating_duration_since(v.cached_at) < self.config_dirs_ttl);
+            if guard.len() >= MAX_CONFIG_DIR_CACHE_ENTRIES && !guard.contains_key(&key) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(
+                key,
+                CachedConfigDirs {
+                    dirs: fresh.clone(),
+                    home_mtime,
+                    accounts_mtime,
+                    cached_at: now,
+                },
+            );
+        }
+        fresh
+    }
+
+    fn projects_listing(&self, projects_dir: &Path, bypass_cache: bool) -> ProjectsListingOutcome {
+        let meta = match std::fs::metadata(projects_dir) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut guard = self
+                    .projects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.remove(projects_dir);
+                return ProjectsListingOutcome::NotFound;
+            }
+            Err(error) => {
+                let mut guard = self
+                    .projects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.remove(projects_dir);
+                return ProjectsListingOutcome::Error(error.to_string());
+            }
+        };
+
+        let mtime = meta.modified().ok();
+        if !bypass_cache {
+            if let Some(current_mtime) = mtime {
+                let guard = self
+                    .projects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(cached) = guard.get(projects_dir) {
+                    if cached.mtime == current_mtime {
+                        self.projects_cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return ProjectsListingOutcome::Entries {
+                            entries: cached.entries.clone(),
+                            overflow_error: cached.overflow_error.clone(),
+                        };
+                    }
+                }
+            }
+        }
+
+        self.projects_dir_reads.fetch_add(1, Ordering::Relaxed);
+        let read_dir = match std::fs::read_dir(projects_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut guard = self
+                    .projects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.remove(projects_dir);
+                return ProjectsListingOutcome::NotFound;
+            }
+            Err(error) => {
+                let mut guard = self
+                    .projects
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.remove(projects_dir);
+                return ProjectsListingOutcome::Error(error.to_string());
+            }
+        };
+
+        let mut entries = Vec::new();
+        let mut overflow_error = None;
+        let mut read_error = None;
+        for (seen, entry) in read_dir.enumerate() {
+            if seen >= MAX_PROJECTS {
+                overflow_error = Some(format!(
+                    "more than {MAX_PROJECTS} Claude Code project directories"
+                ));
+                break;
+            }
+            match entry {
+                Ok(entry) => entries.push(entry.path()),
+                Err(error) => {
+                    read_error = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = read_error {
+            // Preserve partial entries scanned before error while surfacing the error if no match.
+            return ProjectsListingOutcome::Entries {
+                entries,
+                overflow_error: Some(err),
+            };
+        }
+
+        if let Some(current_mtime) = mtime {
+            let now = Instant::now();
+            let mut guard = self
+                .projects
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.len() >= MAX_PROJECTS_CACHE_ENTRIES && !guard.contains_key(projects_dir) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(
+                projects_dir.to_path_buf(),
+                CachedProjectsListing {
+                    mtime: current_mtime,
+                    entries: entries.clone(),
+                    overflow_error: overflow_error.clone(),
+                    cached_at: now,
+                },
+            );
+        }
+
+        ProjectsListingOutcome::Entries {
+            entries,
+            overflow_error,
+        }
+    }
+
+    fn locate_claude_transcript(
+        &self,
+        configs: &ClaudeConfigDirs,
+        session: &str,
+        checkout: Option<&Path>,
+        bypass_projects_cache: bool,
+    ) -> ClaudeTranscriptLocation {
+        let want_projects = checkout_project_names(checkout);
+        let name = format!("{session}.jsonl");
+
+        // Fast path: when a checkout path is supplied, probe its encoded project
+        // directory directly across all config dirs before consulting any
+        // `projects/` directory listing.
+        if !want_projects.is_empty() {
+            for dir in &configs.dirs {
+                let projects = dir.join("projects");
+                for proj_name in &want_projects {
+                    let candidate = projects.join(proj_name).join(&name);
+                    if candidate.is_file() {
+                        return ClaudeTranscriptLocation::Found {
+                            path: candidate,
+                            in_checkout_project: true,
+                        };
+                    }
+                }
+            }
+        }
+
+        let mut first_unknown: Option<String> = None;
+
+        for dir in &configs.dirs {
+            let projects = dir.join("projects");
+            let (entries, overflow_error) =
+                match self.projects_listing(&projects, bypass_projects_cache) {
+                    ProjectsListingOutcome::NotFound => continue,
+                    ProjectsListingOutcome::Error(why) => {
+                        if first_unknown.is_none() {
+                            first_unknown = Some(why);
+                        }
+                        continue;
+                    }
+                    ProjectsListingOutcome::Entries {
+                        entries,
+                        overflow_error,
+                    } => (entries, overflow_error),
+                };
+
+            for project_dir in entries {
+                if !want_projects.is_empty()
+                    && project_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|dir_name| want_projects.iter().any(|w| w == dir_name))
+                {
+                    continue;
+                }
+                let candidate = project_dir.join(&name);
+                if candidate.is_file() {
+                    return ClaudeTranscriptLocation::Found {
+                        path: candidate,
+                        in_checkout_project: checkout.is_none(),
+                    };
+                }
+            }
+
+            if let Some(why) = overflow_error {
+                if first_unknown.is_none() {
+                    first_unknown = Some(why);
+                }
+            }
+        }
+
+        if let Some(why) = first_unknown {
+            return ClaudeTranscriptLocation::Unknown(why);
+        }
+        if let Some(err) = &configs.error {
+            return ClaudeTranscriptLocation::Unknown(err.clone());
+        }
+        if configs.dirs.is_empty() {
+            return ClaudeTranscriptLocation::Unknown(
+                "no home directory to find Claude Code's in".into(),
+            );
+        }
+        ClaudeTranscriptLocation::Absent
+    }
+
+    fn get_cached_probe(&self, key: &ProbeCacheKey) -> Option<Transcript> {
+        let now = Instant::now();
+        let mut guard = self
+            .probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get(key) {
+            if now.saturating_duration_since(entry.cached_at) < self.probe_ttl {
+                self.probe_cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(entry.transcript.clone());
+            }
+            guard.remove(key);
+        }
+        None
+    }
+
+    fn put_cached_probe(&self, key: ProbeCacheKey, transcript: &Transcript) {
+        // Do not cache Unknown errors so transient/permission failures are rechecked.
+        if matches!(transcript, Transcript::Unknown(_)) {
+            let mut guard = self
+                .probes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.remove(&key);
+            return;
+        }
+        let now = Instant::now();
+        let mut guard = self
+            .probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= self.max_probe_entries && !guard.contains_key(&key) {
+            guard.retain(|_, v| now.saturating_duration_since(v.cached_at) < self.probe_ttl);
+            if guard.len() >= self.max_probe_entries {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.cached_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        guard.insert(
+            key,
+            CachedProbeResult {
+                transcript: transcript.clone(),
+                cached_at: now,
+            },
+        );
+    }
+
+    fn probe_claude(
+        &self,
+        configs: &ClaudeConfigDirs,
+        session: &str,
+        checkout: Option<&Path>,
+        refresh: bool,
+    ) -> Transcript {
+        let key = ProbeCacheKey {
+            provider: ProbeProvider::Claude,
+            roots: configs.dirs.clone(),
+            config_error: configs.error.clone(),
+            session_id: session.to_owned(),
+        };
+        if !refresh {
+            if let Some(hit) = self.get_cached_probe(&key) {
+                return hit;
+            }
+        }
+        let fresh = match self.locate_claude_transcript(configs, session, checkout, refresh) {
+            ClaudeTranscriptLocation::Found { .. } => Transcript::Found,
+            ClaudeTranscriptLocation::Absent => Transcript::Absent,
+            ClaudeTranscriptLocation::Unknown(why) => Transcript::Unknown(why),
+        };
+        self.put_cached_probe(key, &fresh);
+        fresh
+    }
+
+    fn probe_antigravity(&self, homes: &[PathBuf], session: &str, refresh: bool) -> Transcript {
+        let key = ProbeCacheKey {
+            provider: ProbeProvider::Antigravity,
+            roots: homes.to_vec(),
+            config_error: None,
+            session_id: session.to_owned(),
+        };
+        if !refresh {
+            if let Some(hit) = self.get_cached_probe(&key) {
+                return hit;
+            }
+        }
+        let fresh = search_antigravity_homes(homes, session);
+        self.put_cached_probe(key, &fresh);
+        fresh
+    }
+
+    #[cfg(test)]
+    fn projects_dir_reads(&self) -> u64 {
+        self.projects_dir_reads.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn projects_cache_hits(&self) -> u64 {
+        self.projects_cache_hits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn probe_cache_hits(&self) -> u64 {
+        self.probe_cache_hits.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn probe_entry_count(&self) -> usize {
+        self.probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
+fn dir_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
+}
+
+pub(crate) fn shared_transcript_cache() -> &'static TranscriptCache {
+    static CACHE: OnceLock<TranscriptCache> = OnceLock::new();
+    CACHE.get_or_init(TranscriptCache::new)
+}
+
 pub(crate) fn claude_config_dirs() -> ClaudeConfigDirs {
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     let home = var("HOME")
         .or_else(|| var("USERPROFILE"))
         .map(PathBuf::from);
-    config_dirs_in(
+    shared_transcript_cache().claude_config_dirs(
         var("CLAUDE_CONFIG_DIR").map(PathBuf::from),
         var("GITPULSE_CLAUDE_CONFIG_DIRS"),
         var("XDG_CONFIG_HOME").map(PathBuf::from),
-        home.as_deref(),
+        home,
     )
 }
 
@@ -765,79 +1271,39 @@ pub(crate) fn locate_claude_transcript_in(
     session: &str,
     checkout: Option<&Path>,
 ) -> ClaudeTranscriptLocation {
-    let want_projects = checkout_project_names(checkout);
-    let name = format!("{session}.jsonl");
-    let mut first_cross_checkout: Option<PathBuf> = None;
-    let mut first_unknown: Option<String> = None;
+    shared_transcript_cache().locate_claude_transcript(configs, session, checkout, false)
+}
 
-    for dir in &configs.dirs {
-        let projects = dir.join("projects");
-        let entries = match std::fs::read_dir(&projects) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                if first_unknown.is_none() {
-                    first_unknown = Some(error.to_string());
-                }
-                continue;
-            }
-        };
-        for (seen, entry) in entries.enumerate() {
-            if seen >= MAX_PROJECTS {
-                if first_unknown.is_none() {
-                    first_unknown = Some(format!(
-                        "more than {MAX_PROJECTS} Claude Code project directories"
-                    ));
-                }
-                break;
-            }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    if first_unknown.is_none() {
-                        first_unknown = Some(error.to_string());
-                    }
-                    break;
-                }
-            };
-            let candidate = entry.path().join(&name);
-            if candidate.is_file() {
-                let in_checkout = checkout.is_none()
-                    || entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|dir_name| want_projects.iter().any(|w| w == dir_name));
-                if in_checkout {
-                    return ClaudeTranscriptLocation::Found {
-                        path: candidate,
-                        in_checkout_project: true,
-                    };
-                }
-                if first_cross_checkout.is_none() {
-                    first_cross_checkout = Some(candidate);
-                }
-            }
-        }
-    }
+/// Probes Claude Code transcripts using the shared short-TTL probe cache and
+/// mtime-keyed `projects` listing cache, preferring `checkout`'s project dir
+/// when provided.
+pub(crate) fn probe_claude_cached(
+    configs: &ClaudeConfigDirs,
+    session: &str,
+    checkout: Option<&Path>,
+) -> Transcript {
+    shared_transcript_cache().probe_claude(configs, session, checkout, false)
+}
 
-    if let Some(path) = first_cross_checkout {
-        return ClaudeTranscriptLocation::Found {
-            path,
-            in_checkout_project: false,
-        };
-    }
-    if let Some(why) = first_unknown {
-        return ClaudeTranscriptLocation::Unknown(why);
-    }
-    if let Some(err) = &configs.error {
-        return ClaudeTranscriptLocation::Unknown(err.clone());
-    }
-    if configs.dirs.is_empty() {
-        return ClaudeTranscriptLocation::Unknown(
-            "no home directory to find Claude Code's in".into(),
-        );
-    }
-    ClaudeTranscriptLocation::Absent
+/// Probes Claude Code transcripts directly from disk, bypassing and refreshing
+/// the shared cache entry for `session`.
+pub(crate) fn probe_claude_fresh(
+    configs: &ClaudeConfigDirs,
+    session: &str,
+    checkout: Option<&Path>,
+) -> Transcript {
+    shared_transcript_cache().probe_claude(configs, session, checkout, true)
+}
+
+/// Probes Antigravity transcripts using the shared short-TTL probe cache.
+pub(crate) fn probe_antigravity_cached(homes: &[PathBuf], session: &str) -> Transcript {
+    shared_transcript_cache().probe_antigravity(homes, session, false)
+}
+
+/// Probes Antigravity transcripts directly from disk, bypassing and refreshing
+/// the shared cache entry for `session`.
+pub(crate) fn probe_antigravity_fresh(homes: &[PathBuf], session: &str) -> Transcript {
+    shared_transcript_cache().probe_antigravity(homes, session, true)
 }
 
 /// Looks for `<home>/projects/<any>/<session>.jsonl`.
@@ -951,6 +1417,17 @@ pub(crate) fn search_claude_configs(configs: &ClaudeConfigDirs, session: &str) -
 }
 
 pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTranscript>, String> {
+    let configs = claude_config_dirs();
+    let agy_homes = antigravity_homes();
+    transcripts_in(&configs, &agy_homes, session_ids, shared_transcript_cache())
+}
+
+pub(crate) fn transcripts_in(
+    configs: &ClaudeConfigDirs,
+    agy_homes: &[PathBuf],
+    session_ids: &[String],
+    cache: &TranscriptCache,
+) -> Result<Vec<ConversationTranscript>, String> {
     if session_ids.len() > MAX_TRANSCRIPT_QUERIES {
         return Err(format!(
             "At most {MAX_TRANSCRIPT_QUERIES} conversations can be checked at once."
@@ -960,7 +1437,13 @@ pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTran
         let shown: String = bad.chars().take(64).collect();
         return Err(format!("{shown:?} is not a valid session id."));
     }
-    let ctx = super::provider_recovery::TranscriptProbeContext::collect();
+    // Claude and Antigravity answer through the shared TTL cache; every other
+    // provider the recovery registry can resume (Codex) is probed directly.
+    let ctx = super::provider_recovery::TranscriptProbeContext {
+        claude_dirs: configs.clone(),
+        agy_homes: agy_homes.to_vec(),
+        codex_roots: crate::ingest::codex::codex_session_roots(),
+    };
     Ok(session_ids
         .iter()
         .map(|session| {
@@ -969,7 +1452,13 @@ pub(crate) fn transcripts(session_ids: &[String]) -> Result<Vec<ConversationTran
                 if !adapter.supports_resume() {
                     continue;
                 }
-                match adapter.probe_transcript_with_context(&ctx, session) {
+                let probed = match adapter.id() {
+                    "claude" => cache.probe_claude(configs, session, None, false),
+                    "agy" if agy_homes.is_empty() => Transcript::Absent,
+                    "agy" => cache.probe_antigravity(agy_homes, session, false),
+                    _ => adapter.probe_transcript_with_context(&ctx, session),
+                };
+                match probed {
                     Transcript::Found => {
                         found = Transcript::Found;
                         break;
@@ -1106,7 +1595,11 @@ pub fn check_session_resumability(
 ) -> ProviderResumability {
     check_session_resumability_with(provider, session_id, cwd, |prov, sid| {
         match super::provider_recovery::lookup(prov) {
-            Some(adapter) if adapter.supports_resume() => adapter.probe_transcript(sid),
+            Some(adapter) if adapter.supports_resume() => match adapter.id() {
+                "agy" => probe_antigravity_cached(&antigravity_homes(), sid),
+                "claude" => probe_claude_cached(&claude_config_dirs(), sid, Some(cwd)),
+                _ => adapter.probe_transcript(sid),
+            },
             _ => Transcript::Absent,
         }
     })
@@ -1119,7 +1612,12 @@ pub(crate) fn has_saved_transcript(provider: &str, session: &str) -> bool {
     }
     match super::provider_recovery::lookup(provider) {
         Some(adapter) if adapter.supports_resume() => {
-            matches!(adapter.probe_transcript(session), Transcript::Found)
+            let probed = match adapter.id() {
+                "agy" => probe_antigravity_cached(&antigravity_homes(), session),
+                "claude" => probe_claude_cached(&claude_config_dirs(), session, None),
+                _ => adapter.probe_transcript(session),
+            };
+            matches!(probed, Transcript::Found)
         }
         _ => false,
     }
@@ -1908,5 +2406,169 @@ mod tests {
 
         drop(ide_lock);
         drop(cli_lock);
+    }
+
+    #[test]
+    fn transcript_cache_reuses_projects_listing_and_invalidates_on_mtime_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("claude-cfg");
+        let projects_dir = config_dir.join("projects");
+        let checkout = dir.path().join("my-repo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let checkout_proj = projects_dir.join(super::claude_project_dir_name(&checkout));
+        let other_proj = projects_dir.join("-other-repo");
+        std::fs::create_dir_all(&checkout_proj).unwrap();
+        std::fs::create_dir_all(&other_proj).unwrap();
+
+        let sid_checkout = "11111111-1111-4111-8111-111111111111";
+        let sid_other = "22222222-2222-4222-8222-222222222222";
+        let sid_missing = "33333333-3333-4333-8333-333333333333";
+        let sid_later = "44444444-4444-4444-8444-444444444444";
+        std::fs::write(checkout_proj.join(format!("{sid_checkout}.jsonl")), "{}\n").unwrap();
+        std::fs::write(other_proj.join(format!("{sid_other}.jsonl")), "{}\n").unwrap();
+
+        let configs = super::ClaudeConfigDirs {
+            dirs: vec![config_dir.clone()],
+            error: None,
+        };
+        let cache = super::TranscriptCache::new();
+
+        // Target checkout fast path finds the transcript with zero `read_dir` calls.
+        let fast = cache.locate_claude_transcript(&configs, sid_checkout, Some(&checkout), false);
+        assert!(matches!(
+            fast,
+            super::ClaudeTranscriptLocation::Found {
+                in_checkout_project: true,
+                ..
+            }
+        ));
+        assert_eq!(cache.projects_dir_reads(), 0);
+
+        // Cross-checkout fallback reads `projects/` once and caches the listing.
+        let fallback_1 =
+            cache.locate_claude_transcript(&configs, sid_other, Some(&checkout), false);
+        assert!(matches!(
+            fallback_1,
+            super::ClaudeTranscriptLocation::Found {
+                in_checkout_project: false,
+                ..
+            }
+        ));
+        assert_eq!(cache.projects_dir_reads(), 1);
+        assert_eq!(cache.projects_cache_hits(), 0);
+
+        // Repeated locate with unchanged `projects/` mtime reuses the cached directory listing.
+        let fallback_2 =
+            cache.locate_claude_transcript(&configs, sid_missing, Some(&checkout), false);
+        assert!(matches!(
+            fallback_2,
+            super::ClaudeTranscriptLocation::Absent
+        ));
+        assert_eq!(cache.projects_dir_reads(), 1);
+        assert_eq!(cache.projects_cache_hits(), 1);
+
+        // Batch `transcripts_in` reuses both the cached directory listing and probe cache.
+        let batch = vec![
+            sid_checkout.to_string(),
+            sid_other.to_string(),
+            sid_missing.to_string(),
+        ];
+        let first_batch = super::transcripts_in(&configs, &[], &batch, &cache).unwrap();
+        assert_eq!(first_batch.len(), 3);
+        assert_eq!(first_batch[0].transcript, "found");
+        assert_eq!(first_batch[1].transcript, "found");
+        assert_eq!(first_batch[2].transcript, "absent");
+        assert_eq!(cache.projects_dir_reads(), 1);
+
+        let hits_before_second_batch = cache.probe_cache_hits();
+        let second_batch = super::transcripts_in(&configs, &[], &batch, &cache).unwrap();
+        assert_eq!(second_batch.len(), 3);
+        assert_eq!(cache.projects_dir_reads(), 1);
+        assert!(cache.probe_cache_hits() >= hits_before_second_batch + 3);
+
+        // Adding a new project directory changes `projects/` mtime and invalidates the cached listing.
+        let old_mtime = super::dir_mtime(&projects_dir);
+        let new_proj = projects_dir.join("-brand-new-repo");
+        std::fs::create_dir_all(&new_proj).unwrap();
+        std::fs::write(new_proj.join(format!("{sid_later}.jsonl")), "{}\n").unwrap();
+        // Ensure filesystem mtime advances even on coarse-granularity filesystems.
+        if super::dir_mtime(&projects_dir) == old_mtime {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let touch = projects_dir.join("-mtime-bump");
+            let _ = std::fs::create_dir(&touch);
+            let _ = std::fs::remove_dir(&touch);
+        }
+        assert_ne!(
+            super::dir_mtime(&projects_dir),
+            old_mtime,
+            "expected projects/ directory mtime to advance after adding a project"
+        );
+
+        let found_later = cache.locate_claude_transcript(&configs, sid_later, None, false);
+        assert!(matches!(
+            found_later,
+            super::ClaudeTranscriptLocation::Found { .. }
+        ));
+        assert_eq!(cache.projects_dir_reads(), 2);
+    }
+
+    #[test]
+    fn transcript_cache_refresh_bypasses_ttl_and_enforces_capacity_and_unknown_semantics() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("claude-cfg");
+        let proj = config_dir.join("projects").join("-repo");
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let sid = "55555555-5555-4555-8555-555555555555";
+        let transcript_file = proj.join(format!("{sid}.jsonl"));
+        std::fs::write(&transcript_file, "{}\n").unwrap();
+
+        let configs = super::ClaudeConfigDirs {
+            dirs: vec![config_dir.clone()],
+            error: None,
+        };
+        let cache = super::TranscriptCache::with_limits(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(60),
+            3,
+        );
+
+        // Warm probe cache with Found.
+        assert_eq!(
+            cache.probe_claude(&configs, sid, None, false),
+            super::Transcript::Found
+        );
+        // Delete file: cached probe still returns Found until refreshed, while refresh sees Absent immediately.
+        std::fs::remove_file(&transcript_file).unwrap();
+        assert_eq!(
+            cache.probe_claude(&configs, sid, None, false),
+            super::Transcript::Found
+        );
+        assert_eq!(
+            cache.probe_claude(&configs, sid, None, true),
+            super::Transcript::Absent
+        );
+        // Refresh updated the cache so subsequent cached calls see Absent too.
+        assert_eq!(
+            cache.probe_claude(&configs, sid, None, false),
+            super::Transcript::Absent
+        );
+
+        // Capacity bound: inserting more than 3 sessions caps stored entries at 3.
+        for idx in 0..8 {
+            let s = format!("66666666-6666-4666-8666-66666666660{idx}");
+            let _ = cache.probe_claude(&configs, &s, None, false);
+        }
+        assert!(cache.probe_entry_count() <= 3);
+
+        // Unknown semantics: error configs are never cached as Absent.
+        let err_configs = super::ClaudeConfigDirs {
+            dirs: vec![],
+            error: Some("simulated config read failure".into()),
+        };
+        assert!(matches!(
+            cache.probe_claude(&err_configs, sid, None, false),
+            super::Transcript::Unknown(_)
+        ));
     }
 }

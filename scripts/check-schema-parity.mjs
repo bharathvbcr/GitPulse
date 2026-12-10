@@ -52,7 +52,7 @@
  * Exit: 0 every present reader matches · 1 a reader is stale or unverifiable,
  * or the owner could not be read · 2 usage.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -368,7 +368,10 @@ export const TOOL_NAMES_READER = "Waylode devmap tools (vs devmap-serve TOOL_NAM
 export const ENVELOPE_PARITY_READER = "Waylode MCP envelope (vs devmap-serve budgeted_envelope)";
 export const STATUS_PARITY_READER = "Waylode MCP status readiness (vs devmap-serve status)";
 export const GUIDED_TOOLS_READER = "Waylode guided devmap_* tools & impact layers";
+export const TOOL_SCHEMAS_READER = "Waylode devmap tool schemas & status (vs devmap-serve)";
+export const LIVE_TOOLS_LIST_READER = "Live tools/list (waylode-mcp vs devmap mcp)";
 const UPSTREAM_TOOLS_FILE = "devmap-serve/src/mcp.rs";
+const UPSTREAM_PROTOCOL_FILE = "devmap-serve/src/protocol.rs";
 const GITPULSE_TOOLS_FILE = path.join("src-tauri", "src", "mcp", "devmap_parity.rs");
 const GUIDED_DOC_FILES = [
   path.join(".agents", "skills", "devmap", "SKILL.md"),
@@ -581,6 +584,7 @@ export function mcpContractParityRowsIn(devcouncil) {
     ),
   ];
 }
+const GITPULSE_CODEINTEL_FILE = path.join("src-tauri", "src", "codeintel", "mod.rs");
 
 /**
  * The quoted strings in the `[...]` that follows `declaration`, or null when
@@ -783,6 +787,835 @@ export function guidedToolsRowInRepo(repoRoot = REPO_ROOT) {
     }
   });
   return guidedToolsRow(gitpulseSource, docs);
+}
+
+/**
+ * Extracts the slice from `openIdx` (which must point at `openChar`) through
+ * its matching `closeChar`, skipping string literals. Returns null if balanced
+ * close is not found.
+ *
+ * @param {string} text
+ * @param {number} openIdx
+ * @param {string} openChar
+ * @param {string} closeChar
+ * @returns {{ body: string, end: number } | null}
+ */
+function extractBalanced(text, openIdx, openChar, closeChar) {
+  if (text[openIdx] !== openChar) return null;
+  let depth = 0;
+  let i = openIdx;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      i++;
+      while (i < text.length && text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+      i++;
+      continue;
+    }
+    if (ch === openChar) depth++;
+    else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) return { body: text.slice(openIdx + 1, i), end: i + 1 };
+    }
+    i++;
+  }
+  return null;
+}
+
+/**
+ * Splits a comma-separated list of top-level entries (ignoring commas inside
+ * `{}`, `[]`, `()`, or string literals).
+ *
+ * @param {string} text
+ * @returns {string[]}
+ */
+function splitTopLevel(text) {
+  /** @type {string[]} */
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      i++;
+      while (i < text.length && text[i] !== '"') i += text[i] === "\\" ? 2 : 1;
+      continue;
+    }
+    if (ch === "{" || ch === "[" || ch === "(") depth++;
+    else if (ch === "}" || ch === "]" || ch === ")") depth--;
+    else if (ch === "," && depth === 0) {
+      const piece = text.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
+ * Known Rust numeric/boolean constants shared between DevCouncil and Waylode.
+ *
+ * @param {string} expr
+ * @returns {number | boolean | undefined}
+ */
+function resolveRustScalar(expr) {
+  const cleaned = expr.trim().replace(/\s+as\s+[a-z0-9_]+$/i, "").replace(/^(?:u64|i64|f64|f32|usize)::from\((.+)\)$/, "$1").trim();
+  if (cleaned === "true") return true;
+  if (cleaned === "false") return false;
+  if (/^-?\d[\d_]*(?:\.\d[\d_]*)?$/.test(cleaned)) return Number(cleaned.replace(/_/g, ""));
+  /** @type {Record<string, number>} */
+  const known = {
+    "devmap_query::MAX_TOKEN_BUDGET": 100_000,
+    "MAX_TOKEN_BUDGET": 100_000,
+    "BUDGET_MAX": 200_000,
+    "devmap_query::Budget::EXPLORE": 8000,
+    "devmap_query::ASK_DEFAULT_MIN_CONFIDENCE": 1.0,
+    "devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE": 0.5,
+    "devmap_query::MAX_NEIGHBOR_TARGETS": 16,
+    "crate::codeintel::MAX_NEIGHBOR_TARGETS": 16,
+    "crate::protocol::MAX_EXPLORE_LIMIT": 100,
+    "MCP_DEFAULT_WALK_DEPTH": 3,
+    "u32::MAX": 4294967295,
+  };
+  return known[cleaned];
+}
+
+/**
+ * @typedef {{ min?: number, max?: number, default?: number | boolean, enum?: string[], minItems?: number, maxItems?: number }} PropConstraint
+ * @typedef {{ properties: string[], required: string[], constraints: Record<string, PropConstraint> }} StaticToolSchema
+ */
+
+/**
+ * Parses top-level `"key": expr` pairs inside a `json!({ ... })` object body.
+ *
+ * @param {string} objBody
+ * @returns {Array<[string, string]>}
+ */
+function parseJsonObjectEntries(objBody) {
+  /** @type {Array<[string, string]>} */
+  const entries = [];
+  for (const part of splitTopLevel(objBody)) {
+    const match = /^"([^"]+)"\s*:\s*([\s\S]+)$/.exec(part);
+    if (match) entries.push([match[1], match[2].trim()]);
+  }
+  return entries;
+}
+
+/**
+ * Extracts normalized bounds/defaults from an upstream property expression in
+ * `devmap-serve/src/mcp.rs`.
+ *
+ * @param {string} expr
+ * @returns {PropConstraint}
+ */
+function parseUpstreamPropConstraint(expr) {
+  /** @type {PropConstraint} */
+  const out = {};
+  const trimmed = expr.trim();
+  const budgetCall = /^(?:fan_out_)?budget_prop\(([^)]+)\)$/.exec(trimmed);
+  if (budgetCall) {
+    out.min = 1;
+    out.max = 100_000;
+    const def = resolveRustScalar(budgetCall[1]);
+    if (typeof def === "number") out.default = def;
+    return out;
+  }
+  const depthCall = /^depth_prop\(([^)]+)\)$/.exec(trimmed);
+  if (depthCall) {
+    out.min = 1;
+    out.max = 64;
+    const def = resolveRustScalar(depthCall[1]);
+    if (typeof def === "number") out.default = def;
+    return out;
+  }
+  if (/^confidence_prop\(\s*\)$/.test(trimmed)) {
+    out.min = 0;
+    out.max = 1;
+    out.default = 0;
+    return out;
+  }
+  const confDefault = /^confidence_prop_defaulting\(([\s\S]+)\)$/.exec(trimmed);
+  if (confDefault) {
+    out.min = 0;
+    out.max = 1;
+    const def = resolveRustScalar(confDefault[1]);
+    if (typeof def === "number") out.default = def;
+    return out;
+  }
+  if (/^rung_prop\(\s*\)$/.test(trimmed)) {
+    out.enum = ["deterministic", "high", "speculative"];
+    return out;
+  }
+  if (trimmed.startsWith("{")) {
+    const balanced = extractBalanced(trimmed, 0, "{", "}");
+    if (balanced) {
+      for (const [k, v] of parseJsonObjectEntries(balanced.body)) {
+        if (k === "minimum") {
+          const n = resolveRustScalar(v);
+          if (typeof n === "number") out.min = n;
+        } else if (k === "maximum") {
+          const n = resolveRustScalar(v);
+          if (typeof n === "number") out.max = n;
+        } else if (k === "default") {
+          const d = resolveRustScalar(v);
+          if (typeof d === "number" || typeof d === "boolean") out.default = d;
+        } else if (k === "minItems") {
+          const n = resolveRustScalar(v);
+          if (typeof n === "number") out.minItems = n;
+        } else if (k === "maxItems") {
+          const n = resolveRustScalar(v);
+          if (typeof n === "number") out.maxItems = n;
+        } else if (k === "enum" && v.startsWith("[")) {
+          const arr = extractBalanced(v, 0, "[", "]");
+          if (arr) out.enum = [...arr.body.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Parses upstream `devmap-serve/src/mcp.rs` (`TOOLS` + `fn describe`) into per-tool
+ * properties, required fields, and key bounds/defaults.
+ *
+ * @param {string} source
+ * @returns {Record<string, StaticToolSchema> | null}
+ */
+export function upstreamToolSchemas(source) {
+  const code = withoutComments(source);
+  const toolsOpen = /\bconst\s+TOOLS\b[^=]*=\s*&\[/.exec(code);
+  if (!toolsOpen) return null;
+  const toolsBlock = extractBalanced(code, toolsOpen.index + toolsOpen[0].length - 1, "[", "]");
+  if (!toolsBlock) return null;
+  /** @type {Array<[string, string]>} */
+  const toolPairs = [...toolsBlock.body.matchAll(/\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)/g)].map((m) => [m[1], m[2]]);
+  if (toolPairs.length === 0) return null;
+
+  const describeHead = /\bfn\s+describe\s*\(\s*cmd\s*:\s*&str\s*\)/.exec(code);
+  if (!describeHead) return null;
+  const braceIdx = code.indexOf("{", describeHead.index + describeHead[0].length);
+  if (braceIdx === -1) return null;
+  const describeBlock = extractBalanced(code, braceIdx, "{", "}");
+  if (!describeBlock) return null;
+
+  /** @type {Record<string, StaticToolSchema>} */
+  const byTag = {};
+  const armRe = /"([a-z0-9_]+)"\s*=>\s*\(/g;
+  for (let m = armRe.exec(describeBlock.body); m !== null; m = armRe.exec(describeBlock.body)) {
+    const tag = m[1];
+    const tuple = extractBalanced(describeBlock.body, m.index + m[0].length - 1, "(", ")");
+    if (!tuple) continue;
+    const jsonMatch = /json!\s*\(\s*\{/.exec(tuple.body);
+    if (!jsonMatch) continue;
+    const objIdx = jsonMatch.index + jsonMatch[0].length - 1;
+    const obj = extractBalanced(tuple.body, objIdx, "{", "}");
+    if (!obj) continue;
+
+    /** @type {string[]} */
+    const properties = [];
+    /** @type {string[]} */
+    const required = [];
+    /** @type {Record<string, PropConstraint>} */
+    const constraints = {};
+
+    for (const [key, val] of parseJsonObjectEntries(obj.body)) {
+      if (key === "properties" && val.startsWith("{")) {
+        const propsObj = extractBalanced(val, 0, "{", "}");
+        if (!propsObj) continue;
+        for (const [propName, propExpr] of parseJsonObjectEntries(propsObj.body)) {
+          if (propName === "repo_path") continue;
+          properties.push(propName);
+          const c = parseUpstreamPropConstraint(propExpr);
+          if (Object.keys(c).length > 0) constraints[propName] = c;
+        }
+      } else if (key === "required" && val.startsWith("[")) {
+        const reqArr = extractBalanced(val, 0, "[", "]");
+        if (!reqArr) continue;
+        for (const rm of reqArr.body.matchAll(/"([^"]+)"/g)) {
+          if (rm[1] !== "repo_path") required.push(rm[1]);
+        }
+      }
+    }
+    byTag[tag] = { properties: properties.sort(), required: required.sort(), constraints };
+  }
+
+  /** @type {Record<string, StaticToolSchema>} */
+  const out = {};
+  for (const [toolName, tag] of toolPairs) {
+    if (byTag[tag]) out[toolName] = byTag[tag];
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Extracts the top-level JSON keys emitted by `IpcCommand::Status` in
+ * `devmap-serve/src/protocol.rs`.
+ *
+ * @param {string} source
+ * @returns {string[] | null}
+ */
+export function upstreamStatusFields(source) {
+  const code = withoutComments(source);
+  const armRe = /IpcCommand::Status\s*=>\s*\{/g;
+  for (let m = armRe.exec(code); m !== null; m = armRe.exec(code)) {
+    const block = extractBalanced(code, m.index + m[0].length - 1, "{", "}");
+    if (!block) continue;
+    const jsonMatch = /json!\s*\(\s*\{/.exec(block.body);
+    if (!jsonMatch) continue;
+    const obj = extractBalanced(block.body, jsonMatch.index + jsonMatch[0].length - 1, "{", "}");
+    if (!obj) continue;
+    const keys = parseJsonObjectEntries(obj.body).map(([k]) => k);
+    if (keys.length > 0) return keys;
+  }
+  return null;
+}
+
+/**
+ * Extracts a `PropConstraint` from a `Spec::*` call expression in
+ * `src-tauri/src/mcp/devmap_parity.rs`.
+ *
+ * @param {string} expr
+ * @param {Record<string, PropConstraint>} helperSpecs
+ * @param {Record<string, string[]>} stringLists
+ * @returns {PropConstraint}
+ */
+function parseGitpulseSpecConstraint(expr, helperSpecs, stringLists) {
+  const trimmed = expr.trim();
+  const helperCall = /^([a-z0-9_]+)\(\s*\)$/.exec(trimmed);
+  if (helperCall && helperSpecs[helperCall[1]]) return { ...helperSpecs[helperCall[1]] };
+
+  const confDefault = /^confidence_spec_defaulting\(([\s\S]+)\)$/.exec(trimmed);
+  if (confDefault) {
+    /** @type {PropConstraint} */
+    const out = { min: 0, max: 1 };
+    const def = resolveRustScalar(confDefault[1]);
+    if (typeof def === "number") out.default = def;
+    return out;
+  }
+
+  const intDefault = /^Spec::int_default\(([\s\S]+)\)$/.exec(trimmed);
+  if (intDefault) {
+    const args = splitTopLevel(intDefault[1]);
+    /** @type {PropConstraint} */
+    const out = {};
+    const min = args[1] !== undefined ? resolveRustScalar(args[1]) : undefined;
+    const max = args[2] !== undefined ? resolveRustScalar(args[2]) : undefined;
+    const def = args[3] !== undefined ? resolveRustScalar(args[3]) : undefined;
+    if (typeof min === "number") out.min = min;
+    if (typeof max === "number") out.max = max;
+    if (typeof def === "number") out.default = def;
+    return out;
+  }
+
+  const intSpec = /^Spec::int\(([\s\S]+)\)$/.exec(trimmed);
+  if (intSpec) {
+    const args = splitTopLevel(intSpec[1]);
+    /** @type {PropConstraint} */
+    const out = {};
+    const min = args[1] !== undefined ? resolveRustScalar(args[1]) : undefined;
+    const max = args[2] !== undefined ? resolveRustScalar(args[2]) : undefined;
+    if (typeof min === "number") out.min = min;
+    if (typeof max === "number") out.max = max;
+    return out;
+  }
+
+  const numDefault = /^Spec::num_default\(([\s\S]+)\)$/.exec(trimmed);
+  if (numDefault) {
+    const args = splitTopLevel(numDefault[1]);
+    /** @type {PropConstraint} */
+    const out = {};
+    const min = args[1] !== undefined ? resolveRustScalar(args[1]) : undefined;
+    const max = args[2] !== undefined ? resolveRustScalar(args[2]) : undefined;
+    const def = args[3] !== undefined ? resolveRustScalar(args[3]) : undefined;
+    if (typeof min === "number") out.min = min;
+    if (typeof max === "number") out.max = max;
+    if (typeof def === "number") out.default = def;
+    return out;
+  }
+
+  const flagDefault = /^Spec::flag_default\(([\s\S]+)\)$/.exec(trimmed);
+  if (flagDefault) {
+    const args = splitTopLevel(flagDefault[1]);
+    const def = args[1] !== undefined ? resolveRustScalar(args[1]) : undefined;
+    return typeof def === "boolean" ? { default: def } : {};
+  }
+
+  const oneOf = /^Spec::one_of\(([\s\S]+)\)$/.exec(trimmed);
+  if (oneOf) {
+    const args = splitTopLevel(oneOf[1]);
+    const listExpr = args[1]?.trim() ?? "";
+    if (stringLists[listExpr]) return { enum: [...stringLists[listExpr]] };
+    const inline = /&\[([\s\S]+)\]/.exec(listExpr);
+    if (inline) return { enum: [...inline[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]) };
+  }
+
+  const strArray = /^Spec::StrArray\s*\{([\s\S]+)\}$/.exec(trimmed);
+  if (strArray) {
+    /** @type {PropConstraint} */
+    const out = {};
+    for (const entry of splitTopLevel(strArray[1])) {
+      const m = /^([a-z0-9_]+)\s*:\s*([\s\S]+)$/.exec(entry);
+      if (!m) continue;
+      if (m[1] === "min_items") {
+        const n = resolveRustScalar(m[2]);
+        if (typeof n === "number") out.minItems = n;
+      } else if (m[1] === "max_items") {
+        const n = resolveRustScalar(m[2]);
+        if (typeof n === "number") out.maxItems = n;
+      }
+    }
+    return out;
+  }
+
+  if (/^budget_spec\(\s*\)$/.test(trimmed)) return { min: 1, max: 200_000 };
+  return {};
+}
+
+/**
+ * Parses Waylode's `src-tauri/src/mcp/devmap_parity.rs` (`tool_args!` structs
+ * and `tool_definitions()`) into per-tool properties, required fields, and key
+ * bounds/defaults (excluding Waylode's shared `repo_path`).
+ *
+ * @param {string} source
+ * @returns {Record<string, StaticToolSchema> | null}
+ */
+export function gitpulseToolSchemas(source) {
+  const code = withoutComments(source);
+
+  /** @type {Record<string, string[]>} */
+  const stringLists = {};
+  const listRe = /\bconst\s+([A-Z0-9_]+)\s*:\s*&\[&str\]\s*=\s*&\[/g;
+  for (let m = listRe.exec(code); m !== null; m = listRe.exec(code)) {
+    const block = extractBalanced(code, m.index + m[0].length - 1, "[", "]");
+    if (block) stringLists[m[1]] = [...block.body.matchAll(/"([^"]+)"/g)].map((x) => x[1]);
+  }
+
+  /** @type {Record<string, PropConstraint>} */
+  const helperSpecs = {};
+  const fnRe = /\bfn\s+([a-z0-9_]+)\s*\(\s*\)\s*->\s*Spec\s*\{/g;
+  for (let m = fnRe.exec(code); m !== null; m = fnRe.exec(code)) {
+    const block = extractBalanced(code, m.index + m[0].length - 1, "{", "}");
+    if (!block) continue;
+    const c = parseGitpulseSpecConstraint(block.body.trim(), helperSpecs, stringLists);
+    if (Object.keys(c).length > 0) helperSpecs[m[1]] = c;
+  }
+
+  /** @type {Record<string, StaticToolSchema>} */
+  const structs = {
+    RepoArgs: { properties: [], required: [], constraints: {} },
+  };
+  const macroRe = /\btool_args!\s*\{/g;
+  for (let m = macroRe.exec(code); m !== null; m = macroRe.exec(code)) {
+    const block = extractBalanced(code, m.index + m[0].length - 1, "{", "}");
+    if (!block) continue;
+    const structHead = /\bstruct\s+([A-Za-z0-9_]+)\s*\{/.exec(block.body);
+    if (!structHead) continue;
+    const fieldsBlock = extractBalanced(block.body, structHead.index + structHead[0].length - 1, "{", "}");
+    if (!fieldsBlock) continue;
+
+    /** @type {string[]} */
+    const properties = [];
+    /** @type {string[]} */
+    const required = [];
+    /** @type {Record<string, PropConstraint>} */
+    const constraints = {};
+
+    for (const entry of splitTopLevel(fieldsBlock.body)) {
+      const fm = /^([a-z0-9_]+)\s*:\s*([^=]+?)\s*=\s*([\s\S]+)$/.exec(entry);
+      if (!fm) continue;
+      const [, fieldName, fieldType, specExpr] = fm;
+      if (fieldName === "repo_path") continue;
+      properties.push(fieldName);
+      if (!fieldType.trim().startsWith("Option<")) required.push(fieldName);
+      const c = parseGitpulseSpecConstraint(specExpr, helperSpecs, stringLists);
+      if (Object.keys(c).length > 0) constraints[fieldName] = c;
+    }
+    structs[structHead[1]] = { properties: properties.sort(), required: required.sort(), constraints };
+  }
+
+  const defsHead = /\bfn\s+tool_definitions\s*\(\s*\)/.exec(code);
+  if (!defsHead) return null;
+  const defsBrace = code.indexOf("{", defsHead.index + defsHead[0].length);
+  if (defsBrace === -1) return null;
+  const defsBlock = extractBalanced(code, defsBrace, "{", "}");
+  if (!defsBlock) return null;
+
+  /** @type {Record<string, StaticToolSchema>} */
+  const out = {};
+  const toolRe = /\btool\s*\(/g;
+  for (let m = toolRe.exec(defsBlock.body); m !== null; m = toolRe.exec(defsBlock.body)) {
+    const call = extractBalanced(defsBlock.body, m.index + m[0].length - 1, "(", ")");
+    if (!call) continue;
+    const args = splitTopLevel(call.body);
+    const nameMatch = /^"([^"]+)"$/.exec(args[0]?.trim() ?? "");
+    const schemaMatch = /^([A-Za-z0-9_]+)::(?:properties|schema)\(\s*\)$/.exec(args[3]?.trim() ?? args[2]?.trim() ?? "");
+    if (!nameMatch || !schemaMatch) continue;
+    const structSchema = structs[schemaMatch[1]];
+    if (structSchema) out[nameMatch[1]] = structSchema;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Extracts the top-level JSON keys emitted by `pub fn status_upstream` in
+ * `src-tauri/src/codeintel/mod.rs`.
+ *
+ * @param {string} source
+ * @returns {string[] | null}
+ */
+export function gitpulseStatusFields(source) {
+  const code = withoutComments(source);
+  const fnHead = /\bpub\s+fn\s+status_upstream\s*\(/.exec(code);
+  if (!fnHead) return null;
+  const braceIdx = code.indexOf("{", fnHead.index + fnHead[0].length);
+  if (braceIdx === -1) return null;
+  const block = extractBalanced(code, braceIdx, "{", "}");
+  if (!block) return null;
+  const jsonRe = /json!\s*\(\s*\{/g;
+  for (let m = jsonRe.exec(block.body); m !== null; m = jsonRe.exec(block.body)) {
+    const obj = extractBalanced(block.body, m.index + m[0].length - 1, "{", "}");
+    if (!obj) continue;
+    const keys = parseJsonObjectEntries(obj.body).map(([k]) => k);
+    if (keys.includes("generation_id")) return keys;
+  }
+  return null;
+}
+
+/**
+ * Compares two constraint objects (upstream vs Waylode) and returns a list of
+ * human-readable drift descriptions.
+ *
+ * @param {string} toolName
+ * @param {string} propName
+ * @param {PropConstraint} upstream
+ * @param {PropConstraint} ours
+ * @returns {string[]}
+ */
+function diffConstraints(toolName, propName, upstream, ours) {
+  /** @type {string[]} */
+  const diffs = [];
+  const prefix = `${toolName}.${propName}`;
+  if (upstream.min !== undefined && ours.min !== upstream.min) {
+    diffs.push(`${prefix} minimum ${ours.min ?? "unset"} != upstream ${upstream.min}`);
+  }
+  if (upstream.max !== undefined && ours.max !== upstream.max) {
+    diffs.push(`${prefix} maximum ${ours.max ?? "unset"} != upstream ${upstream.max}`);
+  }
+  if (upstream.default !== undefined && ours.default !== upstream.default) {
+    diffs.push(`${prefix} default ${JSON.stringify(ours.default ?? null)} != upstream ${JSON.stringify(upstream.default)}`);
+  }
+  if (upstream.minItems !== undefined && ours.minItems !== upstream.minItems) {
+    diffs.push(`${prefix} minItems ${ours.minItems ?? "unset"} != upstream ${upstream.minItems}`);
+  }
+  if (upstream.maxItems !== undefined && ours.maxItems !== upstream.maxItems) {
+    diffs.push(`${prefix} maxItems ${ours.maxItems ?? "unset"} != upstream ${upstream.maxItems}`);
+  }
+  if (upstream.enum !== undefined) {
+    const oursEnum = ours.enum ? [...ours.enum].sort().join(",") : "";
+    const upEnum = [...upstream.enum].sort().join(",");
+    if (oursEnum !== upEnum) {
+      diffs.push(`${prefix} enum [${oursEnum || "unset"}] != upstream [${upEnum}]`);
+    }
+  }
+  return diffs;
+}
+
+/**
+ * Compares Waylode's static devmap tool schemas and `devmap_status` response
+ * fields against upstream `devmap-serve`.
+ *
+ * @param {{ tools: Record<string, StaticToolSchema> | null, statusFields: string[] | null }} gitpulse
+ * @param {{ tools: Record<string, StaticToolSchema>, statusFields: string[] } | { error: string }} upstream
+ * @returns {Row}
+ */
+export function toolSchemasRow(gitpulse, upstream) {
+  const reader = TOOL_SCHEMAS_READER;
+  if (gitpulse.tools === null) return { reader, verdict: "unverifiable", detail: `no tool schemas parsed from ${GITPULSE_TOOLS_FILE}` };
+  if (gitpulse.statusFields === null) return { reader, verdict: "unverifiable", detail: `no status_upstream fields parsed from ${GITPULSE_CODEINTEL_FILE}` };
+  if ("error" in upstream) return { reader, verdict: "unverifiable", detail: `upstream schemas unreadable: ${upstream.error}` };
+
+  /** @type {string[]} */
+  const diffs = [];
+  const toolNames = Object.keys(gitpulse.tools).sort();
+  for (const name of toolNames) {
+    const ours = gitpulse.tools[name];
+    const up = upstream.tools[name];
+    if (!up) {
+      diffs.push(`${name}: not in upstream describe()`);
+      continue;
+    }
+    const upProps = new Set(up.properties);
+    const ourProps = new Set(ours.properties);
+    for (const p of up.properties) {
+      if (!ourProps.has(p)) diffs.push(`${name}: missing property "${p}"`);
+    }
+    for (const p of ours.properties) {
+      if (!upProps.has(p)) diffs.push(`${name}: extra property "${p}"`);
+    }
+    const upReq = up.required.join(",");
+    const ourReq = ours.required.join(",");
+    if (upReq !== ourReq) {
+      diffs.push(`${name}: required [${ourReq}] != upstream [${upReq}]`);
+    }
+    for (const p of up.properties) {
+      if (!ourProps.has(p)) continue;
+      diffs.push(...diffConstraints(name, p, up.constraints[p] ?? {}, ours.constraints[p] ?? {}));
+    }
+  }
+
+  const ourStatus = new Set(gitpulse.statusFields);
+  const missingStatus = upstream.statusFields.filter((f) => !ourStatus.has(f));
+  if (missingStatus.length > 0) {
+    diffs.push(`devmap_status: missing upstream fields ${missingStatus.join(", ")}`);
+  }
+
+  if (diffs.length > 0) {
+    return { reader, verdict: "stale", detail: diffs.join("; ") };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `${toolNames.length} tool schemas and ${upstream.statusFields.length} status fields match devmap-serve`,
+  };
+}
+
+/**
+ * Static schema & status-field parity row for a DevCouncil checkout at `rev`.
+ *
+ * @param {string} devcouncil
+ * @param {string | null} rev
+ * @param {typeof spawnSync} [run]
+ * @returns {Row}
+ */
+export function toolSchemasRowAt(devcouncil, rev, run = spawnSync) {
+  /** @type {Record<string, StaticToolSchema> | null} */
+  let ourTools = null;
+  /** @type {string[] | null} */
+  let ourStatus = null;
+  try {
+    ourTools = gitpulseToolSchemas(readFileSync(path.join(REPO_ROOT, GITPULSE_TOOLS_FILE), "utf8"));
+  } catch {
+    // handled as unverifiable by toolSchemasRow
+  }
+  try {
+    ourStatus = gitpulseStatusFields(readFileSync(path.join(REPO_ROOT, GITPULSE_CODEINTEL_FILE), "utf8"));
+  } catch {
+    // handled as unverifiable by toolSchemasRow
+  }
+  if (rev === null) {
+    return toolSchemasRow({ tools: ourTools, statusFields: ourStatus }, { error: "VENDOR.json names no DevCouncil commit for devmap-query" });
+  }
+  const mcpShown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  if (mcpShown.error || mcpShown.status !== 0) {
+    return toolSchemasRow(
+      { tools: ourTools, statusFields: ourStatus },
+      { error: `git show ${rev}:${OWNER_PREFIX}/${UPSTREAM_TOOLS_FILE} failed: ${(mcpShown.error?.message || String(mcpShown.stderr)).trim()}` },
+    );
+  }
+  const protoShown = run("git", ["show", `${rev}:${OWNER_PREFIX}/${UPSTREAM_PROTOCOL_FILE}`], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
+  if (protoShown.error || protoShown.status !== 0) {
+    return toolSchemasRow(
+      { tools: ourTools, statusFields: ourStatus },
+      { error: `git show ${rev}:${OWNER_PREFIX}/${UPSTREAM_PROTOCOL_FILE} failed: ${(protoShown.error?.message || String(protoShown.stderr)).trim()}` },
+    );
+  }
+  const upTools = upstreamToolSchemas(String(mcpShown.stdout));
+  if (upTools === null) {
+    return toolSchemasRow({ tools: ourTools, statusFields: ourStatus }, { error: `no describe() schemas in ${UPSTREAM_TOOLS_FILE} at ${rev.slice(0, 8)}` });
+  }
+  const upStatus = upstreamStatusFields(String(protoShown.stdout));
+  if (upStatus === null) {
+    return toolSchemasRow({ tools: ourTools, statusFields: ourStatus }, { error: `no IpcCommand::Status fields in ${UPSTREAM_PROTOCOL_FILE} at ${rev.slice(0, 8)}` });
+  }
+  return toolSchemasRow({ tools: ourTools, statusFields: ourStatus }, { tools: upTools, statusFields: upStatus });
+}
+
+/**
+ * Spawns an MCP stdio server and returns its `tools/list` result keyed by tool name.
+ *
+ * @param {string} bin
+ * @param {string[]} args
+ * @param {number} timeoutMs
+ * @returns {Promise<{ tools: Record<string, any> } | { error: string }>}
+ */
+export function probeToolsList(bin, args, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = "";
+    let stderr = "";
+    const child = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+
+    /** @param {{ tools: Record<string, any> } | { error: string }} result */
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill();
+      } catch {
+        // already exited
+      }
+      resolve(result);
+    };
+
+    const timer = setTimeout(() => {
+      finish({ error: `timed out after ${timeoutMs}ms waiting for tools/list` });
+    }, timeoutMs);
+
+    child.on("error", (err) => finish({ error: err.message }));
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length < 4096) stderr += chunk;
+    });
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("{")) continue;
+        let msg;
+        try {
+          msg = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (msg?.id === 2) {
+          if (msg.error) {
+            finish({ error: `tools/list error: ${msg.error.message ?? JSON.stringify(msg.error)}` });
+            return;
+          }
+          const list = msg?.result?.tools;
+          if (!Array.isArray(list)) {
+            finish({ error: "tools/list reply had no tools array" });
+            return;
+          }
+          /** @type {Record<string, any>} */
+          const tools = {};
+          for (const t of list) {
+            if (typeof t?.name === "string") tools[t.name] = t;
+          }
+          finish({ tools });
+          return;
+        }
+      }
+    });
+    child.on("close", (code) => {
+      if (!settled) {
+        const detail = stderr.trim() ? `: ${stderr.trim()}` : "";
+        finish({ error: `exited with code ${code ?? "null"} before tools/list reply${detail}` });
+      }
+    });
+
+    const init = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "check-schema-parity", version: "1.0.0" } },
+    });
+    const initialized = JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" });
+    const listReq = JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+    child.stdin.write(`${init}\n${initialized}\n${listReq}\n`);
+  });
+}
+
+/**
+ * Compares live `tools/list` definitions for every `devmap_*` tool served by
+ * `waylode-mcp` against `devmap mcp`.
+ *
+ * @param {Record<string, any>} waylodeTools
+ * @param {Record<string, any>} devmapTools
+ * @returns {string[]}
+ */
+export function compareLiveToolsList(waylodeTools, devmapTools) {
+  /** @type {string[]} */
+  const diffs = [];
+  const shared = Object.keys(waylodeTools).filter((name) => name.startsWith("devmap_")).sort();
+  if (shared.length === 0) {
+    diffs.push("waylode-mcp published no devmap_* tools");
+    return diffs;
+  }
+  for (const name of shared) {
+    const ours = waylodeTools[name]?.inputSchema;
+    const up = devmapTools[name]?.inputSchema;
+    if (!up) {
+      diffs.push(`${name}: absent from devmap mcp tools/list`);
+      continue;
+    }
+    const ourProps = ours?.properties ?? {};
+    const upProps = up?.properties ?? {};
+    const ourKeys = Object.keys(ourProps).filter((k) => k !== "repo_path").sort();
+    const upKeys = Object.keys(upProps).filter((k) => k !== "repo_path").sort();
+    for (const k of upKeys) {
+      if (!(k in ourProps)) diffs.push(`${name}: missing property "${k}"`);
+    }
+    for (const k of ourKeys) {
+      if (!(k in upProps)) diffs.push(`${name}: extra property "${k}"`);
+    }
+    const ourReq = (Array.isArray(ours?.required) ? ours.required : []).filter((k) => k !== "repo_path").sort().join(",");
+    const upReq = (Array.isArray(up?.required) ? up.required : []).filter((k) => k !== "repo_path").sort().join(",");
+    if (ourReq !== upReq) {
+      diffs.push(`${name}: required [${ourReq}] != devmap [${upReq}]`);
+    }
+    for (const k of upKeys) {
+      if (!(k in ourProps)) continue;
+      const op = ourProps[k] ?? {};
+      const upP = upProps[k] ?? {};
+      if (upP.type !== undefined && op.type !== upP.type) {
+        diffs.push(`${name}.${k}: type ${JSON.stringify(op.type)} != devmap ${JSON.stringify(upP.type)}`);
+      }
+      if (upP.default !== undefined && op.default !== upP.default) {
+        diffs.push(`${name}.${k}: default ${JSON.stringify(op.default)} != devmap ${JSON.stringify(upP.default)}`);
+      }
+      if (Array.isArray(upP.enum)) {
+        const oe = Array.isArray(op.enum) ? [...op.enum].sort().join(",") : "";
+        const ue = [...upP.enum].sort().join(",");
+        if (oe !== ue) diffs.push(`${name}.${k}: enum [${oe || "unset"}] != devmap [${ue}]`);
+      }
+      for (const bound of ["minimum", "maximum", "minItems", "maxItems", "minLength", "maxLength"]) {
+        if (upP[bound] !== undefined && op[bound] !== upP[bound]) {
+          diffs.push(`${name}.${k}: ${bound} ${op[bound] ?? "unset"} != devmap ${upP[bound]}`);
+        }
+      }
+    }
+  }
+  return diffs;
+}
+
+/**
+ * Live `tools/list` comparison row when both `devmap` and `waylode-mcp` binaries
+ * are installed. Reports `absent` when either binary is missing, `unverifiable`
+ * when either server fails to answer, `stale` on any schema drift, and `match`
+ * only when all shared `devmap_*` schemas agree.
+ *
+ * @param {string | null} devmapBin
+ * @param {string | null} waylodeBin
+ * @param {number} [timeoutMs]
+ * @returns {Promise<Row>}
+ */
+export async function liveToolsListRow(devmapBin, waylodeBin, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const reader = LIVE_TOOLS_LIST_READER;
+  const hasDevmap = devmapBin !== null && existsSync(devmapBin);
+  const hasWaylode = waylodeBin !== null && existsSync(waylodeBin);
+  if (!hasDevmap && !hasWaylode) return { reader, verdict: "absent", detail: "neither devmap nor waylode-mcp on PATH" };
+  if (!hasDevmap) return { reader, verdict: "absent", detail: "devmap not on PATH" };
+  if (!hasWaylode) return { reader, verdict: "absent", detail: `${SERVER_BIN} not on PATH` };
+
+  const [waylodeRes, devmapRes] = await Promise.all([
+    probeToolsList(waylodeBin, [], timeoutMs),
+    probeToolsList(devmapBin, ["mcp"], timeoutMs),
+  ]);
+  if ("error" in waylodeRes) return { reader, verdict: "unverifiable", detail: `${waylodeBin}: ${waylodeRes.error}` };
+  if ("error" in devmapRes) return { reader, verdict: "unverifiable", detail: `${devmapBin} mcp: ${devmapRes.error}` };
+
+  const diffs = compareLiveToolsList(waylodeRes.tools, devmapRes.tools);
+  if (diffs.length > 0) return { reader, verdict: "stale", detail: diffs.join("; ") };
+  const count = Object.keys(waylodeRes.tools).filter((n) => n.startsWith("devmap_")).length;
+  return { reader, verdict: "match", detail: `${count} shared devmap_* tools match live tools/list` };
 }
 
 /**
@@ -1196,9 +2029,12 @@ export async function collect({ app, timeoutMs, env = process.env }) {
 
   const rows = readings.map((reading) => judge(owner, reading, registry));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
-  rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
+  const vendoredRev = vendoredDevmapRev();
+  rows.push(toolNamesRowAt(devcouncil, vendoredRev));
+  rows.push(toolSchemasRowAt(devcouncil, vendoredRev));
   rows.push(...mcpContractParityRowsIn(devcouncil));
   rows.push(guidedToolsRowInRepo());
+  rows.push(await liveToolsListRow(resolveOnPath("devmap"), waylodeOnPath, timeoutMs));
   return { owner, ownerError: null, devcouncil, registry, rows };
 }
 

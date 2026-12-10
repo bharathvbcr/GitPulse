@@ -225,15 +225,49 @@ pub(crate) fn firebase_program() -> String {
     }
 }
 
-/// Bounded probe for the `firebase` CLI.
+static FIREBASE_CLI_PROBES: crate::tool_capability::BinaryProbeCache<FirebaseCliProbe> =
+    crate::tool_capability::BinaryProbeCache::new();
+static FIREBASE_ROLLOUT_PROBES: crate::tool_capability::BinaryProbeCache<FirebaseCapability> =
+    crate::tool_capability::BinaryProbeCache::new();
+
+/// Resolves the `firebase` program to an absolute file path when possible so
+/// [`crate::tool_capability::BinaryProbeCache`] can stamp it with size and
+/// mtime. A missing binary stays uncached so installing it or setting
+/// `GITPULSE_FIREBASE_BIN` is seen immediately.
+fn resolved_firebase_program() -> String {
+    let raw = firebase_program();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let path = crate::engine::process::extended_child_path(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    );
+    crate::engine::process::resolve_spawn_program_with(&raw, path.as_deref(), home.as_deref())
+}
+
+/// Bounded probe for the `firebase` CLI, cached per resolved binary stamp when
+/// positive.
 ///
 /// Routed through `capture_command` for the same reason `gh_cli_present` is: a
 /// raw `Command::output()` would block forever on a hung CLI (a stale
 /// credential helper, a stuck network mount) and freeze the panel that called
 /// it. Success is treated as presence; the reason distinguishes the two ways
-/// absence happens.
+/// absence happens. Failed or missing probes are never cached so installing the
+/// CLI or setting `GITPULSE_FIREBASE_BIN` takes effect immediately.
 pub fn firebase_cli_probe() -> FirebaseCliProbe {
-    firebase_cli_probe_with(spawn_firebase)
+    let resolved = resolved_firebase_program();
+    firebase_cli_probe_cached(&FIREBASE_CLI_PROBES, &resolved, spawn_firebase)
+}
+
+fn firebase_cli_probe_cached(
+    cache: &crate::tool_capability::BinaryProbeCache<FirebaseCliProbe>,
+    resolved_program: &str,
+    run: impl FnOnce(&FirebaseSpawn) -> Result<CapturedOutput, CommandError>,
+) -> FirebaseCliProbe {
+    cache.get_or_probe(resolved_program, || {
+        let probe = firebase_cli_probe_with(run);
+        let cacheable = probe.present;
+        (probe, cacheable)
+    })
 }
 
 /// Where the probes run from: a directory that always exists and that the
@@ -400,7 +434,25 @@ fn help_lists_rollout_listing(help: &str) -> bool {
 const ROLLOUTS_GROUP_HELP: &[&str] = &["apphosting:rollouts", "--help"];
 
 fn probe_rollout_listing(cli_present: bool) -> FirebaseCapability {
-    probe_rollout_listing_with(cli_present, spawn_firebase)
+    if !cli_present {
+        return FirebaseCapability::unchecked(
+            "The Firebase CLI could not be run, so what it supports is unknown.",
+        );
+    }
+    let resolved = resolved_firebase_program();
+    probe_rollout_listing_cached(&FIREBASE_ROLLOUT_PROBES, &resolved, spawn_firebase)
+}
+
+fn probe_rollout_listing_cached(
+    cache: &crate::tool_capability::BinaryProbeCache<FirebaseCapability>,
+    resolved_program: &str,
+    run: impl FnOnce(&FirebaseSpawn) -> Result<CapturedOutput, CommandError>,
+) -> FirebaseCapability {
+    cache.get_or_probe(resolved_program, || {
+        let capability = probe_rollout_listing_with(true, run);
+        let cacheable = capability.checked;
+        (capability, cacheable)
+    })
 }
 
 /// [`probe_rollout_listing`] with its one invocation injectable.
@@ -571,43 +623,84 @@ pub fn parse_firebase_json_apphosting(source: &str) -> Result<bool, String> {
     Ok(root.get("apphosting").is_some())
 }
 
-/// Reads both config files and the CLI probe into one status.
+/// Reads both config files and, only when Firebase is configured, the CLI
+/// probes into one status.
 ///
 /// Never returns `Err` for a missing or malformed file: each becomes its own
 /// `*_error` so one unreadable file cannot blank the other's answer.
+/// Repositories without `.firebaserc` or `firebase.json` skip CLI probing
+/// entirely so opening the Remote view spawns zero `firebase` subprocesses.
 pub fn discover_firebase_projects(repo_path: &str) -> FirebaseStatus {
-    let cli = firebase_cli_probe();
-    let rollout_listing = probe_rollout_listing(cli.present);
-    let mut status = FirebaseStatus::empty(cli, rollout_listing);
+    discover_firebase_projects_with(repo_path, firebase_cli_probe, probe_rollout_listing)
+}
+
+fn discover_firebase_projects_with(
+    repo_path: &str,
+    cli_probe: impl FnOnce() -> FirebaseCliProbe,
+    rollout_probe: impl FnOnce(bool) -> FirebaseCapability,
+) -> FirebaseStatus {
+    let mut configured = false;
+    let mut projects = Vec::new();
+    let mut default_alias = None;
+    let mut projects_truncated = false;
+    let mut has_apphosting_config = false;
+    let mut firebaserc_error = None;
+    let mut firebasejson_error = None;
 
     match read_repo_config(repo_path, ".firebaserc") {
         Ok(Some(source)) => {
-            status.configured = true;
+            configured = true;
             match parse_firebaserc(&source) {
                 Ok(parsed) => {
-                    status.projects = parsed.aliases;
-                    status.default_alias = parsed.default_alias;
-                    status.projects_truncated = parsed.truncated;
+                    projects = parsed.aliases;
+                    default_alias = parsed.default_alias;
+                    projects_truncated = parsed.truncated;
                 }
-                Err(error) => status.firebaserc_error = Some(error),
+                Err(error) => firebaserc_error = Some(error),
             }
         }
         Ok(None) => {}
-        Err(error) => status.firebaserc_error = Some(error.into_message()),
+        Err(error) => firebaserc_error = Some(error.into_message()),
     }
 
     match read_repo_config(repo_path, "firebase.json") {
         Ok(Some(source)) => {
-            status.configured = true;
+            configured = true;
             match parse_firebase_json_apphosting(&source) {
-                Ok(has) => status.has_apphosting_config = has,
-                Err(error) => status.firebasejson_error = Some(error),
+                Ok(has) => has_apphosting_config = has,
+                Err(error) => firebasejson_error = Some(error),
             }
         }
         Ok(None) => {}
-        Err(error) => status.firebasejson_error = Some(error.into_message()),
+        Err(error) => firebasejson_error = Some(error.into_message()),
     }
 
+    let (cli, rollout_listing) = if configured {
+        let cli = cli_probe();
+        let rollout_listing = rollout_probe(cli.present);
+        (cli, rollout_listing)
+    } else {
+        (
+            FirebaseCliProbe {
+                present: false,
+                program: firebase_program(),
+                version: None,
+                reason: None,
+                failure: None,
+                attempt: None,
+            },
+            FirebaseCapability::unchecked("Firebase is not configured in this repository."),
+        )
+    };
+
+    let mut status = FirebaseStatus::empty(cli, rollout_listing);
+    status.configured = configured;
+    status.projects = projects;
+    status.default_alias = default_alias;
+    status.projects_truncated = projects_truncated;
+    status.has_apphosting_config = has_apphosting_config;
+    status.firebaserc_error = firebaserc_error;
+    status.firebasejson_error = firebasejson_error;
     status
 }
 
@@ -1008,5 +1101,137 @@ Commands:
         assert!(validate_project_id("acme prod x").is_err());
         assert!(validate_project_id("acme\u{0}prod").is_err());
         assert!(validate_project_id(&"a".repeat(MAX_PROJECT_ID_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn discover_firebase_projects_skips_cli_probes_when_unconfigured() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo_root)
+            .status()
+            .expect("git init");
+        assert!(init.success(), "git init must succeed");
+        crate::test_support::trust_repo(repo_root);
+        let repo_str = repo_root.to_str().unwrap();
+
+        let mut cli_probes = 0usize;
+        let mut rollout_probes = 0usize;
+        let status = discover_firebase_projects_with(
+            repo_str,
+            || {
+                cli_probes += 1;
+                firebase_cli_probe_with(|_| Ok(cli_answer("15.34.2\n", true)))
+            },
+            |present| {
+                rollout_probes += 1;
+                probe_rollout_listing_with(present, |_| {
+                    Ok(cli_answer(GROUP_HELP_WITH_LISTING, true))
+                })
+            },
+        );
+        assert!(!status.configured);
+        assert_eq!(cli_probes, 0, "unconfigured repo must run zero CLI probes");
+        assert_eq!(
+            rollout_probes, 0,
+            "unconfigured repo must run zero rollout listing probes"
+        );
+        assert!(!status.cli.present);
+        assert!(!status.rollout_listing.checked);
+
+        // Once `.firebaserc` is present, both probes run.
+        std::fs::write(
+            repo_root.join(".firebaserc"),
+            r#"{"projects":{"default":"acme-prod"}}"#,
+        )
+        .unwrap();
+        let configured = discover_firebase_projects_with(
+            repo_str,
+            || {
+                cli_probes += 1;
+                firebase_cli_probe_with(|_| Ok(cli_answer("15.34.2\n", true)))
+            },
+            |present| {
+                rollout_probes += 1;
+                probe_rollout_listing_with(present, |_| {
+                    Ok(cli_answer(GROUP_HELP_WITH_LISTING, true))
+                })
+            },
+        );
+        assert!(configured.configured);
+        assert_eq!(cli_probes, 1);
+        assert_eq!(rollout_probes, 1);
+        assert!(configured.cli.present);
+        assert!(configured.rollout_listing.checked);
+        assert!(configured.rollout_listing.available);
+    }
+
+    #[test]
+    fn positive_firebase_probes_are_cached_per_binary_stamp_and_failures_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("firebase");
+        std::fs::write(&bin, "#!/bin/sh\necho 15.34.2\n").unwrap();
+        let program = bin.to_str().unwrap();
+
+        let cli_cache: crate::tool_capability::BinaryProbeCache<FirebaseCliProbe> =
+            crate::tool_capability::BinaryProbeCache::new();
+        let rollout_cache: crate::tool_capability::BinaryProbeCache<FirebaseCapability> =
+            crate::tool_capability::BinaryProbeCache::new();
+
+        // Failed CLI probes must never be cached.
+        let mut cli_runs = 0usize;
+        let failed_1 = firebase_cli_probe_cached(&cli_cache, program, |_| {
+            cli_runs += 1;
+            Err("No such file or directory".into())
+        });
+        let failed_2 = firebase_cli_probe_cached(&cli_cache, program, |_| {
+            cli_runs += 1;
+            Ok(cli_answer("", false))
+        });
+        assert!(!failed_1.present);
+        assert!(!failed_2.present);
+        assert_eq!(cli_runs, 2, "failed probes must not be cached");
+
+        // Positive CLI probes are cached across repeated calls.
+        let ok_1 = firebase_cli_probe_cached(&cli_cache, program, |_| {
+            cli_runs += 1;
+            Ok(cli_answer("15.34.2\n", true))
+        });
+        let ok_2 = firebase_cli_probe_cached(&cli_cache, program, |_| {
+            cli_runs += 1;
+            Ok(cli_answer("99.0.0\n", true))
+        });
+        assert!(ok_1.present);
+        assert_eq!(ok_2.version.as_deref(), Some("15.34.2"));
+        assert_eq!(cli_runs, 3, "second positive probe must hit cache");
+
+        // Replacing the binary invalidates the cached CLI probe.
+        std::fs::write(&bin, "#!/bin/sh\necho 15.35.0-upgraded\n").unwrap();
+        let ok_3 = firebase_cli_probe_cached(&cli_cache, program, |_| {
+            cli_runs += 1;
+            Ok(cli_answer("15.35.0\n", true))
+        });
+        assert_eq!(ok_3.version.as_deref(), Some("15.35.0"));
+        assert_eq!(cli_runs, 4, "binary stamp change must re-probe");
+
+        // Unchecked rollout probes are not cached; checked ones are.
+        let mut rollout_runs = 0usize;
+        let unchecked = probe_rollout_listing_cached(&rollout_cache, program, |_| {
+            rollout_runs += 1;
+            Ok(cli_answer("", false))
+        });
+        assert!(!unchecked.checked);
+        let checked_1 = probe_rollout_listing_cached(&rollout_cache, program, |_| {
+            rollout_runs += 1;
+            Ok(cli_answer(GROUP_HELP_WITH_LISTING, true))
+        });
+        let checked_2 = probe_rollout_listing_cached(&rollout_cache, program, |_| {
+            rollout_runs += 1;
+            Ok(cli_answer(GROUP_HELP_WITHOUT_LISTING, true))
+        });
+        assert!(checked_1.checked && checked_1.available);
+        assert!(checked_2.checked && checked_2.available);
+        assert_eq!(rollout_runs, 2, "checked rollout probe must hit cache");
     }
 }

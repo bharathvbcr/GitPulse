@@ -177,7 +177,7 @@ const TERMINAL_HOST_SKILLS = new Set([
  * Newly added Waylode plugin skills documented in `AGENTS.md`/`CLAUDE.md`
  * pending the next `dc-store` vendor sync of `agent_guidance.md`.
  */
-const REPO_GUIDE_COVERED_SKILLS = new Set(["a2a", "parallel-tasks", "worktrees"]);
+const REPO_GUIDE_COVERED_SKILLS = new Set(["a2a", "coverage", "parallel-tasks", "worktrees"]);
 const agentsGuideText = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
 const terminalLaunchSource = readFileSync(
   new URL("../src-tauri/src/workbench/terminal_command.rs", import.meta.url),

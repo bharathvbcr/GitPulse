@@ -5,6 +5,7 @@ import { focusModeStore } from "../stores/focusModeStore";
 import { panelModes } from "../ui/panelMode";
 import {
   ACTION_REGISTRY,
+  buildModPaletteItems,
   isRegisteredActionId,
   runRegisteredAction,
 } from "./actionRegistry";
@@ -57,5 +58,20 @@ describe("actionRegistry Agent Focus and layout geometry actions", () => {
     expect(get(panelModes).dock).toBe("docked");
     expect(runRegisteredAction("layout.panelMode.dock")).toBe(true);
     expect(get(panelModes).dock).toBe("overlay");
+  });
+});
+
+describe("buildModPaletteItems", () => {
+  it("deduplicates colliding mod command IDs before CommandPalette renders them", () => {
+    const items = buildModPaletteItems(
+      [
+        { id: "m:go", label: "First", actionId: "view.code", modName: "Mod A" },
+        { id: "m:go", label: "Duplicate", actionId: "view.work", modName: "Mod B" },
+        { id: "m:other", label: "Other", actionId: "view.history", modName: "Mod A" },
+      ],
+      [],
+    );
+    expect(items.map((item) => item.id)).toEqual(["mod:m:go", "mod:m:other"]);
+    expect(items[0].label).toBe("First");
   });
 });

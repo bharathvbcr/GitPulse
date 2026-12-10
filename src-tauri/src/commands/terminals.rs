@@ -840,25 +840,34 @@ pub async fn cmd_manvi_run_action(
     action_kind: crate::terminal::ManviActionKind,
     timeout_secs: Option<u64>,
     run_id: Option<String>,
+    on_output: tauri::ipc::Channel<crate::terminal::ManviActionOutputChunk>,
 ) -> Result<crate::terminal::TerminalRunResult, IpcError> {
+    let sink: Option<crate::terminal::ManviOutputSink> = Some(Box::new(
+        move |chunk: crate::terminal::ManviActionOutputChunk| {
+            let _ = on_output.send(chunk);
+        },
+    ));
     off_thread(move || {
-        crate::terminal::run_manvi_action_with_id(
+        crate::terminal::run_manvi_action_observed(
             &repo_path,
             &args,
             action_kind,
             timeout_secs,
             run_id.as_deref(),
+            sink,
         )
     })
     .await
 }
 
-/// Signals an active MANVI action started with `run_id` to stop its child
-/// process group. Returns `true` if a running action was signalled, or `false`
-/// if none was registered yet (recording a short-lived stop intent).
+/// Requests OS-level cancellation of an active `cmd_manvi_run_action` run by
+/// its caller-generated `run_id`.
+///
+/// Deliberately runs inline rather than queuing behind `off_thread` so a Stop
+/// click is never blocked behind saturated worker threads.
 #[tauri::command(async)]
 pub async fn cmd_manvi_cancel_action(run_id: String) -> Result<bool, IpcError> {
-    off_thread(move || crate::terminal::cancel_manvi_action(&run_id)).await
+    Ok(crate::terminal::cancel_manvi_action(&run_id))
 }
 
 /// Decodes a base64 PNG pasted from the user's clipboard or cropped from the
@@ -938,6 +947,24 @@ pub async fn cmd_terminal_session_ledger(
     off_thread(move || Ok(state.session_ledger().view())).await
 }
 
+fn dismiss_ledger_row_with<V, E>(
+    ledger: &crate::terminal::SessionLedger,
+    row_id: &str,
+    mut compute_view: V,
+    mut emit_snapshot: E,
+) -> crate::terminal::SessionLedgerView
+where
+    V: FnMut(&crate::terminal::SessionLedger) -> crate::terminal::SessionLedgerView,
+    E: FnMut(&crate::terminal::SessionLedgerView),
+{
+    let changed = ledger.dismiss(row_id);
+    let view = compute_view(ledger);
+    if changed {
+        emit_snapshot(&view);
+    }
+    view
+}
+
 /// Dismisses one recovery row (or corrupt ledger row) from the durable
 /// ledger (`S2-05`) and pushes the updated view.
 #[tauri::command(async)]
@@ -948,12 +975,12 @@ pub async fn cmd_terminal_session_ledger_dismiss(
 ) -> Result<crate::terminal::SessionLedgerView, IpcError> {
     let state = state.inner().clone();
     off_thread(move || {
-        let changed = state.session_ledger().dismiss(&row_id);
-        let view = state.session_ledger().view();
-        if changed {
-            state.session_ledger().emit_view(&app);
-        }
-        Ok(view)
+        Ok(dismiss_ledger_row_with(
+            state.session_ledger(),
+            &row_id,
+            crate::terminal::SessionLedger::view,
+            |view| state.session_ledger().emit_snapshot(&app, view),
+        ))
     })
     .await
 }
@@ -1200,5 +1227,73 @@ mod transcript_default_tests {
         assert!(default_transcript_redact(None));
         assert!(default_transcript_redact(Some(true)));
         assert!(!default_transcript_redact(Some(false)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dismiss_ledger_row_with_computes_view_once_and_emits_same_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let ledger = crate::terminal::SessionLedger::open(
+            dir.path()
+                .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE),
+        );
+        ledger.record_spawn(crate::terminal::session_ledger::NewSessionRow {
+            terminal_id: "term-dismiss-1".into(),
+            launcher: "claude".into(),
+            native_id: Some("99999999-9999-4999-8999-999999999999".into()),
+            repo_path: repo.to_string_lossy().into_owned(),
+            start_dir: Some(repo.to_string_lossy().into_owned()),
+            cwd: repo.to_string_lossy().into_owned(),
+            mode: Some("edit".into()),
+            reopen_row_id: None,
+            parent_row_id: None,
+        });
+        assert!(ledger.record_exit(
+            "term-dismiss-1",
+            crate::terminal::session_ledger::ExitFacts::reaped(false, None, Some("SIGKILL")),
+        ));
+        let row_id = ledger.row_id_for_terminal("term-dismiss-1").unwrap();
+
+        let mut view_calls = 0usize;
+        let mut emitted = Vec::new();
+        let returned = dismiss_ledger_row_with(
+            &ledger,
+            &row_id,
+            |l| {
+                view_calls += 1;
+                l.view_with(|_, _| crate::workbench::conversation::Transcript::Found)
+            },
+            |snapshot| {
+                emitted.push(serde_json::to_value(snapshot).unwrap());
+            },
+        );
+        assert_eq!(view_calls, 1, "dismiss must invoke view() exactly once");
+        assert_eq!(emitted.len(), 1, "dismiss must emit the computed snapshot");
+        assert_eq!(emitted[0], serde_json::to_value(&returned).unwrap());
+        assert!(returned.offers.is_empty());
+
+        // Dismissing a missing/already-dismissed row still computes view once and emits nothing.
+        let mut noop_view_calls = 0usize;
+        let mut noop_emitted = 0usize;
+        let _ = dismiss_ledger_row_with(
+            &ledger,
+            &row_id,
+            |l| {
+                noop_view_calls += 1;
+                l.view_with(|_, _| crate::workbench::conversation::Transcript::Found)
+            },
+            |_| {
+                noop_emitted += 1;
+            },
+        );
+        assert_eq!(noop_view_calls, 1);
+        assert_eq!(noop_emitted, 0);
     }
 }

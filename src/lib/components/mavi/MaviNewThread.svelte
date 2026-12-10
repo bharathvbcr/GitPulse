@@ -1038,20 +1038,7 @@
 
                   {#if agent === "claude"}
                     <div class="flex flex-col gap-1.5 pt-1">
-                      <div class="flex items-center justify-between gap-2 px-1">
-                        <span class="gp-label">Reasoning effort</span>
-                        {#if effort}
-                          <button
-                            type="button"
-                            class="gp-btn"
-                            data-variant="ghost"
-                            data-size="sm"
-                            onclick={() => (effort = "")}
-                          >
-                            Default
-                          </button>
-                        {/if}
-                      </div>
+                      <span class="gp-label px-1">Reasoning effort</span>
                       <div
                         class="gp-segmented w-full"
                         data-size="sm"
@@ -1059,14 +1046,25 @@
                         aria-label="Reasoning effort"
                         data-testid="mavi-start-effort-selector"
                       >
+                        <button
+                          type="button"
+                          class="gp-seg-btn flex-1 px-1 text-micro"
+                          data-active={effort === ""}
+                          aria-pressed={effort === ""}
+                          title="CLI default reasoning effort"
+                          onclick={() => (effort = "")}
+                        >
+                          Auto
+                        </button>
                         {#each EFFORT_LEVELS as level (level)}
                           <button
                             type="button"
-                            class="gp-seg-btn flex-1"
+                            class="gp-seg-btn flex-1 px-1 text-micro"
                             data-active={effort === level}
                             aria-pressed={effort === level}
                             data-effort={level}
-                            onclick={() => (effort = effort === level ? "" : level)}
+                            title={`Reasoning effort: ${level}`}
+                            onclick={() => (effort = level)}
                           >
                             {EFFORT_LABELS[level]}
                           </button>

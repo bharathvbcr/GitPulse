@@ -3,19 +3,22 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
@@ -48,8 +51,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -63,7 +67,8 @@
         "type": "array"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 1.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
@@ -96,14 +101,69 @@
     ],
     "type": "object"
   },
+  "devmap_blast": {
+    "additionalProperties": false,
+    "properties": {
+      "at": {
+        "description": "Explicit file or line location (`path[:start[-end]]`) at the indexed head. Provide `at` or `since`, not both. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "depth": {
+        "description": "Maximum caller hop depth in code graph (default 3, max 10)",
+        "maximum": 10,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "since": {
+        "description": "Base revision for diff range (`since..indexed_head`). Provide `since` or `at`, not both. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "devmap_clones": {
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
+      },
+      "kind": {
+        "description": "Restrict to one clone kind. Omit for both.",
+        "enum": [
+          "exact",
+          "structural"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Ignore groups whose members are smaller than this AST node count.",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "path": {
+        "description": "Repository-relative file or directory: only groups holding a symbol from it. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -121,8 +181,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -142,21 +203,27 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Optional minimum resolution rung",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -178,16 +245,62 @@
     ],
     "type": "object"
   },
+  "devmap_doc_drift": {
+    "additionalProperties": false,
+    "properties": {
+      "budget": {
+        "default": 2000,
+        "description": "Maximum tokens of results",
+        "maximum": 100000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "default_excludes": {
+        "description": "Leave out docs/archive unless a path names something inside it (default true).",
+        "type": "boolean"
+      },
+      "exclude": {
+        "description": "Repo-relative prefixes to leave out. (each item at most 4096 characters)",
+        "items": {
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "paths": {
+        "description": "Repo-relative Markdown files or directory prefixes to scan. Omit for every indexed Markdown file. (each item at most 4096 characters)",
+        "items": {
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "devmap_explore": {
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 8000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
@@ -224,13 +337,15 @@
         "type": "array"
       },
       "limit": {
+        "default": 20,
         "description": "Maximum definitions to return (default 20)",
         "maximum": 100,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
@@ -273,27 +388,32 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
-      "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
-        "type": "number"
+      "layers": {
+        "default": false,
+        "description": "Also band the reached symbols by hop distance (`blast_radius.layers`).",
+        "type": "boolean"
       },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Optional minimum resolution rung",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -319,22 +439,35 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
         "type": "integer"
       },
       "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "default": 0.0,
+        "description": "Minimum edge confidence in [0,1]",
         "maximum": 1.0,
         "minimum": 0.0,
         "type": "number"
+      },
+      "min_rung": {
+        "description": "Optional minimum resolution rung",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -364,8 +497,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -379,6 +513,13 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "min_confidence": {
+        "default": 0.5,
+        "description": "Minimum edge confidence in [0,1]",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -398,8 +539,9 @@
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
@@ -459,6 +601,11 @@
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
+      },
+      "semantic": {
+        "default": false,
+        "description": "Rank by name similarity instead of FTS prefix matching.",
+        "type": "boolean"
       }
     },
     "required": [
@@ -482,16 +629,53 @@
     ],
     "type": "object"
   },
+  "devmap_suspects": {
+    "additionalProperties": false,
+    "properties": {
+      "depth": {
+        "description": "How many call edges out from the symptom to follow (default 3, max 10)",
+        "maximum": 10,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "since": {
+        "description": "Revision the window opens at (a commit, tag or branch) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "symptom": {
+        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "symptom",
+      "since"
+    ],
+    "type": "object"
+  },
   "devmap_trace": {
     "additionalProperties": false,
     "properties": {
       "budget": {
+        "default": 2000,
         "description": "Maximum tokens of results",
-        "maximum": 200000,
+        "maximum": 100000,
         "minimum": 1,
         "type": "integer"
       },
       "depth": {
+        "default": 3,
         "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
         "maximum": 64,
         "minimum": 1,
@@ -503,16 +687,14 @@
         "minLength": 1,
         "type": "string"
       },
-      "min_confidence": {
-        "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
-        "type": "number"
-      },
       "min_rung": {
-        "description": "Optional minimum resolution rung (at most 4096 characters)",
-        "maxLength": 4096,
-        "minLength": 1,
+        "description": "Optional minimum resolution rung",
+        "enum": [
+          "deterministic",
+          "high",
+          "speculative"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "repo_path": {
@@ -522,7 +704,7 @@
         "type": "string"
       },
       "to": {
-        "description": "Destination symbol or file (at most 4096 characters)",
+        "description": "Optional destination; when set, returns paths between the two (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -530,8 +712,7 @@
     },
     "required": [
       "repo_path",
-      "from",
-      "to"
+      "from"
     ],
     "type": "object"
   },
@@ -2268,6 +2449,79 @@
     ],
     "type": "object"
   },
+  "waylode_coverage_file": {
+    "additionalProperties": false,
+    "properties": {
+      "file_path": {
+        "description": "Repo-relative path to the source file to inspect (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "group_ranges": {
+        "description": "Compact consecutive zero-hit lines into [start, end] uncovered_ranges (default true)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "uncovered_only": {
+        "description": "When true (with group_ranges: false), include only zero-hit lines in lines (default false)",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "repo_path",
+      "file_path"
+    ],
+    "type": "object"
+  },
+  "waylode_coverage_report": {
+    "additionalProperties": false,
+    "properties": {
+      "include_plans": {
+        "description": "Include per-family toolchain status, suggested_commands, and setup_commands (default true)",
+        "type": "boolean"
+      },
+      "language": {
+        "description": "Optional case-insensitive language filter (e.g. 'Rust', 'TypeScript', 'Python') (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "limit": {
+        "description": "Maximum number of file summaries to return (default 100, max 500)",
+        "maximum": 500,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "max_percentage": {
+        "description": "Optional upper bound on file coverage percentage (0..=100); keeps files with percentage <= max_percentage",
+        "maximum": 100.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "path_prefix": {
+        "description": "Optional repo-relative path prefix filter (e.g. 'src-tauri/src/mcp/') (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_delete_task": {
     "additionalProperties": false,
     "properties": {
@@ -2588,6 +2842,10 @@
   "waylode_insights": {
     "additionalProperties": false,
     "properties": {
+      "include_coverage": {
+        "description": "Include a compact repository test coverage summary (overall totals, language splits, artifact health, toolchain plans, and top uncovered files). Default false; requires repository trust, degrading gracefully to coverage.ok=false on inert-only or untrusted repositories",
+        "type": "boolean"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,

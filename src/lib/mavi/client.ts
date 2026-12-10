@@ -98,6 +98,10 @@ export const maviClient = {
     invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
     invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
+  setModel: (id: string, model: string | null) =>
+    invoke<MaviSummary>("cmd_mavi_set_model", { id, model }),
+  setEffort: (id: string, effort: EffortLevel) =>
+    invoke<MaviSummary>("cmd_mavi_set_effort", { id, effort }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   steer: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
     invoke<number>("cmd_mavi_steer", attachments?.length ? { id, text, attachments } : { id, text }),

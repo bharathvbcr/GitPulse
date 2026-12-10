@@ -9445,6 +9445,7 @@ mod tests {
                 quarantined_count: None,
                 resolution_rate: None,
             },
+            coverage: None,
             deadline_expired: false,
             duration_ms: 12,
             stages_ms: Default::default(),

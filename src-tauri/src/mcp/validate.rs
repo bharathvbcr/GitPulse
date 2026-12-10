@@ -51,6 +51,7 @@ impl Violation {
 const SUPPORTED_KEYWORDS: &[&str] = &[
     "type",
     "description",
+    "default",
     "properties",
     "required",
     "additionalProperties",
@@ -433,13 +434,29 @@ pub enum Spec {
         min: i64,
         max: u64,
     },
+    IntDefault {
+        desc: &'static str,
+        min: i64,
+        max: u64,
+        default: i64,
+    },
     Num {
         desc: &'static str,
         min: f64,
         max: f64,
     },
+    NumDefault {
+        desc: &'static str,
+        min: f64,
+        max: f64,
+        default: f64,
+    },
     Bool {
         desc: &'static str,
+    },
+    BoolDefault {
+        desc: &'static str,
+        default: bool,
     },
     StrArray {
         desc: &'static str,
@@ -506,8 +523,30 @@ impl Spec {
         Self::Int { desc, min, max }
     }
 
+    pub const fn int_default(desc: &'static str, min: i64, max: u64, default: i64) -> Self {
+        Self::IntDefault {
+            desc,
+            min,
+            max,
+            default,
+        }
+    }
+
+    pub const fn num_default(desc: &'static str, min: f64, max: f64, default: f64) -> Self {
+        Self::NumDefault {
+            desc,
+            min,
+            max,
+            default,
+        }
+    }
+
     pub const fn flag(desc: &'static str) -> Self {
         Self::Bool { desc }
+    }
+
+    pub const fn flag_default(desc: &'static str, default: bool) -> Self {
+        Self::BoolDefault { desc, default }
     }
 
     pub const fn one_of(desc: &'static str, values: &'static [&'static str]) -> Self {
@@ -545,13 +584,42 @@ impl Spec {
                 "minimum": min,
                 "maximum": max
             }),
+            Self::IntDefault {
+                desc,
+                min,
+                max,
+                default,
+            } => json!({
+                "type": "integer",
+                "description": desc,
+                "minimum": min,
+                "maximum": max,
+                "default": default
+            }),
             Self::Num { desc, min, max } => json!({
                 "type": "number",
                 "description": desc,
                 "minimum": min,
                 "maximum": max
             }),
+            Self::NumDefault {
+                desc,
+                min,
+                max,
+                default,
+            } => json!({
+                "type": "number",
+                "description": desc,
+                "minimum": min,
+                "maximum": max,
+                "default": default
+            }),
             Self::Bool { desc } => json!({ "type": "boolean", "description": desc }),
+            Self::BoolDefault { desc, default } => json!({
+                "type": "boolean",
+                "description": desc,
+                "default": default
+            }),
             Self::StrArray {
                 desc,
                 min_items,
@@ -1190,6 +1258,27 @@ mod tests {
     #[test]
     fn a_fully_supported_schema_reports_nothing_unsupported() {
         assert!(unsupported_keywords(&schema()).is_empty());
+        let with_defaults = json!({
+            "type": "object",
+            "properties": {
+                "budget": Spec::int_default("Budget", 1, 100_000, 2000).schema(),
+                "min_confidence": Spec::num_default("Min confidence", 0.0, 1.0, 1.0).schema(),
+                "semantic": Spec::flag_default("Semantic", false).schema(),
+            }
+        });
+        assert!(unsupported_keywords(&with_defaults).is_empty());
+        assert_eq!(
+            with_defaults["properties"]["budget"]["default"],
+            json!(2000)
+        );
+        assert_eq!(
+            with_defaults["properties"]["min_confidence"]["default"],
+            json!(1.0)
+        );
+        assert_eq!(
+            with_defaults["properties"]["semantic"]["default"],
+            json!(false)
+        );
     }
 
     #[test]

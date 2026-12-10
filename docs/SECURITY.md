@@ -197,7 +197,9 @@ flowchart TD
     terminal, since one cannot be started. Refused with
     `REPOSITORY_TRUST_REQUIRED`: the agent-to-agent reads (`waylode_agent_peers`,
     `waylode_agent_peek`, `waylode_agent_status`, one agent reading another's
-    screen and run state). `waylode_stack_info` answers: it is Git reads plus
+    screen and run state) and the coverage reads (`waylode_coverage_report`,
+    `waylode_coverage_file`, which read build artifacts and run toolchain
+    version probes). `waylode_stack_info` answers: it is Git reads plus
     one bounded plain read of the stack metadata file, and runs no repository
     program (owner decision, 2026-11-30); `waylode_stack_restack` writes and is
     refused. Refused with

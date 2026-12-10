@@ -60,7 +60,6 @@
   import { MAX_MAVI_PANES, maviStore, type MaviComposeRequest } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import { harnessIconKind } from "../../mavi/harnesses";
-  import type { EffortLevel } from "../../terminal/agentDefaults";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -81,6 +80,7 @@
   import { threadRepoPath } from "../../mavi/gitStatus";
   import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import { formatUsd } from "../../insights/spendHud";
+  import { isEffortLevel } from "../../terminal/agentDefaults";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
   import MaviComposer from "./MaviComposer.svelte";
@@ -329,7 +329,17 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: MaviDefaultAgent, nextModel: string | null) {
+  function handlePickAgentModel(nextAgent: MaviDefaultAgent, nextModel: string | null): void | Promise<void> {
+    const isLiveClaude = Boolean(
+      record &&
+        summary &&
+        summary.phase !== "ended" &&
+        (summary.backend ?? record.backend ?? "claude") === "claude",
+    );
+    if (nextAgent === "claude" && isLiveClaude && record) {
+      pendingHandoff = null;
+      return maviStore.setModel(record.key, nextModel);
+    }
     pendingHandoff = { agent: nextAgent, model: nextModel };
   }
 
@@ -357,11 +367,6 @@
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
     composing = true;
-  }
-
-  async function reconfigureThread(next: { model: string | null; effort: EffortLevel | null }) {
-    if (!record) return;
-    await maviStore.reconfigure(record.key, next);
   }
 
   function mergeDraftAttachments(key: string, incoming: readonly MaviAttachmentDraft[], preSkipped = 0) {
@@ -545,20 +550,6 @@
   let reconnecting = $derived(summary?.phase === "reconnecting" || !!summary?.reconnecting);
   let running = $derived(!!summary && summary.phase !== "ended");
   let isClaudeThread = $derived((activeHarness ? activeHarness.id === "claude" : true) && (!summary || summary.backend === "claude"));
-  let reconfiguring = $derived(record ? !!maviStore.reconfiguring[record.key] : false);
-  let reconfigureBlockedReason = $derived.by(() => {
-    if (!record) return null;
-    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
-      return "Wait for this turn to finish or stop it first before changing model or effort.";
-    }
-    if (summary && summary.background_tasks > 0) {
-      return "Wait for running background tasks to finish before changing model or effort.";
-    }
-    if (!record.conversationId && !summary?.conversation_id) {
-      return "Wait for the conversation to initialize before changing model or effort.";
-    }
-    return null;
-  });
   let uploading = $derived(record ? maviStore.uploading[record.key] ?? null : null);
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
@@ -1110,17 +1101,17 @@
             onDropPaths={(paths) => attachPathsToThread(record.key, paths)}
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
+            model={summary?.model ?? record.model}
+            effort={isEffortLevel(summary?.effort) ? summary.effort : (record.effort ?? null)}
+            backend={summary?.backend ?? record.backend ?? "claude"}
+            perTurnEffortActive={summary?.per_turn_effort_active ?? null}
             remote={record.target.kind === "ssh"}
             supportsAttachments={maviStore.capabilitiesFor(record.backend, record.launcherId)?.supports_attachments ?? true}
             modeSwitchDisabledReason={liveModeSwitchDisabledReason}
             ungated={!!summary && (summary.backend !== "claude" || summary.command_gated === false)}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
-            model={record.model}
-            detectedModel={thread?.model ?? null}
-            effort={record.effort ?? null}
-            {reconfiguring}
-            {reconfigureBlockedReason}
-            onReconfigure={isClaudeThread ? reconfigureThread : undefined}
+            onChangeModel={(next) => maviStore.setModel(record.key, next)}
+            onChangeEffort={(next) => maviStore.setEffort(record.key, next)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}

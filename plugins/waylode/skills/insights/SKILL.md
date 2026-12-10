@@ -11,9 +11,9 @@ metadata:
 
 # Waylode insights
 
-Waylode's `waylode-mcp` server exposes **86 canonical tools** (**74 `waylode_*`** + **12 `devmap_*`**) and **4 MCP Prompts** (**46** read-only tools with `readOnlyHint: true`, and **40** mutating tools — **33** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 12 embedded `devmap_*` tools and expose only the **74 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
+Waylode's `waylode-mcp` server exposes **97 canonical tools** (**82 `waylode_*`** + **15 `devmap_*`**) and **5 MCP Prompts** (**57** read-only tools with `readOnlyHint: true`, and **40** mutating tools — **33** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 15 embedded `devmap_*` tools and expose only the **82 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
 
-Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools except the host-wide `waylode_awake_session` require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. `waylode_awake_session` has no repository to trust; instead it is refused until the person turns on the `awake` tool family (`"mcp": {"awake": true}` in `tools.json`), which starts off. Read-only tools also answer a repository that is *inert* (its own Git setup runs no program), except the agent-to-agent reads (`waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`) and the task board's reads (`waylode_list_tasks`, `waylode_get_task`), which need trust. A trust refusal (`REPOSITORY_TRUST_REQUIRED` or `untrusted_repository`) is the person's step: relay its text, do not retry, and never run `waylode-mcp trust` yourself. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`) are marked `destructiveHint: true`.
+Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools except the host-wide `waylode_awake_session` require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. `waylode_awake_session` has no repository to trust; instead it is refused until the person turns on the `awake` tool family (`"mcp": {"awake": true}` in `tools.json`), which starts off. Read-only tools also answer a repository that is *inert* (its own Git setup runs no program), except the agent-to-agent reads (`waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`), the coverage reads (`waylode_coverage_report`, `waylode_coverage_file`), and the task board's reads (`waylode_list_tasks`, `waylode_get_task`), which need trust. A trust refusal (`REPOSITORY_TRUST_REQUIRED` or `untrusted_repository`) is the person's step: relay its text, do not retry, and never run `waylode-mcp trust` yourself. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`) are marked `destructiveHint: true`.
 
 It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process DevMap). Policy and managed agent hosting go through **Manvi**, not this server.
 
@@ -30,7 +30,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 
 | Tool | When |
 | --- | --- |
-| `waylode_insights` | First look at a repo: worktrees, agents, collisions, ledger, and code-graph health |
+| `waylode_insights` | First look at a repo: worktrees, agents, collisions, ledger, and code-graph health (pass `include_coverage: true` for opt-in repository test coverage totals, language splits, artifact health, and toolchain plans) |
 | `waylode_sessions` | Live sessions (`is_caller`, `run_id`, `tree`, `task_id`, `state`: `working`/`blocked`/`done`/`idle`/`unknown`, `state_source`, `state_age_s`) without spawning git |
 | `waylode_change_context` | Inspect one worktree's branch, dirty files, and parked merge/rebase before editing |
 | `waylode_collision_risk` | Overlapping dirty files across worktrees and shared checkouts (`path` for single-file pre-edit checks) |
@@ -44,6 +44,8 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_host_load` | Host load tier, binding resource, `defer_background`, `recommended_max_workers`, and governor relief state (see `waylode:load`) |
 | `waylode_awake_status` | Host-wide Keep Awake state (macOS): session, lid/battery/thermal readings, sudoers and LaunchAgent backstop readiness, waiting audio outputs, throttled browsers; `repo_path` optional and ignored |
 | `waylode_campaign_audit` | Multi-lane campaign health, convergence, and stalled-lane audit (see `waylode:worktrees`) |
+| `waylode_coverage_report` | Local test-coverage totals, language splits, artifact staleness counts, advisory toolchain plans, and filtered file summaries (see `waylode:coverage`; requires trust) |
+| `waylode_coverage_file` | Per-file coverage totals and compacted `[start, end]` uncovered line ranges (or per-line hits when `group_ranges: false`; see `waylode:coverage`; requires trust) |
 
 ### Code intelligence (`waylode_codeintel_*` & embedded `devmap_*`)
 
@@ -89,6 +91,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | `waylode_collision_triage` | `repo_path` | `collisions` — triage overlapping dirty files across worktrees and shared checkouts |
 | `waylode_handoff` | `repo_path` | `context`, `changes` — summarize a worktree's in-flight state for the next agent or human |
 | `waylode_session_brief` | `repo_path` | `insights` — full repository snapshot with unavailable facets called out explicitly |
+| `waylode_coverage_brief` | `repo_path` | `coverage` — bounded repository coverage totals, language splits, artifact staleness, and toolchain plans |
 
 ## Host load
 
@@ -104,13 +107,15 @@ waylode-mcp describe waylode_insights         # description and input schema
 waylode-mcp collisions --repo /abs/repo       # human-readable collision gate (exit 0 clean, 5 conflicts, 3 incomplete)
 waylode-mcp collisions --repo /abs/repo --radar --merge --json
 waylode-mcp call waylode_insights repo_path=/abs/repo
+waylode-mcp call waylode_insights repo_path=/abs/repo include_coverage=true
 waylode-mcp call waylode_collision_risk repo_path=/abs/repo path=src/lib.rs --compact
 waylode-mcp call waylode_agent_send --write repo_path=/abs/repo from_peer=claude:coord to_peers='["codex-1","agy-1"]' body='Ready'
 printf '{"repo_path":"/abs/repo","from_peer":"claude:coord","to_peers":["codex-1"],"body":"Ready"}\n' | waylode-mcp call waylode_agent_send --write --json -
 waylode-mcp read waylode://server/manifest    # resources and URI templates
-waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast
+waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast, coverage
+waylode-mcp read waylode://coverage/abs/repo  # compact coverage totals, language splits, artifacts, toolchain plans, top uncovered files
 # Also: waylode://peers{+repo_path}, waylode://threads{+repo_path}, waylode://handoffs{+repo_path},
-#       waylode://radar{+repo_path}, waylode://blast{+repo_path}
+#       waylode://radar{+repo_path}, waylode://blast{+repo_path}, waylode://coverage{+repo_path}
 ```
 
 `call` runs the server's own in-process validation, trust, and policy gates. Non-read-only tools require `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD`), pass array arguments as JSON-quoted values (e.g. `to_peers='[...]'`), or pass a full JSON object via `--json -` on stdin. `collisions` is strictly read-only, defaults `--repo` to the canonical git root of the current directory, accepts `--path <rel>`, `--radar`, `--merge`, `--json`, `--compact`, and `--timeout-ms <ms>`, and prints a concise human-readable summary unless `--json` or `--compact` is passed.

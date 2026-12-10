@@ -489,8 +489,14 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_github_job_log (PR timeline and CI job/step inspector).
     // 610 after merging the b2l0 side lane on top of 600: that lane adds 10
     // net new commands (575 on the lane against 565), recorded above.
+    // b3l0 side lane count bumps, recorded on that lane against 565:
+    // 566 with cmd_manvi_cancel_action (Coverage run Stop / OS-level cancel),
+    // already counted above through #1216. The lane also adds #1244's
+    // cmd_mavi_set_model and cmd_mavi_set_effort (live model/effort control)
+    // and #1254's cmd_rebase_plan_commits (interactive rebase range), which
+    // recorded no bump: 613 after merging the b3l0 side lane on top of 610.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(610);
+    expect(found.size).toBe(613);
     expect(found.has("cmd_manvi_cancel_action")).toBe(true);
     expect(found.has("cmd_github_list_repos")).toBe(true);
     for (const waylodedCmd of ["cmd_wayloded_supervise", "cmd_wayloded_status"]) {
@@ -505,6 +511,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_get_reflog_page")).toBe(true);
     expect(found.has("cmd_terminal_supervision_replay")).toBe(true);
     expect(found.has("cmd_github_pr_commit_diff")).toBe(true);
+    expect(found.has("cmd_mavi_set_model")).toBe(true);
+    expect(found.has("cmd_mavi_set_effort")).toBe(true);
+    expect(found.has("cmd_rebase_plan_commits")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     for (const hookCmd of [
       "cmd_detect_competitor_hooks",
