@@ -100,6 +100,8 @@ pub struct MaviSummary {
     pub id: String,
     #[serde(default)]
     pub backend: MaviBackend,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launcher_id: Option<String>,
     pub target: MaviTarget,
     pub mode: String,
     pub model: Option<String>,
@@ -145,6 +147,7 @@ struct PendingModeSwitch {
 
 struct LineOutcome {
     entry: MaviEntry,
+    kept: bool,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
@@ -209,9 +212,12 @@ pub(crate) struct ReconnectPolicy {
 pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
+    pub launcher_id: Option<String>,
     pub target: MaviTarget,
     pub model: Option<String>,
     pub started_at_ms: u64,
+    /// Stable key for the local Mavi transcript archive (Codex / ACP).
+    archive_key: Mutex<Option<String>>,
     /// The agent while it is unreaped. The waiter takes it out when it reaps
     /// it; until then a stop or a kill reaches it through `registration`,
     /// never through a pid that could already name another process.
@@ -318,9 +324,11 @@ impl Session {
         let session = Arc::new(Session {
             id,
             backend: MaviBackend::Claude,
+            launcher_id: None,
             target,
             model,
             started_at_ms: now,
+            archive_key: Mutex::new(None),
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(Some(Arc::clone(&reg_arc)))),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -399,48 +407,60 @@ impl Session {
         mode: String,
         model: Option<String>,
         config: crate::remote::codex_app_server::CodexLaunchConfig,
+        transport: super::codex::CodexTransport,
         emit: Emit,
-        resumed: Option<String>,
+        history: super::history::History,
+        archive_key: Option<String>,
     ) -> Result<Arc<Session>, String> {
+        let resumed = history.resumed.clone();
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
             id,
             MaviBackend::Codex,
+            None,
             target,
-            mode,
+            mode.clone(),
             model.clone(),
             emit,
-            resumed.clone(),
+            history,
+            archive_key,
             ctrl_tx,
         )?;
-        super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
+        super::codex::spawn_codex_driver(config, transport, mode, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
     /// Starts a Mavi session backed by `AcpClient` (`MaviBackend::Acp`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_acp(
         id: String,
+        launcher_id: String,
         target: MaviTarget,
         mode: String,
         model: Option<String>,
         config: crate::acp::AcpLaunchConfig,
+        transport: super::codex::AcpTransport,
         cwd: String,
         emit: Emit,
+        history: super::history::History,
+        archive_key: Option<String>,
     ) -> Result<Arc<Session>, String> {
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
             id,
             MaviBackend::Acp,
+            Some(launcher_id),
             target,
-            mode,
+            mode.clone(),
             model.clone(),
             emit,
-            None,
+            history,
+            archive_key,
             ctrl_tx,
         )?;
-        super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        super::codex::spawn_acp_driver(config, transport, mode, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 
@@ -448,20 +468,25 @@ impl Session {
     fn new_backend_session(
         id: String,
         backend: MaviBackend,
+        launcher_id: Option<String>,
         target: MaviTarget,
         mode: String,
         model: Option<String>,
         emit: Emit,
-        resumed: Option<String>,
+        history: super::history::History,
+        archive_key: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
+        let resumed = history.resumed.clone();
         let session = Arc::new(Session {
             id,
             backend,
+            launcher_id,
             target,
             model,
             started_at_ms: now,
+            archive_key: Mutex::new(archive_key),
             child: Arc::new(Mutex::new(None)),
             registration: Arc::new(Mutex::new(None)),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -501,6 +526,13 @@ impl Session {
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
+        {
+            let mut core = session.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.turns = history.turns;
+            for line in history.lines {
+                Self::push(&mut core, line, true);
+            }
+        }
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
         let processor = Arc::clone(&session);
@@ -714,6 +746,7 @@ impl Session {
         MaviSummary {
             id: self.id.clone(),
             backend: self.backend,
+            launcher_id: self.launcher_id.clone(),
             target: self.target.clone(),
             mode: core.mode.clone(),
             model: self.model.clone(),
@@ -1028,6 +1061,74 @@ impl Session {
         Ok(())
     }
 
+    /// Changes a Codex or ACP thread's permission mode via controlled
+    /// restart-and-resume on its backend driver.
+    pub(crate) fn set_backend_mode(
+        &self,
+        mavi_mode: String,
+        acknowledged: bool,
+    ) -> Result<MaviSummary, String> {
+        {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            if core.phase == MaviPhase::Ended {
+                return Err("The agent has ended. Choose the mode and resume.".into());
+            }
+            if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
+                return Err(
+                    "Wait for the current turn to finish before changing permission mode.".into(),
+                );
+            }
+            if core.reconnecting {
+                return Err("Reconnecting SSH session; try again in a moment.".into());
+            }
+            if core.mode == mavi_mode {
+                return Ok(self.summary_of(&core));
+            }
+        }
+        let (tx, rx) = mpsc::sync_channel::<Result<(), String>>(1);
+        self.send_backend(super::codex::BackendControl::SetMode {
+            mode: mavi_mode.clone(),
+            acknowledged,
+            reply: tx,
+        })?;
+        match rx.recv_timeout(CONTROL_TIMEOUT) {
+            Ok(Ok(())) => {
+                let (mode_entry, summary) = {
+                    let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                    let mode_entry = Self::apply_confirmed_mode(&mut core, &mavi_mode);
+                    (mode_entry, self.summary_of(&core))
+                };
+                if let Some(entry) = mode_entry {
+                    self.archive_line(&entry.line);
+                    self.emit_entries(vec![entry]);
+                }
+                self.emit_status();
+                Ok(summary)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(RecvTimeoutError::Timeout) => {
+                Err("The agent did not confirm the permission mode change in time.".into())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                Err("The agent ended before confirming the permission mode change.".into())
+            }
+        }
+    }
+
+    fn archive_line(&self, line: &str) {
+        if self.backend == MaviBackend::Claude {
+            return;
+        }
+        let key = self
+            .archive_key
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(key) = key {
+            super::history::append_archive_line(&key, line);
+        }
+    }
+
     /// Changes the running agent's permission mode via `control_request`
     /// `set_permission_mode`, waiting for the processor thread to apply Claude
     /// Code's `control_response` before returning the updated `MaviSummary`.
@@ -1194,9 +1295,13 @@ impl Session {
             match msg {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
+                    if outcome.kept {
+                        self.archive_line(&outcome.entry.line);
+                    }
                     batch.push(outcome.entry);
                     let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
+                        self.archive_line(&mode_entry.line);
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
@@ -1212,6 +1317,7 @@ impl Session {
                     }
                 }
                 Some(Msg::Note(line)) => {
+                    self.archive_line(&line);
                     let entry = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         Self::push(&mut core, line, true)
@@ -1476,6 +1582,12 @@ impl Session {
                     core.conversation_id = Some(session_id.clone());
                     dirty = true;
                 }
+                if self.backend != MaviBackend::Claude {
+                    let mut guard = self.archive_key.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(session_id.clone());
+                    }
+                }
             }
             Signal::ControlResponse {
                 request_id,
@@ -1563,6 +1675,7 @@ impl Session {
         }
         LineOutcome {
             entry,
+            kept: prepared.keep,
             mode_entry,
             dirty,
             turn_ended,
@@ -3269,7 +3382,9 @@ done
             "ask".into(),
             Some("gpt-5-codex".into()),
             cfg,
+            crate::mavi::codex::CodexTransport::Local,
             emit,
+            crate::mavi::history::History::default(),
             None,
         )
         .unwrap();

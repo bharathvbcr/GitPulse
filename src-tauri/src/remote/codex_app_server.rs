@@ -323,6 +323,7 @@ pub struct CodexAppServerClient {
     pending_approvals: Arc<Mutex<PendingApprovals>>,
     approvals_rx: tokio::sync::Mutex<mpsc::Receiver<CodexApprovalRequest>>,
     notifications_rx: tokio::sync::Mutex<mpsc::Receiver<CodexNotification>>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
 
 impl CodexAppServerClient {
@@ -330,11 +331,16 @@ impl CodexAppServerClient {
     /// and starts the background NDJSON JSON-RPC reader task.
     pub fn spawn(config: CodexLaunchConfig) -> Result<Self, CodexError> {
         let mut cmd = Command::new(&config.program);
-        cmd.args(&config.args)
-            .current_dir(&config.cwd)
-            .stdin(Stdio::piped())
+        cmd.args(&config.args).current_dir(&config.cwd);
+        Self::spawn_command(config, cmd)
+    }
+
+    /// Spawns a pre-built `Command` (local binary or SSH transport wrapper)
+    /// speaking the `codex app-server` JSON-RPC stdio protocol.
+    pub fn spawn_command(config: CodexLaunchConfig, mut cmd: Command) -> Result<Self, CodexError> {
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         // Started through procguard, like every long-lived child: trust
         // admission, its own process group, and the quit sweep.
@@ -352,6 +358,7 @@ impl CodexAppServerClient {
             reap(&mut child, &registration);
             return Err(CodexError::SpawnFailed("child stdout unavailable".into()));
         };
+        let stderr = child.stderr.take();
         let stdin = match ChildStdin::from_std(stdin) {
             Ok(stdin) => stdin,
             Err(e) => {
@@ -363,8 +370,30 @@ impl CodexAppServerClient {
         let pending_calls: PendingCalls = Arc::new(Mutex::new(HashMap::new()));
         let pending_approvals: Arc<Mutex<PendingApprovals>> =
             Arc::new(Mutex::new(PendingApprovals::default()));
+        let stderr_tail: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         let (approvals_tx, approvals_rx) = mpsc::channel(128);
         let (notifications_tx, notifications_rx) = mpsc::channel(256);
+
+        if let Some(stderr) = stderr {
+            let err_tail = Arc::clone(&stderr_tail);
+            let _ = supervisor::spawn_one_of_many(
+                "codex-app-server-stderr",
+                "codex app-server stderr",
+                move || {
+                    for line in std::io::BufReader::new(stderr).lines() {
+                        let Ok(line) = line else { break };
+                        let redacted = dc_redact::redact_secrets(&line);
+                        let mut tail = err_tail
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if tail.len() >= 200 {
+                            tail.pop_front();
+                        }
+                        tail.push_back(redacted);
+                    }
+                },
+            );
+        }
 
         let calls_reader = Arc::clone(&pending_calls);
         let approvals_reader = Arc::clone(&pending_approvals);
@@ -455,7 +484,28 @@ impl CodexAppServerClient {
             pending_approvals,
             approvals_rx: tokio::sync::Mutex::new(approvals_rx),
             notifications_rx: tokio::sync::Mutex::new(notifications_rx),
+            stderr_tail,
         })
+    }
+
+    /// Recent redacted stderr tail lines from the child process.
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// Non-blocking check for the child's exit code once its stream closes.
+    pub fn try_exit_code(&self) -> Option<i32> {
+        let mut guard = self
+            .child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (child, _) = guard.as_mut()?;
+        child.try_wait().ok().flatten().and_then(|s| s.code())
     }
 
     pub fn approval_policy(&self) -> CodexApprovalPolicy {

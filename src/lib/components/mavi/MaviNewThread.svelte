@@ -22,7 +22,7 @@
   } from "@lucide/svelte";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
-  import { maviPrefs } from "../../mavi/prefs.svelte";
+  import { maviPrefs, type MaviDefaultAgent } from "../../mavi/prefs.svelte";
   import {
     MAX_MAVI_ATTACHMENTS,
     attachmentDraftFromInfo,
@@ -33,7 +33,7 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviBackend } from "../../mavi/types";
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
@@ -88,7 +88,7 @@
     /** The start of the first message, from a request elsewhere in the app. */
     prefill?: string;
     preferWorktree?: boolean;
-    initialAgent?: "claude" | "agy";
+    initialAgent?: MaviDefaultAgent;
     initialModel?: string;
     initialAttachments?: readonly MaviAttachmentDraft[];
     dropActive?: boolean;
@@ -109,7 +109,8 @@
       return "ask";
     }
   }
-  function seededModelFor(kind: "claude" | "agy"): string {
+  function seededModelFor(kind: MaviDefaultAgent): string {
+    if (kind !== "claude" && kind !== "agy") return "";
     try {
       return modelChoiceOf(agentDefaults().defaults, kind).model ?? "";
     } catch {
@@ -121,13 +122,59 @@
   let defaultAgyModel = $derived(modelChoiceOf($agentDefaultsStore.defaults, "agy").model ?? "");
 
   let agentChosen = false;
-  let agent = $state<"claude" | "agy">(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
+  let agent = $state<MaviDefaultAgent>(untrack(() => initialAgent ?? maviPrefs.defaultAgent));
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
       agent = pref;
       if (pref === "agy" && untrack(() => where) === "ssh") where = "local";
     }
+  });
+
+  let isStructuredAgent = $derived(agent !== "agy");
+  let selectedBackend = $derived<MaviBackend>(
+    agent === "codex" ? "codex" : agent.startsWith("acp:") ? "acp" : "claude",
+  );
+  let selectedLauncherId = $derived<string | null>(agent.startsWith("acp:") ? agent.slice(4) : null);
+  let selectedCapabilities = $derived(
+    isStructuredAgent ? (maviStore.capabilitiesFor(selectedBackend, selectedLauncherId) ?? null) : null,
+  );
+  let selectedAgentLabel = $derived(
+    agent === "agy"
+      ? "Antigravity"
+      : (selectedCapabilities?.label ??
+          (agent === "codex" ? "Codex" : agent.startsWith("acp:") ? agent.slice(4) : "Claude Code")),
+  );
+  let agentIconKind = $derived<"claude" | "codex" | "agy" | "shell">(
+    agent === "claude" || agent === "codex" || agent === "agy" ? agent : "shell",
+  );
+  let supportsSsh = $derived(isStructuredAgent && (selectedCapabilities?.supports_ssh ?? true));
+  let supportsAttachments = $derived(agent === "agy" ? true : (selectedCapabilities?.supports_attachments ?? true));
+  let agentChoices = $derived.by(() => {
+    const out: {
+      value: MaviDefaultAgent;
+      label: string;
+      icon: "claude" | "codex" | "agy" | "shell";
+      installed: boolean;
+      badge?: string;
+    }[] = [];
+    for (const b of maviStore.backends) {
+      if (b.backend === "claude") {
+        out.push({ value: "claude", label: b.label, icon: "claude", installed: b.installed });
+      } else if (b.backend === "codex") {
+        out.push({ value: "codex", label: b.label, icon: "codex", installed: b.installed });
+      } else if (b.backend === "acp" && b.launcher_id) {
+        out.push({
+          value: `acp:${b.launcher_id}`,
+          label: b.label,
+          icon: "shell",
+          installed: b.installed,
+          badge: "ACP",
+        });
+      }
+    }
+    out.push({ value: "agy", label: "Antigravity", icon: "agy", installed: true, badge: "Terminal" });
+    return out;
   });
 
   let where = $state<"local" | "ssh">("local");
@@ -239,7 +286,9 @@
   let modelsLoading = $derived(
     claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
   );
-  let activeCatalogState = $derived(agent === "claude" ? claudeCatalogState : agyCatalogState);
+  let activeCatalogState = $derived(
+    agent === "claude" ? claudeCatalogState : agent === "agy" ? agyCatalogState : undefined,
+  );
   let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
   let activeCatalogError = $derived(
     activeCatalogState?.status === "failed" ? activeCatalogState.message : null,
@@ -269,7 +318,7 @@
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],
   );
   let allAgentModels = $derived(
-    buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels }),
+    buildAgentModelOptions({ claude: claudeCatalogModels, agy: agyCatalogModels, backends: maviStore.backends }),
   );
   let matchedAgentModels = $derived(
     activeTrigger?.kind === "&" ? filterAgentModels(allAgentModels, activeTrigger.query) : [],
@@ -326,6 +375,7 @@
   }
 
   onMount(() => {
+    void maviStore.refreshBackends();
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
@@ -333,7 +383,9 @@
     }
   });
 
-  let defaultForAgent = $derived(agent === "claude" ? defaultClaudeModel : defaultAgyModel);
+  let defaultForAgent = $derived(
+    agent === "claude" ? defaultClaudeModel : agent === "agy" ? defaultAgyModel : "",
+  );
   let modelOverridden = $derived(model.trim() !== defaultForAgent);
   let agyModelDiffersFromDefault = $derived(agent === "agy" && model.trim() !== defaultAgyModel);
   let agyHasInMemoryImage = $derived(
@@ -352,7 +404,8 @@
   );
 
   $effect(() => {
-    // A changed host or directory needs a new check.
+    // A changed agent, host, or directory needs a fresh backend-aware probe.
+    void agent;
     void host;
     void dir;
     probe = null;
@@ -413,7 +466,7 @@
   async function selectAgentModel(opt: AgentModelOption) {
     agentChosen = true;
     agent = opt.agent;
-    model = opt.model ?? (opt.agent === "claude" ? defaultClaudeModel : defaultAgyModel);
+    model = opt.model ?? (opt.agent === "claude" ? defaultClaudeModel : opt.agent === "agy" ? defaultAgyModel : "");
     if (opt.agent === "agy") {
       where = "local";
       acknowledged = false;
@@ -447,11 +500,11 @@
     promptEl?.focus();
   }
 
-  function switchAgent(nextAgent: "claude" | "agy") {
+  function switchAgent(nextAgent: MaviDefaultAgent) {
     if (agent === nextAgent) return;
     agentChosen = true;
     agent = nextAgent;
-    model = nextAgent === "claude" ? defaultClaudeModel : defaultAgyModel;
+    model = nextAgent === "claude" ? defaultClaudeModel : nextAgent === "agy" ? defaultAgyModel : "";
     if (nextAgent === "agy") {
       where = "local";
       acknowledged = false;
@@ -462,7 +515,7 @@
     probing = true;
     error = null;
     try {
-      probe = await maviClient.sshProbe(host.trim(), dir.trim());
+      probe = await maviClient.sshProbe(host.trim(), dir.trim(), selectedBackend, selectedLauncherId);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     } finally {
@@ -658,11 +711,14 @@
           where === "local"
             ? { kind: "local", repoPath: repoPath! }
             : { kind: "ssh", host: host.trim(), dir: dir.trim() },
+        backend: selectedBackend,
+        launcherId: selectedLauncherId,
+        launcherLabel: selectedCapabilities?.label,
         mode,
         acknowledged: mode === "bypass" ? acknowledged : false,
         model: model.trim() || undefined,
         firstMessage: finalMessage,
-        attachments: attachments.length > 0 ? [...attachments] : undefined,
+        attachments: supportsAttachments && attachments.length > 0 ? [...attachments] : undefined,
       });
       onStarted(key);
     } catch (e) {
@@ -841,8 +897,8 @@
             data-testid="mavi-start-agent-pill"
             onclick={() => togglePopover("agent")}
           >
-            <LauncherIcon kind={agent} size={13} />
-            <span class="font-medium text-textPrimary">{agent === "agy" ? "Antigravity" : "Claude Code"}</span>
+            <LauncherIcon kind={agentIconKind} size={13} />
+            <span class="font-medium text-textPrimary">{selectedAgentLabel}</span>
             <span class="text-textMuted font-mono truncate">{model.trim() || "Default"}</span>
             <ChevronDown size={11} class="text-textMuted" aria-hidden="true" />
           </button>
@@ -860,29 +916,31 @@
               aria-label="Agent and model"
             >
               <div class="p-2.5 flex flex-col gap-2.5">
-                <div class="gp-segmented w-full" data-size="sm" role="group" aria-label="Agent">
-                  <button
-                    type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "claude"}
-                    aria-pressed={agent === "claude"}
-                    onclick={() => switchAgent("claude")}
-                  >
-                    <LauncherIcon kind="claude" size={12} />
-                    <span>Claude Code</span>
-                  </button>
-                  <button
-                    type="button"
-                    class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
-                    data-active={agent === "agy"}
-                    aria-pressed={agent === "agy"}
-                    onclick={() => switchAgent("agy")}
-                  >
-                    <LauncherIcon kind="agy" size={12} />
-                    <span>Antigravity</span>
-                  </button>
+                <div class="flex flex-col gap-0.5" role="group" aria-label="Agent">
+                  {#each agentChoices as choice (choice.value)}
+                    <button
+                      type="button"
+                      class="gp-menu-item justify-between"
+                      class:bg-surfaceHover={agent === choice.value}
+                      aria-pressed={agent === choice.value}
+                      onclick={() => switchAgent(choice.value)}
+                    >
+                      <span class="inline-flex items-center gap-1.5 min-w-0">
+                        <LauncherIcon kind={choice.icon} size={12} />
+                        <span class="text-xs font-medium text-textPrimary truncate">{choice.label}</span>
+                        {#if choice.badge}
+                          <span class="gp-chip text-micro" data-kind="label" data-tone="neutral">{choice.badge}</span>
+                        {/if}
+                        {#if !choice.installed}
+                          <span class="text-micro text-textMuted" title="Not detected in local PATH; still available on remote SSH hosts">· SSH only</span>
+                        {/if}
+                      </span>
+                      {#if agent === choice.value}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
+                    </button>
+                  {/each}
                 </div>
 
+                {#if agent === "claude" || agent === "agy"}
                 <div class="flex items-center justify-between gap-2 px-1">
                   <span class="gp-label">Models</span>
                   <button
@@ -899,6 +957,11 @@
                     <span>Refresh</span>
                   </button>
                 </div>
+                {:else}
+                <div class="flex items-center justify-between gap-2 px-1">
+                  <span class="gp-label">Model</span>
+                </div>
+                {/if}
 
                 <div class="flex flex-col gap-0.5 max-h-48 overflow-y-auto">
                   <button
@@ -982,7 +1045,7 @@
             data-testid="mavi-start-target-pill"
             onclick={() => togglePopover("target")}
           >
-            {#if where === "ssh" && agent === "claude"}
+            {#if where === "ssh" && isStructuredAgent}
               <Server size={12} class="text-textMuted" aria-hidden="true" />
               <span class="text-textPrimary truncate max-w-36">{host.trim() || "SSH host"}</span>
             {:else}
@@ -1026,8 +1089,8 @@
                     class="gp-seg-btn flex-1 inline-flex items-center justify-center gap-1.5"
                     data-active={where === "ssh"}
                     aria-pressed={where === "ssh"}
-                    disabled={agent === "agy"}
-                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
+                    disabled={!supportsSsh}
+                    title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : `Run ${selectedAgentLabel} on an SSH host`}
                     onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
@@ -1060,8 +1123,8 @@
           {/if}
         </div>
 
-        <!-- Mode pill (Claude Code native threads) -->
-        {#if agent === "claude"}
+        <!-- Mode pill (structured Mavi backends: Claude Code, Codex, ACP) -->
+        {#if isStructuredAgent}
           <MaviModePicker
             {mode}
             place="below"
@@ -1082,8 +1145,9 @@
           type="button"
           class="gp-icon-btn"
           data-size="sm"
+          disabled={!supportsAttachments}
           aria-label="Attach files"
-          title="Attach files (/attach)"
+          title={supportsAttachments ? "Attach files (/attach)" : `${selectedAgentLabel} does not support file attachments yet`}
           onmousedown={(e) => e.preventDefault()}
           onclick={() => void pickFiles()}
         >
@@ -1141,9 +1205,16 @@
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>
   {/if}
 
-  {#if where === "ssh" && agent === "claude"}
-    <div class="mavi-ssh w-full flex flex-col gap-2.5 px-1">
-      {#if attachments.some((a) => a.kind !== "image")}
+  {#if where === "ssh" && isStructuredAgent}
+    <div class="mavi-ssh gp-card w-full flex flex-col gap-2.5 px-3.5 py-3 rounded-xl">
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-xs font-medium text-textPrimary flex items-center gap-1.5">
+          <Server size={12} class="text-textMuted" aria-hidden="true" />
+          <span>{selectedAgentLabel} remote target</span>
+        </span>
+        <span class="gp-chip text-micro" data-kind="label" data-tone="neutral">SSH</span>
+      </div>
+      {#if supportsAttachments && attachments.some((a) => a.kind !== "image")}
         <p class="gp-notice text-meta w-full mx-0" data-tone="warn" role="status">
           Local file paths cannot be read directly on the remote SSH host; inline images still work.
         </p>
@@ -1181,7 +1252,7 @@
         {/if}
       </div>
       <p class="text-micro text-textMuted leading-relaxed">
-        Uses your ssh config, keys and known hosts. The agent runs on the host for as long as this connection lasts; if it drops, resume the thread to continue the conversation.
+        Remote threads use Plan only, Ask first, or Edit files, and restore prior turns on resume. Uses your ssh config, keys and known hosts.
       </p>
     </div>
   {/if}
@@ -1217,7 +1288,7 @@
     </div>
   {/if}
 
-  {#if mode === "bypass" && agent === "claude"}
+  {#if mode === "bypass" && isStructuredAgent && where === "local"}
     <div class="gp-notice w-full mx-0" data-tone="danger">
       <Checkbox
         label="I understand the agent will run any command and edit any file without asking."
