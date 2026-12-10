@@ -321,10 +321,22 @@ fn rewrite_schema_mismatch(raw: &str) -> Option<String> {
     ))
 }
 
+fn devmap_store_cache() -> &'static crate::sqlite_cache::SqliteHandleCache<std::sync::Arc<Store>> {
+    static CACHE: std::sync::OnceLock<
+        crate::sqlite_cache::SqliteHandleCache<std::sync::Arc<Store>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        crate::sqlite_cache::SqliteHandleCache::new(
+            "codeintel-devmap",
+            crate::sqlite_cache::DEFAULT_MAX_ENTRIES,
+        )
+    })
+}
+
 enum OpenedRepoStore {
-    Local(Store),
+    Local(std::sync::Arc<Store>),
     Stacked {
-        store: Store,
+        store: std::sync::Arc<Store>,
         meta: StackedBaseMeta,
         stacked: Box<devmap_query::StackedStore>,
     },
@@ -333,7 +345,7 @@ enum OpenedRepoStore {
 impl OpenedRepoStore {
     fn store(&self) -> &Store {
         match self {
-            Self::Local(store) | Self::Stacked { store, .. } => store,
+            Self::Local(store) | Self::Stacked { store, .. } => store.as_ref(),
         }
     }
 
@@ -344,13 +356,13 @@ impl OpenedRepoStore {
         }
     }
 
-    fn into_store(self) -> Store {
+    fn into_store(self) -> std::sync::Arc<Store> {
         match self {
             Self::Local(store) | Self::Stacked { store, .. } => store,
         }
     }
 
-    fn into_store_and_stacked(self) -> (Store, Option<devmap_query::StackedStore>) {
+    fn into_store_and_stacked(self) -> (std::sync::Arc<Store>, Option<devmap_query::StackedStore>) {
         match self {
             Self::Local(store) => (store, None),
             Self::Stacked { store, stacked, .. } => (store, Some(*stacked)),
@@ -358,28 +370,43 @@ impl OpenedRepoStore {
     }
 }
 
-fn open_local_store(repo: &Path) -> Result<Store, String> {
+fn open_local_store(repo: &Path) -> Result<std::sync::Arc<Store>, String> {
     let db_path = map_path(repo);
     if !db_path.exists() {
+        devmap_store_cache().evict_path(&db_path);
         return Err(format!(
             "No devmap database at {}",
             db_path.to_string_lossy()
         ));
     }
-    let store = Store::open_read_only(&db_path).map_err(|e| {
-        let raw = e.to_string();
-        if let Some(friendly) = rewrite_schema_mismatch(&raw) {
-            return friendly;
-        }
-        format!("Failed to open devmap database: {raw}")
-    })?;
-    store
-        .validate_repo_root(repo)
-        .map_err(|error| error.to_string())?;
-    Ok(store)
+    let key = crate::sqlite_cache::CacheKey::new(&db_path, crate::sqlite_cache::OpenMode::ReadOnly);
+    devmap_store_cache().with_handle(
+        key,
+        |p| {
+            if p.exists() {
+                Ok(())
+            } else {
+                Err(format!("No devmap database at {}", p.to_string_lossy()))
+            }
+        },
+        |p| {
+            let store = Store::open_read_only(p).map_err(|e| {
+                let raw = e.to_string();
+                if let Some(friendly) = rewrite_schema_mismatch(&raw) {
+                    return friendly;
+                }
+                format!("Failed to open devmap database: {raw}")
+            })?;
+            store
+                .validate_repo_root(repo)
+                .map_err(|error| error.to_string())?;
+            Ok(std::sync::Arc::new(store))
+        },
+        |store| Ok(std::sync::Arc::clone(store)),
+    )
 }
 
-pub(super) fn open_local_indexed_store(repo: &Path) -> Result<Store, String> {
+pub(super) fn open_local_indexed_store(repo: &Path) -> Result<std::sync::Arc<Store>, String> {
     let store = open_local_store(repo)?;
     match store.latest_generation_id() {
         Ok(Some(_)) => Ok(store),
@@ -399,7 +426,7 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
         match worktree_overlay::open_verified_stacked_store(repo) {
             Ok(Some((store, meta, stacked))) => {
                 return Ok(OpenedRepoStore::Stacked {
-                    store,
+                    store: std::sync::Arc::new(store),
                     meta,
                     stacked: Box::new(stacked),
                 });
@@ -415,7 +442,7 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
         match worktree_overlay::open_verified_stacked_store(repo) {
             Ok(Some((store, meta, stacked))) => {
                 return Ok(OpenedRepoStore::Stacked {
-                    store,
+                    store: std::sync::Arc::new(store),
                     meta,
                     stacked: Box::new(stacked),
                 });
@@ -431,7 +458,7 @@ fn open_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
 }
 
 #[cfg(test)]
-fn open_store(repo: &Path) -> Result<Store, String> {
+fn open_store(repo: &Path) -> Result<std::sync::Arc<Store>, String> {
     open_store_any(repo).map(OpenedRepoStore::into_store)
 }
 
@@ -459,19 +486,19 @@ fn open_indexed_store_any(repo: &Path) -> Result<OpenedRepoStore, String> {
     }
 }
 
-fn open_indexed_store(repo: &Path) -> Result<Store, String> {
+fn open_indexed_store(repo: &Path) -> Result<std::sync::Arc<Store>, String> {
     open_indexed_store_any(repo).map(OpenedRepoStore::into_store)
 }
 
 /// Validates the repository and opens its built map — the whole preamble every
 /// query surface shares.
-pub(crate) fn open_repo_map(repo_path: &str) -> Result<Store, CommandError> {
+pub(crate) fn open_repo_map(repo_path: &str) -> Result<std::sync::Arc<Store>, CommandError> {
     open_indexed_store(&resolve_repo(repo_path)?).map_err(CommandError::from)
 }
 
 fn open_repo_map_with_stacked(
     repo_path: &str,
-) -> Result<(Store, Option<devmap_query::StackedStore>), CommandError> {
+) -> Result<(std::sync::Arc<Store>, Option<devmap_query::StackedStore>), CommandError> {
     open_indexed_store_any(&resolve_repo(repo_path)?)
         .map(OpenedRepoStore::into_store_and_stacked)
         .map_err(CommandError::from)
@@ -1347,7 +1374,7 @@ impl NameQueryOptions {
 
 struct OpenedCheckedStore {
     repo: PathBuf,
-    store: Store,
+    store: std::sync::Arc<Store>,
     anchor_root: Option<PathBuf>,
     stacked: Option<devmap_query::StackedStore>,
     freshness_override: Option<SourceFreshness>,
@@ -5982,5 +6009,41 @@ pub(crate) mod tests {
         sync_worktree_overlay(lane.to_str().unwrap()).unwrap();
 
         (sandbox, anchor, lane, c1, c2, devmap)
+    }
+
+    #[test]
+    fn open_local_store_reuses_cached_handle_and_reopens_on_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let db = map_path(&repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let store = Store::open(&db).expect("create devmap store");
+            store.bind_repo_root(&repo).expect("stamp repo root");
+        }
+
+        let opens_before = devmap_store_cache().open_count();
+        let first = open_local_store(&repo).expect("first open");
+        let second = open_local_store(&repo).expect("second open");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "warm open_local_store must return the cached Arc<Store>"
+        );
+        assert_eq!(devmap_store_cache().open_count(), opens_before + 1);
+
+        // Replace devmap.sqlite with a new inode and confirm eviction + clean reopen.
+        let replacement = db.with_extension("sqlite.new");
+        {
+            let store = Store::open(&replacement).expect("create replacement store");
+            store.bind_repo_root(&repo).expect("stamp repo root");
+        }
+        std::fs::rename(&replacement, &db).unwrap();
+
+        let third = open_local_store(&repo).expect("reopen after replacement");
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &third),
+            "replaced devmap.sqlite must evict stale handle and open replacement"
+        );
+        assert_eq!(devmap_store_cache().open_count(), opens_before + 2);
     }
 }

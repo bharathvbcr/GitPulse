@@ -91,6 +91,7 @@ pub mod runner;
 pub(crate) mod secitem;
 pub mod secrets;
 pub mod singleflight;
+pub(crate) mod sqlite_cache;
 pub mod stack;
 pub mod storage;
 pub mod supervisor;

@@ -384,8 +384,7 @@ fn well_formed_time(ts: &Option<String>) -> Option<u64> {
 /// absent, locked or unreadable yields [`Freshness::unavailable`] with the
 /// reason, never a fresh-looking default.
 pub fn freshness_readonly_at(repo_path: &str, now_ms: u64) -> Freshness {
-    let opened = super::open_readonly_initialised(&super::ledger_path(repo_path));
-    match opened.and_then(|conn| read(&conn, now_ms)) {
+    match super::with_readonly_initialised(repo_path, |conn| read(conn, now_ms)) {
         Ok(freshness) => freshness,
         Err(error) => Freshness::unavailable(error.to_string()),
     }
@@ -400,8 +399,9 @@ pub(crate) fn freshness_readonly_for_members_at(
     now_ms: u64,
     active_keys: &HashSet<String>,
 ) -> Freshness {
-    let opened = super::open_readonly_initialised(&super::ledger_path(repo_path));
-    match opened.and_then(|conn| read_with_members(&conn, now_ms, Some(active_keys))) {
+    match super::with_readonly_initialised(repo_path, |conn| {
+        read_with_members(conn, now_ms, Some(active_keys))
+    }) {
         Ok(freshness) => freshness,
         Err(error) => Freshness::unavailable(error.to_string()),
     }

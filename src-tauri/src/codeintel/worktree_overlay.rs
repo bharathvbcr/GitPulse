@@ -1971,8 +1971,8 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     let active_store: Option<&Store> = stacked_open
         .as_ref()
         .map(|(s, _, _)| s)
-        .or(local_store.as_ref())
-        .or(fallback_store.as_ref());
+        .or(local_store.as_deref())
+        .or(fallback_store.as_deref());
 
     let Some(store) = active_store else {
         return Ok(DirtyNodeScan::default());
