@@ -1213,8 +1213,7 @@ uploaded by `.github/workflows/benches.yml` (nightly 05:37 UTC and
 * a run from another runner class is refused (exit 2), never compared; times are
   only comparable within one class;
 * **no baseline for the class is exit 2, never 0**: a check that could not run is
-  not a check that passed. Seed a class by running `benches.yml` by hand,
-  downloading the `bench-<runner>` artifact and
+  not a check that passed. For local comparisons, seed a local baseline with
   `node scripts/bench-compare.mjs --results <dir> --write-baseline src-tauri/benches/baselines/<runner>.json`.
 
 Exit codes: 0 no regression, 1 a regression, 2 the comparison could not run. The
@@ -1222,12 +1221,32 @@ report prints the host-load ratio next to every bench; **a time failure on a hos
 the JSON shows loaded (ratio above 1) is a reason to re-run, not a finding**.
 Counter failures are not load-dependent.
 
-Committed baselines: `local-macos-aarch64` (below, re-seeded after the lag-audit Waves 1 and 2). `ubuntu-latest` and
-`macos-latest` have **no committed baseline yet**; until the first
-`workflow_dispatch` seeds them, the scheduled job runs every bench in smoke mode
-(which has to pass), prints a notice that no baseline is committed, and compares
-nothing (`benches.yml`, `4797eb40`). The `bench-<runner>` artifact is that run's
-measurement.
+**CI comparison (`ubuntu-latest` and `macos-latest`)**: `.github/workflows/benches.yml`
+runs all 21 shared-harness benchmarks in smoke mode on both runner classes and
+uploads each run's JSON reports as `bench-<os>`. Rather than maintaining static
+committed baselines for shared GitHub runners, the workflow dynamically fetches
+the latest non-expired `bench-<os>` artifact from a successful `benches.yml` run
+on `main`, converts and validates it into `/tmp/prior-baseline.json` via
+`node scripts/bench-compare.mjs --results <prior-dir> --write-baseline /tmp/prior-baseline.json`,
+and runs `node scripts/bench-compare.mjs --results bench-results --baseline /tmp/prior-baseline.json`.
+Scheduled runs fail closed with exit code 2 when no valid prior artifact exists
+(there is no `exit 0` bypass), and exit code 1 on work-counter changes or gated
+timing regressions. To seed the first artifact or recover after artifact
+retention expires, trigger `benches.yml` manually via `workflow_dispatch` with
+`bootstrap_baseline=true` on `main`; that dispatch uploads a fresh `bench-<os>`
+artifact and skips comparison only for that run.
+
+**Local baseline**: `src-tauri/benches/baselines/local-macos-aarch64.json`
+(below, re-seeded after the lag-audit Waves 1 and 2) remains committed for local
+developer comparisons:
+
+```bash
+GITPULSE_BENCH_JSON_DIR="$PWD/bench-results" \
+  cargo bench --manifest-path src-tauri/Cargo.toml --bench <bench> -- --smoke
+node scripts/bench-compare.mjs \
+  --results bench-results \
+  --baseline src-tauri/benches/baselines/local-macos-aarch64.json
+```
 
 ### What each bench measures, and the audit card it is the baseline for
 
@@ -2265,12 +2284,13 @@ counter was changed in that bench. Its min-of-N (349.1 ms) was left as it is;
 the fresh run measured 321.2 ms with the extra four processes, so the time gate
 is not weakened by the counter change.
 
-`.github/workflows/benches.yml` runs a fixed `BENCHES` list that does not name
-`graph_spawns` or `churn_spawns`. A class with a committed baseline that carries
-them would fail the compare with "baselined but produced no report". Only
-`local-macos-aarch64` carries a baseline today, and it is compared by hand; add
-both benches to that list in the same change that seeds `ubuntu-latest` or
-`macos-latest`.
+`.github/workflows/benches.yml` now runs all 21 shared-harness benchmarks
+(including `graph_spawns`, `churn_spawns`, and the other previously omitted
+benches) on `ubuntu-latest` and `macos-latest`, comparing each run dynamically
+against the latest green `bench-<os>` artifact from `main` (with
+`workflow_dispatch` `bootstrap_baseline=true` for initial seeding or
+retention-expiry recovery). `local-macos-aarch64` remains the committed baseline
+for local hand-run comparisons.
 
 
 ## 2026-10-19: merge-tree per pair on a 2,000-file repository (ft-9cfd4d7403d5703225e3d7db97145421)

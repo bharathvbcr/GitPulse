@@ -743,6 +743,11 @@ describe("check:workflows", () => {
       devmapPins.add(devmap!);
       manviPins.add(manvi!);
     }
+    // benches.yml installs devmap for the worktree_create bench but has no Manvi step,
+    // so it joins the DEVMAP_REV identity check only.
+    const benchesDevmap = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(readWf("benches.yml"))?.[1];
+    expect(benchesDevmap, "benches.yml missing 40-char DEVMAP_REV").toBeDefined();
+    devmapPins.add(benchesDevmap!);
     const cfDevmap = /^ARG DEVMAP_REV=([0-9a-f]{40})$/m.exec(containerfile)?.[1];
     const cfManvi = /^ARG MANVI_REV=([0-9a-f]{40})$/m.exec(containerfile)?.[1];
     expect(cfDevmap, "Containerfile.linux-test missing 40-char ARG DEVMAP_REV").toBeDefined();
