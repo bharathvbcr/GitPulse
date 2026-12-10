@@ -72,6 +72,8 @@
   import {
     SETTINGS_SECTIONS,
     isSettingsSectionId,
+    settingsSectionBadge,
+    settingsSectionSummary,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import {
@@ -1049,6 +1051,7 @@
             {@const Icon = SECTION_ICONS[entry.id]}
             {@const active = activeSection === entry.id}
             {@const modified = isSectionModified(entry.id, $interfaceStore)}
+            {@const railBadge = settingsSectionBadge(entry.id, $hostPlatform)}
             <button
               type="button"
               role="tab"
@@ -1059,12 +1062,17 @@
               onclick={() => (activeSection = entry.id)}
               onkeydown={onRailKeydown}
               title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
-              class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
+              class="w-full flex items-center gap-2 rounded-lg px-2 py-2 text-left text-xs transition-colors {active
                 ? 'bg-surface text-accent font-semibold shadow-xs'
                 : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
             >
               <Icon size={14} class="shrink-0" />
               <span class="truncate flex-1">{entry.label}</span>
+              {#if railBadge}
+                <span class="text-[10px] font-normal tracking-tight text-textMuted shrink-0" data-testid="settings-rail-badge-{entry.id}">
+                  {railBadge}
+                </span>
+              {/if}
               {#if modified}
                 <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
               {/if}
@@ -1121,7 +1129,7 @@
               <div class="flex items-start justify-between gap-4 mb-6">
                 <div>
                   <h2 class="gp-surface-title">{entry.label}</h2>
-                  <p class="text-textMuted text-xs mt-1">{entry.summary}</p>
+                  <p class="text-textMuted text-xs mt-1">{settingsSectionSummary(entry.id, $hostPlatform)}</p>
                 </div>
                 {#if SECTION_RESET_FIELDS[entry.id] && isSectionModified(entry.id, $interfaceStore)}
                   <button

@@ -1,4 +1,11 @@
-import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
+import type { HostProfile } from "../platform";
+import {
+  KEEP_AWAKE_SUMMARY,
+  PRIVACY_PERMISSIONS_SUMMARY,
+  keepAwakeRailBadge,
+  keepAwakeSummary,
+  privacyPermissionsSummary,
+} from "./platformCopy";
 
 /**
  * The Settings modal's category rail.
@@ -127,4 +134,41 @@ export function isSettingsSectionId(value: unknown): value is SettingsSectionId 
     typeof value === "string" &&
     (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Returns the host-aware panel summary for a Settings section.
+ *
+ * `Privacy & Permissions` and `Keep Awake` derive their wording from
+ * `HostProfile` capabilities so Windows, Linux, and unknown hosts never see
+ * macOS-only summaries.
+ */
+export function settingsSectionSummary(
+  id: SettingsSectionId,
+  host: Pick<HostProfile, "os" | "keep_awake" | "macos_bundle_trust">,
+): string {
+  if (id === "permissions") {
+    return privacyPermissionsSummary(host);
+  }
+  if (id === "awake") {
+    return keepAwakeSummary(host);
+  }
+  return SETTINGS_SECTIONS.find((entry) => entry.id === id)?.summary ?? "";
+}
+
+/**
+ * Optional muted rail badge for a Settings section on the current host.
+ *
+ * Keep Awake stays reachable in the rail so non-macOS users can see why it is
+ * unavailable rather than wondering if it was removed, while the rail label
+ * signals upfront that it is macOS-only.
+ */
+export function settingsSectionBadge(
+  id: SettingsSectionId,
+  host: Pick<HostProfile, "keep_awake">,
+): string | null {
+  if (id === "awake") {
+    return keepAwakeRailBadge(host);
+  }
+  return null;
 }

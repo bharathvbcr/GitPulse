@@ -8,9 +8,11 @@ import {
   fileManagerName,
   launchAtLoginMechanism,
   liquidGlassRequirement,
+  nonMacPermissionsSummary,
   notificationPermissionHint,
   notificationUnavailableReason,
   osDisplayName,
+  privacyPermissionsSummary,
   shortcutKeyLabel,
   shortcutKeyLabels,
   shortcutTextLabel,
@@ -40,6 +42,8 @@ describe("platform vocabulary", () => {
       launchAtLoginMechanism(os),
       osDisplayName(os),
       notificationUnavailableReason(os, false, null) ?? "",
+      nonMacPermissionsSummary(os),
+      privacyPermissionsSummary({ os, macos_bundle_trust: false }),
     ];
     for (const text of strings) {
       for (const word of MAC_WORDS) {

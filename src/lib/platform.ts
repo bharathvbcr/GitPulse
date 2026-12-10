@@ -60,6 +60,10 @@ export interface HostPlatform {
   readonly native_material: boolean;
   readonly liquid_glass: boolean;
   readonly high_refresh: boolean;
+  readonly keep_awake: boolean;
+  readonly macos_bundle_trust: boolean;
+  readonly pty_host_daemon: boolean;
+  readonly agent_op_hooks: boolean;
 }
 
 /** The same facts with `os` narrowed to a host this app knows how to address. */
@@ -75,6 +79,14 @@ export interface HostProfile {
   readonly liquid_glass: boolean;
   /** Whether this build can lift the webview's 60 Hz frame-rate cap; WebKit's answer comes when it is applied. */
   readonly high_refresh: boolean;
+  /** Whether macOS Keep Awake power management is compiled into this build. */
+  readonly keep_awake: boolean;
+  /** Whether macOS app-bundle signing, `/Applications`, and TCC trust diagnostics apply on this host. */
+  readonly macos_bundle_trust: boolean;
+  /** Whether the out-of-process PTY host daemon (`waylode-ptyd`) is compiled in (Unix hosts). */
+  readonly pty_host_daemon: boolean;
+  /** Whether automatic Claude Code pre-write agent op hook snapshots (`refs/gitpulse/ops`) are active on this host. */
+  readonly agent_op_hooks: boolean;
 }
 
 export function isHostOS(value: unknown): value is HostOS {
@@ -118,6 +130,10 @@ export function fallbackHostPlatform(): HostProfile {
     native_material: false,
     liquid_glass: false,
     high_refresh: false,
+    keep_awake: false,
+    macos_bundle_trust: false,
+    pty_host_daemon: false,
+    agent_op_hooks: false,
   };
 }
 
@@ -136,5 +152,9 @@ export function parseHostPlatform(value: unknown): HostProfile {
     native_material: raw.native_material === true,
     liquid_glass: raw.liquid_glass === true,
     high_refresh: raw.high_refresh === true,
+    keep_awake: raw.keep_awake === true,
+    macos_bundle_trust: raw.macos_bundle_trust === true,
+    pty_host_daemon: raw.pty_host_daemon === true,
+    agent_op_hooks: raw.agent_op_hooks === true,
   };
 }

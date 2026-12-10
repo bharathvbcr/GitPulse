@@ -20,6 +20,7 @@
   import type { Guarded } from "../stores/harnessStore";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { hostPlatform } from "../stores/platformStore";
   import { graphStore } from "../stores/graphStore";
   import { filterStore } from "../stores/filterStore";
   import { filterReflogEntries } from "../branches/reflogFilter";
@@ -35,12 +36,18 @@
   import { formatDate, plural, shortHash } from "../format";
   import { reportPanelError } from "../diagnostics/report";
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
+  import { agentOpsEmptyHint, agentOpsTabTitle } from "../ui/platformCopy";
 
   type ReflogMode = "reflog" | "ops";
-  const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
+  const agentOpHooksSupported = $derived($hostPlatform.agent_op_hooks);
+  const MODE_OPTIONS = $derived<readonly { value: ReflogMode; label: string; title: string }[]>([
     { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
-    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
-  ];
+    {
+      value: "ops",
+      label: "Agent ops",
+      title: agentOpsTabTitle(agentOpHooksSupported),
+    },
+  ]);
 
   const REFLOG_ENTRY_LIMIT = 200;
   const OP_LIST_LIMIT = 50;
@@ -488,7 +495,7 @@
         <EmptyState
           icon={RotateCcw}
           title="No agent op snapshots"
-          hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+          hint={agentOpsEmptyHint(agentOpHooksSupported)}
         />
       {:else if shownOps.length === 0}
         <EmptyState

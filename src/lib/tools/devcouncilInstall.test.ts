@@ -4,6 +4,7 @@ import {
   PUBLIC_DEVCOUNCIL_GIT,
   buildDevcouncilInstallCommand,
   buildManviInstallCommand,
+  resolvePrereqRemediation,
 } from "./devcouncilInstall";
 
 describe("buildDevcouncilInstallCommand", () => {
@@ -147,5 +148,39 @@ describe("buildManviInstallCommand", () => {
 
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\nbad" }).runnable).toBe(false);
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\0bad" }).runnable).toBe(false);
+  });
+});
+
+describe("resolvePrereqRemediation", () => {
+  it("keeps macOS commands for Xcode CLT and Homebrew Go on macOS", () => {
+    expect(resolvePrereqRemediation("c_compiler", "macos")?.command).toBe("xcode-select --install");
+    expect(resolvePrereqRemediation("go", "macos")?.command).toBe("brew install go");
+    expect(resolvePrereqRemediation("cargo", "macos")?.command).toContain("sh.rustup.rs");
+  });
+
+  it("emits Windows winget commands and never macOS commands on Windows", () => {
+    for (const prereq of ["cargo", "c_compiler", "go", "curl"]) {
+      const rem = resolvePrereqRemediation(prereq, "windows");
+      expect(rem, prereq).toBeDefined();
+      const combined = `${rem?.installHint ?? ""} ${rem?.command ?? ""}`;
+      expect(combined).not.toContain("xcode-select");
+      expect(combined).not.toContain("brew install go");
+      expect(combined).not.toContain("sh.rustup.rs");
+    }
+    expect(resolvePrereqRemediation("cargo", "windows")?.command).toContain("winget");
+    expect(resolvePrereqRemediation("c_compiler", "windows")?.command).toContain("winget");
+    expect(resolvePrereqRemediation("go", "windows")?.command).toContain("winget");
+  });
+
+  it("never emits macOS commands on Linux or unknown hosts", () => {
+    for (const os of ["linux", "unknown"] as const) {
+      for (const prereq of ["cargo", "c_compiler", "go", "curl"]) {
+        const rem = resolvePrereqRemediation(prereq, os);
+        expect(rem, `${os}:${prereq}`).toBeDefined();
+        const combined = `${rem?.installHint ?? ""} ${rem?.command ?? ""}`;
+        expect(combined).not.toContain("xcode-select");
+        expect(combined).not.toContain("brew install go");
+      }
+    }
   });
 });

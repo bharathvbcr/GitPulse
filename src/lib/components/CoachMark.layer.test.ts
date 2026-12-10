@@ -12,7 +12,18 @@ import { LAYERS } from "../ui/layers";
  * (`bottom-10 right-6`) only ever say where, never whether.
  */
 function rootTag(): string {
-  resetHostPlatformForTests({ os: "macos", dock_hiding: true, browser_sessions: true, native_material: false, liquid_glass: false, high_refresh: false });
+  resetHostPlatformForTests({
+    os: "macos",
+    dock_hiding: true,
+    browser_sessions: true,
+    native_material: false,
+    liquid_glass: false,
+    high_refresh: false,
+    keep_awake: true,
+    macos_bundle_trust: true,
+    pty_host_daemon: true,
+    agent_op_hooks: true,
+  });
   const body = render(CoachMark, {
     props: {
       id: "coach-test-layer",

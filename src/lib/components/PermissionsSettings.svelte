@@ -30,7 +30,9 @@
     type TrustedRepositoryEntry,
   } from "../desktop/permissions";
   import {
+    nonMacAppInstallationCopy,
     nonMacPermissionsSummary,
+    osDisplayName,
     repoTrustBoundaryCopy,
     repositoryAccessGuidance,
     systemSettingsName,
@@ -80,7 +82,8 @@
       ? snapshot.never_requested
       : DEFAULT_NEVER_REQUESTED_PERMISSIONS,
   );
-  const nonMacHost = $derived(isTauri() && $hostPlatform.os !== "macos");
+  const hasMacosBundleTrust = $derived($hostPlatform.macos_bundle_trust);
+  const nonMacHost = $derived(!hasMacosBundleTrust);
 
   async function refreshPermissions(): Promise<void> {
     try {
@@ -186,8 +189,10 @@
   >
     <div class="flex items-start justify-between gap-3">
       <div class="min-w-0">
-        <h3 class="gp-label">App install &amp; signing identity</h3>
-        {#if !filtering}
+        <h3 class="gp-label">
+          {hasMacosBundleTrust ? "App install & signing identity" : "App installation"}
+        </h3>
+        {#if !filtering && hasMacosBundleTrust}
           <p class="text-textMuted text-micro mt-1">
             Where Waylode is running from and whether operating system privacy grants persist across launches.
           </p>
@@ -205,60 +210,83 @@
       </button>
     </div>
 
-    {#if bundle && signing}
-      {#if bundle.translocated}
-        <div
-          class="gp-notice px-3 py-2.5 text-micro"
-          data-tone="warn"
-          data-testid="permissions-translocated-notice"
-          role="status"
-        >
-          <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
-          <div class="min-w-0 flex-1 leading-relaxed">
-            <div class="font-medium text-textPrimary">App Translocation is active</div>
-            <p class="text-textMuted mt-0.5">{translocationWarningCopy()}</p>
+    {#if hasMacosBundleTrust}
+      {#if bundle && signing}
+        {#if bundle.translocated}
+          <div
+            class="gp-notice px-3 py-2.5 text-micro"
+            data-tone="warn"
+            data-testid="permissions-translocated-notice"
+            role="status"
+          >
+            <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" />
+            <div class="min-w-0 flex-1 leading-relaxed">
+              <div class="font-medium text-textPrimary">App Translocation is active</div>
+              <p class="text-textMuted mt-0.5">{translocationWarningCopy()}</p>
+            </div>
+          </div>
+        {/if}
+
+        <div class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex flex-col gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span
+              class="gp-pill {badgeClass(signing.tone)}"
+              data-testid="permissions-signing-badge"
+            >
+              <ShieldCheck size={10} />
+              {signing.label}
+            </span>
+            <span
+              class="gp-pill {badgeClass(bundle.in_applications ? 'ok' : bundle.is_bundled ? 'warn' : 'muted')}"
+              data-testid="permissions-applications-badge"
+            >
+              {bundle.in_applications
+                ? "In /Applications"
+                : bundle.is_bundled
+                  ? "Outside /Applications"
+                  : "Unbundled"}
+            </span>
+            {#if bundle.bundle_id}
+              <span class="font-mono text-micro text-textMuted">{bundle.bundle_id}</span>
+            {/if}
+          </div>
+          <p class="text-meta text-textPrimary">{signing.summary}</p>
+          <p class="text-micro text-textMuted">{signing.persistenceNote}</p>
+          <p class="text-micro text-textMuted">{signing.locationNote}</p>
+          {#if bundle.signing_detail && (bundle.signing_kind === "unknown" || bundle.signing_detail.includes("Could not") || bundle.signing_detail.includes("not valid UTF-8"))}
+            <p class="text-micro text-textMuted">{bundle.signing_detail}</p>
+          {/if}
+          <div class="font-mono text-micro text-textMuted break-all">
+            {bundle.executable_path}
           </div>
         </div>
+      {:else if loadError}
+        <p class="text-micro text-danger" role="alert">{loadError}</p>
+      {:else}
+        <p class="text-micro text-textMuted" data-testid="permissions-environment-pending">
+          Checking app bundle and signing identity…
+        </p>
       {/if}
-
-      <div class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex flex-col gap-2">
-        <div class="flex flex-wrap items-center gap-2">
-          <span
-            class="gp-pill {badgeClass(signing.tone)}"
-            data-testid="permissions-signing-badge"
-          >
-            <ShieldCheck size={10} />
-            {signing.label}
-          </span>
-          <span
-            class="gp-pill {badgeClass(bundle.in_applications ? 'ok' : bundle.is_bundled ? 'warn' : 'muted')}"
-            data-testid="permissions-applications-badge"
-          >
-            {bundle.in_applications
-              ? "In /Applications"
-              : bundle.is_bundled
-                ? "Outside /Applications"
-                : "Unbundled"}
-          </span>
-          {#if bundle.bundle_id}
-            <span class="font-mono text-micro text-textMuted">{bundle.bundle_id}</span>
-          {/if}
+    {:else if bundle}
+      <div
+        class="rounded-xl border border-edge bg-surfaceHover/35 p-3 flex flex-col gap-2"
+        data-testid="permissions-nonmac-executable"
+      >
+        <div class="text-micro font-medium text-textMuted">
+          {osDisplayName($hostPlatform.os)} desktop
         </div>
-        <p class="text-meta text-textPrimary">{signing.summary}</p>
-        <p class="text-micro text-textMuted">{signing.persistenceNote}</p>
-        <p class="text-micro text-textMuted">{signing.locationNote}</p>
-        {#if bundle.signing_detail && (bundle.signing_kind === "unknown" || bundle.signing_detail.includes("Could not") || bundle.signing_detail.includes("not valid UTF-8"))}
-          <p class="text-micro text-textMuted">{bundle.signing_detail}</p>
-        {/if}
-        <div class="font-mono text-micro text-textMuted break-all">
+        <p class="text-meta text-textPrimary leading-relaxed">
+          {nonMacAppInstallationCopy($hostPlatform.os)}
+        </p>
+        <code class="block font-mono text-micro text-textPrimary bg-surface border border-edge rounded-lg px-3 py-2 break-all select-all">
           {bundle.executable_path}
-        </div>
+        </code>
       </div>
     {:else if loadError}
       <p class="text-micro text-danger" role="alert">{loadError}</p>
     {:else}
       <p class="text-micro text-textMuted" data-testid="permissions-environment-pending">
-        Checking app bundle and signing identity…
+        Checking executable location…
       </p>
     {/if}
   </div>
@@ -273,7 +301,11 @@
       <h3 class="gp-label">Operating system permissions</h3>
       {#if !filtering}
         <p class="text-textMuted text-micro mt-1">
-          Waylode never triggers unsolicited system prompts. Review current access and open {systemSettingsName($hostPlatform.os)} directly when needed.
+          {#if nonMacHost}
+            Review folder access and notification availability on {osDisplayName($hostPlatform.os)}.
+          {:else}
+            Waylode never triggers unsolicited system prompts. Review current access and open {systemSettingsName($hostPlatform.os)} directly when needed.
+          {/if}
         </p>
       {/if}
     </div>

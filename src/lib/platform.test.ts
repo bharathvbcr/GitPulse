@@ -117,6 +117,10 @@ describe("host OS identity", () => {
       expect(fallback.native_material).toBe(false);
       expect(fallback.liquid_glass).toBe(false);
       expect(fallback.high_refresh).toBe(false);
+      expect(fallback.keep_awake).toBe(false);
+      expect(fallback.macos_bundle_trust).toBe(false);
+      expect(fallback.pty_host_daemon).toBe(false);
+      expect(fallback.agent_op_hooks).toBe(false);
     });
   });
 
@@ -145,6 +149,10 @@ describe("host platform envelope", () => {
         native_material: false,
         liquid_glass: false,
         high_refresh: false,
+        keep_awake: false,
+        macos_bundle_trust: false,
+        pty_host_daemon: false,
+        agent_op_hooks: false,
       }),
     ).toEqual({
       os: "windows",
@@ -153,6 +161,35 @@ describe("host platform envelope", () => {
       native_material: false,
       liquid_glass: false,
       high_refresh: false,
+      keep_awake: false,
+      macos_bundle_trust: false,
+      pty_host_daemon: false,
+      agent_op_hooks: false,
+    });
+    expect(
+      parseHostPlatform({
+        os: "linux",
+        dock_hiding: false,
+        browser_sessions: false,
+        native_material: false,
+        liquid_glass: false,
+        high_refresh: false,
+        keep_awake: false,
+        macos_bundle_trust: false,
+        pty_host_daemon: true,
+        agent_op_hooks: false,
+      }),
+    ).toEqual({
+      os: "linux",
+      dock_hiding: false,
+      browser_sessions: false,
+      native_material: false,
+      liquid_glass: false,
+      high_refresh: false,
+      keep_awake: false,
+      macos_bundle_trust: false,
+      pty_host_daemon: true,
+      agent_op_hooks: false,
     });
     expect(
       parseHostPlatform({
@@ -162,6 +199,10 @@ describe("host platform envelope", () => {
         native_material: true,
         liquid_glass: true,
         high_refresh: true,
+        keep_awake: true,
+        macos_bundle_trust: true,
+        pty_host_daemon: true,
+        agent_op_hooks: true,
       }),
     ).toEqual({
       os: "macos",
@@ -170,10 +211,21 @@ describe("host platform envelope", () => {
       native_material: true,
       liquid_glass: true,
       high_refresh: true,
+      keep_awake: true,
+      macos_bundle_trust: true,
+      pty_host_daemon: true,
+      agent_op_hooks: true,
     });
   });
 
-  it.each(["liquid_glass", "high_refresh"] as const)(
+  it.each([
+    "liquid_glass",
+    "high_refresh",
+    "keep_awake",
+    "macos_bundle_trust",
+    "pty_host_daemon",
+    "agent_op_hooks",
+  ] as const)(
     "reads %s as false unless the backend sent exactly true",
     (field) => {
       expect(parseHostPlatform({ os: "macos" })[field]).toBe(false);

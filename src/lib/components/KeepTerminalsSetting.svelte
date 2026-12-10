@@ -99,8 +99,16 @@
     onchange={(next) => void choose(next)}
   />
   <p class="text-textMuted text-micro leading-snug mt-1" data-testid="keep-terminals-note">
-    {#if $hostPlatform.os === "windows" && !runningInHost}
-      On Windows, terminal sessions run inside Waylode and end when Waylode quits.
+    {#if !$hostPlatform.pty_host_daemon && !runningInHost}
+      {#if $hostPlatform.os === "windows"}
+        On Windows, terminal sessions run inside Waylode and end when Waylode quits. The separate
+        <code>waylode-ptyd</code> terminal host daemon is not available on Windows; this toggle applies only to managed
+        Manvi agent runs.
+      {:else}
+        Interactive terminal sessions run inside Waylode and end when Waylode quits. The separate
+        <code>waylode-ptyd</code> terminal host daemon is unavailable on this platform; this toggle applies only to
+        managed Manvi agent runs.
+      {/if}
     {:else if backend && !runningInHost}
       The terminal host (<code>waylode-ptyd</code>) is not active for this session, so terminal sessions run inside
       Waylode and end when Waylode quits.

@@ -107,7 +107,7 @@
   ] as const;
 
   const any = (ids: readonly string[]) => ids.some((id) => shown(id));
-  const isMac = $derived($hostPlatform.os === "macos");
+  const keepAwakeSupported = $derived($hostPlatform.keep_awake);
 
   let config = $state<AwakeConfig>(defaultAwakeConfig());
   let snapshot = $state<AwakeSnapshot | null>(null);
@@ -139,7 +139,7 @@
   }
 
   async function refreshAll() {
-    if (!isMac || !isTauri() || loading) return;
+    if (!keepAwakeSupported || !isTauri() || loading) return;
     loading = true;
     try {
       const [statusResult, settingsResult, setupResult, appsResult] = await Promise.all([
@@ -161,7 +161,7 @@
   }
 
   async function refreshStatusAndApps() {
-    if (!isMac || !isTauri()) return;
+    if (!keepAwakeSupported || !isTauri()) return;
     try {
       const [nextStatus, nextApps] = await Promise.all([awakeStatus(), awakeRunningApps()]);
       snapshot = nextStatus;
@@ -173,7 +173,7 @@
   }
 
   async function refreshSetupOnly() {
-    if (!isMac || !isTauri() || busy) return;
+    if (!keepAwakeSupported || !isTauri() || busy) return;
     busy = true;
     error = null;
     try {
@@ -408,7 +408,7 @@
   }
 
   $effect(() => {
-    if (!active || !isMac || !isTauri()) return;
+    if (!active || !keepAwakeSupported || !isTauri()) return;
     void refreshAll();
     const stopTimer = createAdaptiveTimer(() => {
       if (snapshot?.active) void refreshStatusAndApps();
@@ -446,51 +446,50 @@
 </script>
 
 <div class="flex flex-col gap-4" data-awake-settings>
-  {#if !isMac && !filtering}
+  {#if !keepAwakeSupported}
     <div class="gp-notice" data-tone="info" role="status" data-awake-unsupported>
       <div class="min-w-0 flex-1">
         {keepAwakeUnavailableNotice()}
       </div>
     </div>
-  {/if}
-
-  {#if isMac && !filtering}
-    <div class="gp-notice" data-tone="warn" role="note" data-testid="awake-ventilation-notice">
-      <AlertTriangle size={14} class="shrink-0 mt-0.5" />
-      <div class="min-w-0 flex-1">
-        <strong>Thermal &amp; ventilation safety:</strong> {VENTILATION_SAFETY_NOTICE}. Lid-closed operation keeps the CPU/GPU active with restricted airflow; Waylode ends the session automatically if battery or thermal safety floors trip.
+  {:else}
+    {#if !filtering}
+      <div class="gp-notice" data-tone="warn" role="note" data-testid="awake-ventilation-notice">
+        <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+        <div class="min-w-0 flex-1">
+          <strong>Thermal &amp; ventilation safety:</strong> {VENTILATION_SAFETY_NOTICE}. Lid-closed operation keeps the CPU/GPU active with restricted airflow; Waylode ends the session automatically if battery or thermal safety floors trip.
+        </div>
       </div>
-    </div>
-  {/if}
+    {/if}
 
-  {#if error}
-    <div class="gp-notice" data-tone="danger" role="alert" data-testid="awake-error">
-      <AlertTriangle size={14} class="shrink-0 mt-0.5" />
-      <div class="min-w-0 flex-1">{error}</div>
-    </div>
-  {/if}
+    {#if error}
+      <div class="gp-notice" data-tone="danger" role="alert" data-testid="awake-error">
+        <AlertTriangle size={14} class="shrink-0 mt-0.5" />
+        <div class="min-w-0 flex-1">{error}</div>
+      </div>
+    {/if}
 
-  {#if notice}
-    <div class="gp-notice" data-tone="info" role="status" data-testid="awake-notice">
-      <div class="min-w-0 flex-1">{notice}</div>
-    </div>
-  {/if}
+    {#if notice}
+      <div class="gp-notice" data-tone="info" role="status" data-testid="awake-notice">
+        <div class="min-w-0 flex-1">{notice}</div>
+      </div>
+    {/if}
 
-  <!-- 1. Live Session & Ventilation -->
-  <section
-    class="gp-card p-4 flex flex-col gap-3"
-    hidden={!any(["awake-session-control"])}
-    data-group="session-control"
-  >
-    <div class="flex items-center justify-between gap-2">
-      <h3 class="gp-label flex items-center gap-1.5"><Moon size={13} /> Session status</h3>
-      <button
-        type="button"
-        class="gp-btn inline-flex items-center gap-1"
-        data-size="sm"
-        disabled={busy || loading || !isMac}
-        onclick={() => void refreshAll()}
-      >
+    <!-- 1. Live Session & Ventilation -->
+    <section
+      class="gp-card p-4 flex flex-col gap-3"
+      hidden={!any(["awake-session-control"])}
+      data-group="session-control"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="gp-label flex items-center gap-1.5"><Moon size={13} /> Session status</h3>
+        <button
+          type="button"
+          class="gp-btn inline-flex items-center gap-1"
+          data-size="sm"
+          disabled={busy || loading || !keepAwakeSupported}
+          onclick={() => void refreshAll()}
+        >
         <RefreshCw size={11} class={loading ? "animate-spin" : ""} />
         Refresh
       </button>
@@ -599,7 +598,7 @@
               class="gp-btn inline-flex items-center gap-1"
               data-variant="primary"
               data-size="sm"
-              disabled={busy || !isMac}
+              disabled={busy || !keepAwakeSupported}
               onclick={() => void startTimed()}
             >
               <Play size={11} />
@@ -609,7 +608,7 @@
               type="button"
               class="gp-btn inline-flex items-center gap-1"
               data-size="sm"
-              disabled={busy || !isMac}
+              disabled={busy || !keepAwakeSupported}
               onclick={() => void startAuto()}
             >
               <Cpu size={11} />
@@ -634,7 +633,7 @@
         type="button"
         class="gp-btn inline-flex items-center gap-1"
         data-size="sm"
-        disabled={busy || !isMac}
+        disabled={busy || !keepAwakeSupported}
         onclick={() => void refreshSetupOnly()}
       >
         <RefreshCw size={11} />
@@ -924,7 +923,7 @@
           type="button"
           class="gp-btn shrink-0 inline-flex items-center gap-1"
           data-size="sm"
-          disabled={busy || !isMac}
+          disabled={busy || !keepAwakeSupported}
           onclick={() => void refreshStatusAndApps()}
         >
           <RefreshCw size={11} />
@@ -1138,7 +1137,7 @@
           <input
             type="text"
             class="gp-field min-w-0 flex-1"
-            placeholder="e.g. Bharath’s iPhone"
+            placeholder="e.g. My iPhone"
             maxlength={64}
             spellcheck="false"
             autocomplete="off"
@@ -1209,4 +1208,5 @@
       </p>
     </div>
   </section>
+  {/if}
 </div>

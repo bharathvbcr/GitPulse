@@ -199,6 +199,10 @@ describe("AwakeSettings.svelte rendering", () => {
       native_material: true,
       liquid_glass: false,
       high_refresh: false,
+      keep_awake: true,
+      macos_bundle_trust: true,
+      pty_host_daemon: true,
+      agent_op_hooks: true,
     });
     const { body } = render(AwakeSettings, {
       props: { shown: () => true, filtering: false, active: true },
@@ -209,21 +213,34 @@ describe("AwakeSettings.svelte rendering", () => {
     expect(body).toContain("Browser Occlusion Throttling");
     expect(body).toContain("iPhone Hotspot Failover");
     expect(body).toContain("Location Services");
+    expect(body).toContain('placeholder="e.g. My iPhone"');
+    expect(body).not.toContain("Bharath");
   });
 
-  it("renders macOS-only notice on non-macOS hosts", () => {
-    resetHostPlatformForTests({
-      os: "windows",
-      dock_hiding: false,
-      browser_sessions: false,
-      native_material: false,
-      liquid_glass: false,
-      high_refresh: false,
-    });
-    const { body } = render(AwakeSettings, {
-      props: { shown: () => false, filtering: false, active: true },
-    });
-    expect(body).toContain("Keep Awake is only available on macOS.");
-    expect(body).not.toContain('data-testid="awake-ventilation-notice"');
-  });
+  it.each(["windows", "linux"] as const)(
+    "renders only the unavailable notice and hides all seven macOS cards on %s",
+    (os) => {
+      resetHostPlatformForTests({
+        os,
+        dock_hiding: false,
+        browser_sessions: false,
+        native_material: false,
+        liquid_glass: false,
+        high_refresh: false,
+        keep_awake: false,
+        macos_bundle_trust: false,
+        pty_host_daemon: os === "linux",
+        agent_op_hooks: false,
+      });
+      const { body } = render(AwakeSettings, {
+        props: { shown: () => true, filtering: false, active: true },
+      });
+      expect(body).toContain("Keep Awake is only available on macOS.");
+      expect(body).not.toContain('data-testid="awake-ventilation-notice"');
+      expect(body).not.toContain("<section");
+      expect(body).not.toContain("/etc/sudoers.d/waylode-awake");
+      expect(body).not.toContain("Battery &amp; Thermal Safety Floors");
+      expect(body).not.toContain("iPhone Hotspot Failover");
+    },
+  );
 });

@@ -9,7 +9,7 @@ describe("SetupWizard DevCouncil and Manvi install", () => {
   it("offers DevMap-only, analysis, and full presets plus Manvi CLI command generation", () => {
     expect(source).toContain("DEVCOUNCIL_PRESETS");
     expect(source).toContain("buildManviInstallCommand");
-    expect(source).toContain("PREREQ_REMEDIATION");
+    expect(source).toContain("resolvePrereqRemediation");
     expect(source).toContain("MANVI_NEXT_STEPS");
     expect(source).toContain("DEVCOUNCIL_NEXT_STEPS");
     expect(source).toContain("Copy command");
