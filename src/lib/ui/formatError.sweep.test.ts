@@ -34,6 +34,18 @@ const SWEPT_FILES = [
   "../components/ReflogViewer.svelte",
   "../components/BranchList.svelte",
   "../desktop/nativeShell.ts",
+  "../components/mavi/MaviView.svelte",
+  "../components/mavi/MaviChanges.svelte",
+  "../components/mavi/MaviModePicker.svelte",
+  "../components/mavi/MaviApproval.svelte",
+  "../components/mavi/MaviNewThread.svelte",
+  "../components/mavi/MaviComposer.svelte",
+  "../components/mavi/MaviPane.svelte",
+  "../components/mavi/MaviQuestion.svelte",
+  "../components/mavi/MaviChildTabs.svelte",
+  "../components/mavi/MaviAgentsTable.svelte",
+  "../components/settings/ModsSettingsSection.svelte",
+  "../components/settings/ProfilesSettingsSection.svelte",
 ];
 
 // Matches String(err), String(reason), String(error), String(e) — the
@@ -60,6 +72,8 @@ const FORMATTER_SEAM = [
   // The same file's `describeError(err)`: `formatError` for what the backend
   // said, plain copy plus a Diagnostics entry for a runtime fault.
   { marker: "describeError(", importNeedle: "ui/copy/describeFailure" },
+  // Centralized async recovery controller delegates all rejections to `reportPanelError`.
+  { marker: "createRecoverableAction(", importNeedle: "ui/recoverableAction" },
 ] as const;
 
 function routesThroughFormatter(source: string): boolean {

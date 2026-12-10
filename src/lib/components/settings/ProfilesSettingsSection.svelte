@@ -1,7 +1,10 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { Download, Upload, Check } from "@lucide/svelte";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { featureStore } from "../../features/featureStore";
+  import { createRecoverableAction } from "../../ui/recoverableAction.svelte";
+  import RecoveryBanner from "../RecoveryBanner.svelte";
   import {
     WORKSPACE_PRESETS,
     buildSavedProfile,
@@ -21,6 +24,16 @@
   let importJson = $state("");
   let statusMsg = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
+
+  // Profile import/export operations never auto-retry; rejections are sanitized
+  // and tagged under "settings" in Diagnostics.
+  const profileAction = createRecoverableAction(async (op: () => Promise<void>) => {
+    await op();
+  }, { source: "settings" });
+
+  onDestroy(() => {
+    profileAction.dispose();
+  });
 
   /** The feature store's own refusal, or a fallback when it gave none. */
   function featureFailure(): string {
@@ -52,7 +65,7 @@
   async function importProfile() {
     errorMsg = null;
     statusMsg = null;
-    try {
+    const result = await profileAction.run(async () => {
       const parsed = JSON.parse(importJson);
       const res = validateProfileImport(parsed);
       if (!res.ok) {
@@ -71,38 +84,47 @@
         res.skippedFields.length > 0
           ? `Imported "${res.name}" (skipped ${res.skippedFields.join(", ")}).`
           : `Imported "${res.name}".`;
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    }
+    });
+    if (!result.ok && !result.cancelled) errorMsg = result.error;
   }
 
   async function handleExportTools() {
     errorMsg = null;
-    try {
+    const result = await profileAction.run(async () => {
       const doc = await exportToolsConfig();
       exportedJson = JSON.stringify(doc, null, 2);
       statusMsg =
         "Exported portable tools.json settings. Secrets and protection modes are not included.";
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    }
+    });
+    if (!result.ok && !result.cancelled) errorMsg = result.error;
   }
 
   async function handleImportTools() {
     errorMsg = null;
-    try {
+    const result = await profileAction.run(async () => {
       const parsed = JSON.parse(importJson) as Record<string, unknown>;
       await importToolsConfig(parsed);
       statusMsg = "Imported portable tools.json settings. Protection modes are never imported.";
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
-    }
+    });
+    if (!result.ok && !result.cancelled) errorMsg = result.error;
   }
 </script>
 
 {#snippet feedback()}
   {#if statusMsg}<div class="text-micro text-ok">{statusMsg}</div>{/if}
-  {#if errorMsg}<div class="text-micro text-danger">{errorMsg}</div>{/if}
+  {#if errorMsg}
+    <RecoveryBanner
+      compact
+      title="Profile action failed"
+      message={errorMsg}
+      status="error"
+      onDismiss={() => {
+        errorMsg = null;
+        profileAction.dismiss();
+      }}
+      testId="profiles-settings-error"
+    />
+  {/if}
 {/snippet}
 
 {#if part === "presets"}

@@ -11,11 +11,13 @@
    * whose patch against HEAD is read only when opened. Nothing here claims a
    * shell or editor change was the agent's.
    */
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
+  import { createRecoverableAction, type RecoverableAction } from "../../ui/recoverableAction.svelte";
+  import RecoveryBanner from "../RecoveryBanner.svelte";
   import MaviHunks from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
@@ -53,9 +55,16 @@
 
   /**
    * Patches of unattributed files, read on demand. Keyed by session, path and
-   * the last turn that moved the file, so a later turn reads it again.
+   * the last turn that moved the file, so a later turn reads it again. Only
+   * successful reads are cached here; failures are owned by `patchActions` so
+   * the user can retry them.
    */
-  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean } | { error: string } | "loading">>({});
+  let fetched = $state<Record<string, { hunks: MaviHunk[]; binary: boolean; truncated: boolean }>>({});
+  let patchActions = $state<Record<string, RecoverableAction<[], void>>>({});
+
+  onDestroy(() => {
+    for (const action of Object.values(patchActions)) action.dispose();
+  });
 
   $effect(() => {
     // A new focus from the timeline opens that file and the turn it is in.
@@ -71,17 +80,33 @@
     return `${sessionId ?? ""}:${change.path}:${change.turns[change.turns.length - 1] ?? 0}`;
   }
 
+  function getPatchAction(change: FileChange, key: string): RecoverableAction<[], void> {
+    let action = patchActions[key];
+    if (!action) {
+      action = createRecoverableAction(
+        async () => {
+          if (!sessionId) return;
+          const diff = await maviClient.fileDiff(sessionId, change.path);
+          const parsed = parsePatch(diff.patch);
+          fetched[key] = { ...parsed, truncated: diff.truncated };
+        },
+        {
+          source: "mavi",
+          retry: { maxRetries: 2, delaysMs: [500, 1500] },
+        },
+      );
+      patchActions[key] = action;
+    }
+    return action;
+  }
+
   async function loadPatch(change: FileChange) {
     const key = patchKey(change);
     if (!sessionId || fetched[key] !== undefined) return;
-    fetched[key] = "loading";
-    try {
-      const diff = await maviClient.fileDiff(sessionId, change.path);
-      const parsed = parsePatch(diff.patch);
-      fetched[key] = { ...parsed, truncated: diff.truncated };
-    } catch (e) {
-      fetched[key] = { error: e instanceof Error ? e.message : String(e) };
-    }
+    const existing = patchActions[key];
+    if (existing && (existing.busy || existing.status === "succeeded")) return;
+    const action = getPatchAction(change, key);
+    await action.run();
   }
 
   function toggle(change: FileChange) {
@@ -255,12 +280,32 @@
                   {/if}
                 {/each}
               {:else}
-                {@const patch = fetched[patchKey(change)]}
+                {@const key = patchKey(change)}
+                {@const patch = fetched[key]}
+                {@const patchAction = patchActions[key]}
                 <p class="text-micro text-textMuted mt-2 mb-1.5">Changed during this turn outside the agent's edit tools: a command it ran, a formatter, or another program. Shown against HEAD.</p>
-                {#if patch === "loading" || patch === undefined}
+                {#if patchAction?.retrying || patchAction?.visibleError}
+                  <RecoveryBanner
+                    compact
+                    title="Diff read failed"
+                    message={patchAction.visibleError}
+                    status={patchAction.status}
+                    retryingLabel="Retrying diff read…"
+                    retriesDone={patchAction.retriesDone}
+                    maxRetries={patchAction.maxRetries}
+                    onRetry={() => void patchAction.retry()}
+                    onDismiss={() => patchAction.dismiss()}
+                    testId="mavi-diff-recovery"
+                  />
+                {:else if patchAction?.status === "error" && patchAction.dismissed}
+                  <div class="flex items-center gap-2 text-meta text-textMuted">
+                    <span>Diff unavailable.</span>
+                    <button type="button" class="gp-btn" data-size="sm" onclick={() => void patchAction.retry()}>
+                      Try again
+                    </button>
+                  </div>
+                {:else if patch === undefined}
                   <p class="text-meta text-textMuted">Reading the change…</p>
-                {:else if "error" in patch}
-                  <p class="text-meta text-danger" role="alert">{patch.error}</p>
                 {:else if patch.binary}
                   <p class="text-meta text-textMuted">A binary file changed.</p>
                 {:else if patch.hunks.length === 0}

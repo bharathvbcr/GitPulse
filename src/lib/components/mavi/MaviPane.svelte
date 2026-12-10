@@ -20,6 +20,7 @@
    * (`MaviView`), which points them at the focused pane.
    */
   import { onMount, tick, type Snippet } from "svelte";
+  import { reportPanelError } from "../../diagnostics/report";
   import {
     ArrowRightLeft,
     Columns2,
@@ -333,7 +334,7 @@
         picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
       );
     } catch (e) {
-      toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't pick files: ${reportPanelError("mavi", e)}`);
     }
   }
 
@@ -356,7 +357,7 @@
         skipped,
       );
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${reportPanelError("mavi", e)}`);
     }
   }
 
@@ -365,7 +366,7 @@
       const drafts = await readBrowserFiles(files);
       mergeDraftAttachments(key, drafts);
     } catch (e) {
-      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't attach files: ${reportPanelError("mavi", e)}`);
     }
   }
 
@@ -552,7 +553,7 @@
         resumeAck = false;
       }
     } catch (e) {
-      resumeError = e instanceof Error ? e.message : String(e);
+      resumeError = reportPanelError("mavi", e);
     } finally {
       resuming = false;
     }
@@ -825,7 +826,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = reportPanelError("mavi", e);
                     });
                   }}
                 />
@@ -858,7 +859,7 @@
                     resumeAck = false;
                     resumeError = null;
                     return maviStore.setMode(record.key, next, false).catch((e) => {
-                      resumeError = e instanceof Error ? e.message : String(e);
+                      resumeError = reportPanelError("mavi", e);
                     });
                   }}
                 />

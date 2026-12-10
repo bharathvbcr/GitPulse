@@ -12,6 +12,7 @@
    */
   import { onDestroy, tick } from "svelte";
   import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
+  import { reportPanelError } from "../../diagnostics/report";
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
@@ -62,7 +63,7 @@
     try {
       await onAnswer(decision, decision === "deny" ? note : undefined);
     } catch (e) {
-      error = e instanceof Error ? e.message : String(e);
+      error = reportPanelError("mavi", e);
     } finally {
       busy = false;
       pendingDecision = null;

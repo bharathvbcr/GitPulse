@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { ShieldAlert, ShieldCheck, RefreshCw, Plus, Trash2, CheckCircle2 } from "@lucide/svelte";
   import { modStore } from "../../mods/modStore";
   import Checkbox from "../Checkbox.svelte";
+  import RecoveryBanner from "../RecoveryBanner.svelte";
+  import { createRecoverableAction } from "../../ui/recoverableAction.svelte";
   import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "../../mods/consent";
   import type { InstalledModView } from "../../mods/types";
 
@@ -10,6 +12,16 @@
   let busy = $state(false);
   let feedback = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
+
+  // Mutating mod operations never auto-retry; rejections are sanitized and
+  // tagged under "settings" in Diagnostics.
+  const modMutation = createRecoverableAction(async (op: () => Promise<void>) => {
+    await op();
+  }, { source: "settings" });
+
+  onDestroy(() => {
+    modMutation.dispose();
+  });
 
   onMount(() => {
     void modStore.refresh();
@@ -22,11 +34,12 @@
     errorMsg = null;
     feedback = null;
     try {
-      await modStore.install(src);
-      installSource = "";
-      feedback = "Mod installed and verified.";
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      const result = await modMutation.run(async () => {
+        await modStore.install(src);
+        installSource = "";
+        feedback = "Mod installed and verified.";
+      });
+      if (!result.ok && !result.cancelled) errorMsg = result.error;
     } finally {
       busy = false;
     }
@@ -39,15 +52,32 @@
    */
   async function enableShown(mod: InstalledModView) {
     errorMsg = null;
-    try {
+    const result = await modMutation.run(async () => {
       const fresh = await modStore.refresh();
       if (!unchangedSinceShown(mod, fresh)) {
         errorMsg = MOD_CHANGED_MESSAGE;
         return;
       }
       await modStore.setEnabled(mod.manifest.id, true, mod.contentSha256);
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+    });
+    if (!result.ok && !result.cancelled) errorMsg = result.error;
+  }
+
+  async function disableMod(modId: string) {
+    errorMsg = null;
+    const result = await modMutation.run(() => modStore.setEnabled(modId, false));
+    if (!result.ok && !result.cancelled) errorMsg = result.error;
+  }
+
+  async function uninstallMod(modId: string) {
+    if (busy) return;
+    busy = true;
+    errorMsg = null;
+    try {
+      const result = await modMutation.run(() => modStore.uninstall(modId));
+      if (!result.ok && !result.cancelled) errorMsg = result.error;
+    } finally {
+      busy = false;
     }
   }
 
@@ -55,9 +85,10 @@
     busy = true;
     errorMsg = null;
     try {
-      await modStore.setSafeMode(enable, enable ? "Toggled from Settings → Mods" : undefined);
-    } catch (e) {
-      errorMsg = e instanceof Error ? e.message : String(e);
+      const result = await modMutation.run(() =>
+        modStore.setSafeMode(enable, enable ? "Toggled from Settings → Mods" : undefined),
+      );
+      if (!result.ok && !result.cancelled) errorMsg = result.error;
     } finally {
       busy = false;
     }
@@ -134,7 +165,17 @@
       <div class="text-micro text-ok">{feedback}</div>
     {/if}
     {#if errorMsg}
-      <div class="text-micro text-danger">{errorMsg}</div>
+      <RecoveryBanner
+        compact
+        title="Couldn't update mod settings"
+        message={errorMsg}
+        status="error"
+        onDismiss={() => {
+          errorMsg = null;
+          modMutation.dismiss();
+        }}
+        testId="mods-settings-error"
+      />
     {/if}
     {#if $modStore.stateError}
       <div class="text-micro text-warn" data-testid="mods-state-error">
@@ -185,9 +226,7 @@
                   if (next) {
                     void enableShown(mod);
                   } else {
-                    void modStore.setEnabled(mod.manifest.id, false).catch((e) => {
-                      errorMsg = e instanceof Error ? e.message : String(e);
-                    });
+                    void disableMod(mod.manifest.id);
                   }
                 }}
               />
@@ -196,7 +235,7 @@
                 class="gp-icon-btn text-textMuted hover:text-danger"
                 title="Uninstall {mod.manifest.name}"
                 disabled={busy}
-                onclick={() => void modStore.uninstall(mod.manifest.id)}
+                onclick={() => void uninstallMod(mod.manifest.id)}
               >
                 <Trash2 size={13} />
               </button>

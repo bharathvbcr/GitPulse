@@ -29,6 +29,9 @@
     type MaviSummaryEngine,
   } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
+  import { reportPanelError } from "../../diagnostics/report";
+  import { createRecoverableAction } from "../../ui/recoverableAction.svelte";
+  import RecoveryBanner from "../RecoveryBanner.svelte";
   import MaviRail from "./MaviRail.svelte";
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
@@ -59,7 +62,10 @@
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
-  let initError = $state<string | null>(null);
+  const hostInit = createRecoverableAction(() => maviStore.init(), {
+    source: "mavi",
+    retry: { maxRetries: 2, delaysMs: [500, 1500] },
+  });
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
 
@@ -165,7 +171,7 @@
   }
 
   onMount(() => {
-    maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
+    void hostInit.run();
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).
@@ -177,6 +183,7 @@
     const watch = typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(visible);
     if (pane) watch?.observe(pane, { attributes: true, attributeFilter: ["inert"] });
     return () => {
+      hostInit.dispose();
       document.removeEventListener("visibilitychange", visible);
       watch?.disconnect();
       maviStore.setViewing(false);
@@ -290,7 +297,7 @@
     try {
       await maviStore.stop(key);
     } catch (e) {
-      toastStore.warning(`Couldn't end the agent: ${e instanceof Error ? e.message : String(e)}`);
+      toastStore.warning(`Couldn't end the agent: ${reportPanelError("mavi", e)}`);
       return;
     }
     if (opts.summarize) {
@@ -340,8 +347,20 @@
 
 
   <div class="mavi-panes flex-1 flex flex-col min-w-0 min-h-0">
-    {#if initError}
-      <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
+    {#if hostInit.retrying || hostInit.visibleError}
+      <div class="mx-4 mt-3">
+        <RecoveryBanner
+          title="Mavi host connection failed"
+          message={hostInit.visibleError}
+          status={hostInit.status}
+          retryingLabel="Reconnecting to Mavi host…"
+          retriesDone={hostInit.retriesDone}
+          maxRetries={hostInit.maxRetries}
+          onRetry={() => void hostInit.retry()}
+          onDismiss={() => hostInit.dismiss()}
+          testId="mavi-init-recovery"
+        />
+      </div>
     {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}
