@@ -5,6 +5,7 @@ import { interfaceStore } from "../stores/interfaceStore";
 import { themeStore } from "../stores/themeStore";
 import { isViewTab, type ViewTab } from "../repos/persist";
 import { featureReason, sectionOff, viewDisabled } from "../features/clamp";
+import { openAgentsConversations } from "../agents/mode";
 
 export type RegisteredActionId =
   | "view.work"
@@ -45,11 +46,11 @@ export const ACTION_REGISTRY: Readonly<Record<RegisteredActionId, RegisteredActi
   "view.code": { id: "view.code", label: "Open Code", feature: "view:code", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("code"); } },
   "view.history": { id: "view.history", label: "Open History", feature: "view:history", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("history"); } },
   "view.insights": { id: "view.insights", label: "Open Insights", feature: "view:insights", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("insights"); } },
-  "view.mavi": { id: "view.mavi", label: "Open Mavi", feature: "view:mavi", run: () => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab("mavi"); } },
+  "view.mavi": { id: "view.mavi", label: "Open Agents Conversations (Mavi)", feature: "surface:agents", run: () => { openAgentsConversations(); } },
   "surface.repository": { id: "surface.repository", label: "Show Repository Surface", run: () => interfaceStore.setGlobalSurface("repository") },
   "surface.fleet": { id: "surface.fleet", label: "Open Fleet", feature: "surface:fleet", run: () => interfaceStore.setGlobalSurface("fleet") },
   "surface.agents": { id: "surface.agents", label: "Open Agents", feature: "surface:agents", run: () => interfaceStore.setGlobalSurface("agents") },
-  "surface.tasks": { id: "surface.tasks", label: "Open Tasks", feature: "surface:tasks", run: () => interfaceStore.setGlobalSurface("tasks") },
+  "surface.tasks": { id: "surface.tasks", label: "Open All Tasks", feature: "surface:tasks", run: () => interfaceStore.setGlobalSurface("tasks") },
   "dock.toggle": { id: "dock.toggle", label: "Toggle Terminal Dock", feature: "hide:terminal", run: () => repoStore.toggleTerminal() },
   "zen.toggle": { id: "zen.toggle", label: "Toggle Zen Mode", run: () => interfaceStore.toggleZenMode() },
   "theme.toggle": { id: "theme.toggle", label: "Toggle Dark / Light Appearance", run: () => themeStore.toggle() },

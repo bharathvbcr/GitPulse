@@ -393,7 +393,7 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(appSource).toContain("requestInboxFocus(");
     expect(source).not.toContain("gitpulse:inbox-changed");
     expect(source).toContain("inboxFocus");
-    expect(source).toContain('activeView = "inbox"');
+    expect(source).toContain('setAgentsHubMode("inbox")');
     expect(inboxSource).toContain("focusThreadKey");
     expect(inboxSource).toContain("selectedThreadKey");
 
@@ -596,6 +596,23 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     expect(get(interfaceStore).agentsGroupByRepo).toBe("flat");
     interfaceStore.setAgentsGroupByRepo("invalid" as never);
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
+  });
+
+  it("renders a three-mode switcher (Overview, Conversations, Inbox) and repository scope dropdown", () => {
+    const html = render(AgentsView).body;
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('data-testid="agents-view-mode-overview"');
+    expect(html).toContain('data-testid="agents-view-mode-conversations"');
+    expect(html).toContain('data-testid="agents-view-mode-inbox"');
+    expect(html).toContain('data-testid="agents-scope-dropdown"');
+    expect(html).toContain("All repositories");
+  });
+
+  it("mounts MaviView inside Conversations mode with the active repository scope and removes the separate MaviAgentsTable block", () => {
+    expect(source).toContain("<MaviView repoScope={$agentsRepositoryScope} />");
+    expect(source).not.toContain("<MaviAgentsTable");
+    expect(source).toContain('data-action="open-thread"');
+    expect(source).toContain("Open thread");
   });
 });
 

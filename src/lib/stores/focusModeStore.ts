@@ -32,7 +32,7 @@ function createFocusModeStore() {
   return {
     subscribe: state.subscribe,
     getState: () => get(state),
-    enter(preferredTab: "work" | "mavi" = "work"): FocusPresetState {
+    enter(preferredTab: "work" = "work"): FocusPresetState {
       const iface = get(interfaceStore);
       const repo = get(repoStore);
       const current = get(state);
@@ -56,7 +56,7 @@ function createFocusModeStore() {
       applyToApp(next);
       return next;
     },
-    toggle(preferredTab: "work" | "mavi" = "work"): FocusPresetState {
+    toggle(preferredTab: "work" = "work"): FocusPresetState {
       return get(state).active ? this.exit() : this.enter(preferredTab);
     },
   };

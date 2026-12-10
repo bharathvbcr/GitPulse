@@ -16,7 +16,7 @@ session; use the sections below for controls, prerequisites, and limits.
 
 ## Five views, one workspace
 
-Waylode has 5 application views with 11 specialized sections. Each view keeps related sections together.
+Waylode has 4 application views with 11 specialized sections. Each view keeps related sections together.
 
 | View | What you do here | Sections |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ Waylode has 5 application views with 11 specialized sections. Each view keeps re
 
 Graph's three lists and Diff share the selected commit; Explorer and Blame share the selected file; Overview embeds branch stack hierarchy. Fleet compares repositories across the workspace, Tasks opens global and saved-workspace boards, and the Dock stays available across views. Settings that are not a view — runtime isolation, Keep Awake, which views and features stay on, mods, workspace presets, and custom keybindings — are listed in [Features](FEATURES.md).
 
-Waylode provides 5 application views — **Work**, **Mavi**, **Code**, **History** and **Insights** — all five of them header tabs. Mavi is the one single-pane view: a thread rail, the conversation and its changes, with no sections. Each holds the lenses on one subject as sections rather than as separate destinations, and the terminal is a dock beneath whichever view is on screen.
+Waylode provides 4 application views — **Work**, **Code**, **History** and **Insights** — all four of them header tabs. Agent conversations (Mavi) live inside the workspace-wide **Agents** hub under its **Conversations** mode. Each view holds the lenses on one subject as sections rather than as separate destinations, and the terminal is a dock beneath whichever view is on screen.
 
 **Product stack.** DevCouncil is components and modules. Manvi wraps them. Waylode uses Manvi for policy, workbench, and agent hosting, and DevCouncil's `devmap` module for the Code → Map code graph. See [Module integration](MODULE_INTEGRATION.md).
 
@@ -556,7 +556,7 @@ view, and one is scoped to the workspace rather than to a repository.
 
 ### 5.1 Terminal — a dock, not a view (`⌃\``)
 
-The terminal is **not** one of the 5 views. It renders as a resizable dock
+The terminal is **not** one of the 4 views. It renders as a resizable dock
 *beneath* whichever view is on screen, reached with `⌃\``, the status bar's
 Terminal chip, the command palette, or **View → Terminal**.
 

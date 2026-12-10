@@ -35,6 +35,8 @@
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
 
+  let { repoScope = null }: { repoScope?: string | null } = $props();
+
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
 
@@ -311,7 +313,7 @@
 >
   {#if railOpen}
     <div class="mavi-rail-col relative shrink-0" style:width="{maviPrefs.railWidth}px">
-      <MaviRail onNew={startFreshThread} onOpen={open} onOpenSplit={openInSplit} />
+      <MaviRail {repoScope} onNew={startFreshThread} onOpen={open} onOpenSplit={openInSplit} />
       <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->

@@ -15,12 +15,21 @@
   import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
+  import { isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
 
   let {
+    repoScope = null,
     onNew,
     onOpen,
     onOpenSplit,
-  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
+  }: {
+    repoScope?: string | null;
+    onNew: () => void;
+    onOpen: (key: string) => void;
+    onOpenSplit?: (key: string) => void;
+  } = $props();
+
+  const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
 
   // Relative ages only need re-rendering while the rail is on screen.
   let now = $state(Date.now());
@@ -28,10 +37,17 @@
 
   let query = $state("");
 
+  const scopedRecords = $derived.by(() => {
+    if (!repoScope) return maviStore.records;
+    return maviStore.records.filter(
+      (record) => record.target.kind === "local" && sameRepo(record.target.root, repoScope, pathOpts),
+    );
+  });
+
   let groups = $derived.by(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
-    for (const record of maviStore.records) {
+    for (const record of scopedRecords) {
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
@@ -44,7 +60,7 @@
       byTarget.set(key, group);
     }
     // Each status once, not once per comparison.
-    const rank = new Map(maviStore.records.map((r) => [r.key, STATUS_PRIORITY.indexOf(maviStore.status(r))]));
+    const rank = new Map(scopedRecords.map((r) => [r.key, STATUS_PRIORITY.indexOf(maviStore.status(r))]));
     for (const group of byTarget.values()) {
       group.records.sort((a, b) => rank.get(a.key)! - rank.get(b.key)! || b.lastActivityAt - a.lastActivityAt);
     }
@@ -146,14 +162,14 @@
 >
   <div class="mavi-rail-head flex items-center gap-2">
     <span class="text-xs font-medium text-textPrimary">Threads</span>
-    {#if maviStore.records.length > 0}
-      <span class="gp-chip" data-kind="count" data-tone="neutral">{maviStore.records.length}</span>
+    {#if scopedRecords.length > 0}
+      <span class="gp-chip" data-kind="count" data-tone="neutral">{scopedRecords.length}</span>
     {/if}
     <button class="gp-btn ml-auto" data-variant="primary" onclick={onNew} title="Start a new thread">
       <Plus size={12} aria-hidden="true" /> New
     </button>
   </div>
-  {#if maviStore.records.length >= 6}
+  {#if scopedRecords.length >= 6}
     <div class="mavi-rail-search">
       <div class="relative flex items-center">
         <Search size={12} class="mavi-search-icon text-faint pointer-events-none" aria-hidden="true" />

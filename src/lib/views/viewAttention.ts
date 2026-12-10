@@ -88,7 +88,6 @@ export function viewAttention(
   sections: readonly string[],
   context: AttentionContext,
 ): SectionAttention | null {
-  if (view === "mavi") return maviAttention(context);
   for (const section of sections) {
     const found = sectionAttention(view, section, context);
     if (found) return found;

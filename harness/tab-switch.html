@@ -1169,10 +1169,9 @@
             // A repository no read covered asks the shared sweep once, and a sweep
             // reads every open repository, so a repository opened after the first
             // read costs one more sweep (alpha twice here), never a poll.
-            check("header: mounting row 2 asked the shared agents sweep for the repository, a bounded number of times, and an unreadable answer is named, not a bare question mark", () =>
+            check("header: mounting row 2 asked the shared agents sweep for the repository without duplicating Row 1's Agents tab", () =>
               insightsReads.some((call) => call.repo === ALPHA) && insightsReads.length <= 4 &&
-              !!agentsPill && agentsPill.dataset.agentsState === "unknown" &&
-              /The agents read (failed|has not covered)/.test(agentsPill.getAttribute("title") ?? ""));
+              !agentsPill);
             interfaceStore.setGlobalSurface("fleet");
             await settle();
             // The controls fade out over the 70ms exit before they are hidden.
@@ -1185,7 +1184,7 @@
               row2.isConnected && Math.abs(underBox.height - row2Box.height) < 0.5 && Math.abs(underBox.top - row2Box.top) < 0.5 &&
               !controls().inert && repoOnly().length === 3 &&
               repoOnly().every((el) => el.inert === true && getComputedStyle(el).display === "none") &&
-              text($('[data-viewbar-surface="fleet"]', row2)) === "Fleet" &&
+              text($('[data-viewbar-surface="fleet"]', row2)) === "Workspace · Fleet" &&
               !$("[data-page-search]", row2).closest("[inert]") && $("[data-page-search]", row2).getBoundingClientRect().width > 0);
             check("header: the Workspace tablist has one selected tab, Fleet, and Fleet is the one roving stop", () => {
               const tabs = $$('[role="tab"]', workspace[0]);
@@ -1280,10 +1279,10 @@
               row2.style.maxWidth = "";
               repoStore.setActiveTab(viewBefore);
               await settle();
-              check("search: at 1400 and 1280px every view's switcher shows in full beside the field, with the Agents pill and the uncommitted chip in the row", () => {
-                const chips = !!$('[data-testid="viewbar-agents"]', row2) && !!$('[data-testid="viewbar-uncommitted"]', row2);
+              check("search: at 1400 and 1280px every view's switcher shows in full beside the field, with the uncommitted chip in the row", () => {
+                const chips = !$('[data-testid="viewbar-agents"]', row2) && !!$('[data-testid="viewbar-uncommitted"]', row2);
                 if (!squeezed.length && chips) return true;
-                throw new Error(`agents+uncommitted present ${chips}; squeezed: ${squeezed.join("; ") || "none"}; all: ${measured.join("; ")}`);
+                throw new Error(`uncommitted present without duplicate agents chip: ${chips}; squeezed: ${squeezed.join("; ") || "none"}; all: ${measured.join("; ")}`);
               });
             }
             // 900px is the window's minimum (tauri.conf.json). Row 2 spans the window,
@@ -1518,12 +1517,12 @@
                     const pill = !!$('[data-testid="viewbar-agents"]', row2);
                     const { shown, torn } = glanceShown();
                     const prefix = shown.every((name, i) => name === GLANCE_ORDER[i]);
-                    const row = `${view}@${Math.round(row2.getBoundingClientRect().width)}${pill ? " with Agents pill" : ""}: switcher ${glanceScroller.clientWidth}/${glanceScroller.scrollWidth}, field ${Math.round(field().getBoundingClientRect().width)}, shown ${shown.join("+") || "none"}${torn.length ? ", torn " + torn.join("+") : ""}${quiet ? "" : ", still animating"}`;
+                    const row = `${view}@${Math.round(row2.getBoundingClientRect().width)}: switcher ${glanceScroller.clientWidth}/${glanceScroller.scrollWidth}, field ${Math.round(field().getBoundingClientRect().width)}, shown ${shown.join("+") || "none"}${torn.length ? ", torn " + torn.join("+") : ""}${quiet ? "" : ", still animating"}`;
                     glanceMeasured.push(row);
-                    // With no pill, Code and History leave room for every chip at 1400px.
+                    // With no duplicate Agents pill, Code and History leave room for every chip at 1400px.
                     const roomy = agentsOk && width === 1400 && view !== "work";
                     if (glanceScroller.scrollWidth > glanceScroller.clientWidth + 1 || row2.scrollWidth > row2.clientWidth + 1 ||
-                      torn.length || !prefix || (roomy && shown.length !== 4) || pill === agentsOk) glanceSqueezed.push(row);
+                      torn.length || !prefix || (roomy && shown.length !== 4) || pill) glanceSqueezed.push(row);
                   }
                 }
               }
