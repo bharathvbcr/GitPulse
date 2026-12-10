@@ -777,6 +777,11 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
     redact_userinfo_tokens(redact_vendor_tokens(redact_contextual(arrays)))
 }
 
+/// Prefix for orchestrated terminal session capability tokens (`gpst_<64-hex>`).
+pub(crate) const SESSION_TOKEN_PREFIX: &str = "gpst_";
+const SESSION_TOKEN_HEX_LEN: usize = 64;
+const MIN_SCRUB_SESSION_TOKEN_HEX: usize = 16;
+
 /// Redacts every credential-shaped token or contextual secret in `text`.
 ///
 /// Applied to `argv_json`, `detail_json` and `object` before insert. The
@@ -785,6 +790,53 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
 /// the disk.
 pub fn text(value: &str) -> String {
     redact_value_at_depth(value, 0)
+}
+
+/// Shared credential scrubber for storage and egress boundaries.
+///
+/// Runs [`text`] (backed by `dc_redact` and contextual patterns) and masks any
+/// `gpst_<hex>` session capability token with `<redacted>`.
+pub fn scrub_text(value: &str) -> String {
+    let scrubbed = text(value);
+    let crlf_scrubbed = if scrubbed.contains('\r') {
+        let mut out = String::with_capacity(scrubbed.len());
+        for (idx, segment) in scrubbed.split('\r').enumerate() {
+            if idx > 0 {
+                out.push('\r');
+            }
+            out.push_str(&text(segment));
+        }
+        out
+    } else {
+        scrubbed
+    };
+    scrub_session_tokens(&crlf_scrubbed)
+}
+
+fn scrub_session_tokens(input: &str) -> String {
+    if !input.contains(SESSION_TOKEN_PREFIX) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find(SESSION_TOKEN_PREFIX) {
+        out.push_str(&rest[..pos]);
+        let after_prefix = &rest[pos + SESSION_TOKEN_PREFIX.len()..];
+        let hex_len = after_prefix
+            .bytes()
+            .take(SESSION_TOKEN_HEX_LEN)
+            .take_while(u8::is_ascii_hexdigit)
+            .count();
+        if hex_len >= MIN_SCRUB_SESSION_TOKEN_HEX {
+            out.push_str("<redacted>");
+            rest = &after_prefix[hex_len..];
+        } else {
+            out.push_str(SESSION_TOKEN_PREFIX);
+            rest = after_prefix;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Whether `text` carries anything the secret gate would stop.
@@ -2806,5 +2858,20 @@ mod deferred_gate_tests {
     #[test]
     fn the_threshold_is_a_small_bounded_count() {
         assert!((1..=1024).contains(&UNGATED_CALLS));
+    }
+
+    #[test]
+    fn scrub_text_masks_vendor_contextual_and_gpst_tokens() {
+        let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+        let input = format!(
+            "Authorization: Bearer secret42\r\nHost: example.com\r\n{pat} {gpst} gpst_short"
+        );
+        let scrubbed = super::scrub_text(&input);
+        assert!(!scrubbed.contains(&pat), "{scrubbed}");
+        assert!(!scrubbed.contains(&gpst), "{scrubbed}");
+        assert!(!scrubbed.contains("secret42"), "{scrubbed}");
+        assert!(scrubbed.contains("Host: example.com\r\n"), "{scrubbed:?}");
+        assert!(scrubbed.contains("gpst_short"), "{scrubbed}");
     }
 }

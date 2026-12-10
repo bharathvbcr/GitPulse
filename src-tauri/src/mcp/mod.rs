@@ -48,6 +48,8 @@ mod budget;
 pub mod complete;
 pub mod devmap_parity;
 #[cfg(test)]
+mod egress_redaction_tests;
+#[cfg(test)]
 mod git_argv_injection_tests;
 #[cfg(test)]
 mod handoff_tests;
@@ -9410,6 +9412,14 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     }))
 }
 
+/// Matches `.env` and `.env.*` basenames (case-insensitive), matching
+/// `waylode_turn_checkpoints`'s `.env` omission policy.
+fn is_env_proposal_path(path: &str) -> bool {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(&lower);
+    basename.starts_with(".env")
+}
+
 fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
     use crate::engine::land_proposals as lp;
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
@@ -9457,11 +9467,18 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                             "size_bytes": f.bytes.len(),
                         });
                         if include_blobs {
-                            const BLOB_PREVIEW_CAP: usize = 32 * 1024;
-                            let truncated = f.bytes.len() > BLOB_PREVIEW_CAP;
-                            let slice = &f.bytes[..f.bytes.len().min(BLOB_PREVIEW_CAP)];
-                            entry["content"] = json!(String::from_utf8_lossy(slice));
-                            entry["truncated"] = json!(truncated);
+                            if is_env_proposal_path(&f.path) {
+                                entry["omitted"] = json!(true);
+                                entry["omitted_reason"] = json!("env_file");
+                            } else {
+                                const BLOB_PREVIEW_CAP: usize = 32 * 1024;
+                                let truncated = f.bytes.len() > BLOB_PREVIEW_CAP;
+                                let slice = &f.bytes[..f.bytes.len().min(BLOB_PREVIEW_CAP)];
+                                let preview = String::from_utf8_lossy(slice);
+                                entry["content"] =
+                                    json!(crate::ledger::redact::scrub_text(&preview));
+                                entry["truncated"] = json!(truncated);
+                            }
                         }
                         entry
                     })
@@ -21052,6 +21069,89 @@ done
         assert_eq!(pruned["pruned_tmp_files"], 1, "{pruned}");
         assert!(pruned["pruned_blobs"].as_u64().unwrap() >= 2, "{pruned}");
         assert!(pruned["total_bytes"].as_u64().unwrap() <= 1024, "{pruned}");
+    }
+
+    #[test]
+    fn land_proposals_read_with_include_blobs_omits_env_and_redacts_secrets() {
+        let dir = crate::test_support::git_repo();
+        let repo_path = dir.path().to_string_lossy().into_owned();
+
+        let head = crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let pat = format!("ghp_{}", "0123456789abcdefghijklmnopqrstuvwxyz");
+        let gpst = format!("gpst_{}", "0123456789abcdef0123456789abcdef");
+
+        let summary = crate::engine::land_proposals::create_proposal(
+            dir.path(),
+            &crate::engine::land_proposals::CreateProposalRequest {
+                branch: "main".into(),
+                tip_oid: head.clone(),
+                source_commit_oid: head,
+                resolver: "test".into(),
+                requested_by: "test".into(),
+                files: vec![
+                    crate::engine::land_proposals::ProposedFileInput {
+                        path: ".env".into(),
+                        mode: "100644".into(),
+                        bytes: b"DATABASE_URL=postgres://user:dbpass@localhost/db\n".to_vec(),
+                    },
+                    crate::engine::land_proposals::ProposedFileInput {
+                        path: "config/.env.local".into(),
+                        mode: "100644".into(),
+                        bytes: b"SECRET_VALUE=supersecretlocal\n".to_vec(),
+                    },
+                    crate::engine::land_proposals::ProposedFileInput {
+                        path: "src/config.rs".into(),
+                        mode: "100644".into(),
+                        bytes: format!(
+                            "const AUTH: &str = \"Authorization: Bearer propsecret77\";\n// {pat}\n// {gpst}\n"
+                        )
+                        .into_bytes(),
+                    },
+                ],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create proposal");
+
+        let read = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "read",
+                "ref_name": summary.ref_name,
+                "include_blobs": true,
+            }),
+        )
+        .expect("read proposal");
+
+        let files = read["proposal"]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 3);
+        let by_path = |p: &str| {
+            files
+                .iter()
+                .find(|f| f["path"].as_str() == Some(p))
+                .unwrap_or_else(|| panic!("missing {p} in {files:?}"))
+        };
+
+        for env_path in [".env", "config/.env.local"] {
+            let entry = by_path(env_path);
+            assert!(
+                entry.get("content").is_none(),
+                "{env_path} must omit content: {entry}"
+            );
+            assert_eq!(entry["omitted"], true, "{entry}");
+            assert_eq!(entry["omitted_reason"], "env_file", "{entry}");
+        }
+
+        let cfg = by_path("src/config.rs");
+        let content = cfg["content"].as_str().unwrap();
+        assert!(!content.contains(&pat), "{content}");
+        assert!(!content.contains(&gpst), "{content}");
+        assert!(!content.contains("propsecret77"), "{content}");
+        assert!(content.contains("const AUTH"), "{content}");
     }
 }
 

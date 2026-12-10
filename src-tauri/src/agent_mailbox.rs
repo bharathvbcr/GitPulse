@@ -1420,6 +1420,7 @@ impl Mailbox {
     ) -> Result<Deposit, MailboxError> {
         let normalized = normalize_crlf(text);
         validate_message(&normalized)?;
+        let redacted = crate::ledger::redact::scrub_text(&normalized);
         if !valid_request_id(request_id) {
             return Err(MailboxError::Invalid(
                 "A request id is 1 to 64 letters, digits, - or _.".into(),
@@ -1446,7 +1447,7 @@ impl Mailbox {
                         continue;
                     }
                     let same_text =
-                        read_message(&dir.join(name)).is_ok_and(|held| held == normalized.as_ref());
+                        read_message(&dir.join(name)).is_ok_and(|held| held == redacted.as_str());
                     let same_prov = self
                         .read_provenance(&key, request_id)
                         .is_ok_and(|held| held == provenance);
@@ -1456,7 +1457,7 @@ impl Mailbox {
                         ));
                     }
                     if provenance == EnvelopeProvenance::HumanConfirmed {
-                        self.record_human_issuance(&key, request_id, normalized.as_ref(), stamp);
+                        self.record_human_issuance(&key, request_id, &redacted, stamp);
                     }
                     return Ok(Deposit {
                         request_id: request_id.to_owned(),
@@ -1527,7 +1528,7 @@ impl Mailbox {
         let created = self.next_stamp(&key, &files, now)?;
         self.write_provenance(&key, request_id, &provenance, now)?;
         let temp = dir.join(format!(".tmp-{}-{:08x}", std::process::id(), nonce(now)));
-        if let Err(err) = write_private(&temp, normalized.as_bytes()) {
+        if let Err(err) = write_private(&temp, redacted.as_bytes()) {
             self.remove_provenance(&key, request_id);
             return Err(err);
         }
@@ -1538,7 +1539,7 @@ impl Mailbox {
             return Err(io("could not publish the message", &error));
         }
         if provenance == EnvelopeProvenance::HumanConfirmed {
-            self.record_human_issuance(&key, request_id, normalized.as_ref(), created);
+            self.record_human_issuance(&key, request_id, &redacted, created);
         }
         Ok(Deposit {
             request_id: request_id.to_owned(),

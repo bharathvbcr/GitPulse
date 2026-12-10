@@ -221,6 +221,10 @@ pub async fn cmd_terminal_listening_ports_batch(
 /// one reused answers `reused`, never the other session's output. The answer
 /// says which of found, missing, unreadable (and why), reused and unavailable
 /// (no host) it is; see `terminal::TranscriptRead`.
+fn default_transcript_redact(redact: Option<bool>) -> bool {
+    redact.unwrap_or(true)
+}
+
 #[tauri::command(async)]
 pub async fn cmd_terminal_transcript(
     state: State<'_, crate::terminal::TerminalSessions>,
@@ -234,7 +238,7 @@ pub async fn cmd_terminal_transcript(
             state,
             &session_id,
             max_bytes.unwrap_or(crate::terminal::MAX_TRANSCRIPT_TAIL_BYTES),
-            redact.unwrap_or(false),
+            default_transcript_redact(redact),
             run_id.as_deref(),
         )
     })
@@ -669,7 +673,7 @@ pub async fn cmd_terminal_legacy_transcript(
             protocol,
             &session_id,
             max_bytes.unwrap_or(crate::terminal::MAX_TRANSCRIPT_TAIL_BYTES),
-            redact.unwrap_or(false),
+            default_transcript_redact(redact),
         )
     })
     .await
@@ -1122,5 +1126,17 @@ mod peer_inbox_control_pool_tests {
             let _ = release_tx.send(());
             blocker.await.unwrap();
         });
+    }
+}
+
+#[cfg(test)]
+mod transcript_default_tests {
+    use super::default_transcript_redact;
+
+    #[test]
+    fn transcript_commands_default_redact_to_true() {
+        assert!(default_transcript_redact(None));
+        assert!(default_transcript_redact(Some(true)));
+        assert!(!default_transcript_redact(Some(false)));
     }
 }
