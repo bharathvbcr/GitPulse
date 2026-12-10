@@ -167,7 +167,8 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-store",
-        "commit": "74190ef8bb93b480ec3bf796e9aae9b841a2ba45"
+        "commit": "74190ef8bb93b480ec3bf796e9aae9b841a2ba45",
+        "commit_is_not_the_source": true
       },
       "omitted": [
         "tests/",
@@ -189,14 +190,15 @@
         "src/schema.rs": "fb221538a708c95cccecb601eec41d3fb9c23fde4f2a6fbde08380f836bd7e07",
         "src/tasks.rs": "f8e1567cea344e31b6c1917073a8f6579d2dbec814555e10855d9b156f2010b2",
         "src/workbench/agent_guidance.md": "5a007db06918ceffc8303fa0bccad91714202620a62d2af6eb0b8c9760b5d536",
-        "src/workbench/attention.rs": "fc550745816dc0bc57b37753d31c2bead8b059f7e5cbfa73ca61c6370f9cc016",
+        "src/workbench/attention.rs": "2a4055ad678320503aa29630571b4446610f8790634aaf393fe6cf63a38483fb",
         "src/workbench/attention.sql": "09b96497ba44f1141a64b2a5a86aff06114cb13b1c0b2a3bdab2345ce4915ad3",
         "src/workbench/automation.rs": "802914d535b8431f24fa920575098c858a15039fa1dbc04880340a5fc6451047",
         "src/workbench/automation.sql": "dd8d201b530e49fa7fe1a245ca267d879be35298ab7703723d0c2eb33ac514df",
         "src/workbench/backup_lock_tests.rs": "626d3042931d14a21cfb56d49a293a82f828e2f36ba620a16283a485eaaba398",
         "src/workbench/backups.rs": "337819e17d6cf0aae4006e938ab4f9c04f20cf7324a515fd4e50c6a3ce1485e6",
         "src/workbench/briefs.rs": "dabf3b9179007b29430448a95e1740ad6d33312381c7ac1fb8d39230f6dfefa1",
-        "src/workbench/compaction.rs": "0a07f2c35bb17edd1ab4892beab4830f02dc5929d01a4881e9b315e978002acd",
+        "src/workbench/compaction.rs": "4b7e1e4bfe7033855d42352f89bcc28679d74eb0a80ab7d5a991f62a3e68210f",
+        "src/workbench/cron.rs": "9665f4de1f32dd6c3ffd2361013e8b4fe49ffeb5062a506c3edf1a673e010913",
         "src/workbench/decisions.rs": "f9143366189dc3f107ef58dda4d24b99de316e5f0f61d3f6fe6a67f5ff08e69f",
         "src/workbench/decisions.sql": "e4acc6c419065ac479262a6ef861e4c1cec9b0234a9662641d48743fa2c25985",
         "src/workbench/enhancement_lifecycle_tests.rs": "f6e534cec50f4baa0d3e0a2a19e1c6f6247d57d4876a85f840582baabfe70616",
@@ -208,20 +210,34 @@
         "src/workbench/items.sql": "a0fa95047257e7433582b892878daa37275ef26877a45034d6dd069eaab31252",
         "src/workbench/legacy.rs": "4564b8af58f5e5532719cad5071bd5d20ef89da740fa8aa0dcbe72d2518d1b49",
         "src/workbench/logs_tests.rs": "b547962f24085c7a42404afba6026037719947d124d014332eae7684a8307030",
-        "src/workbench/mod.rs": "346a7aa25c8ce395f5ed5c2b888788038c8ac6f30d2100874e22a392da200ab2",
+        "src/workbench/mod.rs": "5fc8b32cb763bc80a2ca06c6669143548f60ced70ed9a4e5b1106d53d3c76261",
         "src/workbench/notifications.rs": "b845ec5c599f621a3c57f5b807f75c09c911d1c01df3fce60d39e107c6f60e8e",
         "src/workbench/notifications.sql": "35d39f5bcd61a1750aeeee661b053fa1ee7298271c90b6f4357180b7323489c5",
         "src/workbench/outbox.rs": "73bd8664f0995efa65210f721ad6b56edf503e91dffde8bec88f1f76203ff8ef",
         "src/workbench/queue.rs": "1ff08247b9c3a3780cb5f70d05a498bdd90ecb6d48ebb2041b6884f6f028fca7",
         "src/workbench/queue_outbox.sql": "ba4e41e1288b39e67573c9c3c37633d30dae438da8a225c813b8995254898a4f",
         "src/workbench/refine.rs": "727f556c56fa2f518b15ca69f623c72cc938677ac83c5a112ce1a1581fa95252",
+        "src/workbench/routines.rs": "1a5188f003d5bd3677b39751ad336401b3d4557226bd3c1d23eabfaf54cbfb4a",
+        "src/workbench/routines.sql": "d1f7e411b0f237f7da551a137b4a1f20521d74156665dfdb1e37ddaf6dfe1896",
         "src/workbench/runs.rs": "727beee9d00e8e1ead34eb3be2d875db0ab212bb52ba4e32b85ac25590d8c0a6",
         "src/workbench/runs.sql": "03b207aafb7c99df78b3ab465314b322e36e8056f339c3db26af001bd92cbe59",
         "src/workbench/schema.sql": "d1e7452b7a5eb0e5bf2fdf71aa0b6a0590cd0f130665dfd2f00e9bfd511b2c19",
         "src/workbench/scope.rs": "526f28122b77aa9dc1590976dafefd7918a707e4a559732009bcdd78b0a859b1",
-        "src/workbench/signals.rs": "f3b28911fe78b7d77459a6ba56adae0f6b42709e82459160d0b54e3d67d4b7d9",
+        "src/workbench/signals.rs": "8aef3a39d0b14261b2cec1b9e209de464c56eb6bbfdac6a9f6e085afdee770d6",
         "src/workbench/status_merge.sql": "575cd6d54cdd9cccaed9ac0b88dcaf5568577c42040ab751dcb8471a9999b91f",
         "src/workbench/vacuum.rs": "cc06ae85043721d71d00d04c5564750449943bb5eaa488a88e2b56e49fc64f59"
+      },
+      "local_edits": {
+        "reason": "These bytes are not in DevCouncil 74190ef8 (PR #690's pin) or in any single DevCouncil commit. Recorded at bulk integration pending the planned re-vendor of dc-store from the settled DevCouncil branch; a re-vendor before the routines/cron code is upstreamed to DevCouncil would drop it.",
+        "files": {
+          "src/workbench/cron.rs": "PR #1166 (in-app routine scheduler); no DevCouncil companion",
+          "src/workbench/routines.rs": "PR #1166; no DevCouncil companion",
+          "src/workbench/routines.sql": "PR #1166 (WORKBENCH_SCHEMA 17 -> 18 migration); no DevCouncil companion",
+          "src/workbench/mod.rs": "PR #1166 (routines module, schema 18, host-only routines methods) on top of #690's 74190ef8",
+          "src/workbench/attention.rs": "PR #1166 (run_routine_* attention kinds)",
+          "src/workbench/compaction.rs": "PR #1166 (protect queued/running routine runs)",
+          "src/workbench/signals.rs": "PR #1243 (gitlab/bitbucket SOURCES, from DevCouncil companion 87f4540b, not on DevCouncil main) and PR #1166 (routine source and kinds)"
+        }
       }
     },
     {
@@ -912,7 +928,7 @@
       "commit": "42ac73ba327e44aa063750b12f86652a9249c911"
     },
     "files": {
-      "CHECKSUMS": "d038f941127d57a1cd32f70ea17df651ef40cefadc08c49c8dbe0704fe9c6fd7",
+      "CHECKSUMS": "9f47deaf805a0b602a34ae0135c8f840f4d8c8867dcb3f932b17aa459d7d9cd6",
       "README.md": "f4148d1db765b8a77954c68c9063c8a290502b6e93f111f347dfb6378a9b2ae1",
       "completeness.schema.json": "3ba12b9e77d285dfdd55af8f140cb162179ec20736a6a3679a86975188715b7f",
       "dcgrep.stdio.v1.schema.json": "6dd6dac9b6e80e59dcca47daeea39f133223483a83c96a015977c9b55d5ab8c9",
