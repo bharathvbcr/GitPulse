@@ -186,14 +186,14 @@
     </div>
 
     {#if files.length > 4}
-      <div class="flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
+      <div class="gp-field-shell flex items-center gap-1.5 rounded border border-border/65 bg-background px-2 py-1">
         <Filter size={11} class="shrink-0 text-textMuted" />
         <input
           bind:value={fileFilter}
           type="text"
           placeholder="Filter files…"
           aria-label="Filter changed files"
-          class="flex-1 min-w-0 bg-transparent text-micro text-text outline-none placeholder:text-textMuted"
+          class="flex-1 min-w-0 bg-transparent text-micro text-text placeholder:text-textMuted"
         />
       </div>
     {/if}

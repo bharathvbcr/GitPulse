@@ -208,7 +208,7 @@
     role="dialog"
     aria-label="Pick a due date and time"
   >
-    <div class="phrase-row">
+    <div class="phrase-row gp-field-shell border border-edge">
       <WandSparkles size={12} class="shrink-0 text-textMuted" aria-hidden="true" />
       <input
         class="phrase"
@@ -287,8 +287,8 @@
   .due-relative{flex-shrink:0}
 
   .due-popup{position:fixed;width:min(286px,92vw);padding:10px;font-size:var(--text-xs);color:rgb(var(--c-text))}
-  .phrase-row{display:flex;align-items:center;gap:6px;border:1px solid var(--gp-edge);border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.6);padding:5px 8px;margin-bottom:9px}
-  .phrase{flex:1;min-width:0;border:0;background:none;color:inherit;font:inherit;font-size:var(--text-xs);outline:none}
+  .phrase-row{display:flex;align-items:center;gap:6px;border-radius:var(--gp-r-sm);background:rgb(var(--c-bg) / 0.6);padding:5px 8px;margin-bottom:9px}
+  .phrase{flex:1;min-width:0;border:0;background:none;color:inherit;font:inherit;font-size:var(--text-xs)}
   .phrase::placeholder{color:rgb(var(--c-text-muted) / 0.7)}
   /* The reading is a button, not a label: seeing what was understood and
      accepting it are the same gesture. */
