@@ -30,6 +30,7 @@ const pr: PullRequestDetail = {
   merge_state: "CLEAN",
   review_decision: "",
   ci_status: "success",
+  checks: [],
 };
 
 describe("describePrAction", () => {
@@ -38,6 +39,7 @@ describe("describePrAction", () => {
       { kind: "create", title: "t", body: "", base: "main", draft: false } as const,
       { kind: "review", number: 7, verdict: "approve", body: "" } as const,
       { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: pr.head_oid } as const,
+      { kind: "resolve_thread", number: 7, thread_id: "PRRT_123" } as const,
     ]) {
       expect(describePrAction(action, "acme/gitpulse", { pr, headBranch: "feat/x" }).message).toContain(
         "published on GitHub (acme/gitpulse)",

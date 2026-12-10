@@ -99,6 +99,16 @@ export interface WorkflowsReport {
   error: string | null;
 }
 
+/** Mirrors `RunFailedLogSnippet` in src-tauri/src/github/actions.rs. */
+export interface RunFailedLogSnippet {
+  run_id: number;
+  framed_text: string;
+  stripped_bidi_and_control: number;
+  redacted_secrets: number;
+  truncated: boolean;
+  kept_lines: number;
+}
+
 /** One executed (or skipped) step of a local CI run. */
 export interface CiStepResult {
   name: string;
@@ -204,6 +214,46 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCheck` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCheck {
+  name: string;
+  workflow_name: string;
+  /** Normalized bucket: `passed` | `failed` | `pending` | `neutral` | `unknown`. */
+  state: string;
+  raw_status: string;
+  conclusion: string;
+  details_url: string;
+  run_id?: number | null;
+}
+
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line?: number | null;
+  original_line?: number | null;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestReviewComment[];
+}
+
+/** Mirrors `PullRequestReviewThreadsReport` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewThreadsReport {
+  number: number;
+  threads: PullRequestReviewThread[];
+  truncated: boolean;
+  redacted_secrets: number;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +275,7 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  checks: PullRequestCheck[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -242,7 +293,8 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "resolve_thread"; number: number; thread_id: string };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

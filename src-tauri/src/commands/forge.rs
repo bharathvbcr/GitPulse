@@ -198,6 +198,16 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Pull request review threads read via `gh api graphql`. Read-only and ungated,
+/// with bodies sanitized and secrets redacted before returning to the WebView.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_threads(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestReviewThreadsReport, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_review_threads(&repo_path, number)).await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.
@@ -294,6 +304,16 @@ pub async fn cmd_github_cancel_run(
         Ok(Guarded { policy, output })
     })
     .await
+}
+
+/// Fetches failed job logs for one workflow run (`gh run view <id> --log-failed`),
+/// sanitized, secret-redacted, byte-bounded, and framed as untrusted CI output.
+#[tauri::command(async)]
+pub async fn cmd_github_run_failed_log(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::actions::RunFailedLogSnippet, IpcError> {
+    off_thread(move || crate::github::actions::fetch_run_failed_log(&repo_path, run_id)).await
 }
 
 /// What the working tree says about this repository's Firebase setup.

@@ -94,7 +94,7 @@ export async function confirmAndRunPrAction(
   repoPath: string,
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; threadLabel?: string | null },
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
@@ -147,7 +147,7 @@ const METHOD_LABEL = {
 export function describePrAction(
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; threadLabel?: string | null },
 ): PrActionConfirmation {
   const published = `This is published on GitHub (${slug}) under your account.`;
   switch (action.kind) {
@@ -193,6 +193,22 @@ export function describePrAction(
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,
+      };
+    }
+    case "resolve_thread": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const location = context.threadLabel?.trim();
+      const lines = [
+        location
+          ? `Mark the review thread at ${location} on ${subject} as resolved?`
+          : `Mark this review thread on ${subject} as resolved?`,
+        published,
+      ];
+      return {
+        title: "Resolve Review Thread",
+        message: lines.join("\n\n"),
+        confirmLabel: "Resolve Thread",
+        destructive: false,
       };
     }
   }

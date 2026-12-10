@@ -64,7 +64,12 @@
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
+    RunFailedLogSnippet,
   } from "../github/types";
+  import { dispatchCiFailureToAgent } from "../diff/reviewComments";
+  import { sendToAgentFromPage } from "../terminal/sendFromPage";
+  import { composeMaviThread } from "../mavi/navigate";
+  import { toastStore } from "../stores/toastStore";
   import {
     canCancelRun,
     canRerunRun,
@@ -900,6 +905,48 @@
     }
   }
 
+  async function handoffFailedRun(run: WorkflowRunInfo, target: "terminal" | "mavi") {
+    const repo = $repoStore.currentPath;
+    if (!repo || busyRunAction || triggering) return;
+    busyRunAction = `handoff:${target}:${run.id}`;
+    actionError = null;
+    actionNotice = null;
+    try {
+      const snippet = await invoke<RunFailedLogSnippet>("cmd_github_run_failed_log", {
+        repoPath: repo,
+        runId: run.id,
+      });
+      const res = await dispatchCiFailureToAgent(
+        {
+          runId: run.id,
+          workflowName: run.name,
+          checkName: run.title || run.name,
+          branch: run.head_branch,
+          url: run.url,
+          snippet,
+        },
+        { target, checkout: repo },
+        {
+          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
+          sendToMavi: (text) => composeMaviThread(text),
+        },
+      );
+      if (res.sent) {
+        const suffix = snippet.truncated ? " (log snippet truncated)" : "";
+        const msg =
+          target === "mavi"
+            ? `Opened Mavi composer for failed run “${run.title || run.name}”${suffix}.`
+            : `Sent failed run “${run.title || run.name}” to agent${suffix}.`;
+        actionNotice = msg;
+        toastStore.success(msg);
+      }
+    } catch (err: unknown) {
+      actionError = failure("fetch failed logs for", run.title || run.name, err);
+    } finally {
+      busyRunAction = null;
+    }
+  }
+
   async function runCiLocally() {
     const repo = $repoStore.currentPath;
     if (!repo || ciRunning) return;
@@ -1634,6 +1681,31 @@
                     </div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0">
+                    {#if run.outcome === "failed"}
+                      <button
+                        type="button"
+                        onclick={() => void handoffFailedRun(run, "terminal")}
+                        disabled={busyRunAction !== null || triggering}
+                        class="gp-btn"
+                        data-variant="primary"
+                        data-size="sm"
+                        data-testid="run-fix-in-agent"
+                        title="Fetch failed logs and send to agent"
+                      >
+                        {busyRunAction === `handoff:terminal:${run.id}` ? "Fetching…" : "Fix in agent"}
+                      </button>
+                      <button
+                        type="button"
+                        onclick={() => void handoffFailedRun(run, "mavi")}
+                        disabled={busyRunAction !== null || triggering}
+                        class="gp-btn"
+                        data-size="sm"
+                        data-testid="run-send-to-mavi"
+                        title="Fetch failed logs and open Mavi composer"
+                      >
+                        {busyRunAction === `handoff:mavi:${run.id}` ? "Fetching…" : "Send to Mavi"}
+                      </button>
+                    {/if}
                     {#if canCancelRun(run)}
                       <button
                         type="button"
