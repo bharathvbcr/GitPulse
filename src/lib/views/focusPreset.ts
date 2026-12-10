@@ -1,4 +1,5 @@
 import type { ViewTab } from "../repos/persist";
+import { viewDisabled } from "../features/clamp";
 import { VIEW_NAV, type ViewNavItem } from "./viewNav";
 import {
   sanitizeHiddenViews,
@@ -56,19 +57,28 @@ export function isAgentFocusActive(state: FocusPresetState): boolean {
 /**
  * Enters Agent Focus mode, snapshotting the current layout so it can be
  * restored in one click. If the user is currently on a secondary view, moves
- * focus to `preferredTab` (default `"work"`).
+ * focus to `preferredTab` (default `"work"`), falling back to `"work"` when
+ * `view:mavi` is disabled in Rust's feature store. Never writes cosmetic
+ * `hiddenViews` for views already disabled in `disabledFeatures`.
  */
 export function enterAgentFocus(
   state: FocusPresetState,
   preferredTab: "work" | "mavi" = "work",
+  disabledFeatures: readonly string[] = [],
 ): FocusPresetState {
   if (state.active) return state;
+  const maviDisabled = viewDisabled("mavi", disabledFeatures);
+  const resolvedPreferred: "work" | "mavi" =
+    preferredTab === "mavi" && maviDisabled ? "work" : preferredTab;
   const keepCurrent =
-    state.activeTab === "work" || state.activeTab === "mavi";
+    state.activeTab === "work" || (state.activeTab === "mavi" && !maviDisabled);
+  const hiddenViews = AGENT_FOCUS_HIDDEN_VIEWS.filter(
+    (tab) => !viewDisabled(tab, disabledFeatures),
+  );
   return {
     active: true,
-    hiddenViews: [...AGENT_FOCUS_HIDDEN_VIEWS],
-    activeTab: keepCurrent ? state.activeTab : preferredTab,
+    hiddenViews,
+    activeTab: keepCurrent ? state.activeTab : resolvedPreferred,
     dockExpanded: true,
     snapshot: {
       previousHiddenViews: sanitizeHiddenViews(state.hiddenViews),
@@ -98,10 +108,11 @@ export function exitAgentFocus(state: FocusPresetState): FocusPresetState {
 export function toggleAgentFocus(
   state: FocusPresetState,
   preferredTab: "work" | "mavi" = "work",
+  disabledFeatures: readonly string[] = [],
 ): FocusPresetState {
   return state.active
     ? exitAgentFocus(state)
-    : enterAgentFocus(state, preferredTab);
+    : enterAgentFocus(state, preferredTab, disabledFeatures);
 }
 
 /**

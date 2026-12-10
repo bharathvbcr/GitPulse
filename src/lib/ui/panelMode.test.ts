@@ -59,4 +59,17 @@ describe("panel modes", () => {
     store.toggle("dock");
     expect(get(store).dock).toBe("overlay");
   });
+
+  it("backs the shared panelModes store with interfaceStore", async () => {
+    const { interfaceStore } = await import("../stores/interfaceStore");
+    const { panelModes } = await import("./panelMode");
+    interfaceStore.reset();
+    expect(get(panelModes)).toEqual({ sidebar: "docked", dock: "docked" });
+    panelModes.toggle("sidebar");
+    expect(get(interfaceStore).panelModes).toEqual({ sidebar: "overlay", dock: "docked" });
+    expect(get(panelModes)).toEqual({ sidebar: "overlay", dock: "docked" });
+    interfaceStore.setPanelMode("dock", "overlay");
+    expect(get(panelModes)).toEqual({ sidebar: "overlay", dock: "overlay" });
+    interfaceStore.reset();
+  });
 });

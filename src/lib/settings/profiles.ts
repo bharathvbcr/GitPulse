@@ -10,6 +10,7 @@ import { formatHex, parseHex } from "../ui/color/oklch";
 import { normalizeFamily } from "../ui/appearance/fonts";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
+import { DEFAULT_PANEL_MODES, isPanelMode, sanitizePanelModes } from "../ui/panelModeConfig";
 import type { InterfacePrefs, SavedInterfaceProfile } from "../stores/interfaceStore";
 
 export const PROFILE_SCHEMA_ID = "waylode-profile/1" as const;
@@ -44,6 +45,11 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
       statusBarMode: "full",
       showHarnessBadges: true,
       zenMode: false,
+      sidebarSide: "left",
+      terminalDockPosition: "bottom",
+      density: "comfortable",
+      diffLayout: "unified",
+      panelModes: { sidebar: "docked", dock: "docked" },
       activeProfileId: "full-agentic",
     },
   },
@@ -54,8 +60,16 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
     disabledFeatures: ["view:mavi", "surface:agents"],
     prefsPatch: {
       hiddenViews: [],
+      hiddenSections: [],
+      hiddenSurfaces: [],
       statusBarMode: "full",
       showHarnessBadges: false,
+      zenMode: false,
+      sidebarSide: "left",
+      terminalDockPosition: "bottom",
+      density: "comfortable",
+      diffLayout: "unified",
+      panelModes: { sidebar: "docked", dock: "docked" },
       activeProfileId: "pure-git",
     },
   },
@@ -73,9 +87,61 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
     ],
     prefsPatch: {
       hiddenViews: [],
+      hiddenSections: [],
+      hiddenSurfaces: [],
       statusBarMode: "minimal",
       showHarnessBadges: false,
+      zenMode: false,
+      sidebarSide: "left",
+      terminalDockPosition: "bottom",
+      density: "compact",
+      diffLayout: "unified",
+      panelModes: { sidebar: "overlay", dock: "overlay" },
       activeProfileId: "minimal",
+    },
+  },
+  {
+    id: "code-review",
+    name: "Code Review",
+    summary: "Compact density with side-by-side split diffs, right-edge terminal dock, and overlay sidebar.",
+    disabledFeatures: [],
+    prefsPatch: {
+      hiddenViews: [],
+      hiddenSections: [],
+      hiddenSurfaces: [],
+      statusBarMode: "full",
+      showHarnessBadges: true,
+      zenMode: false,
+      sidebarSide: "left",
+      terminalDockPosition: "right",
+      density: "compact",
+      diffLayout: "split",
+      panelModes: { sidebar: "overlay", dock: "docked" },
+      activeProfileId: "code-review",
+    },
+  },
+  {
+    id: "compact-focus",
+    name: "Compact Focus",
+    summary: "High-density workspace with right-side overlay sidebar, overlay dock, and quiet background workers.",
+    disabledFeatures: [
+      "surface:fleet",
+      "bg:ci-watch",
+      "bg:devmap-live-refresh",
+    ],
+    prefsPatch: {
+      hiddenViews: [],
+      hiddenSections: [],
+      hiddenSurfaces: [],
+      statusBarMode: "minimal",
+      showHarnessBadges: false,
+      zenMode: false,
+      sidebarSide: "right",
+      terminalDockPosition: "bottom",
+      density: "compact",
+      diffLayout: "unified",
+      panelModes: { sidebar: "overlay", dock: "overlay" },
+      activeProfileId: "compact-focus",
     },
   },
 ];
@@ -94,6 +160,7 @@ export const PROFILE_ALLOWLIST_KEYS = [
   "statusBarWidgets",
   "sidebarSide",
   "terminalDockPosition",
+  "panelModes",
   "zenMode",
   "hiddenViews",
   "hiddenSections",
@@ -251,6 +318,23 @@ export function validateProfileImport(
         if (val === "bottom" || val === "right") patch.terminalDockPosition = val;
         else skippedFields.push(key);
         break;
+      case "panelModes":
+        if (val && typeof val === "object" && !Array.isArray(val)) {
+          const rec = val as Record<string, unknown>;
+          if (rec.sidebar !== undefined && !isPanelMode(rec.sidebar)) {
+            skippedFields.push("panelModes.sidebar");
+          }
+          if (rec.dock !== undefined && !isPanelMode(rec.dock)) {
+            skippedFields.push("panelModes.dock");
+          }
+          patch.panelModes = {
+            sidebar: isPanelMode(rec.sidebar) ? rec.sidebar : DEFAULT_PANEL_MODES.sidebar,
+            dock: isPanelMode(rec.dock) ? rec.dock : DEFAULT_PANEL_MODES.dock,
+          };
+        } else {
+          skippedFields.push(key);
+        }
+        break;
       case "zenMode":
       case "reduceMotion":
       case "reduceTransparency":
@@ -379,6 +463,57 @@ export function buildSavedProfile(
 
 export function presetByProfileId(id: string): WorkspacePresetSpec | undefined {
   return WORKSPACE_PRESETS.find((p) => p.id === id);
+}
+
+export interface LayoutErgonomicsBadge {
+  readonly id: string;
+  readonly label: string;
+}
+
+/**
+ * Summarizes the active layout geometry of a preset or saved profile payload
+ * into short, consistent badges for Settings, Onboarding, and the Command
+ * Palette. Falls back safely when older saved profiles omit newer fields.
+ */
+export function describeLayoutErgonomics(
+  settings: Partial<
+    Pick<InterfacePrefs, "sidebarSide" | "terminalDockPosition" | "density" | "diffLayout" | "panelModes">
+  > | Record<string, unknown>,
+): LayoutErgonomicsBadge[] {
+  const rec = settings as Record<string, unknown>;
+  const badges: LayoutErgonomicsBadge[] = [];
+  if (rec.sidebarSide === "left" || rec.sidebarSide === "right") {
+    badges.push({ id: "sidebar", label: `Sidebar ${rec.sidebarSide}` });
+  }
+  if (rec.terminalDockPosition === "bottom" || rec.terminalDockPosition === "right") {
+    badges.push({ id: "dock", label: `Dock ${rec.terminalDockPosition}` });
+  }
+  if (rec.panelModes && typeof rec.panelModes === "object" && !Array.isArray(rec.panelModes)) {
+    const modes = sanitizePanelModes(rec.panelModes);
+    const label =
+      modes.sidebar === modes.dock
+        ? `${modes.sidebar === "overlay" ? "Overlay" : "Docked"} panels`
+        : `Sidebar ${modes.sidebar} · Dock ${modes.dock}`;
+    badges.push({ id: "panelModes", label });
+  }
+  if (rec.density === "compact" || rec.density === "comfortable" || rec.density === "spacious") {
+    const densityLabel = rec.density[0].toUpperCase() + rec.density.slice(1);
+    badges.push({ id: "density", label: densityLabel });
+  }
+  if (rec.diffLayout === "unified" || rec.diffLayout === "split") {
+    badges.push({ id: "diffLayout", label: rec.diffLayout === "split" ? "Split diff" : "Unified diff" });
+  }
+  return badges;
+}
+
+export function formatLayoutSummary(
+  settings: Partial<
+    Pick<InterfacePrefs, "sidebarSide" | "terminalDockPosition" | "density" | "diffLayout" | "panelModes">
+  > | Record<string, unknown>,
+): string {
+  return describeLayoutErgonomics(settings)
+    .map((badge) => badge.label)
+    .join(" · ");
 }
 
 export const DEFAULT_VIEW_ORDER: readonly ViewTab[] = [...VIEW_TABS];

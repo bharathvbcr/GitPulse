@@ -59,4 +59,16 @@ describe("focusPreset (Agent Focus over viewVisibility)", () => {
     const idle = createFocusPresetState({ activeTab: "work" });
     expect(exitAgentFocus(idle)).toBe(idle);
   });
+
+  it("falls back to work when view:mavi is disabled in featureStore and never writes cosmetic hiddenViews for disabled views", () => {
+    const fromCode = createFocusPresetState({ activeTab: "code", dockExpanded: false });
+    const focused = enterAgentFocus(fromCode, "mavi", ["view:mavi", "view:insights"]);
+    expect(focused.active).toBe(true);
+    expect(focused.activeTab).toBe("work");
+    expect(focused.hiddenViews).toEqual(["code", "history"]);
+
+    const fromMavi = createFocusPresetState({ activeTab: "mavi", dockExpanded: true });
+    const focusedFromMavi = enterAgentFocus(fromMavi, "mavi", ["view:mavi"]);
+    expect(focusedFromMavi.activeTab).toBe("work");
+  });
 });
