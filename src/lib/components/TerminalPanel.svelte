@@ -16,6 +16,7 @@
   import { loadAgentDefaults } from "../stores/agentDefaultsStore";
   import type { PermissionMode } from "../terminal/agentDefaults";
   import type { FocusOutcome } from "../terminal/sessionFocus";
+  import { shouldPreserveFocusOnPanePointerDown } from "../keyboard/terminalFocus";
   import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
   import {
     forgetRecipients,
@@ -2023,6 +2024,7 @@
       : "New browser session — a local dev server's page";
   }
   let focusTabStrip = false;
+  let preserveFocusOnNextReveal = false;
   const tabExtras = $derived.by(() => {
     const extras: Record<string, { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }> = {};
     for (const tab of tabState.tabs) {
@@ -2098,7 +2100,10 @@
       const opener = tabContextMenuOpener;
       tabContextMenu = null;
       tabContextMenuOpener = null;
-      if (reason === "escape") restoreFocusTo(opener);
+      if (reason === "escape") {
+        if (opener?.isConnected) restoreFocusTo(opener);
+        else if (activeId) revealTab(activeId, "reveal", { focus: true });
+      }
     },
   });
 
@@ -3189,8 +3194,13 @@
     tabState = activateTab(tabState, id);
   }
 
-  function selectTab(id: string, keepStripFocus = false) {
+  function selectTab(
+    id: string,
+    keepStripFocus = false,
+    options?: { preserveFocus?: boolean },
+  ) {
     focusTabStrip = keepStripFocus;
+    preserveFocusOnNextReveal = options?.preserveFocus === true;
     if (zoomedPaneId && zoomedPaneId !== id) zoomedPaneId = null;
     tabState = activateTab(tabState, id);
     const updatedGroups = recordGroupActivePane(splitGroups, id);
@@ -4264,7 +4274,11 @@
   });
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
-  function revealTab(id: string, cause: ResizeCause = "reveal", options: { focus?: boolean } = {}) {
+  function revealTab(
+    id: string,
+    cause: ResizeCause = "reveal",
+    options: { focus?: boolean; preserveFocus?: boolean } = {},
+  ) {
     const session = sessions[id];
     if (session) session.reveal(cause, options);
     else (browsers[id] ?? filePanes[id])?.reveal();
@@ -4429,7 +4443,10 @@
   $effect(() => {
     const id = revealedId;
     if (!id) return;
+    let preserveFocus = false;
     untrack(() => {
+      preserveFocus = preserveFocusOnNextReveal;
+      preserveFocusOnNextReveal = false;
       if (unread.has(id)) unread = new Set([...unread].filter((key) => key !== id));
     });
     paneRevealPending = true;
@@ -4440,7 +4457,8 @@
         return;
       }
       // Looked up once the tab has mounted, outside the effect's tracking.
-      revealTab(id);
+      if (preserveFocus) revealTab(id, "reveal", { preserveFocus: true });
+      else revealTab(id);
       if (focusTabStrip) tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
       // Opening the Explorer with the reveal: the rail, not the pane, ends with focus.
       settleExplorerFocus();
@@ -7910,7 +7928,13 @@
             class:invisible={!isVisiblePane && warming.has(tab.id)}
             inert={!isVisiblePane && warming.has(tab.id)}
             onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id); }}
-            onpointerdown={() => { if (splitRoot && activeId !== tab.id) selectTab(tab.id); }}
+            onpointerdown={(event) => {
+              if (splitRoot && activeId !== tab.id) {
+                selectTab(tab.id, false, {
+                  preserveFocus: shouldPreserveFocusOnPanePointerDown(event.target),
+                });
+              }
+            }}
             ondragover={(event) => {
               if (draggedTabId) {
                 if (draggedTabId === tab.id) return;
@@ -8054,6 +8078,7 @@
               <div
                 class="h-7 shrink-0 px-2 flex items-center gap-1.5 min-w-0 select-none text-micro transition-colors {isRenamingThisPane ? '' : 'cursor-grab active:cursor-grabbing'} {isFocusedPane ? 'bg-accent/10 text-textPrimary' : 'bg-surface/80 text-textMuted'}"
                 data-testid="terminal-split-pane-header"
+                tabindex="-1"
                 data-pane-focused={isFocusedPane ? "true" : "false"}
                 data-pane-pinned={tab.pinned ? "true" : "false"}
                 draggable={!isRenamingThisPane}

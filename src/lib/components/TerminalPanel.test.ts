@@ -919,3 +919,48 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("TerminalPanel reveal focus preservation and split-pane header focus", () => {
+  it("passes one-shot preserveFocus from pane pointerdown through selectTab and revealedId into revealTab", () => {
+    expect(source).toContain('import { shouldPreserveFocusOnPanePointerDown } from "../keyboard/terminalFocus";');
+    const selectFn = source.slice(
+      source.indexOf("function selectTab("),
+      source.indexOf("function dropTab("),
+    );
+    expect(selectFn).toContain("options?: { preserveFocus?: boolean }");
+    expect(selectFn).toContain("preserveFocusOnNextReveal = options?.preserveFocus === true;");
+
+    const revealFn = source.slice(
+      source.indexOf("function revealTab("),
+      source.indexOf("function handleSectionChord("),
+    );
+    expect(revealFn).toContain("options: { focus?: boolean; preserveFocus?: boolean } = {}");
+    expect(revealFn).toContain("if (session) session.reveal(cause, options);");
+
+    const revealEffect = source.slice(
+      source.indexOf("const revealedId = $derived"),
+      source.indexOf("// Any split sibling brought on screen"),
+    );
+    expect(revealEffect).toContain("preserveFocus = preserveFocusOnNextReveal;");
+    expect(revealEffect).toContain("preserveFocusOnNextReveal = false;");
+    expect(revealEffect).toContain('if (preserveFocus) revealTab(id, "reveal", { preserveFocus: true });');
+
+    const pointerDownIdx = source.indexOf("onpointerdown={(event) => {");
+    expect(pointerDownIdx).toBeGreaterThan(-1);
+    const pointerDownBlock = source.slice(pointerDownIdx, source.indexOf("ondragover=", pointerDownIdx));
+    expect(pointerDownBlock).toContain("preserveFocus: shouldPreserveFocusOnPanePointerDown(event.target)");
+  });
+
+  it("makes the split-pane header programmatically focusable and falls back to revealTab when opener unmounts before Escape", () => {
+    const headerIdx = source.indexOf('data-testid="terminal-split-pane-header"');
+    expect(headerIdx).toBeGreaterThan(-1);
+    const headerTag = source.slice(source.lastIndexOf("<div", headerIdx), source.indexOf(">", headerIdx) + 1);
+    expect(headerTag).toContain('tabindex="-1"');
+
+    const dismissIdx = source.indexOf("const tabContextMenuPopover = $derived({");
+    expect(dismissIdx).toBeGreaterThan(-1);
+    const dismissBlock = source.slice(dismissIdx, source.indexOf("const splitContextMenuPopover", dismissIdx));
+    expect(dismissBlock).toContain("if (opener?.isConnected) restoreFocusTo(opener);");
+    expect(dismissBlock).toContain('else if (activeId) revealTab(activeId, "reveal", { focus: true });');
+  });
+});

@@ -37,18 +37,69 @@ export function shellOwnsKey(event: {
   return event.ctrlKey && !event.metaKey && isTerminalKeyTarget(event.target);
 }
 
+const INTERACTIVE_CONTROL_SELECTOR =
+  'button, input, textarea, select, a[href], [contenteditable="true"], [contenteditable=""], [role="button"], [role="textbox"], [role="combobox"], [role="searchbox"], [role="menuitem"], [role="tab"], [tabindex]:not([tabindex="-1"])';
+
+function isEditableElement(target: unknown): boolean {
+  if (!target || typeof target !== "object") return false;
+  const element = target as { tagName?: unknown; isContentEditable?: unknown };
+  const tag = typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || element.isContentEditable === true;
+}
+
+function isInteractiveControl(target: unknown): boolean {
+  if (!target || typeof target !== "object") return false;
+  if (isEditableElement(target)) return true;
+  const element = target as { tagName?: unknown; hasAttribute?: unknown };
+  const tag = typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
+  if (tag === "BUTTON") return true;
+  if (tag === "A" && (typeof element.hasAttribute === "function" ? (element.hasAttribute as (name: string) => boolean)("href") : "href" in element)) {
+    return true;
+  }
+  const closest = closestOf(target);
+  return closest !== null && closest(INTERACTIVE_CONTROL_SELECTOR) !== null;
+}
+
+function containsNode(host: unknown, node: unknown): boolean {
+  const contains = host && typeof host === "object" ? (host as { contains?: unknown }).contains : undefined;
+  return typeof contains === "function" && (contains as (child: unknown) => boolean).call(host, node);
+}
+
 /**
  * Focus is in a text field outside `host`: a rename box, a search field.
  * Pulling it into a terminal there would split the word being typed.
  */
 export function isEditingElsewhere(active: unknown, host: unknown): boolean {
+  if (!isEditableElement(active)) return false;
+  return !containsNode(host, active);
+}
+
+/**
+ * Whether `TerminalSession.reveal()` should leave focus where it is rather
+ * than forcing it onto `findInput` or `term`.
+ *
+ * Preserves focus when `active` is already an interactive control inside the
+ * session root (such as `AgentComposer`, find controls, or this pane's own
+ * xterm input) or an external editable field outside `.xterm`. Another pane's
+ * `.xterm` helper textarea is excluded from the external-editor check so
+ * switching between terminal panes still moves focus.
+ */
+export function shouldPreserveFocusOnReveal(active: unknown, sessionRoot: unknown): boolean {
   if (!active || typeof active !== "object") return false;
-  const element = active as { tagName?: unknown; isContentEditable?: unknown };
-  const tag = typeof element.tagName === "string" ? element.tagName.toUpperCase() : "";
-  const editable = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || element.isContentEditable === true;
-  if (!editable) return false;
-  const contains = host && typeof host === "object" ? (host as { contains?: unknown }).contains : undefined;
-  return !(typeof contains === "function" && (contains as (node: unknown) => boolean).call(host, active));
+  if (containsNode(sessionRoot, active)) {
+    return isInteractiveControl(active);
+  }
+  if (isTerminalKeyTarget(active)) return false;
+  return isEditingElsewhere(active, sessionRoot);
+}
+
+/**
+ * Whether a split-pane `pointerdown` target is an interactive control or the
+ * terminal canvas itself, whose own focus target should survive the next-tick
+ * `reveal()` triggered by pane activation.
+ */
+export function shouldPreserveFocusOnPanePointerDown(target: unknown): boolean {
+  return isInteractiveControl(target) || isTerminalKeyTarget(target);
 }
 
 export type TerminalFocusEscapeAction = "toggle-tab-focus" | "exit-focus" | "passthrough-tab" | null;

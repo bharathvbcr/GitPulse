@@ -331,7 +331,7 @@
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
-  import { isEditingElsewhere, resolveTerminalFocusEscapeAction, terminalFocusShortcuts } from "../keyboard/terminalFocus";
+  import { isEditingElsewhere, resolveTerminalFocusEscapeAction, shouldPreserveFocusOnReveal, terminalFocusShortcuts } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
@@ -722,6 +722,7 @@
   let awaitingAcknowledgement = $state(false);
   /** The safer answer: initial focus for the bypass prompt. */
   let declineButton = $state<HTMLButtonElement | null>(null);
+  let sessionRoot = $state<HTMLDivElement | null>(null);
   let container = $state<HTMLDivElement | null>(null);
   let warning = $state<string | null>(null);
   /** Typing is queued behind a send the host has not answered; retracts itself, separate from `warning`. */
@@ -2808,7 +2809,7 @@
   /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
 
-  export function reveal(cause: ResizeCause = "reveal", options: { focus?: boolean } = {}) {
+  export function reveal(cause: ResizeCause = "reveal", options: { focus?: boolean; preserveFocus?: boolean } = {}) {
     // Decide the renderer first, then measure: a pane shown after its GPU hold
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
     // at WebGL's, which is two PTY resizes and two repaints of a full-screen
@@ -2829,11 +2830,21 @@
     // the same change finds the grid already right.
     fits.settle(undefined, cause);
     if (!options.focus) return;
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
-    // notification) lands on the prompt's safer answer instead.
-    if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });
-    else if (findOpen) findInput?.focus();
+    // notification) lands on the prompt's safer answer instead unless focus is
+    // already inside the prompt.
+    if (awaitingAcknowledgement) {
+      const insideAck =
+        typeof Element !== "undefined" &&
+        activeEl instanceof Element &&
+        activeEl.closest("[data-terminal-acknowledge]") !== null;
+      if (!insideAck) declineButton?.focus({ preventScroll: true });
+      return;
+    }
+    if (options.preserveFocus || shouldPreserveFocusOnReveal(activeEl, sessionRoot)) return;
+    if (findOpen) findInput?.focus();
     else term?.focus();
   }
 
@@ -3987,7 +3998,7 @@
   });
 </script>
 
-<div class="h-full w-full flex flex-col min-h-0 min-w-0">
+<div bind:this={sessionRoot} class="h-full w-full flex flex-col min-h-0 min-w-0">
   <!-- Mounted from the start, so the text that lands in it later is announced;
        a status inserted together with its words is mostly left unread. The
        visible row below is hidden from assistive technology to match. -->
