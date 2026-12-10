@@ -7791,7 +7791,7 @@ pub fn remove_worktree_with(
     // hold its writer slot, bounded, before anything is renamed or deleted.
     let _no_refresh = crate::devmap::live::quiesce_for_removal(&plain_path_text(target_path))?;
     let sweep_problems = sweep_teardown_asides(&repo).notes();
-    let aside = {
+    let vanished_or_aside = {
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
@@ -7801,31 +7801,87 @@ pub fn remove_worktree_with(
         // cut short after the rename. Finishing it is removing that record;
         // `validate_repo` below would refuse a path that is not there.
         if finish_vanished_worktree(&repo, target_path)? {
-            let _ = crate::engine::agent_bus::release_lanes_matching(
-                repo_path,
-                Some(Path::new(&plain_path_text(target_path))),
-                None,
-            );
-            return Ok(WorktreeRemoval {
-                cleanup_error: None,
-                sweep_problems,
-            });
+            None
+        } else {
+            let target = validate_repo(target_path)?;
+            let target_text = plain_path_text(target.to_str().ok_or("Worktree path is not UTF-8")?);
+            Some(remove_worktree_split(
+                &repo,
+                &target_text,
+                force,
+                &mut || remove_worktree_locked(&repo, target_path, force),
+            )?)
         }
-        let target = validate_repo(target_path)?;
-        let target_text = plain_path_text(target.to_str().ok_or("Worktree path is not UTF-8")?);
-        remove_worktree_split(&repo, &target_text, force, &mut || {
-            remove_worktree_locked(&repo, target_path, force)
-        })?
     };
     let _ = crate::engine::agent_bus::release_lanes_matching(
         repo_path,
         Some(Path::new(&plain_path_text(target_path))),
         None,
     );
+    let cleanup_error = vanished_or_aside.and_then(|aside| finish_teardown(aside, delete_aside));
+    spawn_devmap_bases_teardown_gc(&repo);
     Ok(WorktreeRemoval {
-        cleanup_error: finish_teardown(aside, delete_aside),
+        cleanup_error,
         sweep_problems,
     })
+}
+
+/// Best-effort asynchronous garbage collection of `<common_git_dir>/devmap/bases/`
+/// triggered after worktree teardown.
+///
+/// Runs only after the repository mutation lock and agent bus lanes have been
+/// released, returns immediately without spawning a thread when no `bases/`
+/// directory exists, and uses [`devmap_query::stacked::BACKGROUND_GC_LOCK_WAIT`]
+/// so concurrent stacked publishers never stall on teardown cleanup.
+fn spawn_devmap_bases_teardown_gc(repo: &Path) {
+    let Some(common_git_dir) = devmap_extract::paths::registered_common_git_dir(repo) else {
+        return;
+    };
+    if !devmap_query::stacked::bases_root_dir(&common_git_dir).is_dir() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("devmap-bases-teardown-gc".to_string())
+        .spawn(move || {
+            let policy = devmap_query::stacked::GcBasesPolicy {
+                lock_wait: devmap_query::stacked::BACKGROUND_GC_LOCK_WAIT,
+                ..devmap_query::stacked::GcBasesPolicy::default()
+            };
+            match devmap_query::stacked::gc_bases_best_effort(&common_git_dir, &policy) {
+                Ok(report) if report.skipped_due_to_lock => {
+                    log::debug!(
+                        target: "worktree",
+                        "skipped DevMap base snapshot teardown GC for {}: bases lock held",
+                        common_git_dir.display()
+                    );
+                }
+                Ok(report)
+                    if !report.removed_generations.is_empty()
+                        || report.removed_orphaned_donors > 0
+                        || report.removed_stale_stages > 0
+                        || report.reclaimed_bytes > 0 =>
+                {
+                    log::info!(
+                        target: "worktree",
+                        "teardown GC reclaimed {} bytes from DevMap base snapshots in {} (removed_generations={:?}, orphaned_donors={}, stale_stages={}, retained_bytes={})",
+                        report.reclaimed_bytes,
+                        common_git_dir.display(),
+                        report.removed_generations,
+                        report.removed_orphaned_donors,
+                        report.removed_stale_stages,
+                        report.retained_bytes,
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    log::debug!(
+                        target: "worktree",
+                        "best-effort DevMap base snapshot teardown GC failed for {}: {err:#}",
+                        common_git_dir.display()
+                    );
+                }
+            }
+        });
 }
 
 /// Whether `target_path` is a worktree whose directory is already gone, and
