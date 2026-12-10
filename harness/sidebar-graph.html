@@ -44,6 +44,7 @@ const status=(path,is_staged=false,status_code="M")=>({path,is_staged,status_cod
 const files=[status("worktree-only.ts")];
 const patch=(path,text)=>`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-previous value\n+${text}\n`;
 let graphFail=false;
+let graphEmpty=false;
 /** The working-tree file whose diff reads empty, for the empty-state checks. */
 let emptyDiffPath=null;
 const fixtures={
@@ -65,6 +66,7 @@ const fixtures={
  cmd_get_commit_graph:a=>{
   calls.push({cmd:"cmd_get_commit_graph",args:a});
   if(graphFail)throw new Error("walk exploded");
+  if(graphEmpty)return {rows:[],head_id:hex(0),refs:[],has_more:false,mainline_id:null,mainline_name:null};
   const count=a.maxCommits>5000?TOTAL:FIRST_PAGE;
   return {rows:graphRows(count),head_id:hex(0),refs:[{name:"main",kind:"local",commit_id:hex(0),is_head:true},{name:"feature",kind:"local",commit_id:hex(1),is_head:false}],has_more:count<TOTAL,mainline_id:hex(0),mainline_name:"main"};
  },
@@ -101,6 +103,7 @@ const {mount,tick}=await import("svelte");
 const {get}=await import("svelte/store");
 const {repoStore}=await import("../src/lib/stores/repoStore.ts");
 const {graphStore}=await import("../src/lib/stores/graphStore.ts");
+const {filterStore}=await import("../src/lib/stores/filterStore.ts");
 const {sidebarNavStore,layoutStore}=await import("../src/lib/sidebar/layoutStore.ts");
 const {SIDEBAR_MIN_WIDTH}=await import("../src/lib/sidebar/metrics.ts");
 const {terminalDockExpanded}=await import("../src/lib/terminal/dockExpansion.ts");
@@ -211,6 +214,26 @@ const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbl
  await repoStore.openRepo(beta);graphStore.showRepo(beta);await graphStore.loadGraph(beta,"",null);
  await until(()=>get(repoStore).currentPath===beta&&list()&&row(0),"second repository drawn");
  check("another repository starts at its own top, with no pick carried over",()=>scrolledBefore&&list().scrollTop===0&&!panel().querySelector("[data-compare-armed]"));
+
+ // --- zero-row filtered and error states ------------------------------------------
+ filterStore.setSearch("no-match");graphEmpty=true;
+ await graphStore.loadGraph(beta,"no-match",null);
+ await until(()=>panel()?.querySelector("[data-diff-history-filtered-empty]"),"filtered empty state");
+ check("filtered zero-row rail shows No commits match the filters and Clear filters",()=>{const el=panel().querySelector("[data-diff-history-filtered-empty]");return el?.textContent.includes("No commits match the filters")&&[...el.querySelectorAll("button")].some(b=>b.textContent.trim()==="Clear filters");});
+ [...panel().querySelectorAll("button")].find(b=>b.textContent.trim()==="Clear filters")?.click();
+ await tick();
+ check("clicking Clear filters in the rail resets filterStore",()=>get(filterStore).searchQuery===""&&get(filterStore).selectedBranch===null);
+ graphEmpty=false;
+
+ const gamma="/workspace/gamma";
+ graphFail=true;
+ await repoStore.openRepo(gamma);graphStore.showRepo(gamma);await graphStore.loadGraph(gamma,"",null);
+ await until(()=>panel()?.querySelector("[data-diff-history-error]"),"zero-row error alert");
+ check("zero-row graph load failure shows an alert with Try again",()=>{const el=panel().querySelector("[data-diff-history-error]");return Boolean(el?.querySelector('[role="alert"]'))&&el.textContent.includes("walk exploded")&&[...el.querySelectorAll("button")].some(b=>b.textContent.trim()==="Try again");});
+ graphFail=false;
+ [...panel().querySelectorAll("button")].find(b=>b.textContent.trim()==="Try again")?.click();
+ await until(()=>row(0),"recovered after Try again");
+ check("clicking Try again in the rail retries graphStore.loadGraph and restores rows",()=>Boolean(row(0))&&!panel().querySelector("[data-diff-history-error]"));
 
  // --- the narrowest sidebar ------------------------------------------------------------
  layoutStore.setWidth(SIDEBAR_MIN_WIDTH);await wait(120);
