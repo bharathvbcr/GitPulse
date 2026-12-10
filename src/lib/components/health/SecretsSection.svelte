@@ -56,7 +56,6 @@
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { keyedList } from "../../ui/eachKeys";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../../ui/previewList";
-  import EmptyState from "../EmptyState.svelte";
   import HealthSection from "./HealthSection.svelte";
   import ListPreviewToggle from "../ListPreviewToggle.svelte";
   import HealthTable from "./HealthTable.svelte";
@@ -117,6 +116,8 @@
     report = $bindable(null),
     /** Verdict tone from the Health summary, for the heading chip. */
     tone = null,
+    /** Whether `HealthSummaryCard` is rendered above this section. */
+    summaryPresent = false,
     /**
      * Hands these findings to Health's coding-agent bar. Absent where no
      * agent bar exists to receive them, and then no button is offered.
@@ -128,6 +129,7 @@
   }: {
     report?: SecretsReport | null;
     tone?: HealthTone | null;
+    summaryPresent?: boolean;
     onagent?: () => void;
     collapsible?: boolean;
     open?: boolean;
@@ -372,7 +374,7 @@
   </button>
 {/snippet}
 
-<HealthSection id="secrets" {count} {tone} {collapsible} {open} {ontoggle}>
+<HealthSection id="secrets" {count} {tone} {summaryPresent} {collapsible} {open} {ontoggle}>
   {#snippet actions()}
     <div class="flex items-center gap-2 min-w-0 flex-wrap justify-end">
       {#if report}
@@ -561,13 +563,6 @@
         {/each}
       </HealthTable>
       <ListPreviewToggle total={shownRows.length} noun="findings" bind:expanded />
-    {:else if report.ok && headline.tone === "ok"}
-      <EmptyState
-        icon={ShieldCheck}
-        title="Nothing to rotate"
-        hint="No secret matched in the files the scan could read. The scope below says what that covers."
-        compact
-      />
     {/if}
 
     {#if report.ok || report.kingfisher_present}

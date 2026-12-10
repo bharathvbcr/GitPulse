@@ -35,6 +35,12 @@
     /** Verdict tone for this section, shown as a chip beside the heading. */
     tone = null,
     /**
+     * Whether `HealthSummaryCard` is rendered above this section. When present,
+     * the summary card already shows each section's status chip, so the heading
+     * only repeats the tone chip for `unknown` (unverified) states.
+     */
+    summaryPresent = false,
+    /**
      * Why this section's result is not complete — the scanner's own words.
      * Rendered under the heading, above the content, so it cannot be scrolled
      * past on the way to a table that looks authoritative.
@@ -55,6 +61,7 @@
     id: string;
     count?: SectionCount | null;
     tone?: HealthTone | null;
+    summaryPresent?: boolean;
     caveat?: string | null;
     collapsible?: boolean;
     open?: boolean;
@@ -103,6 +110,7 @@
     });
   });
   const isCollapsed = $derived(isCollapsible && !isOpen);
+  const showToneChip = $derived(tone !== null && (tone === "unknown" || !summaryPresent));
 </script>
 
 {#if spec}
@@ -145,7 +153,7 @@
                    a bounded section cannot print only what survived the bound. -->
               <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
             {/if}
-            {#if tone}
+            {#if showToneChip && tone}
               <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
             {/if}
             {#if resolvedScopeBadge}
@@ -169,7 +177,7 @@
                  a bounded section cannot print only what survived the bound. -->
             <span class="font-mono {bounded ? 'text-warn' : 'text-textMuted'}">({formatSectionCount(count)})</span>
           {/if}
-          {#if tone}
+          {#if showToneChip && tone}
             <span class="gp-chip self-center" data-kind="label" data-tone={roleTone(tone)}>{toneLabel(tone)}</span>
           {/if}
           {#if resolvedScopeBadge}

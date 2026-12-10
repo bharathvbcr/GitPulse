@@ -24,7 +24,7 @@ import { hostLoadStatusFixture, idleReportFixture, leaseStatusFixture, previousB
 import { refreshHostLoad } from "../src/lib/stores/hostLoadStore";
 import { DEFAULT_MANVI_STEWARD_SETTINGS, refreshManviSteward, resolveEffectiveStewardPolicy } from "../src/lib/stores/stewardStore";
 import { manviFocusRequest, takeManviFocus } from "../src/lib/ui/manviFocus";
-import { formatAuditCoverage, dependabotBadgeClass } from "../src/lib/health/format";
+import { formatAuditCoverage } from "../src/lib/health/format";
 
 const REPO = "/fixture/GitPulse";
 
@@ -212,8 +212,15 @@ export async function runHealthChecks(ctx) {
     mark = ipcLog.length;
     await switchTo("/fixture/NoAuto");
     await wait(300);
-    check("with the preference off a new repository makes no GitHub request and says nothing was checked", () =>
-      calls(mark, "cmd_github").length === 0 && has(section("dependabot"), "Not checked") && has(section("code-scanning"), "Not checked"));
+    check("with the preference off a new repository makes no GitHub request and shows one consolidated unchecked notice", () => {
+      const notice = root.querySelector('[data-testid="github-alerts-unchecked"]');
+      return calls(mark, "cmd_github").length === 0
+        && !!notice
+        && notice.getAttribute("data-tone") === "unknown"
+        && has(notice, "Dependabot and Code Scanning are not checked")
+        && !section("dependabot")
+        && !section("code-scanning");
+    });
     interfaceStore.setAutoScanGithubAlerts(true);
     mark = ipcLog.length;
     await switchTo("/fixture/Auto");
@@ -299,21 +306,24 @@ export async function runHealthChecks(ctx) {
     button("Scan local").click();
     await settle();
     check("a new scan clears the stale action error", () => !has(root, "Fixture opener refused"));
-    check("Dependabot severities of any casing tint the header badge by the shared normalizer", () => {
-      const badge = [...header().querySelectorAll("span")].find(node => node.textContent.includes("Dependabot"));
-      return !!badge && badge.className.includes(dependabotBadgeClass([{ severity: "high" }]));
+    const dependabotFacetChip = () =>
+      [...section("summary").querySelectorAll('[aria-label="Health summary by area"] .gp-chip')]
+        .find(node => node.textContent.includes("Dependabot"));
+    check("Dependabot severities of any casing tint the summary facet chip", () => {
+      const chip = dependabotFacetChip();
+      return !!chip && chip.getAttribute("data-tone") === "danger" && !has(header(), "Dependabot");
     });
     knobs.severity = "Critical";
     button("Check GitHub alerts").click(); await settle();
     check("a mixed-case critical alert tints like critical", () => {
-      const badge = [...header().querySelectorAll("span")].find(node => node.textContent.includes("Dependabot"));
-      return !!badge && badge.className.includes(dependabotBadgeClass([{ severity: "critical" }]));
+      const chip = dependabotFacetChip();
+      return !!chip && chip.getAttribute("data-tone") === "danger";
     });
     knobs.severity = "MODERATE";
     button("Check GitHub alerts").click(); await settle();
     check("a moderate alert tints differently from a high one", () => {
-      const badge = [...header().querySelectorAll("span")].find(node => node.textContent.includes("Dependabot"));
-      return !!badge && badge.className.includes(dependabotBadgeClass([{ severity: "moderate" }])) && dependabotBadgeClass([{ severity: "moderate" }]) !== dependabotBadgeClass([{ severity: "high" }]);
+      const chip = dependabotFacetChip();
+      return !!chip && chip.getAttribute("data-tone") === "warn";
     });
     knobs.severity = "HIGH";
     button("Check GitHub alerts").click(); await settle();
