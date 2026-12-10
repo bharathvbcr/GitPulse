@@ -16,17 +16,17 @@ const MAX_LINE_CHARS = 50_000;
 
 function tokenizeLine(line: string, maxTokens: number): string[] {
   const tokens: string[] = [];
+  const len = line.length;
   let i = 0;
-  while (i < line.length) {
+  while (i < len) {
     if (tokens.length >= maxTokens) {
       tokens.push(line.slice(i));
       break;
     }
     const start = i;
-    const ch = line[i];
-    const isAlnum = isWordChar(ch);
+    const isAlnum = isWordCode(line.charCodeAt(i));
     i += 1;
-    while (i < line.length && isWordChar(line[i]) === isAlnum) {
+    while (i < len && isWordCode(line.charCodeAt(i)) === isAlnum) {
       i += 1;
     }
     tokens.push(line.slice(start, i));
@@ -34,20 +34,45 @@ function tokenizeLine(line: string, maxTokens: number): string[] {
   return tokens;
 }
 
-function isWordChar(ch: string): boolean {
-  return /[A-Za-z0-9_]/.test(ch);
+/**
+ * ASCII word-character check matching `/[A-Za-z0-9_]/` without per-character
+ * regex overhead. Non-ASCII code units (including both halves of UTF-16
+ * surrogate pairs) return `false` so surrogate pairs stay grouped together.
+ */
+function isWordCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) || // 0-9
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 97 && code <= 122) || // a-z
+    code === 95 // _
+  );
 }
 
-function computeLcsTable(a: string[], b: string[]): number[][] {
+/**
+ * Computes a flat LCS length table over integer token IDs.
+ * Callers cap each side at `MAX_TOKENS + 1` (501), so values never exceed 501
+ * and fit comfortably in a `Uint16Array`.
+ */
+function computeLcsTable(a: Int32Array, b: Int32Array): Uint16Array {
   const m = a.length;
   const n = b.length;
-  const table: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+  const cols = n + 1;
+  const dp = new Uint16Array((m + 1) * cols);
   for (let i = 1; i <= m; i++) {
+    const ai = a[i - 1];
+    const rowOffset = i * cols;
+    const prevRowOffset = rowOffset - cols;
     for (let j = 1; j <= n; j++) {
-      table[i][j] = a[i - 1] === b[j - 1] ? table[i - 1][j - 1] + 1 : Math.max(table[i - 1][j], table[i][j - 1]);
+      if (ai === b[j - 1]) {
+        dp[rowOffset + j] = dp[prevRowOffset + j - 1] + 1;
+      } else {
+        const up = dp[prevRowOffset + j];
+        const left = dp[rowOffset + j - 1];
+        dp[rowOffset + j] = up >= left ? up : left;
+      }
     }
   }
-  return table;
+  return dp;
 }
 
 function mergeConsecutive(segments: DiffSegment[]): DiffSegment[] {
@@ -79,33 +104,111 @@ export function computeWordDiff(oldLine: string, newLine: string): IntraLineDiff
 
   const oldTokens = tokenizeLine(oldLine, MAX_TOKENS);
   const newTokens = tokenizeLine(newLine, MAX_TOKENS);
-  const lcs = computeLcsTable(oldTokens, newTokens);
+  const oldLen = oldTokens.length;
+  const newLen = newTokens.length;
+  const minLen = Math.min(oldLen, newLen);
 
-  let i = oldTokens.length;
-  let j = newTokens.length;
-  const origRev: DiffSegment[] = [];
-  const modRev: DiffSegment[] = [];
+  let prefixLen = 0;
+  while (prefixLen < minLen && oldTokens[prefixLen] === newTokens[prefixLen]) {
+    prefixLen += 1;
+  }
 
-  while (i > 0 || j > 0) {
-    if (i > 0 && j > 0 && oldTokens[i - 1] === newTokens[j - 1]) {
-      origRev.push({ kind: "Equal", text: oldTokens[i - 1] });
-      modRev.push({ kind: "Equal", text: newTokens[j - 1] });
-      i -= 1;
-      j -= 1;
-    } else if (j > 0 && (i === 0 || lcs[i][j - 1] >= lcs[i - 1][j])) {
-      modRev.push({ kind: "Added", text: newTokens[j - 1] });
-      j -= 1;
-    } else if (i > 0) {
-      origRev.push({ kind: "Removed", text: oldTokens[i - 1] });
-      i -= 1;
+  let suffixLen = 0;
+  const maxSuffix = minLen - prefixLen;
+  while (
+    suffixLen < maxSuffix &&
+    oldTokens[oldLen - 1 - suffixLen] === newTokens[newLen - 1 - suffixLen]
+  ) {
+    suffixLen += 1;
+  }
+
+  const origParts: DiffSegment[] = [];
+  const modParts: DiffSegment[] = [];
+
+  if (prefixLen > 0) {
+    const prefixText = prefixLen === 1 ? oldTokens[0] : oldTokens.slice(0, prefixLen).join("");
+    origParts.push({ kind: "Equal", text: prefixText });
+    modParts.push({ kind: "Equal", text: prefixText });
+  }
+
+  const midOldLen = oldLen - prefixLen - suffixLen;
+  const midNewLen = newLen - prefixLen - suffixLen;
+
+  if (midOldLen === 0) {
+    if (midNewLen > 0) {
+      const addedText =
+        midNewLen === 1
+          ? newTokens[prefixLen]
+          : newTokens.slice(prefixLen, prefixLen + midNewLen).join("");
+      modParts.push({ kind: "Added", text: addedText });
+    }
+  } else if (midNewLen === 0) {
+    const removedText =
+      midOldLen === 1
+        ? oldTokens[prefixLen]
+        : oldTokens.slice(prefixLen, prefixLen + midOldLen).join("");
+    origParts.push({ kind: "Removed", text: removedText });
+  } else {
+    const tokenIds = new Map<string, number>();
+    let nextId = 0;
+    const oldIds = new Int32Array(midOldLen);
+    for (let k = 0; k < midOldLen; k++) {
+      const tok = oldTokens[prefixLen + k];
+      let id = tokenIds.get(tok);
+      if (id === undefined) {
+        id = nextId++;
+        tokenIds.set(tok, id);
+      }
+      oldIds[k] = id;
+    }
+    const newIds = new Int32Array(midNewLen);
+    for (let k = 0; k < midNewLen; k++) {
+      const id = tokenIds.get(newTokens[prefixLen + k]);
+      newIds[k] = id === undefined ? -1 : id;
+    }
+
+    const cols = midNewLen + 1;
+    const dp = computeLcsTable(oldIds, newIds);
+
+    let i = midOldLen;
+    let j = midNewLen;
+    const origMidRev: DiffSegment[] = [];
+    const modMidRev: DiffSegment[] = [];
+
+    while (i > 0 || j > 0) {
+      if (i > 0 && j > 0 && oldIds[i - 1] === newIds[j - 1]) {
+        const tok = oldTokens[prefixLen + i - 1];
+        origMidRev.push({ kind: "Equal", text: tok });
+        modMidRev.push({ kind: "Equal", text: tok });
+        i -= 1;
+        j -= 1;
+      } else if (j > 0 && (i === 0 || dp[i * cols + (j - 1)] >= dp[(i - 1) * cols + j])) {
+        modMidRev.push({ kind: "Added", text: newTokens[prefixLen + j - 1] });
+        j -= 1;
+      } else if (i > 0) {
+        origMidRev.push({ kind: "Removed", text: oldTokens[prefixLen + i - 1] });
+        i -= 1;
+      }
+    }
+
+    for (let k = origMidRev.length - 1; k >= 0; k--) {
+      origParts.push(origMidRev[k]);
+    }
+    for (let k = modMidRev.length - 1; k >= 0; k--) {
+      modParts.push(modMidRev[k]);
     }
   }
 
-  origRev.reverse();
-  modRev.reverse();
+  if (suffixLen > 0) {
+    const suffixStart = oldLen - suffixLen;
+    const suffixText = suffixLen === 1 ? oldTokens[suffixStart] : oldTokens.slice(suffixStart).join("");
+    origParts.push({ kind: "Equal", text: suffixText });
+    modParts.push({ kind: "Equal", text: suffixText });
+  }
+
   return {
-    original_segments: mergeConsecutive(origRev),
-    modified_segments: mergeConsecutive(modRev),
+    original_segments: mergeConsecutive(origParts),
+    modified_segments: mergeConsecutive(modParts),
   };
 }
 
