@@ -60,11 +60,11 @@ export interface PersistedTab {
   terminalOpen?: boolean;
   /**
    * Which list History › Graph was drawing (see `views/historyList.ts`).
-   * Written only as `"moves"` or `"suspects"`: absent is the commit graph, so
-   * a blob from a session that never left it is unchanged, and an older build
-   * ignores the field and opens on the graph.
+   * Written only as `"moves"`, `"suspects"`, or `"bisect"`: absent is the commit
+   * graph, so a blob from a session that never left it is unchanged, and an
+   * older build ignores the field and opens on the graph.
    */
-  historyList?: "moves" | "suspects";
+  historyList?: "moves" | "suspects" | "bisect";
   searchQuery: string;
   selectedBranch: string | null;
 }
