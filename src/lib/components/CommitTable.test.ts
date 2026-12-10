@@ -233,3 +233,16 @@ describe("CommitTable single current commit", () => {
     expect(effect).not.toContain("$repoStore");
   });
 });
+
+describe("CommitTable filtered empty state", () => {
+  it("enables pointer events on the filtered EmptyState card and offers Clear filters", () => {
+    const emptyBlock = source.slice(
+      source.indexOf("{#if totalCommits === 0 && !$graphStore.isLoading && !$graphStore.error}"),
+      source.indexOf("{#if $graphStore.hasMore}"),
+    );
+    expect(emptyBlock).toContain("No commits match the filters");
+    expect(emptyBlock).toContain("pointer-events-auto");
+    expect(emptyBlock).toContain('label: "Clear filters"');
+    expect(emptyBlock).toContain("filterStore.clear()");
+  });
+});

@@ -18,7 +18,8 @@
    * GitPulse provenance from the shared freshness table.
    */
   import { onMount } from "svelte";
-  import { GitCompareArrows, Pencil, X } from "@lucide/svelte";
+  import { AlertCircle, GitCommit, GitCompareArrows, Pencil, X } from "@lucide/svelte";
+  import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
   import {
     GraphRenderer,
@@ -69,6 +70,9 @@
     idPrefix = "diff-history",
     headId = null,
     mainlineName = null,
+    loading = false,
+    error = null,
+    hasActiveFilter = false,
     hasMore = false,
     loadingMore = false,
     loadError = null,
@@ -81,6 +85,8 @@
     onHover,
     onVisible,
     onLoadMore,
+    onRetry,
+    onClearFilter,
     onOpenCommit,
     onCompare,
     onExitCompare,
@@ -95,6 +101,12 @@
     idPrefix?: string;
     headId?: string | null;
     mainlineName?: string | null;
+    /** True while the graph store is loading rows. */
+    loading?: boolean;
+    /** Why the last graph load failed, when it did. */
+    error?: string | null;
+    /** True when a commit search query or branch filter is active. */
+    hasActiveFilter?: boolean;
     /** Older history exists past the loaded rows. */
     hasMore?: boolean;
     loadingMore?: boolean;
@@ -117,6 +129,8 @@
     /** The commits now in view, so their provenance can be read in one batch. */
     onVisible: (commitIds: string[]) => void;
     onLoadMore: () => void;
+    onRetry?: () => void;
+    onClearFilter?: () => void;
     onOpenCommit: (commitId: string) => void;
     onCompare: (base: string, target: string) => void;
     onExitCompare: () => void;
@@ -220,7 +234,7 @@
         total: rows.length,
         rowHeight: ROW,
         hasMore,
-        loading: loadingMore || loadError !== null,
+        loading: loading || loadingMore || loadError !== null || error !== null,
       })
     ) {
       onLoadMore();
@@ -527,7 +541,60 @@
   {/if}
 
   {#if rows.length === 0}
-    <p class="px-2.5 py-3 text-meta text-textMuted">No commits loaded yet.</p>
+    {#if loading}
+      <div class="min-h-0 flex-1 overflow-y-auto px-2.5 py-2" data-diff-history-loading>
+        <Skeleton variant="tree-row" count={6} />
+      </div>
+    {:else if error}
+      <div class="min-h-0 flex-1 overflow-y-auto p-2.5" data-diff-history-error>
+        <div class="gp-notice flex-col items-stretch gap-2 text-meta" data-tone="danger" role="alert">
+          <div class="flex items-start gap-1.5">
+            <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+            <span class="min-w-0 flex-1 break-words" title={error}>Couldn't load commits. {error}</span>
+          </div>
+          {#if onRetry}
+            <div class="flex justify-end">
+              <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetry}>Try again</button>
+            </div>
+          {/if}
+        </div>
+      </div>
+    {:else if hasActiveFilter}
+      <div class="flex min-h-0 flex-1 flex-col justify-center overflow-y-auto" data-diff-history-filtered-empty>
+        <EmptyState
+          icon={GitCommit}
+          title="No commits match the filters"
+          hint="Clear the search or the branch filter to see the full history."
+          compact
+          action={onClearFilter
+            ? { label: "Clear filters", onClick: onClearFilter, variant: "secondary" }
+            : undefined}
+        />
+      </div>
+    {:else}
+      <div class="flex min-h-0 flex-1 flex-col justify-center overflow-y-auto" data-diff-history-empty>
+        <EmptyState
+          icon={GitCommit}
+          title="No commits yet"
+          hint="This repository has no commits. Make one and it shows up here."
+          compact
+        />
+      </div>
+    {/if}
+  {:else if error && !loading}
+    <div class="shrink-0 px-2 py-1.5" data-diff-history-stale-error>
+      <div class="gp-notice flex-col items-stretch gap-1.5 text-meta" data-tone="danger" role="alert">
+        <div class="flex min-w-0 items-start gap-1.5">
+          <AlertCircle size={14} class="mt-0.5 shrink-0" style="color: var(--gp-notice-ink)" />
+          <span class="min-w-0 flex-1 break-words" title={error}>Couldn't load commits. {error}</span>
+        </div>
+        {#if onRetry}
+          <div class="flex justify-end">
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRetry}>Try again</button>
+          </div>
+        {/if}
+      </div>
+    </div>
   {/if}
 
   <div class="relative min-h-0 flex-1" class:hidden={rows.length === 0}>
@@ -623,7 +690,7 @@
         </div>
       </div>
 
-      {#if loadError}
+      {#if loadError && loadError !== error}
         <div class="flex items-center gap-2 px-2.5 py-1.5 text-meta text-warn" role="status">
           <span class="min-w-0 flex-1 truncate" title={loadError}>Couldn't load older history. {loadError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onLoadMore}>Try again</button>

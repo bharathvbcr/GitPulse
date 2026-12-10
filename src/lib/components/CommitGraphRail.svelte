@@ -54,12 +54,34 @@
 
   // Nothing here costs IPC: the graph store already holds every row it drew.
   const rows = $derived($graphStore.rows);
+  const loading = $derived($graphStore.isLoading);
+  const error = $derived($graphStore.error);
+  const hasActiveFilter = $derived(
+    $filterStore.searchQuery.trim() !== "" || $filterStore.selectedBranch !== null,
+  );
   const refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
   const closeTargets = $derived(buildCloseTargets(rows));
   const authorCounts = $derived(countCommitsByAuthor(rows));
   const hasMore = $derived($graphStore.hasMore && nextLoadLimit($graphStore.maxCommits) !== null);
   let loadingMore = $state(false);
   let loadError = $state<string | null>(null);
+
+  function retryLoad(): void {
+    const path = $repoStore.currentPath;
+    if (!path) return;
+    loadError = null;
+    const limit = $graphStore.errorRequest?.limit;
+    void graphStore.loadGraph(
+      path,
+      $filterStore.searchQuery,
+      $filterStore.selectedBranch,
+      limit === undefined ? {} : { forceLimit: limit },
+    );
+  }
+
+  function clearFilter(): void {
+    filterStore.clear();
+  }
 
   async function loadOlderHistory(): Promise<void> {
     const path = $repoStore.currentPath;
@@ -135,6 +157,9 @@
   {idPrefix}
   headId={$graphStore.headId}
   mainlineName={$graphStore.mainlineName}
+  {loading}
+  {error}
+  {hasActiveFilter}
   {hasMore}
   {loadingMore}
   {loadError}
@@ -147,6 +172,8 @@
   onHover={hoverCommit}
   onVisible={visible}
   onLoadMore={() => void loadOlderHistory()}
+  onRetry={retryLoad}
+  onClearFilter={clearFilter}
   {onOpenCommit}
   {onCompare}
   {onExitCompare}

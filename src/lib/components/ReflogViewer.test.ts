@@ -77,4 +77,29 @@ describe("ReflogViewer interaction contract", () => {
     expect(source).toContain("checked={confirmDirty}");
     expect(source).toContain('onclick={confirmUndo}');
   });
+
+  it("labels the reflog source toggle Git reflog rather than repeating HEAD moves", () => {
+    const modeOptions = source.slice(
+      source.indexOf("const MODE_OPTIONS"),
+      source.indexOf("const REFLOG_ENTRY_LIMIT"),
+    );
+    expect(modeOptions).toContain('label: "Git reflog"');
+    expect(modeOptions).not.toContain('label: "HEAD moves"');
+  });
+
+  it("offers a Clear filter action on both filtered reflog and agent ops empty states", () => {
+    const reflogFiltered = source.slice(
+      source.indexOf("{:else if shown.length === 0}"),
+      source.indexOf("{#if entries.length >= REFLOG_ENTRY_LIMIT}"),
+    );
+    expect(reflogFiltered).toContain('label: "Clear filter"');
+    expect(reflogFiltered).toContain("filterStore.clear()");
+
+    const opsFiltered = source.slice(
+      source.indexOf("{:else if shownOps.length === 0}"),
+      source.indexOf('aria-label="Agent operation snapshots"'),
+    );
+    expect(opsFiltered).toContain('label: "Clear filter"');
+    expect(opsFiltered).toContain("filterStore.clear()");
+  });
 });
