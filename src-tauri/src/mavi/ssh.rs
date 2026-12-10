@@ -19,13 +19,9 @@
 //!   shell ([`quote`]). Nothing the page sends is pasted into a command line
 //!   unquoted.
 
-use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// The most hosts read from `~/.ssh/config`.
-const MAX_HOSTS: usize = 200;
-const MAX_CONFIG_BYTES: u64 = 512 * 1024;
 const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 
@@ -355,55 +351,15 @@ pub(crate) fn ssh_args(host: &str, remote: &str) -> Vec<String> {
     args
 }
 
-/// The concrete `Host` aliases in an ssh config text. Patterns (`*`, `?`,
-/// `!`) are skipped because they name no machine. `Include` is not followed.
-pub(crate) fn config_hosts(text: &str) -> Vec<String> {
-    let mut hosts: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let mut words = line
-            .split(|c: char| c.is_whitespace() || c == '=')
-            .filter(|w| !w.is_empty());
-        let Some(key) = words.next() else { continue };
-        if !key.eq_ignore_ascii_case("host") {
-            continue;
-        }
-        for alias in words {
-            if alias.starts_with('#') {
-                break;
-            }
-            if alias.contains(['*', '?', '!']) || !valid_host(alias) {
-                continue;
-            }
-            if !hosts.iter().any(|h| h == alias) {
-                hosts.push(alias.to_owned());
-            }
-            if hosts.len() >= MAX_HOSTS {
-                return hosts;
-            }
-        }
-    }
-    hosts
+/// The hosts in the person's `~/.ssh/config` (including `Include` directives),
+/// or none when it is absent.
+pub(crate) fn list_hosts() -> Vec<String> {
+    crate::runner::transport::config_parse::list_user_ssh_hosts(None)
 }
 
-/// The hosts in the person's `~/.ssh/config`, or none when it is absent.
-pub(crate) fn list_hosts() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Vec::new();
-    };
-    let path = Path::new(&home).join(".ssh").join("config");
-    let Ok(file) = std::fs::File::open(&path) else {
-        return Vec::new();
-    };
-    let mut text = String::new();
-    if file
-        .take(MAX_CONFIG_BYTES)
-        .read_to_string(&mut text)
-        .is_err()
-    {
-        return Vec::new();
-    }
-    config_hosts(&text)
+#[cfg(test)]
+fn list_hosts_in(home: &Path) -> Vec<String> {
+    crate::runner::transport::config_parse::list_user_ssh_hosts(Some(home))
 }
 
 /// What a probe of a host and directory found.
@@ -809,9 +765,39 @@ mod tests {
     }
 
     #[test]
-    fn config_hosts_lists_concrete_aliases_once() {
+    fn list_hosts_lists_concrete_aliases_once() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
         let text = "Host *\n  User me\nHost devbox gpu-1 *.lan !bad\nhost=devbox\n  HostName 1.2.3.4\nHost build # comment\nMatch host x\nHost -evil\n";
-        assert_eq!(config_hosts(text), vec!["devbox", "gpu-1", "build"]);
+        std::fs::write(ssh_dir.join("config"), text).unwrap();
+        assert_eq!(list_hosts_in(home.path()), vec!["devbox", "gpu-1", "build"]);
+    }
+
+    #[test]
+    fn list_hosts_follows_include_directives() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        let conf_d = ssh_dir.join("config.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Include config.d/*.conf\nInclude ~/.ssh/extra.conf\nHost primary\n",
+        )
+        .unwrap();
+        std::fs::write(
+            conf_d.join("01-work.conf"),
+            "Host build-box gpu-1 *.wildcard !negated\n",
+        )
+        .unwrap();
+        std::fs::write(conf_d.join("02-tail.conf"), "Host ts-mini\n").unwrap();
+        std::fs::write(ssh_dir.join("extra.conf"), "Host extra-host\nHost -evil\n").unwrap();
+
+        assert_eq!(
+            list_hosts_in(home.path()),
+            vec!["build-box", "gpu-1", "ts-mini", "extra-host", "primary"]
+        );
     }
 
     #[test]
