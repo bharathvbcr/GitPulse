@@ -512,6 +512,58 @@ fn settle(
     }
 }
 
+const ACTIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const HIBERNATED_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Sender for the currently installed notification worker, so window visibility
+/// transitions (`external_changes::note_main_window_on_screen(true)`) can wake
+/// a blocked `receiver.recv()` without requiring a `WorkbenchState` handle.
+static INSTALLED_WAKE: Mutex<Option<mpsc::SyncSender<Event>>> = Mutex::new(None);
+
+/// Wakes the installed notification worker, if one is running.
+pub(crate) fn wake_installed() {
+    let guard = crate::supervisor::lock_or_recover(&INSTALLED_WAKE);
+    if let Some(sender) = guard.as_ref() {
+        let _ = sender.try_send(Event::Wake);
+    }
+}
+
+/// Decides how long the notification loop should wait for the next event.
+///
+/// Returns `None` to block on `receiver.recv()` when notifications are disabled
+/// or when `background` is false and the window is hidden or hibernated.
+/// Returns `Some(30s)` when `background` is true and the app is hibernated, and
+/// `Some(5s)` otherwise.
+fn next_wait_timeout(
+    enabled: bool,
+    background: bool,
+    window_visible: bool,
+    hibernated: bool,
+) -> Option<Duration> {
+    if !enabled {
+        return None;
+    }
+    if !background && (!window_visible || hibernated) {
+        return None;
+    }
+    if background && hibernated {
+        return Some(HIBERNATED_POLL_INTERVAL);
+    }
+    Some(ACTIVE_POLL_INTERVAL)
+}
+
+fn wait_for_event(
+    receiver: &mpsc::Receiver<Event>,
+    timeout: Option<Duration>,
+) -> Result<Event, mpsc::RecvTimeoutError> {
+    match timeout {
+        Some(duration) => receiver.recv_timeout(duration),
+        None => receiver
+            .recv()
+            .map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+    }
+}
+
 pub(crate) fn install(app: &tauri::AppHandle) {
     let host = app.state::<WorkbenchState>().inner().clone();
     let (sender, receiver) = mpsc::sync_channel(32);
@@ -523,6 +575,7 @@ pub(crate) fn install(app: &tauri::AppHandle) {
     if host.0.notifications.set(coordinator).is_err() {
         return;
     }
+    *crate::supervisor::lock_or_recover(&INSTALLED_WAKE) = Some(sender.clone());
     let installed = platform::install(sender, status.clone());
     if let Err(error) = installed {
         if let Ok(mut current) = status.lock() {
@@ -647,6 +700,7 @@ fn run(
     status: Arc<Mutex<Status>>,
 ) {
     let mut enabled = false;
+    let mut background = false;
     // Do not create a database merely because the application was launched.
     let mut reconcile = host.profile_path().is_ok_and(|path| path.exists());
     loop {
@@ -657,6 +711,7 @@ fn run(
             let result = (|| -> Result<(), WorkbenchError> {
                 let preferences = settings(&host)?;
                 enabled = preferences.enabled;
+                background = preferences.background;
                 // Withdrawal runs before every gate below. It posts nothing, so
                 // neither the background setting nor a hidden window is a reason
                 // to leave a resolved banner on screen — and a notice resolved
@@ -677,10 +732,11 @@ fn run(
                     return Ok(());
                 }
                 if !preferences.background
-                    && !app.get_webview_window("main").is_some_and(|window| {
-                        window.is_visible().unwrap_or(false)
-                            && !window.is_minimized().unwrap_or(true)
-                    })
+                    && (crate::sysload::sampler::is_app_hibernated()
+                        || !app.get_webview_window("main").is_some_and(|window| {
+                            window.is_visible().unwrap_or(false)
+                                && !window.is_minimized().unwrap_or(true)
+                        }))
                 {
                     return Ok(());
                 }
@@ -722,13 +778,20 @@ fn run(
             }
         }
         // Disabled means no periodic wake, no model worker and no repository scan.
-        let event = if enabled {
-            receiver.recv_timeout(Duration::from_secs(5))
-        } else {
-            receiver
-                .recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-        };
+        // Likewise, when background notifications are off and the window is hidden
+        // or hibernated, block on `receiver.recv()` until `Event::Wake` fires on
+        // window show or settings change. When background notifications are on and
+        // the app is hibernated, stretch the periodic poll to 30 seconds.
+        let window_visible = app.get_webview_window("main").is_some_and(|window| {
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
+        });
+        let timeout = next_wait_timeout(
+            enabled,
+            background,
+            window_visible,
+            crate::sysload::sampler::is_app_hibernated(),
+        );
+        let event = wait_for_event(&receiver, timeout);
         reconcile = true;
         match event {
             Ok(Event::Snooze(native)) => {
@@ -1989,5 +2052,95 @@ mod tests {
         assert_eq!(ACTIVITY_HEADING, "Waylode activity");
         assert_eq!(platform::SESSION_CATEGORY, "gitpulse-session");
         assert_eq!(crate::alerts::NATIVE_PREFIX, "gitpulse.session.");
+    }
+
+    #[test]
+    fn next_wait_timeout_blocks_when_background_off_and_stretches_when_hibernated() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::sysload::sampler::set_app_hibernated(false);
+            }
+        }
+        let _reset = Reset;
+
+        // Disabled always blocks.
+        assert_eq!(next_wait_timeout(false, true, true, false), None);
+
+        // Background off + hidden or hibernated blocks on recv().
+        assert_eq!(next_wait_timeout(true, false, false, false), None);
+        assert_eq!(next_wait_timeout(true, false, true, true), None);
+
+        // Background off + visible + not hibernated uses 5s.
+        assert_eq!(
+            next_wait_timeout(true, false, true, false),
+            Some(ACTIVE_POLL_INTERVAL)
+        );
+
+        // Background on + hibernated stretches to 30s.
+        crate::sysload::sampler::set_app_hibernated(true);
+        assert_eq!(
+            next_wait_timeout(
+                true,
+                true,
+                false,
+                crate::sysload::sampler::is_app_hibernated(),
+            ),
+            Some(HIBERNATED_POLL_INTERVAL)
+        );
+
+        // Waking from hibernation restores 5s.
+        crate::sysload::sampler::set_app_hibernated(false);
+        assert_eq!(
+            next_wait_timeout(
+                true,
+                true,
+                false,
+                crate::sysload::sampler::is_app_hibernated(),
+            ),
+            Some(ACTIVE_POLL_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn background_disabled_blocks_while_hidden_and_resumes_on_window_show_wake() {
+        struct RestoreWake(Option<mpsc::SyncSender<Event>>);
+        impl Drop for RestoreWake {
+            fn drop(&mut self) {
+                *crate::supervisor::lock_or_recover(&INSTALLED_WAKE) = self.0.take();
+                super::super::external_changes::note_main_window_on_screen(true);
+            }
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<Event>(4);
+        let prev = crate::supervisor::lock_or_recover(&INSTALLED_WAKE).replace(tx);
+        let _restore = RestoreWake(prev);
+
+        // Mark window hidden; background == false selects blocking recv() (None).
+        super::super::external_changes::note_main_window_on_screen(false);
+        assert!(!super::super::external_changes::is_main_window_on_screen());
+        let timeout = next_wait_timeout(true, false, false, false);
+        assert_eq!(timeout, None);
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let ev = wait_for_event(&rx, timeout);
+            let _ = done_tx.send(matches!(ev, Ok(Event::Wake)));
+        });
+
+        // Worker stays blocked while window remains hidden.
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "notification worker should block while hidden with background=false"
+        );
+
+        // Showing the main window fires Event::Wake and unblocks immediately.
+        super::super::external_changes::note_main_window_on_screen(true);
+        assert!(super::super::external_changes::is_main_window_on_screen());
+        let woke = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker must resume immediately when main window returns on screen");
+        assert!(woke, "worker must receive Event::Wake");
+        worker.join().unwrap();
     }
 }

@@ -69,6 +69,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const MONITOR_TICK: Duration = Duration::from_secs(2);
 const IDLE_TICK: Duration = Duration::from_secs(15);
 const IDLE_AUTO_AGENTS_TICK: Duration = Duration::from_secs(5);
+const IDLE_HIBERNATED_TICK: Duration = Duration::from_secs(20);
 const SUDOERS_CACHE_TTL: Duration = Duration::from_secs(60);
 const PRIMARY_WIFI_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -78,6 +79,33 @@ static GLOBAL_MANAGER: OnceLock<Arc<AwakeManager>> = OnceLock::new();
 /// Lock-free active-session flag queried every tick by `sysload::sampler`.
 pub fn is_session_active() -> bool {
     SESSION_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Wakes the process-wide monitor loop if it has been initialized.
+///
+/// Called by `sysload::sampler::set_app_hibernated(false)` so an idle monitor
+/// exits its relaxed hibernation wait immediately when the app wakes.
+pub(crate) fn wake_monitor() {
+    if let Some(mgr) = GLOBAL_MANAGER.get() {
+        mgr.notify_monitor();
+    }
+}
+
+/// Selects the wait duration between monitor loop ticks.
+fn monitor_wait_timeout(
+    session_active: bool,
+    auto_agents_enabled: bool,
+    hibernated: bool,
+) -> Duration {
+    if session_active {
+        MONITOR_TICK
+    } else if hibernated {
+        IDLE_HIBERNATED_TICK
+    } else if auto_agents_enabled {
+        IDLE_AUTO_AGENTS_TICK
+    } else {
+        IDLE_TICK
+    }
 }
 
 /// Returns the process-wide `AwakeManager` singleton.
@@ -1246,19 +1274,23 @@ impl AwakeManager {
                 self.idle_tick();
             }
 
+            let seen_gen = *self
+                .wake_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let still_active = self.lock_inner().session.is_some();
-            let timeout = if still_active {
-                MONITOR_TICK
-            } else if crate::tool_config::awake_settings().auto_agents_enabled {
-                IDLE_AUTO_AGENTS_TICK
-            } else {
-                IDLE_TICK
-            };
+            let timeout = monitor_wait_timeout(
+                still_active,
+                crate::tool_config::awake_settings().auto_agents_enabled,
+                crate::sysload::sampler::is_app_hibernated(),
+            );
             let guard = self
                 .wake_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let _ = self.wake_cvar.wait_timeout(guard, timeout);
+            if *guard == seen_gen {
+                let _ = self.wake_cvar.wait_timeout(guard, timeout);
+            }
         }
     }
 
@@ -2659,5 +2691,96 @@ mod tests {
                 Some(EndOutcome::Restored)
             );
         }
+    }
+
+    #[test]
+    fn monitor_wait_timeout_relaxes_when_hibernated_and_restores_on_wake() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::sysload::sampler::set_app_hibernated(false);
+            }
+        }
+        let _reset = Reset;
+
+        // Active session always keeps 2s MONITOR_TICK, even if hibernated.
+        assert_eq!(monitor_wait_timeout(true, true, true), MONITOR_TICK);
+        assert_eq!(monitor_wait_timeout(true, false, true), MONITOR_TICK);
+
+        // Idle + not hibernated uses 5s (auto_agents) or 15s.
+        crate::sysload::sampler::set_app_hibernated(false);
+        assert_eq!(
+            monitor_wait_timeout(false, true, crate::sysload::sampler::is_app_hibernated()),
+            IDLE_AUTO_AGENTS_TICK
+        );
+        assert_eq!(
+            monitor_wait_timeout(false, false, crate::sysload::sampler::is_app_hibernated()),
+            IDLE_TICK
+        );
+
+        // Idle + hibernated relaxes to 20s regardless of auto_agents_enabled.
+        crate::sysload::sampler::set_app_hibernated(true);
+        assert_eq!(
+            monitor_wait_timeout(false, true, crate::sysload::sampler::is_app_hibernated()),
+            IDLE_HIBERNATED_TICK
+        );
+        assert_eq!(
+            monitor_wait_timeout(false, false, crate::sysload::sampler::is_app_hibernated()),
+            IDLE_HIBERNATED_TICK
+        );
+
+        // Waking restores normal idle cadence.
+        crate::sysload::sampler::set_app_hibernated(false);
+        assert_eq!(
+            monitor_wait_timeout(false, true, crate::sysload::sampler::is_app_hibernated()),
+            IDLE_AUTO_AGENTS_TICK
+        );
+    }
+
+    #[test]
+    fn set_app_hibernated_false_wakes_awake_monitor_condvar() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::sysload::sampler::set_app_hibernated(false);
+            }
+        }
+        let _reset = Reset;
+
+        let mgr = global();
+        crate::sysload::sampler::set_app_hibernated(true);
+
+        let before_gen = *mgr.wake_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let waiter_mgr = mgr.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (woke_tx, woke_rx) = std::sync::mpsc::channel();
+
+        let handle = std::thread::spawn(move || {
+            let mut guard = waiter_mgr
+                .wake_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let _ = ready_tx.send(());
+            while *guard == before_gen {
+                let (next, res) = waiter_mgr
+                    .wake_cvar
+                    .wait_timeout(guard, Duration::from_secs(5))
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            let _ = woke_tx.send(*guard != before_gen);
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        crate::sysload::sampler::set_app_hibernated(false);
+
+        let woken = woke_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("wake_cvar must wake immediately when set_app_hibernated(false) runs");
+        assert!(woken, "wake_lock generation must advance on wake");
+        handle.join().unwrap();
     }
 }
