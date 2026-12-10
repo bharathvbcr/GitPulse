@@ -558,7 +558,7 @@ fn collect_code_map_state(repo: &Path, repo_str: &str) -> ConsoleCodeMapState {
     let has_state_dir = repo.join(".devcouncil").is_dir() || repo.join(".devmap").is_dir();
     let available = status.available || has_state_dir;
     let ready = status.available && status.generation_id.is_some();
-    let fresh = ready && status.is_fresh == Some(true);
+    let fresh = ready && status.is_fresh;
     ConsoleCodeMapState {
         available,
         ready,

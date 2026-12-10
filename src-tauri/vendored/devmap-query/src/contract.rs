@@ -1,0 +1,779 @@
+//! Shared DevMap wire contract and JSON Schema builders.
+//!
+//! Single owner for the envelope types, status readiness contract, repository
+//! attribution, dead-symbol diagnostics, preview delta schema, and runtime
+//! `outputSchema` validation consumed by standalone `devmap mcp`, `devmap` CLI,
+//! and `waylode-mcp` (via vendored `devmap-query` with `default-features = false`).
+//!
+//! Zero tree-sitter or transport dependencies: every type and schema builder
+//! here compiles cleanly under `--no-default-features`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+pub use crate::model::{Response as BudgetedEnvelope, SourceFreshness};
+
+/// Host status contract version.
+///
+/// Bumped from `1` to `2` when `source_freshness` transitioned from a nullable
+/// boolean to the 4-field [`SourceFreshness`] object (`fresh`, `generation_id`,
+/// `reason`, `verified_age_ms`). Legacy boolean readers can read
+/// `source_freshness_verified` during the deprecation window.
+pub const HOST_CONTRACT_VERSION: u32 = 2;
+
+/// Canonical required fields on a budgeted query envelope (`devmap-serve`).
+pub const CANONICAL_ENVELOPE_REQUIRED_FIELDS: &[&str] = &[
+    "source_freshness",
+    "items",
+    "shown",
+    "hidden",
+    "total",
+    "truncated",
+    "tokens_used",
+    "resolution",
+    "repository",
+];
+
+/// Canonical required fields on a Waylode `CodeintelResponse<T>` envelope.
+pub const CANONICAL_CODEINTEL_ENVELOPE_REQUIRED_FIELDS: &[&str] = &[
+    "source_freshness",
+    "available",
+    "items",
+    "total",
+    "shown",
+    "hidden",
+    "truncated",
+    "repository",
+];
+
+/// Canonical required readiness fields shared across `devmap_status` on
+/// `waylode-mcp`, `devmap_status` on standalone `devmap mcp`, and
+/// `devmap status --json`.
+pub const CANONICAL_STATUS_REQUIRED_FIELDS: &[&str] = &[
+    "query_ready",
+    "is_fresh",
+    "rebuild_required",
+    "schema_outdated",
+    "degraded_reason",
+    "source_freshness",
+    "repository",
+];
+
+/// Canonical dead-symbol envelope diagnostic fields.
+pub const CANONICAL_DEAD_SYMBOL_ENVELOPE_FIELDS: &[&str] = &[
+    "dead_clusters",
+    "dead_clusters_truncated",
+    "dead_clusters_incomplete",
+    "excluded",
+];
+
+/// Canonical preview delta fields returned by `devmap preview` and proxied by
+/// `waylode-mcp`.
+pub const CANONICAL_PREVIEW_DELTA_FIELDS: &[&str] = &[
+    "file_path",
+    "parse_status",
+    "delta_available",
+    "file_is_indexed",
+    "compared_against",
+    "degraded_reason",
+    "symbols",
+    "bodies_not_compared",
+    "ambiguous_callers",
+    "broken_callers",
+];
+
+/// Repository identity attached to every MCP tool response so agents can verify
+/// `repository.root` before trusting graph answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryAttribution {
+    pub root: String,
+    pub store: String,
+    pub resolved_from: String,
+}
+
+impl RepositoryAttribution {
+    pub fn new(
+        root: impl Into<String>,
+        store: impl Into<String>,
+        resolved_from: impl Into<String>,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            store: store.into(),
+            resolved_from: resolved_from.into(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "root": self.root,
+            "store": self.store,
+            "resolved_from": self.resolved_from,
+        })
+    }
+}
+
+/// Canonical status readiness contract shared across CLI and MCP surfaces.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalStatus {
+    pub query_ready: bool,
+    pub is_fresh: bool,
+    pub rebuild_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild_reason: Option<String>,
+    pub schema_outdated: bool,
+    pub degraded_reason: Option<String>,
+    pub source_freshness: SourceFreshness,
+    /// Legacy boolean compatibility alias during the v1 -> v2 deprecation window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_freshness_verified: Option<bool>,
+    pub host_contract_version: u32,
+    pub generation_id: Option<u32>,
+    pub pending_count: usize,
+    pub node_count: usize,
+    pub edge_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyzer_freshness: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_schema_version: Option<i32>,
+}
+
+/// Build the canonical 4-field [`SourceFreshness`] object for a status response.
+pub fn status_source_freshness(
+    fresh: Option<bool>,
+    generation_id: Option<u32>,
+    reason: Option<String>,
+) -> SourceFreshness {
+    match fresh {
+        Some(true) => SourceFreshness {
+            fresh: Some(true),
+            generation_id,
+            reason: None,
+            verified_age_ms: Some(0),
+        },
+        Some(false) => SourceFreshness {
+            fresh: Some(false),
+            generation_id,
+            reason: reason.or_else(|| {
+                Some("working tree differs from indexed generation".to_string())
+            }),
+            verified_age_ms: Some(0),
+        },
+        None => SourceFreshness {
+            fresh: None,
+            generation_id,
+            reason: reason.or_else(|| {
+                Some("whole-tree source freshness was not verified".to_string())
+            }),
+            verified_age_ms: None,
+        },
+    }
+}
+
+/// JSON Schema for the 4-field [`SourceFreshness`] object.
+pub fn source_freshness_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Whole-tree source freshness for the answered generation. `fresh: null` plus `reason` means the check did not run — never infer freshness from absence.",
+        "properties": {
+            "fresh": {"type": ["boolean", "null"]},
+            "generation_id": {"type": ["integer", "null"]},
+            "reason": {"type": ["string", "null"]},
+            "verified_age_ms": {"type": ["integer", "null"]}
+        },
+        "required": ["fresh"]
+    })
+}
+
+/// JSON Schema for [`RepositoryAttribution`].
+pub fn repository_output_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Which repository this answer was read from. Check `root` before trusting the payload — one MCP process is shared across workspace tabs.",
+        "properties": {
+            "root": {"type": "string"},
+            "store": {"type": "string"},
+            "resolved_from": {"type": "string"}
+        },
+        "required": ["root", "store", "resolved_from"]
+    })
+}
+
+/// Attach `repository` attribution as a required property on a tool's `outputSchema`.
+pub fn with_repository_output(mut schema: Value) -> Value {
+    let Some(object) = schema.as_object_mut() else {
+        return schema;
+    };
+    if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("repository".into(), repository_output_schema());
+    }
+    match object.get_mut("required") {
+        Some(Value::Array(required)) => {
+            if !required
+                .iter()
+                .any(|value| value.as_str() == Some("repository"))
+            {
+                required.push(json!("repository"));
+            }
+        }
+        _ => {
+            object.insert("required".into(), json!(["repository"]));
+        }
+    }
+    schema
+}
+
+/// JSON Schema for `devmap_query::Response<T>` (standalone `devmap mcp`).
+pub fn budgeted_envelope_schema(items_description: &str) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "source_freshness": source_freshness_schema(),
+            "items": {"type": "array", "description": items_description},
+            "shown": {"type": "integer", "description": "Entries present in `items`."},
+            "hidden": {"type": "integer",
+                "description": "Entries the token budget withheld. Non-zero means this answer is a prefix, not a set."},
+            "total": {"type": "integer",
+                "description": "What a complete answer would have held: shown + hidden."},
+            "truncated": {"type": "boolean",
+                "description": "True when the budget cut the answer. An empty `items` with `truncated` false is 'nothing matched'; with it true it is 'nothing fitted'."},
+            "tokens_used": {"type": "integer"},
+            "resolution": {"type": ["string", "object"],
+                "description": "\"Available\", or {\"Unavailable\": {\"reason\": …}} when symbol resolution could not run for this generation — in which case an empty answer says nothing about the code."},
+            "walk_incomplete": {"type": ["string", "null"],
+                "description": "Present only when the *producer* stopped early — a depth cap, a cancellation — as distinct from the budgeter trimming a complete set. Its presence means the answer is partial by an unknown amount, which `hidden` cannot express."},
+            "note": {"type": ["string", "null"],
+                "description": "Present when a complete answer has something worth reading — for `deps`, an empty list over a target that has callers, or edges hidden by `min_rung`. It is information, not a warning: it never means the answer is partial."},
+            "rungs": {"type": ["object", "null"],
+                "description": "Edge distribution across resolution rungs before any `min_rung` filter."},
+            "unresolved_namesakes": {"type": ["object", "null"],
+                "description": "Unresolved call sites whose callee matches the target name."},
+            "scope": {"type": ["object", "null"],
+                "description": "Present when a path, language or kind filter was applied."}
+        },
+        "required": ["source_freshness", "items", "shown", "hidden", "total", "truncated", "tokens_used", "resolution"],
+        "additionalProperties": true
+    })
+}
+
+/// JSON Schema for Waylode's `CodeintelResponse<T>` envelope (without top-level
+/// `repository`, so it can be used both for nested envelopes and wrapped with
+/// [`with_repository_output`] for top-level tool responses).
+pub fn codeintel_envelope_schema(item: Option<Value>) -> Value {
+    let items_prop = match item {
+        Some(item_schema) => json!({ "type": "array", "items": item_schema }),
+        None => json!({ "type": "array" }),
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "source_freshness": source_freshness_schema(),
+            "available": { "type": "boolean" },
+            "reason": { "type": ["string", "null"] },
+            "items": items_prop,
+            "total": { "type": "integer", "minimum": 0 },
+            "shown": { "type": "integer", "minimum": 0 },
+            "hidden": { "type": "integer", "minimum": 0,
+                "description": "Entries withheld by the token budget (shown + hidden == total)." },
+            "truncated": { "type": "boolean" },
+            "walk_incomplete": { "type": ["string", "null"],
+                "description": "Present only when the producer stopped early — distinct from budget truncation." },
+            "note": { "type": ["string", "null"],
+                "description": "Informational note on a complete answer; never means partial." },
+            "overlay_note": { "type": ["string", "null"],
+                "description": "Present when uncommitted-overlay symbols were included by a fallback scan, or the overlay or live change list was unreadable, failed or capped." },
+            "rungs": { "type": ["object", "null"] },
+            "unresolved_namesakes": { "type": ["object", "null"] },
+            "scope": { "type": ["object", "null"] }
+        },
+        "required": ["source_freshness", "available", "items", "total", "shown", "hidden", "truncated"],
+        "additionalProperties": true
+    })
+}
+
+/// JSON Schema builder for composite Waylode responses (`clones`, `explore`,
+/// `affected_tests`, `ask_evidence`, `preview`): adds `available`, `reason`,
+/// `additionalProperties: true`, and required `repository` attribution.
+pub fn composite_response_schema(mut properties: Value, required: &[&str]) -> Value {
+    let base = properties
+        .as_object_mut()
+        .expect("composite_response_schema expects an object of properties");
+    base.insert("available".into(), json!({ "type": "boolean" }));
+    base.insert("reason".into(), json!({ "type": ["string", "null"] }));
+    let mut req: Vec<Value> = required.iter().map(|s| json!(s)).collect();
+    if !req.iter().any(|v| v.as_str() == Some("available")) {
+        req.push(json!("available"));
+    }
+    with_repository_output(json!({
+        "type": "object",
+        "properties": properties,
+        "required": req,
+        "additionalProperties": true
+    }))
+}
+
+/// JSON Schema for a single dead-symbol row (`DeadSymbolReport` / `CodeintelDeadSymbol`),
+/// including `evidence` for unconfirmed rows.
+pub fn dead_symbol_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "symbol_name": { "type": "string" },
+            "file_path": { "type": "string" },
+            "confidence": { "type": "number" },
+            "is_exempt": { "type": "boolean" },
+            "exemption_reason": { "type": ["string", "null"] },
+            "evidence": {
+                "type": ["object", "null"],
+                "description": "Candidate reference-site evidence for unconfirmed dead-symbol rows.",
+                "properties": {
+                    "sites": { "type": "integer", "minimum": 0 },
+                    "first_path": { "type": ["string", "null"] },
+                    "first_byte": { "type": ["integer", "null"] },
+                    "first_line": { "type": ["integer", "null"] }
+                },
+                "required": ["sites"]
+            }
+        },
+        "required": ["symbol_name", "file_path", "confidence", "is_exempt"]
+    })
+}
+
+/// Attach canonical dead-symbol diagnostic properties (`dead_clusters`,
+/// `dead_clusters_truncated`, `dead_clusters_incomplete`, `excluded`) to an
+/// envelope schema.
+pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
+    if let Some(properties) = schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        properties.insert(
+            "dead_clusters".into(),
+            json!({
+                "type": "array",
+                "description": "Strongly connected groups nothing outside reaches: `cluster_id`, `members` (graph ids, sorted, capped), `size` (real count), `confidence`, `reason`. Empty means the pass ran and found none; absent means not measured."
+            }),
+        );
+        properties.insert(
+            "dead_clusters_truncated".into(),
+            json!({
+                "type": "integer",
+                "minimum": 0,
+                "description": "Clusters found but not listed because of the producer's cluster cap. Separate from `hidden`."
+            }),
+        );
+        properties.insert(
+            "excluded".into(),
+            json!({
+                "type": "object",
+                "description": "Uncalled symbols the dead list never examined: `not_examined`, `exempt`, and per-language `languages` with `by_reason`."
+            }),
+        );
+        properties.insert(
+            "dead_clusters_incomplete".into(),
+            json!({
+                "type": ["string", "null"],
+                "description": "Why `dead_clusters` is absent when the pass ran and refused (e.g. oversized graph)."
+            }),
+        );
+    }
+    schema
+}
+
+/// Canonical status properties shared across `devmap_status` on standalone
+/// `devmap mcp` and `waylode-mcp`.
+pub fn canonical_status_properties() -> Map<String, Value> {
+    let Value::Object(map) = json!({
+        "query_ready": {
+            "type": "boolean",
+            "description": "True when the store schema is current, a generation is indexed, and the search index is healthy."
+        },
+        "is_fresh": {
+            "type": "boolean",
+            "description": "True when the index is up to date with the working tree and analyzer."
+        },
+        "rebuild_required": {
+            "type": "boolean",
+            "description": "True when schema-behind or payload-obsolete requires `devmap build`."
+        },
+        "rebuild_reason": {
+            "type": ["string", "null"],
+            "description": "Why `rebuild_required` is true, or null."
+        },
+        "schema_outdated": {
+            "type": "boolean",
+            "description": "True when the on-disk store schema version differs from this binary's expected schema version."
+        },
+        "schema_version": {
+            "type": ["integer", "null"]
+        },
+        "expected_schema_version": {
+            "type": ["integer", "null"]
+        },
+        "degraded_reason": {
+            "type": ["string", "null"],
+            "description": "Why the index is not trustworthy, or null when it is."
+        },
+        "source_freshness": source_freshness_schema(),
+        "source_freshness_verified": {
+            "type": ["boolean", "null"],
+            "description": "Deprecated compatibility alias for `source_freshness.fresh`."
+        },
+        "host_contract_version": {
+            "type": "integer",
+            "minimum": 1
+        },
+        "generation_id": {
+            "type": ["integer", "null"],
+            "description": "Null when no generation has ever been built."
+        },
+        "pending_count": { "type": ["integer", "null"] },
+        "analyzer_freshness": { "type": ["boolean", "null"] },
+        "db_path": { "type": "string" }
+    }) else {
+        unreachable!("json! object literal is always an object")
+    };
+    map
+}
+
+/// Build the `devmap_status` `outputSchema` from the canonical status properties
+/// plus surface-specific properties and required fields.
+pub fn status_output_schema(extra_properties: Value, extra_required: &[&str]) -> Value {
+    let mut properties = canonical_status_properties();
+    if let Value::Object(extra) = extra_properties {
+        for (k, v) in extra {
+            properties.insert(k, v);
+        }
+    }
+    let mut required: Vec<Value> = CANONICAL_STATUS_REQUIRED_FIELDS
+        .iter()
+        .map(|s| json!(s))
+        .collect();
+    for &field in extra_required {
+        if !required.iter().any(|v| v.as_str() == Some(field)) {
+            required.push(json!(field));
+        }
+    }
+    with_repository_output(json!({
+        "type": "object",
+        "properties": Value::Object(properties),
+        "required": required,
+        "additionalProperties": true
+    }))
+}
+
+/// Canonical preview delta properties returned by `devmap preview` and proxied
+/// by `waylode-mcp`.
+pub fn preview_delta_properties() -> Map<String, Value> {
+    let Value::Object(map) = json!({
+        "file_path": {"type": "string"},
+        "parse_status": {"type": "string",
+            "description": "Clean, Partial, Fallback or Failed, from the proposed buffer's parse."},
+        "delta_available": {"type": "boolean",
+            "description": "False when the buffer did not parse well enough to diff. The symbol list below is then not a delta."},
+        "file_is_indexed": {"type": "boolean",
+            "description": "False means the caller graph has nothing to say about this file, so an empty `broken_callers` is uninformative."},
+        "compared_against": {"type": "string",
+            "description": "`disk`, `nothing` (no such file, so every symbol is an addition) or `unreadable` (the comparison did not happen)."},
+        "degraded_reason": {"type": ["string", "null"]},
+        "symbols": {"type": "array"},
+        "bodies_not_compared": {"type": "integer",
+            "description": "Symbols whose bodies nothing compared. Not found unchanged — not examined."},
+        "ambiguous_callers": {"type": "integer",
+            "description": "Call edges below the confidence floor, and so absent from `broken_callers`."},
+        "broken_callers": {"type": "object",
+            "description": "A budgeted envelope of calls this edit would break."}
+    }) else {
+        unreachable!("json! object literal is always an object")
+    };
+    map
+}
+
+/// JSON Schema for `devmap_preview`.
+///
+/// When `waylode_wrapper` is `true`, includes `available` / `reason` and requires
+/// `["available", "file_path", "delta_available", "repository"]` (so an unavailable
+/// response when `devmap` CLI is missing or repo is untrusted validates cleanly,
+/// while all proxied delta fields are declared and type-checked when present).
+/// When `waylode_wrapper` is `false` (standalone `devmap mcp`), requires all
+/// core preview delta fields plus `repository`.
+pub fn preview_output_schema(waylode_wrapper: bool) -> Value {
+    let mut properties = preview_delta_properties();
+    if waylode_wrapper {
+        properties.insert("available".into(), json!({ "type": "boolean" }));
+        properties.insert("reason".into(), json!({ "type": ["string", "null"] }));
+        with_repository_output(json!({
+            "type": "object",
+            "properties": Value::Object(properties),
+            "required": ["available", "file_path", "delta_available"],
+            "additionalProperties": true
+        }))
+    } else {
+        with_repository_output(json!({
+            "type": "object",
+            "properties": Value::Object(properties),
+            "required": [
+                "file_path",
+                "parse_status",
+                "delta_available",
+                "file_is_indexed",
+                "compared_against",
+                "symbols",
+                "broken_callers"
+            ],
+            "additionalProperties": true
+        }))
+    }
+}
+
+/// Validate a tool's `structuredContent` value against its published `outputSchema`.
+///
+/// Fails closed on any schema keyword it does not implement so an unchecked
+/// constraint never passes silently.
+pub fn validate_output_against_schema(tool: &str, schema: &Value, value: &Value) -> Option<String> {
+    validate_node(tool, "the result", schema, value)
+}
+
+fn validate_node(tool: &str, path: &str, schema: &Value, value: &Value) -> Option<String> {
+    const UNDERSTOOD: &[&str] = &[
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "description",
+        "minimum",
+        "maximum",
+        "enum",
+        "items",
+    ];
+    let Some(object) = schema.as_object() else {
+        return Some(format!("{tool}: schema at {path} is not an object"));
+    };
+    if let Some(unknown) = object
+        .keys()
+        .find(|key| !UNDERSTOOD.contains(&key.as_str()))
+    {
+        return Some(format!(
+            "{tool}'s outputSchema uses '{unknown}' at {path}, which this checker does not \
+implement — so the result was not checked, and an unchecked result must not be reported as a \
+conforming one"
+        ));
+    }
+    if let Some(fault) = type_violation(path, object.get("type"), value) {
+        return Some(format!("{tool}: {fault}"));
+    }
+    if let Some(allowed) = object.get("enum").and_then(Value::as_array) {
+        if !allowed.iter().any(|candidate| candidate == value) {
+            return Some(format!(
+                "{tool}: {path} value {value} is not one of the allowed enum values"
+            ));
+        }
+    }
+    if let Some(min) = object.get("minimum").and_then(Value::as_f64) {
+        if let Some(actual) = value.as_f64() {
+            if actual < min {
+                return Some(format!(
+                    "{tool}: {path} is {actual}, below minimum {min}"
+                ));
+            }
+        }
+    }
+    if let Some(max) = object.get("maximum").and_then(Value::as_f64) {
+        if let Some(actual) = value.as_f64() {
+            if actual > max {
+                return Some(format!(
+                    "{tool}: {path} is {actual}, above maximum {max}"
+                ));
+            }
+        }
+    }
+    if let Some(members) = value.as_object() {
+        for required in object
+            .get("required")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let Some(required) = required.as_str() else {
+                return Some(format!("{tool}: a non-string entry in `required` at {path}"));
+            };
+            if !members.contains_key(required) {
+                let loc = if path == "the result" {
+                    format!("required field '{required}' is absent")
+                } else {
+                    format!("{path}: required field '{required}' is absent")
+                };
+                return Some(format!("{tool}: {loc}"));
+            }
+        }
+        for (property, rules) in object
+            .get("properties")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let Some(present) = members.get(property) else {
+                continue;
+            };
+            let child_path = if path == "the result" {
+                property.clone()
+            } else {
+                format!("{path}.{property}")
+            };
+            if let Some(fault) = validate_node(tool, &child_path, rules, present) {
+                return Some(fault);
+            }
+        }
+    } else if let Some(items) = value.as_array() {
+        if let Some(item_schema) = object.get("items") {
+            for (idx, item) in items.iter().enumerate() {
+                let child_path = format!("{path}[{idx}]");
+                if let Some(fault) = validate_node(tool, &child_path, item_schema, item) {
+                    return Some(fault);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn type_violation(what: &str, declared: Option<&Value>, value: &Value) -> Option<String> {
+    let declared = declared?;
+    let names: Vec<&str> = match declared {
+        Value::String(name) => vec![name.as_str()],
+        Value::Array(items) => items.iter().filter_map(Value::as_str).collect(),
+        other => {
+            return Some(format!(
+                "{what}: `type` is {}, not a name",
+                crate::json_value_kind(other)
+            ))
+        }
+    };
+    if names.is_empty() {
+        return Some(format!("{what}: `type` names nothing"));
+    }
+    for name in &names {
+        let matched = match *name {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            "integer" => value.is_i64() || value.is_u64(),
+            "number" => value.is_number(),
+            unknown => {
+                return Some(format!(
+                    "{what}: `type: {unknown}` is not a type this checker implements, so nothing \
+was checked"
+                ));
+            }
+        };
+        if matched {
+            return None;
+        }
+    }
+    Some(format!(
+        "{what} is {}, and the schema allows only {}",
+        crate::json_value_kind(value),
+        names.join(" or ")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budgeted_envelope_declares_source_freshness_and_walk_incomplete() {
+        let schema = with_repository_output(budgeted_envelope_schema("Test items."));
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("source_freshness"));
+        assert!(props.contains_key("repository"));
+        assert_eq!(props["walk_incomplete"]["type"], json!(["string", "null"]));
+        let req = schema["required"].as_array().unwrap();
+        for field in CANONICAL_ENVELOPE_REQUIRED_FIELDS {
+            assert!(
+                req.iter().any(|v| v.as_str() == Some(*field)),
+                "missing required field {field}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_schema_requires_canonical_readiness_fields() {
+        let schema = status_output_schema(json!({}), &[]);
+        let req = schema["required"].as_array().unwrap();
+        for field in CANONICAL_STATUS_REQUIRED_FIELDS {
+            assert!(
+                req.iter().any(|v| v.as_str() == Some(*field)),
+                "status schema missing required field {field}"
+            );
+        }
+        assert_eq!(schema["properties"]["source_freshness"]["type"], "object");
+    }
+
+    #[test]
+    fn dead_symbol_schema_declares_evidence_and_diagnostics() {
+        let schema = with_repository_output(with_dead_symbol_envelope_fields(
+            codeintel_envelope_schema(Some(dead_symbol_item_schema())),
+        ));
+        let props = schema["properties"].as_object().unwrap();
+        for field in CANONICAL_DEAD_SYMBOL_ENVELOPE_FIELDS {
+            assert!(props.contains_key(*field), "missing dead symbol field {field}");
+        }
+        assert!(props["items"]["items"]["properties"]["evidence"].is_object());
+    }
+
+    #[test]
+    fn preview_schema_covers_all_proxied_delta_fields() {
+        let schema = preview_output_schema(true);
+        let props = schema["properties"].as_object().unwrap();
+        for field in CANONICAL_PREVIEW_DELTA_FIELDS {
+            assert!(props.contains_key(*field), "missing preview delta field {field}");
+        }
+        assert!(props.contains_key("repository"));
+    }
+
+    #[test]
+    fn validator_accepts_conforming_payload_and_rejects_missing_repository() {
+        let schema = with_repository_output(codeintel_envelope_schema(None));
+        let valid = json!({
+            "source_freshness": { "fresh": true, "generation_id": 1, "verified_age_ms": 0 },
+            "available": true,
+            "reason": null,
+            "items": [],
+            "total": 0,
+            "shown": 0,
+            "hidden": 0,
+            "truncated": false,
+            "repository": {
+                "root": "/tmp/repo",
+                "store": "/tmp/repo/.devcouncil/codeintel/devmap.sqlite",
+                "resolved_from": "repo_path"
+            }
+        });
+        assert_eq!(
+            validate_output_against_schema("devmap_search", &schema, &valid),
+            None
+        );
+
+        let mut missing_repo = valid.clone();
+        missing_repo.as_object_mut().unwrap().remove("repository");
+        let err = validate_output_against_schema("devmap_search", &schema, &missing_repo)
+            .expect("missing repository must fail validation");
+        assert!(err.contains("repository"), "{err}");
+    }
+
+    #[test]
+    fn validator_rejects_unknown_schema_keyword() {
+        let schema = json!({
+            "type": "object",
+            "patternProperties": { "^x-": { "type": "string" } }
+        });
+        let err = validate_output_against_schema("test_tool", &schema, &json!({}))
+            .expect("unknown keyword must fail closed");
+        assert!(err.contains("patternProperties"), "{err}");
+    }
+}

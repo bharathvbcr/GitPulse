@@ -2837,7 +2837,7 @@ mod tests {
         let (anchor_dir, head_sha) = seed_fresh_anchor_for_zero_copy();
         let anchor = anchor_dir.path();
         let anchor_status = crate::codeintel::status(anchor.to_str().unwrap());
-        assert_eq!(anchor_status.is_fresh, Some(true), "{anchor_status:?}");
+        assert!(anchor_status.is_fresh, "{anchor_status:?}");
 
         let wt_parent = tempfile::tempdir().unwrap();
         let wt = wt_parent.path().join("wt-zc-queries");
@@ -2859,8 +2859,8 @@ mod tests {
 
         let st = crate::codeintel::status(wt_str);
         assert!(st.available, "zero-copy status failed: {st:?}");
-        assert_eq!(st.is_fresh, Some(true), "{st:?}");
-        assert_eq!(st.source_freshness, Some(true), "{st:?}");
+        assert!(st.is_fresh, "{st:?}");
+        assert_eq!(st.source_freshness.fresh, Some(true), "{st:?}");
 
         let hits = crate::codeintel::search(wt_str, "probe_caller", None);
         assert!(hits.available, "zero-copy search failed: {hits:?}");
@@ -2946,8 +2946,8 @@ mod tests {
         .unwrap();
 
         let dirty_st = crate::codeintel::status(wt_str);
-        assert_eq!(dirty_st.source_freshness, Some(false), "{dirty_st:?}");
-        assert_eq!(dirty_st.is_fresh, Some(false));
+        assert_eq!(dirty_st.source_freshness.fresh, Some(false), "{dirty_st:?}");
+        assert!(!dirty_st.is_fresh);
 
         let dirty_selected = crate::codeintel::affected_tests(
             wt_str,
@@ -3613,12 +3613,11 @@ mod tests {
         // 2. BLOCK 3: a stacked worktree with dirty/delta files must NEVER report `is_fresh: true`!
         let st = crate::codeintel::status(wt_str);
         assert!(st.available, "status must remain available: {st:?}");
-        assert_eq!(
-            st.is_fresh,
-            Some(false),
+        assert!(
+            !st.is_fresh,
             "BLOCK 3: synced stacked delta changes must NEVER force status.is_fresh = true: {st:?}"
         );
-        assert_eq!(st.source_freshness, Some(false), "{st:?}");
+        assert_eq!(st.source_freshness.fresh, Some(false), "{st:?}");
         assert!(
             st.freshness_reason
                 .as_deref()

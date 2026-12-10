@@ -452,7 +452,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-query",
-        "commit": "50c59247868fa3ffa0a9958ffefe97ce8e29e918"
+        "commit": "76894b0b0d6a6bfaa41b3cbf2e725c061b3dd796"
       },
       "omitted": [
         "tests/",
@@ -515,6 +515,7 @@
         "src/cancel.rs": "6159d6185891871286cd42fd8e4d1e98c60ed588e3a8c522d2a96f407bcf4d4b",
         "src/cas.rs": "8d5fe5a24b0ac50a4cfc2b78aba18c2afa3fe20c442423116e6a74b8d457f486",
         "src/code_graph.rs": "4b66b5f9980841a20984c1b28d7d4161f946a861887aa3e04becfd669b340bec",
+        "src/contract.rs": "47a30f9daae6fdb166601c85284a2e98ce269258e6b7a69f257d4ad888fcc379",
         "src/cypher.rs": "7bbdef2c0f5dcbc53317983eac123495cecc6d0000187cf20323614cfb1b7032",
         "src/digest.rs": "df17f3a75d756fcbe6045b43d03fe7081299db2edcccc8c5b2c444e234124b0f",
         "src/doc_drift.rs": "aba23c72e17bb60e7ecc3116fb132d2b4a485db14e5d91f94dd7a1069ff53429",
@@ -542,7 +543,7 @@
         "src/engine/traversal.rs": "2c4b442bc9a933e345eeddafa8127116d2c3a54b9b8804c7e26d59c2ef52b07a",
         "src/engine/verdict.rs": "77e0308ec6766fef28bd60a88da1dfda96b5b2cb6ba736a7122f470f6483ba71",
         "src/engine/workspace.rs": "45fb2d4d0e72ebe9ef74b474c891c45e8ad271e9ede97bfcf13f1270f1452225",
-        "src/engine.rs": "ae879b1e188bed545f8a110efd3a7d1080aa35b9f639e40223f9ee0722232725",
+        "src/engine.rs": "429ea2e7a5d2b615537204069662fa9252582d8e903e0441b43af6c19e61d091",
         "src/escape.rs": "d87b290b8613736bf735d4424495b33dfbbda99e1d944abb5507ef63a9b8b27e",
         "src/evidence.rs": "a8ae0839b75522f44169c7b64cc0ca3d176f0ad19059d2b51fff4b2296173687",
         "src/export.rs": "7fd87c98fd1ca3e851f637cf9118b3f8bc1163f4e342525c22f5348b86ad543f",
@@ -553,11 +554,11 @@
         "src/hygiene.rs": "164436b2d765e78c22412e8beb341e5fa184d12927c7dfa834e1168bc300f228",
         "src/inventory.rs": "f735277533a2af19582743da1d7e34d04bd4a756b8af39a7af19c16506d50df9",
         "src/lean_tcb.rs": "7520082878e0753511e69d0fdb5f30f2618d81ed55df3c1a3c0db5c64df7974d",
-        "src/lib.rs": "9ee43788f4998a0b82a405a9bdec28380a6fdd3075978316746821083cc00a5f",
+        "src/lib.rs": "e7e74cd06124a3a9e83ed0690c43d16d43ab178dad38ccebd85d6ceaed1b97af",
         "src/linguist.rs": "f3ffadccd2eafa9f1613d7b71303ec573c8d8439b1003fb37c8f16118f3d3652",
         "src/manifest.rs": "580d36670c6a32a237afe9d79abc7cf3e0fb0f01d8c87c30e5dfeb9884684115",
         "src/map_preview.rs": "1b0c620a200928c602faad08f6a87c4604364f2f2de2582876dda8fd134f3a9a",
-        "src/model.rs": "8f7a74c3c801d11a3af11475e726926b7fc66208bfa92daef9caae85f43fe3b2",
+        "src/model.rs": "711cdc389f40b45386e97acf0ae4c34ce91f1333efd29575a598d6b02d193ea9",
         "src/overlay.rs": "761832612405e907e7dbb08c241947f856ad92be27a0544af90e14b4122605d8",
         "src/page.rs": "e55f303192ef0828c6ea6d5cff596e9ee38f3da39db97307e2e185d8966d008f",
         "src/query_match.rs": "fded22d04e5a8f4b2f7a726e2028b7d7df6c60d938d50d015990f8a33bdef2ac",
@@ -570,7 +571,7 @@
         "src/tests/inventory_reader.rs": "47467493c0bf1dfa4be29417942557e6dd63dd0541d225001853d5d96aa3789f",
         "src/viz.rs": "18fa04635ad46f092887e01da0b2b7e2dbd9cc25672f8bf647ca0c9f45a62de1",
         "src/workspace.rs": "f8e6e20542ca6d830a087675f30d0a4105bddc9925b39a853259babbcb3cbbb3",
-        "src/workspace_answer.rs": "8fa68b3399c5ffb3f074f233d93e19e661a4a53901b7931ad54586201236aa0e"
+        "src/workspace_answer.rs": "b5889bbcaa66e772deea7c72ed1ac98fd79dcf4188d7ff84e174d6de37a93ddd"
       }
     },
     {

@@ -5083,13 +5083,17 @@ fn session_brief_with(
     out.push_str(&format!(
         "code graph: {}\n",
         if snapshot.codeintel.available {
-            let freshness = match snapshot.codeintel.is_fresh {
-                Some(true) => "fresh at status check".to_string(),
-                Some(false) => format!(
+            let freshness = if snapshot.codeintel.is_fresh {
+                "fresh at status check".to_string()
+            } else if snapshot.codeintel.source_freshness.fresh.is_none()
+                && snapshot.codeintel.freshness_reason.is_none()
+            {
+                "freshness UNVERIFIED".to_string()
+            } else {
+                format!(
                     "freshness not established ({})",
                     or_unknown(snapshot.codeintel.freshness_reason.as_deref().unwrap_or(""))
-                ),
-                None => "freshness UNVERIFIED".to_string(),
+                )
             };
             format!(
                 "{} symbols across {} files; {freshness}",
@@ -7688,9 +7692,19 @@ mod tests {
             },
             codeintel: CodeintelStatus {
                 available: true,
-                is_fresh: Some(true),
+                query_ready: true,
+                is_fresh: true,
+                rebuild_required: false,
+                rebuild_reason: None,
+                schema_outdated: false,
+                degraded_reason: None,
                 freshness_reason: None,
-                source_freshness: Some(true),
+                source_freshness: devmap_query::contract::status_source_freshness(
+                    Some(true),
+                    Some(7),
+                    None,
+                ),
+                source_freshness_verified: Some(true),
                 analyzer_freshness: Some(true),
                 pending_count: Some(0),
                 db_path: "/repo/.devcouncil/codeintel/devmap.sqlite".to_string(),
@@ -7699,6 +7713,7 @@ mod tests {
                 total_symbols: Some(11294),
                 total_edges: Some(29940),
                 reason: None,
+                host_contract_version: devmap_query::contract::HOST_CONTRACT_VERSION,
             },
             deadline_expired: false,
             duration_ms: 12,
@@ -11459,7 +11474,12 @@ done
     #[test]
     fn the_brief_distinguishes_stale_and_unverified_navigation() {
         let mut snapshot = snapshot_fixture();
-        snapshot.codeintel.is_fresh = Some(false);
+        snapshot.codeintel.is_fresh = false;
+        snapshot.codeintel.source_freshness = devmap_query::contract::status_source_freshness(
+            Some(false),
+            Some(7),
+            Some("source tree differs".into()),
+        );
         snapshot.codeintel.freshness_reason = Some("source tree differs".into());
         let brief = session_brief(&snapshot, "/repo", "startup");
         assert!(
@@ -11470,7 +11490,9 @@ done
             brief.contains("11294 symbols"),
             "stale navigation is still usable"
         );
-        snapshot.codeintel.is_fresh = None;
+        snapshot.codeintel.is_fresh = false;
+        snapshot.codeintel.source_freshness =
+            devmap_query::contract::status_source_freshness(None, Some(7), None);
         snapshot.codeintel.freshness_reason = None;
         let brief = session_brief(&snapshot, "/repo", "startup");
         assert!(brief.contains("freshness UNVERIFIED"), "{brief}");

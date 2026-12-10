@@ -985,8 +985,12 @@ pub struct SkeletonReport {
     pub presence: SkeletonPresence,
     pub items: Vec<SkeletonSymbol>,
     pub shown: u32,
+    #[serde(default)]
+    pub hidden: u32,
     pub total: u32,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
     pub source_freshness: SourceFreshness,
     pub resolution: ResolutionAvailability,
 }

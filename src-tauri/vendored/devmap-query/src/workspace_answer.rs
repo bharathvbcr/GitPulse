@@ -274,6 +274,18 @@ fn impact(
         .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
         .collect();
     let mut body = object(serde_json::to_value(&report)?)?;
+    // Normalize `walk_incomplete` to `string | null` (omitted when null),
+    // matching `Response<T>` across all tools.
+    if report.walk_incomplete {
+        let reason = if report.walk_incomplete_reasons.is_empty() {
+            "federated walk incomplete".to_string()
+        } else {
+            report.walk_incomplete_reasons.join("; ")
+        };
+        body.insert("walk_incomplete".into(), json!(reason));
+    } else {
+        body.remove("walk_incomplete");
+    }
     if let Some(Value::Array(hits)) = body.get_mut("hits") {
         for hit in hits.iter_mut() {
             let name = hit["repo"].as_str().unwrap_or_default().to_string();

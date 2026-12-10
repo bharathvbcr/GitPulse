@@ -9,8 +9,10 @@ import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
   SCHEMAS,
   SERVE_CONTRACT,
+  checkContractParity,
   contractRow,
   devmapReading,
+  diffToolOutputSchemas,
   gitpulseToolNames,
   jarvisPin,
   judge,
@@ -607,3 +609,101 @@ process.stdin.on("data", (c) => {
     },
   );
 });
+
+describe("checkContractParity and diffToolOutputSchemas", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const vendoredContract = readFileSync(
+    path.join(repoRoot, "src-tauri", "vendored", "devmap-query", "src", "contract.rs"),
+    "utf8",
+  );
+  const gitpulseParity = readFileSync(
+    path.join(repoRoot, "src-tauri", "src", "mcp", "devmap_parity.rs"),
+    "utf8",
+  );
+  const gitpulseMcp = readFileSync(
+    path.join(repoRoot, "src-tauri", "src", "mcp", "mod.rs"),
+    "utf8",
+  );
+  const gitpulseCodeintel = readFileSync(
+    path.join(repoRoot, "src-tauri", "src", "codeintel", "mod.rs"),
+    "utf8",
+  );
+  const cleanUpstreamMcp = `
+    fn schemas() {
+      devmap_query::contract::budgeted_envelope_schema(None);
+      devmap_query::contract::status_output_schema(json!({}), &[]);
+      devmap_query::contract::with_dead_symbol_envelope_fields(json!({}));
+      devmap_query::contract::preview_output_schema(false);
+      devmap_query::contract::with_repository_output(json!({}));
+      devmap_query::contract::validate_output_against_schema("x", &json!({}), &json!({}));
+    }
+  `;
+
+  it("matches when upstream and vendored contract sources uphold all invariants", () => {
+    const row = checkContractParity({
+      upstreamContractSource: vendoredContract,
+      vendoredContractSource: vendoredContract,
+      upstreamMcpSource: cleanUpstreamMcp,
+      gitpulseParitySource: gitpulseParity,
+      gitpulseMcpSource: gitpulseMcp,
+      gitpulseCodeintelSource: gitpulseCodeintel,
+    });
+    expect(row.verdict).toBe("match");
+  });
+
+  it("fails as stale when a canonical status field is omitted from contract.rs", () => {
+    const broken = vendoredContract.replace('"query_ready",', "");
+    const row = checkContractParity({
+      upstreamContractSource: vendoredContract,
+      vendoredContractSource: broken,
+      upstreamMcpSource: cleanUpstreamMcp,
+      gitpulseParitySource: gitpulseParity,
+      gitpulseMcpSource: gitpulseMcp,
+      gitpulseCodeintelSource: gitpulseCodeintel,
+    });
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("query_ready");
+  });
+
+  it("fails as stale when from_engine reintroduces a wildcard `..` destructure", () => {
+    const brokenCodeintel = gitpulseCodeintel.replace(
+      "        scope,\n    } = response;",
+      "        scope,\n        ..\n    } = response;",
+    );
+    const row = checkContractParity({
+      upstreamContractSource: vendoredContract,
+      vendoredContractSource: vendoredContract,
+      upstreamMcpSource: cleanUpstreamMcp,
+      gitpulseParitySource: gitpulseParity,
+      gitpulseMcpSource: gitpulseMcp,
+      gitpulseCodeintelSource: brokenCodeintel,
+    });
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("wildcard `..`");
+  });
+
+  it("fails diffToolOutputSchemas when repository or dead-symbol fields are omitted", () => {
+    const missingRepo = diffToolOutputSchemas([
+      {
+        name: "devmap_dead_symbols",
+        outputSchema: {
+          type: "object",
+          properties: {
+            source_freshness: { type: "object" },
+            available: { type: "boolean" },
+            items: { type: "array", items: { type: "object", properties: {} } },
+            total: { type: "integer" },
+            shown: { type: "integer" },
+            hidden: { type: "integer" },
+            truncated: { type: "boolean" },
+          },
+          required: ["source_freshness", "available", "items", "total", "shown", "hidden", "truncated"],
+        },
+      },
+    ]);
+    expect(missingRepo.some((e) => e.includes("repository"))).toBe(true);
+    expect(missingRepo.some((e) => e.includes("dead_clusters"))).toBe(true);
+    expect(missingRepo.some((e) => e.includes("evidence"))).toBe(true);
+  });
+});
+
