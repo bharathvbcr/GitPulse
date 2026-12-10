@@ -92,6 +92,20 @@ function createViewedFilesStore() {
 export const viewedFilesStore = createViewedFilesStore();
 
 /**
+ * Builds the persisted viewed-file scope key for a pull request review drawer.
+ * Including `headOid` ensures new pushes start a fresh review scope, and
+ * including `selectedCommit` isolates per-commit views from `All changes`.
+ */
+export function prViewedScopeKey(
+  repoPath: string,
+  number: number,
+  headOid: string,
+  selectedCommit?: string | null,
+): string {
+  return `pr:${repoPath}:${number}:${headOid}:${selectedCommit || "all"}`;
+}
+
+/**
  * Returns the next or previous unviewed entry in `rail`, wrapping around once
  * if needed so `]f` / `[f` can always jump to remaining unviewed work.
  * Returns `null` when every entry in `rail` is already viewed.

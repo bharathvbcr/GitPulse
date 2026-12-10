@@ -49,6 +49,7 @@
     onCheckedOut,
     onWorktreeOpened,
     onBusyChange,
+    onOpenReviewDrawer,
   }: {
     repoPath: string;
     number: number;
@@ -68,6 +69,8 @@
     onWorktreeOpened?: (message: string) => void;
     /** Tells the parent whether this row is mid-action, so the list rows lock too. */
     onBusyChange?: (busy: boolean) => void;
+    /** Launches the dedicated full-height PR review drawer for this pull request. */
+    onOpenReviewDrawer?: () => void;
   } = $props();
 
   let detail = $state<PullRequestDetail | null>(null);
@@ -279,7 +282,8 @@
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
-    <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
+    <div class="my-2 flex flex-wrap items-center justify-between gap-2">
+    <div class="gp-segmented inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
       <button
         type="button"
         role="tab"
@@ -316,6 +320,18 @@
         {/if}
         <span>Files ({detail.changed_files})</span>
       </button>
+    </div>
+    {#if onOpenReviewDrawer}
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-testid="pr-detail-open-review-drawer"
+        onclick={onOpenReviewDrawer}
+      >
+        Open review drawer
+      </button>
+    {/if}
     </div>
     {#if activeTab === "files"}
       {#if diffLoading && !diff}

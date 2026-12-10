@@ -3,6 +3,9 @@
  * agent turn-checkpoint diffs (`diff_turn_checkpoint`).
  */
 
+import { buildSplitRows, type SplitModel } from "./rowModel";
+import type { AnnotatedDiffLine } from "./wordDiff";
+
 export type DiffLineKind = "add" | "del" | "ctx" | "meta";
 
 export interface UnifiedDiffLine {
@@ -342,4 +345,18 @@ export function splitUnifiedPatch(patch: string): UnifiedPatchFile[] {
 
   finalizeFile();
   return files;
+}
+
+/**
+ * Adapts a hunk's `UnifiedDiffLine[]` into `AnnotatedDiffLine[]` and delegates
+ * pairing to `buildSplitRows` so deletions and additions align side by side.
+ */
+export function buildUnifiedSplitRows(lines: readonly UnifiedDiffLine[]): SplitModel {
+  const annotated: AnnotatedDiffLine[] = lines.map((line) => ({
+    type: line.kind,
+    content: line.text,
+    oldNo: line.oldLine ?? undefined,
+    newNo: line.newLine ?? undefined,
+  }));
+  return buildSplitRows(annotated);
 }
