@@ -107,7 +107,7 @@ print_toolchain_inventory() {
   echo "Crate manifest:   ${CRATE_MANIFEST}"
   echo "Cargo:            $(cargo --version 2>/dev/null || echo 'missing')"
   echo "Xcodebuild:       $(xcodebuild -version 2>/dev/null | head -n 1 || echo 'missing')"
-  echo "uniffi-bindgen:   $(command -v uniffi-bindgen 2>/dev/null || echo 'not installed')"
+  echo "cbindgen:         $(command -v cbindgen 2>/dev/null || echo 'not installed')"
   echo "cargo-ndk:        $(command -v cargo-ndk 2>/dev/null || echo 'not installed')"
   echo "ANDROID_HOME:     ${ANDROID_HOME:-unset}"
   echo "ANDROID_NDK_HOME: ${ANDROID_NDK_HOME:-unset}"
@@ -118,6 +118,75 @@ print_toolchain_inventory() {
       echo "  [installed] $t"
     else
       echo "  [missing]   $t"
+    fi
+  done
+}
+
+verify_c_abi_symbols() {
+  local artifact="$1"
+  if ! command -v nm >/dev/null 2>&1; then
+    return 0
+  fi
+  local required_symbols=(
+    waylode_hash_canonical
+    waylode_render_canonical_tool_input
+    waylode_build_approval_signing_bytes
+    waylode_hash_steering_text
+    waylode_build_steering_signing_bytes
+    waylode_verify_approval_decision
+    waylode_open_preview
+    waylode_sign_relay_request
+    waylode_tunnel_initiator_new
+    waylode_tunnel_handshake_complete
+    waylode_tunnel_handshake_free
+    waylode_tunnel_encrypt
+    waylode_tunnel_decrypt
+    waylode_tunnel_free
+    waylode_derive_ed25519_public
+    waylode_derive_x25519_public
+    waylode_string_free
+    waylode_byte_buf_free
+    waylode_relay_auth_headers_free
+  )
+  local syms
+  syms="$(nm -g "${artifact}" 2>/dev/null || true)"
+  for sym in "${required_symbols[@]}"; do
+    if ! grep -qE "(^|[[:space:]_])_${sym}$|(^|[[:space:]])${sym}$" <<<"${syms}"; then
+      echo "Missing required C ABI symbol '${sym}' in ${artifact}" >&2
+      exit 1
+    fi
+  done
+}
+
+verify_jni_symbols() {
+  local artifact="$1"
+  if ! command -v nm >/dev/null 2>&1; then
+    return 0
+  fi
+  local required_jni=(
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeHashCanonical
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeRenderCanonicalToolInput
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeBuildApprovalSigningBytes
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeHashSteeringText
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeBuildSteeringSigningBytes
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeVerifyApprovalDecision
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeOpenPreview
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeSignRelayRequest
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelInitiatorNew
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelHandshakeComplete
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelHandshakeFree
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelEncrypt
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelDecrypt
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeTunnelFree
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeDeriveEd25519Public
+    Java_com_gitpulse_crypto_WaylodeRustBridge_nativeDeriveX25519Public
+  )
+  local syms
+  syms="$(nm -gD "${artifact}" 2>/dev/null || nm -g "${artifact}" 2>/dev/null || true)"
+  for sym in "${required_jni[@]}"; do
+    if ! grep -q "${sym}" <<<"${syms}"; then
+      echo "Missing required JNI symbol '${sym}' in ${artifact}" >&2
+      exit 1
     fi
   done
 }
@@ -140,7 +209,8 @@ build_host() {
     exit 1
   fi
 
-  echo "Built host artifacts:"
+  verify_c_abi_symbols "${static_lib}"
+  echo "Built and verified host artifacts:"
   ls -lh "${static_lib}" "${dyn_lib}"
 }
 
@@ -148,28 +218,30 @@ prepare_ios_headers() {
   rm -rf "${IOS_HEADERS_STAGE}"
   mkdir -p "${IOS_HEADERS_STAGE}"
 
-  if command -v uniffi-bindgen >/dev/null 2>&1; then
-    local sample_lib="$1"
-    echo "Generating Swift UniFFI bindings via uniffi-bindgen..."
-    uniffi-bindgen generate \
-      --library "${sample_lib}" \
-      --language swift \
-      --out-dir "${IOS_HEADERS_STAGE}"
-  else
-    # Minimal modulemap so xcodebuild -create-xcframework produces a linkable C/Swift module
-    # even before uniffi-bindgen codegen is added to the toolchain.
-    cat > "${IOS_HEADERS_STAGE}/module.modulemap" <<'EOF'
+  if ! command -v cbindgen >/dev/null 2>&1; then
+    echo "cbindgen is required to generate waylode_protocol.h for WaylodeProtocolFFI. Install with: cargo install cbindgen" >&2
+    exit 1
+  fi
+
+  local header_out="${IOS_HEADERS_STAGE}/waylode_protocol.h"
+  echo "Generating C ABI header via cbindgen -> ${header_out}"
+  cbindgen \
+    --config "${CRATE_DIR}/cbindgen.toml" \
+    --crate waylode-protocol \
+    --output "${header_out}" \
+    "${CRATE_DIR}"
+
+  if [[ ! -s "${header_out}" ]] || ! grep -q "waylode_hash_canonical" "${header_out}"; then
+    echo "cbindgen failed to emit expected waylode_* C ABI declarations in ${header_out}" >&2
+    exit 1
+  fi
+
+  cat > "${IOS_HEADERS_STAGE}/module.modulemap" <<'EOF'
 module WaylodeProtocolFFI {
     header "waylode_protocol.h"
     export *
 }
 EOF
-    cat > "${IOS_HEADERS_STAGE}/waylode_protocol.h" <<'EOF'
-#pragma once
-/* Placeholder header for src-tauri/crates/waylode-protocol staticlib XCFramework packaging.
- * Install uniffi-bindgen to emit full UniFFI Swift/C headers automatically. */
-EOF
-  fi
 }
 
 build_ios() {
@@ -187,6 +259,7 @@ build_ios() {
   cargo build --manifest-path "${CRATE_MANIFEST}" --lib --locked \
     --target aarch64-apple-ios ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
   local ios_device_lib="${TARGET_DIR}/aarch64-apple-ios/${PROFILE}/libwaylode_protocol.a"
+  verify_c_abi_symbols "${ios_device_lib}"
 
   # iOS simulator slice (arm64, plus x86_64 universal lipo if installed)
   cargo build --manifest-path "${CRATE_MANIFEST}" --lib --locked \
@@ -204,7 +277,7 @@ build_ios() {
     lipo -create "${ios_sim_arm64}" "${ios_sim_x64}" -output "${ios_sim_lib}"
   fi
 
-  prepare_ios_headers "${ios_device_lib}"
+  prepare_ios_headers
 
   xcframework_args+=(
     -library "${ios_device_lib}" -headers "${IOS_HEADERS_STAGE}"
@@ -248,7 +321,11 @@ build_android() {
     -o "${ANDROID_JNILIBS_OUT}" \
     build --lib --locked ${CARGO_PROFILE_ARGS[@]+"${CARGO_PROFILE_ARGS[@]}"}
 
-  echo "Built Android jniLibs in: ${ANDROID_JNILIBS_OUT}"
+  while IFS= read -r so_file; do
+    verify_jni_symbols "${so_file}"
+  done < <(find "${ANDROID_JNILIBS_OUT}" -name 'libwaylode_protocol.so')
+
+  echo "Built and verified Android jniLibs in: ${ANDROID_JNILIBS_OUT}"
   find "${ANDROID_JNILIBS_OUT}" -name 'libwaylode_protocol.so' -exec ls -lh {} +
 }
 

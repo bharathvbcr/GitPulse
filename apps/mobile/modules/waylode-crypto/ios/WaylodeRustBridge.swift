@@ -1,22 +1,19 @@
 import Foundation
+import WaylodeProtocolFFI
 
-#if canImport(WaylodeProtocol)
-import WaylodeProtocol
-#endif
-
-/// Thin Swift wrapper over the `src-tauri/crates/waylode-protocol` UniFFI XCFramework (Opus M4).
-/// Matches the frozen `uniffi_api.rs` contract (board #18) 1:1.
+/// Thin Swift wrapper over the `src-tauri/crates/waylode-protocol` C ABI XCFramework (`WaylodeProtocolFFI`).
+/// Copies Rust-allocated buffers into Swift `Data`/`String` and frees every allocation in `defer` blocks.
 final class WaylodeRustBridge {
     static let shared = WaylodeRustBridge()
 
     enum BridgeError: Error, LocalizedError {
-        case frameworkUnavailable(String)
+        case rustProtocolError(fn: String, code: Int, message: String)
         case tunnelSessionNotFound(String)
 
         var errorDescription: String? {
             switch self {
-            case .frameworkUnavailable(let fn):
-                return "WaylodeProtocol XCFramework not linked for \(fn)"
+            case .rustProtocolError(let fn, let code, let message):
+                return "WaylodeProtocolFFI \(fn) failed (code \(code)): \(message)"
             case .tunnelSessionNotFound(let id):
                 return "Noise IK tunnel session not found: \(id)"
             }
@@ -24,31 +21,72 @@ final class WaylodeRustBridge {
     }
 
     private let lock = NSLock()
-    private var pendingHandshakes: [String: AnyObject] = [:]
-    private var tunnelHandles: [String: AnyObject] = [:]
+    private var pendingHandshakes: [String: OpaquePointer] = [:]
+    private var tunnelHandles: [String: OpaquePointer] = [:]
+
+    deinit {
+        lock.lock()
+        let hs = pendingHandshakes.values
+        let tunnels = tunnelHandles.values
+        pendingHandshakes.removeAll()
+        tunnelHandles.removeAll()
+        lock.unlock()
+        for h in hs {
+            waylode_tunnel_handshake_free(h)
+        }
+        for t in tunnels {
+            waylode_tunnel_free(t)
+        }
+    }
+
+    private static func checkStatus(
+        _ status: WaylodeStatus,
+        errPtr: UnsafeMutablePointer<CChar>?,
+        fn: String
+    ) throws {
+        defer {
+            if let errPtr = errPtr {
+                waylode_string_free(errPtr)
+            }
+        }
+        if status != WaylodeStatus_Ok {
+            let msg = errPtr.map { String(cString: $0) } ?? "unknown Rust FFI error"
+            throw BridgeError.rustProtocolError(fn: fn, code: Int(status.rawValue), message: msg)
+        }
+    }
+
+    private static func copyAndFreeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String {
+        defer {
+            if let ptr = ptr {
+                waylode_string_free(ptr)
+            }
+        }
+        guard let ptr = ptr else { return "" }
+        return String(cString: ptr)
+    }
+
+    private static func copyAndFreeByteBuf(_ buf: WaylodeByteBuf) -> Data {
+        defer { waylode_byte_buf_free(buf) }
+        guard let ptr = buf.ptr, buf.len > 0 else {
+            return Data()
+        }
+        return Data(bytes: ptr, count: Int(buf.len))
+    }
 
     func hashCanonical(toolName: String, toolInputJson: String, cwd: String) throws -> String {
-        #if canImport(WaylodeProtocol)
-        return try WaylodeProtocol.hashCanonical(
-            toolName: toolName,
-            toolInputJson: toolInputJson,
-            cwd: cwd
-        )
-        #else
-        throw BridgeError.frameworkUnavailable("hash_canonical")
-        #endif
+        var outHex: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status = waylode_hash_canonical(toolName, toolInputJson, cwd, &outHex, &outErr)
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_hash_canonical")
+        return Self.copyAndFreeString(outHex)
     }
 
     func renderCanonicalToolInput(toolName: String, toolInputJson: String, cwd: String) throws -> String {
-        #if canImport(WaylodeProtocol)
-        return try WaylodeProtocol.renderCanonicalToolInput(
-            toolName: toolName,
-            toolInputJson: toolInputJson,
-            cwd: cwd
-        )
-        #else
-        throw BridgeError.frameworkUnavailable("render_canonical_tool_input")
-        #endif
+        var outJson: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status = waylode_render_canonical_tool_input(toolName, toolInputJson, cwd, &outJson, &outErr)
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_render_canonical_tool_input")
+        return Self.copyAndFreeString(outJson)
     }
 
     func buildApprovalSigningBytes(
@@ -60,27 +98,29 @@ final class WaylodeRustBridge {
         issuedAt: Int64,
         expiresAt: Int64
     ) throws -> Data {
-        #if canImport(WaylodeProtocol)
-        return try WaylodeProtocol.buildApprovalSigningBytes(
-            hostId: hostId,
-            ticketId: ticketId,
-            inputSha256: inputSha256,
-            decision: decision,
-            nonce: nonce,
-            issuedAt: issuedAt,
-            expiresAt: expiresAt
+        var outBuf = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status = waylode_build_approval_signing_bytes(
+            hostId,
+            ticketId,
+            inputSha256,
+            decision,
+            nonce,
+            issuedAt,
+            expiresAt,
+            &outBuf,
+            &outErr
         )
-        #else
-        throw BridgeError.frameworkUnavailable("build_approval_signing_bytes")
-        #endif
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_build_approval_signing_bytes")
+        return Self.copyAndFreeByteBuf(outBuf)
     }
 
     func hashSteeringText(text: String) throws -> String {
-        #if canImport(WaylodeProtocol)
-        return WaylodeProtocol.hashSteeringText(text: text)
-        #else
-        throw BridgeError.frameworkUnavailable("hash_steering_text")
-        #endif
+        var outHex: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status = waylode_hash_steering_text(text, &outHex, &outErr)
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_hash_steering_text")
+        return Self.copyAndFreeString(outHex)
     }
 
     func buildSteeringSigningBytes(
@@ -93,20 +133,22 @@ final class WaylodeRustBridge {
         issuedAt: Int64,
         expiresAt: Int64
     ) throws -> Data {
-        #if canImport(WaylodeProtocol)
-        return try WaylodeProtocol.buildSteeringSigningBytes(
-            hostId: hostId,
-            sessionKey: sessionKey,
-            requestId: requestId,
-            expectRoute: expectRoute,
-            textSha256: textSha256,
-            nonce: nonce,
-            issuedAt: issuedAt,
-            expiresAt: expiresAt
+        var outBuf = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status = waylode_build_steering_signing_bytes(
+            hostId,
+            sessionKey,
+            requestId,
+            expectRoute,
+            textSha256,
+            nonce,
+            issuedAt,
+            expiresAt,
+            &outBuf,
+            &outErr
         )
-        #else
-        throw BridgeError.frameworkUnavailable("build_steering_signing_bytes")
-        #endif
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_build_steering_signing_bytes")
+        return Self.copyAndFreeByteBuf(outBuf)
     }
 
     func verifyApprovalDecision(
@@ -120,22 +162,26 @@ final class WaylodeRustBridge {
         minRevocationVersion: UInt64,
         nowSec: Int64
     ) throws -> String {
-        #if canImport(WaylodeProtocol)
-        let kind = try WaylodeProtocol.verifyApprovalDecision(
-            decisionJson: decisionJson,
-            certJson: certJson,
-            identityPubEd25519: identityPubEd25519,
-            expectedHostId: expectedHostId,
-            expectedTicketId: expectedTicketId,
-            expectedInputSha256: expectedInputSha256,
-            revocationsJson: revocationsJson,
-            minRevocationVersion: minRevocationVersion,
-            nowSec: nowSec
-        )
-        return kind.rawValue
-        #else
-        throw BridgeError.frameworkUnavailable("verify_approval_decision")
-        #endif
+        var outDecision: UnsafeMutablePointer<CChar>?
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = identityPubEd25519.withUnsafeBytes { idBuf in
+            waylode_verify_approval_decision(
+                decisionJson,
+                certJson,
+                idBuf.bindMemory(to: UInt8.self).baseAddress,
+                identityPubEd25519.count,
+                expectedHostId,
+                expectedTicketId,
+                expectedInputSha256,
+                revocationsJson,
+                minRevocationVersion,
+                nowSec,
+                &outDecision,
+                &outErr
+            )
+        }
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_verify_approval_decision")
+        return Self.copyAndFreeString(outDecision)
     }
 
     func openPreview(
@@ -144,16 +190,27 @@ final class WaylodeRustBridge {
         senderEd25519Pub: Data,
         expectedSenderDeviceId: String
     ) throws -> Data {
-        #if canImport(WaylodeProtocol)
-        return try WaylodeProtocol.openPreview(
-            sealedBytes: sealedBytes,
-            recipientX25519Secret: recipientX25519Secret,
-            senderEd25519Pub: senderEd25519Pub,
-            expectedSenderDeviceId: expectedSenderDeviceId
-        )
-        #else
-        throw BridgeError.frameworkUnavailable("open_preview")
-        #endif
+        var outPlain = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = sealedBytes.withUnsafeBytes { sealedBuf in
+            recipientX25519Secret.withUnsafeBytes { secretBuf in
+                senderEd25519Pub.withUnsafeBytes { pubBuf in
+                    waylode_open_preview(
+                        sealedBuf.bindMemory(to: UInt8.self).baseAddress,
+                        sealedBytes.count,
+                        secretBuf.bindMemory(to: UInt8.self).baseAddress,
+                        recipientX25519Secret.count,
+                        pubBuf.bindMemory(to: UInt8.self).baseAddress,
+                        senderEd25519Pub.count,
+                        expectedSenderDeviceId,
+                        &outPlain,
+                        &outErr
+                    )
+                }
+            }
+        }
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_open_preview")
+        return Self.copyAndFreeByteBuf(outPlain)
     }
 
     func signRelayRequest(
@@ -164,23 +221,61 @@ final class WaylodeRustBridge {
         timestampMs: Int64,
         body: Data
     ) throws -> [String: String] {
-        #if canImport(WaylodeProtocol)
-        let headers = try WaylodeProtocol.signRelayRequest(
-            deviceId: deviceId,
-            ed25519Seed: ed25519Seed,
-            method: method,
-            requestUri: requestUri,
-            timestampMs: timestampMs,
-            body: body
-        )
+        var outHeaders = WaylodeRelayAuthHeaders(device: nil, timestamp: nil, signature: nil)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = ed25519Seed.withUnsafeBytes { seedBuf in
+            body.withUnsafeBytes { bodyBuf in
+                waylode_sign_relay_request(
+                    deviceId,
+                    seedBuf.bindMemory(to: UInt8.self).baseAddress,
+                    ed25519Seed.count,
+                    method,
+                    requestUri,
+                    timestampMs,
+                    bodyBuf.bindMemory(to: UInt8.self).baseAddress,
+                    body.count,
+                    &outHeaders,
+                    &outErr
+                )
+            }
+        }
+        defer { waylode_relay_auth_headers_free(outHeaders) }
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_sign_relay_request")
         return [
-            "X-GitPulse-Device": headers.device,
-            "X-GitPulse-Timestamp": headers.timestamp,
-            "X-GitPulse-Signature": headers.signature,
+            "X-GitPulse-Device": outHeaders.device.map { String(cString: $0) } ?? "",
+            "X-GitPulse-Timestamp": outHeaders.timestamp.map { String(cString: $0) } ?? "",
+            "X-GitPulse-Signature": outHeaders.signature.map { String(cString: $0) } ?? "",
         ]
-        #else
-        throw BridgeError.frameworkUnavailable("sign_relay_request")
-        #endif
+    }
+
+    func deriveEd25519Public(secret: Data) throws -> Data {
+        var outPub = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = secret.withUnsafeBytes { secretBuf in
+            waylode_derive_ed25519_public(
+                secretBuf.bindMemory(to: UInt8.self).baseAddress,
+                secret.count,
+                &outPub,
+                &outErr
+            )
+        }
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_derive_ed25519_public")
+        return Self.copyAndFreeByteBuf(outPub)
+    }
+
+    func deriveX25519Public(secret: Data) throws -> Data {
+        var outPub = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = secret.withUnsafeBytes { secretBuf in
+            waylode_derive_x25519_public(
+                secretBuf.bindMemory(to: UInt8.self).baseAddress,
+                secret.count,
+                &outPub,
+                &outErr
+            )
+        }
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_derive_x25519_public")
+        return Self.copyAndFreeByteBuf(outPub)
     }
 
     func tunnelInitiatorNew(
@@ -193,80 +288,135 @@ final class WaylodeRustBridge {
         streamId: String,
         hostEpoch: UInt64
     ) throws -> (sessionId: String, handshakeInitB64: String) {
-        #if canImport(WaylodeProtocol)
-        let handshake = try WaylodeProtocol.tunnelInitiatorNew(
-            localX25519Secret: localX25519Secret,
-            remoteCertJson: remoteCertJson,
-            identityPubEd25519: identityPubEd25519,
-            revocationsJson: revocationsJson,
-            minRevocationVersion: minRevocationVersion,
-            nowSec: nowSec,
-            streamId: streamId,
-            hostEpoch: hostEpoch
-        )
-        let msg1 = try handshake.writeMessage(payload: Data())
+        var outHandshake: OpaquePointer?
+        var outMsg1 = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = localX25519Secret.withUnsafeBytes { secretBuf in
+            identityPubEd25519.withUnsafeBytes { idBuf in
+                waylode_tunnel_initiator_new(
+                    secretBuf.bindMemory(to: UInt8.self).baseAddress,
+                    localX25519Secret.count,
+                    remoteCertJson,
+                    idBuf.bindMemory(to: UInt8.self).baseAddress,
+                    identityPubEd25519.count,
+                    revocationsJson,
+                    minRevocationVersion,
+                    nowSec,
+                    streamId,
+                    hostEpoch,
+                    &outHandshake,
+                    &outMsg1,
+                    &outErr
+                )
+            }
+        }
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_tunnel_initiator_new")
+        let msg1 = Self.copyAndFreeByteBuf(outMsg1)
+        guard let handle = outHandshake else {
+            throw BridgeError.rustProtocolError(
+                fn: "waylode_tunnel_initiator_new",
+                code: Int(WaylodeStatus_InvalidHandle.rawValue),
+                message: "Rust returned null handshake handle"
+            )
+        }
         let sessionId = UUID().uuidString.lowercased()
         lock.lock()
-        pendingHandshakes[sessionId] = handshake as AnyObject
+        pendingHandshakes[sessionId] = handle
         lock.unlock()
         return (sessionId, msg1.base64EncodedString())
-        #else
-        throw BridgeError.frameworkUnavailable("tunnel_initiator_new")
-        #endif
     }
 
     func tunnelHandshakeComplete(sessionId: String, msg2: Data) throws -> String {
-        #if canImport(WaylodeProtocol)
         lock.lock()
-        let rawHandle = pendingHandshakes.removeValue(forKey: sessionId)
+        let handle = pendingHandshakes.removeValue(forKey: sessionId)
         lock.unlock()
-        guard let handshake = rawHandle as? NoiseHandshake else {
+        guard let handshake = handle else {
             throw BridgeError.tunnelSessionNotFound(sessionId)
         }
-        _ = try handshake.readMessage(message: msg2)
-        let session = try handshake.intoTransport()
-        let hashB64 = session.handshakeHash().base64EncodedString()
+        defer { waylode_tunnel_handshake_free(handshake) }
+
+        var outSession: OpaquePointer?
+        var outHash = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = msg2.withUnsafeBytes { msg2Buf in
+            waylode_tunnel_handshake_complete(
+                handshake,
+                msg2Buf.bindMemory(to: UInt8.self).baseAddress,
+                msg2.count,
+                &outSession,
+                &outHash,
+                &outErr
+            )
+        }
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_tunnel_handshake_complete")
+        let hashData = Self.copyAndFreeByteBuf(outHash)
+        guard let session = outSession else {
+            throw BridgeError.rustProtocolError(
+                fn: "waylode_tunnel_handshake_complete",
+                code: Int(WaylodeStatus_InvalidHandle.rawValue),
+                message: "Rust returned null tunnel session handle"
+            )
+        }
         lock.lock()
-        tunnelHandles[sessionId] = session as AnyObject
+        tunnelHandles[sessionId] = session
         lock.unlock()
-        return hashB64
-        #else
-        throw BridgeError.frameworkUnavailable("tunnel_handshake_complete")
-        #endif
+        return hashData.base64EncodedString()
     }
 
     func tunnelEncrypt(sessionId: String, plaintext: Data) throws -> Data {
-        #if canImport(WaylodeProtocol)
         lock.lock()
-        let handle = tunnelHandles[sessionId]
+        let session = tunnelHandles[sessionId]
         lock.unlock()
-        guard let session = handle as? TunnelSession else {
+        guard let handle = session else {
             throw BridgeError.tunnelSessionNotFound(sessionId)
         }
-        return try WaylodeProtocol.tunnelEncrypt(session: session, plaintext: plaintext)
-        #else
-        throw BridgeError.frameworkUnavailable("tunnel_encrypt")
-        #endif
+        var outCt = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = plaintext.withUnsafeBytes { ptBuf in
+            waylode_tunnel_encrypt(
+                handle,
+                ptBuf.bindMemory(to: UInt8.self).baseAddress,
+                plaintext.count,
+                &outCt,
+                &outErr
+            )
+        }
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_tunnel_encrypt")
+        return Self.copyAndFreeByteBuf(outCt)
     }
 
     func tunnelDecrypt(sessionId: String, ciphertext: Data) throws -> Data {
-        #if canImport(WaylodeProtocol)
         lock.lock()
-        let handle = tunnelHandles[sessionId]
+        let session = tunnelHandles[sessionId]
         lock.unlock()
-        guard let session = handle as? TunnelSession else {
+        guard let handle = session else {
             throw BridgeError.tunnelSessionNotFound(sessionId)
         }
-        return try WaylodeProtocol.tunnelDecrypt(session: session, ciphertext: ciphertext)
-        #else
-        throw BridgeError.frameworkUnavailable("tunnel_decrypt")
-        #endif
+        var outPt = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = ciphertext.withUnsafeBytes { ctBuf in
+            waylode_tunnel_decrypt(
+                handle,
+                ctBuf.bindMemory(to: UInt8.self).baseAddress,
+                ciphertext.count,
+                &outPt,
+                &outErr
+            )
+        }
+        try Self.checkStatus(status, errPtr: outErr, fn: "waylode_tunnel_decrypt")
+        return Self.copyAndFreeByteBuf(outPt)
     }
 
     func tunnelClose(sessionId: String) {
         lock.lock()
-        pendingHandshakes.removeValue(forKey: sessionId)
-        tunnelHandles.removeValue(forKey: sessionId)
+        let hs = pendingHandshakes.removeValue(forKey: sessionId)
+        let session = tunnelHandles.removeValue(forKey: sessionId)
         lock.unlock()
+        if let hs = hs {
+            waylode_tunnel_handshake_free(hs)
+        }
+        if let session = session {
+            waylode_tunnel_free(session)
+        }
     }
 }

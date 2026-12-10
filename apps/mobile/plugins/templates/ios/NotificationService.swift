@@ -1,19 +1,18 @@
 import Foundation
 import Security
 import UserNotifications
+import WaylodeProtocolFFI
 
-// Linked from src-tauri/crates/waylode-protocol XCFramework.
+// Linked from src-tauri/crates/waylode-protocol C ABI XCFramework (`WaylodeProtocolFFI`).
 // NEVER link React Native or Hermes into the Notification Service Extension (24 MB memory budget).
-#if canImport(WaylodeProtocol)
-import WaylodeProtocol
-#endif
 
 /// Waylode iOS Notification Service Extension (Opus M1, M2, R8, board #18).
 ///
 /// Security invariants:
-/// 1. Runs pure Swift + Rust XCFramework (zero Hermes / JS runtime).
+/// 1. Runs pure Swift + Rust C ABI XCFramework (zero Hermes / JS runtime).
 /// 2. Reads X25519 private key and pinned host Ed25519 pubkey from shared App Group Keychain
-///    (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) and zeroizes secret immediately.
+///    (`$(AppIdentifierPrefix)__APP_GROUP__`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`)
+///    and zeroizes secret immediately.
 /// 3. Enforces `preview_ct_b64` raw bytes <= 2048 B (`"GPPV"` v1); never sends plaintext through APNs.
 /// 4. Assigns category `WAYLODE_APPROVAL` which ONLY exposes `Deny` and `Deny & Stop` actions.
 ///    Lock-screen Approve is strictly forbidden (Opus M1): tapping opens the app to the native full-bytes sheet.
@@ -104,7 +103,7 @@ final class NotificationService: UNNotificationServiceExtension {
     private enum NseError: Error {
         case missingIdentityKey
         case missingSenderPubKey
-        case rustBridgeUnavailable
+        case decryptFailed(Int32)
     }
 
     private func decryptPreviewLocally(
@@ -119,25 +118,93 @@ final class NotificationService: UNNotificationServiceExtension {
             account: "gitpulse.host.\(expectedSenderDeviceId).ed25519_pub"
         )
 
-        #if canImport(WaylodeProtocol)
-        let plaintextBytes = try WaylodeProtocol.openPreview(
-            sealedBytes: sealedBytes,
-            recipientX25519Secret: x25519Secret,
-            senderEd25519Pub: senderEd25519Pub,
-            expectedSenderDeviceId: expectedSenderDeviceId
-        )
+        var outPlain = WaylodeByteBuf(ptr: nil, len: 0, cap: 0)
+        var outErr: UnsafeMutablePointer<CChar>?
+        let status: WaylodeStatus = sealedBytes.withUnsafeBytes { sealedBuf in
+            x25519Secret.withUnsafeBytes { secretBuf in
+                senderEd25519Pub.withUnsafeBytes { pubBuf in
+                    waylode_open_preview(
+                        sealedBuf.bindMemory(to: UInt8.self).baseAddress,
+                        sealedBytes.count,
+                        secretBuf.bindMemory(to: UInt8.self).baseAddress,
+                        x25519Secret.count,
+                        pubBuf.bindMemory(to: UInt8.self).baseAddress,
+                        senderEd25519Pub.count,
+                        expectedSenderDeviceId,
+                        &outPlain,
+                        &outErr
+                    )
+                }
+            }
+        }
+        defer {
+            if let outErr = outErr {
+                waylode_string_free(outErr)
+            }
+            waylode_byte_buf_free(outPlain)
+        }
+        guard status == WaylodeStatus_Ok, let ptr = outPlain.ptr, outPlain.len > 0 else {
+            throw NseError.decryptFailed(Int32(status.rawValue))
+        }
+        let plaintextBytes = Data(bytes: ptr, count: Int(outPlain.len))
         return try JSONDecoder().decode(DecryptedPreview.self, from: plaintextBytes)
-        #else
-        throw NseError.rustBridgeUnavailable
-        #endif
+    }
+
+    private static func resolvedKeychainAccessGroup() -> String {
+        if let prefix = Bundle.main.object(forInfoDictionaryKey: "AppIdentifierPrefix") as? String,
+           !prefix.isEmpty,
+           !prefix.contains("$(") {
+            return "\(prefix)\(appGroup)"
+        }
+        if let discoveredPrefix = discoverAppIdentifierPrefixFromKeychain() {
+            return "\(discoveredPrefix)\(appGroup)"
+        }
+        return appGroup
+    }
+
+    private static func discoverAppIdentifierPrefixFromKeychain() -> String? {
+        let probeAccount = "gitpulse.nse.prefix.probe"
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: appGroup,
+            kSecAttrAccount as String: probeAccount,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        var status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound {
+            let addQuery: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: appGroup,
+                kSecAttrAccount as String: probeAccount,
+                kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                kSecValueData as String: Data([0x01]),
+            ]
+            SecItemAdd(addQuery as CFDictionary, nil)
+            status = SecItemCopyMatching(query as CFDictionary, &item)
+            SecItemDelete([
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrService as String: appGroup,
+                kSecAttrAccount as String: probeAccount,
+            ] as CFDictionary)
+        }
+        guard status == errSecSuccess,
+              let attrs = item as? [String: Any],
+              let accessGroup = attrs[kSecAttrAccessGroup as String] as? String,
+              let dotIdx = accessGroup.firstIndex(of: ".") else {
+            return nil
+        }
+        return String(accessGroup[...dotIdx])
     }
 
     private func loadSharedKeychainItem(account: String) throws -> Data {
+        let accessGroup = Self.resolvedKeychainAccessGroup()
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: Self.appGroup,
             kSecAttrAccount as String: account,
-            kSecAttrAccessGroup as String: Self.appGroup,
+            kSecAttrAccessGroup as String: accessGroup,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]

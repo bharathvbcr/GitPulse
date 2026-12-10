@@ -66,6 +66,8 @@ function makeMockBinding(
         key_storage_backend: "ios_secure_enclave",
       };
     },
+    async pinAccountIdentityKey() {},
+    async pinHostEd25519PubKey() {},
     async hashCanonical() {
       return "a".repeat(64);
     },
@@ -749,5 +751,191 @@ describe("Opus #23 P1: Steering authenticity via native biometric P-256 SignedSt
     expect(kotlinSheet).toContain("text = exactText");
     expect(kotlinSheet).toContain("BiometricPrompt.CryptoObject(signature)");
     expect(kotlinSheet).toContain('"text_sha256" to textSha256');
+  });
+});
+
+describe("Native C ABI & JNI FFI contract, key pinning, Keychain prefix, and OTA cert checks", () => {
+  const REPO_ROOT = path.resolve(MOBILE_ROOT, "../..");
+  const PROTOCOL_ROOT = path.join(REPO_ROOT, "src-tauri/crates/waylode-protocol");
+
+  it("every external fun native* in WaylodeRustBridge.kt has a matching JNI export in ffi_jni.rs", () => {
+    const ktSrc = fs.readFileSync(
+      path.join(
+        MOBILE_ROOT,
+        "modules/waylode-crypto/android/src/main/java/com/gitpulse/crypto/WaylodeRustBridge.kt",
+      ),
+      "utf8",
+    );
+    const jniRs = fs.readFileSync(path.join(PROTOCOL_ROOT, "src/ffi_jni.rs"), "utf8");
+
+    const nativeMethods = [...ktSrc.matchAll(/external\s+fun\s+(native[A-Za-z0-9_]+)\s*\(/g)].map(
+      (m) => m[1]!,
+    );
+    expect(nativeMethods).toHaveLength(16);
+
+    for (const method of nativeMethods) {
+      const expectedSymbol = `Java_com_gitpulse_crypto_WaylodeRustBridge_${method}`;
+      expect(jniRs, `missing JNI export ${expectedSymbol}`).toContain(expectedSymbol);
+    }
+
+    // Fail-closed library loading & no JNA dependency
+    expect(ktSrc).toContain('System.loadLibrary("waylode_protocol")');
+    expect(ktSrc).not.toMatch(/catch\s*\([^)]*UnsatisfiedLinkError/);
+
+    const gradle = fs.readFileSync(
+      path.join(MOBILE_ROOT, "modules/waylode-crypto/android/build.gradle"),
+      "utf8",
+    );
+    expect(gradle).not.toContain("net.java.dev.jna");
+  });
+
+  it("every waylode_* C ABI call in Swift bridge and NSE has a matching extern \"C\" export in ffi_c.rs", () => {
+    const swiftBridge = fs.readFileSync(
+      path.join(MOBILE_ROOT, "modules/waylode-crypto/ios/WaylodeRustBridge.swift"),
+      "utf8",
+    );
+    const swiftNse = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/ios/NotificationService.swift"),
+      "utf8",
+    );
+    const ffiCRs = fs.readFileSync(path.join(PROTOCOL_ROOT, "src/ffi_c.rs"), "utf8");
+
+    expect(swiftBridge).toContain("import WaylodeProtocolFFI");
+    expect(swiftBridge).not.toContain("frameworkUnavailable");
+    expect(swiftBridge).toContain("defer { waylode_byte_buf_free(");
+    expect(swiftBridge).toContain("defer {");
+
+    expect(swiftNse).toContain("import WaylodeProtocolFFI");
+    expect(swiftNse).not.toContain("rustBridgeUnavailable");
+    expect(swiftNse).toContain("waylode_open_preview(");
+    expect(swiftNse).toContain("waylode_byte_buf_free(");
+
+    const calledSymbols = new Set<string>();
+    for (const src of [swiftBridge, swiftNse]) {
+      for (const m of src.matchAll(/\b(waylode_[a-z0-9_]+)\s*\(/g)) {
+        calledSymbols.add(m[1]!);
+      }
+    }
+    expect(calledSymbols.size).toBeGreaterThanOrEqual(15);
+    for (const sym of calledSymbols) {
+      expect(ffiCRs, `missing C ABI export ${sym}`).toContain(`pub unsafe extern "C" fn ${sym}`);
+    }
+  });
+
+  it("iOS Keychain queries resolve $(AppIdentifierPrefix) in both main module and NSE", () => {
+    const swiftModule = fs.readFileSync(
+      path.join(MOBILE_ROOT, "modules/waylode-crypto/ios/WaylodeCryptoModule.swift"),
+      "utf8",
+    );
+    const swiftNse = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/ios/NotificationService.swift"),
+      "utf8",
+    );
+    const nsePlist = fs.readFileSync(
+      path.join(MOBILE_ROOT, "plugins/templates/ios/Info.plist"),
+      "utf8",
+    );
+
+    expect(swiftModule).toContain("resolvedKeychainAccessGroup()");
+    expect(swiftModule).toContain("AppIdentifierPrefix");
+    expect(swiftModule).not.toContain("kSecAttrAccessGroup as String: Self.appGroup");
+
+    expect(swiftNse).toContain("resolvedKeychainAccessGroup()");
+    expect(swiftNse).toContain("AppIdentifierPrefix");
+    expect(swiftNse).not.toContain("kSecAttrAccessGroup as String: Self.appGroup");
+
+    expect(nsePlist).toContain("<key>AppIdentifierPrefix</key>");
+    expect(nsePlist).toContain("<string>$(AppIdentifierPrefix)</string>");
+  });
+
+  it("pinAccountIdentityKey and pinHostEd25519PubKey validate 32-byte base64 and delegate to native", async () => {
+    const pinned: Array<{ kind: string; args: string[] }> = [];
+    __setWaylodeCryptoBindingForTests(
+      makeMockBinding({
+        async pinAccountIdentityKey(pub) {
+          pinned.push({ kind: "account", args: [pub] });
+        },
+        async pinHostEd25519PubKey(hostId, pub) {
+          pinned.push({ kind: "host", args: [hostId, pub] });
+        },
+      }),
+    );
+
+    const validKeyB64 = Buffer.alloc(32, 0x2a).toString("base64");
+    await WaylodeCrypto.pinAccountIdentityKey(validKeyB64);
+    await WaylodeCrypto.pinHostEd25519PubKey("host-mac-1", validKeyB64);
+    expect(pinned).toEqual([
+      { kind: "account", args: [validKeyB64] },
+      { kind: "host", args: ["host-mac-1", validKeyB64] },
+    ]);
+
+    await expect(WaylodeCrypto.pinAccountIdentityKey("not-base64")).rejects.toThrow(/32-byte/i);
+    await expect(WaylodeCrypto.pinHostEd25519PubKey("", validKeyB64)).rejects.toThrow(/hostId/i);
+    await expect(WaylodeCrypto.pinHostEd25519PubKey("host-1", "short==")).rejects.toThrow(/32-byte/i);
+  });
+
+  it("build-rust-ffi.sh uses cbindgen, emits WaylodeProtocolFFI modulemap, and fails closed without placeholders", () => {
+    const script = fs.readFileSync(path.join(MOBILE_ROOT, "scripts/build-rust-ffi.sh"), "utf8");
+    expect(script).toContain("cbindgen");
+    expect(script).toContain("cbindgen.toml");
+    expect(script).toContain("module WaylodeProtocolFFI");
+    expect(script).not.toContain("Placeholder header");
+    expect(fs.existsSync(path.join(PROTOCOL_ROOT, "cbindgen.toml"))).toBe(true);
+  });
+
+  it("app.config.ts checks OTA certificate on disk for release builds and supports explicit local dev mode", () => {
+    const base = buildMobileAppConfig({});
+    expect(
+      (base.ios?.infoPlist as Record<string, unknown>)?.AppIdentifierPrefix,
+    ).toBe("$(AppIdentifierPrefix)");
+
+    // Release build must fail closed when certificate is missing on disk
+    expect(() =>
+      validateMobileAppConfig(base, {
+        projectRoot: MOBILE_ROOT,
+        requireCertOnDisk: true,
+      }),
+    ).toThrow(/does not exist on disk/i);
+
+    // Release build passes when certificate exists on disk
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "waylode-ota-cert-"));
+    try {
+      const certPath = path.join(tmpDir, "ota-public.pem");
+      fs.writeFileSync(certPath, "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n");
+      expect(() =>
+        validateMobileAppConfig(
+          {
+            ...base,
+            updates: {
+              ...base.updates,
+              codeSigningCertificate: certPath,
+            },
+          },
+          { projectRoot: tmpDir, requireCertOnDisk: true },
+        ),
+      ).not.toThrow();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+
+    // Explicit local dev mode disables OTA updates locally without prod cert
+    const prevDev = process.env.WAYLODE_LOCAL_DEV_UPDATES_DISABLED;
+    const prevProfile = process.env.EAS_BUILD_PROFILE;
+    try {
+      process.env.WAYLODE_LOCAL_DEV_UPDATES_DISABLED = "1";
+      delete process.env.EAS_BUILD_PROFILE;
+      const devCfg = buildMobileAppConfig({});
+      expect(devCfg.updates.enabled).toBe(false);
+      expect(devCfg.updates.codeSigningCertificate).toBeUndefined();
+
+      // Combining local dev opt-out with release build env must fail closed
+      process.env.EAS_BUILD_PROFILE = "production";
+      expect(() => buildMobileAppConfig({})).toThrow(/forbidden for release builds/i);
+    } finally {
+      if (prevDev === undefined) delete process.env.WAYLODE_LOCAL_DEV_UPDATES_DISABLED;
+      else process.env.WAYLODE_LOCAL_DEV_UPDATES_DISABLED = prevDev;
+      if (prevProfile === undefined) delete process.env.EAS_BUILD_PROFILE;
+      else process.env.EAS_BUILD_PROFILE = prevProfile;
+    }
   });
 });

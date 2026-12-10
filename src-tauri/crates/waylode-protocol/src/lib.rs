@@ -9,6 +9,10 @@
 pub mod canonical;
 pub mod crypto;
 pub mod error;
+pub mod ffi_c;
+#[cfg(any(target_os = "android", feature = "jni-bridge"))]
+pub mod ffi_jni;
+mod handles;
 pub mod uniffi_api;
 pub mod wire;
 
