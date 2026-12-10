@@ -44,6 +44,8 @@ export type ApprovalChannel =
   | "pty_human"
   | "observe_only";
 
+export type StopChannel = "codex_turn_interrupt" | "mavi_control" | "unsupported";
+
 export interface CapabilitySet {
   harness: string;
   approval_channel: ApprovalChannel;
@@ -55,6 +57,24 @@ export interface CapabilitySet {
   queued_steering_ttl_sec?: number;
   /** Default false; true only after explicit Desktop-granted time-boxed RCE consent (Opus P0-7). */
   pty_input_enabled: boolean;
+  supports_remote_stop?: boolean;
+  stop_channel?: StopChannel;
+}
+
+export type SpendBreakerState = "ok" | "warning" | "tripped_session" | "tripped_daily";
+
+export interface SessionSpendSnapshot {
+  cost_nano_usd: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
+  daily_cost_nano_usd: number;
+  daily_cap_nano_usd?: number;
+  session_cap_nano_usd?: number;
+  breaker_state: SpendBreakerState;
+  breaker_reason?: string;
+  model?: string;
 }
 
 export type ControlCapability = CapabilitySet;
@@ -86,6 +106,7 @@ export interface SessionSnapshot {
   active_subagents: SubagentSummary[];
   pending_approval_ids: string[];
   dirty_files?: number;
+  spend?: SessionSpendSnapshot;
   updated_at_ms: number;
 }
 
@@ -285,6 +306,44 @@ export interface SteeringConfirmResp {
   reason?: string;
 }
 
+export type SessionStopMode = "interrupt_turn" | "stop_session";
+
+export interface SignedSessionStop {
+  host_id: string;
+  session_key: string;
+  request_id: string;
+  mode: SessionStopMode;
+  nonce: string;
+  issued_at: number;
+  expires_at: number;
+  device_id: string;
+  sig_p256_der_b64: string;
+}
+
+export interface SessionStopReq {
+  request_id: string;
+  session_key: string;
+  mode: SessionStopMode;
+  signed?: SignedSessionStop;
+}
+
+export type SessionStopOutcome =
+  | "interrupted"
+  | "stopped"
+  | "already_idle"
+  | "unsupported"
+  | "rejected"
+  | "revoked";
+
+export interface SessionStopAck {
+  request_id: string;
+  session_key: string;
+  mode: SessionStopMode;
+  outcome: SessionStopOutcome;
+  reason?: string;
+  resolved_at: number;
+}
+
 export type DeviceKind = "desktop" | "mobile";
 
 export interface DeviceCertificate {
@@ -356,6 +415,14 @@ export type ControlPlaneEvent =
       request_id: string;
       session_key: string;
       expired_at: number;
+    }
+  | {
+      type: "session_stop_req";
+      req: SessionStopReq;
+    }
+  | {
+      type: "session_stop_ack";
+      ack: SessionStopAck;
     }
   | {
       type: "cursor_gap";

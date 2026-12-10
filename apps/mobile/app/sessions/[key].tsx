@@ -3,6 +3,7 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { BlastRadiusCard } from "@/components/BlastRadiusCard";
 import { CapabilityBadge } from "@/components/CapabilityBadge";
 import { DiffHunkList } from "@/components/DiffHunkList";
+import { SessionSpendAndStopCard } from "@/components/SessionSpendAndStopCard";
 import { SteeringBar } from "@/components/SteeringBar";
 import { SubagentTree } from "@/components/SubagentTree";
 import { deriveCapabilityBadges } from "@/protocol/types";
@@ -65,6 +66,11 @@ export default function SessionDetailScreen() {
           </Text>
         </Pressable>
       </View>
+
+      <SessionSpendAndStopCard
+        session={session}
+        lastStopAck={state.lastStopAcks[session.session_key]}
+      />
 
       {sessionTickets.length > 0 && (
         <View style={styles.section}>
