@@ -1,6 +1,9 @@
 <script lang="ts">
   import { Download, Upload, Check } from "@lucide/svelte";
   import { interfaceStore } from "../../stores/interfaceStore";
+  import { themeStore } from "../../stores/themeStore";
+  import { layoutStore } from "../../sidebar/layoutStore";
+  import { panelModes } from "../../ui/panelMode";
   import { featureStore } from "../../features/featureStore";
   import {
     WORKSPACE_PRESETS,
@@ -42,8 +45,21 @@
     statusMsg = `Applied "${preset.name}" preset.`;
   }
 
+  function currentCrossStoreSnapshot() {
+    return {
+      themePreference: themeStore.preference(),
+      sidebarLayout: $layoutStore,
+      panelModes: $panelModes,
+    };
+  }
+
   function exportProfile() {
-    const doc = exportProfileDocument($interfaceStore, profileName, $featureStore.disabled);
+    const doc = exportProfileDocument(
+      $interfaceStore,
+      profileName,
+      $featureStore.disabled,
+      currentCrossStoreSnapshot(),
+    );
     exportedJson = JSON.stringify(doc, null, 2);
     statusMsg = "Exported allow-listed waylode-profile/1 JSON below.";
     errorMsg = null;
@@ -64,8 +80,33 @@
         return;
       }
       interfaceStore.applySettingsPatch(res.patch);
+      if (res.themePreference !== null) {
+        themeStore.setPreference(res.themePreference);
+      }
+      if (res.sidebarLayout !== null) {
+        if (res.sidebarLayout.width !== undefined) {
+          layoutStore.setWidth(res.sidebarLayout.width);
+        }
+        if (res.sidebarLayout.collapsed !== undefined) {
+          layoutStore.setCollapsed(res.sidebarLayout.collapsed);
+        }
+      }
+      if (res.panelModes !== null) {
+        if (res.panelModes.sidebar !== undefined) {
+          panelModes.set("sidebar", res.panelModes.sidebar);
+        }
+        if (res.panelModes.dock !== undefined) {
+          panelModes.set("dock", res.panelModes.dock);
+        }
+      }
       interfaceStore.saveProfile(
-        buildSavedProfile($interfaceStore, `import-${Date.now()}`, res.name, $featureStore.disabled),
+        buildSavedProfile(
+          $interfaceStore,
+          `import-${Date.now()}`,
+          res.name,
+          $featureStore.disabled,
+          currentCrossStoreSnapshot(),
+        ),
       );
       statusMsg =
         res.skippedFields.length > 0
