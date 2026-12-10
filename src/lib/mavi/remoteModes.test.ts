@@ -6,19 +6,22 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../ipc/invoke", () => ({ invoke: vi.fn(async () => null) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}) }));
 
-import { MAVI_MODES, MAVI_SSH_MODE_NOTE, MAVI_SSH_MODES, maviModesFor } from "./client";
+import { MAVI_MODES, MAVI_SSH_MODE_NOTE, MAVI_SSH_MODES, MAVI_UNGATED_MODE_NOTE, maviModesFor } from "./client";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const read = (...parts: string[]) => readFileSync(join(here, ...parts), "utf8");
 
-describe("remote Mavi threads offer only the remote modes (spec 004 T-06)", () => {
-  it("offers Plan only, Ask first and Edit files over ssh, and every mode on this Mac", () => {
+describe("remote and ungated Mavi threads offer only interactive modes (spec 004 T-06)", () => {
+  it("offers Plan only, Ask first and Edit files over ssh or when ungated, and every mode when gated locally", () => {
     expect(maviModesFor(true).map((m) => m.id)).toEqual(["inspect", "ask", "edit"]);
+    expect(maviModesFor(false, true).map((m) => m.id)).toEqual(["inspect", "ask", "edit"]);
     expect(maviModesFor(false)).toBe(MAVI_MODES);
+    expect(maviModesFor(false, false)).toBe(MAVI_MODES);
     for (const unattended of ["auto_review", "preapproved", "bypass"] as const) {
       expect(MAVI_SSH_MODES).not.toContain(unattended);
     }
     expect(MAVI_SSH_MODE_NOTE).toMatch(/command gate does not run on this host/);
+    expect(MAVI_UNGATED_MODE_NOTE).toMatch(/command gate is not active/);
   });
 
   it("names the same modes the backend allows, so the picker cannot offer one it refuses", () => {
@@ -29,9 +32,9 @@ describe("remote Mavi threads offer only the remote modes (spec 004 T-06)", () =
     expect(backend).toEqual([...MAVI_SSH_MODES]);
   });
 
-  it("passes the thread's placement to every mode picker", () => {
+  it("passes the thread's placement and gate status to every mode picker", () => {
     const picker = read("..", "components", "mavi", "MaviModePicker.svelte");
-    expect(picker).toContain("let modes = $derived(maviModesFor(remote));");
+    expect(picker).toContain("let modes = $derived(maviModesFor(remote, ungated));");
     expect(picker).toContain("{#each modes as m (m.id)}");
     expect(picker).not.toContain("{#each MAVI_MODES as m");
     // The thread UI (composer, moved and resume cards) lives in each split pane.

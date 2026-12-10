@@ -80,6 +80,8 @@
 
   onDestroy(commandCopy.dispose);
 
+  const MAX_FALLBACK_PREVIEW_CHARS = 2000;
+
   let hunks = $derived(isEditTool(tool.name) ? hunksFromInput(tool) : []);
   let editPath = $derived(toolPath(tool));
   let subject = $derived(describeTool(tool, root));
@@ -87,11 +89,20 @@
   let why = $derived(
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
   );
+  let isHidden = $derived(tool.approval?.hiddenBytes !== undefined);
+  let fallbackJson = $derived(
+    !isHidden && !command && !hunks.length && !isEditTool(tool.name)
+      ? (JSON.stringify(tool.input, null, 2) ?? "")
+      : null,
+  );
+  let isTruncated = $derived(fallbackJson !== null && fallbackJson.length > MAX_FALLBACK_PREVIEW_CHARS);
+  let fallbackPreview = $derived(fallbackJson !== null ? fallbackJson.slice(0, MAX_FALLBACK_PREVIEW_CHARS) : "");
   let requestedAt = $derived(tool.approval?.requestedAtMs ?? tool.startedAt ?? mountedAt);
   let waitLabel = $derived(formatWaitDuration(requestedAt, now));
   let allowDisarmed = $derived(
     isAllowDisarmed({
       hiddenBytes: tool.approval?.hiddenBytes,
+      previewTruncated: isTruncated,
       subjectScrollable,
       subjectReadToEnd,
     }),
@@ -351,7 +362,12 @@
         bind:this={previewEl}
         onscroll={syncPreviewScrollState}
         class="mavi-command font-mono text-meta select-text"
-      >{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>
+      >{fallbackPreview}</pre>
+      {#if isTruncated && fallbackJson !== null}
+        <p class="text-meta text-warn mt-2" data-truncated-payload-note>
+          Preview truncated at {MAX_FALLBACK_PREVIEW_CHARS.toLocaleString()} of {fallbackJson.length.toLocaleString()} characters. Allow is disarmed because the full payload cannot be inspected; deny this request.
+        </p>
+      {/if}
     {/if}
 
     {#if tool.approval?.hiddenBytes === undefined && subjectScrollable && !subjectReadToEnd}
@@ -410,7 +426,9 @@
           title={allowDisarmed
             ? tool.approval?.hiddenBytes !== undefined
               ? "Allow is disarmed because input was withheld"
-              : "Scroll to the end of the preview to enable Allow"
+              : isTruncated
+                ? "Allow is disarmed because the preview is truncated"
+                : "Scroll to the end of the preview to enable Allow"
             : `Allow (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`}
         >
           {#if busy && pendingDecision === "allow"}

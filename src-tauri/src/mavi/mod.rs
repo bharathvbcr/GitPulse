@@ -205,6 +205,10 @@ pub(crate) const SSH_MODES: [&str; 3] = ["inspect", "ask", "edit"];
 pub(crate) const SSH_UNGATED_REFUSAL: &str =
     "Waylode's command gate does not run on this host, so a remote thread runs only as Plan only, Ask first or Edit files.";
 
+/// Why a local thread without an active command gate refuses unattended modes.
+pub(crate) const LOCAL_UNGATED_REFUSAL: &str =
+    "Waylode's command gate is not active for this thread, so it runs only as Plan only, Ask first or Edit files.";
+
 /// Refuses every mode but [`SSH_MODES`] for a thread that runs over ssh,
 /// whatever the acknowledgement says: consent to bypass on this Mac is not
 /// consent to an unwatched agent on another machine.
@@ -215,12 +219,20 @@ fn refuse_unattended_remote(mode: &str) -> Result<(), String> {
     Err(SSH_UNGATED_REFUSAL.into())
 }
 
-/// [`refuse_unattended_remote`] for a running thread: a local thread may use
-/// any mode the policy table accepts, a remote one only [`SSH_MODES`].
-fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
+/// Refuses every mode but [`SSH_MODES`] whenever a thread lacks an active
+/// command gate: SSH threads, local Claude threads with
+/// `HookInjection::BinaryMissing`, and all local Codex and ACP threads.
+fn check_mode_for(target: &MaviTarget, command_gated: bool, mode: &str) -> Result<(), String> {
     match target {
-        MaviTarget::Local { .. } => Ok(()),
         MaviTarget::Ssh { .. } => refuse_unattended_remote(mode),
+        MaviTarget::Local { .. } if command_gated => Ok(()),
+        MaviTarget::Local { .. } => {
+            if SSH_MODES.contains(&mode.trim()) {
+                Ok(())
+            } else {
+                Err(LOCAL_UNGATED_REFUSAL.into())
+            }
+        }
     }
 }
 
@@ -241,10 +253,10 @@ fn reconnect_args(
     }
     req.mode = current_mode.to_owned();
     refuse_unattended_remote(&req.mode)?;
-    claude_args(&req)
+    claude_args(&req, None)
 }
 
-fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
+fn claude_args(request: &StartRequest, hook: Option<&Path>) -> Result<Vec<String>, String> {
     let mode = request.mode.trim();
     if mode.is_empty() {
         return Err("Unsupported provider permission mode.".into());
@@ -255,14 +267,17 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         "--append-system-prompt".to_owned(),
         wire::AGENT_GUIDANCE.to_owned(),
     ];
-    // A remote agent never gets the switch that lets a live control request
-    // move it into bypass: the mode refusal is Waylode's, this is the agent's
-    // own second wall (spec 004 [T-06]).
-    let remote = request.host.is_some();
+    // Remote launches never inject a local hook binary. Any launch without an
+    // active command gate (remote SSH or local Claude without `waylode-hook`)
+    // also omits the switch that lets a live control request move it into
+    // bypass: the mode refusal is Waylode's, this is the agent's own second
+    // wall (spec 004 [T-06]).
+    let effective_hook = if request.host.is_none() { hook } else { None };
+    let allow_bypass_switch = effective_hook.is_some();
     args.extend(
         CLAUDE_STRUCTURED
             .iter()
-            .filter(|flag| !(remote && **flag == ALLOW_BYPASS_SWITCH))
+            .filter(|flag| allow_bypass_switch || **flag != ALLOW_BYPASS_SWITCH)
             .map(|s| (*s).to_owned()),
     );
     if let Some(id) = request
@@ -288,11 +303,19 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         args.push("--model".into());
         args.push(model.to_owned());
     }
+    let with_launch = crate::workbench::terminal_command::with_launch_flags(
+        Some("claude"),
+        &crate::workbench::terminal_command::LaunchOptions {
+            hook: effective_hook,
+            ..Default::default()
+        },
+        Some(args),
+    )?;
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
         Some(mode),
         request.acknowledged,
-        Some(args),
+        with_launch,
     )?;
     Ok(expanded.unwrap_or_default())
 }
@@ -455,11 +478,19 @@ fn start(
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
+    let hook = if request.backend == MaviBackend::Claude && request.host.is_none() {
+        crate::workbench::claude_hook::for_launch("claude")
+    } else {
+        crate::workbench::claude_hook::HookInjection::NotApplicable
+    };
+    let command_gated = hook.binary().is_some();
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
+    } else if !command_gated && !SSH_MODES.contains(&request.mode.trim()) {
+        return Err(CommandError::plain(LOCAL_UNGATED_REFUSAL));
     }
     let claude_command_args = if request.backend == MaviBackend::Claude {
-        Some(claude_args(&request)?)
+        Some(claude_args(&request, hook.binary())?)
     } else {
         None
     };
@@ -640,7 +671,7 @@ fn start(
                     })
                 }
             };
-            Session::spawn_with_reconnect(
+            Session::spawn_with_gate(
                 id.clone(),
                 target,
                 mode,
@@ -649,6 +680,7 @@ fn start(
                 emit,
                 history,
                 reconnect,
+                command_gated,
             )?
         }
         MaviBackend::Codex => {
@@ -1066,7 +1098,7 @@ pub async fn cmd_mavi_set_mode(
         let trimmed = mode.trim().to_owned();
         let ack = acknowledged.unwrap_or(false);
         let session = state.get(&id)?;
-        check_mode_for(&session.target, &trimmed)?;
+        check_mode_for(&session.target, session.command_gated, &trimmed)?;
         match session.backend {
             MaviBackend::Claude => {
                 let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
@@ -1592,9 +1624,13 @@ mod tests {
         }
     }
 
+    fn fake_hook() -> &'static Path {
+        Path::new("/usr/local/bin/waylode-hook")
+    }
+
     #[test]
     fn the_agent_is_told_an_unanswered_question_is_not_consent() {
-        let args = claude_args(&request("ask", false)).unwrap();
+        let args = claude_args(&request("ask", false), Some(fake_hook())).unwrap();
         let at = args
             .iter()
             .position(|a| a == "--append-system-prompt")
@@ -1604,25 +1640,56 @@ mod tests {
 
     #[test]
     fn the_mode_comes_from_the_shared_policy_table() {
-        let args = claude_args(&request("ask", false)).unwrap();
+        let args = claude_args(&request("ask", false), Some(fake_hook())).unwrap();
         assert_eq!(&args[..2], ["--permission-mode", "manual"]);
         assert!(args
             .iter()
             .any(|a| a == "--allow-dangerously-skip-permissions"));
         assert!(args.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
         assert!(
-            claude_args(&request("bypass", false)).is_err(),
+            claude_args(&request("bypass", false), Some(fake_hook())).is_err(),
             "bypass needs acknowledgement"
         );
         assert!(
-            claude_args(&request("ask", true)).is_err(),
+            claude_args(&request("ask", true), Some(fake_hook())).is_err(),
             "only bypass takes one"
         );
-        assert!(claude_args(&request("yolo", false)).is_err());
-        assert!(claude_args(&request("", false)).is_err());
-        assert!(claude_args(&request("   ", false)).is_err());
-        let trimmed = claude_args(&request(" ask ", false)).unwrap();
+        assert!(claude_args(&request("yolo", false), Some(fake_hook())).is_err());
+        assert!(claude_args(&request("", false), Some(fake_hook())).is_err());
+        assert!(claude_args(&request("   ", false), Some(fake_hook())).is_err());
+        let trimmed = claude_args(&request(" ask ", false), Some(fake_hook())).unwrap();
         assert_eq!(&trimmed[..2], ["--permission-mode", "manual"]);
+    }
+
+    #[test]
+    fn local_claude_with_hook_injects_pre_tool_use_settings_and_without_hook_strips_bypass_switch()
+    {
+        let with_hook = claude_args(&request("ask", false), Some(fake_hook())).unwrap();
+        let settings_at = with_hook
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("local Claude with hook injects --settings");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&with_hook[settings_at + 1]).expect("--settings is valid JSON");
+        assert!(
+            parsed
+                .pointer("/hooks/PreToolUse")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty()),
+            "injected --settings carries PreToolUse hooks: {parsed}"
+        );
+        assert!(with_hook.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+
+        let without_hook = claude_args(&request("ask", false), None).unwrap();
+        assert!(
+            !without_hook.iter().any(|a| a == "--settings"),
+            "missing hook injects no --settings"
+        );
+        assert!(
+            !without_hook.iter().any(|a| a == ALLOW_BYPASS_SWITCH),
+            "missing hook strips --allow-dangerously-skip-permissions"
+        );
+        assert!(without_hook.iter().any(|a| a == "--permission-prompt-tool"));
     }
 
     #[test]
@@ -1630,10 +1697,10 @@ mod tests {
         let mut start = request("edit", false);
         start.host = Some("devbox".into());
         start.dir = Some("/srv/app".into());
-        let start_args = claude_args(&start).unwrap();
+        let start_args = claude_args(&start, None).unwrap();
         let mut tightened = start.clone();
         tightened.mode = "inspect".into();
-        let inspect_args = claude_args(&tightened).unwrap();
+        let inspect_args = claude_args(&tightened, None).unwrap();
         assert_ne!(
             start_args, inspect_args,
             "the two modes must differ on the command line for this test to mean anything"
@@ -1713,7 +1780,8 @@ mod tests {
         // Refused before anything was claimed or spawned.
         assert!(state.sessions.lock().unwrap().is_empty());
         assert!(state.starting.lock().unwrap().is_empty());
-        // A running remote thread cannot switch into one either; a local one can.
+        // A running remote thread or ungated local thread cannot switch into an
+        // unattended mode; a command-gated local thread can.
         let ssh = MaviTarget::Ssh {
             host: "devbox".into(),
             dir: "~/repo".into(),
@@ -1721,44 +1789,78 @@ mod tests {
         let local = MaviTarget::Local { root: "/r".into() };
         for mode in ["auto_review", "preapproved", "bypass"] {
             assert_eq!(
-                check_mode_for(&ssh, mode),
+                check_mode_for(&ssh, false, mode),
                 Err(SSH_UNGATED_REFUSAL.to_owned())
             );
-            assert_eq!(check_mode_for(&local, mode), Ok(()));
+            assert_eq!(
+                check_mode_for(&local, false, mode),
+                Err(LOCAL_UNGATED_REFUSAL.to_owned())
+            );
+            assert_eq!(check_mode_for(&local, true, mode), Ok(()));
         }
         // Every mode the shared policy table knows is either one of the three
-        // remote modes or refused remotely: a new mode is refused until listed.
+        // interactive modes or refused when ungated: a new mode is refused until listed.
         for mode in crate::workbench::terminal_command::PERMISSION_MODES {
-            let remote = check_mode_for(&ssh, mode).is_ok();
+            let remote = check_mode_for(&ssh, false, mode).is_ok();
+            let ungated_local = check_mode_for(&local, false, mode).is_ok();
             assert_eq!(remote, ["inspect", "ask", "edit"].contains(&mode), "{mode}");
+            assert_eq!(
+                ungated_local,
+                ["inspect", "ask", "edit"].contains(&mode),
+                "{mode}"
+            );
         }
-        // This Mac keeps every mode, bypass still behind its acknowledgement.
-        assert!(claude_args(&request("bypass", true)).is_ok());
-        assert!(claude_args(&request("preapproved", false)).is_ok());
-        // A remote agent is not given the switch into bypass; a local one is.
+        // This Mac keeps every mode when gated, bypass still behind its acknowledgement.
+        assert!(claude_args(&request("bypass", true), Some(fake_hook())).is_ok());
+        assert!(claude_args(&request("preapproved", false), Some(fake_hook())).is_ok());
+        // A remote agent is not given the switch into bypass; a gated local one is.
         let mut remote = request("ask", false);
         remote.host = Some("devbox".into());
-        let remote_args = claude_args(&remote).unwrap();
+        let remote_args = claude_args(&remote, Some(fake_hook())).unwrap();
         assert!(!remote_args.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert!(!remote_args.iter().any(|a| a == "--settings"));
         assert!(remote_args.iter().any(|a| a == "--permission-prompt-tool"));
-        assert!(claude_args(&request("ask", false))
+        assert!(claude_args(&request("ask", false), Some(fake_hook()))
             .unwrap()
             .iter()
             .any(|a| a == ALLOW_BYPASS_SWITCH));
     }
 
     #[test]
+    fn ungated_codex_and_acp_refuse_unattended_modes_at_start() {
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+        for backend in [MaviBackend::Codex, MaviBackend::Acp] {
+            for mode in ["auto_review", "preapproved", "bypass", " bypass "] {
+                for acknowledged in [false, true] {
+                    let mut req = request(mode, acknowledged);
+                    req.backend = backend;
+                    req.repo_path = Some("/tmp/nonexistent-repo".into());
+                    let err = start(&state, req, emit.clone()).expect_err(mode);
+                    assert_eq!(
+                        err.message(),
+                        LOCAL_UNGATED_REFUSAL,
+                        "{backend:?} {mode:?} ack={acknowledged}"
+                    );
+                }
+            }
+        }
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn resume_ids_and_models_are_validated() {
         let mut r = request("edit", false);
         r.resume = Some("0D235A3D-03CF-44A9-AD04-EFFB59321456".into());
-        let args = claude_args(&r).unwrap();
+        let args = claude_args(&r, Some(fake_hook())).unwrap();
         let at = args.iter().position(|a| a == "--resume").unwrap();
         assert_eq!(args[at + 1], "0d235a3d-03cf-44a9-ad04-effb59321456");
         r.resume = Some("--dangerously-skip-permissions".into());
-        assert!(claude_args(&r).is_err());
+        assert!(claude_args(&r, Some(fake_hook())).is_err());
         let mut m = request("edit", false);
         m.model = Some("--settings".into());
-        assert!(claude_args(&m).is_err());
+        assert!(claude_args(&m, Some(fake_hook())).is_err());
     }
 
     #[test]

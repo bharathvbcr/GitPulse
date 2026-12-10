@@ -72,6 +72,7 @@
     remote = false,
     supportsAttachments = true,
     modeSwitchDisabledReason = null,
+    ungated = false,
     onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
@@ -113,6 +114,8 @@
     supportsAttachments?: boolean;
     /** Set when the active harness does not support live mode switching. */
     modeSwitchDisabledReason?: string | null;
+    /** The thread lacks an active Waylode command gate (Codex, ACP, or Claude without waylode-hook). */
+    ungated?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
@@ -913,6 +916,7 @@
               place="above"
               requireBypassAck={true}
               {remote}
+              {ungated}
               {disabled}
               disabledReason={modeSwitchDisabledReason}
               busy={changingMode}

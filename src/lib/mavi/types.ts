@@ -63,6 +63,7 @@ export interface MaviSummary {
   readonly id: string;
   readonly backend: MaviBackend;
   readonly launcher_id?: string;
+  readonly command_gated?: boolean;
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;

@@ -959,6 +959,7 @@
             remote={record.target.kind === "ssh"}
             supportsAttachments={maviStore.capabilitiesFor(record.backend, record.launcherId)?.supports_attachments ?? true}
             modeSwitchDisabledReason={liveModeSwitchDisabledReason}
+            ungated={!!summary && (summary.backend !== "claude" || summary.command_gated === false)}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
@@ -989,6 +990,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  ungated={!!summary && (summary.backend !== "claude" || summary.command_gated === false)}
                   disabled={moving || resuming}
                   testId="mavi-moved-mode-pill"
                   onSelect={(next) => {
@@ -1022,6 +1024,7 @@
                   place="above"
                   requireBypassAck={false}
                   remote={record.target.kind === "ssh"}
+                  ungated={!!summary && (summary.backend !== "claude" || summary.command_gated === false)}
                   disabled={moving || resuming}
                   testId="mavi-resume-mode-pill"
                   onSelect={(next) => {

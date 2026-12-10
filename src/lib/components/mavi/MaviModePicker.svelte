@@ -39,7 +39,7 @@
     ShieldQuestionMark,
     Sparkles,
   } from "@lucide/svelte";
-  import { MAVI_MODES, MAVI_SSH_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
+  import { MAVI_MODES, MAVI_SSH_MODE_NOTE, MAVI_UNGATED_MODE_NOTE, maviModesFor, type MaviModeId } from "../../mavi/client";
   import { describeError } from "../../ui/copy/describeFailure";
   import { deriveGovernanceSummary, harnessStore } from "../../stores/harnessStore";
   import {
@@ -68,6 +68,7 @@
     place = "below",
     requireBypassAck = false,
     remote = false,
+    ungated = false,
     testId,
     onSelect,
   }: {
@@ -80,6 +81,8 @@
     requireBypassAck?: boolean;
     /** The thread runs over ssh: only the modes a remote thread may use are offered. */
     remote?: boolean;
+    /** The thread lacks an active Waylode command gate (Codex, ACP, or Claude without waylode-hook). */
+    ungated?: boolean;
     testId?: string;
     onSelect: (mode: MaviModeId, acknowledged: boolean) => void | Promise<void>;
   } = $props();
@@ -94,7 +97,7 @@
   let localError = $state<string | null>(null);
 
   let modeInfo = $derived(MAVI_MODES.find((m) => m.id === mode) ?? MAVI_MODES[1]);
-  let modes = $derived(maviModesFor(remote));
+  let modes = $derived(maviModesFor(remote, ungated));
   let ModeIcon = $derived(MODE_ICONS[modeInfo.id]);
   let isBusy = $derived(busy || submitting);
   let isDisabled = $derived(disabled || Boolean(disabledReason));
@@ -294,6 +297,8 @@
         {/each}
         {#if remote}
           <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-remote-note">{MAVI_SSH_MODE_NOTE}</p>
+        {:else if ungated}
+          <p class="px-2 pt-1 pb-0.5 text-micro text-textMuted leading-snug" data-testid="mavi-mode-ungated-note">{MAVI_UNGATED_MODE_NOTE}</p>
         {/if}
         <span class="gp-menu-sep my-1" role="separator"></span>
         <div class="px-2 py-1.5 flex flex-col gap-1" data-testid="mavi-mode-policy-footer">
