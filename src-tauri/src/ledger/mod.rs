@@ -5017,6 +5017,11 @@ fn prune_with_policy(
             }
         }
     }
+    if let Err(error) =
+        transcript_fts::prune_expired_docs(repo_path, older_than_days, keep_newest, deadline)
+    {
+        log::error!(target: "ledger", "FTS5 retention failed for {repo_path}: {error}");
+    }
     report
 }
 

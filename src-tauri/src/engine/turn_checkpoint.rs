@@ -1333,16 +1333,35 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
+    list_turn_checkpoints_after(repo_path, limit, None)
+}
+
+/// Lists up to `limit` of this worktree's checkpoints newer than `after_id`,
+/// newest first. Stops before inspecting git commits once `tip.stamp` reaches
+/// or precedes `after_id`, avoiding per-checkpoint `git cat-file` and `numstat`
+/// subprocesses for already-indexed checkpoints.
+pub fn list_turn_checkpoints_after(
+    repo_path: &str,
+    limit: usize,
+    after_id: Option<&str>,
+) -> Result<TurnCheckpointList, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(&repo, &prefix)?;
     let total = tips.len();
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
+    let watermark = after_id.filter(|id| !id.is_empty());
+    let watermark_ms = watermark.and_then(|id| id.parse::<u64>().ok());
     // Newest first; one more than `limit` so the last listed has a baseline.
     let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
     let mut entries = Vec::new();
     for (position, tip) in window.iter().take(limit).enumerate() {
+        if watermark_ms.is_some_and(|ms| tip.stamp_ms <= ms)
+            || watermark.is_some_and(|id| tip.stamp == id)
+        {
+            break;
+        }
         let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
         let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
         let parsed = parse_message(body);
