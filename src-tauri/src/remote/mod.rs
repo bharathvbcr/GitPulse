@@ -20,10 +20,21 @@ use config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
     KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
 };
-use revocations::{PlatformTrustAnchor, TrustAnchorError, TrustAnchorProvider};
+use revocations::{
+    PlatformTrustAnchor, RevocationCache, TrustAnchorError, TrustAnchorProvider,
+    DEFAULT_REVOCATION_STALE_TTL,
+};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::path::Path;
-use tunnel::{now_unix_ms, now_unix_secs, write_remote_approval_state, RemoteApprovalState};
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
+use tunnel::{
+    now_unix_ms, now_unix_secs, run_host_tunnel_loop, write_remote_approval_state,
+    HostNoiseManager, HostTunnelParams, RemoteApprovalState, StaticInboxSnapshotProvider,
+    TunnelSessionEnd,
+};
+use waylode_protocol::crypto::ed25519_public_from_secret;
 
 /// Structured NDJSON status report emitted by `wayloded --relay` on startup
 /// or `--once` health probe.
@@ -149,6 +160,27 @@ pub fn run_relay_with_trust_anchor(
         return 0;
     }
 
+    let host_device_id = derive_host_device_id(trust).unwrap_or_else(|err| {
+        log::warn!(target: "wayloded", "falling back to default host device id: {err}");
+        "host-local".to_string()
+    });
+    let rev_cache = match RevocationCache::from_trust_anchor(trust, DEFAULT_REVOCATION_STALE_TTL) {
+        Ok(cache) => Arc::new(Mutex::new(cache)),
+        Err(err) => {
+            log::error!(target: "wayloded", "failed to initialize revocation cache: {err}");
+            return EXIT_CODE_FREE_OR_DISABLED;
+        }
+    };
+    let noise_mgr = Arc::new(Mutex::new(HostNoiseManager::new(host_device_id.clone(), 0)));
+    let snapshot_provider = StaticInboxSnapshotProvider::default();
+    let tunnel_params = HostTunnelParams {
+        relay_url: effective.relay_url.clone(),
+        host_device_id,
+        state_dir: config_dir.to_path_buf(),
+        after_epoch: 0,
+        after_seq: 0,
+    };
+
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -161,15 +193,67 @@ pub fn run_relay_with_trust_anchor(
         }
     };
 
-    rt.block_on(async move {
-        let _ = tokio::signal::ctrl_c().await;
+    let session_end = rt.block_on(async {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let ctrl_c_handle = tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = shutdown_tx.send(true);
+        });
+
+        let end = run_host_tunnel_loop(
+            &tunnel_params,
+            trust,
+            &rev_cache,
+            &noise_mgr,
+            &snapshot_provider,
+            None,
+            shutdown_rx,
+        )
+        .await;
+
+        ctrl_c_handle.abort();
+        end
     });
+
+    let stop_reason = match &session_end {
+        TunnelSessionEnd::RevokedOrDowngraded(reason) => {
+            if reason.is_empty() {
+                "relay_close_4003".to_string()
+            } else {
+                format!("relay_close_4003: {reason}")
+            }
+        }
+        _ => "daemon_stopped".to_string(),
+    };
     let _ = write_remote_approval_state(
         config_dir,
         &RemoteApprovalState::ReleasedToNative {
-            reason: "daemon_stopped".into(),
+            reason: stop_reason,
             updated_at_ms: now_unix_ms(),
         },
     );
-    0
+    match session_end {
+        TunnelSessionEnd::RevokedOrDowngraded(_) => EXIT_CODE_FREE_OR_DISABLED,
+        _ => 0,
+    }
+}
+
+/// Resolves a stable host device identifier from `WAYLODE_HOST_DEVICE_ID` when
+/// explicitly provisioned, or deterministically from the host Ed25519 public key.
+fn derive_host_device_id(trust: &dyn TrustAnchorProvider) -> Result<String, TrustAnchorError> {
+    if let Ok(explicit) = std::env::var("WAYLODE_HOST_DEVICE_ID") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let seed = trust.host_device_ed25519_seed()?;
+    let pub_key = ed25519_public_from_secret(&seed);
+    let digest = Sha256::digest(pub_key);
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(format!("host-{hex}"))
 }

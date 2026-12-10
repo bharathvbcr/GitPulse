@@ -1891,3 +1891,230 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[tokio::test]
+async fn tunnel_accepts_noise_ik_init_replies_noise_ik_resp_and_streams_inbox_snapshot() {
+    use super::tunnel::{NoiseIkInitMessage, NoiseIkRespMessage, RelayWireMessage};
+    use base64::Engine as _;
+
+    let now = now_secs();
+    let (identity_seed, identity_pub, _, mob_x_secret, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x46u8; 32];
+    let host_ed_pub = ed25519_public_from_secret(&host_ed_seed);
+    let host_x_secret = [0x56u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let host_cert = issue_device_certificate(
+        &identity_seed,
+        "host-mac-1",
+        DeviceKind::Desktop,
+        "MacBook Pro",
+        &host_ed_pub,
+        &host_x_pub,
+        None,
+        now - 60,
+        now + 3600,
+    )
+    .unwrap();
+
+    let host_mgr = HostNoiseManager::new("host-mac-1", 0);
+    let stream_id = host_mgr.stream_id();
+    let policy = rev_cache.enforced_policy(now).unwrap();
+    let mut mob_hs = NoiseHandshake::new_initiator(
+        &mob_x_secret,
+        &host_cert,
+        &identity_pub,
+        policy,
+        now,
+        &stream_id,
+        0,
+    )
+    .unwrap();
+    let msg1 = mob_hs.write_message(&[]).unwrap();
+    let mob_cert_b64 =
+        base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&mob_cert).unwrap());
+    let init_msg = RelayWireMessage::NoiseIkInit(NoiseIkInitMessage {
+        v: GPTF_VERSION,
+        msg_type: "noise_ik_init".into(),
+        stream_id: stream_id.clone(),
+        from_device: mob_cert.device_id.clone(),
+        to_devices: vec!["host-mac-1".into()],
+        handshake_init_b64: base64::engine::general_purpose::STANDARD.encode(&msg1),
+        certificate_b64: Some(mob_cert_b64),
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut source) = ws.split();
+
+        // Send mobile noise_ik_init to the host tunnel.
+        sink.send(Message::Text(
+            serde_json::to_string(&init_msg).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+
+        // Expect noise_ik_resp from the host.
+        let resp_text = match source.next().await.unwrap().unwrap() {
+            Message::Text(t) => t.to_string(),
+            other => panic!("expected noise_ik_resp text frame, got {other:?}"),
+        };
+        let resp: NoiseIkRespMessage = serde_json::from_str(&resp_text).unwrap();
+        assert_eq!(resp.msg_type, "noise_ik_resp");
+        assert_eq!(resp.stream_id, stream_id);
+        assert_eq!(resp.from_device, "host-mac-1");
+        assert_eq!(resp.to_devices, vec!["mob-iphone-1"]);
+
+        let msg2 = base64::engine::general_purpose::STANDARD
+            .decode(resp.handshake_resp_b64.trim())
+            .unwrap();
+        let _ = mob_hs.read_message(&msg2).unwrap();
+        let mut mob_session = mob_hs.into_transport().unwrap();
+
+        // Expect encrypted inbox_snapshot OuterFrame immediately after handshake.
+        let snap_text = match source.next().await.unwrap().unwrap() {
+            Message::Text(t) => t.to_string(),
+            other => panic!("expected encrypted inbox_snapshot frame, got {other:?}"),
+        };
+        let outer: OuterFrame = serde_json::from_str(&snap_text).unwrap();
+        assert_eq!(outer.from_device, "host-mac-1");
+        assert_eq!(outer.stream_id, stream_id);
+        let ct = base64::engine::general_purpose::STANDARD
+            .decode(outer.ciphertext_b64.trim())
+            .unwrap();
+        let plain = mob_session.decrypt(&ct).unwrap();
+        let event: ControlPlaneEvent = serde_json::from_slice(&plain).unwrap();
+        match event {
+            ControlPlaneEvent::InboxSnapshot {
+                host_id,
+                open_approvals,
+                ..
+            } => {
+                assert_eq!(host_id, "host-mac-1");
+                assert_eq!(open_approvals.len(), 1);
+                assert_eq!(open_approvals[0].ticket_id, "tk-handshake-1");
+            }
+            other => panic!("expected InboxSnapshot, got {other:?}"),
+        }
+
+        sink.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+            reason: "test_done".into(),
+        })))
+        .await
+        .unwrap();
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(host_mgr));
+    let snapshot_provider = StaticInboxSnapshotProvider::new(vec![ApprovalTicket {
+        ticket_id: "tk-handshake-1".into(),
+        host_id: "host-mac-1".into(),
+        session_id: "sess-1".into(),
+        dedup_key: "sess-1:handshake".into(),
+        harness: "claude".into(),
+        channel: ApprovalChannel::PresenceGatedHook,
+        tool_name: "Bash".into(),
+        tool_input: json!({ "command": "echo ok" }),
+        cwd: "/repo".into(),
+        input_sha256: "0".repeat(64),
+        summary: Some("echo ok".into()),
+        repo_label: Some("repo".into()),
+        issued_at: now,
+        expires_at: now + 1800,
+    }]);
+    let (_tx, shutdown_rx) = watch::channel(false);
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 0,
+        after_seq: 0,
+    };
+
+    let end = run_host_tunnel_once(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snapshot_provider,
+        None,
+        None,
+        shutdown_rx,
+    )
+    .await;
+    server_task.await.unwrap();
+    assert!(matches!(end, TunnelSessionEnd::RevokedOrDowngraded(_)));
+}
+
+#[tokio::test]
+async fn host_tunnel_loop_reconnects_after_going_away_and_stops_on_4003() {
+    use super::tunnel::run_host_tunnel_loop;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let now = now_secs();
+    let (_, identity_pub, _, _, _, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_ed_seed = [0x47u8; 32];
+    let host_x_secret = [0x57u8; 32];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    let server_task = tokio::spawn(async move {
+        // Attempt 1: send 1001 GoingAway -> loop must reconnect with backoff.
+        let (s1, _) = listener.accept().await.unwrap();
+        attempts_srv.fetch_add(1, Ordering::SeqCst);
+        let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        ws1.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(WS_CLOSE_GOING_AWAY),
+            reason: "rolling_restart".into(),
+        })))
+        .await
+        .unwrap();
+
+        // Attempt 2: send 4003 RevokedOrDowngraded -> loop must stop immediately.
+        let (s2, _) = listener.accept().await.unwrap();
+        attempts_srv.fetch_add(1, Ordering::SeqCst);
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        ws2.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(WS_CLOSE_REVOKED_OR_DOWNGRADED),
+            reason: "revoked".into(),
+        })))
+        .await
+        .unwrap();
+    });
+
+    let state_dir = tempfile::tempdir().unwrap();
+    let trust = InMemoryTrustAnchor::unlocked(identity_pub, host_ed_seed, host_x_secret);
+    let rev_arc = Arc::new(Mutex::new(rev_cache));
+    let mgr_arc = Arc::new(Mutex::new(HostNoiseManager::new("host-mac-1", 0)));
+    let snap = StaticInboxSnapshotProvider::default();
+    let (_tx, shutdown_rx) = watch::channel(false);
+    let params = HostTunnelParams {
+        relay_url: format!("ws://{addr}"),
+        host_device_id: "host-mac-1".into(),
+        state_dir: state_dir.path().to_path_buf(),
+        after_epoch: 0,
+        after_seq: 0,
+    };
+
+    let end = run_host_tunnel_loop(
+        &params,
+        &trust,
+        &rev_arc,
+        &mgr_arc,
+        &snap,
+        None,
+        shutdown_rx,
+    )
+    .await;
+    server_task.await.unwrap();
+    assert!(matches!(end, TunnelSessionEnd::RevokedOrDowngraded(_)));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}

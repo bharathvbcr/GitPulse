@@ -3,6 +3,7 @@ import { computeWordDiff, parseUnifiedDiffToFlatLines } from "../src/diff/mobile
 import { assertSecureRelayUrl } from "../src/client/noiseRelayTransport";
 import {
   deriveCapabilityBadges,
+  deriveSafetyCodeFromHostKey,
   parsePairingQrPayload,
   type SessionSnapshot,
 } from "../src/protocol/types";
@@ -129,20 +130,23 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
 
   describe("parsePairingQrPayload hardening", () => {
     const NOW = 1_800_000_000_000;
+    const hostKeyB64 = Buffer.alloc(32, 7).toString("base64");
+    const derivedSafetyCode = deriveSafetyCodeFromHostKey(hostKeyB64);
+    const mismatchedSafetyCode = derivedSafetyCode === "000-000" ? "111-111" : "000-000";
     const good = {
       v: 1,
       host_id: "mac-1",
       relay_url: "wss://relay.example.dev/v1/tunnel/ws",
-      host_x25519_pub_b64: Buffer.alloc(32, 7).toString("base64"),
+      host_x25519_pub_b64: hostKeyB64,
       pairing_token: Buffer.alloc(16, 9).toString("base64url"),
-      safety_code: "482-910",
+      safety_code: derivedSafetyCode,
       expires_at_ms: NOW + 5 * 60_000,
     };
     const parse = (over: Record<string, unknown>) =>
       parsePairingQrPayload(JSON.stringify({ ...good, ...over }), NOW);
 
-    it("accepts a well-formed payload", () => {
-      expect(parse({}).safety_code).toBe("482-910");
+    it("accepts a well-formed payload with matching key-derived safety code", () => {
+      expect(parse({}).safety_code).toBe(derivedSafetyCode);
     });
 
     it.each([
@@ -159,6 +163,8 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
       ["16-byte host key", { host_x25519_pub_b64: Buffer.alloc(16).toString("base64") }, /32 bytes/],
       ["33-byte host key", { host_x25519_pub_b64: Buffer.alloc(33).toString("base64") }, /32 bytes/],
       ["bad safety code", { safety_code: "hello" }, /safety_code/],
+      ["missing safety code", { safety_code: undefined }, /missing "safety_code"/],
+      ["mismatched safety code", { safety_code: mismatchedSafetyCode }, /key-derived safety code/],
     ])("rejects %s", (_name, over, re) => {
       expect(() => parse(over)).toThrow(re);
     });
@@ -197,19 +203,21 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
   });
 
   it("validates pairing QR payloads and rejects malformed input", () => {
+    const keyB64 = Buffer.alloc(32, 1).toString("base64");
+    const expectedCode = deriveSafetyCodeFromHostKey(keyB64);
     const valid = parsePairingQrPayload(
       JSON.stringify({
         v: 1,
         host_id: "mac-1",
         relay_url: "wss://relay.gitpulse.dev/v1/tunnel/ws",
-        host_x25519_pub_b64: Buffer.alloc(32, 1).toString("base64"),
+        host_x25519_pub_b64: keyB64,
         pairing_token: Buffer.alloc(16, 2).toString("base64url"),
-        safety_code: "482-910",
+        safety_code: expectedCode,
         expires_at_ms: 1_000 + 60_000,
       }),
       1_000,
     );
-    expect(valid.safety_code).toBe("482-910");
+    expect(valid.safety_code).toBe(expectedCode);
 
     expect(() => parsePairingQrPayload("not-json")).toThrow(/not valid JSON/i);
     expect(() => parsePairingQrPayload(JSON.stringify({ v: 2 }))).toThrow(/Unsupported/i);

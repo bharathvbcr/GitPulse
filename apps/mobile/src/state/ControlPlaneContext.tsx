@@ -1,4 +1,13 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   WaylodeCrypto,
   type DevicePublicKeys,
@@ -29,11 +38,21 @@ import {
   assertNoLockScreenApproveActions,
   NOTIFICATION_CATEGORIES,
 } from "../../plugins/with-nse";
+import {
+  defaultPairedHostStorage,
+  validatePairedRelayHost,
+  type PairedHostStorage,
+} from "./pairedHostStorage";
 
 export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
+  readonly pairedHost: PairedRelayHost | null;
   readonly client: ControlPlaneClient;
+  readonly setPairedHost: (host: PairedRelayHost) => Promise<void>;
+  readonly clearPairedHost: () => Promise<void>;
+  readonly connect: () => void;
+  readonly disconnect: () => void;
   readonly launchNativeApprovalSheet: (
     ticket: ApprovalTicket,
   ) => Promise<NativeApprovalSheetOutcome>;
@@ -62,52 +81,82 @@ const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null)
 export function ControlPlaneProvider({
   relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
   pairedHost = null,
+  storage = defaultPairedHostStorage,
   children,
 }: {
   relayWsBaseUrl?: string;
   pairedHost?: PairedRelayHost | null;
+  storage?: PairedHostStorage;
   children: ReactNode;
 }) {
   assertSecureRelayUrl(relayWsBaseUrl);
 
   const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
+  const [activePairedHost, setActivePairedHost] = useState<PairedRelayHost | null>(pairedHost);
   const deviceIdRef = useRef("mobile-pending");
-  const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
+  const pairedHostRef = useRef<PairedRelayHost | null>(activePairedHost);
   const hostEpochRef = useRef(0);
 
-  pairedHostRef.current = pairedHost;
+  pairedHostRef.current = activePairedHost;
+
+  const effectiveRelayWsBaseUrl = activePairedHost?.relayUrl ?? relayWsBaseUrl;
+  assertSecureRelayUrl(effectiveRelayWsBaseUrl);
 
   const relayTransport = useMemo(
     () =>
       createNoiseRelayTransport({
-        relayBaseUrl: relayWsBaseUrl,
+        relayBaseUrl: effectiveRelayWsBaseUrl,
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
       }),
-    [relayWsBaseUrl],
+    [effectiveRelayWsBaseUrl],
   );
 
   const client = useMemo(
     () =>
       new ControlPlaneClient({
-        relayWsBaseUrl,
+        relayWsBaseUrl: effectiveRelayWsBaseUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
         transport: relayTransport,
       }),
-    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
+    [effectiveRelayWsBaseUrl, deviceKeys?.device_id, relayTransport],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
 
   useEffect(() => {
     hostEpochRef.current = client.getState().hostEpoch;
+    setState(client.getState());
     const unsub = client.subscribe((next) => {
       hostEpochRef.current = next.hostEpoch;
       setState(next);
     });
     return unsub;
   }, [client]);
+
+  // Hydrate persisted PairedRelayHost on mount unless a prop explicitly seeded one.
+  useEffect(() => {
+    if (pairedHost) {
+      setActivePairedHost(pairedHost);
+      return;
+    }
+    let active = true;
+    storage
+      .load()
+      .then((persisted) => {
+        if (active && persisted) {
+          pairedHostRef.current = persisted;
+          setActivePairedHost(persisted);
+        }
+      })
+      .catch(() => {
+        // Storage unavailable; stay unpaired until user pairs via QR.
+      });
+    return () => {
+      active = false;
+    };
+  }, [pairedHost, storage]);
 
   // Initialize hardware P-256 + Keychain/Keystore identity public keys (NEVER private bytes)
   useEffect(() => {
@@ -127,6 +176,45 @@ export function ControlPlaneProvider({
       active = false;
     };
   }, []);
+
+  // Automatically connect when both hardware device keys and a paired host exist.
+  useEffect(() => {
+    if (deviceKeys && activePairedHost) {
+      client.connect();
+      return () => {
+        client.disconnect();
+      };
+    }
+    client.disconnect();
+    return undefined;
+  }, [client, deviceKeys, activePairedHost]);
+
+  const setPairedHost = useCallback(
+    async (host: PairedRelayHost): Promise<void> => {
+      const validated = validatePairedRelayHost(host);
+      await storage.save(validated);
+      pairedHostRef.current = validated;
+      setActivePairedHost(validated);
+    },
+    [storage],
+  );
+
+  const clearPairedHost = useCallback(async (): Promise<void> => {
+    client.disconnect();
+    pairedHostRef.current = null;
+    setActivePairedHost(null);
+    await storage.clear();
+  }, [client, storage]);
+
+  const connect = useCallback(() => {
+    if (deviceKeys && pairedHostRef.current) {
+      client.connect();
+    }
+  }, [client, deviceKeys]);
+
+  const disconnect = useCallback(() => {
+    client.disconnect();
+  }, [client]);
 
   // Register lock-screen notification categories (Opus M1: Deny & Deny+Stop ONLY — NEVER Approve)
   // expo-notifications 58 presents a foreground notification (banner, list, sound) with no
@@ -190,7 +278,12 @@ export function ControlPlaneProvider({
     () => ({
       state,
       deviceKeys,
+      pairedHost: activePairedHost,
       client,
+      setPairedHost,
+      clearPairedHost,
+      connect,
+      disconnect,
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
         const outcome = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
@@ -248,7 +341,7 @@ export function ControlPlaneProvider({
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),
     }),
-    [state, deviceKeys, client],
+    [state, deviceKeys, activePairedHost, client, setPairedHost, clearPairedHost, connect, disconnect],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;
