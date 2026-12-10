@@ -158,19 +158,33 @@ pub fn build_request(input: &HookInput, wait: Duration) -> Option<RegisterApprov
     })
 }
 
+fn is_remote_state_active(state_dir: &Path) -> bool {
+    matches!(
+        crate::remote::tunnel::read_remote_approval_state(state_dir),
+        Ok(crate::remote::tunnel::RemoteApprovalState::Active { .. })
+    )
+}
+
 /// Executes `permission-bridge` against the default `approval-broker.sock`.
 /// Returns `Some(json)` only for a verified decision, or `None` for immediate
 /// bypass (exit `0`, empty stdout).
 ///
-/// Enforces `find_git_root` + `repository_trust::require` before touching any
-/// socket (Opus A1-8 / #39 P1).
+/// Enforces `find_git_root` + `repository_trust::require` and verifies that
+/// `remote-approval.state` is `Active` before touching any socket
+/// (Opus A1-8 / #39 P1 / R6).
 pub fn run(input: &HookInput) -> Option<String> {
     if !is_trusted_repo_cwd(&input.cwd) {
         return None;
     }
     let wait = wait_limit(crate::env_compat::var_compat(WAIT_ENV, LEGACY_WAIT_ENV).as_deref());
     let socket_path = default_socket_path()?;
-    run_against_socket_with_trust_check(input, &socket_path, wait, is_trusted_repo_cwd)
+    let state_dir = socket_path
+        .parent()
+        .map(Path::to_path_buf)
+        .or_else(crate::tool_config::default_config_dir)?;
+    run_against_socket_with_checks(input, &socket_path, wait, is_trusted_repo_cwd, || {
+        is_remote_state_active(&state_dir)
+    })
 }
 
 /// Executes `permission-bridge` against an explicit socket path, enforcing
@@ -186,7 +200,20 @@ fn run_against_socket_with_trust_check(
     wait: Duration,
     trust_check: impl Fn(&str) -> bool,
 ) -> Option<String> {
+    run_against_socket_with_checks(input, socket_path, wait, trust_check, || true)
+}
+
+fn run_against_socket_with_checks(
+    input: &HookInput,
+    socket_path: &Path,
+    wait: Duration,
+    trust_check: impl Fn(&str) -> bool,
+    remote_state_check: impl Fn() -> bool,
+) -> Option<String> {
     if !trust_check(&input.cwd) {
+        return None;
+    }
+    if !remote_state_check() {
         return None;
     }
     let request = build_request(input, wait)?;
@@ -456,6 +483,133 @@ mod tests {
                 |_| true
             ),
             None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_approval_state_precheck_bypasses_immediately_when_not_active_and_forwards_when_active(
+    ) {
+        use crate::remote::config::REMOTE_APPROVAL_STATE_FILE;
+        use crate::remote::tunnel::{write_remote_approval_state, RemoteApprovalState};
+
+        let dir = tempfile::Builder::new()
+            .prefix("gp-pb-st-")
+            .tempdir()
+            .unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let sock = base.join(SOCKET_NAME);
+
+        let presence = Arc::new(MockPresenceProvider::new(UserPresence::Away));
+        let keys = Arc::new(TrustedApprovalKeyStore::new());
+        crate::alerts::approval_broker::configure_test_trust_anchor(&keys);
+        let broker = Arc::new(
+            ApprovalBroker::new("host-pb-st", base.join("agent-mailbox"), presence, keys)
+                .with_repo_trust_checker(Arc::new(
+                    crate::alerts::approval_broker::MockRepoTrustChecker::new(true),
+                ))
+                .with_hold_ceiling(Duration::from_secs(30))
+                .with_presence_poll_interval(Duration::from_millis(10)),
+        );
+        broker.set_remote_approval_active(true);
+        let _server = ApprovalBrokerServer::bind_and_start(sock.clone(), broker.clone())
+            .expect("bind approval broker");
+
+        let input = sample_bash_input();
+
+        // 1. Missing state file -> immediate bypass without opening a broker ticket.
+        assert!(!is_remote_state_active(&base));
+        assert_eq!(
+            run_against_socket_with_checks(
+                &input,
+                &sock,
+                Duration::from_secs(5),
+                |_| true,
+                || is_remote_state_active(&base),
+            ),
+            None
+        );
+        assert!(broker.pending_tickets().is_empty());
+
+        // 2. ReleasedToNative -> immediate bypass without opening a broker ticket.
+        write_remote_approval_state(
+            &base,
+            &RemoteApprovalState::ReleasedToNative {
+                reason: "daemon_stopped".into(),
+                updated_at_ms: 1000,
+            },
+        )
+        .unwrap();
+        assert!(!is_remote_state_active(&base));
+        assert_eq!(
+            run_against_socket_with_checks(
+                &input,
+                &sock,
+                Duration::from_secs(5),
+                |_| true,
+                || is_remote_state_active(&base),
+            ),
+            None
+        );
+        assert!(broker.pending_tickets().is_empty());
+
+        // 3. Corrupt state file -> immediate bypass without opening a broker ticket.
+        std::fs::write(base.join(REMOTE_APPROVAL_STATE_FILE), b"corrupt").unwrap();
+        assert!(!is_remote_state_active(&base));
+        assert_eq!(
+            run_against_socket_with_checks(
+                &input,
+                &sock,
+                Duration::from_secs(5),
+                |_| true,
+                || is_remote_state_active(&base),
+            ),
+            None
+        );
+        assert!(broker.pending_tickets().is_empty());
+
+        // 4. Active state -> forwards to broker and applies decision.
+        write_remote_approval_state(
+            &base,
+            &RemoteApprovalState::Active {
+                host_device: "host-pb-st".into(),
+                host_epoch: 1,
+                revocation_version: 1,
+                updated_at_ms: 2000,
+            },
+        )
+        .unwrap();
+        assert!(is_remote_state_active(&base));
+
+        let sock_bg = sock.clone();
+        let base_bg = base.clone();
+        let input_bg = input.clone();
+        let handle = std::thread::spawn(move || {
+            run_against_socket_with_checks(
+                &input_bg,
+                &sock_bg,
+                Duration::from_secs(5),
+                |_| true,
+                || is_remote_state_active(&base_bg),
+            )
+        });
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || !broker.pending_tickets().is_empty()
+        ));
+        let ticket_id = broker.pending_tickets()[0].ticket_id.clone();
+        broker.resolve_in_process(&ticket_id, ApprovalDecision::AllowOnce, None);
+
+        let stdout = handle.join().unwrap().expect("expected allow json");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap(),
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": { "behavior": "allow" }
+                }
+            })
         );
     }
 }

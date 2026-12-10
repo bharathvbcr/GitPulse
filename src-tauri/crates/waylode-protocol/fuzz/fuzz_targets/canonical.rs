@@ -48,7 +48,17 @@ fuzz_target!(|data: &[u8]| {
         _ => ApprovalDecisionKind::DenyAndInterrupt,
     };
     let (issued, expires) = (timestamp(data, 0), timestamp(data, 8));
-    let _ = approval_signing_bytes(&f[0], &f[1], &f[2], kind, &f[3], issued, expires);
+    let step_up_confirmed = data.first().is_some_and(|b| b & 1 == 1);
+    let _ = approval_signing_bytes(
+        &f[0],
+        &f[1],
+        &f[2],
+        kind,
+        &f[3],
+        issued,
+        expires,
+        step_up_confirmed,
+    );
     let _ = steering_signing_bytes(&f[0], &f[1], &f[2], &f[3], &f[4], &f[5], issued, expires);
     if let Ok(value) = serde_json::from_str(&f[2]) {
         let _ = canonical_tool_input_bytes(&f[0], &value, &f[1]);

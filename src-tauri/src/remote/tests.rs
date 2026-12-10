@@ -40,7 +40,7 @@ use super::tunnel::{
     SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
     RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
-use super::{run_relay_mode, run_relay_with_trust_anchor};
+use super::{run_relay_config_with_trust_anchor, run_relay_mode, run_relay_with_trust_anchor};
 use crate::daemon_lock;
 use crate::procguard::LockedSpawn;
 use base64::Engine as _;
@@ -56,7 +56,8 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use waylode_protocol::canonical::{hex_decode, steering_text_sha256_hex};
 use waylode_protocol::crypto::{
-    ed25519_public_from_secret, sign_approval_decision_software, sign_steering_confirm_software,
+    ed25519_public_from_secret, sign_approval_decision_software,
+    sign_approval_decision_software_with_step_up, sign_steering_confirm_software,
     verify_relay_request, x25519_public_from_secret, RevocationPolicy,
 };
 use waylode_protocol::wire::MAX_CERT_TTL_SECS;
@@ -1285,7 +1286,7 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     );
 
     let make_decision = |cache_requested: bool, step_up: bool, nonce: &str| {
-        let signed = sign_approval_decision_software(
+        let signed = sign_approval_decision_software_with_step_up(
             &mob_p256_secret,
             "mob-iphone-1",
             "host-1",
@@ -1295,12 +1296,12 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             nonce,
             now,
             now + 60,
+            step_up,
         )
         .unwrap();
         ManviMobileDecision {
             signed,
             cache_requested,
-            step_up_confirmed: step_up,
         }
     };
 
@@ -1322,6 +1323,14 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
         ),
         Err(ManviTicketError::StepUpRequired)
     );
+
+    // Forging `step_up_confirmed = true` on a non-step-up P-256 signature MUST fail verification.
+    let mut forged_step_up = make_decision(false, false, "mn-forged");
+    forged_step_up.signed.step_up_confirmed = true;
+    assert!(matches!(
+        bridge.apply_mobile_decision(&forged_step_up, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::ProtocolVerificationFailed(_))
+    ));
 
     let grant = match bridge
         .apply_mobile_decision(
@@ -1602,6 +1611,7 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
         issued_at: appr_vec["issued_at"].as_i64().unwrap(),
         expires_at: appr_vec["expires_at"].as_i64().unwrap(),
         device_id: appr_vec["device_id"].as_str().unwrap().to_string(),
+        step_up_confirmed: false,
         sig_p256_der_b64: appr_vec["sig_p256_der_b64"].as_str().unwrap().to_string(),
     };
     let rev_policy = cache.enforced_policy(valid_at).unwrap();
@@ -1890,4 +1900,66 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(&target), 0o600);
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
+}
+
+#[test]
+fn enterprise_relay_loads_pinned_org_key_from_trust_anchor_or_cli_and_verifies_byoc_bundle() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = now_secs();
+    let org_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let org_verifying = org_signing.verifying_key();
+
+    let bundle = OrgPolicyBundle::sign(
+        &org_signing,
+        "org-acme",
+        Some("wss://relay.acme.example".into()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 3600,
+        "org-key-1",
+    );
+
+    let cfg = RemoteControlConfig {
+        tier: Tier::Enterprise,
+        remote_control_enabled: true,
+        relay_url: Some("wss://relay.acme.example".into()),
+        org_policy_bundle: Some(bundle),
+        ..Default::default()
+    };
+
+    // Without CLI key and without Keychain org key -> rejected with exit 1 (InvalidEnterpriseBundle).
+    let anchor_without_org = InMemoryTrustAnchor::unlocked([0x11; 32], [0x22; 32], [0x33; 32]);
+    assert_eq!(
+        run_relay_config_with_trust_anchor(dir.path(), &cfg, true, None, &anchor_without_org),
+        1
+    );
+
+    // With Keychain org key loaded from TrustAnchorProvider -> verifies bundle and exits 0.
+    let anchor_with_org = anchor_without_org
+        .clone()
+        .with_org_key(org_verifying.to_bytes());
+    assert_eq!(
+        run_relay_config_with_trust_anchor(dir.path(), &cfg, true, None, &anchor_with_org),
+        0
+    );
+
+    // With explicit CLI key even when Keychain has no org key -> verifies bundle and exits 0.
+    assert_eq!(
+        run_relay_config_with_trust_anchor(
+            dir.path(),
+            &cfg,
+            true,
+            Some(&org_verifying),
+            &anchor_without_org,
+        ),
+        0
+    );
+
+    // Weak Keychain org key (all zeros / small-order point) -> fails closed with exit 4.
+    let anchor_weak_org = anchor_without_org.with_org_key([0u8; 32]);
+    assert_eq!(
+        run_relay_config_with_trust_anchor(dir.path(), &cfg, true, None, &anchor_weak_org),
+        4
+    );
 }

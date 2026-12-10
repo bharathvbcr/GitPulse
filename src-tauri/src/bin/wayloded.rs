@@ -81,7 +81,7 @@ wayloded — Waylode attribution and remote relay daemon
 
 USAGE:
     wayloded [OPTIONS] <REPO>...
-    wayloded --relay [--once] [--config-dir <DIR>]
+    wayloded --relay [--once] [--config-dir <DIR>] [--org-key-b64 <BASE64>]
 
 Runs transcript and reflog catch-up for each repository on an interval, so the
 ledger keeps recording who changed what while the desktop app is closed.
@@ -99,6 +99,7 @@ OPTIONS:
     --once              Run one cycle (or relay preflight check) and exit
     --relay             Run in outbound-only remote control relay mode (paid opt-in)
     --config-dir <DIR>  Absolute config directory override for --relay mode
+    --org-key-b64 <B64> Base64-encoded 32-byte Enterprise Ed25519 org verifying key for --relay
     --version           Print version and exit
     --help              Print this message
 
@@ -162,6 +163,27 @@ struct Config {
 struct RelayCliConfig {
     once: bool,
     config_dir: Option<std::path::PathBuf>,
+    org_key: Option<ed25519_dalek::VerifyingKey>,
+}
+
+fn parse_org_key_b64(raw: &str) -> Result<ed25519_dalek::VerifyingKey, String> {
+    use base64::Engine as _;
+
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|e| format!("--org-key-b64 is not valid base64: {e}"))?;
+    let bytes: [u8; 32] = decoded.try_into().map_err(|v: Vec<u8>| {
+        format!(
+            "--org-key-b64 must decode to 32 bytes (got {} bytes)",
+            v.len()
+        )
+    })?;
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&bytes)
+        .map_err(|e| format!("--org-key-b64 is not a valid Ed25519 public key: {e}"))?;
+    if vk.is_weak() {
+        return Err("--org-key-b64: weak Ed25519 public key rejected".into());
+    }
+    Ok(vk)
 }
 
 /// What parsing the command line produced.
@@ -184,6 +206,7 @@ fn parse(argv: &[String]) -> Parsed {
     let mut once = false;
     let mut relay = false;
     let mut config_dir: Option<std::path::PathBuf> = None;
+    let mut org_key: Option<ed25519_dalek::VerifyingKey> = None;
     let mut i = 0;
 
     while i < argv.len() {
@@ -201,6 +224,18 @@ fn parse(argv: &[String]) -> Parsed {
                     return Parsed::Error(format!("--config-dir {raw:?} must be an absolute path"));
                 }
                 config_dir = Some(path);
+                i += 1;
+            }
+            "--org-key-b64" => {
+                let Some(raw) = argv.get(i + 1) else {
+                    return Parsed::Error(
+                        "--org-key-b64 needs a base64-encoded 32-byte Ed25519 public key".into(),
+                    );
+                };
+                match parse_org_key_b64(raw) {
+                    Ok(vk) => org_key = Some(vk),
+                    Err(err) => return Parsed::Error(err),
+                }
                 i += 1;
             }
             "--interval" => {
@@ -248,11 +283,18 @@ fn parse(argv: &[String]) -> Parsed {
         if interval_set {
             return Parsed::Error("--interval cannot be combined with --relay".into());
         }
-        return Parsed::Relay(RelayCliConfig { once, config_dir });
+        return Parsed::Relay(RelayCliConfig {
+            once,
+            config_dir,
+            org_key,
+        });
     }
 
     if config_dir.is_some() {
         return Parsed::Error("--config-dir is only valid with --relay".into());
+    }
+    if org_key.is_some() {
+        return Parsed::Error("--org-key-b64 is only valid with --relay".into());
     }
 
     if repos.is_empty() {
@@ -504,7 +546,11 @@ fn main() {
                     waylode_lib::procguard::exit(1);
                 }
             };
-            let code = waylode_lib::remote::run_relay_mode(&config_dir, relay_cfg.once, None);
+            let code = waylode_lib::remote::run_relay_mode(
+                &config_dir,
+                relay_cfg.once,
+                relay_cfg.org_key.as_ref(),
+            );
             waylode_lib::procguard::exit(code);
         }
         Parsed::Run(config) => {
@@ -1080,5 +1126,103 @@ mod tests {
                 || state_json.contains("keychain_locked"),
             "expected trust_anchor_unavailable or keychain_locked, got {state_json}"
         );
+    }
+
+    #[test]
+    fn parses_org_key_b64_and_rejects_invalid_weak_or_non_relay_usage() {
+        use base64::Engine as _;
+
+        let sk = ed25519_dalek::SigningKey::from_bytes(&[0x42u8; 32]);
+        let vk = sk.verifying_key();
+        let valid_b64 = base64::engine::general_purpose::STANDARD.encode(vk.to_bytes());
+
+        let Parsed::Relay(cfg) = parse(&args(&["--relay", "--once", "--org-key-b64", &valid_b64]))
+        else {
+            panic!("expected relay config with valid --org-key-b64");
+        };
+        assert_eq!(cfg.org_key, Some(vk));
+        assert!(USAGE.contains("--org-key-b64"));
+
+        // Missing value -> exit 2 error.
+        assert!(matches!(
+            parse(&args(&["--relay", "--org-key-b64"])),
+            Parsed::Error(_)
+        ));
+        // Invalid base64 -> exit 2 error.
+        assert!(matches!(
+            parse(&args(&["--relay", "--org-key-b64", "!!!not-base64!!!"])),
+            Parsed::Error(_)
+        ));
+        // Wrong length -> exit 2 error.
+        let short_b64 = base64::engine::general_purpose::STANDARD.encode([0x11u8; 16]);
+        assert!(matches!(
+            parse(&args(&["--relay", "--org-key-b64", &short_b64])),
+            Parsed::Error(_)
+        ));
+        // Weak Ed25519 key (small-order / identity point) -> exit 2 error.
+        let weak_b64 = base64::engine::general_purpose::STANDARD.encode([0u8; 32]);
+        assert!(matches!(
+            parse(&args(&["--relay", "--org-key-b64", &weak_b64])),
+            Parsed::Error(_)
+        ));
+        // Disallowed outside --relay -> exit 2 error.
+        assert!(matches!(
+            parse(&args(&["--org-key-b64", &valid_b64, &abs("repo")])),
+            Parsed::Error(_)
+        ));
+
+        // Enterprise bundle + BYOC relay URL passes evaluate_relay_gate when CLI org key is supplied.
+        let ent_dir = tempfile::tempdir().expect("enterprise config dir");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let bundle = waylode_lib::remote::config::OrgPolicyBundle::sign(
+            &sk,
+            "org-cli",
+            Some("wss://relay.cli-org.example".into()),
+            waylode_lib::remote::config::RemoteApprovalPolicy::StepUp,
+            false,
+            now - 60,
+            now + 3600,
+            "org-key-cli",
+        );
+        let ent = waylode_lib::remote::config::RemoteControlConfig {
+            tier: waylode_lib::remote::config::Tier::Enterprise,
+            remote_control_enabled: true,
+            relay_url: Some("wss://relay.cli-org.example".into()),
+            org_policy_bundle: Some(bundle),
+            keychain_access_group: "com.gitpulse.test.unprovisioned-org-group".into(),
+            ..Default::default()
+        };
+        std::fs::write(
+            ent_dir
+                .path()
+                .join(waylode_lib::remote::config::REMOTE_CONFIG_FILE),
+            serde_json::to_vec(&ent).unwrap(),
+        )
+        .unwrap();
+
+        // Without org key: fails in evaluate_relay_gate (exit 1) BEFORE reaching PlatformTrustAnchor
+        // (so remote-approval.state is not written).
+        assert_eq!(
+            waylode_lib::remote::run_relay_mode(ent_dir.path(), true, None),
+            1
+        );
+        assert!(!ent_dir
+            .path()
+            .join(waylode_lib::remote::config::REMOTE_APPROVAL_STATE_FILE)
+            .exists());
+
+        // With CLI org key: passes evaluate_relay_gate and reaches PlatformTrustAnchor
+        // (writing ReleasedToNative with trust_anchor_unavailable / keychain_locked).
+        assert_eq!(
+            waylode_lib::remote::run_relay_mode(ent_dir.path(), true, Some(&vk)),
+            4
+        );
+        assert!(ent_dir
+            .path()
+            .join(waylode_lib::remote::config::REMOTE_APPROVAL_STATE_FILE)
+            .exists());
     }
 }

@@ -835,6 +835,7 @@ pub struct ApprovalBroker {
     keys: Arc<TrustedApprovalKeyStore>,
     repo_trust: Arc<dyn RepoTrustChecker>,
     remote_approval_active: AtomicBool,
+    remote_state_dir: Option<PathBuf>,
     hold_ceiling: Duration,
     presence_poll_interval: Duration,
     book: Mutex<TicketBook>,
@@ -856,6 +857,7 @@ impl ApprovalBroker {
             keys,
             repo_trust: Arc::new(RealRepoTrustChecker),
             remote_approval_active: AtomicBool::new(false),
+            remote_state_dir: None,
             hold_ceiling: DEFAULT_HOLD_CEILING,
             presence_poll_interval: DEFAULT_PRESENCE_POLL,
             book: Mutex::new(TicketBook::default()),
@@ -884,6 +886,27 @@ impl ApprovalBroker {
     pub fn with_presence_poll_interval(mut self, interval: Duration) -> Self {
         self.presence_poll_interval = interval.max(Duration::from_millis(5));
         self
+    }
+
+    /// Configures the directory containing `remote-approval.state` so the broker
+    /// fails closed and releases active holds whenever the relay marks remote
+    /// approvals `ReleasedToNative` or the state file is missing/unreadable.
+    pub fn with_remote_state_dir(mut self, dir: PathBuf) -> Self {
+        self.remote_state_dir = Some(dir);
+        self
+    }
+
+    fn check_remote_state_active(&self) -> Result<(), String> {
+        let Some(state_dir) = &self.remote_state_dir else {
+            return Ok(());
+        };
+        match crate::remote::tunnel::read_remote_approval_state(state_dir) {
+            Ok(crate::remote::tunnel::RemoteApprovalState::Active { .. }) => Ok(()),
+            Ok(crate::remote::tunnel::RemoteApprovalState::ReleasedToNative { reason, .. }) => {
+                Err(format!("remote_released:{reason}"))
+            }
+            Err(_) => Err("remote_state_unreadable".to_owned()),
+        }
     }
 
     pub fn host_id(&self) -> &str {
@@ -1173,6 +1196,9 @@ impl ApprovalBroker {
                 reason: "remote_inactive".to_owned(),
             });
         }
+        if let Err(reason) = self.check_remote_state_active() {
+            return Err(HookBrokerReply::Bypass { reason });
+        }
         if let Err(reason) = self.keys.check_remote_readiness(wall_now_secs()) {
             return Err(HookBrokerReply::Bypass {
                 reason: reason.to_owned(),
@@ -1307,6 +1333,10 @@ impl ApprovalBroker {
                 break HookBrokerReply::Bypass {
                     reason: "remote_disabled".to_owned(),
                 };
+            }
+            if let Err(reason) = self.check_remote_state_active() {
+                self.transition_to_bypass(ticket_id, &reason);
+                break HookBrokerReply::Bypass { reason };
             }
             if let Err(reason) = self.keys.check_remote_readiness(wall_now_secs()) {
                 self.transition_to_bypass(ticket_id, reason);
@@ -2495,6 +2525,86 @@ mod tests {
             reply,
             HookBrokerReply::Bypass {
                 reason: "untrusted_repository".into()
+            }
+        );
+        assert!(broker.pending_tickets().is_empty());
+    }
+
+    #[test]
+    fn remote_approval_state_bypasses_when_not_active_and_releases_active_hold() {
+        use crate::remote::config::REMOTE_APPROVAL_STATE_FILE;
+        use crate::remote::tunnel::{write_remote_approval_state, RemoteApprovalState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let presence = Arc::new(MockPresenceProvider::new(UserPresence::Away));
+        let keys = Arc::new(TrustedApprovalKeyStore::new());
+        configure_test_trust_anchor(&keys);
+
+        let broker = Arc::new(
+            ApprovalBroker::new("host-state-1", dir.path().join("mailbox"), presence, keys)
+                .with_repo_trust_checker(Arc::new(MockRepoTrustChecker::new(true)))
+                .with_remote_state_dir(state_dir.clone())
+                .with_hold_ceiling(Duration::from_secs(30))
+                .with_presence_poll_interval(Duration::from_millis(10)),
+        );
+        broker.set_remote_approval_active(true);
+
+        // 1. Missing remote-approval.state fails closed as ReleasedToNative.
+        assert_eq!(
+            broker.register_and_wait_in_process(&bash_request("s-missing", "ls"), || false),
+            HookBrokerReply::Bypass {
+                reason: "remote_released:state_missing".into()
+            }
+        );
+
+        // 2. Corrupt/unreadable remote-approval.state fails closed.
+        std::fs::write(state_dir.join(REMOTE_APPROVAL_STATE_FILE), b"{not-json").unwrap();
+        assert_eq!(
+            broker.register_and_wait_in_process(&bash_request("s-corrupt", "ls"), || false),
+            HookBrokerReply::Bypass {
+                reason: "remote_state_unreadable".into()
+            }
+        );
+
+        // 3. Active state holds ticket; flipping to ReleasedToNative releases the hold via transition_to_bypass.
+        write_remote_approval_state(
+            &state_dir,
+            &RemoteApprovalState::Active {
+                host_device: "host-state-1".into(),
+                host_epoch: 1,
+                revocation_version: 1,
+                updated_at_ms: 1000,
+            },
+        )
+        .unwrap();
+
+        let broker_bg = broker.clone();
+        let handle = std::thread::spawn(move || {
+            broker_bg.register_and_wait_in_process(&bash_request("s-hold", "cargo test"), || false)
+        });
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || !broker.pending_tickets().is_empty()
+        ));
+
+        write_remote_approval_state(
+            &state_dir,
+            &RemoteApprovalState::ReleasedToNative {
+                reason: "ws_disconnect".into(),
+                updated_at_ms: 2000,
+            },
+        )
+        .unwrap();
+
+        let reply = handle.join().unwrap();
+        assert_eq!(
+            reply,
+            HookBrokerReply::Bypass {
+                reason: "remote_released:ws_disconnect".into()
             }
         );
         assert!(broker.pending_tickets().is_empty());

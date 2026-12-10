@@ -16,10 +16,11 @@ use waylode_protocol::canonical::{
 use waylode_protocol::crypto::{
     ed25519_public_from_secret, issue_device_certificate, issue_revocation_list, open_preview,
     relay_signing_message, revocation_signing_bytes, seal_preview_with_ephemeral,
-    sign_approval_decision_software, sign_relay_request, sign_steering_confirm_software,
-    verify_approval_decision, verify_device_certificate, verify_relay_request,
-    verify_revocation_list, verify_steering_confirm, x25519_public_from_secret,
-    EpochHandshakeReplayGuard, NoiseHandshake, RevocationPolicy, REPLAY_WINDOW_SIZE,
+    sign_approval_decision_software, sign_approval_decision_software_with_step_up,
+    sign_relay_request, sign_steering_confirm_software, verify_approval_decision,
+    verify_device_certificate, verify_relay_request, verify_revocation_list,
+    verify_steering_confirm, x25519_public_from_secret, EpochHandshakeReplayGuard, NoiseHandshake,
+    RevocationPolicy, REPLAY_WINDOW_SIZE,
 };
 use waylode_protocol::uniffi_api;
 use waylode_protocol::wire::{
@@ -251,6 +252,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         "nonce_abc",
         NOW - 5,
         NOW + 120,
+        false,
     )
     .expect("signing bytes");
     assert!(signing_bytes.starts_with(b"gitpulse-approval/v1\n{"));
@@ -1264,6 +1266,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
         app_vec["nonce"].as_str().unwrap(),
         app_vec["issued_at"].as_i64().unwrap(),
         app_vec["expires_at"].as_i64().unwrap(),
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -1431,4 +1434,141 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     )
     .unwrap();
     assert_eq!(re_signed, signed_steer);
+}
+
+#[test]
+fn kat_step_up_confirmed_is_bound_in_p256_signature_and_rejects_tampering() {
+    let (identity_pub, _host_cert, mobile_cert) = fixture_certs();
+    let input_hash = input_sha256_hex(
+        "Bash",
+        &json!({ "command": "git push origin main" }),
+        "/Users/dev/GitPulse",
+    )
+    .expect("input hash");
+    let rev_list = issue_revocation_list(&IDENTITY_SEED, 1, NOW - 30, NOW + 3600, vec![])
+        .expect("revocation list");
+    let policy = RevocationPolicy::Enforced {
+        list: &rev_list,
+        min_version: 1,
+    };
+
+    let bytes_without = approval_signing_bytes(
+        "dev_host_01",
+        "tkt_step_1",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_step_1",
+        NOW - 5,
+        NOW + 120,
+        false,
+    )
+    .expect("without step_up");
+    let bytes_with = approval_signing_bytes(
+        "dev_host_01",
+        "tkt_step_1",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_step_1",
+        NOW - 5,
+        NOW + 120,
+        true,
+    )
+    .expect("with step_up");
+    assert_ne!(bytes_without, bytes_with);
+    assert!(!String::from_utf8_lossy(&bytes_without).contains("step_up_confirmed"));
+    assert!(String::from_utf8_lossy(&bytes_with).contains(r#""step_up_confirmed":true"#));
+    assert_eq!(
+        uniffi_api::build_approval_signing_bytes(
+            "dev_host_01",
+            "tkt_step_1",
+            &input_hash,
+            ApprovalDecisionKind::AllowOnce,
+            "nonce_step_1",
+            NOW - 5,
+            NOW + 120,
+            true,
+        )
+        .expect("ffi signing bytes"),
+        bytes_with
+    );
+
+    let signed_step_up = sign_approval_decision_software_with_step_up(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "tkt_step_1",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_step_1",
+        NOW - 5,
+        NOW + 120,
+        true,
+    )
+    .expect("signed step-up");
+    assert!(signed_step_up.step_up_confirmed);
+    assert!(serde_json::to_string(&signed_step_up)
+        .unwrap()
+        .contains(r#""step_up_confirmed":true"#));
+
+    let verdict = verify_approval_decision(
+        &signed_step_up,
+        &mobile_cert,
+        &identity_pub,
+        "dev_host_01",
+        "tkt_step_1",
+        &input_hash,
+        policy,
+        NOW,
+    )
+    .expect("valid step-up approval");
+    assert_eq!(verdict, ApprovalDecisionKind::AllowOnce);
+
+    // Tampering step_up_confirmed from true -> false MUST fail signature verification.
+    let mut downgraded = signed_step_up.clone();
+    downgraded.step_up_confirmed = false;
+    assert!(matches!(
+        verify_approval_decision(
+            &downgraded,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_step_1",
+            &input_hash,
+            policy,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
+
+    // Tampering step_up_confirmed from false -> true MUST fail signature verification.
+    let mut forged = sign_approval_decision_software(
+        &MOBILE_P256_SECRET,
+        "dev_mobile_01",
+        "dev_host_01",
+        "tkt_step_1",
+        &input_hash,
+        ApprovalDecisionKind::AllowOnce,
+        "nonce_step_2",
+        NOW - 5,
+        NOW + 120,
+    )
+    .expect("signed non-step-up");
+    assert!(!forged.step_up_confirmed);
+    assert!(!serde_json::to_string(&forged)
+        .unwrap()
+        .contains("step_up_confirmed"));
+    forged.step_up_confirmed = true;
+    assert!(matches!(
+        verify_approval_decision(
+            &forged,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_step_1",
+            &input_hash,
+            policy,
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
 }
