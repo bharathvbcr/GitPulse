@@ -51,6 +51,9 @@ workspace tabs.
   `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence`,
   `devmap_blast`, `devmap_suspects`, `devmap_doc_drift`), or pair standalone
   `devmap mcp` with `WAYLODE_MCP_NO_DEVMAP=1` for the full 24-tool catalog.
+  Calling one of the other upstream `devmap_*` tools on `waylode-mcp` returns
+  an in-band tool error (`isError: true`) naming the matching `devmap` CLI
+  command; use that CLI command or the standalone server for those.
   Preview needs the parse frontend: when `waylode-mcp` reports it unavailable,
   use `devmap preview` or the global `devmap mcp` server.
 - If DevMap is unavailable or stale, state the reason and use source inspection
