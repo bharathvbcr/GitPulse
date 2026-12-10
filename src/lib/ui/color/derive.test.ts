@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ACCENTS } from "../accents";
 import {
+  MUTED_ACCENT_TINT_ALPHA,
+  MUTED_WARN_TINT_ALPHA,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SHIPPED_LADDER,
@@ -157,6 +159,28 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
     ] as const) {
       for (const surface of surfaces) {
         expect(contrastRatio(triplet(tokens[key]), surface), `${key} on ${surface}`).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    }
+  });
+
+  it("keeps muted and faint text at 4.5:1 on 12% accent and 6% warn tints over every surface", () => {
+    const over = (fg: Rgb, bg: Rgb, alpha: number): Rgb => [
+      fg[0] * alpha + bg[0] * (1 - alpha),
+      fg[1] * alpha + bg[1] * (1 - alpha),
+      fg[2] * alpha + bg[2] * (1 - alpha),
+    ];
+    for (const overrides of [{}, { accent: "#ffe08a" }, { base: appearance === "dark" ? "#1a0f14" : "#f7f3ee" }]) {
+      const { tokens } = derive(appearance, overrides);
+      const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(tokens[key as TokenKey]));
+      const accent = triplet(tokens["--c-accent"]);
+      const warn = triplet(tokens["--c-warn"]);
+      const muted = triplet(tokens["--c-text-muted"]);
+      const faint = triplet(tokens["--c-text-faint"]);
+      for (const surface of surfaces) {
+        for (const tint of [over(accent, surface, MUTED_ACCENT_TINT_ALPHA), over(warn, surface, MUTED_WARN_TINT_ALPHA)]) {
+          expect(contrastRatio(muted, tint), `muted on ${tint}`).toBeGreaterThanOrEqual(TEXT_MIN);
+          expect(contrastRatio(faint, tint), `faint on ${tint}`).toBeGreaterThanOrEqual(TEXT_MIN);
+        }
       }
     }
   });

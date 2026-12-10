@@ -1,10 +1,18 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
+import { TAB_COLORS, TAB_COLOR_INK, TAB_COLOR_ON_INK } from "../repos/tabColors";
 import { ACCENTS } from "./accents";
 import { TEXT_MIN } from "./color/guard";
-import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import {
+  MUTED_ACCENT_TINT_ALPHA,
+  MUTED_WARN_TINT_ALPHA,
+  SHIPPED_BASE_HEX,
+  SHIPPED_CONTRAST,
+  deriveTokens,
+  type TokenKey,
+} from "./color/derive";
+import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -124,6 +132,21 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
     });
 
+    it("keeps muted and faint text at 4.5:1 on 12% accent and 6% warn tints over every surface", () => {
+      const accent = triplet(theme, "c-accent");
+      const warn = triplet(theme, "c-warn");
+      const muted = triplet(theme, "c-text-muted");
+      const faint = triplet(theme, "c-text-faint");
+      for (const surface of surfaces) {
+        const accentTint = over(accent, surface, MUTED_ACCENT_TINT_ALPHA);
+        const warnTint = over(warn, surface, MUTED_WARN_TINT_ALPHA);
+        expect(contrastRatio(muted, accentTint)).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(contrastRatio(faint, accentTint)).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(contrastRatio(muted, warnTint)).toBeGreaterThanOrEqual(TEXT_MIN);
+        expect(contrastRatio(faint, warnTint)).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    });
+
     it.each([...ROLES, "accent"])("keeps the ink on a %s fill at 4.5:1", (role) => {
       expect(contrastRatio(triplet(theme, `c-on-${role}`), triplet(theme, `c-${role}`))).toBeGreaterThanOrEqual(TEXT_MIN);
     });
@@ -236,6 +259,24 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       for (const name of names) {
         // The key is built from a name this test wrote, so a typo fails as undefined.
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
+      }
+    });
+  });
+
+  describe("TAB_COLOR_INK and TAB_COLOR_ON_INK monogram pairs", () => {
+    it.each(TAB_COLORS)("keeps %s tile initials at 4.5:1 or higher", (color) => {
+      const fill = parseHex(TAB_COLOR_INK[color]);
+      const ink = parseHex(TAB_COLOR_ON_INK[color]);
+      expect(fill, `TAB_COLOR_INK.${color}`).not.toBeNull();
+      expect(ink, `TAB_COLOR_ON_INK.${color}`).not.toBeNull();
+      expect(contrastRatio(ink!, fill!)).toBeGreaterThanOrEqual(TEXT_MIN);
+    });
+
+    it("consumes TAB_COLOR_ON_INK instead of hardcoded text-white in RepoLogo and RepoLogoChoices", () => {
+      for (const file of ["../components/RepoLogo.svelte", "../components/RepoLogoChoices.svelte"]) {
+        const source = readFileSync(new URL(file, import.meta.url), "utf8");
+        expect(source, file).toContain("TAB_COLOR_ON_INK[tile]");
+        expect(source, file).not.toMatch(/\btext-white\b/);
       }
     });
   });

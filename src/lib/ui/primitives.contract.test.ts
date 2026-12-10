@@ -287,3 +287,27 @@ describe("gp-check contrast, both themes", () => {
     });
   });
 });
+
+describe("semantic opaque states (no non-disabled opacity dimming on text containers)", () => {
+  it("styles recent Fleet rows with opaque tokens instead of opacity-60", () => {
+    const source = readFileSync(new URL("../components/FleetView.svelte", import.meta.url), "utf8");
+    const rowBlock = source.slice(source.indexOf("{#snippet repoRow"), source.indexOf('data-testid="fleet-row"'));
+    expect(rowBlock).not.toMatch(/\bopacity-(?:[1-9]\d?)\b/);
+  });
+
+  it("uses opaque text tokens rather than opacity dimming on ConflictEditor and ConflictComparison spans", () => {
+    const editor = readFileSync(new URL("../components/ConflictEditor.svelte", import.meta.url), "utf8");
+    const comparison = readFileSync(new URL("../components/ConflictComparison.svelte", import.meta.url), "utf8");
+
+    // Strip `:disabled` rules before checking for CSS `opacity: <fraction>` dimming on text.
+    const nonDisabledRules = (source: string): string[] => {
+      const style = source.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? "";
+      return style
+        .split("\n")
+        .filter((line) => !line.includes(":disabled") && /\bopacity\s*:\s*(?:0?\.\d+)\b/.test(line));
+    };
+
+    expect(nonDisabledRules(editor), "ConflictEditor.svelte non-disabled opacity rules").toEqual([]);
+    expect(nonDisabledRules(comparison), "ConflictComparison.svelte non-disabled opacity rules").toEqual([]);
+  });
+});
