@@ -588,6 +588,72 @@ pub(crate) fn resolve_registered_worktree(base_root: &Path, candidate: &str) -> 
     Some(cand_id.checkout.path)
 }
 
+/// A canonical directory resolved to the registered worktree that contains it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedWorktreeTarget {
+    /// Canonical root of the registered worktree containing `target`.
+    pub(crate) root: PathBuf,
+    /// Canonical target directory (`target == root` when pointing at the root).
+    pub(crate) target: PathBuf,
+}
+
+/// Resolves `candidate` (absolute, or relative to `from_dir`) to the registered
+/// worktree of `base_root`'s repository that contains it.
+///
+/// Walks ancestors of the canonical target directory until the innermost `.git`
+/// entry is found, then delegates to [`resolve_registered_worktree`] so symlink
+/// rejection on `.git`, backpointer verification, and persisted common-dir
+/// equality are preserved. Targets inside `.git`, nested separate repositories,
+/// symlinked `.git` entries, bare repositories, and non-directories return
+/// `None`.
+pub(crate) fn resolve_registered_worktree_containing(
+    base_root: &Path,
+    from_dir: &Path,
+    candidate: &str,
+) -> Option<ResolvedWorktreeTarget> {
+    if candidate.is_empty()
+        || candidate.starts_with('~')
+        || candidate.chars().any(char::is_control)
+        || candidate.contains('$')
+        || candidate.contains('`')
+    {
+        return None;
+    }
+    let raw_target = if Path::new(candidate).is_absolute() {
+        PathBuf::from(candidate)
+    } else {
+        from_dir.join(candidate)
+    };
+    let canon_target = raw_target.canonicalize().ok()?;
+    if !canon_target.is_dir() {
+        return None;
+    }
+    for ancestor in canon_target.ancestors() {
+        let dotgit = ancestor.join(".git");
+        let Ok(dotgit_meta) = fs::symlink_metadata(&dotgit) else {
+            continue;
+        };
+        if dotgit_meta.file_type().is_symlink() || (!dotgit_meta.is_dir() && !dotgit_meta.is_file())
+        {
+            return None;
+        }
+        let root = resolve_registered_worktree(base_root, ancestor.to_str()?)?;
+        if canon_target
+            .strip_prefix(&root)
+            .ok()
+            .and_then(|rel| rel.components().next())
+            == Some(std::path::Component::Normal(std::ffi::OsStr::new(".git")))
+        {
+            return None;
+        }
+        return Some(ResolvedWorktreeTarget {
+            root,
+            target: canon_target,
+        });
+    }
+    None
+}
+
 /// Where a repository's approval is stored.
 ///
 /// The filename is FNV-1a 64 over the path's OS bytes. These hashes are only
@@ -5296,7 +5362,63 @@ mod tests {
                 resolve_registered_worktree(&canon_main, "../symlinked-wt"),
                 None
             );
+            let symlinked_sub = symlinked.join("sub");
+            fs::create_dir_all(&symlinked_sub).unwrap();
+            assert_eq!(
+                resolve_registered_worktree_containing(
+                    &canon_main,
+                    &canon_main,
+                    "../symlinked-wt/sub"
+                ),
+                None
+            );
         }
+
+        // resolve_registered_worktree_containing walks ancestors to registered worktree root.
+        let canon_wt_b_sub = wt_b.join("sub").canonicalize().unwrap();
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, "../wt-b"),
+            Some(ResolvedWorktreeTarget {
+                root: canon_wt_b.clone(),
+                target: canon_wt_b.clone(),
+            })
+        );
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, "../wt-b/sub"),
+            Some(ResolvedWorktreeTarget {
+                root: canon_wt_b.clone(),
+                target: canon_wt_b_sub.clone(),
+            })
+        );
+        // Chained relative navigation from a subdirectory back to the sibling root.
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_wt_b_sub, ".."),
+            Some(ResolvedWorktreeTarget {
+                root: canon_wt_b.clone(),
+                target: canon_wt_b.clone(),
+            })
+        );
+        // Targets inside .git or separate nested repositories are rejected.
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, ".git"),
+            None
+        );
+        assert_eq!(
+            resolve_registered_worktree_containing(&canon_main, &canon_main, ".git/objects"),
+            None
+        );
+        let nested_other = wt_b.join("nested-other");
+        let nested_sub = nested_other.join("deep");
+        fs::create_dir_all(&nested_sub).unwrap();
+        git(&nested_other, &["init", "-b", "main"]);
+        assert_eq!(
+            resolve_registered_worktree_containing(
+                &canon_main,
+                &canon_main,
+                "../wt-b/nested-other/deep"
+            ),
+            None
+        );
     }
 
     #[test]
