@@ -3049,3 +3049,102 @@ fn an_op_record_that_goes_unanswered_after_the_send_is_sent_unanswered() {
     release_tx.send(()).unwrap();
     drop(owner);
 }
+
+#[test]
+fn browser_orchestrate_round_trips_and_refuses_when_unattached() {
+    let dir = profile();
+    let owner = primary(dir.path());
+    let socket = Paths::in_dir(&dir.path().canonicalize().unwrap()).socket;
+    let connect = || Secondary::connect(&socket).ok().expect("reach the owner");
+
+    let list_call = crate::browser::orchestrate::BrowserOrchestrateCall::List {
+        repo_path: "/tmp/repo".into(),
+    };
+    let unattached = connect()
+        .browser_orchestrate("b-1", list_call.clone())
+        .expect_err("unattached sink must refuse");
+    assert!(unattached.contains("not attached"), "{unattached}");
+
+    owner.attach_browser_orchestrate(Arc::new(|call| match call {
+        crate::browser::orchestrate::BrowserOrchestrateCall::List { repo_path } => {
+            Ok(serde_json::json!({ "repo": repo_path, "panes": [] }))
+        }
+        other => Err(format!("unexpected call: {other:?}")),
+    }));
+
+    let reply = connect()
+        .browser_orchestrate("b-2", list_call)
+        .expect("browser orchestrate answered");
+    assert_eq!(reply["repo"], "/tmp/repo");
+    assert_eq!(reply["panes"], serde_json::json!([]));
+    assert_eq!(PROTOCOL, 1, "protocol version stays 1");
+    drop(owner);
+}
+
+#[test]
+fn browser_orchestrate_respects_its_own_budget_without_starving_gate() {
+    let dir = profile();
+    let owner = primary(dir.path());
+    let socket = Paths::in_dir(&dir.path().canonicalize().unwrap()).socket;
+    let entered = Arc::new(AtomicUsize::new(0));
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+
+    let entered_sink = Arc::clone(&entered);
+    let release_sink = Arc::clone(&release_rx);
+    owner.attach_browser_orchestrate(Arc::new(move |_| {
+        entered_sink.fetch_add(1, Ordering::AcqRel);
+        let _ = release_sink.lock().unwrap().recv();
+        Ok(serde_json::json!({ "ok": true }))
+    }));
+    owner.attach_gate(Arc::new(|_, _| Ok(serde_json::json!({ "allow": true }))));
+
+    let mut holders = Vec::new();
+    for i in 0..MAX_BROWSER_HANDLERS {
+        let sock = socket.clone();
+        holders.push(std::thread::spawn(move || {
+            let conn = Secondary::connect(&sock).ok().expect("reach the owner");
+            conn.browser_orchestrate(
+                &format!("b-hold-{i}"),
+                crate::browser::orchestrate::BrowserOrchestrateCall::Close {
+                    repo_path: "/tmp/repo".into(),
+                    pane_id: format!("pane-{i}"),
+                },
+            )
+        }));
+    }
+
+    let wait_until = Instant::now() + Duration::from_secs(5);
+    while entered.load(Ordering::Acquire) < MAX_BROWSER_HANDLERS && Instant::now() < wait_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(entered.load(Ordering::Acquire), MAX_BROWSER_HANDLERS);
+
+    let busy = Secondary::connect(&socket)
+        .ok()
+        .expect("reach the owner")
+        .browser_orchestrate(
+            "b-overflow",
+            crate::browser::orchestrate::BrowserOrchestrateCall::Close {
+                repo_path: "/tmp/repo".into(),
+                pane_id: "pane-overflow".into(),
+            },
+        )
+        .expect_err("past MAX_BROWSER_HANDLERS must refuse busy");
+    assert!(is_busy_refusal(&busy), "expected busy refusal, got: {busy}");
+
+    let gate_reply = Secondary::connect(&socket)
+        .ok()
+        .expect("reach the owner")
+        .gate(&gate_request("g-during-browser"), Duration::from_secs(3))
+        .expect("gate must not be starved by browser orchestration");
+    assert_eq!(gate_reply["allow"], true);
+
+    for _ in 0..MAX_BROWSER_HANDLERS {
+        let _ = release_tx.send(());
+    }
+    for h in holders {
+        assert!(h.join().unwrap().is_ok());
+    }
+    drop(owner);
+}

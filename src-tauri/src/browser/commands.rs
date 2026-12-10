@@ -34,6 +34,7 @@ pub async fn cmd_browser_open(
     id: String,
     url: String,
     bounds: Bounds,
+    repo_path: Option<String>,
 ) -> Result<(), String> {
     validate_id(&id)?;
     bounds.validate()?;
@@ -50,7 +51,19 @@ pub async fn cmd_browser_open(
         .ok()
         .flatten()
     };
-    imp::open(app, id, url, bounds, unreachable).await
+    let canonical_repo = repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| crate::engine::git_cli::find_git_root(std::path::Path::new(raw)))
+        .map(|root| root.to_string_lossy().into_owned());
+    let bind_app = app.clone();
+    let bind_id = id.clone();
+    imp::open(app, id, url, bounds, unreachable).await?;
+    if let Some(repo) = canonical_repo {
+        let _ = imp::bind_repo(bind_app, bind_id, repo).await;
+    }
+    Ok(())
 }
 
 /// Moves or resizes session `id`'s pane.
@@ -233,6 +246,13 @@ mod imp {
         .await
     }
 
+    pub async fn bind_repo(app: AppHandle, id: String, repo_path: String) -> Result<(), String> {
+        on_main_thread(app, move |_| {
+            browser::bind_repo(&id, repo_path).map_err(text)
+        })
+        .await
+    }
+
     pub async fn set_bounds(app: AppHandle, id: String, bounds: Bounds) -> Result<(), String> {
         on_main_thread(app, move |_| browser::set_bounds(&id, bounds).map_err(text)).await
     }
@@ -252,9 +272,13 @@ mod imp {
     ) -> Result<(), String> {
         report(&app, unreachable);
         on_main_thread(app, move |_| {
-            browser::with_webview(&id, |webview| webview.load_url(&url))
+            let res = browser::with_webview(&id, |webview| webview.load_url(&url))
                 .map_err(text)?
-                .map_err(|e| format!("the page could not be loaded: {e}"))
+                .map_err(|e| format!("the page could not be loaded: {e}"));
+            if res.is_ok() {
+                let _ = browser::update_url(&id, &url);
+            }
+            res
         })
         .await
     }
@@ -387,6 +411,9 @@ mod imp {
         _: Bounds,
         _: Option<PaneEvent>,
     ) -> Result<(), String> {
+        Err(UNSUPPORTED.into())
+    }
+    pub async fn bind_repo(_: AppHandle, _: String, _: String) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
     pub async fn set_bounds(_: AppHandle, _: String, _: Bounds) -> Result<(), String> {

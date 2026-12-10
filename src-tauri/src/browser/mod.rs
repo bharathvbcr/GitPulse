@@ -56,6 +56,7 @@
 #[cfg(feature = "gui")]
 pub mod commands;
 pub mod local_servers;
+pub mod orchestrate;
 pub mod policy;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
@@ -63,8 +64,9 @@ mod pane;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
-    close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
-    snapshot_png, with_webview, EventSink,
+    bind_repo, close, close_all, eval_client_world, find_for_repo_and_url, inspect_point, is_open,
+    list_for_repo, open, open_count, open_with_repo, set_bounds, set_visible, snapshot_png,
+    store_patch_revert, take_patch_revert, update_url, verify_owner, with_webview, EventSink,
 };
 
 use serde::{Deserialize, Serialize};

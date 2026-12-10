@@ -351,7 +351,7 @@
     const at = bounds ?? { x: 0, y: 0, width: 0, height: 0 };
     try {
       await send(async () => {
-        await browserIpc.open(tabId, url, at);
+        await browserIpc.open(tabId, url, at, get(currentRepoPath));
         // wry shows a new view at once; hide it again if it should not be.
         opened = true;
         sentBounds = at;

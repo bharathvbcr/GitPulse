@@ -2,27 +2,41 @@
 //! window's content, keyed by session id and owned by the main thread. See the
 //! module docs in `browser/mod.rs` for why they are raw wry.
 
+use super::orchestrate::{BrowserPaneInfo, BrowserPatchRevertSpec};
 use super::{
     cap, policy, Bounds, BrowserError, PageEvent, PaneEvent, MAX_PANES, MAX_TITLE_CHARS,
     MAX_URL_CHARS,
 };
 use objc2::MainThreadMarker;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use wry::dpi::{LogicalPosition, LogicalSize};
 use wry::{
     NewWindowResponse, PageLoadEvent, Rect, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
 };
 
+/// Maximum stored patch revert handles per pane so memory stays bounded.
+const MAX_PATCH_REVERTS_PER_PANE: usize = 64;
+
 /// Where a pane reports what its page did.
 pub type EventSink = Arc<dyn Fn(PaneEvent) + Send + Sync>;
+
+struct PaneEntry {
+    webview: WebView,
+    repo_path: Option<String>,
+    url: String,
+    title: String,
+    patch_order: VecDeque<String>,
+    patches: HashMap<String, BrowserPatchRevertSpec>,
+}
 
 thread_local! {
     // AppKit views are main-thread only and `WebView` is neither `Send` nor
     // `Sync`, so the panes live in the main thread's own map and every entry
     // point checks it is running there.
-    static PANES: RefCell<HashMap<String, WebView>> = RefCell::new(HashMap::new());
+    static PANES: RefCell<HashMap<String, PaneEntry>> = RefCell::new(HashMap::new());
 }
 
 fn main_thread() -> Result<MainThreadMarker, BrowserError> {
@@ -82,6 +96,15 @@ fn builder(
         })
         .with_on_page_load_handler(move |event, url| {
             let url = cap(&url, MAX_URL_CHARS);
+            if main_thread().is_ok() {
+                PANES.with(|panes| {
+                    if let Ok(mut map) = panes.try_borrow_mut() {
+                        if let Some(entry) = map.get_mut(&load_id) {
+                            entry.url = url.clone();
+                        }
+                    }
+                });
+            }
             let event = match event {
                 PageLoadEvent::Started => PageEvent::Loading { url },
                 PageLoadEvent::Finished => PageEvent::Loaded { url },
@@ -89,12 +112,17 @@ fn builder(
             on_load(event, &load_id);
         })
         .with_document_title_changed_handler(move |title| {
-            on_title(
-                PageEvent::Title {
-                    title: cap(&title, MAX_TITLE_CHARS),
-                },
-                &title_id,
-            );
+            let title = cap(&title, MAX_TITLE_CHARS);
+            if main_thread().is_ok() {
+                PANES.with(|panes| {
+                    if let Ok(mut map) = panes.try_borrow_mut() {
+                        if let Some(entry) = map.get_mut(&title_id) {
+                            entry.title = title.clone();
+                        }
+                    }
+                });
+            }
+            on_title(PageEvent::Title { title }, &title_id);
         })
         .with_on_web_content_process_terminate_handler(move || {
             on_terminate(PageEvent::Terminated, &terminate_id);
@@ -112,6 +140,19 @@ pub fn open(
     url: &str,
     bounds: Bounds,
     sink: Option<EventSink>,
+) -> Result<(), BrowserError> {
+    open_with_repo(window, id, url, bounds, sink, None)
+}
+
+/// Opens pane `id` on `window` at `bounds`, showing `url`, reporting its page
+/// to `sink`, and binding it to canonical repository path `repo_path`. Main thread only.
+pub fn open_with_repo(
+    window: &tauri::WebviewWindow,
+    id: &str,
+    url: &str,
+    bounds: Bounds,
+    sink: Option<EventSink>,
+    repo_path: Option<String>,
 ) -> Result<(), BrowserError> {
     main_thread()?;
     let url = policy::check_loopback(url).map_err(BrowserError::Refused)?;
@@ -138,15 +179,146 @@ pub fn open(
             // SAFETY: `webview.webview()` is a live `WKWebView` on the AppKit main thread.
             let _ = unsafe { crate::desktop::webview_perf::unlock_wkwebview_120hz(raw) };
         }
-        panes.borrow_mut().insert(id.to_owned(), webview);
+        panes.borrow_mut().insert(
+            id.to_owned(),
+            PaneEntry {
+                webview,
+                repo_path,
+                url: url.to_string(),
+                title: String::new(),
+                patch_order: VecDeque::new(),
+                patches: HashMap::new(),
+            },
+        );
         Ok(())
+    })
+}
+
+/// Binds an open pane `id` to its canonical `repo_path`. Main thread only.
+pub fn bind_repo(id: &str, repo_path: String) -> Result<(), BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| {
+        let mut panes = panes.borrow_mut();
+        let entry = panes.get_mut(id).ok_or(BrowserError::NotOpen)?;
+        entry.repo_path = Some(repo_path);
+        Ok(())
+    })
+}
+
+/// Updates the tracked loopback URL for pane `id` after navigation. Main thread only.
+pub fn update_url(id: &str, url: &str) -> Result<(), BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| {
+        let mut panes = panes.borrow_mut();
+        let entry = panes.get_mut(id).ok_or(BrowserError::NotOpen)?;
+        entry.url = cap(url, MAX_URL_CHARS);
+        Ok(())
+    })
+}
+
+/// Lists all open panes owned by canonical `repo_path`. Main thread only.
+pub fn list_for_repo(repo_path: &str) -> Result<Vec<BrowserPaneInfo>, BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| {
+        let mut out: Vec<BrowserPaneInfo> = panes
+            .borrow()
+            .iter()
+            .filter(|(_, entry)| entry.repo_path.as_deref() == Some(repo_path))
+            .map(|(id, entry)| BrowserPaneInfo {
+                pane_id: id.clone(),
+                repo_path: repo_path.to_owned(),
+                url: entry.url.clone(),
+                title: entry.title.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
+        Ok(out)
+    })
+}
+
+/// Finds an existing open pane owned by `repo_path` on `url`. Main thread only.
+pub fn find_for_repo_and_url(
+    repo_path: &str,
+    url: &str,
+) -> Result<Option<BrowserPaneInfo>, BrowserError> {
+    main_thread()?;
+    let target = policy::check_loopback(url)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| url.to_owned());
+    PANES.with(|panes| {
+        Ok(panes
+            .borrow()
+            .iter()
+            .find(|(_, entry)| entry.repo_path.as_deref() == Some(repo_path) && entry.url == target)
+            .map(|(id, entry)| BrowserPaneInfo {
+                pane_id: id.clone(),
+                repo_path: repo_path.to_owned(),
+                url: entry.url.clone(),
+                title: entry.title.clone(),
+            }))
+    })
+}
+
+/// Verifies pane `id` exists and is owned by canonical `repo_path`.
+/// Returns `BrowserError::NotOpen` for both missing and foreign-worktree panes.
+pub fn verify_owner(id: &str, repo_path: &str) -> Result<BrowserPaneInfo, BrowserError> {
+    main_thread()?;
+    PANES.with(|panes| {
+        let panes = panes.borrow();
+        let entry = panes.get(id).ok_or(BrowserError::NotOpen)?;
+        if entry.repo_path.as_deref() != Some(repo_path) {
+            return Err(BrowserError::NotOpen);
+        }
+        Ok(BrowserPaneInfo {
+            pane_id: id.to_owned(),
+            repo_path: repo_path.to_owned(),
+            url: entry.url.clone(),
+            title: entry.title.clone(),
+        })
+    })
+}
+
+/// Stores a revert handle for a declarative patch applied to pane `id`. Main thread only.
+pub fn store_patch_revert(id: &str, spec: BrowserPatchRevertSpec) -> Result<String, BrowserError> {
+    main_thread()?;
+    static PATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+    let handle = format!("patch-{}", PATCH_SEQ.fetch_add(1, Ordering::Relaxed));
+    PANES.with(|panes| {
+        let mut panes = panes.borrow_mut();
+        let entry = panes.get_mut(id).ok_or(BrowserError::NotOpen)?;
+        while entry.patch_order.len() >= MAX_PATCH_REVERTS_PER_PANE {
+            if let Some(oldest) = entry.patch_order.pop_front() {
+                entry.patches.remove(&oldest);
+            }
+        }
+        entry.patch_order.push_back(handle.clone());
+        entry.patches.insert(handle.clone(), spec);
+        Ok(handle)
+    })
+}
+
+/// Removes and returns the stored revert record for `handle` on pane `id`. Main thread only.
+pub fn take_patch_revert(id: &str, handle: &str) -> Option<BrowserPatchRevertSpec> {
+    main_thread().ok()?;
+    PANES.with(|panes| {
+        let mut panes = panes.borrow_mut();
+        let entry = panes.get_mut(id)?;
+        let spec = entry.patches.remove(handle)?;
+        entry.patch_order.retain(|h| h != handle);
+        Some(spec)
     })
 }
 
 /// Runs `f` with pane `id`'s webview. Main thread only.
 pub fn with_webview<T>(id: &str, f: impl FnOnce(&WebView) -> T) -> Result<T, BrowserError> {
     main_thread()?;
-    PANES.with(|panes| panes.borrow().get(id).map(f).ok_or(BrowserError::NotOpen))
+    PANES.with(|panes| {
+        panes
+            .borrow()
+            .get(id)
+            .map(|entry| f(&entry.webview))
+            .ok_or(BrowserError::NotOpen)
+    })
 }
 
 pub fn is_open(id: &str) -> bool {
@@ -178,10 +350,10 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
     main_thread()?;
     // Taken out of the map before it is dropped, so nothing the drop runs can
     // find the map borrowed.
-    let webview = PANES.with(|panes| panes.borrow_mut().remove(id));
-    match webview {
-        Some(webview) => {
-            drop(webview);
+    let entry = PANES.with(|panes| panes.borrow_mut().remove(id));
+    match entry {
+        Some(entry) => {
+            drop(entry);
             Ok(())
         }
         None => Err(BrowserError::NotOpen),
@@ -191,8 +363,8 @@ pub fn close(id: &str) -> Result<(), BrowserError> {
 /// Removes every pane; returns how many there were. Main thread only.
 pub fn close_all() -> Result<usize, BrowserError> {
     main_thread()?;
-    let panes: Vec<WebView> =
-        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, w)| w).collect());
+    let panes: Vec<PaneEntry> =
+        PANES.with(|panes| panes.borrow_mut().drain().map(|(_, entry)| entry).collect());
     let count = panes.len();
     drop(panes);
     Ok(count)
@@ -312,6 +484,21 @@ pub fn inspect_point(
     options: &super::InspectPointOptions,
     done: Box<dyn FnOnce(Result<String, String>) + Send>,
 ) -> Result<(), BrowserError> {
+    let script = super::inspect_point_script(norm_x, norm_y, options);
+    eval_client_world(id, &script, done)
+}
+
+/// Evaluates a one-shot script returning a JSON string inside
+/// `WKContentWorld.defaultClientWorld` (isolated from page globals, with no
+/// `WKUserScript` and no `window.ipc`), falling back to
+/// `wry::WebView::evaluate_script_with_callback` if `WKContentWorld` is unavailable.
+///
+/// Main thread only.
+pub fn eval_client_world(
+    id: &str,
+    script: &str,
+    done: Box<dyn FnOnce(Result<String, String>) + Send>,
+) -> Result<(), BrowserError> {
     use block2::RcBlock;
     use objc2::exception::catch;
     use objc2::runtime::{AnyClass, AnyObject};
@@ -321,8 +508,6 @@ pub fn inspect_point(
     use std::panic::AssertUnwindSafe;
     use std::sync::Mutex;
     use wry::WebViewExtMacOS as _;
-
-    let script = super::inspect_point_script(norm_x, norm_y, options);
 
     if let Some(world_cls) = AnyClass::get(c"WKContentWorld") {
         let raw_webview = with_webview(id, |webview| {
@@ -371,7 +556,7 @@ pub fn inspect_point(
             deliver(outcome);
         });
 
-        let js_ns = NSString::from_str(&script);
+        let js_ns = NSString::from_str(script);
         let dispatched = catch(AssertUnwindSafe(|| unsafe {
             let client_world: *mut AnyObject = msg_send![world_cls, defaultClientWorld];
             if client_world.is_null() {
@@ -401,7 +586,7 @@ pub fn inspect_point(
 
     let slot = Mutex::new(Some(done));
     with_webview(id, |webview| {
-        webview.evaluate_script_with_callback(&script, move |raw| {
+        webview.evaluate_script_with_callback(script, move |raw| {
             if let Some(deliver) = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

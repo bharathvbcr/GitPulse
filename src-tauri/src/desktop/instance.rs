@@ -87,6 +87,11 @@ const MAX_INSIGHTS_HANDLERS: usize = 4;
 /// at once, counted in their own budget so blocking `Wait` calls can neither
 /// starve hooks nor block app relaunches.
 const MAX_ORCHESTRATE_HANDLERS: usize = 8;
+/// Browser orchestration requests (`Open`, `List`, `Inspect`, `Snapshot`,
+/// `Patch`, `Close`) in flight at once, counted in their own budget so slow
+/// DOM inspections or snapshot captures can neither starve hooks/terminal
+/// orchestration nor block app relaunches.
+const MAX_BROWSER_HANDLERS: usize = 4;
 /// Agent A2A deliveries/kickoffs in flight at once: a share of
 /// [`MAX_GATE_HANDLERS`], bounded inside [`HANDLER_TIMEOUT`].
 const MAX_DELIVER_HANDLERS: usize = 4;
@@ -200,6 +205,13 @@ pub enum Request {
         id: String,
         call: crate::terminal::orchestrate::OrchestrateCall,
     },
+    /// A `waylode-mcp` process orchestrating a worktree-scoped browser pane
+    /// (`waylode_browser_*`). Answered synchronously on its connection under
+    /// [`MAX_BROWSER_HANDLERS`].
+    BrowserOrchestrate {
+        id: String,
+        call: crate::browser::orchestrate::BrowserOrchestrateCall,
+    },
     /// A `gitpulse-mcp` process asking the running desktop owner to wake an
     /// idle hosted agent tab (`TerminalSession.svelte`), forward a peer turn to
     /// a Managed run (`managed_run::follow_up_with`), or spawn an unattended
@@ -285,6 +297,7 @@ impl Request {
             | Request::CollisionScan { id, .. }
             | Request::InsightsRead { id, .. }
             | Request::TerminalOrchestrate { id, .. }
+            | Request::BrowserOrchestrate { id, .. }
             | Request::AgentDeliver { id, .. }
             | Request::RecordGitOp { id, .. }
             | Request::RecordTurnCheckpoint { id, .. }
@@ -447,6 +460,14 @@ impl Request {
             Request::TerminalOrchestrate { id, call } => {
                 if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
                     return Err("orchestrate request id is empty, too long or not printable".into());
+                }
+                call.validate()
+            }
+            Request::BrowserOrchestrate { id, call } => {
+                if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
+                    return Err(
+                        "browser orchestrate request id is empty, too long or not printable".into(),
+                    );
                 }
                 call.validate()
             }
@@ -1026,6 +1047,21 @@ impl Secondary {
         self.answered(&request, within)
     }
 
+    /// Asks the owner to execute one worktree-scoped browser orchestration call,
+    /// waiting up to `call.reply_deadline()` and verifying the echoed `id`.
+    pub fn browser_orchestrate(
+        self,
+        id: &str,
+        call: crate::browser::orchestrate::BrowserOrchestrateCall,
+    ) -> Result<serde_json::Value, String> {
+        let within = call.reply_deadline();
+        let request = Request::BrowserOrchestrate {
+            id: id.to_owned(),
+            call,
+        };
+        self.answered(&request, within)
+    }
+
     /// Asks the owner to deliver an A2A peer message or spawn an unattended
     /// kickoff session: the owner's reply to [`Request::AgentDeliver`], on the
     /// same terms as [`Secondary::gate`].
@@ -1233,6 +1269,12 @@ pub type OrchestrateSink = Arc<
         + Send
         + Sync,
 >;
+/// Executes a worktree-scoped [`crate::browser::orchestrate::BrowserOrchestrateCall`].
+pub type BrowserOrchestrateSink = Arc<
+    dyn Fn(crate::browser::orchestrate::BrowserOrchestrateCall) -> Result<serde_json::Value, String>
+        + Send
+        + Sync,
+>;
 /// Delivers an A2A peer message or kickoff spawn for an MCP process.
 pub type DeliverSink = Arc<dyn Fn(&Request) -> Result<serde_json::Value, String> + Send + Sync>;
 /// Snapshots pre-op refs and `git stash create` under `refs/gitpulse/ops/<n>`.
@@ -1268,6 +1310,7 @@ struct Shared {
     active: AtomicUsize,
     gating: AtomicUsize,
     orchestrating: AtomicUsize,
+    browsing: AtomicUsize,
     gate: Mutex<Option<GateSink>>,
     collision: Mutex<Option<ScanSink>>,
     insights: Mutex<Option<InsightsSink>>,
@@ -1279,6 +1322,7 @@ struct Shared {
     /// Insights reads in flight, a share of `gating` of their own.
     reading: AtomicUsize,
     orchestrate: Mutex<Option<OrchestrateSink>>,
+    browser_orchestrate: Mutex<Option<BrowserOrchestrateSink>>,
     /// Agent deliveries in flight, a share of `gating` of their own.
     delivering: AtomicUsize,
     /// Turn checkpoint captures in flight, a share of `gating` of their own.
@@ -1300,6 +1344,7 @@ impl Shared {
             active: AtomicUsize::new(0),
             gating: AtomicUsize::new(0),
             orchestrating: AtomicUsize::new(0),
+            browsing: AtomicUsize::new(0),
             gate: Mutex::new(None),
             collision: Mutex::new(None),
             insights: Mutex::new(None),
@@ -1310,6 +1355,7 @@ impl Shared {
             awake_session: Mutex::new(None),
             reading: AtomicUsize::new(0),
             orchestrate: Mutex::new(None),
+            browser_orchestrate: Mutex::new(None),
             delivering: AtomicUsize::new(0),
             checkpointing: AtomicUsize::new(0),
             inbox: Mutex::new(Inbox::default()),
@@ -1454,6 +1500,15 @@ impl Primary {
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
 
+    /// Where worktree-scoped browser orchestration calls are answered from now on.
+    pub fn attach_browser_orchestrate(&self, sink: BrowserOrchestrateSink) {
+        *self
+            .shared
+            .browser_orchestrate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
     /// Where MCP processes' A2A deliveries and kickoff spawns are answered once
     /// the Tauri `AppHandle` exists (`launch::attach`). Until this is called a
     /// [`Request::AgentDeliver`] is refused and the caller falls back to
@@ -1561,7 +1616,8 @@ struct PoolState {
 }
 
 impl HandlerPool {
-    const MAX_WORKERS: usize = MAX_HANDLERS + MAX_GATE_HANDLERS + MAX_ORCHESTRATE_HANDLERS;
+    const MAX_WORKERS: usize =
+        MAX_HANDLERS + MAX_GATE_HANDLERS + MAX_ORCHESTRATE_HANDLERS + MAX_BROWSER_HANDLERS;
 
     fn new(shared: Arc<Shared>) -> Arc<Self> {
         Arc::new(Self {
@@ -1915,6 +1971,18 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
     if let Request::TerminalOrchestrate { id, call } = request {
         return answer_orchestrate(stream, shared, &id, call).map_err(|reason| {
             Ended::after_ask(stream, "the terminal orchestration", false, started, reason)
+        });
+    }
+    if let Request::BrowserOrchestrate { id, call } = request {
+        let read_only = call.is_read_only();
+        return answer_browser_orchestrate(stream, shared, &id, call).map_err(|reason| {
+            Ended::after_ask(
+                stream,
+                "the browser orchestration",
+                read_only,
+                started,
+                reason,
+            )
         });
     }
     if let Request::AgentDeliver { id, .. } = &request {
@@ -2393,6 +2461,74 @@ impl<'a> OrchestrateSlot<'a> {
 impl Drop for OrchestrateSlot<'_> {
     fn drop(&mut self) {
         self.0.orchestrating.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn answer_browser_orchestrate(
+    stream: &mut UnixStream,
+    shared: &Shared,
+    id: &str,
+    call: crate::browser::orchestrate::BrowserOrchestrateCall,
+) -> Result<(), String> {
+    let slot = BrowserSlot::take(shared);
+    let sink = shared
+        .browser_orchestrate
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let abandonable = call.is_read_only();
+    let outcome = if shared.closing.load(Ordering::Acquire) {
+        Err("Waylode is quitting".to_string())
+    } else if slot.is_none() {
+        Err("browser orchestration is busy".to_string())
+    } else if abandonable && crate::local_socket::peer_hung_up_silently(stream) {
+        return Err(ASKER_GONE.to_string());
+    } else {
+        match sink {
+            Some(sink) if abandonable => call_while_asker_stays(stream, || sink(call)),
+            Some(sink) => sink(call),
+            None => Err("browser orchestration is not attached".to_string()),
+        }
+    };
+    let ack = match outcome {
+        Ok(reply) => Ack {
+            accepted: true,
+            reason: None,
+            id: Some(id.to_string()),
+            reply: Some(reply),
+        },
+        Err(reason) => Ack::refused(reason),
+    };
+    let encoded = serde_json::to_vec(&ack).map_err(|error| error.to_string())?;
+    if encoded.len() >= MAX_FRAME {
+        return write_frame(
+            stream,
+            &Ack::refused(format!(
+                "browser orchestration: reply is {} bytes (limit {MAX_FRAME})",
+                encoded.len()
+            )),
+        );
+    }
+    write_frame(stream, &ack)
+}
+
+/// One of the [`MAX_BROWSER_HANDLERS`] browser orchestration calls in flight,
+/// released on drop.
+struct BrowserSlot<'a>(&'a Shared);
+
+impl<'a> BrowserSlot<'a> {
+    fn take(shared: &'a Shared) -> Option<Self> {
+        if shared.browsing.fetch_add(1, Ordering::AcqRel) >= MAX_BROWSER_HANDLERS {
+            shared.browsing.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(shared))
+    }
+}
+
+impl Drop for BrowserSlot<'_> {
+    fn drop(&mut self) {
+        self.0.browsing.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

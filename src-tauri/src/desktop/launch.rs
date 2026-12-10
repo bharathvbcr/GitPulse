@@ -178,6 +178,10 @@ pub fn attach(app: &tauri::AppHandle) {
                 crate::terminal::orchestrate::AppOrchestrateUiSink::new(orchestrate_app.clone());
             crate::terminal::orchestrate::execute(&terminals, &ui, call)
         }));
+        let browser_app = app.clone();
+        primary.attach_browser_orchestrate(std::sync::Arc::new(move |call| {
+            crate::browser::orchestrate::execute_on_app(&browser_app, call)
+        }));
         let forwarded = app.clone();
         primary.attach(move |request| super::answer_forwarded(&forwarded, request));
         let deliver_app = app.clone();

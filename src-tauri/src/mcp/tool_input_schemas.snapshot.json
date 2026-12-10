@@ -1590,6 +1590,113 @@
     "required": [],
     "type": "object"
   },
+  "waylode_browser_close": {
+    "additionalProperties": false,
+    "properties": {
+      "pane_id": {
+        "description": "Browser pane identifier returned by waylode_browser_open or waylode_browser_list (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pane_id"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_inspect": {
+    "additionalProperties": false,
+    "properties": {
+      "ancestor_depth": {
+        "description": "Number of ancestor hops up from the hit element (default 0)",
+        "maximum": 32,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "frame_url": {
+        "description": "Optional same-origin iframe URL to inspect inside (at most 2048 bytes, UTF-8)",
+        "maxLength": 2048,
+        "minLength": 1,
+        "type": "string"
+      },
+      "norm_x": {
+        "description": "Normalized horizontal coordinate in [0.0, 1.0] (default 0.5)",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "norm_y": {
+        "description": "Normalized vertical coordinate in [0.0, 1.0] (default 0.5)",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "pane_id": {
+        "description": "Browser pane identifier returned by waylode_browser_open or waylode_browser_list (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "query": {
+        "description": "Optional substring to match element text, id, role, or tag when selector is omitted (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "selector": {
+        "description": "Optional CSS selector to inspect directly instead of coordinate hit-testing (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "shadow_host": {
+        "description": "Optional CSS selector of an open shadow host to pierce before resolving selector/query (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "stack_index": {
+        "description": "Index into elementsFromPoint stack at (norm_x, norm_y) (default 0)",
+        "maximum": 32,
+        "minimum": 0,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pane_id"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_list": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_browser_open": {
     "additionalProperties": false,
     "properties": {
@@ -1609,6 +1716,148 @@
     "required": [
       "repo_path",
       "url"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_patch": {
+    "additionalProperties": false,
+    "properties": {
+      "add_classes": {
+        "description": "CSS class tokens to add to classList (at most 16 items, each at most 64 bytes, UTF-8)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "attributes": {
+        "description": "Allowlisted non-event HTML attribute updates (at most 16 items)",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "description": "Allowlisted non-event HTML attribute name (aria-*, data-*, role, title, alt, placeholder, tabindex, disabled, hidden) (at most 64 bytes, UTF-8)",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "value": {
+              "description": "Attribute value to set; omit or pass null to remove the attribute (at most 256 bytes, UTF-8)",
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "frame_url": {
+        "description": "Optional same-origin iframe URL containing the target element (at most 2048 bytes, UTF-8)",
+        "maxLength": 2048,
+        "minLength": 1,
+        "type": "string"
+      },
+      "pane_id": {
+        "description": "Browser pane identifier returned by waylode_browser_open or waylode_browser_list (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "remove_classes": {
+        "description": "CSS class tokens to remove from classList (at most 16 items, each at most 64 bytes, UTF-8)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "revert_id": {
+        "description": "Revert handle returned by a prior waylode_browser_patch call to undo that patch (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "selector": {
+        "description": "CSS selector identifying the target element (required unless revert_id is set) (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "shadow_host": {
+        "description": "Optional CSS selector of an open shadow host containing the target element (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "styles": {
+        "description": "Allowlisted inline CSS property updates to apply (at most 32 items)",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "property": {
+              "description": "Allowlisted CSS property name (e.g. 'color', 'background-color', 'padding', 'font-size') (at most 64 bytes, UTF-8)",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "value": {
+              "description": "Safe CSS property value (no url(), expression(), @import, or semicolons; empty string removes the inline property) (at most 256 bytes, UTF-8)",
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          "required": [
+            "property",
+            "value"
+          ],
+          "type": "object"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "text": {
+        "description": "Plain textContent replacement (never innerHTML) (at most 1024 bytes, UTF-8)",
+        "maxLength": 1024,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pane_id"
+    ],
+    "type": "object"
+  },
+  "waylode_browser_snapshot": {
+    "additionalProperties": false,
+    "properties": {
+      "pane_id": {
+        "description": "Browser pane identifier returned by waylode_browser_open or waylode_browser_list (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "pane_id"
     ],
     "type": "object"
   },

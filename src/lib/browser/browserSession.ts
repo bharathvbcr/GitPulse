@@ -167,7 +167,8 @@ export type PageEvent =
 export type HistoryStep = "back" | "forward" | "reload";
 
 export const browserIpc = {
-  open: (id: string, url: string, bounds: PaneBounds) => invoke<void>("cmd_browser_open", { id, url, bounds }),
+  open: (id: string, url: string, bounds: PaneBounds, repoPath?: string | null) =>
+    invoke<void>("cmd_browser_open", { id, url, bounds, ...(repoPath ? { repoPath } : {}) }),
   setBounds: (id: string, bounds: PaneBounds) => invoke<void>("cmd_browser_set_bounds", { id, bounds }),
   setVisible: (id: string, visible: boolean) => invoke<void>("cmd_browser_set_visible", { id, visible }),
   navigate: (id: string, url: string) => invoke<void>("cmd_browser_navigate", { id, url }),

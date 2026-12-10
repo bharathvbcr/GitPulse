@@ -539,6 +539,7 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
         | instance::Request::CollisionScan { .. }
         | instance::Request::InsightsRead { .. }
         | instance::Request::TerminalOrchestrate { .. }
+        | instance::Request::BrowserOrchestrate { .. }
         | instance::Request::AgentDeliver { .. }
         | instance::Request::RecordGitOp { .. }
         | instance::Request::RecordTurnCheckpoint { .. }

@@ -1076,6 +1076,173 @@ tool_args! {
 }
 
 tool_args! {
+    struct BrowserListArgs {
+        repo_path: String = repo_spec(),
+    }
+}
+
+tool_args! {
+    struct BrowserInspectArgs {
+        repo_path: String = repo_spec(),
+        pane_id: String = Spec::bytes(
+            "Browser pane identifier returned by waylode_browser_open or waylode_browser_list",
+            1,
+            64,
+        ),
+        norm_x: Option<f32> = Spec::Num {
+            desc: "Normalized horizontal coordinate in [0.0, 1.0] (default 0.5)",
+            min: 0.0,
+            max: 1.0,
+        },
+        norm_y: Option<f32> = Spec::Num {
+            desc: "Normalized vertical coordinate in [0.0, 1.0] (default 0.5)",
+            min: 0.0,
+            max: 1.0,
+        },
+        stack_index: Option<u32> = Spec::int(
+            "Index into elementsFromPoint stack at (norm_x, norm_y) (default 0)",
+            0,
+            32,
+        ),
+        ancestor_depth: Option<u32> = Spec::int(
+            "Number of ancestor hops up from the hit element (default 0)",
+            0,
+            32,
+        ),
+        selector: Option<String> = Spec::bytes(
+            "Optional CSS selector to inspect directly instead of coordinate hit-testing",
+            1,
+            crate::browser::orchestrate::MAX_SELECTOR_BYTES,
+        ),
+        query: Option<String> = Spec::bytes(
+            "Optional substring to match element text, id, role, or tag when selector is omitted",
+            1,
+            crate::browser::orchestrate::MAX_QUERY_BYTES,
+        ),
+        frame_url: Option<String> = Spec::bytes(
+            "Optional same-origin iframe URL to inspect inside",
+            1,
+            crate::browser::MAX_URL_CHARS,
+        ),
+        shadow_host: Option<String> = Spec::bytes(
+            "Optional CSS selector of an open shadow host to pierce before resolving selector/query",
+            1,
+            crate::browser::orchestrate::MAX_SHADOW_HOST_BYTES,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserSnapshotArgs {
+        repo_path: String = repo_spec(),
+        pane_id: String = Spec::bytes(
+            "Browser pane identifier returned by waylode_browser_open or waylode_browser_list",
+            1,
+            64,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserPatchStyleArg {
+        property: String = Spec::bytes(
+            "Allowlisted CSS property name (e.g. 'color', 'background-color', 'padding', 'font-size')",
+            1,
+            64,
+        ),
+        value: String = Spec::bytes(
+            "Safe CSS property value (no url(), expression(), @import, or semicolons; empty string removes the inline property)",
+            0,
+            crate::browser::orchestrate::MAX_PATCH_STYLE_VALUE_BYTES,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserPatchAttrArg {
+        name: String = Spec::bytes(
+            "Allowlisted non-event HTML attribute name (aria-*, data-*, role, title, alt, placeholder, tabindex, disabled, hidden)",
+            1,
+            64,
+        ),
+        value: Option<String> = Spec::bytes(
+            "Attribute value to set; omit or pass null to remove the attribute",
+            0,
+            crate::browser::orchestrate::MAX_PATCH_ATTR_VALUE_BYTES,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserPatchArgs {
+        repo_path: String = repo_spec(),
+        pane_id: String = Spec::bytes(
+            "Browser pane identifier returned by waylode_browser_open or waylode_browser_list",
+            1,
+            64,
+        ),
+        selector: Option<String> = Spec::bytes(
+            "CSS selector identifying the target element (required unless revert_id is set)",
+            1,
+            crate::browser::orchestrate::MAX_SELECTOR_BYTES,
+        ),
+        frame_url: Option<String> = Spec::bytes(
+            "Optional same-origin iframe URL containing the target element",
+            1,
+            crate::browser::MAX_URL_CHARS,
+        ),
+        shadow_host: Option<String> = Spec::bytes(
+            "Optional CSS selector of an open shadow host containing the target element",
+            1,
+            crate::browser::orchestrate::MAX_SHADOW_HOST_BYTES,
+        ),
+        styles: Option<Vec<BrowserPatchStyleArg>> = Spec::ObjArray {
+            desc: "Allowlisted inline CSS property updates to apply",
+            min_items: 0,
+            max_items: crate::browser::orchestrate::MAX_PATCH_STYLES,
+            item: BrowserPatchStyleArg::object_schema,
+        },
+        add_classes: Option<Vec<String>> = Spec::bytes_array(
+            "CSS class tokens to add to classList",
+            crate::browser::orchestrate::MAX_PATCH_CLASSES,
+            crate::browser::orchestrate::MAX_PATCH_CLASS_BYTES,
+        ),
+        remove_classes: Option<Vec<String>> = Spec::bytes_array(
+            "CSS class tokens to remove from classList",
+            crate::browser::orchestrate::MAX_PATCH_CLASSES,
+            crate::browser::orchestrate::MAX_PATCH_CLASS_BYTES,
+        ),
+        text: Option<String> = Spec::bytes(
+            "Plain textContent replacement (never innerHTML)",
+            0,
+            crate::browser::orchestrate::MAX_PATCH_TEXT_BYTES,
+        ),
+        attributes: Option<Vec<BrowserPatchAttrArg>> = Spec::ObjArray {
+            desc: "Allowlisted non-event HTML attribute updates",
+            min_items: 0,
+            max_items: crate::browser::orchestrate::MAX_PATCH_ATTRS,
+            item: BrowserPatchAttrArg::object_schema,
+        },
+        revert_id: Option<String> = Spec::bytes(
+            "Revert handle returned by a prior waylode_browser_patch call to undo that patch",
+            1,
+            crate::browser::orchestrate::MAX_REVERT_HANDLE_BYTES,
+        ),
+    }
+}
+
+tool_args! {
+    struct BrowserCloseArgs {
+        repo_path: String = repo_spec(),
+        pane_id: String = Spec::bytes(
+            "Browser pane identifier returned by waylode_browser_open or waylode_browser_list",
+            1,
+            64,
+        ),
+    }
+}
+
+tool_args! {
     struct TerminalSpawnArgs {
         repo_path: String = repo_spec(),
         launcher: Option<String> = Spec::one_of(
@@ -3658,7 +3825,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_browser_open",
             "Open a browser session on a local dev server",
-            "Ask the running GitPulse (macOS) to open a Browser session on a loopback URL (localhost, 127.0.0.0/8, [::1]) in this repository's terminal dock, for the person to see the page; a session already on that URL is brought forward instead of opened again. GitPulse and the repository come to the front. Opens only: it cannot read, drive or close the page. Refused when GitPulse is not running, the repository is not trusted, or the URL is not loopback",
+            "Ask the running Waylode (macOS) to open a Browser session on a loopback URL (localhost, 127.0.0.0/8, [::1]) in this repository's terminal dock and return its worktree-scoped pane_id; a session already on that URL is brought forward and reused. Refused when Waylode is not running, the repository is not trusted, or the URL is not loopback",
             BrowserOpenArgs::properties(),
             &BrowserOpenArgs::required(),
             json!({
@@ -3666,12 +3833,115 @@ fn build_tools() -> Vec<Value> {
                 "properties": {
                     "ok": { "type": "boolean" },
                     "requested": { "type": "boolean" },
+                    "pane_id": { "type": ["string", "null"] },
                     "repo_path": { "type": "string" },
-                    "url": { "type": "string" }
+                    "url": { "type": "string" },
+                    "reused": { "type": "boolean" }
                 },
                 "required": ["ok", "requested", "repo_path", "url"]
             }),
             true,
+        ),
+        tool(
+            "waylode_browser_list",
+            "List active browser panes for this repository",
+            "List active loopback browser panes owned by this trusted repository worktree in the running Waylode app (macOS). Panes belonging to other repositories are never exposed",
+            BrowserListArgs::properties(),
+            &BrowserListArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "panes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "pane_id": { "type": "string" },
+                                "repo_path": { "type": "string" },
+                                "url": { "type": "string" },
+                                "title": { "type": ["string", "null"] }
+                            },
+                            "required": ["pane_id", "repo_path", "url"]
+                        }
+                    }
+                },
+                "required": ["ok", "repo_path", "panes"]
+            }),
+        ),
+        tool(
+            "waylode_browser_inspect",
+            "Inspect an element in a worktree browser pane",
+            "Inspect an element in a worktree-owned browser pane (macOS) by normalized coordinates, CSS selector, or text/id/role query, evaluated in WKContentWorld.defaultClientWorld with sensitive-input redaction preserved",
+            BrowserInspectArgs::properties(),
+            &BrowserInspectArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "pane_id": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "element": { "type": ["object", "null"] }
+                },
+                "required": ["ok", "pane_id", "repo_path", "element"]
+            }),
+        ),
+        tool(
+            "waylode_browser_snapshot",
+            "Capture a PNG snapshot of a worktree browser pane",
+            "Capture a bounded PNG screenshot of a worktree-owned loopback browser pane in the running Waylode app (macOS) and write it to a scratch PNG path",
+            BrowserSnapshotArgs::properties(),
+            &BrowserSnapshotArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "pane_id": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "path": { "type": "string" }
+                },
+                "required": ["ok", "pane_id", "repo_path", "path"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_browser_patch",
+            "Apply or revert a declarative live DOM patch in a browser pane",
+            "Apply an allowlisted declarative DOM patch (inline CSS properties, classList tokens, plain textContent, or safe non-event HTML attributes) or revert a previous patch by revert_id in a worktree-owned browser pane (macOS). Evaluated in WKContentWorld.defaultClientWorld; never executes arbitrary JS or innerHTML; returns before/after element snapshots and a revert handle",
+            BrowserPatchArgs::properties(),
+            &BrowserPatchArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "pane_id": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "reverted": { "type": "boolean" },
+                    "revert_handle": { "type": ["string", "null"] },
+                    "before": { "type": "object" },
+                    "after": { "type": "object" }
+                },
+                "required": ["ok", "pane_id", "repo_path", "reverted", "before", "after"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_browser_close",
+            "Close a worktree-owned browser pane",
+            "Close a loopback browser pane owned by this trusted repository worktree in the running Waylode app (macOS) and clear its stored patch revert handles",
+            BrowserCloseArgs::properties(),
+            &BrowserCloseArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "pane_id": { "type": "string" },
+                    "repo_path": { "type": "string" },
+                    "closed": { "type": "boolean" }
+                },
+                "required": ["ok", "pane_id", "repo_path", "closed"]
+            }),
+            false,
         ),
         open_world(mutating_tool(
             "waylode_terminal_spawn",
@@ -5200,7 +5470,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (91 canonical tools by default: 79 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_browser_list, waylode_browser_inspect, waylode_browser_snapshot, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_browser_patch, waylode_browser_close, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5494,6 +5764,25 @@ fn read_target(
         retry,
     )
     .map_err(|error| error.to_string())
+}
+
+/// Validates repository trust, macOS browser support, git root resolution, and
+/// profile directory for every `waylode_browser_*` MCP handler.
+///
+/// Trust is checked first so an untrusted repository is always refused as
+/// untrusted on every platform before reporting platform availability.
+fn resolve_browser_context(repo_path: &str) -> Result<(std::path::PathBuf, String), String> {
+    crate::repository_trust::require(std::path::Path::new(repo_path))
+        .map_err(CommandError::into_message)?;
+    if !crate::browser::SUPPORTED {
+        return Err(crate::browser::UNSUPPORTED.to_string());
+    }
+    let root = crate::engine::git_cli::find_git_root(std::path::Path::new(repo_path))
+        .ok_or_else(|| format!("{repo_path} is not inside a git repository"))?;
+    let repo = root.to_string_lossy().into_owned();
+    let profile =
+        crate::browser::profile_dir().ok_or("GitPulse's profile directory is unknown (no HOME)")?;
+    Ok((profile, repo))
 }
 
 /// Repository root, the caller session id, the caller token, and the standalone
@@ -6541,27 +6830,123 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_browser_open" => {
             let a: BrowserOpenArgs = parse(name, arguments)?;
-            // Trust first, as every repository-scoped tool does: an untrusted
-            // repository is refused as untrusted on every platform, never
-            // answered with what this platform lacks.
-            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
-                .map_err(CommandError::into_message)?;
-            if !crate::browser::SUPPORTED {
-                return Err(crate::browser::UNSUPPORTED.to_string());
-            }
-            let root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
-                .ok_or_else(|| format!("{} is not inside a git repository", a.repo_path))?;
-            let repo = root.to_string_lossy().into_owned();
+            let (profile, repo) = resolve_browser_context(&a.repo_path)?;
             let url = crate::browser::policy::check_loopback(a.url.trim())?.to_string();
-            let profile = crate::browser::profile_dir()
-                .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
-            crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
-            Ok(json!({
-                "ok": true,
-                "requested": true,
-                "repo_path": repo,
-                "url": url
-            }))
+            match crate::browser::orchestrate::ask_app_to_browser_orchestrate(
+                &profile,
+                crate::browser::orchestrate::BrowserOrchestrateCall::Open {
+                    repo_path: repo.clone(),
+                    url: url.clone(),
+                },
+            ) {
+                Ok(reply) => Ok(reply),
+                Err(err) if err.contains("unknown variant") || err.contains("is not attached") => {
+                    // Fallback for an older running app that predates BrowserOrchestrate.
+                    crate::browser::ask_app_to_browse(&profile, &repo, &url)?;
+                    Ok(json!({
+                        "ok": true,
+                        "requested": true,
+                        "pane_id": Value::Null,
+                        "repo_path": repo,
+                        "url": url,
+                        "reused": false
+                    }))
+                }
+                Err(err) => Err(err),
+            }
+        }
+        "waylode_browser_list" => {
+            let a: BrowserListArgs = parse(name, arguments)?;
+            let (profile, repo) = resolve_browser_context(&a.repo_path)?;
+            crate::browser::orchestrate::ask_app_to_browser_orchestrate(
+                &profile,
+                crate::browser::orchestrate::BrowserOrchestrateCall::List { repo_path: repo },
+            )
+        }
+        "waylode_browser_inspect" => {
+            let a: BrowserInspectArgs = parse(name, arguments)?;
+            let (profile, repo) = resolve_browser_context(&a.repo_path)?;
+            let norm_x_ppm =
+                crate::browser::orchestrate::norm_to_ppm(f64::from(a.norm_x.unwrap_or(0.5)));
+            let norm_y_ppm =
+                crate::browser::orchestrate::norm_to_ppm(f64::from(a.norm_y.unwrap_or(0.5)));
+            crate::browser::orchestrate::ask_app_to_browser_orchestrate(
+                &profile,
+                crate::browser::orchestrate::BrowserOrchestrateCall::Inspect {
+                    repo_path: repo,
+                    pane_id: a.pane_id,
+                    norm_x_ppm,
+                    norm_y_ppm,
+                    stack_index: a.stack_index.unwrap_or(0),
+                    ancestor_depth: a.ancestor_depth.unwrap_or(0),
+                    selector: a.selector,
+                    query: a.query,
+                    frame_url: a.frame_url,
+                    shadow_host: a.shadow_host,
+                },
+            )
+        }
+        "waylode_browser_snapshot" => {
+            let a: BrowserSnapshotArgs = parse(name, arguments)?;
+            let (profile, repo) = resolve_browser_context(&a.repo_path)?;
+            crate::browser::orchestrate::ask_app_to_browser_orchestrate(
+                &profile,
+                crate::browser::orchestrate::BrowserOrchestrateCall::Snapshot {
+                    repo_path: repo,
+                    pane_id: a.pane_id,
+                },
+            )
+        }
+        "waylode_browser_patch" => {
+            let a: BrowserPatchArgs = parse(name, arguments)?;
+            let (profile, repo) = resolve_browser_context(&a.repo_path)?;
+            let patch = crate::browser::orchestrate::BrowserPatchSpec {
+                selector: a.selector,
+                frame_url: a.frame_url,
+                shadow_host: a.shadow_host,
+                styles: a
+                    .styles
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| crate::browser::orchestrate::BrowserPatchStyle {
+                        property: s.property,
+                        value: s.value,
+                    })
+                    .collect(),
+                add_classes: a.add_classes.unwrap_or_default(),
+                remove_classes: a.remove_classes.unwrap_or_default(),
+                text: a.text,
+                attributes: a
+                    .attributes
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|attr| crate::browser::orchestrate::BrowserPatchAttr {
+                        name: attr.name,
+                        value: attr.value,
+                    })
+                    .collect(),
+                revert_handle: a.revert_id,
+            };
+            crate::browser::orchestrate::validate_patch_spec(&patch)?;
+            crate::browser::orchestrate::ask_app_to_browser_orchestrate(
+                &profile,
+                crate::browser::orchestrate::BrowserOrchestrateCall::Patch {
+                    repo_path: repo,
+                    pane_id: a.pane_id,
+                    patch,
+                },
+            )
+        }
+        "waylode_browser_close" => {
+            let a: BrowserCloseArgs = parse(name, arguments)?;
+            let (profile, repo) = resolve_browser_context(&a.repo_path)?;
+            crate::browser::orchestrate::ask_app_to_browser_orchestrate(
+                &profile,
+                crate::browser::orchestrate::BrowserOrchestrateCall::Close {
+                    repo_path: repo,
+                    pane_id: a.pane_id,
+                },
+            )
         }
         "waylode_terminal_spawn" => {
             let a: TerminalSpawnArgs = parse(name, arguments)?;
@@ -9641,6 +10026,8 @@ mod tests {
                             | "waylode_worktree_release"
                             | "waylode_worktree_send_message"
                             | "waylode_browser_open"
+                            | "waylode_browser_patch"
+                            | "waylode_browser_close"
                             | "waylode_terminal_spawn"
                             | "waylode_terminal_exec"
                             | "waylode_terminal_open_file"
@@ -10488,6 +10875,22 @@ mod tests {
         ("waylode_delete_task", "one deletion receipt, no list"),
         ("waylode_browser_open", "one request receipt, no list"),
         (
+            "waylode_browser_inspect",
+            "one element pick object, no list",
+        ),
+        (
+            "waylode_browser_snapshot",
+            "one base64 PNG snapshot receipt, no list",
+        ),
+        (
+            "waylode_browser_patch",
+            "one before/after patch receipt, no list",
+        ),
+        (
+            "waylode_browser_close",
+            "one browser pane close receipt, no list",
+        ),
+        (
             "waylode_terminal_spawn",
             "one child session spawn receipt, no list",
         ),
@@ -10557,6 +10960,10 @@ mod tests {
     /// probed like any other, and off it the test checks that they do refuse.
     const PROBED_ON_MACOS_ONLY: &[(&str, &str)] = &[
         (
+            "waylode_browser_list",
+            "browser orchestration is macOS only for now, so off macOS there is no panes list",
+        ),
+        (
             "waylode_terminal_list",
             "terminal orchestration is macOS only for now, so off macOS there is no children list",
         ),
@@ -10573,11 +10980,33 @@ mod tests {
     /// validate. On macOS they are validated like any other; off it the test
     /// calls each with arguments that parse and a trusted repository, and checks
     /// it refuses for want of the platform and for nothing else.
-    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 11] {
+    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 16] {
         [
             (
                 "waylode_browser_open",
                 json!({ "repo_path": repo, "url": "http://localhost:5173/" }),
+            ),
+            ("waylode_browser_list", json!({ "repo_path": repo })),
+            (
+                "waylode_browser_inspect",
+                json!({ "repo_path": repo, "pane_id": "browser-1" }),
+            ),
+            (
+                "waylode_browser_snapshot",
+                json!({ "repo_path": repo, "pane_id": "browser-1" }),
+            ),
+            (
+                "waylode_browser_patch",
+                json!({
+                    "repo_path": repo,
+                    "pane_id": "browser-1",
+                    "selector": "h1",
+                    "text": "updated"
+                }),
+            ),
+            (
+                "waylode_browser_close",
+                json!({ "repo_path": repo, "pane_id": "browser-1" }),
             ),
             ("waylode_terminal_spawn", json!({ "repo_path": repo })),
             (
@@ -11099,7 +11528,7 @@ mod tests {
         // what the app receives is checked.
         #[cfg(target_os = "macos")]
         {
-            use crate::desktop::instance::{claim, Claim, Request};
+            use crate::desktop::instance::{claim, Claim};
             // A short temp profile of the test's own: never the developer's,
             // and short enough for the mailbox's socket path.
             let profile = tempfile::Builder::new()
@@ -11118,28 +11547,122 @@ mod tests {
             owner.attach(move |request| {
                 let _ = sent.lock().unwrap().send(request);
             });
+            owner.attach_browser_orchestrate(std::sync::Arc::new(|call| match call {
+                crate::browser::orchestrate::BrowserOrchestrateCall::Open { repo_path, url } => {
+                    Ok(json!({
+                        "ok": true,
+                        "requested": true,
+                        "pane_id": "browser-test-1",
+                        "repo_path": repo_path,
+                        "url": url,
+                        "reused": false
+                    }))
+                }
+                crate::browser::orchestrate::BrowserOrchestrateCall::List { repo_path } => {
+                    Ok(json!({
+                        "ok": true,
+                        "repo_path": repo_path,
+                        "panes": [{
+                            "pane_id": "browser-test-1",
+                            "repo_path": repo_path,
+                            "url": "http://localhost:5173/app",
+                            "title": "Test App"
+                        }]
+                    }))
+                }
+                crate::browser::orchestrate::BrowserOrchestrateCall::Inspect {
+                    repo_path,
+                    pane_id,
+                    ..
+                } => Ok(json!({
+                    "ok": true,
+                    "pane_id": pane_id,
+                    "repo_path": repo_path,
+                    "element": {
+                        "tag": "h1",
+                        "selector": "h1",
+                        "text": "Hello",
+                        "classes": [],
+                        "attributes": [],
+                        "computedStyle": [],
+                        "stack": [],
+                        "ancestors": [],
+                        "rect": { "x": 0.0, "y": 0.0, "width": 100.0, "height": 20.0 }
+                    }
+                })),
+                crate::browser::orchestrate::BrowserOrchestrateCall::Snapshot {
+                    repo_path,
+                    pane_id,
+                } => Ok(json!({
+                    "ok": true,
+                    "pane_id": pane_id,
+                    "repo_path": repo_path,
+                    "path": "/tmp/browser-test-1.png"
+                })),
+                crate::browser::orchestrate::BrowserOrchestrateCall::Patch {
+                    repo_path,
+                    pane_id,
+                    patch,
+                } => Ok(json!({
+                    "ok": true,
+                    "pane_id": pane_id,
+                    "repo_path": repo_path,
+                    "reverted": patch.revert_handle.is_some(),
+                    "revert_handle": if patch.revert_handle.is_some() { Value::Null } else { json!("patch-1") },
+                    "before": { "tag": "h1", "text": "Hello" },
+                    "after": { "tag": "h1", "text": "Updated" }
+                })),
+                crate::browser::orchestrate::BrowserOrchestrateCall::Close {
+                    repo_path,
+                    pane_id,
+                } => Ok(json!({
+                    "ok": true,
+                    "pane_id": pane_id,
+                    "repo_path": repo_path,
+                    "closed": true
+                })),
+            }));
             let arguments = json!({ "repo_path": wt_repo, "url": " http://localhost:5173/app " });
-            if let Err(error) = handle_tool_call("waylode_browser_open", &arguments) {
-                panic!("waylode_browser_open failed against the test's own mailbox: {error}");
-            }
-            // Drain the probe call's delivery before the validated one.
-            let _ = received.recv_timeout(std::time::Duration::from_secs(5));
             let receipt = call_writer("waylode_browser_open", arguments, &mut validated);
             assert_eq!(
                 receipt.as_ref().map(|r| r["url"].clone()),
                 Some(json!("http://localhost:5173/app")),
                 "{receipt:?}"
             );
-            match received.recv_timeout(std::time::Duration::from_secs(5)) {
-                Ok(Request::Browse { repo, url }) => {
-                    assert_eq!(url, "http://localhost:5173/app");
-                    assert_eq!(
-                        Some(repo.as_str()),
-                        receipt.as_ref().and_then(|r| r["repo_path"].as_str())
-                    );
-                }
-                other => panic!("the app received {other:?}"),
-            }
+            assert_eq!(
+                receipt.as_ref().map(|r| r["pane_id"].clone()),
+                Some(json!("browser-test-1")),
+                "{receipt:?}"
+            );
+            let _ = received.try_recv();
+            let _ = call_reader(
+                "waylode_browser_list",
+                json!({ "repo_path": wt_repo }),
+                &mut validated,
+                &mut probed,
+            );
+            let _ = call_reader(
+                "waylode_browser_inspect",
+                json!({ "repo_path": wt_repo, "pane_id": "browser-test-1", "selector": "h1" }),
+                &mut validated,
+                &mut probed,
+            );
+            let _ = call_reader(
+                "waylode_browser_snapshot",
+                json!({ "repo_path": wt_repo, "pane_id": "browser-test-1" }),
+                &mut validated,
+                &mut probed,
+            );
+            let _ = call_writer(
+                "waylode_browser_patch",
+                json!({ "repo_path": wt_repo, "pane_id": "browser-test-1", "selector": "h1", "text": "Updated" }),
+                &mut validated,
+            );
+            let _ = call_writer(
+                "waylode_browser_close",
+                json!({ "repo_path": wt_repo, "pane_id": "browser-test-1" }),
+                &mut validated,
+            );
             let remote = handle_tool_call(
                 "waylode_browser_open",
                 &json!({ "repo_path": wt_repo, "url": "https://example.com/" }),
@@ -14326,6 +14849,19 @@ mod tests {
                 json!({ "repo_path": repo, "url": "http://localhost:5173/" }),
             ),
             (
+                "waylode_browser_patch",
+                json!({
+                    "repo_path": repo,
+                    "pane_id": "browser-1",
+                    "selector": "h1",
+                    "text": "probe"
+                }),
+            ),
+            (
+                "waylode_browser_close",
+                json!({ "repo_path": repo, "pane_id": "browser-1" }),
+            ),
+            (
                 "waylode_terminal_spawn",
                 json!({ "repo_path": repo, "caller_session_id": "term-1-1", "caller_token": "gpst_probe" }),
             ),
@@ -15173,18 +15709,23 @@ mod tests {
         }
     }
 
-    fn set_at(root: &mut Value, path: &[Seg], value: Value) {
+    fn set_at(root: &mut Value, schema: &Value, path: &[Seg], value: Value) {
         let mut at = root;
+        let mut cur_schema = schema;
         for seg in path {
             at = match seg {
-                Seg::Key(key) => &mut at[key.as_str()],
+                Seg::Key(key) => {
+                    cur_schema = &cur_schema["properties"][key.as_str()];
+                    &mut at[key.as_str()]
+                }
                 Seg::First => {
+                    cur_schema = &cur_schema["items"];
                     if at.is_null() {
                         *at = json!([]);
                     }
                     let items = at.as_array_mut().expect("an array");
                     if items.is_empty() {
-                        items.push(Value::Null);
+                        items.push(sample(cur_schema));
                     }
                     &mut items[0]
                 }
@@ -15235,7 +15776,7 @@ mod tests {
                 let attempt = |text: String| {
                     let mut arguments = sample(&schema);
                     arguments["repo_path"] = json!("/no/such/repo");
-                    set_at(&mut arguments, &field.path, json!(text));
+                    set_at(&mut arguments, &schema, &field.path, json!(text));
                     handle_tool_call(&field.tool, &arguments)
                 };
                 let max = field.max as usize;
@@ -15635,6 +16176,11 @@ mod tests {
             ("waylode_worktree_release", WorktreeReleaseArgs),
             ("waylode_worktree_send_message", WorktreeSendMessageArgs),
             ("waylode_browser_open", BrowserOpenArgs),
+            ("waylode_browser_list", BrowserListArgs),
+            ("waylode_browser_inspect", BrowserInspectArgs),
+            ("waylode_browser_snapshot", BrowserSnapshotArgs),
+            ("waylode_browser_patch", BrowserPatchArgs),
+            ("waylode_browser_close", BrowserCloseArgs),
             ("waylode_terminal_spawn", TerminalSpawnArgs),
             ("waylode_terminal_exec", TerminalExecArgs),
             ("waylode_terminal_open_file", TerminalOpenFileArgs),
@@ -15789,6 +16335,11 @@ mod tests {
                 ("waylode_worktree_release", WorktreeReleaseArgs),
                 ("waylode_worktree_send_message", WorktreeSendMessageArgs),
                 ("waylode_browser_open", BrowserOpenArgs),
+                ("waylode_browser_list", BrowserListArgs),
+                ("waylode_browser_inspect", BrowserInspectArgs),
+                ("waylode_browser_snapshot", BrowserSnapshotArgs),
+                ("waylode_browser_patch", BrowserPatchArgs),
+                ("waylode_browser_close", BrowserCloseArgs),
                 ("waylode_terminal_spawn", TerminalSpawnArgs),
                 ("waylode_terminal_exec", TerminalExecArgs),
                 ("waylode_terminal_open_file", TerminalOpenFileArgs),
