@@ -23,11 +23,12 @@ describe("product walkthrough lifecycle", () => {
     ]);
   });
 
-  it("starts deferred and closed on first launch, and resumes the saved step when opened", () => {
+  it("starts deferred and closed on first launch, opens explicitly, and resumes the saved step when opened", () => {
     const { tour, storage } = fixture();
     tour.initialize();
     expect(get(tour).open).toBe(false);
     expect(get(tour).status).toBe("deferred");
+    expect(get(tour).step).toBe(0);
     tour.open();
     expect(get(tour).open).toBe(true);
     expect(get(tour).status).toBe("active");
@@ -45,6 +46,15 @@ describe("product walkthrough lifecycle", () => {
     relaunched.initialize({ autoOpen: true });
     expect(get(relaunched).open).toBe(true);
     expect(get(relaunched).step).toBe(1);
+  });
+
+  it("resumes existing profiles saved mid-tour with active status", () => {
+    const { tour } = fixture(JSON.stringify({ version: 1, step: 3, status: "active" }));
+    // The app's gate initializes with autoOpen, which is what resumes a tour left mid-way.
+    tour.initialize({ autoOpen: true });
+    expect(get(tour).open).toBe(true);
+    expect(get(tour).status).toBe("active");
+    expect(get(tour).step).toBe(3);
   });
 
   it("persists Later without claiming completion and reopens at that step", () => {

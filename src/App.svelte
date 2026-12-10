@@ -175,6 +175,7 @@
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
   import {
+    ArrowRight,
     FolderOpen,
     Download,
     Clock,
@@ -1944,17 +1945,18 @@
 
         <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
 
-        <p class="text-xs text-textMuted">
-          Want a quick overview first?
+        <div class="w-full flex items-center justify-between gap-3 text-xs">
+          <span class="text-textMuted">New to Waylode?</span>
           <button
             type="button"
-            data-testid="welcome-walkthrough-link"
+            data-testid="welcome-walkthrough-trigger"
             onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
-            class="ml-1 text-textSecondary hover:text-accent underline underline-offset-4 transition-colors cursor-pointer"
+            class="inline-flex items-center gap-1 font-medium text-accent hover:underline transition-colors"
           >
-            Take the guided walkthrough
+            <span>Take the guided walkthrough</span>
+            <ArrowRight size={13} aria-hidden="true" />
           </button>
-        </p>
+        </div>
       </div>
     </div>
   {:else}

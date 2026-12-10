@@ -220,11 +220,15 @@ describe("connect UI wiring", () => {
     expect(panel).toContain("buildSetupPrompt(plan");
   });
 
-  it("is reachable from Settings, the Agents empty state, the Getting started checklist and the streamlined setup wizard without a floating first-run card", () => {
+  it("is reachable from Settings, the Agents empty state, the contextual agent setup banner, the Getting started checklist and the streamlined setup wizard without a floating first-run card", () => {
     expect(read("components/SettingsModal.svelte")).toContain("<AgentConnectPanel");
     expect(read("components/AgentsView.svelte")).toContain('openSetupWizard("devmap", "connect")');
     expect(read("../App.svelte")).not.toContain("showFirstRunCard");
     expect(read("components/onboarding/GettingStartedChecklist.svelte")).toContain('openSetupWizard("devmap", "explain")');
+    expect(read("components/onboarding/OptionalToolsSetupBanner.svelte")).toContain(
+      'openSetupWizard("devmap", "connect")',
+    );
+    expect(read("components/AgentsView.svelte")).toContain("<OptionalToolsSetupBanner");
     const wizard = read("components/onboarding/SetupWizard.svelte");
     expect(wizard).toContain("<AgentConnectPanel");
     expect(wizard).toMatch(/Connect agent[\s\S]*Done/);
