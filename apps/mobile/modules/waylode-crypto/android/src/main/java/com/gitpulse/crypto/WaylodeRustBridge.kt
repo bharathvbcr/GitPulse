@@ -51,6 +51,7 @@ object WaylodeRustBridge {
         nonce: String,
         issuedAt: Long,
         expiresAt: Long,
+        stepUpConfirmed: Boolean,
     ): ByteArray
 
     external fun nativeHashSteeringText(text: String): String

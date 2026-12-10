@@ -40,7 +40,7 @@ pub const REMOTE_CONFIG_FILE: &str = "remote-control.json";
 /// staleness, or keychain lock.
 pub const REMOTE_APPROVAL_STATE_FILE: &str = "remote-approval.state";
 
-const ORG_BUNDLE_DOMAIN: &[u8] = b"gitpulse-enterprise-policy/v1\0";
+const ORG_BUNDLE_DOMAIN: &[u8] = b"gitpulse-enterprise-policy/v2\0";
 const CLOCK_SKEW_SECS: i64 = 300;
 const MAX_ORG_BUNDLE_TTL_SECS: i64 = 365 * 24 * 3600;
 
@@ -111,24 +111,51 @@ impl OrgPolicyBundle {
     pub fn signing_bytes(&self) -> Vec<u8> {
         let mut hasher = Sha256::new();
         hasher.update(ORG_BUNDLE_DOMAIN);
-        let relay = self.relay_url.as_deref().unwrap_or("");
         let policy = match self.remote_approval {
             RemoteApprovalPolicy::Allow => "allow",
             RemoteApprovalPolicy::StepUp => "step_up",
             RemoteApprovalPolicy::Deny => "deny",
         };
-        let canonical = format!(
-            "org_id={}\ntier={}\nrelay_url={}\nremote_approval={}\nallow_pty_input={}\nissued_at={}\nexpires_at={}\nkey_id={}\n",
-            self.org_id,
-            self.tier.as_str(),
-            relay,
-            policy,
-            self.allow_pty_input,
-            self.issued_at,
-            self.expires_at,
-            self.key_id,
+        let mut map = serde_json::Map::with_capacity(8);
+        map.insert(
+            "allow_pty_input".to_string(),
+            serde_json::Value::Bool(self.allow_pty_input),
         );
-        hasher.update(canonical.as_bytes());
+        map.insert(
+            "expires_at".to_string(),
+            serde_json::Value::from(self.expires_at),
+        );
+        map.insert(
+            "issued_at".to_string(),
+            serde_json::Value::from(self.issued_at),
+        );
+        map.insert(
+            "key_id".to_string(),
+            serde_json::Value::String(self.key_id.clone()),
+        );
+        map.insert(
+            "org_id".to_string(),
+            serde_json::Value::String(self.org_id.clone()),
+        );
+        map.insert(
+            "relay_url".to_string(),
+            match &self.relay_url {
+                Some(url) => serde_json::Value::String(url.clone()),
+                None => serde_json::Value::Null,
+            },
+        );
+        map.insert(
+            "remote_approval".to_string(),
+            serde_json::Value::String(policy.to_string()),
+        );
+        map.insert(
+            "tier".to_string(),
+            serde_json::Value::String(self.tier.as_str().to_string()),
+        );
+        let canonical =
+            waylode_protocol::canonical::canonical_json_bytes(&serde_json::Value::Object(map))
+                .expect("flat OrgPolicyBundle fields are always canonical JSON");
+        hasher.update(&canonical);
         let mut out = Vec::with_capacity(ORG_BUNDLE_DOMAIN.len() + 32);
         out.extend_from_slice(ORG_BUNDLE_DOMAIN);
         out.extend_from_slice(&hasher.finalize());
@@ -167,8 +194,24 @@ impl OrgPolicyBundle {
     /// Verifies signature, tier, time window, and field sanity against a pinned
     /// organization Ed25519 verifying key.
     pub fn verify(&self, pinned_org_key: &VerifyingKey, now_secs: i64) -> Result<(), String> {
-        if self.org_id.trim().is_empty() || self.org_id.len() > 128 {
+        if self.org_id.trim().is_empty()
+            || self.org_id.len() > 128
+            || self.org_id.chars().any(char::is_control)
+        {
             return Err("enterprise policy bundle has invalid org_id".into());
+        }
+        if self.key_id.trim().is_empty()
+            || self.key_id.len() > 128
+            || self.key_id.chars().any(char::is_control)
+        {
+            return Err("enterprise policy bundle has invalid key_id".into());
+        }
+        if self
+            .relay_url
+            .as_deref()
+            .is_some_and(|url| url.chars().any(char::is_control))
+        {
+            return Err("enterprise policy bundle has invalid relay_url".into());
         }
         if self.tier != Tier::Enterprise {
             return Err(format!(

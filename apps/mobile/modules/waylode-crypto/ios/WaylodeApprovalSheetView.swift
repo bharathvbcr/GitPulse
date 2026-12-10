@@ -265,7 +265,8 @@ private final class NativeApprovalViewController: UIViewController {
                 decision: decision,
                 nonce: nonce,
                 issuedAt: issuedAt,
-                expiresAt: expiresAtSecs
+                expiresAt: expiresAtSecs,
+                stepUpConfirmed: true
             )
             let signatureDer = try signer(signingBytes)
             finish([
@@ -280,6 +281,7 @@ private final class NativeApprovalViewController: UIViewController {
                     "issued_at": issuedAt,
                     "expires_at": expiresAtSecs,
                     "device_id": deviceId,
+                    "step_up_confirmed": true,
                     "sig_p256_der_b64": signatureDer.base64EncodedString(),
                 ],
             ])

@@ -251,6 +251,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         "nonce_abc",
         NOW - 5,
         NOW + 120,
+        true,
     )
     .expect("signing bytes");
     assert!(signing_bytes.starts_with(b"gitpulse-approval/v1\n{"));
@@ -265,6 +266,7 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
         "nonce_abc",
         NOW - 5,
         NOW + 120,
+        true,
     )
     .expect("signed decision");
 
@@ -287,6 +289,26 @@ fn kat_p256_approval_verify_mandatory_revocation_and_tamper_rejection() {
     )
     .expect("valid approval");
     assert_eq!(verdict, ApprovalDecisionKind::AllowOnce);
+
+    // Mutating step_up_confirmed after signing must fail P-256 signature verification.
+    let mut tampered_step_up = decision.clone();
+    tampered_step_up.step_up_confirmed = !decision.step_up_confirmed;
+    assert!(matches!(
+        verify_approval_decision(
+            &tampered_step_up,
+            &mobile_cert,
+            &identity_pub,
+            "dev_host_01",
+            "tkt_1001",
+            &input_hash,
+            RevocationPolicy::Enforced {
+                list: &rev_list,
+                min_version: 1,
+            },
+            NOW,
+        ),
+        Err(ProtocolError::BadSignature(_))
+    ));
 
     // UniFFI requires revocations_json as non-optional &str; empty/invalid fails closed.
     let decision_json = serde_json::to_string(&decision).unwrap();
@@ -982,6 +1004,7 @@ fn kat_pinned_golden_digest_and_uniffi_tunnel_roundtrip() {
         "n2",
         NOW - 1,
         NOW + 60,
+        false,
     )
     .unwrap();
     assert!(matches!(
@@ -1256,6 +1279,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
 
     let decision_kind: ApprovalDecisionKind =
         serde_json::from_value(app_vec["decision"].clone()).unwrap();
+    let step_up_confirmed = app_vec["step_up_confirmed"].as_bool().unwrap_or(false);
     let signing_bytes = approval_signing_bytes(
         app_vec["host_id"].as_str().unwrap(),
         app_vec["ticket_id"].as_str().unwrap(),
@@ -1264,6 +1288,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
         app_vec["nonce"].as_str().unwrap(),
         app_vec["issued_at"].as_i64().unwrap(),
         app_vec["expires_at"].as_i64().unwrap(),
+        step_up_confirmed,
     )
     .unwrap();
     assert_eq!(
@@ -1290,6 +1315,7 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
         app_vec["nonce"].as_str().unwrap(),
         app_vec["issued_at"].as_i64().unwrap(),
         app_vec["expires_at"].as_i64().unwrap(),
+        step_up_confirmed,
     )
     .unwrap();
     // RFC 6979 deterministic ECDSA-P256 matches vector signature byte-for-byte.

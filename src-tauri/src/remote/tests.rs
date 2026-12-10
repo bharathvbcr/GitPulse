@@ -1019,6 +1019,7 @@ fn pty_input_is_denied_by_default_and_requires_consent_plus_p256_step_up_plus_au
             nonce,
             now - 5,
             now + 30,
+            true,
         )
         .unwrap();
         if tamper_sig {
@@ -1295,12 +1296,12 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             nonce,
             now,
             now + 60,
+            step_up,
         )
         .unwrap();
         ManviMobileDecision {
             signed,
             cache_requested,
-            step_up_confirmed: step_up,
         }
     };
 
@@ -1389,6 +1390,185 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
     assert!(audit.iter().any(|e| e.event == "grant_issued"));
     assert!(audit.iter().any(|e| e.event == "grant_redeemed"));
     assert!(audit.iter().any(|e| e.outcome == "cached_grant_forbidden"));
+}
+
+#[test]
+fn manvi_mutating_step_up_confirmed_after_signing_fails_verification() {
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let bridge = ManviTicketBridge::new("host-1", RemoteApprovalPolicy::StepUp);
+    let ticket = bridge
+        .open_ticket(
+            "/repo",
+            "task-step-up",
+            "scope.unplanned",
+            "src/extra.rs",
+            "needs step-up",
+            120,
+            now,
+        )
+        .expect("soft rule opens ticket");
+
+    let signed = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &ticket.ticket_id,
+        &ticket.action_sha256,
+        ApprovalDecisionKind::AllowOnce,
+        "mn-tamper-step-up",
+        now,
+        now + 60,
+        false,
+    )
+    .unwrap();
+    let mut decision = ManviMobileDecision {
+        signed,
+        cache_requested: false,
+    };
+
+    assert_eq!(
+        bridge.apply_mobile_decision(&decision, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::StepUpRequired)
+    );
+
+    // Flipping step_up_confirmed after signing must fail P-256 signature verification.
+    decision.signed.step_up_confirmed = true;
+    assert!(matches!(
+        bridge.apply_mobile_decision(&decision, &mob_cert, &rev_cache, now),
+        Err(ManviTicketError::ProtocolVerificationFailed(_))
+    ));
+}
+
+#[test]
+fn manvi_action_hash_and_redeem_grant_reject_newline_shifted_fields() {
+    let h1 = compute_manvi_action_sha256("/repo", "t1\nrule=a", "scope.unplanned", "file.txt");
+    let h2 = compute_manvi_action_sha256("/repo", "t1", "a\nrule=scope.unplanned", "file.txt");
+    assert_ne!(h1, h2);
+
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let bridge = ManviTicketBridge::new("host-1", RemoteApprovalPolicy::StepUp);
+    let ticket = bridge
+        .open_ticket(
+            "/repo",
+            "t1\nrule=a",
+            "scope.unplanned",
+            "file.txt",
+            "newline boundary test",
+            120,
+            now,
+        )
+        .expect("soft rule opens ticket");
+
+    let signed = sign_approval_decision_software(
+        &mob_p256_secret,
+        "mob-iphone-1",
+        "host-1",
+        &ticket.ticket_id,
+        &ticket.action_sha256,
+        ApprovalDecisionKind::AllowOnce,
+        "mn-newline-1",
+        now,
+        now + 60,
+        true,
+    )
+    .unwrap();
+    let grant = match bridge
+        .apply_mobile_decision(
+            &ManviMobileDecision {
+                signed,
+                cache_requested: false,
+            },
+            &mob_cert,
+            &rev_cache,
+            now,
+        )
+        .expect("grant issued")
+    {
+        ManviDecisionOutcome::Granted(g) => g,
+        other => panic!("expected Granted, got {other:?}"),
+    };
+
+    assert_eq!(
+        bridge.redeem_grant(
+            &grant.grant_id,
+            "/repo",
+            "t1",
+            "a\nrule=scope.unplanned",
+            "file.txt",
+            now + 5,
+        ),
+        Err(ManviTicketError::ActionHashMismatch)
+    );
+
+    let redeemed = bridge
+        .redeem_grant(
+            &grant.grant_id,
+            "/repo",
+            "t1\nrule=a",
+            "scope.unplanned",
+            "file.txt",
+            now + 6,
+        )
+        .expect("exact tuple redeems grant");
+    assert!(redeemed.consumed);
+}
+
+#[test]
+fn org_policy_bundle_rejects_newline_shifted_fields_and_control_chars() {
+    let now = now_secs();
+    let org_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let org_vk = org_sk.verifying_key();
+
+    let bundle_a = OrgPolicyBundle::sign(
+        &org_sk,
+        "org1\ntier=enterprise\nrelay_url=https://relay.a",
+        Some("https://relay.b".to_string()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+    let mut bundle_b = bundle_a.clone();
+    bundle_b.org_id = "org1".to_string();
+    bundle_b.relay_url =
+        Some("https://relay.a\ntier=enterprise\nrelay_url=https://relay.b".to_string());
+
+    assert_ne!(
+        bundle_a.signing_bytes(),
+        bundle_b.signing_bytes(),
+        "canonical framing must prevent cross-field newline collisions"
+    );
+    assert!(bundle_b.verify(&org_vk, now).is_err());
+    assert!(bundle_a.verify(&org_vk, now).is_err());
+
+    let bad_key_id = OrgPolicyBundle::sign(
+        &org_sk,
+        "org1",
+        Some("wss://relay.acme.internal".to_string()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "key\nid",
+    );
+    assert!(bad_key_id.verify(&org_vk, now).is_err());
+
+    let valid = OrgPolicyBundle::sign(
+        &org_sk,
+        "org1",
+        Some("wss://relay.acme.internal".to_string()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+    assert!(valid.verify(&org_vk, now).is_ok());
 }
 
 // ---------------------------------------------------------------------------
@@ -1602,6 +1782,7 @@ fn host_remote_wrappers_pass_all_waylode_protocol_kat_vector_files() {
         issued_at: appr_vec["issued_at"].as_i64().unwrap(),
         expires_at: appr_vec["expires_at"].as_i64().unwrap(),
         device_id: appr_vec["device_id"].as_str().unwrap().to_string(),
+        step_up_confirmed: appr_vec["step_up_confirmed"].as_bool().unwrap_or(false),
         sig_p256_der_b64: appr_vec["sig_p256_der_b64"].as_str().unwrap().to_string(),
     };
     let rev_policy = cache.enforced_policy(valid_at).unwrap();
@@ -1672,6 +1853,7 @@ fn bounded_nonce_set_and_gates_cap_in_memory_collections() {
             &format!("nonce-{idx}"),
             now - 5,
             now + 60,
+            true,
         )
         .unwrap();
         let req = SignedPtyInputRequest {

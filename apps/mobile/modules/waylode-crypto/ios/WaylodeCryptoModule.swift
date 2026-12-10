@@ -222,7 +222,8 @@ public final class WaylodeCryptoModule: Module {
                 decision: decision,
                 nonce: nonce,
                 issuedAt: issuedAt,
-                expiresAt: expiresAt
+                expiresAt: expiresAt,
+                stepUpConfirmed: false
             )
             let sigDer = try self.signWithSecureEnclaveP256(signingBytes: signingBytes)
             return [
@@ -234,6 +235,7 @@ public final class WaylodeCryptoModule: Module {
                 "issued_at": issuedAt,
                 "expires_at": expiresAt,
                 "device_id": deviceId,
+                "step_up_confirmed": false,
                 "sig_p256_der_b64": sigDer.base64EncodedString(),
             ]
         }

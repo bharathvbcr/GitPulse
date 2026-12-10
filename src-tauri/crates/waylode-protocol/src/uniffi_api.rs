@@ -57,6 +57,7 @@ pub fn build_approval_signing_bytes(
     nonce: &str,
     issued_at: i64,
     expires_at: i64,
+    step_up_confirmed: bool,
 ) -> Result<Vec<u8>> {
     approval_signing_bytes(
         host_id,
@@ -66,6 +67,7 @@ pub fn build_approval_signing_bytes(
         nonce,
         issued_at,
         expires_at,
+        step_up_confirmed,
     )
 }
 
