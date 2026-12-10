@@ -253,7 +253,6 @@
         pathGlobs,
         argvPrefixes,
         reason,
-        grantedBy: "human",
       });
       grantModalOpen = false;
       grantReason = "";

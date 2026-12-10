@@ -1301,6 +1301,7 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
             signed,
             cache_requested,
             step_up_confirmed: step_up,
+            quorum_verdict_jwt: None,
         }
     };
 
