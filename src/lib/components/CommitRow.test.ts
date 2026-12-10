@@ -73,14 +73,17 @@ describe("CommitRow accessible graph context", () => {
     expect(source).toContain('e.key === "F10"');
   });
 
-  it("offers cherry-pick and revert through the same menu as checkout", () => {
-    // Both commands already exist on the store; leaving them off the menu
-    // meant a native Git client that could replay commits only from the
-    // terminal. The menu is the discoverable path.
-    expect(source).toContain("repoStore.cherryPick([row.id])");
-    expect(source).toContain("repoStore.revertCommits([row.id])");
+  it("offers cherry-pick and revert (with and without committing) through shared commit actions", () => {
+    expect(functionBody(source, "cherryPickHere")).toContain("await cherryPickCommit(row.id,");
+    expect(functionBody(source, "cherryPickHere")).toContain("parentIds: row.parent_ids");
+    expect(functionBody(source, "cherryPickHere")).toContain("noCommit");
+    expect(functionBody(source, "revertHere")).toContain("await revertCommit(row.id,");
+    expect(functionBody(source, "revertHere")).toContain("parentIds: row.parent_ids");
+    expect(functionBody(source, "revertHere")).toContain("noCommit");
     expect(source).toContain("Cherry-pick onto current branch");
+    expect(source).toContain("Cherry-pick without committing");
     expect(source).toContain("Revert this commit");
+    expect(source).toContain("Revert without committing");
   });
 
   it("does not show copied feedback when the clipboard rejects the write", () => {

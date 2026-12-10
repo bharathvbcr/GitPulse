@@ -4096,22 +4096,27 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// line. `--` is not applicable (these take revisions, not paths), so the
     /// leading-dash rejection in `validate_oid_or_revision` is what keeps a
     /// commit-ish from turning into a flag.
-    pub fn replay_argv<'a>(
-        subcommand: &'a str,
-        commits: &'a [String],
+    pub fn replay_argv(
+        subcommand: &str,
+        commits: &[String],
         no_commit: bool,
-    ) -> Vec<&'a str> {
-        let mut argv = vec!["git", subcommand];
+        mainline: Option<u32>,
+    ) -> Vec<String> {
+        let mut argv = vec!["git".to_string(), subcommand.to_string()];
         if no_commit {
-            argv.push("--no-commit");
+            argv.push("--no-commit".to_string());
         } else {
             // Both verbs open an editor for the message by default. The editor
             // is pinned to `true` process-wide, but saying `--no-edit` here
             // makes the intent explicit in the line the gate judges.
-            argv.push("--no-edit");
+            argv.push("--no-edit".to_string());
+        }
+        if let Some(parent) = mainline {
+            argv.push("-m".to_string());
+            argv.push(parent.to_string());
         }
         for commit in commits {
-            argv.push(commit.as_str());
+            argv.push(commit.clone());
         }
         argv
     }
@@ -4148,8 +4153,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "cherry-pick", commits, no_commit)
+        Self::replay(repo_path, "cherry-pick", commits, no_commit, mainline)
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
@@ -4158,8 +4164,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit)
+        Self::replay(repo_path, "revert", commits, no_commit, mainline)
     }
 
     fn replay(
@@ -4167,9 +4174,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
+        if let Some(parent) = mainline {
+            if parent == 0 {
+                return Err("Mainline parent number must be at least 1".into());
+            }
+            if commits.len() > 1 {
+                return Err(
+                    "Mainline parent can only be specified when replaying a single commit".into(),
+                );
+            }
+        }
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
@@ -4180,8 +4198,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::replay_argv(subcommand, commits, no_commit);
-        git_text(&repo, &argv[1..])
+        let argv = Self::replay_argv(subcommand, commits, no_commit, mainline);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        git_text(&repo, &refs[1..])
     }
 
     /// Renders the argv for a reset. Shared by the gate and the executor.
@@ -7392,7 +7411,7 @@ mod tests {
         assert_refused(
             dir.path(),
             "cherry-pick",
-            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false),
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, None),
         );
         assert_refused(
             dir.path(),
@@ -7401,6 +7420,7 @@ mod tests {
                 repo,
                 &[git_stdout(dir.path(), &["rev-parse", "HEAD"])],
                 false,
+                None,
             ),
         );
         assert_refused(
@@ -7446,7 +7466,7 @@ mod tests {
         let (dir, side) = guarded_checkout_with_a_fixture_identity();
         let repo = dir.path().to_str().unwrap();
         GitWriter::create_tag(repo, "light", None, None).expect("a lightweight tag has no tagger");
-        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true)
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, None)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
@@ -7457,6 +7477,100 @@ mod tests {
             git_stdout(dir.path(), &["rev-parse", "HEAD"]),
             git_stdout(dir.path(), &["rev-parse", "main"])
         );
+    }
+
+    #[test]
+    fn replay_argv_renders_mainline_before_commit_oids() {
+        let commits = vec!["abc1234".to_string()];
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, None),
+            vec!["git", "cherry-pick", "--no-edit", "abc1234"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, Some(1)),
+            vec!["git", "cherry-pick", "--no-edit", "-m", "1", "abc1234"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("revert", &commits, true, Some(2)),
+            vec!["git", "revert", "--no-commit", "-m", "2", "abc1234"]
+        );
+    }
+
+    #[test]
+    fn replay_rejects_zero_mainline_and_multi_commit_mainline() {
+        let dir = init_repo_with_commit();
+        let repo = dir.path().to_str().unwrap();
+        let head = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+
+        let zero_err = GitWriter::cherry_pick(repo, std::slice::from_ref(&head), false, Some(0))
+            .expect_err("parent index 0 must be rejected");
+        assert!(
+            zero_err.message().contains("at least 1"),
+            "unexpected error: {}",
+            zero_err.message()
+        );
+
+        let multi_err = GitWriter::revert(repo, &[head.clone(), head], false, Some(1))
+            .expect_err("mainline with multiple commits must be rejected");
+        assert!(
+            multi_err.message().contains("single commit"),
+            "unexpected error: {}",
+            multi_err.message()
+        );
+    }
+
+    #[test]
+    fn replay_merge_commit_with_mainline_and_no_commit() {
+        let dir = init_repo_with_commit();
+        let repo = dir.path().to_str().unwrap();
+
+        // Create a feature branch, commit a file, then create a non-ff merge on main.
+        git_ok(dir.path(), &["switch", "-q", "-c", "feature"]);
+        std::fs::write(dir.path().join("feature.txt"), "from feature\n").unwrap();
+        git_ok(dir.path(), &["add", "--", "feature.txt"]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "add feature"]);
+
+        git_ok(dir.path(), &["switch", "-q", "main"]);
+        std::fs::write(dir.path().join("main.txt"), "from main\n").unwrap();
+        git_ok(dir.path(), &["add", "--", "main.txt"]);
+        git_ok(dir.path(), &["commit", "-q", "-m", "update main"]);
+        let before_merge = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+
+        git_ok(
+            dir.path(),
+            &["merge", "-q", "--no-ff", "feature", "-m", "Merge feature"],
+        );
+        let merge_oid = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+
+        // 1. Revert the merge commit with mainline=1 and --no-commit: stages removal without moving HEAD.
+        GitWriter::revert(repo, std::slice::from_ref(&merge_oid), true, Some(1))
+            .expect("revert merge with --no-commit and -m 1");
+        assert_eq!(git_stdout(dir.path(), &["rev-parse", "HEAD"]), merge_oid);
+        assert!(!dir.path().join("feature.txt").exists());
+        git_ok(dir.path(), &["reset", "-q", "--hard", "HEAD"]);
+        assert!(dir.path().join("feature.txt").exists());
+
+        // 2. Revert the merge commit with mainline=1 and commit it: moves HEAD and removes feature.txt.
+        GitWriter::revert(repo, std::slice::from_ref(&merge_oid), false, Some(1))
+            .expect("revert merge with -m 1");
+        let after_revert = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
+        assert_ne!(after_revert, merge_oid);
+        assert!(!dir.path().join("feature.txt").exists());
+
+        // 3. Cherry-pick the merge commit onto a fresh branch at before_merge with --no-commit.
+        git_ok(dir.path(), &["switch", "-q", "-c", "target", &before_merge]);
+        assert!(!dir.path().join("feature.txt").exists());
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&merge_oid), true, Some(1))
+            .expect("cherry-pick merge with --no-commit and -m 1");
+        assert_eq!(git_stdout(dir.path(), &["rev-parse", "HEAD"]), before_merge);
+        assert!(dir.path().join("feature.txt").exists());
+        git_ok(dir.path(), &["reset", "-q", "--hard", "HEAD"]);
+
+        // 4. Cherry-pick the merge commit with mainline=1 and commit it.
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&merge_oid), false, Some(1))
+            .expect("cherry-pick merge with -m 1");
+        assert_ne!(git_stdout(dir.path(), &["rev-parse", "HEAD"]), before_merge);
+        assert!(dir.path().join("feature.txt").exists());
     }
 
     #[test]

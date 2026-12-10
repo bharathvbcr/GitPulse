@@ -45,7 +45,7 @@ export const promptState = writable<PendingPrompt | null>(null);
 
 /** Whether a prompt is open right now. */
 export function isPromptOpen(): boolean {
-  return get(promptState) !== null;
+  return get(promptState) !== null || get(replayPromptState) !== null;
 }
 
 /** The open prompt's `validate` refusal, shown under its field; null when none. */
@@ -128,4 +128,62 @@ export function completePrompt(value: string | boolean | null): void {
 /** Cancels the open prompt (Escape key or backdrop click). */
 export function cancelPrompt(): void {
   completePrompt(null);
+}
+
+export type ReplayAction = "cherry-pick" | "revert";
+
+export interface ReplayParentOption {
+  /** 1-based Git mainline parent index (`-m <index>`). */
+  index: number;
+  /** Full or abbreviated commit SHA of the parent. */
+  id: string;
+  /** Commit summary when the parent is loaded in the graph; omitted otherwise. */
+  summary?: string;
+}
+
+export interface ReplayPromptOptions {
+  action: ReplayAction;
+  commitId: string;
+  summary?: string;
+  parents: ReplayParentOption[];
+  initialNoCommit?: boolean;
+}
+
+export interface ReplayPromptResult {
+  mainline: number;
+  noCommit: boolean;
+}
+
+interface PendingReplayPrompt {
+  options: ReplayPromptOptions;
+  resolve: (value: ReplayPromptResult | null) => void;
+}
+
+/** The currently shown merge-commit replay dialog, if any. Rendered by ReplayCommitModal.svelte. */
+export const replayPromptState = writable<PendingReplayPrompt | null>(null);
+
+function takePendingReplay(): PendingReplayPrompt | null {
+  const current = get(replayPromptState);
+  if (current) replayPromptState.set(null);
+  return current;
+}
+
+/** Prompts for mainline parent and `--no-commit` options when replaying a merge commit. */
+export function askReplayOptions(
+  options: ReplayPromptOptions,
+): Promise<ReplayPromptResult | null> {
+  takePendingReplay()?.resolve(null);
+  return new Promise((resolve) => {
+    replayPromptState.set({ options, resolve });
+  });
+}
+
+/** Completes the open replay options dialog with the chosen mainline and noCommit settings. */
+export function completeReplayPrompt(result: ReplayPromptResult | null): void {
+  takePendingReplay()?.resolve(result);
+}
+
+/** Cancels the open replay options dialog. */
+export function cancelReplayPrompt(): void {
+  completeReplayPrompt(null);
 }
