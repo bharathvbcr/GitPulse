@@ -90,6 +90,12 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
+  import {
+    canBroadcastToPanes,
+    dispatchBroadcastIntent,
+    eligibleBroadcastPaneIds,
+    type BroadcastIntent,
+  } from "../terminal/broadcastRouter";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -873,32 +879,35 @@
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
-  /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
+  /** The panes broadcast could reach: visible terminal panes of the split, not file, browser, or zoomed-out panes. */
   const broadcastEligible = $derived(
-    splitRoot
-      ? allSplitLeafIds.filter((id) => {
-          const tab = tabState.tabs.find((candidate) => candidate.id === id);
-          return tab && tab.launcher !== "file" && tab.launcher !== "browser";
-        })
-      : [],
+    eligibleBroadcastPaneIds({
+      splitRoot,
+      activeId,
+      zoomedPaneId,
+      tabs: tabState.tabs,
+    }),
   );
-  const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
+  const canBroadcast = $derived(canBroadcastToPanes(broadcastEligible));
+  const broadcastTargets = $derived(broadcastInput && canBroadcast ? broadcastEligible : []);
 
-  // Broadcast turns off once fewer than two panes could receive it. The effect
-  // never reads `broadcastInput` (it writes it, so a tracked read would make it
-  // invalidate itself); the toggle refuses to turn it on below two panes instead.
+  // Broadcast turns off once fewer than two visible panes could receive it (e.g. when zoomed).
+  // The effect never reads `broadcastInput` (it writes it, so a tracked read would make it
+  // invalidate itself); the toggle refuses to turn it on below two visible panes instead.
   $effect(() => {
-    if (!splitRoot || broadcastEligible.length < 2) {
+    if (!canBroadcast) {
       broadcastInput = false;
     }
   });
 
-  function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
-    if (!broadcastInput || !splitRoot) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
-      sessions[targetId]?.sendRawInput(data, binary);
-    }
+  function handlePaneBroadcastIntent(sourceTabId: string, intent: BroadcastIntent) {
+    dispatchBroadcastIntent({
+      enabled: broadcastInput,
+      sourceTabId,
+      eligibleIds: broadcastEligible,
+      intent,
+      deliver: (targetId, normalizedIntent) => sessions[targetId]?.receiveBroadcastIntent(normalizedIntent),
+    });
   }
 
   let recipeBranchSeq = 0;
@@ -6237,13 +6246,13 @@
           data-size="sm"
           data-testid="terminal-broadcast-toggle"
           aria-pressed={broadcastInput}
-          disabled={!splitRoot}
+          disabled={!canBroadcast}
           title={broadcastInput
-            ? "Broadcast Input ACTIVE — keystrokes go to all panes in the active split group. Click to turn off."
-            : splitRoot
-              ? "Broadcast typed keystrokes to all panes in the active split group"
-              : "Open a split group (2+ panes) to broadcast input"}
-          onclick={() => (broadcastInput = !broadcastInput && broadcastEligible.length >= 2)}
+            ? `Broadcast Input ACTIVE — keystrokes go to ${broadcastTargets.length} visible panes. Click to turn off.`
+            : canBroadcast
+              ? "Broadcast typed keystrokes to all visible terminal panes in the active split group"
+              : "Show at least 2 terminal panes in a split group to broadcast input"}
+          onclick={() => (broadcastInput = !broadcastInput && canBroadcast)}
         >
           <Radio size={12} class={broadcastInput ? "animate-pulse" : ""} />
           <span>{broadcastInput ? "Broadcast ON" : "Broadcast"}</span>
@@ -7424,7 +7433,7 @@
          every grid and PTY size, alone. The wrapper takes no pointer events; its children do. -->
     <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="notices">
       <div class="absolute inset-x-0 top-0 flex flex-col gap-2 px-3 pt-2 pointer-events-none *:pointer-events-auto *:shadow-lg *:max-h-[60vh] *:overflow-y-auto">
-      {#if broadcastInput && splitRoot && mode === "shell"}
+      {#if broadcastInput && broadcastTargets.length >= 2 && mode === "shell"}
         <div
           class="gp-notice text-micro flex items-center justify-between gap-2"
           data-tone="danger"
@@ -8262,7 +8271,7 @@
               onSendToAgent={sendReferenceToAgent}
               onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
-              onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
+              onBroadcastIntent={(intent) => handlePaneBroadcastIntent(tab.id, intent)}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
               confirmCloseSelf={() => confirmClose(tab.id)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
