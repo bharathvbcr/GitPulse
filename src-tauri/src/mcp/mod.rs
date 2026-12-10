@@ -8171,6 +8171,9 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         crate::engine::land_queue::LandError::CommitHooks { .. } => {
                             "hooks_rejected"
                         }
+                        crate::engine::land_queue::LandError::SecretScanBlocked { .. } => {
+                            "secret_scan_blocked"
+                        }
                         crate::engine::land_queue::LandError::CasExhausted { .. } => {
                             "cas_exhausted"
                         }
