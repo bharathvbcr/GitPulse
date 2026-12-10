@@ -15,6 +15,7 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "SvgPreviewViewer.svelte"), "utf8");
+const splitPaneSource = readFileSync(join(here, "PreviewSplitPane.svelte"), "utf8");
 const mediaSource = readFileSync(join(here, "MediaViewer.svelte"), "utf8");
 
 afterEach(() => {
@@ -34,8 +35,8 @@ describe("SvgPreviewViewer contracts", () => {
     expect(source).not.toContain("{@html");
     expect(source).not.toMatch(/overflow-auto[^"]*items-center/);
     expect(source).toContain("withDigest: false");
-    expect(source).toContain('aria-orientation="horizontal"');
-    expect(source).toContain('aria-orientation="vertical"');
+    expect(splitPaneSource).toContain('aria-orientation="horizontal"');
+    expect(splitPaneSource).toContain('aria-orientation="vertical"');
     expect(source).toContain("use:fileSearchControl={previewSearchController}");
     expect(source).toContain("REVEAL_TTL_MS");
   });
@@ -89,6 +90,7 @@ describe("SvgPreviewViewer contracts", () => {
     expect(body).toContain("data-svg-split-code");
     expect(body).toContain("data-svg-split-preview");
     expect(body).toContain('data-testid="svg-split-sash"');
+    expect(body).toContain('aria-orientation="vertical"');
     expect(body).toContain('data-testid="svg-preview-img"');
     expect(body).toContain('data-testid="svg-split-orientation-toggle"');
   });
