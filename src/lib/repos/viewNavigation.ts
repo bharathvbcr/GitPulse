@@ -249,6 +249,15 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         selectedCompareBase: null,
         selectionKind: "file",
         selectedDiffPending: false,
+        ...(filePath === null
+          ? {
+              selectedDiff: null,
+              selectedDiffTruncated: false,
+              selectedDiffTruncationReason: null,
+              selectedDiffError: null,
+              selectedIsStaged: false,
+            }
+          : {}),
       });
     },
     setIgnoreWhitespace: (next: boolean) => {

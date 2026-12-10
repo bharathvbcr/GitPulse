@@ -91,6 +91,7 @@
   import { reportFailure } from "../../stores/mutationOutcome";
   import type { MutationTarget } from "../../repos/storeTypes";
   import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
+  import { confirmAndDiscardFile } from "../../files/discardFile";
   import { isHtmlFile, requestHtmlViewMode, type HtmlViewMode } from "../../files/htmlPreview";
   import { isSvgFile, requestSvgViewMode, type SvgViewMode } from "../../files/svgPreview";
   import { consumeReveal } from "../../files/revealRequests";
@@ -1247,16 +1248,7 @@
 
   async function discardFile(path: string) {
     closeContextMenu();
-    // The repository this file belongs to, held across the confirm.
-    const target = repoStore.captureTarget();
-    const confirmed = await askConfirm({
-      title: "Discard changes",
-      message: `Discard all uncommitted changes to ${path}? This cannot be undone.`,
-      confirmLabel: "Discard changes",
-    });
-    if (!confirmed) return;
-    const outcome = await repoStore.discardChanges(path, target);
-    reportFailure(outcome, "Couldn't discard the changes");
+    return await confirmAndDiscardFile(path);
   }
 
   async function openInSystem(filePath: string) {

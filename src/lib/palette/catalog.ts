@@ -1,5 +1,5 @@
 import { get } from "svelte/store";
-import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Upload, Wrench, X } from "@lucide/svelte";
+import { Bot, Bug, Compass, MessagesSquare, CircleUserRound, Download, FileCode, FolderGit2, FolderOpen, GitBranch, GitCommit, Keyboard, Layers, LayoutGrid, Lock, Moon, Percent, Plug, Plus, RefreshCw, Search, Settings, SquareArrowOutUpRight, Terminal, Trash2, Undo2, Upload, Wrench, X } from "@lucide/svelte";
 import { repoStore, type MutationTarget, type RepoState } from "../stores/repoStore";
 import { themeStore } from "../stores/themeStore";
 import { interfaceStore } from "../stores/interfaceStore";
@@ -10,6 +10,8 @@ import { featureReasonForItem } from "../features/clamp";
 import { disabledFeatures } from "../features/featureStore";
 import { openSuspectsFor } from "../codeintel/openSuspects";
 import { setEditorLens, showExplorerRail } from "../files/explorerLens";
+import { hasUnstagedChanges } from "../files/fileStatus";
+import { confirmAndDiscardFile } from "../files/discardFile";
 import { requestTreeReveal } from "../files/revealRequests";
 import { displayName, isCaseInsensitiveFs, isPathAmong, sameRepo } from "../repos/paths";
 import { openSetupWizard } from "../tools/onboardingStore";
@@ -180,6 +182,26 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
   const unavailable = repoUnavailable(state);
   const worktree = worktreeUnavailable(state);
   const active = state.openTabs.find(tab => tab.isActive);
+  const currentFileStatus = state.selectedFilePath
+    ? state.statuses.find(status => status.path === state.selectedFilePath)
+    : undefined;
+  const discardFilePath =
+    state.selectedCommitId === null &&
+    !state.selectedIsStaged &&
+    state.selectedFilePath &&
+    currentFileStatus &&
+    hasUnstagedChanges(currentFileStatus)
+      ? state.selectedFilePath
+      : null;
+  const discardDisabledReason =
+    worktree ??
+    (state.selectedCommitId !== null
+      ? "Select an unstaged working-tree file first (commit and compare diffs cannot be discarded)."
+      : !state.selectedFilePath
+        ? "Select an unstaged file first."
+        : state.selectedIsStaged || !currentFileStatus || !hasUnstagedChanges(currentFileStatus)
+          ? "The selected file has no unstaged changes to discard."
+          : undefined);
   // The repository this palette was built for. Every command that mutates it
   // passes this to the store, which runs there or refuses; a command that does
   // not go through the store (the terminal launch) checks it with `checkOrigin`.
@@ -359,6 +381,10 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     ...agentSendCommands(state, unavailable, checkOrigin),
     { id: "refresh", label: "Refresh repository status", category: "Repository", icon: RefreshCw, shortcut: "⌘R", disabledReason: unavailable, action: () => repoStore.refresh() },
     { id: "quick_commit", label: "Quick commit…", description: "Stage all changes and commit with a message", category: "Git actions", icon: GitCommit, shortcut: "⌘Enter", closeBefore: true, disabledReason: worktree ?? (state.statuses.length ? undefined : "Nothing to commit."), action: () => promptQuickCommit() },
+    { id: "discard_current_file", label: "Discard changes in current file…", description: discardFilePath ? `Revert all uncommitted changes in ${discardFilePath}` : "Revert all uncommitted changes in the selected unstaged file", keywords: "discard revert undo restore reset working tree file changes", category: "Git actions", icon: Undo2, closeBefore: true, disabledReason: discardDisabledReason, action: async () => {
+      if (!discardFilePath) return { ok: false };
+      return confirmAndDiscardFile(discardFilePath, { target, repoPath: state.currentPath });
+    } },
     { id: "new_branch", label: "Create branch…", category: "Git actions", icon: Plus, closeBefore: true, disabledReason: worktree, action: async () => {
       const name = await askText({ title: "Create branch", message: "New branch name", placeholder: "feat/name", confirmLabel: "Create" });
       if (!name?.trim()) return { ok: false };
