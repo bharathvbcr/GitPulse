@@ -347,11 +347,27 @@ pub fn translate_codex_approval(req: &CodexApprovalRequest) -> String {
     if let Some(cmd) = parsed_params.get("command") {
         input["command"] = cmd.clone();
     }
+    if let Some(argv) = parsed_params
+        .get("argv")
+        .or_else(|| parsed_params.get("args"))
+    {
+        input["argv"] = argv.clone();
+    }
     if let Some(reason) = parsed_params.get("reason") {
         input["reason"] = reason.clone();
     }
     if let Some(changes) = parsed_params.get("changes") {
         input["changes"] = changes.clone();
+    }
+    let canonical = super::policy_broker::extract_canonical_fields(tool_name, &input);
+    if let Some(cmd) = canonical.command {
+        input["command"] = Value::String(cmd);
+    }
+    if let Some(argv) = canonical.argv {
+        input["argv"] = json!(argv);
+    }
+    if let Some(file_path) = canonical.file_path {
+        input["file_path"] = Value::String(file_path);
     }
 
     json!({
@@ -490,6 +506,23 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                 Some("execute") => "Bash",
                 _ => req.params.tool_call.title.as_deref().unwrap_or("Tool"),
             };
+            let mut input = json!({
+                "title": req.params.tool_call.title,
+                "raw_input": req.params.tool_call.raw_input,
+                "options": req.params.options,
+            });
+            let canonical = super::policy_broker::extract_canonical_fields(tool_name, &input);
+            if let Some(cmd) = canonical.command {
+                input["command"] = Value::String(cmd);
+            }
+            if let Some(argv) = canonical.argv {
+                input["argv"] = json!(argv);
+            }
+            if let Some(file_path) = canonical.file_path {
+                input["file_path"] = Value::String(file_path);
+            } else if let Some(loc) = req.params.tool_call.locations.first() {
+                input["file_path"] = Value::String(loc.path.clone());
+            }
             out.lines.push(
                 json!({
                     "type": "control_request",
@@ -497,11 +530,7 @@ pub fn translate_acp_event(event: &AcpEvent) -> TranslatedAcpEvent {
                     "request": {
                         "subtype": "can_use_tool",
                         "tool_name": tool_name,
-                        "input": {
-                            "title": req.params.tool_call.title,
-                            "raw_input": req.params.tool_call.raw_input,
-                            "options": req.params.options,
-                        },
+                        "input": input,
                         "tool_use_id": req.request_id,
                     }
                 })

@@ -13,6 +13,7 @@ import type {
   MaviFileDiff,
   MaviProbe,
   MaviReplay,
+  MaviRequestPayloadPage,
   MaviSummary,
   MaviWorkSummary,
   SummarizeRequest,
@@ -71,6 +72,13 @@ export const maviClient = {
     invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
   inspectAttachments: (paths: readonly string[]) =>
     invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
+  inspectRequest: (id: string, requestId: string, offset = 0, limit?: number) =>
+    invoke<MaviRequestPayloadPage>("cmd_mavi_inspect_request", {
+      id,
+      requestId,
+      offset,
+      limit: limit ?? null,
+    }),
   answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>
     invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
   setMode: (id: string, mode: MaviModeId, acknowledged = false) =>

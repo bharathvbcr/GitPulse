@@ -176,6 +176,66 @@ describe("approvals and live changes", () => {
     expect(open!.input).toEqual({});
   });
 
+  it("parses canonical mavi_approval metadata and risk verdict while keeping legacy requests working", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "deploy", turn: 1 }));
+    applyLine(state, JSON.stringify({
+      type: "control_request",
+      request_id: "r-canon",
+      request: {
+        subtype: "can_use_tool",
+        tool_name: "Bash",
+        tool_use_id: "b1",
+        input: { mavi_input_hidden: "too_large", bytes: 1200000 },
+        mavi_approval: {
+          toolName: "Bash",
+          command: "rm -rf /tmp/demo",
+          argv: ["rm", "-rf", "/tmp/demo"],
+          filePath: null,
+          riskVerdict: {
+            status: "blocked",
+            checked: true,
+            target: "rm -rf /tmp/demo",
+            rule: "destructive-rm",
+            severity: "high",
+            reason: "Destructive recursive delete",
+            detail: "",
+            detailCode: "",
+            highRisk: true,
+            blocks: true,
+          },
+          totalBytes: 1200000,
+          redacted: true,
+          hiddenReason: "too_large",
+        },
+      },
+    }));
+    const [open] = openApprovals(state);
+    expect(open!.approval?.hiddenBytes).toBe(1200000);
+    expect(open!.input).toEqual({});
+    expect(open!.approval?.canonical).toEqual({
+      toolName: "Bash",
+      command: "rm -rf /tmp/demo",
+      argv: ["rm", "-rf", "/tmp/demo"],
+      filePath: null,
+      riskVerdict: {
+        status: "blocked",
+        checked: true,
+        target: "rm -rf /tmp/demo",
+        rule: "destructive-rm",
+        severity: "high",
+        reason: "Destructive recursive delete",
+        detail: "",
+        detailCode: "",
+        highRisk: true,
+        blocks: true,
+      },
+      totalBytes: 1200000,
+      redacted: true,
+      hiddenReason: "too_large",
+    });
+  });
+
   it("voids open approvals on interrupt and on exit", () => {
     const state = withOpenEdit();
     applyLine(state, JSON.stringify({ type: "mavi_interrupt", request_id: "i1" }));

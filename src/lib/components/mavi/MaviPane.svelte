@@ -761,6 +761,7 @@
             })}
           onDismissSummary={() => maviStore.clearSummary(record.key)}
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
+          onInspectRequest={(requestId, offset, limit) => maviStore.inspectRequest(record.key, requestId, offset, limit)}
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}

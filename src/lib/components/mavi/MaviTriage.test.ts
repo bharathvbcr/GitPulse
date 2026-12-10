@@ -60,6 +60,168 @@ describe("MaviApproval keyboard triage", () => {
     expect(source).toContain('void answer(denying ? "deny" : "allow");');
     expect(source).toContain('event.key === "Backspace" || event.key === "Delete"');
   });
+
+  it("removes silent 2000-char payload truncation and gates Allow on hidden or high-risk payloads", () => {
+    const source = readFileSync(new URL("./MaviApproval.svelte", import.meta.url), "utf8");
+    expect(source).not.toContain(".slice(0, 2000)");
+    expect(source).toContain("data-payload-inspector");
+    expect(source).toContain("mavi-secondary-confirm");
+
+    const longCommand = `echo ${"a".repeat(2500)} && echo done`;
+    const longTool: ToolItem = {
+      ...sampleTool,
+      id: "tool-long",
+      input: { command: longCommand },
+      approval: {
+        requestId: "req-long",
+        state: "open",
+        reason: null,
+        canonical: {
+          toolName: "Bash",
+          command: longCommand,
+          argv: ["sh", "-c", longCommand],
+          filePath: null,
+          riskVerdict: {
+            status: "allowed",
+            checked: true,
+            target: longCommand,
+            rule: "",
+            severity: "",
+            reason: "",
+            detail: "",
+            detailCode: "",
+            highRisk: false,
+            blocks: false,
+          },
+          totalBytes: longCommand.length + 20,
+          redacted: false,
+        },
+      },
+    };
+    const { body: longBody } = render(MaviApproval, {
+      props: { tool: longTool, root: "/repo", onAnswer: async () => {} },
+    });
+    expect(longBody).toContain("echo done");
+    expect(longBody).toContain('data-requires-inspection="false"');
+
+    const riskyTool: ToolItem = {
+      ...sampleTool,
+      id: "tool-risky",
+      input: { command: "git push --force origin main" },
+      approval: {
+        requestId: "req-risky",
+        state: "open",
+        reason: null,
+        canonical: {
+          toolName: "Bash",
+          command: "git push --force origin main",
+          argv: ["git", "push", "--force", "origin", "main"],
+          filePath: null,
+          riskVerdict: {
+            status: "warned",
+            checked: true,
+            target: "git push --force origin main",
+            rule: "git-force-push",
+            severity: "high",
+            reason: "Force push rewrites remote history",
+            detail: "",
+            detailCode: "",
+            highRisk: true,
+            blocks: false,
+          },
+          totalBytes: 256,
+          redacted: false,
+        },
+      },
+    };
+    const { body: riskyBody } = render(MaviApproval, {
+      props: {
+        tool: riskyTool,
+        root: "/repo",
+        onAnswer: async () => {},
+        onInspect: async () => ({
+          requestId: "req-risky",
+          toolName: "Bash",
+          offset: 0,
+          limit: 16384,
+          totalBytes: 256,
+          nextOffset: null,
+          hasMore: false,
+          redacted: false,
+          redactedSpans: 0,
+          chunk: '{"command":"git push --force origin main"}',
+          riskVerdict: riskyTool.approval!.canonical!.riskVerdict,
+        }),
+      },
+    });
+    expect(riskyBody).toContain('data-requires-inspection="true"');
+    expect(riskyBody).toContain("Policy warning");
+    expect(riskyBody).toContain("Force push rewrites remote history");
+    expect(riskyBody).toContain("Inspect full payload");
+    expect(riskyBody).toContain("Inspection required before Allow is enabled.");
+    expect(riskyBody).toMatch(/<button[^>]*data-allow-btn=""[^>]*disabled/);
+
+    const hiddenTool: ToolItem = {
+      ...sampleTool,
+      id: "tool-hidden",
+      name: "Write",
+      input: {},
+      approval: {
+        requestId: "req-hidden",
+        state: "open",
+        reason: null,
+        hiddenBytes: 1_250_000,
+        canonical: {
+          toolName: "Write",
+          command: null,
+          argv: null,
+          filePath: "big.bin",
+          riskVerdict: {
+            status: "allowed",
+            checked: true,
+            target: "big.bin",
+            rule: "",
+            severity: "",
+            reason: "",
+            detail: "",
+            detailCode: "",
+            highRisk: false,
+            blocks: false,
+          },
+          totalBytes: 1_250_000,
+          redacted: true,
+          hiddenReason: "too_large",
+        },
+      },
+    };
+    const { body: hiddenBody } = render(MaviApproval, {
+      props: {
+        tool: hiddenTool,
+        root: "/repo",
+        onAnswer: async () => {},
+        onInspect: async () => ({
+          requestId: "req-hidden",
+          toolName: "Write",
+          offset: 0,
+          limit: 16384,
+          totalBytes: 1_250_000,
+          nextOffset: 16384,
+          hasMore: true,
+          redacted: true,
+          redactedSpans: 1,
+          chunk: '{"content":"[REDACTED]"}',
+          riskVerdict: hiddenTool.approval!.canonical!.riskVerdict,
+        }),
+      },
+    });
+    expect(hiddenBody).toContain('data-requires-inspection="true"');
+    expect(hiddenBody).toContain("Inspect full payload");
+    expect(hiddenBody).toContain("data-redacted-badge");
+    expect(hiddenBody).toContain("data-hidden-payload");
+    expect(hiddenBody).toMatch(/<button[^>]*data-allow-btn=""[^>]*disabled/);
+    expect(source).toContain("allowLocked");
+    expect(source).toContain("data-secondary-confirm-wrap");
+  });
 });
 
 describe("MaviRail keyboard navigation", () => {

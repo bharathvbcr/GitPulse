@@ -874,6 +874,19 @@ class MaviStore {
     await maviClient.answer(record.sessionId, requestId, decision, message);
   }
 
+  async inspectRequest(
+    key: string,
+    requestId: string,
+    offset = 0,
+    limit?: number,
+  ): Promise<import("./types").MaviRequestPayloadPage> {
+    const record = this.record(key);
+    if (!record?.sessionId) {
+      throw new Error("That Mavi thread is not running in this window.");
+    }
+    return maviClient.inspectRequest(record.sessionId, requestId, offset, limit);
+  }
+
   async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {
     const record = this.record(key);
     if (!record) return;

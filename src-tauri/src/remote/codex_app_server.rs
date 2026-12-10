@@ -120,6 +120,7 @@ pub struct CodexLaunchConfig {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    pub env: std::collections::BTreeMap<String, String>,
     pub approval_policy: CodexApprovalPolicy,
     pub sandbox_mode: CodexSandboxMode,
     pub rpc_timeout: Duration,
@@ -131,6 +132,7 @@ impl CodexLaunchConfig {
             program: PathBuf::from("codex"),
             args: vec!["app-server".to_string()],
             cwd: cwd.into(),
+            env: std::collections::BTreeMap::new(),
             approval_policy: CodexApprovalPolicy::OnRequest,
             sandbox_mode: CodexSandboxMode::WorkspaceWrite,
             rpc_timeout: Duration::from_secs(15),
@@ -332,6 +334,7 @@ impl CodexAppServerClient {
         let mut cmd = Command::new(&config.program);
         cmd.args(&config.args)
             .current_dir(&config.cwd)
+            .envs(&config.env)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

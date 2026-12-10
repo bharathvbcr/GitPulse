@@ -35,6 +35,8 @@ describe("maviClient", () => {
     await maviClient.inspectAttachments(["/r/a.png", "/r/dir"]);
     await maviClient.answer("s", "r1", "allow");
     await maviClient.answer("s", "r2", "deny", "no");
+    await maviClient.inspectRequest("s", "r1");
+    await maviClient.inspectRequest("s", "r1", 16384, 8192);
     await maviClient.setMode("s", "edit");
     await maviClient.setMode("s", "bypass", true);
     await maviClient.interrupt("s");
@@ -55,6 +57,8 @@ describe("maviClient", () => {
       // The host reads an absent message as null, never as undefined.
       ["cmd_mavi_answer", { id: "s", requestId: "r1", decision: "allow", message: null }],
       ["cmd_mavi_answer", { id: "s", requestId: "r2", decision: "deny", message: "no" }],
+      ["cmd_mavi_inspect_request", { id: "s", requestId: "r1", offset: 0, limit: null }],
+      ["cmd_mavi_inspect_request", { id: "s", requestId: "r1", offset: 16384, limit: 8192 }],
       ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
       ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_interrupt", { id: "s" }],
