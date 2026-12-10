@@ -178,6 +178,31 @@ pub struct ExternalSourcesConfigFile {
     pub trello: Option<trello::TrelloSourceConfig>,
 }
 
+pub(crate) trait ExternalSourceConfig {
+    fn enabled(&self) -> bool;
+    fn configured(&self) -> bool;
+    fn consent_at(&self) -> Option<i64>;
+    fn account_id(&self) -> &str;
+    fn validate_config(&self) -> Result<(), TaskSourceError>;
+
+    fn is_ready_to_connect_default(&self) -> bool {
+        self.enabled()
+            && self.configured()
+            && self.consent_at().is_some()
+            && self.validate_config().is_ok()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExternalSourceMessages {
+    pub missing_config: &'static str,
+    pub availability_disabled: &'static str,
+    pub availability_needs_consent: &'static str,
+    pub fetch_disabled: &'static str,
+    pub fetch_needs_consent: &'static str,
+    pub missing_transport: &'static str,
+}
+
 pub(crate) fn load_external_sources_config(
     config_dir: Option<&Path>,
 ) -> Result<Option<ExternalSourcesConfigFile>, TaskSourceError> {
@@ -211,6 +236,136 @@ pub(crate) fn load_external_sources_config(
         TaskSourceError::InvalidConfig(format!("{} is invalid JSON: {err}", path.display()))
     })?;
     Ok(Some(parsed))
+}
+
+pub(crate) fn resolve_external_config<C, F>(
+    override_config: Option<&C>,
+    config_dir: Option<&Path>,
+    select_config: F,
+    missing_config_msg: &str,
+) -> Result<C, TaskSourceError>
+where
+    C: Clone,
+    F: FnOnce(ExternalSourcesConfigFile) -> Option<C>,
+{
+    if let Some(cfg) = override_config {
+        return Ok(cfg.clone());
+    }
+    let file = load_external_sources_config(config_dir)?;
+    file.and_then(select_config)
+        .ok_or_else(|| TaskSourceError::NeedsSetup(missing_config_msg.into()))
+}
+
+pub(crate) fn external_source_availability<C, F>(
+    override_config: Option<&C>,
+    config_dir: Option<&Path>,
+    select_config: F,
+    messages: &ExternalSourceMessages,
+) -> SourceAvailability
+where
+    C: ExternalSourceConfig + Clone,
+    F: FnOnce(ExternalSourcesConfigFile) -> Option<C>,
+{
+    match resolve_external_config(
+        override_config,
+        config_dir,
+        select_config,
+        messages.missing_config,
+    ) {
+        Ok(cfg) if !cfg.enabled() => SourceAvailability::Disabled {
+            reason: messages.availability_disabled.into(),
+        },
+        Ok(cfg) if !cfg.configured() || cfg.consent_at().is_none() => {
+            SourceAvailability::NeedsSetup {
+                reason: messages.availability_needs_consent.into(),
+            }
+        }
+        Ok(cfg) => match cfg.validate_config() {
+            Ok(()) => SourceAvailability::Ready,
+            Err(err) => SourceAvailability::NeedsSetup {
+                reason: err.to_string(),
+            },
+        },
+        Err(TaskSourceError::NeedsSetup(reason)) => SourceAvailability::NeedsSetup { reason },
+        Err(err) => SourceAvailability::NeedsSetup {
+            reason: err.to_string(),
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_external_tasks<C, T, Raw, FSelect, FFetch, FNormalize>(
+    kind: TaskSourceKind,
+    override_config: Option<&C>,
+    transport: Option<T>,
+    filter: &TaskFilter,
+    config_dir: Option<&Path>,
+    messages: &ExternalSourceMessages,
+    select_config: FSelect,
+    fetch_raw: FFetch,
+    normalize_item: FNormalize,
+) -> Result<SourceSyncReport, TaskSourceError>
+where
+    C: ExternalSourceConfig + Clone,
+    FSelect: FnOnce(ExternalSourcesConfigFile) -> Option<C>,
+    FFetch: FnOnce(T, &C, &TaskFilter) -> Result<Vec<Raw>, TaskSourceError>,
+    FNormalize: Fn(&C, &Raw) -> Result<NormalizedExternalTask, TaskSourceError>,
+{
+    let cfg = resolve_external_config(
+        override_config,
+        config_dir,
+        select_config,
+        messages.missing_config,
+    )?;
+    if !cfg.enabled() {
+        return Err(TaskSourceError::Disabled(messages.fetch_disabled.into()));
+    }
+    if !cfg.configured() || cfg.consent_at().is_none() {
+        return Err(TaskSourceError::NeedsSetup(
+            messages.fetch_needs_consent.into(),
+        ));
+    }
+    cfg.validate_config()?;
+
+    let transport =
+        transport.ok_or_else(|| TaskSourceError::NeedsSetup(messages.missing_transport.into()))?;
+    let raw_items = fetch_raw(transport, &cfg, filter)?;
+    let mut max_updated = filter
+        .since_cursor
+        .as_ref()
+        .map(|c| c.cursor.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut tasks = Vec::with_capacity(raw_items.len());
+    for raw in &raw_items {
+        let task = normalize_item(&cfg, raw)?;
+        if !task.updated_at.is_empty()
+            && max_updated
+                .as_deref()
+                .is_none_or(|prev| task.updated_at.as_str() > prev)
+        {
+            max_updated = Some(task.updated_at.clone());
+        }
+        tasks.push(task);
+    }
+
+    let account_id = cfg.account_id().to_string();
+    let next_cursor = max_updated.map(|cursor| SourceCursor {
+        source_kind: kind.as_str().to_string(),
+        account_id: account_id.clone(),
+        cursor,
+        updated_at: unix_now_secs(),
+    });
+
+    Ok(SourceSyncReport {
+        source_kind: kind,
+        account_id,
+        fetched: tasks.len(),
+        imported: 0,
+        skipped_existing: 0,
+        next_cursor,
+        tasks,
+    })
 }
 
 pub fn has_configured_external_source(config_dir: Option<&Path>) -> bool {
@@ -475,5 +630,232 @@ mod tests {
         )
         .unwrap();
         assert!(has_configured_external_source(Some(dir.path())));
+    }
+
+    #[derive(Clone)]
+    struct DummySourceConfig {
+        account_id: String,
+        enabled: bool,
+        configured: bool,
+        consent_at: Option<i64>,
+        valid: bool,
+    }
+
+    impl ExternalSourceConfig for DummySourceConfig {
+        fn enabled(&self) -> bool {
+            self.enabled
+        }
+
+        fn configured(&self) -> bool {
+            self.configured
+        }
+
+        fn consent_at(&self) -> Option<i64> {
+            self.consent_at
+        }
+
+        fn account_id(&self) -> &str {
+            &self.account_id
+        }
+
+        fn validate_config(&self) -> Result<(), TaskSourceError> {
+            if self.valid {
+                Ok(())
+            } else {
+                Err(TaskSourceError::InvalidConfig(
+                    "dummy config invalid".into(),
+                ))
+            }
+        }
+    }
+
+    const DUMMY_MESSAGES: ExternalSourceMessages = ExternalSourceMessages {
+        missing_config: "Dummy is not configured yet.",
+        availability_disabled: "Dummy source is disabled in Settings.",
+        availability_needs_consent: "Dummy setup and user consent required.",
+        fetch_disabled: "Dummy adapter is disabled.",
+        fetch_needs_consent: "Dummy adapter requires configuration and explicit consent.",
+        missing_transport: "Dummy transport not configured.",
+    };
+
+    fn dummy_valid_config() -> DummySourceConfig {
+        DummySourceConfig {
+            account_id: "acct-1".into(),
+            enabled: true,
+            configured: true,
+            consent_at: Some(1_700_000_000),
+            valid: true,
+        }
+    }
+
+    fn dummy_task(id: &str, updated_at: &str) -> NormalizedExternalTask {
+        NormalizedExternalTask {
+            external_id: id.into(),
+            source_kind: TaskSourceKind::Jira,
+            dedup_key: compute_dedup_key(TaskSourceKind::Jira, "acct-1", id),
+            title_clean: format!("Task {id}"),
+            snippet_clean: format!("Snippet {id}"),
+            state: "open".into(),
+            labels: vec![],
+            assignee: None,
+            external_url: None,
+            updated_at: updated_at.into(),
+            provenance: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn external_source_helpers_report_disabled_and_missing_consent() {
+        let mut disabled = dummy_valid_config();
+        disabled.enabled = false;
+        assert!(!disabled.is_ready_to_connect_default());
+        assert_eq!(
+            external_source_availability(Some(&disabled), None, |_| None, &DUMMY_MESSAGES),
+            SourceAvailability::Disabled {
+                reason: DUMMY_MESSAGES.availability_disabled.into(),
+            }
+        );
+        assert_eq!(
+            fetch_external_tasks(
+                TaskSourceKind::Jira,
+                Some(&disabled),
+                Some(()),
+                &TaskFilter::default(),
+                None,
+                &DUMMY_MESSAGES,
+                |_| None,
+                |_, _, _| Ok(Vec::<&str>::new()),
+                |_, id| Ok(dummy_task(id, "")),
+            ),
+            Err(TaskSourceError::Disabled(
+                DUMMY_MESSAGES.fetch_disabled.into()
+            ))
+        );
+
+        let mut no_consent = dummy_valid_config();
+        no_consent.consent_at = None;
+        assert!(!no_consent.is_ready_to_connect_default());
+        assert_eq!(
+            external_source_availability(Some(&no_consent), None, |_| None, &DUMMY_MESSAGES),
+            SourceAvailability::NeedsSetup {
+                reason: DUMMY_MESSAGES.availability_needs_consent.into(),
+            }
+        );
+        assert_eq!(
+            fetch_external_tasks(
+                TaskSourceKind::Jira,
+                Some(&no_consent),
+                Some(()),
+                &TaskFilter::default(),
+                None,
+                &DUMMY_MESSAGES,
+                |_| None,
+                |_, _, _| Ok(Vec::<&str>::new()),
+                |_, id| Ok(dummy_task(id, "")),
+            ),
+            Err(TaskSourceError::NeedsSetup(
+                DUMMY_MESSAGES.fetch_needs_consent.into()
+            ))
+        );
+    }
+
+    #[test]
+    fn external_source_helpers_validate_config_before_transport_check() {
+        let mut invalid = dummy_valid_config();
+        invalid.valid = false;
+        assert!(!invalid.is_ready_to_connect_default());
+        assert_eq!(
+            fetch_external_tasks(
+                TaskSourceKind::Jira,
+                Some(&invalid),
+                Option::<()>::None,
+                &TaskFilter::default(),
+                None,
+                &DUMMY_MESSAGES,
+                |_| None,
+                |_, _, _| Ok(Vec::<&str>::new()),
+                |_, id| Ok(dummy_task(id, "")),
+            ),
+            Err(TaskSourceError::InvalidConfig(
+                "dummy config invalid".into()
+            ))
+        );
+
+        let valid = dummy_valid_config();
+        assert!(valid.is_ready_to_connect_default());
+        assert_eq!(
+            fetch_external_tasks(
+                TaskSourceKind::Jira,
+                Some(&valid),
+                Option::<()>::None,
+                &TaskFilter::default(),
+                None,
+                &DUMMY_MESSAGES,
+                |_| None,
+                |_, _, _| Ok(Vec::<&str>::new()),
+                |_, id| Ok(dummy_task(id, "")),
+            ),
+            Err(TaskSourceError::NeedsSetup(
+                DUMMY_MESSAGES.missing_transport.into()
+            ))
+        );
+    }
+
+    #[test]
+    fn fetch_external_tasks_advances_cursor_lexicographically_and_preserves_since_cursor() {
+        let cfg = dummy_valid_config();
+        let filter_with_cursor = TaskFilter {
+            since_cursor: Some(SourceCursor {
+                source_kind: "jira".into(),
+                account_id: "acct-1".into(),
+                cursor: "2026-11-20T10:00:00Z".into(),
+                updated_at: 1_700_000_000,
+            }),
+            ..TaskFilter::default()
+        };
+
+        // Older and empty updated_at values must preserve since_cursor.
+        let report_preserved = fetch_external_tasks(
+            TaskSourceKind::Jira,
+            Some(&cfg),
+            Some(()),
+            &filter_with_cursor,
+            None,
+            &DUMMY_MESSAGES,
+            |_| None,
+            |_, _, _| Ok(vec![("t1", ""), ("t2", "2026-11-19T23:59:59Z")]),
+            |_, (id, updated_at)| Ok(dummy_task(id, updated_at)),
+        )
+        .unwrap();
+        assert_eq!(report_preserved.fetched, 2);
+        assert_eq!(
+            report_preserved.next_cursor.as_ref().unwrap().cursor,
+            "2026-11-20T10:00:00Z"
+        );
+
+        // Newer updated_at advances the cursor to the lexicographic maximum.
+        let report_advanced = fetch_external_tasks(
+            TaskSourceKind::Jira,
+            Some(&cfg),
+            Some(()),
+            &filter_with_cursor,
+            None,
+            &DUMMY_MESSAGES,
+            |_| None,
+            |_, _, _| {
+                Ok(vec![
+                    ("t1", "2026-11-20T12:00:00Z"),
+                    ("t2", "2026-11-20T15:30:00Z"),
+                    ("t3", "2026-11-20T11:00:00Z"),
+                ])
+            },
+            |_, (id, updated_at)| Ok(dummy_task(id, updated_at)),
+        )
+        .unwrap();
+        assert_eq!(report_advanced.fetched, 3);
+        let cursor = report_advanced.next_cursor.as_ref().unwrap();
+        assert_eq!(cursor.source_kind, "jira");
+        assert_eq!(cursor.account_id, "acct-1");
+        assert_eq!(cursor.cursor, "2026-11-20T15:30:00Z");
     }
 }

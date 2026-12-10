@@ -1,14 +1,23 @@
 //! Trello external task board `TaskSource` adapter (100% local / BYOK, zero sign-in).
 
 use super::{
-    compute_dedup_key, load_external_sources_config, sanitize_external_task_url, sanitize_snippet,
-    sanitize_title, unix_now_secs, validate_safe_https_url, NormalizedExternalTask,
-    SourceAvailability, SourceCursor, SourceSyncReport, TaskFilter, TaskSource, TaskSourceError,
-    TaskSourceKind,
+    compute_dedup_key, external_source_availability, fetch_external_tasks,
+    sanitize_external_task_url, sanitize_snippet, sanitize_title, validate_safe_https_url,
+    ExternalSourceConfig, ExternalSourceMessages, NormalizedExternalTask, SourceAvailability,
+    SourceSyncReport, TaskFilter, TaskSource, TaskSourceError, TaskSourceKind,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
+
+const TRELLO_MESSAGES: ExternalSourceMessages = ExternalSourceMessages {
+    missing_config: "Trello is not configured yet. Add board_id and consent in Settings.",
+    availability_disabled: "Trello source is disabled in Settings.",
+    availability_needs_consent: "Trello setup and user consent required before fetching cards.",
+    fetch_disabled: "Trello adapter is disabled.",
+    fetch_needs_consent: "Trello adapter requires configuration and explicit consent.",
+    missing_transport: "Trello credentials/transport not configured yet (BYOK token required).",
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrelloSourceConfig {
@@ -56,7 +65,29 @@ impl TrelloSourceConfig {
     }
 
     pub fn is_ready_to_connect(&self) -> bool {
-        self.enabled && self.configured && self.consent_at.is_some() && self.validate().is_ok()
+        self.is_ready_to_connect_default()
+    }
+}
+
+impl ExternalSourceConfig for TrelloSourceConfig {
+    fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn configured(&self) -> bool {
+        self.configured
+    }
+
+    fn consent_at(&self) -> Option<i64> {
+        self.consent_at
+    }
+
+    fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    fn validate_config(&self) -> Result<(), TaskSourceError> {
+        self.validate().map(|_| ())
     }
 }
 
@@ -96,21 +127,6 @@ impl<'a> TrelloAdapter<'a> {
         transport: Option<&'a dyn TrelloTransport>,
     ) -> Self {
         Self { config, transport }
-    }
-
-    fn resolve_config(
-        &self,
-        config_dir: Option<&Path>,
-    ) -> Result<TrelloSourceConfig, TaskSourceError> {
-        if let Some(cfg) = &self.config {
-            return Ok(cfg.clone());
-        }
-        let file = load_external_sources_config(config_dir)?;
-        file.and_then(|c| c.trello).ok_or_else(|| {
-            TaskSourceError::NeedsSetup(
-                "Trello is not configured yet. Add board_id and consent in Settings.".into(),
-            )
-        })
     }
 }
 
@@ -176,26 +192,12 @@ impl<'a> TaskSource for TrelloAdapter<'a> {
     }
 
     fn availability(&self, config_dir: Option<&Path>) -> SourceAvailability {
-        match self.resolve_config(config_dir) {
-            Ok(cfg) if !cfg.enabled => SourceAvailability::Disabled {
-                reason: "Trello source is disabled in Settings.".into(),
-            },
-            Ok(cfg) if !cfg.configured || cfg.consent_at.is_none() => {
-                SourceAvailability::NeedsSetup {
-                    reason: "Trello setup and user consent required before fetching cards.".into(),
-                }
-            }
-            Ok(cfg) => match cfg.validate() {
-                Ok(_) => SourceAvailability::Ready,
-                Err(err) => SourceAvailability::NeedsSetup {
-                    reason: err.to_string(),
-                },
-            },
-            Err(TaskSourceError::NeedsSetup(reason)) => SourceAvailability::NeedsSetup { reason },
-            Err(err) => SourceAvailability::NeedsSetup {
-                reason: err.to_string(),
-            },
-        }
+        external_source_availability(
+            self.config.as_ref(),
+            config_dir,
+            |c| c.trello,
+            &TRELLO_MESSAGES,
+        )
     }
 
     fn fetch_tasks(
@@ -204,60 +206,17 @@ impl<'a> TaskSource for TrelloAdapter<'a> {
         filter: &TaskFilter,
         config_dir: Option<&Path>,
     ) -> Result<SourceSyncReport, TaskSourceError> {
-        let cfg = self.resolve_config(config_dir)?;
-        if !cfg.enabled {
-            return Err(TaskSourceError::Disabled(
-                "Trello adapter is disabled.".into(),
-            ));
-        }
-        if !cfg.configured || cfg.consent_at.is_none() {
-            return Err(TaskSourceError::NeedsSetup(
-                "Trello adapter requires configuration and explicit consent.".into(),
-            ));
-        }
-        cfg.validate()?;
-
-        let transport = self.transport.ok_or_else(|| {
-            TaskSourceError::NeedsSetup(
-                "Trello credentials/transport not configured yet (BYOK token required).".into(),
-            )
-        })?;
-        let cards = transport.list_board_cards(&cfg, filter)?;
-        let mut max_updated = filter
-            .since_cursor
-            .as_ref()
-            .map(|c| c.cursor.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let mut tasks = Vec::with_capacity(cards.len());
-        for card in &cards {
-            let task = normalize_trello_card(&cfg, card)?;
-            if !task.updated_at.is_empty()
-                && max_updated
-                    .as_deref()
-                    .is_none_or(|prev| task.updated_at.as_str() > prev)
-            {
-                max_updated = Some(task.updated_at.clone());
-            }
-            tasks.push(task);
-        }
-
-        let next_cursor = max_updated.map(|cursor| SourceCursor {
-            source_kind: TaskSourceKind::Trello.as_str().to_string(),
-            account_id: cfg.account_id.clone(),
-            cursor,
-            updated_at: unix_now_secs(),
-        });
-
-        Ok(SourceSyncReport {
-            source_kind: TaskSourceKind::Trello,
-            account_id: cfg.account_id,
-            fetched: tasks.len(),
-            imported: 0,
-            skipped_existing: 0,
-            next_cursor,
-            tasks,
-        })
+        fetch_external_tasks(
+            TaskSourceKind::Trello,
+            self.config.as_ref(),
+            self.transport,
+            filter,
+            config_dir,
+            &TRELLO_MESSAGES,
+            |c| c.trello,
+            |transport, cfg, filter| transport.list_board_cards(cfg, filter),
+            normalize_trello_card,
+        )
     }
 }
 
