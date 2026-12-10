@@ -115,6 +115,51 @@ describe("TerminalSession theme", () => {
     expect(theme.cursor).toBe("#809eff");
   });
 
+  it("provides 16 distinct normal and bright ANSI fallback defaults", () => {
+    const theme = buildTermTheme((_name, fallback) => fallback);
+    const pairs = [
+      ["black", "brightBlack"],
+      ["red", "brightRed"],
+      ["green", "brightGreen"],
+      ["yellow", "brightYellow"],
+      ["blue", "brightBlue"],
+      ["magenta", "brightMagenta"],
+      ["cyan", "brightCyan"],
+      ["white", "brightWhite"],
+    ] as const;
+    const all = pairs.flatMap(([normal, bright]) => [theme[normal], theme[bright]]);
+    expect(new Set(all).size).toBe(16);
+    for (const [normal, bright] of pairs) {
+      expect(theme[bright], `${bright} fallback must differ from ${normal}`).not.toBe(theme[normal]);
+    }
+  });
+
+  it("wires display preferences into ensureTerm and live $effect hooks with WebGL atlas clearing", () => {
+    const ensureBody = source.slice(
+      source.indexOf("function ensureTerm"),
+      source.indexOf("function refitIfResized"),
+    );
+    expect(ensureBody).toContain("lineHeight: clampTerminalLineHeight(get(interfaceStore).terminalLineHeight)");
+    expect(ensureBody).toContain(
+      "minimumContrastRatio: clampTerminalMinimumContrastRatio(get(interfaceStore).terminalMinimumContrastRatio)",
+    );
+    expect(ensureBody).toContain("cursorStyle: sanitizeTerminalCursorStyle(get(interfaceStore).terminalCursorStyle)");
+    expect(ensureBody).toContain("cursorBlink: get(interfaceStore).terminalCursorBlink");
+    expect(ensureBody).not.toMatch(/lineHeight:\s*1\.15/);
+    expect(ensureBody).not.toMatch(/cursorBlink:\s*true/);
+
+    // Reactive live propagation + atlas clearing for font, line height, and minimum contrast.
+    expect(source).toContain("$interfaceStore.terminalFontFamily");
+    expect(source).toContain("$interfaceStore.terminalLineHeight");
+    expect(source).toContain("$interfaceStore.terminalMinimumContrastRatio");
+    expect(source).toContain("$interfaceStore.terminalCursorStyle");
+    expect(source).toContain("$interfaceStore.terminalCursorBlink");
+    expect(source).toContain("term.options.lineHeight = nextLineHeight;");
+    expect(source).toContain("term.options.minimumContrastRatio = nextContrast;");
+    expect(source).toContain("term.options.cursorStyle = style;");
+    expect(source).toContain("term.options.cursorBlink = blink;");
+  });
+
   it("treats a theme with the same colours as unchanged", () => {
     const a = buildTermTheme(read);
     expect(sameTheme(a, buildTermTheme(read))).toBe(true);

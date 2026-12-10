@@ -609,3 +609,42 @@ describe("brand logo style & palette appearance tokens", () => {
     expect(gildedDark.vars["--brand-gradient"]).toContain("#fef08a");
   });
 });
+
+describe("planAppearance: derived ANSI palettes and customTheme.ansi overrides", () => {
+  it("emits 16 distinct derived --gp-ansi-* variables for an active theme without custom ansi", () => {
+    const exported = exportTheme({
+      name: "Derived ANSI",
+      appearance: "dark",
+      colors: { base: "#0a0d14", accent: "#2dd4bf", contrast: 0.55 },
+    });
+    if (!exported.ok) throw new Error("fixture invalid");
+    const plan = planAppearance(prefs({ customTheme: exported.theme }), mac);
+    const ansiVars = Object.entries(plan.vars).filter(([key]) => key.startsWith("--gp-ansi-"));
+    expect(ansiVars).toHaveLength(16);
+    expect(new Set(ansiVars.map(([, val]) => val)).size).toBe(16);
+    expect(plan.vars["--gp-ansi-bright-red"]).not.toBe(plan.vars["--gp-ansi-red"]);
+    expect(plan.vars["--gp-ansi-bright-blue"]).not.toBe(plan.vars["--gp-ansi-blue"]);
+  });
+
+  it("preserves explicit customTheme.ansi entries on top of derived ANSI defaults", () => {
+    const exported = exportTheme({
+      name: "Imported VS Code Theme",
+      appearance: "dark",
+      colors: { base: "#12151f", accent: "#809eff", contrast: 0.5 },
+      ansi: {
+        red: "#ff1122",
+        brightRed: "#ff6677",
+        blue: "#1144ff",
+      },
+    });
+    if (!exported.ok) throw new Error("fixture invalid");
+    const plan = planAppearance(prefs({ customTheme: exported.theme }), mac);
+    expect(plan.vars["--gp-ansi-red"]).toBe("#ff1122");
+    expect(plan.vars["--gp-ansi-bright-red"]).toBe("#ff6677");
+    expect(plan.vars["--gp-ansi-blue"]).toBe("#1144ff");
+    // Unspecified ANSI slots still come from the derived palette.
+    expect(plan.vars["--gp-ansi-green"]).toMatch(/^#[0-9a-f]{6}$/);
+    expect(plan.vars["--gp-ansi-bright-green"]).toMatch(/^#[0-9a-f]{6}$/);
+    expect(plan.vars["--gp-ansi-bright-green"]).not.toBe(plan.vars["--gp-ansi-green"]);
+  });
+});

@@ -5,12 +5,43 @@ import type { LauncherKind } from "./tabs";
 export const TERMINAL_FONT_MIN = 10;
 export const TERMINAL_FONT_MAX = 24;
 export const TERMINAL_FONT_DEFAULT = 12;
+export const TERMINAL_LINE_HEIGHT_MIN = 1.0;
+export const TERMINAL_LINE_HEIGHT_MAX = 2.0;
+export const TERMINAL_LINE_HEIGHT_DEFAULT = 1.15;
+export const TERMINAL_MIN_CONTRAST_MIN = 1;
+export const TERMINAL_MIN_CONTRAST_MAX = 21;
+export const TERMINAL_MIN_CONTRAST_DEFAULT = 1;
+export const TERMINAL_CURSOR_STYLES = ["block", "underline", "bar"] as const;
+export type TerminalCursorStyle = (typeof TERMINAL_CURSOR_STYLES)[number];
+export const TERMINAL_CURSOR_STYLE_DEFAULT: TerminalCursorStyle = "block";
+export const TERMINAL_CURSOR_BLINK_DEFAULT = true;
 export const SEARCH_HIGHLIGHT_LIMIT = 1000;
 export const SEARCH_QUERY_LIMIT = 256;
 
 export function clampTerminalFontSize(size: number): number {
   if (!Number.isFinite(size)) return TERMINAL_FONT_DEFAULT;
   return Math.max(TERMINAL_FONT_MIN, Math.min(TERMINAL_FONT_MAX, Math.round(size)));
+}
+
+/** Clamps terminal line-height multiplier to [1.0, 2.0] at 2-decimal precision. */
+export function clampTerminalLineHeight(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return TERMINAL_LINE_HEIGHT_DEFAULT;
+  const clamped = Math.max(TERMINAL_LINE_HEIGHT_MIN, Math.min(TERMINAL_LINE_HEIGHT_MAX, value));
+  return Math.round(clamped * 100) / 100;
+}
+
+/** Clamps xterm minimumContrastRatio to valid WCAG bounds [1, 21] at 1-decimal precision. */
+export function clampTerminalMinimumContrastRatio(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return TERMINAL_MIN_CONTRAST_DEFAULT;
+  const clamped = Math.max(TERMINAL_MIN_CONTRAST_MIN, Math.min(TERMINAL_MIN_CONTRAST_MAX, value));
+  return Math.round(clamped * 10) / 10;
+}
+
+/** Returns a valid xterm cursor style, falling back to `"block"` for unknown values. */
+export function sanitizeTerminalCursorStyle(value: unknown): TerminalCursorStyle {
+  return typeof value === "string" && (TERMINAL_CURSOR_STYLES as readonly string[]).includes(value)
+    ? (value as TerminalCursorStyle)
+    : TERMINAL_CURSOR_STYLE_DEFAULT;
 }
 
 /**
