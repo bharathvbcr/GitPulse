@@ -16,7 +16,7 @@ import {
 } from "../client/noiseRelayTransport";
 import {
   type ApprovalTicket,
-  type SessionSnapshot,
+  type MobileSessionSnapshot,
   type SteeringConfirmReq,
   type SteeringConfirmResp,
   type SteeringPreviewReq,
@@ -38,7 +38,7 @@ export interface ControlPlaneContextValue {
     ticket: ApprovalTicket,
   ) => Promise<NativeApprovalSheetOutcome>;
   readonly launchNativeSteeringConfirmSheet: (
-    session: SessionSnapshot,
+    session: MobileSessionSnapshot,
     preview: SteeringPreviewResp,
     text: string,
   ) => Promise<{
@@ -212,7 +212,7 @@ export function ControlPlaneProvider({
         return outcome;
       },
       async launchNativeSteeringConfirmSheet(
-        session: SessionSnapshot,
+        session: MobileSessionSnapshot,
         preview: SteeringPreviewResp,
         text: string,
       ) {
