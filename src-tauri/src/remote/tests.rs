@@ -1627,6 +1627,7 @@ fn manvi_tickets_enforce_single_use_hash_binding_hard_deny_and_enterprise_policy
         ManviMobileDecision {
             signed,
             cache_requested,
+            quorum_verdict_jwt: None,
         }
     };
 
@@ -1751,6 +1752,7 @@ fn manvi_mutating_step_up_confirmed_after_signing_fails_verification() {
     let mut decision = ManviMobileDecision {
         signed,
         cache_requested: false,
+        quorum_verdict_jwt: None,
     };
 
     assert_eq!(
@@ -1806,6 +1808,7 @@ fn manvi_action_hash_and_redeem_grant_reject_newline_shifted_fields() {
             &ManviMobileDecision {
                 signed,
                 cache_requested: false,
+                quorum_verdict_jwt: None,
             },
             &mob_cert,
             &rev_cache,

@@ -33,6 +33,7 @@
 //! 4. **Minimal decision surface (P0-4):** Strictly `allow_once`, `deny`, or
 //!    `deny_and_interrupt` — never `updatedInput` or `updatedPermissions`.
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 #[cfg(any(unix, test))]
 use serde_json::json;
@@ -45,6 +46,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use waylode_protocol::canonical as proto_canonical;
 use waylode_protocol::crypto::{
     verify_approval_decision, verify_device_certificate, verify_revocation_list, RevocationPolicy,
+};
+pub use waylode_protocol::oidc::{
+    verify_oidc_jwt, verify_quorum_verdict, JwkSet, OidcClaims, QuorumCoSignature,
+    QuorumVerificationPolicy, SignedQuorumVerdict, WaylodeRole,
 };
 pub use waylode_protocol::wire::{
     ApprovalDecisionKind as ApprovalDecision, DeviceCertificate, SignedApprovalDecision,
@@ -140,14 +145,35 @@ pub fn dedup_key(session_id: &str, input_sha256: &str) -> String {
     format!("{}:{input_sha256}", session_id.to_ascii_lowercase())
 }
 
-/// Allowlist of Claude Code tools eligible for remote mobile approval (Opus A1-7).
+/// Allowlist of coding-agent tools eligible for remote / quorum approval across
+/// Claude Code, Cursor, and Antigravity sessions (Opus A1-7).
 /// Interactive elicitation tools (`AskUserQuestion`, `ExitPlanMode`, etc.) must
 /// always bypass to the native terminal prompt.
 pub fn is_remote_approvable_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "Bash" | "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "WebFetch"
+        // Claude Code
+        "Bash"
+            | "Edit"
+            | "MultiEdit"
+            | "Write"
+            | "NotebookEdit"
+            | "WebFetch"
+            // Cursor
+            | "Shell"
+            | "StrReplace"
+            | "Delete"
+            // Antigravity (`agy`)
+            | "run_command"
+            | "write_file"
+            | "write_to_file"
+            | "edit_file"
+            | "multi_edit"
+            | "notebook_edit"
+            | "replace_file_content"
+            | "multi_replace_file_content"
     ) || tool_name.starts_with("mcp__")
+        || tool_name.starts_with("MCP:")
 }
 
 /* ── Trust anchor & errors (delegated to src-tauri/crates/waylode-protocol) ───────── */
@@ -164,6 +190,11 @@ pub enum BrokerError {
     InputHashMismatch,
     ExpiredOrClockSkew(String),
     NonceReplayed,
+    JwksMissingOrStale(String),
+    OidcClaimInvalid(String),
+    SelfApprovalRejected,
+    QuorumNotMet(String),
+    WebAuthnRequired,
     Io(String),
 }
 
@@ -187,6 +218,15 @@ impl std::fmt::Display for BrokerError {
                 write!(f, "approval decision outside validity window: {m}")
             }
             Self::NonceReplayed => f.write_str("approval decision nonce was already used"),
+            Self::JwksMissingOrStale(m) => write!(f, "cached JWKS is missing or stale: {m}"),
+            Self::OidcClaimInvalid(m) => write!(f, "OIDC role assertion invalid: {m}"),
+            Self::SelfApprovalRejected => {
+                f.write_str("self-approval is rejected by enterprise quorum policy")
+            }
+            Self::QuorumNotMet(m) => write!(f, "quorum requirement not met: {m}"),
+            Self::WebAuthnRequired => {
+                f.write_str("WebAuthn step-up verification is required for this approval")
+            }
             Self::Io(m) => f.write_str(m),
         }
     }
@@ -244,6 +284,12 @@ struct TrustAnchorInner {
     certs: HashMap<String, DeviceCertificate>,
     revocation_list: Option<SignedRevocationList>,
     min_revocation_version: u64,
+    jwks: Option<JwkSet>,
+    jwks_expires_at: Option<i64>,
+    oidc_issuer: Option<String>,
+    oidc_audience: Option<String>,
+    quorum_policy: Option<QuorumVerificationPolicy>,
+    strict_enterprise_mode: bool,
 }
 
 impl TrustAnchorInner {
@@ -280,14 +326,166 @@ impl TrustedApprovalKeyStore {
         guard.identity_pub_ed25519 = Some(pubkey);
     }
 
+    /// Installs a cached JWKS for verifying OIDC role assertions and consolidated
+    /// multi-approver quorum verdicts from the governance authority.
+    pub fn install_jwks(
+        &self,
+        jwks: JwkSet,
+        issuer: impl Into<String>,
+        audience: impl Into<String>,
+        expires_at: i64,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.jwks = Some(jwks);
+        guard.oidc_issuer = Some(issuer.into());
+        guard.oidc_audience = Some(audience.into());
+        guard.jwks_expires_at = Some(expires_at);
+    }
+
+    /// Configures enterprise quorum verification policy. When set (or when
+    /// `strict_enterprise_mode` is `true`), unauthenticated single-click
+    /// resolution is blocked and consolidated quorum verdicts verified against
+    /// cached JWKS are required.
+    pub fn set_quorum_policy(
+        &self,
+        policy: Option<QuorumVerificationPolicy>,
+        strict_enterprise_mode: bool,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.quorum_policy = policy;
+        guard.strict_enterprise_mode = strict_enterprise_mode;
+    }
+
+    /// Returns `true` when enterprise quorum enforcement is active on this store.
+    pub fn is_quorum_enforced(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.strict_enterprise_mode || guard.quorum_policy.is_some()
+    }
+
+    /// Verifies a JWKS-signed OIDC role assertion and enforces an approver-capable
+    /// role (`approver`, `admin`, or `owner`) and unexpired `exp`.
+    pub fn verify_oidc_role(
+        &self,
+        oidc_jwt: &str,
+        now_sec: i64,
+    ) -> Result<OidcClaims, BrokerError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let jwks = guard
+            .jwks
+            .as_ref()
+            .ok_or_else(|| BrokerError::JwksMissingOrStale("no JWKS installed".into()))?;
+        if let Some(exp) = guard.jwks_expires_at {
+            if now_sec >= exp {
+                return Err(BrokerError::JwksMissingOrStale(
+                    "cached JWKS expired".into(),
+                ));
+            }
+        }
+        let issuer = guard
+            .oidc_issuer
+            .as_deref()
+            .ok_or_else(|| BrokerError::JwksMissingOrStale("OIDC issuer unconfigured".into()))?;
+        let audience = guard
+            .oidc_audience
+            .as_deref()
+            .ok_or_else(|| BrokerError::JwksMissingOrStale("OIDC audience unconfigured".into()))?;
+        let claims = verify_oidc_jwt(oidc_jwt, jwks, issuer, audience, now_sec)
+            .map_err(|e| BrokerError::OidcClaimInvalid(e.to_string()))?;
+        let role = claims.waylode_role.ok_or_else(|| {
+            BrokerError::OidcClaimInvalid("OIDC token missing waylode_role".into())
+        })?;
+        if !role.can_approve() {
+            return Err(BrokerError::OidcClaimInvalid(format!(
+                "role {role} is not authorized to approve"
+            )));
+        }
+        Ok(claims)
+    }
+
+    /// Verifies a consolidated authority-signed [`SignedQuorumVerdict`] JWS
+    /// against cached JWKS, enforcing distinct OIDC approver roles, unexpired
+    /// OIDC claims, WebAuthn step-up, and no self-approval.
+    pub fn verify_quorum_verdict(
+        &self,
+        verdict_jwt: &str,
+        expected_host_id: &str,
+        expected_ticket_id: &str,
+        expected_input_sha256: &str,
+        requester_sub: Option<&str>,
+        now_sec: i64,
+    ) -> Result<SignedQuorumVerdict, BrokerError> {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let jwks = guard
+            .jwks
+            .as_ref()
+            .ok_or_else(|| BrokerError::JwksMissingOrStale("no JWKS installed".into()))?;
+        if let Some(exp) = guard.jwks_expires_at {
+            if now_sec >= exp {
+                return Err(BrokerError::JwksMissingOrStale(
+                    "cached JWKS expired".into(),
+                ));
+            }
+        }
+        let policy = guard.quorum_policy.clone().unwrap_or_default();
+        verify_quorum_verdict(
+            verdict_jwt,
+            jwks,
+            expected_host_id,
+            expected_ticket_id,
+            expected_input_sha256,
+            requester_sub,
+            &policy,
+            now_sec,
+        )
+        .map_err(|err| match err {
+            ProtocolError::Refused(m) if m.contains("self-approval") => {
+                BrokerError::SelfApprovalRejected
+            }
+            ProtocolError::Refused(m) if m.contains("WebAuthn") => BrokerError::WebAuthnRequired,
+            ProtocolError::Refused(m) if m.contains("quorum") || m.contains("duplicate") => {
+                BrokerError::QuorumNotMet(m)
+            }
+            ProtocolError::Refused(m) => BrokerError::OidcClaimInvalid(m),
+            ProtocolError::Expired(m) if m.contains("OIDC") => BrokerError::OidcClaimInvalid(m),
+            other => map_protocol_error(other, "quorum-authority"),
+        })
+    }
+
     /// Checks whether this broker is cryptographically ready to verify remote
     /// mobile approvals at `now_sec` (Account `IdentityKey` configured AND an
-    /// unexpired, valid [`SignedRevocationList`] installed).
+    /// unexpired, valid [`SignedRevocationList`] installed, OR unexpired JWKS
+    /// installed for enterprise quorum mode).
     pub fn check_remote_readiness(&self, now_sec: i64) -> Result<(), &'static str> {
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.strict_enterprise_mode || guard.quorum_policy.is_some() {
+            if guard.jwks.is_none() {
+                return Err("jwks_missing_or_stale");
+            }
+            if let Some(exp) = guard.jwks_expires_at {
+                if now_sec >= exp {
+                    return Err("jwks_missing_or_stale");
+                }
+            }
+            return Ok(());
+        }
         let identity_pub = guard
             .identity_pub_ed25519
             .ok_or("trust_anchor_unconfigured")?;
@@ -649,6 +847,10 @@ pub struct ApprovalTicketSummary {
     pub waiter_count: usize,
     pub issued_at: i64,
     pub expires_at: i64,
+    /// Optional OIDC subject of the requester who triggered this tool call (used
+    /// to reject self-approval in enterprise quorum mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_sub: Option<String>,
 }
 
 /// Terminal disposition of a ticket resolution attempt (aligned with
@@ -698,6 +900,8 @@ pub struct RegisterApprovalRequest {
     pub tool_summary: String,
     #[serde(default)]
     pub wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_sub: Option<String>,
 }
 
 /// Read-only broker health snapshot.
@@ -1009,13 +1213,152 @@ impl ApprovalBroker {
 
     /// Resolves an open ticket from an **in-process** Desktop UI action.
     /// Never reachable from the Unix socket.
+    ///
+    /// When enterprise quorum enforcement is active on `self.keys`, unauthenticated
+    /// single-click local resolution is rejected (`NotApplied` with `quorum_required`)
+    /// so enterprise spaces must resolve via [`Self::resolve_quorum`].
     pub fn resolve_in_process(
         &self,
         ticket_id: &str,
         decision: ApprovalDecision,
         reason: Option<String>,
     ) -> ResolveOutcome {
+        if self.keys.is_quorum_enforced() {
+            return ResolveOutcome {
+                ticket_id: ticket_id.to_owned(),
+                status: ResolveStatus::NotApplied,
+                applied_decision: None,
+                reason: Some("quorum_required".to_owned()),
+            };
+        }
         self.apply_decision(ticket_id, None, decision, reason)
+    }
+
+    /// Resolves an open ticket in-process using a JWKS-verified OIDC role
+    /// assertion (enforcing `approver`/`admin`/`owner` role and rejecting
+    /// self-approval). Refused if multi-approver quorum (`min_approvers > 1`)
+    /// is active — callers must use [`Self::resolve_quorum`] for multi-party quorum.
+    pub fn resolve_in_process_with_oidc(
+        &self,
+        ticket_id: &str,
+        decision: ApprovalDecision,
+        reason: Option<String>,
+        oidc_jwt: &str,
+    ) -> Result<ResolveOutcome, BrokerError> {
+        let now_secs = wall_now_secs();
+        let claims = self.keys.verify_oidc_role(oidc_jwt, now_secs)?;
+        {
+            let guard = self
+                .keys
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(ref policy) = guard.quorum_policy {
+                if decision == ApprovalDecision::AllowOnce && policy.min_approvers > 1 {
+                    return Err(BrokerError::QuorumNotMet(format!(
+                        "single OIDC assertion cannot satisfy min_approvers={}",
+                        policy.min_approvers
+                    )));
+                }
+            }
+        }
+        let requester_sub = {
+            let guard = self
+                .book
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard
+                .by_id
+                .get(ticket_id)
+                .and_then(|open| open.summary.requester_sub.clone())
+        };
+        if let Some(ref req_sub) = requester_sub {
+            if req_sub.eq_ignore_ascii_case(&claims.sub) {
+                return Err(BrokerError::SelfApprovalRejected);
+            }
+        }
+        Ok(self.apply_decision(ticket_id, None, decision, reason))
+    }
+
+    /// Resolves an open ticket using an authority-signed consolidated multi-approver
+    /// quorum verdict (`waylode-quorum-verdict+jwt`) verified against cached JWKS.
+    /// Rejects expired OIDC claims, unauthorized roles, self-approvals, insufficient
+    /// quorum, missing WebAuthn step-up, and replayed nonces.
+    pub fn resolve_quorum(&self, verdict_jwt: &str) -> Result<ResolveOutcome, BrokerError> {
+        let now_secs = wall_now_secs();
+        // Peek payload ticket_id only after full JWKS verification; first find matching open ticket
+        // by verifying against cached JWKS using the open ticket's bound hash and requester_sub.
+        // Extract ticket_id safely via unverified peek ONLY to look up the expected open ticket,
+        // then pass the broker's canonical expected values into `verify_quorum_verdict`.
+        let candidate_ticket_id = {
+            let mut parts = verdict_jwt.trim().split('.');
+            let _hdr = parts.next();
+            let payload_b64 = parts.next().ok_or_else(|| {
+                BrokerError::InvalidSignature("malformed quorum verdict JWS".into())
+            })?;
+            let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload_b64.as_bytes())
+                .map_err(|e| BrokerError::InvalidSignature(format!("invalid JWS payload: {e}")))?;
+            let v: Value = serde_json::from_slice(&payload_bytes)
+                .map_err(|e| BrokerError::InvalidSignature(format!("invalid JWS JSON: {e}")))?;
+            v.get("ticket_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    BrokerError::InvalidSignature("quorum verdict missing ticket_id".into())
+                })?
+        };
+
+        let (expected_hash, requester_sub) = {
+            let guard = self
+                .book
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match guard.by_id.get(&candidate_ticket_id) {
+                Some(open) => (
+                    open.summary.input_sha256.clone(),
+                    open.summary.requester_sub.clone(),
+                ),
+                None => {
+                    return Ok(ResolveOutcome {
+                        ticket_id: candidate_ticket_id,
+                        status: ResolveStatus::NotApplied,
+                        applied_decision: None,
+                        reason: Some("unknown_ticket".to_owned()),
+                    });
+                }
+            }
+        };
+
+        let verified = self.keys.verify_quorum_verdict(
+            verdict_jwt,
+            &self.host_id,
+            &candidate_ticket_id,
+            &expected_hash,
+            requester_sub.as_deref(),
+            now_secs,
+        )?;
+
+        {
+            let mut guard = self
+                .book
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.prune_nonces(now_secs);
+            if guard.seen_nonces.contains_key(&verified.nonce) {
+                return Err(BrokerError::NonceReplayed);
+            }
+            guard
+                .seen_nonces
+                .insert(verified.nonce.clone(), verified.expires_at);
+        }
+
+        Ok(self.apply_decision(
+            &verified.ticket_id,
+            Some(&verified.input_sha256),
+            verified.decision,
+            None,
+        ))
     }
 
     /// Resolves an open ticket using a cryptographically verified P-256
@@ -1258,6 +1601,7 @@ impl ApprovalBroker {
             waiter_count: 1,
             issued_at: now_secs,
             expires_at,
+            requester_sub: req.requester_sub.clone(),
         };
 
         guard.by_dedup.insert(dkey, ticket_id.clone());
@@ -1855,7 +2199,6 @@ pub fn list_pending_tickets_via_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine as _;
     use waylode_protocol::crypto::{
         ed25519_public_from_secret, issue_device_certificate, issue_revocation_list,
         sign_approval_decision_software, x25519_public_from_secret,
@@ -1916,6 +2259,7 @@ mod tests {
             cwd: "/repo".to_owned(),
             tool_summary: format!("Bash: {cmd}"),
             wait_ms: Some(5_000),
+            requester_sub: None,
         }
     }
 
@@ -2491,5 +2835,141 @@ mod tests {
             }
         );
         assert!(broker.pending_tickets().is_empty());
+    }
+
+    #[test]
+    fn quorum_verdict_enforces_two_distinct_approvers_and_rejects_self_approval_and_expired_claims()
+    {
+        use ed25519_dalek::SigningKey;
+        use waylode_protocol::oidc::{sign_ed25519_jws, Jwk};
+
+        let dir = tempfile::tempdir().unwrap();
+        let presence = Arc::new(MockPresenceProvider::new(UserPresence::Away));
+        let keys = Arc::new(TrustedApprovalKeyStore::new());
+        let sk = SigningKey::from_bytes(&[42u8; 32]);
+        let jwks = JwkSet {
+            keys: vec![Jwk::from_ed25519_public_bytes(
+                "auth-key-1",
+                sk.verifying_key().as_bytes(),
+            )],
+        };
+        let now = wall_now_secs();
+        keys.install_jwks(
+            jwks,
+            "https://idp.example.com",
+            "waylode-desktop",
+            now + 3600,
+        );
+        keys.set_quorum_policy(Some(QuorumVerificationPolicy::default()), true);
+
+        let broker = Arc::new(
+            ApprovalBroker::new("host-quorum-1", dir.path().join("mailbox"), presence, keys)
+                .with_repo_trust_checker(Arc::new(MockRepoTrustChecker::new(true)))
+                .with_hold_ceiling(Duration::from_secs(30))
+                .with_presence_poll_interval(Duration::from_millis(10)),
+        );
+        broker.set_remote_approval_active(true);
+
+        let mut req = bash_request("sess-q1", "git push origin main");
+        req.requester_sub = Some("oidc|dev-alice".into());
+        let b_clone = broker.clone();
+        let handle =
+            std::thread::spawn(move || b_clone.register_and_wait_in_process(&req, || false));
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(2),
+            || !broker.pending_tickets().is_empty()
+        ));
+        let ticket = broker.pending_tickets()[0].clone();
+
+        // 1. Unauthenticated single-click resolve_in_process is refused in quorum mode.
+        let unauth =
+            broker.resolve_in_process(&ticket.ticket_id, ApprovalDecision::AllowOnce, None);
+        assert_eq!(unauth.status, ResolveStatus::NotApplied);
+        assert_eq!(unauth.reason.as_deref(), Some("quorum_required"));
+
+        // 2. Self-approval in quorum verdict is rejected.
+        let self_verdict = SignedQuorumVerdict {
+            ticket_id: ticket.ticket_id.clone(),
+            host_id: "host-quorum-1".into(),
+            space_id: "sp_ent".into(),
+            input_sha256: ticket.input_sha256.clone(),
+            decision: ApprovalDecision::AllowOnce,
+            requester_sub: Some("oidc|dev-alice".into()),
+            required_quorum: 2,
+            co_signers: vec![
+                QuorumCoSignature {
+                    sub: "oidc|dev-alice".into(),
+                    role: WaylodeRole::Approver,
+                    oidc_exp: now + 300,
+                    webauthn_verified: true,
+                    surface: Some("desktop".into()),
+                    signed_at: now,
+                },
+                QuorumCoSignature {
+                    sub: "oidc|approver-bob".into(),
+                    role: WaylodeRole::Admin,
+                    oidc_exp: now + 300,
+                    webauthn_verified: true,
+                    surface: Some("mobile".into()),
+                    signed_at: now,
+                },
+            ],
+            nonce: "q-nonce-self".into(),
+            issued_at: now - 1,
+            expires_at: now + 120,
+        };
+        let self_jwt = sign_ed25519_jws(
+            &sk,
+            "auth-key-1",
+            "waylode-quorum-verdict+jwt",
+            &self_verdict,
+        )
+        .unwrap();
+        assert_eq!(
+            broker.resolve_quorum(&self_jwt).unwrap_err(),
+            BrokerError::SelfApprovalRejected
+        );
+
+        // 3. Expired reviewer OIDC claim is rejected.
+        let mut expired_verdict = self_verdict.clone();
+        expired_verdict.co_signers[0].sub = "oidc|approver-carol".into();
+        expired_verdict.co_signers[0].oidc_exp = now - 5;
+        expired_verdict.nonce = "q-nonce-exp".into();
+        let exp_jwt = sign_ed25519_jws(
+            &sk,
+            "auth-key-1",
+            "waylode-quorum-verdict+jwt",
+            &expired_verdict,
+        )
+        .unwrap();
+        assert!(matches!(
+            broker.resolve_quorum(&exp_jwt),
+            Err(BrokerError::OidcClaimInvalid(_))
+        ));
+
+        // 4. Valid 2-approver WebAuthn-verified quorum verdict succeeds and wakes waiter.
+        let mut good_verdict = self_verdict;
+        good_verdict.co_signers[0].sub = "oidc|approver-carol".into();
+        good_verdict.nonce = "q-nonce-good".into();
+        let good_jwt = sign_ed25519_jws(
+            &sk,
+            "auth-key-1",
+            "waylode-quorum-verdict+jwt",
+            &good_verdict,
+        )
+        .unwrap();
+        let outcome = broker.resolve_quorum(&good_jwt).unwrap();
+        assert_eq!(outcome.status, ResolveStatus::Applied);
+        assert_eq!(outcome.applied_decision, Some(ApprovalDecision::AllowOnce));
+
+        let reply = handle.join().unwrap();
+        assert!(matches!(
+            reply,
+            HookBrokerReply::Decision {
+                decision: ApprovalDecision::AllowOnce,
+                ..
+            }
+        ));
     }
 }

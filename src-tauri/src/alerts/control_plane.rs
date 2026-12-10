@@ -507,6 +507,7 @@ mod tests {
                     cwd: "/repo".into(),
                     tool_summary: "Bash: cargo test".into(),
                     wait_ms: Some(5_000),
+                    requester_sub: None,
                 },
                 || false,
             )

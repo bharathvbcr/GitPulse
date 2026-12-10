@@ -79,6 +79,14 @@ pub enum ProtocolError {
     #[error("approval binding mismatch: {0}")]
     BindingMismatch(String),
 
+    /// A network connection could not be made or broke off.
+    #[error("network error: {0}")]
+    Network(String),
+
+    /// The other side understood the request and declined it.
+    #[error("refused: {0}")]
+    Refused(String),
+
     /// JSON serialization or deserialization failed.
     #[error("json error: {0}")]
     Json(String),

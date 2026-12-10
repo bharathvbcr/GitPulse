@@ -12,8 +12,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use waylode_protocol::oidc::{
+    compute_repo_id_sha256, verify_grant_assertion, verify_oidc_jwt, JwkSet,
+};
 
 const MAX_TTL_SECS: u64 = 7 * 86_400;
+/// Default maximum TTL ceiling for enterprise-governed spaces when not overridden centrally (1 hour).
+pub const DEFAULT_ENTERPRISE_MAX_TTL_SECS: u64 = 3_600;
 
 static GRANT_SEQ: AtomicU64 = AtomicU64::new(1);
 static GRANTS_IO_LOCK: Mutex<()> = Mutex::new(());
@@ -26,6 +31,27 @@ pub struct CreateGrantRequest {
     pub argv_prefixes: Vec<String>,
     pub reason: String,
     pub granted_by: Option<String>,
+}
+
+/// Governance enforcement context for capability grant creation.
+#[derive(Debug, Clone)]
+pub enum GrantGovernanceContext {
+    /// Unattached personal repository: offline local operation with no IdP sign-in required.
+    PersonalOffline,
+    /// Enterprise-governed Team Space repository: enforces verified OIDC `approver`/`admin`/`owner`
+    /// claims, an authority-signed grant assertion JWS, and centrally configured TTL ceilings.
+    Enterprise {
+        space_id: String,
+        repo_id: String,
+        jwks: Option<JwkSet>,
+        jwks_expires_at: Option<i64>,
+        oidc_issuer: Option<String>,
+        oidc_audience: Option<String>,
+        max_ttl_secs: u64,
+        oidc_token: Option<String>,
+        grant_assertion_jwt: Option<String>,
+        strict_mode: bool,
+    },
 }
 
 /// One persisted scoped capability grant.
@@ -42,6 +68,18 @@ pub struct CapabilityGrant {
     pub created_at: String,
     pub expires_at: String,
     pub ttl_secs: u64,
+    /// Verified OIDC subject (`sub`) when created in an enterprise-governed space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_subject: Option<String>,
+    /// Verified Waylode OIDC role (`approver`, `admin`, `owner`) when governed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc_role: Option<String>,
+    /// Compact JWS authority signature over this grant when issued in a governed space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_signature: Option<String>,
+    /// Governing Team Space ID when attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
 }
 
 /// Match details returned when an active grant covers an evaluated command/dir.
@@ -482,7 +520,8 @@ fn tokenize_simple_command(command: &str) -> Option<Vec<String>> {
     }
 }
 
-/// Creates and persists a new scoped capability grant for `repo_path`.
+/// Creates and persists a new scoped capability grant for an unattached personal
+/// repository (`GrantGovernanceContext::PersonalOffline`).
 pub fn create_grant(
     repo_path: &str,
     request: CreateGrantRequest,
@@ -490,14 +529,46 @@ pub fn create_grant(
     create_grant_at(repo_path, request, now_epoch_secs())
 }
 
+/// Creates and persists a new scoped capability grant under an explicit
+/// [`GrantGovernanceContext`], enforcing OIDC `approver`/`admin`/`owner` claims,
+/// authority-signed grant tokens, and centrally configured TTL ceilings for
+/// enterprise-governed spaces while keeping personal repos functional offline.
+pub fn create_governed_grant(
+    repo_path: &str,
+    request: CreateGrantRequest,
+    governance: &GrantGovernanceContext,
+) -> Result<CapabilityGrant, String> {
+    create_grant_at_with_governance(repo_path, request, governance, now_epoch_secs())
+}
+
 pub(crate) fn create_grant_at(
     repo_path: &str,
     request: CreateGrantRequest,
     now_secs: u64,
 ) -> Result<CapabilityGrant, String> {
-    if request.ttl_secs == 0 || request.ttl_secs > MAX_TTL_SECS {
+    create_grant_at_with_governance(
+        repo_path,
+        request,
+        &GrantGovernanceContext::PersonalOffline,
+        now_secs,
+    )
+}
+
+pub fn create_grant_at_with_governance(
+    repo_path: &str,
+    request: CreateGrantRequest,
+    governance: &GrantGovernanceContext,
+    now_secs: u64,
+) -> Result<CapabilityGrant, String> {
+    let effective_max_ttl = match governance {
+        GrantGovernanceContext::PersonalOffline => MAX_TTL_SECS,
+        GrantGovernanceContext::Enterprise { max_ttl_secs, .. } => {
+            (*max_ttl_secs).clamp(1, MAX_TTL_SECS)
+        }
+    };
+    if request.ttl_secs == 0 || request.ttl_secs > effective_max_ttl {
         return Err(format!(
-            "ttl_secs must be between 1 and {MAX_TTL_SECS} seconds"
+            "ttl_secs must be between 1 and {effective_max_ttl} seconds"
         ));
     }
     let mut normalized_globs = Vec::with_capacity(request.path_globs.len());
@@ -522,6 +593,129 @@ pub(crate) fn create_grant_at(
     }
 
     let repo_root = validate_repo_root(repo_path)?;
+    let now_i64 = i64::try_from(now_secs).unwrap_or(i64::MAX);
+
+    let (granted_by, oidc_subject, oidc_role, authority_signature, space_id) = match governance {
+        GrantGovernanceContext::PersonalOffline => (
+            request
+                .granted_by
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("local-user")
+                .to_string(),
+            None,
+            None,
+            None,
+            None,
+        ),
+        GrantGovernanceContext::Enterprise {
+            space_id,
+            repo_id,
+            jwks,
+            jwks_expires_at,
+            oidc_issuer,
+            oidc_audience,
+            max_ttl_secs,
+            oidc_token,
+            grant_assertion_jwt,
+            strict_mode,
+        } => {
+            let jwks = jwks.as_ref().ok_or_else(|| {
+                "enterprise space requires cached JWKS to verify OIDC capability grants".to_string()
+            })?;
+            if let Some(exp) = jwks_expires_at {
+                if now_i64 >= *exp {
+                    return Err(
+                        "cached JWKS has expired; refresh governance keys before issuing grants"
+                            .to_string(),
+                    );
+                }
+            }
+            let issuer = oidc_issuer
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "enterprise OIDC issuer is not configured".to_string())?;
+            let audience = oidc_audience
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "enterprise OIDC audience is not configured".to_string())?;
+
+            // 1. Verify caller's OIDC role claim (strictly ignoring any untrusted `granted_by`).
+            let token = oidc_token.as_deref().ok_or_else(|| {
+                "OIDC identity token is required to create capability grants in a governed space"
+                    .to_string()
+            })?;
+            let claims = verify_oidc_jwt(token, jwks, issuer, audience, now_i64)
+                .map_err(|e| format!("OIDC token verification failed: {e}"))?;
+            let caller_role = claims.waylode_role.ok_or_else(|| {
+                "OIDC token does not include a verified Waylode role claim".to_string()
+            })?;
+            if !caller_role.can_approve() {
+                return Err(format!(
+                    "OIDC role '{caller_role}' is not authorized to create capability grants (requires approver, admin, or owner)"
+                ));
+            }
+
+            // 2. Verify authority-signed grant assertion binding space, repo_id, TTL ceiling, and subject.
+            let expected_repo_id = if repo_id.trim().is_empty() {
+                compute_repo_id_sha256(&repo_root.to_string_lossy())
+            } else {
+                repo_id.clone()
+            };
+            let assertion_sig = match grant_assertion_jwt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(assertion_jwt) => {
+                    let verified = verify_grant_assertion(
+                        assertion_jwt,
+                        jwks,
+                        space_id,
+                        &expected_repo_id,
+                        *max_ttl_secs,
+                        now_i64,
+                    )
+                    .map_err(|e| format!("authority grant assertion verification failed: {e}"))?;
+                    if !verified.granter_sub.eq_ignore_ascii_case(&claims.sub) {
+                        return Err(
+                            "authority grant assertion granter_sub does not match caller OIDC subject"
+                                .to_string(),
+                        );
+                    }
+                    if verified.ttl_secs != request.ttl_secs {
+                        return Err(
+                            "authority grant assertion ttl_secs does not match requested TTL"
+                                .to_string(),
+                        );
+                    }
+                    Some(assertion_jwt.to_string())
+                }
+                None => {
+                    if *strict_mode {
+                        return Err(
+                            "strict enterprise space requires an authority-signed grant assertion token"
+                                .to_string(),
+                        );
+                    }
+                    return Err(
+                        "governed space requires an authority-signed capability grant assertion"
+                            .to_string(),
+                    );
+                }
+            };
+
+            (
+                claims.sub.clone(),
+                Some(claims.sub),
+                Some(caller_role.as_str().to_string()),
+                assertion_sig,
+                Some(space_id.clone()),
+            )
+        }
+    };
+
     let _guard = GRANTS_IO_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -532,13 +726,6 @@ pub(crate) fn create_grant_at(
     let seq = GRANT_SEQ.fetch_add(1, Ordering::Relaxed);
     let id = format!("cap-{now_secs}-{seq}");
     let expires = now_secs.saturating_add(request.ttl_secs);
-    let granted_by = request
-        .granted_by
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local-user")
-        .to_string();
 
     let grant = CapabilityGrant {
         id,
@@ -552,6 +739,10 @@ pub(crate) fn create_grant_at(
         created_at: epoch_secs_to_iso8601(now_secs),
         expires_at: epoch_secs_to_iso8601(expires),
         ttl_secs: request.ttl_secs,
+        oidc_subject,
+        oidc_role,
+        authority_signature,
+        space_id,
     };
     grants.push(grant.clone());
     write_grants_atomic(&repo_root, &grants)?;
@@ -973,5 +1164,122 @@ mod tests {
             1_700_000_000,
         );
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn enterprise_governed_grant_enforces_oidc_role_authority_signature_and_ttl_ceiling() {
+        use ed25519_dalek::SigningKey;
+        use waylode_protocol::oidc::{
+            sign_ed25519_jws, Jwk, OidcClaims, SignedGrantAssertion, WaylodeRole,
+        };
+
+        let repo = temp_repo();
+        let repo_str = repo.path().to_str().unwrap();
+        let canon = validate_repo_root(repo_str).unwrap();
+        let repo_id = compute_repo_id_sha256(&canon.to_string_lossy());
+
+        let sk = SigningKey::from_bytes(&[77u8; 32]);
+        let jwks = JwkSet {
+            keys: vec![Jwk::from_ed25519_public_bytes(
+                "gov-kid-1",
+                sk.verifying_key().as_bytes(),
+            )],
+        };
+        let now: u64 = 1_800_000_000;
+        let now_i64 = now as i64;
+
+        let dev_claims = OidcClaims {
+            iss: "https://idp.example.com".into(),
+            sub: "oidc|dev-1".into(),
+            aud: "waylode-desktop".into(),
+            exp: now_i64 + 300,
+            iat: now_i64 - 5,
+            nbf: None,
+            email: None,
+            groups: vec!["devs".into()],
+            waylode_role: Some(WaylodeRole::Developer),
+            space_id: Some("sp_ent".into()),
+            amr: vec![],
+            jti: None,
+        };
+        let dev_jwt = sign_ed25519_jws(&sk, "gov-kid-1", "JWT", &dev_claims).unwrap();
+
+        let approver_claims = OidcClaims {
+            sub: "oidc|approver-1".into(),
+            waylode_role: Some(WaylodeRole::Approver),
+            ..dev_claims
+        };
+        let approver_jwt = sign_ed25519_jws(&sk, "gov-kid-1", "JWT", &approver_claims).unwrap();
+
+        let assertion = SignedGrantAssertion {
+            space_id: "sp_ent".into(),
+            repo_id: repo_id.clone(),
+            granter_sub: "oidc|approver-1".into(),
+            granter_role: WaylodeRole::Approver,
+            ttl_secs: 600,
+            max_ttl_secs: 900,
+            path_globs: vec!["scripts/**".into()],
+            argv_prefixes: vec!["./scripts/build.sh".into()],
+            reason: "build override".into(),
+            nonce: "gr-1".into(),
+            iat: now_i64 - 5,
+            exp: now_i64 + 120,
+        };
+        let assertion_jwt =
+            sign_ed25519_jws(&sk, "gov-kid-1", "waylode-grant-assertion+jwt", &assertion).unwrap();
+
+        let base_req = CreateGrantRequest {
+            ttl_secs: 600,
+            path_globs: vec!["scripts/**".into()],
+            argv_prefixes: vec!["./scripts/build.sh".into()],
+            reason: "build override".into(),
+            // Untrusted spoofed granted_by must be ignored in enterprise spaces!
+            granted_by: Some("spoofed-admin".into()),
+        };
+
+        // 1. Developer role is rejected.
+        let dev_ctx = GrantGovernanceContext::Enterprise {
+            space_id: "sp_ent".into(),
+            repo_id: repo_id.clone(),
+            jwks: Some(jwks.clone()),
+            jwks_expires_at: Some(now_i64 + 3600),
+            oidc_issuer: Some("https://idp.example.com".into()),
+            oidc_audience: Some("waylode-desktop".into()),
+            max_ttl_secs: 900,
+            oidc_token: Some(dev_jwt),
+            grant_assertion_jwt: Some(assertion_jwt.clone()),
+            strict_mode: true,
+        };
+        assert!(
+            create_grant_at_with_governance(repo_str, base_req.clone(), &dev_ctx, now).is_err()
+        );
+
+        // 2. TTL exceeding centrally configured ceiling (900s) is rejected.
+        let mut over_ttl_req = base_req.clone();
+        over_ttl_req.ttl_secs = 1800;
+        let ok_ctx = GrantGovernanceContext::Enterprise {
+            space_id: "sp_ent".into(),
+            repo_id: repo_id.clone(),
+            jwks: Some(jwks),
+            jwks_expires_at: Some(now_i64 + 3600),
+            oidc_issuer: Some("https://idp.example.com".into()),
+            oidc_audience: Some("waylode-desktop".into()),
+            max_ttl_secs: 900,
+            oidc_token: Some(approver_jwt),
+            grant_assertion_jwt: Some(assertion_jwt.clone()),
+            strict_mode: true,
+        };
+        assert!(create_grant_at_with_governance(repo_str, over_ttl_req, &ok_ctx, now).is_err());
+
+        // 3. Valid approver OIDC claim + authority assertion persists verified OIDC subject & signature.
+        let grant = create_grant_at_with_governance(repo_str, base_req, &ok_ctx, now).unwrap();
+        assert_eq!(grant.granted_by, "oidc|approver-1");
+        assert_eq!(grant.oidc_subject.as_deref(), Some("oidc|approver-1"));
+        assert_eq!(grant.oidc_role.as_deref(), Some("approver"));
+        assert_eq!(
+            grant.authority_signature.as_deref(),
+            Some(assertion_jwt.as_str())
+        );
+        assert_eq!(grant.space_id.as_deref(), Some("sp_ent"));
     }
 }
