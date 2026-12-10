@@ -1,29 +1,63 @@
 <script lang="ts">
-  import { fade, scale } from "svelte/transition";
-  import { Check, ExternalLink, GitPullRequest, Import, LoaderCircle, MessageSquarePlus, RefreshCw, X } from "@lucide/svelte";
+  import { fade, fly } from "svelte/transition";
   import {
+    Check,
+    ExternalLink,
+    FolderGit2,
+    GitBranch,
+    GitMerge,
+    GitPullRequest,
+    Import,
+    LoaderCircle,
+    MessageSquarePlus,
+    RefreshCw,
+    Search,
+    X,
+  } from "@lucide/svelte";
+  import {
+    checkoutForgePullRequest,
     discoverForgeRemote,
     forgeKindLabel,
     forgePrNoun,
+    getForgePullRequestDetail,
+    getForgePullRequestDiff,
     importJiraIssues,
     importLinearIssues,
     importTasksToWorkbench,
     loadForgeContext,
-    postForgeNote,
+    mergeForgePullRequest,
+    submitForgeReview,
     type ForgeKind,
-    type ForgeNoteReceipt,
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
-  import type { GitHubContext } from "../../github/types";
+  import {
+    describeForgeMergeConfirmation,
+    describeForgeReviewConfirmation,
+    filterForgePullRequests,
+    forgeTargetMatchesLocalRepo,
+    formatForgePrNumber,
+  } from "../../forge/drawerState";
+  import type {
+    GitHubContext,
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+  } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
+  import { askConfirm } from "../../stores/modalStore";
+  import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { LAYERS } from "../../ui/layers";
   import { trapFocus } from "../../ui/focusTrap";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
   import { formatError } from "../../ui/formatError";
+  import { shortHash } from "../../format";
   import { openExternal } from "../../desktop/openExternal";
   import Checkbox from "../Checkbox.svelte";
+  import Skeleton from "../Skeleton.svelte";
+  import UnifiedPatchView from "../UnifiedPatchView.svelte";
 
   let {
     isOpen = false,
@@ -42,18 +76,34 @@
   let tabOverride = $state<"forge" | "trackers" | null>(null);
   const activeTab = $derived(tabOverride ?? initialTab);
   let busy = $state(false);
+  let actionBusy = $state(false);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
 
-  // Forge state
+  // Forge target & list state
   let discovered = $state<ForgeRepoRef | null>(null);
   let manualKind = $state<ForgeKind>("git_lab");
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let loadedRef = $state<ForgeRepoRef | null>(null);
+  let prSearch = $state("");
   let selectedPrNumber = $state<number | null>(null);
-  let noteBody = $state("");
-  let lastReceipt = $state<ForgeNoteReceipt | null>(null);
+
+  // Selected MR/PR detail, diff, review, and merge state
+  let detailTab = $state<"overview" | "files">("overview");
+  let detail = $state<PullRequestDetail | null>(null);
+  let detailLoading = $state(false);
+  let detailError = $state<string | null>(null);
+  let diff = $state<PullRequestDiff | null>(null);
+  let diffLoading = $state(false);
+  let diffError = $state<string | null>(null);
+  let reviewBody = $state("");
+  let mergeMethod = $state<PrMergeMethod>("squash");
+  let deleteBranch = $state(false);
+  let detailGuard: AsyncGuard | null = null;
+  let diffGuard: AsyncGuard | null = null;
+  let loadedDiffKey = "";
 
   // Trackers state
   let trackerKind = $state<"linear" | "jira">("linear");
@@ -65,16 +115,7 @@
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
   let selectedIds = $state<Set<string>>(new Set());
 
-  $effect(() => {
-    if (isOpen) {
-      tabOverride = null;
-      if ($currentRepoPath && !discovered) {
-        void handleDiscover();
-      }
-    }
-  });
-
-  function currentForgeRef(): ForgeRepoRef | null {
+  const activeForgeRef = $derived.by((): ForgeRepoRef | null => {
     if (manualFullPath.trim()) {
       const parts = manualFullPath.trim().split("/").filter(Boolean);
       const name = parts.at(-1) ?? manualFullPath.trim();
@@ -88,6 +129,111 @@
       };
     }
     return discovered;
+  });
+
+  const matchesLocalRepo = $derived(
+    forgeTargetMatchesLocalRepo($currentRepoPath, discovered, activeForgeRef),
+  );
+
+  const visiblePrs = $derived(
+    forgeContext ? filterForgePullRequests(forgeContext.pull_requests, prSearch) : [],
+  );
+
+  const activeDetailKind = $derived<ForgeKind>(loadedRef?.kind ?? manualKind);
+  const prIsOpen = $derived(detail?.state === "OPEN");
+
+  $effect(() => {
+    if (isOpen) {
+      tabOverride = null;
+      if ($currentRepoPath && !discovered) {
+        void handleDiscover();
+      }
+    }
+  });
+
+  function clearSelectionDetail() {
+    detailGuard?.cancel();
+    diffGuard?.cancel();
+    detail = null;
+    detailLoading = false;
+    detailError = null;
+    diff = null;
+    diffLoading = false;
+    diffError = null;
+    loadedDiffKey = "";
+    detailTab = "overview";
+    reviewBody = "";
+  }
+
+  async function loadPrDetail(ref: ForgeRepoRef, prNumber: number) {
+    detailGuard?.cancel();
+    diffGuard?.cancel();
+    const guard = createAsyncGuard();
+    detailGuard = guard;
+    detailLoading = true;
+    detailError = null;
+    detail = null;
+    diff = null;
+    diffError = null;
+    diffLoading = false;
+    loadedDiffKey = "";
+    try {
+      const next = await getForgePullRequestDetail(ref, prNumber);
+      if (guard.isLive()) {
+        detail = next;
+      }
+    } catch (err) {
+      if (guard.isLive()) {
+        detailError = formatError(err);
+      }
+    } finally {
+      if (guard.isLive()) {
+        detailLoading = false;
+      }
+    }
+  }
+
+  async function loadPrDiff(force = false) {
+    const ref = loadedRef ?? activeForgeRef;
+    if (!ref || selectedPrNumber === null) return;
+    const key = `${ref.kind}:${ref.host}:${ref.full_path}:${selectedPrNumber}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedDiffKey === key && diff !== null) return;
+    diffGuard?.cancel();
+    const guard = createAsyncGuard();
+    diffGuard = guard;
+    diffLoading = true;
+    diffError = null;
+    try {
+      const next = await getForgePullRequestDiff(ref, selectedPrNumber);
+      if (guard.isLive()) {
+        diff = next;
+        loadedDiffKey = key;
+      }
+    } catch (err) {
+      if (guard.isLive()) {
+        diffError = formatError(err);
+      }
+    } finally {
+      if (guard.isLive()) {
+        diffLoading = false;
+      }
+    }
+  }
+
+  function selectPr(prNumber: number) {
+    selectedPrNumber = prNumber;
+    detailTab = "overview";
+    const ref = loadedRef ?? activeForgeRef;
+    if (ref && ref.kind !== "git_hub") {
+      void loadPrDetail(ref, prNumber);
+    }
+  }
+
+  function selectDetailTab(tab: "overview" | "files") {
+    detailTab = tab;
+    if (tab === "files") {
+      void loadPrDiff();
+    }
   }
 
   async function handleDiscover() {
@@ -104,7 +250,14 @@
         manualFullPath = found.full_path;
         if (found.kind !== "git_hub") {
           forgeContext = await loadForgeContext(found);
-          selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
+          loadedRef = found;
+          const firstPr = forgeContext.pull_requests[0]?.number ?? null;
+          selectedPrNumber = firstPr;
+          if (firstPr !== null) {
+            void loadPrDetail(found, firstPr);
+          } else {
+            clearSelectionDetail();
+          }
         }
       }
     } catch (err) {
@@ -115,7 +268,7 @@
   }
 
   async function handleLoadForge() {
-    const ref = currentForgeRef();
+    const ref = activeForgeRef;
     if (!ref) {
       error = "Enter a GitLab or Bitbucket repository path (e.g. group/repo).";
       return;
@@ -123,10 +276,16 @@
     busy = true;
     error = null;
     notice = null;
+    clearSelectionDetail();
     try {
       forgeContext = await loadForgeContext(ref);
-      selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
+      loadedRef = ref;
+      const firstPr = forgeContext.pull_requests[0]?.number ?? null;
+      selectedPrNumber = firstPr;
       notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      if (firstPr !== null && ref.kind !== "git_hub") {
+        void loadPrDetail(ref, firstPr);
+      }
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -134,22 +293,77 @@
     }
   }
 
-  async function handlePostNote(event: SubmitEvent) {
-    event.preventDefault();
-    const ref = currentForgeRef();
-    if (!ref || selectedPrNumber === null || !noteBody.trim()) return;
-    busy = true;
+  async function handleCheckout(worktree: boolean) {
+    const repoPath = $currentRepoPath;
+    const ref = loadedRef ?? activeForgeRef;
+    if (!repoPath || !ref || !matchesLocalRepo || !detail || actionBusy) return;
+    actionBusy = true;
     error = null;
     notice = null;
     try {
-      const receipt = await postForgeNote(ref, selectedPrNumber, noteBody.trim());
-      lastReceipt = receipt;
-      noteBody = "";
-      notice = `Posted note #${receipt.id} on ${forgePrNoun(ref.kind)} !${selectedPrNumber}.`;
+      const res = await checkoutForgePullRequest(repoPath, ref, detail.number, detail.head_ref, worktree);
+      notice = res.message;
     } catch (err) {
       error = formatError(err);
     } finally {
-      busy = false;
+      actionBusy = false;
+    }
+  }
+
+  async function handleReview(verdict: PrReviewVerdict) {
+    const ref = loadedRef ?? activeForgeRef;
+    if (!ref || selectedPrNumber === null || actionBusy) return;
+    if ((verdict === "comment" || verdict === "request_changes") && !reviewBody.trim()) return;
+    const confirmed = await askConfirm(
+      describeForgeReviewConfirmation(ref, selectedPrNumber, verdict, reviewBody, detail),
+    );
+    if (!confirmed) return;
+    actionBusy = true;
+    error = null;
+    notice = null;
+    try {
+      const receipt = await submitForgeReview(ref, selectedPrNumber, verdict, reviewBody.trim());
+      reviewBody = "";
+      notice = receipt.message;
+      await loadPrDetail(ref, selectedPrNumber);
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      actionBusy = false;
+    }
+  }
+
+  async function handleMerge() {
+    const ref = loadedRef ?? activeForgeRef;
+    if (!ref || !detail || !detail.head_oid || detail.is_draft || actionBusy) return;
+    const confirmed = await askConfirm(
+      describeForgeMergeConfirmation(ref, detail, mergeMethod, deleteBranch),
+    );
+    if (!confirmed) return;
+    actionBusy = true;
+    error = null;
+    notice = null;
+    try {
+      const receipt = await mergeForgePullRequest(
+        ref,
+        detail.number,
+        mergeMethod,
+        deleteBranch,
+        detail.head_oid,
+      );
+      notice = receipt.message;
+      forgeContext = await loadForgeContext(ref);
+      const nextPr = forgeContext.pull_requests[0]?.number ?? null;
+      selectedPrNumber = nextPr;
+      if (nextPr !== null) {
+        await loadPrDetail(ref, nextPr);
+      } else {
+        clearSelectionDetail();
+      }
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      actionBusy = false;
     }
   }
 
@@ -210,33 +424,42 @@
       busy = false;
     }
   }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      onClose?.();
+    }
+  }
 </script>
 
 {#if isOpen}
+  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
-    class="gp-scrim bg-black/50 flex items-center justify-center p-4 gp-gpu"
+    class="gp-scrim bg-black/50 flex justify-end gp-gpu"
     style:z-index={LAYERS.MODAL}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
+    onkeydown={handleKeydown}
+    role="presentation"
   >
     <div
       use:trapFocus
       role="dialog"
       aria-modal="true"
       aria-labelledby="forge-import-modal-title"
-      class="gp-card w-full max-w-3xl max-h-[85vh] flex flex-col bg-surface shadow-float overflow-hidden"
-      in:scale={cardScale()}
-      out:scale={cardScaleOut()}
+      class="w-full max-w-5xl h-full flex flex-col bg-surface shadow-float overflow-hidden"
+      in:fly={{ x: 40, duration: cardScale().duration, easing: cardScale().easing }}
+      out:fly={{ x: 40, duration: cardScaleOut().duration, easing: cardScaleOut().easing }}
       data-testid="forge-import-modal"
     >
-      <header class="flex items-center justify-between gap-2 px-4 py-3 bg-background/40">
-        <div class="flex items-center gap-2">
-          <GitPullRequest size={15} class="text-accent" />
-          <h2 id="forge-import-modal-title" class="text-sm font-semibold text-textPrimary">
-            Multi-Forge &amp; Issue Trackers
+      <header class="flex items-center justify-between gap-2 px-4 py-3 bg-background/50 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <GitPullRequest size={15} class="text-accent shrink-0" />
+          <h2 id="forge-import-modal-title" class="text-sm font-semibold text-textPrimary truncate">
+            Multi-Forge Review Drawer &amp; Issue Trackers
           </h2>
         </div>
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 shrink-0">
           <div class="gp-segmented" role="group" aria-label="Forge or tracker source">
             <button
               type="button"
@@ -263,18 +486,30 @@
         </div>
       </header>
 
-      <div class="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
-        {#if error}
-          <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>
-        {/if}
-        {#if notice}
-          <div class="gp-notice text-meta" data-tone="ok" role="status">{notice}</div>
-        {/if}
+      {#if error || notice}
+        <div class="px-4 pt-3 flex flex-col gap-2 shrink-0">
+          {#if error}
+            <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>
+          {/if}
+          {#if notice}
+            <div class="gp-notice text-meta" data-tone="ok" role="status">{notice}</div>
+          {/if}
+        </div>
+      {/if}
 
-        {#if activeTab === "forge"}
-          <div class="gp-card p-3 bg-background/60 flex flex-col gap-2">
-            <div class="flex items-center justify-between gap-2 flex-wrap">
+      {#if activeTab === "forge"}
+        <!-- Target bar -->
+        <div class="px-4 py-3 bg-background/40 flex flex-col gap-2 shrink-0" data-testid="forge-target-bar">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-2">
               <span class="gp-label">Forge target</span>
+              {#if matchesLocalRepo}
+                <span class="gp-chip" data-tone="ok" data-testid="forge-local-match-badge">Local checkout linked</span>
+              {:else}
+                <span class="gp-chip" data-tone="neutral" data-testid="forge-remote-only-badge">Remote-only target (local checkout disabled)</span>
+              {/if}
+            </div>
+            <div class="flex items-center gap-1.5">
               <button
                 type="button"
                 class="gp-btn"
@@ -286,17 +521,6 @@
                 <RefreshCw size={11} class={busy ? "animate-spin" : ""} />
                 <span>Detect from repository</span>
               </button>
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              <select class="gp-select" bind:value={manualKind} aria-label="Forge kind">
-                <option value="git_lab">GitLab</option>
-                <option value="bitbucket">Bitbucket</option>
-                <option value="git_hub">GitHub</option>
-              </select>
-              <input type="text" class="gp-field" placeholder="Host (gitlab.com)" bind:value={manualHost} aria-label="Forge host" />
-              <input type="text" class="gp-field" placeholder="owner/repo" bind:value={manualFullPath} aria-label="Forge repository path" />
-            </div>
-            <div class="flex justify-end">
               <button
                 type="button"
                 class="gp-btn"
@@ -310,69 +534,387 @@
               </button>
             </div>
           </div>
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            <select class="gp-select" bind:value={manualKind} aria-label="Forge kind">
+              <option value="git_lab">GitLab</option>
+              <option value="bitbucket">Bitbucket</option>
+              <option value="git_hub">GitHub</option>
+            </select>
+            <input type="text" class="gp-field" placeholder="Host (gitlab.com)" bind:value={manualHost} aria-label="Forge host" />
+            <input type="text" class="gp-field" placeholder="owner/repo" bind:value={manualFullPath} aria-label="Forge repository path" />
+          </div>
+        </div>
 
-          {#if forgeContext}
-            <div class="flex flex-col gap-3" data-testid="forge-context-view">
-              <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+        <!-- Split-pane review workspace -->
+        <div class="flex-1 min-h-0 grid grid-cols-1 md:grid-cols-[310px_1fr] gap-px bg-background/60 overflow-hidden" data-testid="forge-split-pane">
+          <!-- Left pane: searchable MR/PR list -->
+          <aside class="flex flex-col min-h-0 bg-background/30" data-testid="forge-pr-list-pane">
+            <div class="p-3 space-y-2 shrink-0">
+              <div class="flex items-center gap-1.5 rounded border border-edge bg-background px-2 py-1">
+                <Search size={12} class="text-textMuted shrink-0" />
+                <input
+                  type="text"
+                  class="flex-1 min-w-0 bg-transparent text-xs text-textPrimary outline-none placeholder:text-textMuted"
+                  placeholder="Search MRs / PRs, branch, author…"
+                  aria-label="Search merge or pull requests"
+                  bind:value={prSearch}
+                  data-testid="forge-pr-search"
+                />
               </div>
+              {#if forgeContext}
+                <div class="text-micro text-textMuted font-mono truncate" data-testid="forge-context-view">
+                  {forgeContext.owner}/{forgeContext.repo} · {visiblePrs.length}/{forgeContext.pull_requests.length} open · {forgeContext.workflow_runs.length} pipeline(s)
+                </div>
+              {/if}
+            </div>
 
-              {#if forgeContext.pull_requests.length > 0}
+            <div class="flex-1 overflow-y-auto p-2">
+              {#if busy && !forgeContext}
+                <div class="p-2">
+                  <Skeleton variant="text" count={5} />
+                </div>
+              {:else if !forgeContext}
+                <div class="p-4 text-xs text-textMuted">
+                  Choose a GitLab or Bitbucket target above and click <strong>Load MRs &amp; Pipelines</strong> to review requests.
+                </div>
+              {:else if visiblePrs.length === 0}
+                <div class="p-4 text-xs text-textMuted">
+                  {forgeContext.pull_requests.length === 0
+                    ? `No open ${forgePrNoun(activeDetailKind).toLowerCase()}s found.`
+                    : "No requests match your search filter."}
+                </div>
+              {:else}
                 <ul class="flex flex-col gap-1.5">
-                  {#each forgeContext.pull_requests as pr (pr.number)}
-                    <li class="gp-card p-2.5 flex items-center justify-between gap-2 bg-background/40">
-                      <button
-                        type="button"
-                        class="text-left min-w-0 flex-1"
-                        onclick={() => (selectedPrNumber = pr.number)}
+                  {#each visiblePrs as pr (pr.number)}
+                    {@const selected = selectedPrNumber === pr.number}
+                    <li>
+                      <div
+                        class="rounded-lg border px-2.5 py-2 flex items-start justify-between gap-2 transition-colors {selected
+                          ? 'border-accent bg-accent/10'
+                          : 'border-edge/65 bg-surface/60 hover:bg-surfaceHover/60'}"
                       >
-                        <div class="text-xs font-medium text-textPrimary truncate">
-                          !{pr.number} {pr.title}
-                        </div>
-                        <div class="text-micro text-textMuted font-mono truncate">
-                          {pr.head_ref} → {pr.base_ref} · {pr.state} · CI: {pr.ci_status || "unknown"}
-                        </div>
-                      </button>
-                      {#if pr.url}
-                        <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Open MR in browser" onclick={() => void openExternal(pr.url)}>
-                          <ExternalLink size={12} />
+                        <button
+                          type="button"
+                          class="text-left min-w-0 flex-1"
+                          onclick={() => selectPr(pr.number)}
+                          data-testid={`forge-pr-item-${pr.number}`}
+                        >
+                          <div class="flex items-center gap-1.5 min-w-0">
+                            <span class="font-mono text-micro text-accent shrink-0">
+                              {formatForgePrNumber(activeDetailKind, pr.number)}
+                            </span>
+                            <span class="text-xs font-medium text-textPrimary truncate">{pr.title}</span>
+                          </div>
+                          <div class="mt-1 text-micro text-textMuted font-mono truncate">
+                            {pr.head_ref} → {pr.base_ref}
+                          </div>
+                          <div class="mt-1 flex flex-wrap items-center gap-1.5 text-micro text-textMuted">
+                            {#if pr.is_draft}
+                              <span class="gp-chip" data-tone="neutral">draft</span>
+                            {/if}
+                            {#if pr.ci_status}
+                              <span class="gp-chip" data-tone={pr.ci_status === "success" || pr.ci_status === "mergeable" ? "ok" : "neutral"}>
+                                {pr.ci_status}
+                              </span>
+                            {/if}
+                            {#if pr.head_owner}
+                              <span class="truncate">@{pr.head_owner}</span>
+                            {/if}
+                          </div>
                         </button>
-                      {/if}
+                        {#if pr.url}
+                          <button
+                            type="button"
+                            class="gp-icon-btn shrink-0"
+                            data-size="sm"
+                            aria-label="Open in browser"
+                            onclick={() => void openExternal(pr.url)}
+                          >
+                            <ExternalLink size={12} />
+                          </button>
+                        {/if}
+                      </div>
                     </li>
                   {/each}
                 </ul>
               {/if}
+            </div>
+          </aside>
 
-              <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
-                <div class="gp-label">Post review note on {forgePrNoun(manualKind)} {selectedPrNumber !== null ? `!${selectedPrNumber}` : "(select one above)"}</div>
-                <textarea
-                  class="gp-field-multi min-h-20"
-                  placeholder="Write a review note…"
-                  bind:value={noteBody}
-                  aria-label="Review note body"
-                ></textarea>
-                <div class="flex items-center justify-between gap-2">
-                  {#if lastReceipt}
-                    <span class="text-micro text-textMuted">Last note #{lastReceipt.id} posted.</span>
-                  {:else}
-                    <span></span>
+          <!-- Right pane: detail, unified diff, checkout/worktree, review, SHA-pinned merge -->
+          <section class="flex-1 min-w-0 flex flex-col min-h-0 overflow-y-auto p-4 gap-3 bg-surface" data-testid="forge-pr-detail-pane">
+            {#if selectedPrNumber === null}
+              <div class="flex-1 flex items-center justify-center text-xs text-textMuted">
+                Select a {forgePrNoun(activeDetailKind).toLowerCase()} on the left to inspect its details, diff, and review controls.
+              </div>
+            {:else if detailLoading && !detail}
+              <Skeleton variant="text" count={6} />
+            {:else if detailError}
+              <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+                <span class="min-w-0 flex-1">{detailError}</span>
+                <button
+                  type="button"
+                  class="gp-btn shrink-0"
+                  data-size="sm"
+                  onclick={() => {
+                    const ref = loadedRef ?? activeForgeRef;
+                    if (ref && selectedPrNumber !== null) void loadPrDetail(ref, selectedPrNumber);
+                  }}
+                >
+                  Try again
+                </button>
+              </div>
+            {:else if detail}
+              <!-- Detail header -->
+              <div class="flex items-start justify-between gap-3">
+                <div class="min-w-0 space-y-1">
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="font-mono text-xs text-accent">
+                      {formatForgePrNumber(activeDetailKind, detail.number)}
+                    </span>
+                    <h3 class="text-sm font-semibold text-textPrimary break-words">{detail.title}</h3>
+                    <span class="gp-chip" data-tone={prIsOpen ? "ok" : "neutral"}>{detail.state.toLowerCase()}</span>
+                    {#if detail.is_draft}
+                      <span class="gp-chip" data-tone="neutral">draft</span>
+                    {/if}
+                  </div>
+                  <div class="flex flex-wrap gap-x-3 gap-y-1 text-micro text-textMuted font-mono">
+                    <span>by {detail.author || "unknown"}</span>
+                    <span>{detail.head_ref} → {detail.base_ref}{detail.head_oid ? ` @ ${shortHash(detail.head_oid)}` : ""}</span>
+                    {#if detail.changed_files > 0 || detail.additions > 0 || detail.deletions > 0}
+                      <span>
+                        <span class="text-ok">+{detail.additions}</span>
+                        <span class="text-danger">−{detail.deletions}</span>
+                        in {detail.changed_files} file{detail.changed_files === 1 ? "" : "s"}
+                      </span>
+                    {/if}
+                    {#if detail.ci_status}<span>CI: {detail.ci_status}</span>{/if}
+                    {#if detail.mergeable}<span>{detail.mergeable.toLowerCase()}</span>{/if}
+                    {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
+                  </div>
+                </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  {#if detail.url}
+                    <button
+                      type="button"
+                      class="gp-icon-btn"
+                      data-size="sm"
+                      aria-label="Open on forge"
+                      onclick={() => detail?.url && void openExternal(detail.url)}
+                    >
+                      <ExternalLink size={13} />
+                    </button>
                   {/if}
                   <button
-                    type="submit"
-                    class="gp-btn"
-                    data-variant="primary"
+                    type="button"
+                    class="gp-icon-btn"
                     data-size="sm"
-                    disabled={busy || selectedPrNumber === null || !noteBody.trim()}
-                    data-testid="forge-post-note-btn"
+                    aria-label="Refresh request detail"
+                    disabled={detailLoading}
+                    onclick={() => {
+                      const ref = loadedRef ?? activeForgeRef;
+                      if (ref && selectedPrNumber !== null) void loadPrDetail(ref, selectedPrNumber);
+                    }}
                   >
-                    <MessageSquarePlus size={11} />
-                    <span>Post note</span>
+                    <RefreshCw size={13} class={detailLoading ? "animate-spin" : ""} />
                   </button>
                 </div>
-              </form>
-            </div>
-          {/if}
-        {:else}
+              </div>
+
+              <!-- Local checkout & worktree controls -->
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={!matchesLocalRepo || actionBusy || !detail.head_ref}
+                  title={matchesLocalRepo
+                    ? `Fetch and check out ${detail.head_ref} in the active local checkout`
+                    : "Disabled because the current target does not match the active local repository"}
+                  onclick={() => void handleCheckout(false)}
+                  data-testid="forge-checkout-btn"
+                >
+                  <GitBranch size={12} />
+                  <span>Checkout in place</span>
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={!matchesLocalRepo || actionBusy || !detail.head_ref}
+                  title={matchesLocalRepo
+                    ? `Open ${detail.head_ref} in a new linked worktree`
+                    : "Disabled because the current target does not match the active local repository"}
+                  onclick={() => void handleCheckout(true)}
+                  data-testid="forge-worktree-btn"
+                >
+                  <FolderGit2 size={12} />
+                  <span>Open in new worktree</span>
+                </button>
+                {#if !matchesLocalRepo}
+                  <span class="text-micro text-textMuted">
+                    Local checkout is only enabled when the target matches the active local repository.
+                  </span>
+                {/if}
+              </div>
+
+              <!-- Overview / Files tabs -->
+              <div class="gp-segmented inline-flex self-start" role="tablist" aria-label="Request detail view">
+                <button
+                  type="button"
+                  role="tab"
+                  class="gp-seg-btn"
+                  aria-selected={detailTab === "overview"}
+                  data-active={detailTab === "overview"}
+                  onclick={() => selectDetailTab("overview")}
+                  data-testid="forge-tab-overview"
+                >
+                  Overview
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="gp-seg-btn"
+                  aria-selected={detailTab === "files"}
+                  data-active={detailTab === "files"}
+                  onclick={() => selectDetailTab("files")}
+                  data-testid="forge-tab-files"
+                >
+                  Files{detail.changed_files > 0 ? ` (${detail.changed_files})` : ""}
+                </button>
+              </div>
+
+              {#if detailTab === "files"}
+                {#if diffLoading && !diff}
+                  <Skeleton variant="text" count={6} />
+                {:else if diffError}
+                  <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+                    <span class="min-w-0 flex-1">{diffError}</span>
+                    <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadPrDiff(true)}>
+                      Try again
+                    </button>
+                  </div>
+                {:else if diff}
+                  <UnifiedPatchView
+                    patch={diff.patch}
+                    truncated={diff.truncated}
+                    totalBytes={diff.total_bytes}
+                    emptyMessage="No textual file changes in this request."
+                  />
+                {/if}
+              {:else}
+                <!-- Description -->
+                <div class="gp-card p-3 bg-background/50">
+                  {#if detail.body.trim()}
+                    <div class="max-h-56 overflow-auto whitespace-pre-wrap text-xs text-textPrimary/90 leading-relaxed">
+                      {detail.body}
+                    </div>
+                    {#if detail.body_truncated}
+                      <div class="mt-2 text-micro text-warn">
+                        Description was truncated for inline display; open on {forgeKindLabel(activeDetailKind)} for the full text.
+                      </div>
+                    {/if}
+                  {:else}
+                    <div class="text-xs text-textMuted italic">No description provided.</div>
+                  {/if}
+                </div>
+
+                {#if prIsOpen}
+                  <!-- Review controls -->
+                  <div class="gp-card p-3 bg-background/50 space-y-2" data-testid="forge-review-controls">
+                    <div class="gp-label">
+                      Review {forgePrNoun(activeDetailKind)} {formatForgePrNumber(activeDetailKind, detail.number)}
+                    </div>
+                    <textarea
+                      class="gp-field-multi w-full min-h-20"
+                      placeholder="Write a review comment (required to comment or request changes)…"
+                      aria-label="Review comment body"
+                      bind:value={reviewBody}
+                      disabled={actionBusy}
+                      data-testid="forge-review-body"
+                    ></textarea>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-variant="primary"
+                        data-size="sm"
+                        disabled={actionBusy}
+                        onclick={() => void handleReview("approve")}
+                        data-testid="forge-approve-btn"
+                      >
+                        <Check size={11} />
+                        <span>Approve…</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={actionBusy || !reviewBody.trim()}
+                        onclick={() => void handleReview("comment")}
+                        data-testid="forge-comment-btn"
+                      >
+                        <MessageSquarePlus size={11} />
+                        <span>Comment…</span>
+                      </button>
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={actionBusy || !reviewBody.trim()}
+                        onclick={() => void handleReview("request_changes")}
+                        data-testid="forge-request-changes-btn"
+                      >
+                        <span>Request changes…</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- SHA-pinned Merge controls -->
+                  <div class="gp-card p-3 bg-background/50 flex flex-wrap items-center gap-3" data-testid="forge-merge-controls">
+                    <label class="flex items-center gap-1.5 text-meta text-textMuted">
+                      <span>Merge as</span>
+                      <select class="gp-select" bind:value={mergeMethod} disabled={actionBusy} aria-label="Merge method">
+                        <option value="squash">squash</option>
+                        <option value="merge">merge commit</option>
+                        <option value="rebase">fast-forward / rebase</option>
+                      </select>
+                    </label>
+                    <label class="flex items-center gap-1.5 text-meta text-textMuted">
+                      <Checkbox
+                        ariaLabel="Delete source branch"
+                        checked={deleteBranch}
+                        disabled={actionBusy}
+                        onchange={(next) => (deleteBranch = next)}
+                      />
+                      <span>delete source branch</span>
+                    </label>
+                    <button
+                      type="button"
+                      class="gp-btn ml-auto"
+                      data-variant="danger"
+                      data-size="sm"
+                      disabled={actionBusy || detail.is_draft || !detail.head_oid}
+                      title={detail.is_draft
+                        ? "A draft cannot be merged"
+                        : detail.head_oid
+                          ? `Merge pinned to ${shortHash(detail.head_oid)}`
+                          : "Head SHA unavailable"}
+                      onclick={() => void handleMerge()}
+                      data-testid="forge-merge-btn"
+                    >
+                      <GitMerge size={12} />
+                      <span>Merge…</span>
+                    </button>
+                  </div>
+                {/if}
+              {/if}
+            {/if}
+          </section>
+        </div>
+      {:else}
+        <!-- Linear / Jira issue import tab (preserved) -->
+        <div class="flex-1 overflow-y-auto p-4 flex flex-col gap-3">
           <div class="gp-card p-3 bg-background/60 flex flex-col gap-2">
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <div class="gp-segmented" role="group" aria-label="Issue tracker">
@@ -451,7 +993,7 @@
                   <span>Import selected onto Task Board</span>
                 </button>
               </div>
-              <ul class="flex flex-col gap-1.5 max-h-72 overflow-y-auto">
+              <ul class="flex flex-col gap-1.5 max-h-96 overflow-y-auto">
                 {#each fetchedTasks as item (item.id)}
                   <li class="gp-card p-2.5 flex items-start gap-2 bg-background/40">
                     <Checkbox
@@ -472,8 +1014,8 @@
               </ul>
             </div>
           {/if}
-        {/if}
-      </div>
+        </div>
+      {/if}
     </div>
   </div>
 {/if}

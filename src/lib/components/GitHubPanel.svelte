@@ -1001,17 +1001,28 @@
   </PageHeader>
   <PageBody>
   {#if discoveredForge && discoveredForge.kind !== "git_hub"}
-    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
-      <span class="text-meta">
-        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
-      </span>
+    <div
+      class="gp-card p-4 border-accent/35 bg-accent/10 flex flex-wrap items-center justify-between gap-3"
+      data-testid="non-github-forge-banner"
+    >
+      <div class="min-w-0 flex-1 space-y-1">
+        <div class="text-sm font-semibold text-textPrimary">
+          {forgeKindLabel(discoveredForge.kind)} repository detected
+        </div>
+        <div class="text-meta text-textMuted">
+          Connected remote <code class="font-mono text-textPrimary">{discoveredForge.full_path}</code> on
+          <code class="font-mono text-textPrimary">{discoveredForge.host}</code>. Inspect diffs, check out branches, approve, and merge in the dedicated review drawer.
+        </div>
+      </div>
       <button
         type="button"
-        class="gp-btn"
+        class="gp-btn shrink-0"
+        data-variant="primary"
         data-size="sm"
         onclick={() => (forgeModalOpen = true)}
+        data-testid="open-forge-review-drawer-btn"
       >
-        Open {forgeKindLabel(discoveredForge.kind)} MRs
+        Open {forgeKindLabel(discoveredForge.kind)} Review Drawer
       </button>
     </div>
   {/if}
@@ -1125,7 +1136,7 @@
         <Skeleton variant="text" count={4} height="2.5rem" />
       </div>
     </div>
-  {:else if ctx?.error}
+  {:else if ctx?.error && !(discoveredForge && discoveredForge.kind !== "git_hub")}
     <div class="gp-notice" data-tone="unknown" role="status">
       <div class="min-w-0 flex-1">
         <div>Couldn't read the remote.</div>

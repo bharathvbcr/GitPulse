@@ -1,5 +1,11 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type {
+  GitHubContext,
+  PrMergeMethod,
+  PrReviewVerdict,
+  PullRequestDetail,
+  PullRequestDiff,
+} from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -17,6 +23,27 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+export interface ForgeReviewReceipt {
+  pr_number: number;
+  verdict: PrReviewVerdict;
+  message: string;
+  url: string | null;
+}
+
+export interface ForgeMergeReceipt {
+  pr_number: number;
+  merged: boolean;
+  sha: string | null;
+  message: string;
+}
+
+export interface ForgeCheckoutResult {
+  branch: string;
+  path: string;
+  worktree: boolean;
+  message: string;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -78,6 +105,72 @@ export function postForgeNote(
     repo,
     prNumber,
     body,
+  });
+}
+
+export function getForgePullRequestDetail(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<PullRequestDetail> {
+  return invoke<PullRequestDetail>("cmd_forge_pr_detail", {
+    repo,
+    prNumber,
+  });
+}
+
+export function getForgePullRequestDiff(
+  repo: ForgeRepoRef,
+  prNumber: number,
+): Promise<PullRequestDiff> {
+  return invoke<PullRequestDiff>("cmd_forge_pr_diff", {
+    repo,
+    prNumber,
+  });
+}
+
+export function submitForgeReview(
+  repo: ForgeRepoRef,
+  prNumber: number,
+  verdict: PrReviewVerdict,
+  body: string,
+): Promise<ForgeReviewReceipt> {
+  return invoke<ForgeReviewReceipt>("cmd_forge_submit_review", {
+    repo,
+    prNumber,
+    verdict,
+    body,
+  });
+}
+
+export function mergeForgePullRequest(
+  repo: ForgeRepoRef,
+  prNumber: number,
+  method: PrMergeMethod,
+  deleteBranch: boolean,
+  headOid: string,
+): Promise<ForgeMergeReceipt> {
+  return invoke<ForgeMergeReceipt>("cmd_forge_merge_pr", {
+    repo,
+    prNumber,
+    method,
+    deleteBranch,
+    headOid,
+  });
+}
+
+export function checkoutForgePullRequest(
+  repoPath: string,
+  repo: ForgeRepoRef,
+  prNumber: number,
+  headRef: string,
+  worktree: boolean,
+): Promise<ForgeCheckoutResult> {
+  return invoke<ForgeCheckoutResult>("cmd_forge_checkout_pr", {
+    repoPath,
+    repo,
+    prNumber,
+    headRef,
+    worktree,
   });
 }
 
