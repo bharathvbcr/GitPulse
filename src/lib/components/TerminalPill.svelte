@@ -204,7 +204,7 @@
       data-testid="terminal-pill"
       aria-pressed={$repoStore.terminalOpen}
       aria-expanded={menuOpen}
-      aria-controls="terminal-pill-menu"
+      aria-controls={menuOpen && Menu ? "terminal-pill-menu" : undefined}
       aria-label={pillLabel}
       onclick={toggleDock}
       onkeydown={onPillKeydown}

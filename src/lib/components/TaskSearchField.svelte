@@ -89,7 +89,7 @@
     aria-label="Search tasks"
     aria-autocomplete="list"
     aria-expanded={open}
-    aria-controls={listId}
+    aria-controls={open ? listId : undefined}
     aria-activedescendant={open && active >= 0 ? `${listId}-${active}` : undefined}
     aria-describedby={describedby}
     aria-busy={busy}

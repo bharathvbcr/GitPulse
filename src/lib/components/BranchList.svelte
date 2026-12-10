@@ -1308,7 +1308,7 @@
         aria-label="Create branch"
         aria-haspopup="menu"
         aria-expanded={createMenuOpen}
-        aria-controls="branch-create-menu"
+        aria-controls={createMenuOpen ? "branch-create-menu" : undefined}
         data-branch-create-trigger
         class={headerActionClass}
       >

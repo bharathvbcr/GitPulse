@@ -2919,13 +2919,13 @@
           data-testid="task-repo-sort-trigger"
           aria-haspopup="menu"
           aria-expanded={repoSortMenu}
-          aria-controls="task-repo-sort-menu"
+          aria-controls={repoSortMenu ? "task-repo-sort-menu" : undefined}
           title={`Sort repositories — ${TASK_REPOSITORY_SORT_LABELS[repositorySort]}`}
           aria-label={`Sort repositories (${TASK_REPOSITORY_SORT_LABELS[repositorySort]})`}
           onclick={toggleRepoSortMenu}
         ><ArrowUpDown size={12} /></button>
         <span class="inline-flex shrink-0" data-add-repo>
-          <button bind:this={addRepoTriggerEl} type="button" class="gp-icon-btn" data-size="sm" aria-haspopup="menu" aria-expanded={addMenu} aria-controls="task-add-repo-menu" aria-busy={adding} title={addRepoLabel} aria-label={addRepoLabel} disabled={adding} onclick={toggleAddMenu}><Plus size={12} /></button>
+          <button bind:this={addRepoTriggerEl} type="button" class="gp-icon-btn" data-size="sm" aria-haspopup="menu" aria-expanded={addMenu} aria-controls={addMenu ? "task-add-repo-menu" : undefined} aria-busy={adding} title={addRepoLabel} aria-label={addRepoLabel} disabled={adding} onclick={toggleAddMenu}><Plus size={12} /></button>
         </span>
       </span>
     </div>
@@ -3005,7 +3005,7 @@
     {#if hiddenRepositories.length}
       {@const expanded = showHiddenRepositories || navFiltering || (scope.kind === "repository" && hiddenRepositorySet.has(scope.id))}
       <div class="nav-heading gp-label" data-testid="task-hidden-repositories">
-        <button type="button" class="gp-btn nav-disclosure" data-variant="ghost" data-size="inline" data-testid="task-hidden-toggle" aria-expanded={expanded} aria-controls="task-hidden-repository-rows" onclick={() => { showHiddenRepositories = !expanded; }}>{#if expanded}<ChevronDown size={11} />{:else}<ChevronRight size={11} />{/if}<span class="hidden-label">{hiddenGroupLabel}</span></button>
+        <button type="button" class="gp-btn nav-disclosure" data-variant="ghost" data-size="inline" data-testid="task-hidden-toggle" aria-expanded={expanded} aria-controls={expanded ? "task-hidden-repository-rows" : undefined} onclick={() => { showHiddenRepositories = !expanded; }}>{#if expanded}<ChevronDown size={11} />{:else}<ChevronRight size={11} />{/if}<span class="hidden-label">{hiddenGroupLabel}</span></button>
         <button type="button" class="gp-icon-btn" data-size="sm" title="Show every hidden repository's tasks on the board" aria-label="Show every hidden repository" onclick={() => interfaceStore.showAllTaskRepositories()}><Eye size={12} /></button>
       </div>
       {#if expanded}
@@ -3036,7 +3036,7 @@
     <PageHeader {title} level={1}>
       {#snippet leading()}
         {#if !repositoryPath}
-          <button bind:this={railToggleEl} type="button" class="gp-icon-btn" data-nav-toggle data-testid="task-nav-toggle" aria-expanded={railDocked || railOpen} aria-controls="task-scope-rail" aria-label={railDocked ? "Hide task scopes" : "Show task scopes"} title={railDocked ? "Hide task scopes" : "Show task scopes"} onclick={toggleRail}><PanelLeft size={13} /></button>
+          <button bind:this={railToggleEl} type="button" class="gp-icon-btn" data-nav-toggle data-testid="task-nav-toggle" aria-expanded={railDocked || railOpen} aria-controls={railDocked || railOpen ? "task-scope-rail" : undefined} aria-label={railDocked ? "Hide task scopes" : "Show task scopes"} title={railDocked ? "Hide task scopes" : "Show task scopes"} onclick={toggleRail}><PanelLeft size={13} /></button>
         {/if}
       {/snippet}
       {#snippet meta()}
@@ -3056,7 +3056,7 @@
              button. -->
         <div class="search"><TaskSearchField id="task-search" bind:value={search} sources={suggestionSources} busy={blank && searching} describedby="task-search-hint" title="Words are ranked over every task on this board — titles, labels, type, owner and repository, with word forms, related words and close spellings — and the store searches descriptions. is:bug, priority:high, repository:name, owner:, label:, status:, due:, severity: filter. OR between words, quotes for a phrase, commas for any of several values, a leading - excludes." /></div>
         <span id="task-search-hint" class="sr-only">Words are ranked over every task on this board, including related words and close spellings. Filters such as is:bug, priority:high or repository:name narrow it; a comma list is any of its values; OR between words is either; quote a phrase; a leading minus excludes.</span>
-        <button type="button" class="gp-icon-btn" aria-pressed={showSearchHelp} aria-controls="task-search-help" aria-label="Search syntax" title="Search syntax" onclick={() => { showSearchHelp = !showSearchHelp; }}><CircleQuestionMark size={13} /></button>
+        <button type="button" class="gp-icon-btn" aria-pressed={showSearchHelp} aria-controls={showSearchHelp ? "task-search-help" : undefined} aria-label="Search syntax" title="Search syntax" onclick={() => { showSearchHelp = !showSearchHelp; }}><CircleQuestionMark size={13} /></button>
         <span class="tool-sep" aria-hidden="true"></span>
         {#if initialized}
           <!-- Unread is a call for attention, so it is a corner badge on the
@@ -3066,7 +3066,7 @@
             <Inbox size={13} />
             {#if !unreadError && unread > 0}<span class="gp-attention-badge bg-accent text-onAccent!">{unread}</span>{/if}
           </button>
-          <button type="button" class="gp-icon-btn" aria-pressed={showArchive} aria-controls="task-archive-dock" aria-label="Archive" title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showArchive = !showArchive; }}>
+          <button type="button" class="gp-icon-btn" aria-pressed={showArchive} aria-controls={showArchive ? "task-archive-dock" : undefined} aria-label="Archive" title="Archive — tasks filed away from this board, and deleted tasks to restore" onclick={() => { showArchive = !showArchive; }}>
             <Archive size={13} />
             {#if archivedCount > 0}<span class="tally">{archivedCount}</span>{/if}
           </button>
@@ -3102,8 +3102,8 @@
         <div class="tool-group tool-group-end" role="group" aria-label="Manvi">
           <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
           <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
-          <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
-          <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
+          <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls={showSuggest ? "task-suggest" : undefined} disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
+          <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls={showOrganize ? "task-organize" : undefined} disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
           {#if initialized}<AutomaticEnhancements {active} compact />{/if}
         </div>
       {/snippet}
