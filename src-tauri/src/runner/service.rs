@@ -165,6 +165,8 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// Ensures the one-time legacy `known_hosts_file` pin migration runs at most once per process.
+    migrated_pins: std::sync::atomic::AtomicBool,
     /// A test's stand-in for an OS that does not run remote runners, so the
     /// refusal is exercised on the platforms that do. Shared by every clone of
     /// the service, so a command run off the test's thread sees it too.
@@ -499,6 +501,7 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                migrated_pins: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -662,8 +665,128 @@ impl RunnerService {
 
     // ------------------------------------------------------------ registry
 
-    fn load(&self) -> Result<RunnersFile, RunnerRefusal> {
+    fn load_raw(&self) -> Result<RunnersFile, RunnerRefusal> {
         registry::load(self.deps().state_path.as_deref()).map_err(state_error)
+    }
+
+    fn load(&self) -> Result<RunnersFile, RunnerRefusal> {
+        let mut file = self.load_raw()?;
+        if self.runs_here()
+            && !self
+                .shared
+                .migrated_pins
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.backfill_unpinned_runners(&mut file);
+        }
+        Ok(file)
+    }
+
+    /// One-time, idempotent, non-destructive migration that backfills missing
+    /// `known_hosts_file` pins for legacy `Origin::User` runners by reading
+    /// local `ssh -G` configuration and extracting matching keys from
+    /// `userknownhostsfile` via sibling `ssh-keygen -F`.
+    ///
+    /// Never connects over the network and never deletes or corrupts a runner
+    /// if `ssh-keygen` is absent, a key is missing, or saving fails.
+    fn backfill_unpinned_runners(&self, file: &mut RunnersFile) {
+        let has_unpinned = file
+            .runners
+            .iter()
+            .any(|r| r.origin == Origin::User && r.ssh.known_hosts_file.is_none());
+        if !has_unpinned {
+            return;
+        }
+        let recorded: Vec<PathBuf> = file
+            .runners
+            .iter()
+            .filter_map(|r| r.ssh.known_hosts_file.as_deref().map(PathBuf::from))
+            .collect();
+        let mut newly_pinned: Vec<(String, PathBuf)> = Vec::new();
+        for runner in &file.runners {
+            if runner.origin != Origin::User || runner.ssh.known_hosts_file.is_some() {
+                continue;
+            }
+            let env = self.env_for(runner);
+            let Ok(argv) = ssh::config_argv(&env, &runner.alias) else {
+                continue;
+            };
+            let Ok(run) = ssh::run(&env, &argv, None, CONFIG_TIMEOUT, ssh::MAX_OUTPUT) else {
+                continue;
+            };
+            let Ok(config) = run.check("Reading the ssh configuration") else {
+                continue;
+            };
+            let Ok((_, host, port)) = resolved_target_parts(&config.stdout) else {
+                continue;
+            };
+            let Ok(keys) = super::hostkey::extract_user_known_hosts_keys(
+                &env,
+                &config.stdout,
+                &host,
+                &port,
+                &recorded,
+            ) else {
+                continue;
+            };
+            if keys.is_empty() {
+                continue;
+            }
+            let lines = super::hostkey::host_key_lines(&host, &port, &keys);
+            if let Ok(path) = self.write_pinned_known_hosts(&runner.id, &lines) {
+                newly_pinned.push((runner.id.clone(), path));
+            }
+        }
+        if newly_pinned.is_empty() {
+            return;
+        }
+        let persisted = {
+            let _held = self
+                .shared
+                .lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut latest = match self.load_raw() {
+                Ok(f) => f,
+                Err(_) => {
+                    for (_, p) in &newly_pinned {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return;
+                }
+            };
+            let mut changed = false;
+            for (runner_id, path) in &newly_pinned {
+                if let Some(target) = latest.runners.iter_mut().find(|r| {
+                    r.id == *runner_id
+                        && r.origin == Origin::User
+                        && r.ssh.known_hosts_file.is_none()
+                }) {
+                    if let Some(s) = path.to_str() {
+                        target.ssh.known_hosts_file = Some(s.to_string());
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                registry::save(self.deps().state_path.as_deref(), &latest).is_ok()
+            } else {
+                false
+            }
+        };
+        if persisted {
+            for (runner_id, path) in &newly_pinned {
+                if let Some(target) = file.runners.iter_mut().find(|r| r.id == *runner_id) {
+                    if let Some(s) = path.to_str() {
+                        target.ssh.known_hosts_file = Some(s.to_string());
+                    }
+                }
+            }
+        } else {
+            for (_, p) in &newly_pinned {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 
     /// Load, change, save, under the service lock. Never held across ssh.
@@ -676,7 +799,7 @@ impl RunnerService {
             .lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let mut file = self.load()?;
+        let mut file = self.load_raw()?;
         let out = change(&mut file)?;
         registry::save(self.deps().state_path.as_deref(), &file).map_err(state_error)?;
         Ok(out)
@@ -1022,6 +1145,11 @@ impl RunnerService {
                 .iter()
                 .filter(|s| s.state != SessionState::Ended)
                 .count(),
+            host_key_pinned: runner
+                .ssh
+                .known_hosts_file
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty()),
         }
     }
 
@@ -1837,6 +1965,32 @@ impl RunnerService {
             }
         };
 
+        // When `probe_via` succeeded against the user's own `~/.ssh/known_hosts`
+        // (without an explicit pasted key or onboarding scan), snapshot the
+        // matching host key(s) into a Waylode-owned pinned file so approvals
+        // and Mac sign-in work immediately.
+        if pinned_path.is_none() {
+            let recorded: Vec<PathBuf> = self
+                .load_raw()?
+                .runners
+                .iter()
+                .filter_map(|r| r.ssh.known_hosts_file.as_deref().map(PathBuf::from))
+                .collect();
+            let extracted = super::hostkey::extract_user_known_hosts_keys(
+                &env,
+                &config.stdout,
+                &host,
+                &port,
+                &recorded,
+            )?;
+            if !extracted.is_empty() {
+                let lines = super::hostkey::host_key_lines(&host, &port, &extracted);
+                let path = self.write_pinned_known_hosts(&id, &lines)?;
+                env.known_hosts_file = Some(path.clone());
+                pinned_path = Some(path);
+            }
+        }
+
         let verdict = if evaluated.probe.ready {
             "The runner passed every required check.".to_string()
         } else {
@@ -1921,6 +2075,101 @@ impl RunnerService {
             return Err(err.into());
         }
         Ok(view)
+    }
+
+    /// One-click repair for a legacy `Origin::User` runner whose
+    /// `known_hosts_file` is missing: snapshots matching keys from
+    /// `userknownhostsfile` via `ssh-keygen -F`, or falls back to
+    /// person-confirmed `ssh-keyscan` onboarding (`hostkey::offer`). Never
+    /// overwrites an already-pinned host key.
+    pub fn repin_host_key(&self, runner_id: &str) -> Result<RunnerView, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?.clone();
+        if runner
+            .ssh
+            .known_hosts_file
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            return Ok(Self::view(&runner));
+        }
+        let mut env = self.env_for(&runner);
+        let config = ssh::run(
+            &env,
+            &ssh::config_argv(&env, &runner.alias)?,
+            None,
+            CONFIG_TIMEOUT,
+            ssh::MAX_OUTPUT,
+        )?
+        .check("Reading the ssh configuration")?;
+        let (_, host, port) = resolved_target_parts(&config.stdout)?;
+        let recorded: Vec<PathBuf> = file
+            .runners
+            .iter()
+            .filter(|r| r.id != runner.id)
+            .filter_map(|r| r.ssh.known_hosts_file.as_deref().map(PathBuf::from))
+            .collect();
+        let extracted = super::hostkey::extract_user_known_hosts_keys(
+            &env,
+            &config.stdout,
+            &host,
+            &port,
+            &recorded,
+        )?;
+        let pin_lines = if !extracted.is_empty() {
+            super::hostkey::host_key_lines(&host, &port, &extracted)
+        } else {
+            let key = super::hostkey::offer(
+                &env,
+                &config.stdout,
+                &runner.alias,
+                &host,
+                &port,
+                &recorded,
+                &*self.deps().confirm,
+            )?;
+            super::hostkey::host_key_line(&host, &port, &key.key_type, &key.key_b64)
+        };
+        let path = self.write_pinned_known_hosts(&runner.id, &pin_lines)?;
+        env.known_hosts_file = Some(path.clone());
+        let evaluated = match self.probe_via(&env, &runner.alias) {
+            Ok(eval) => eval,
+            Err(err) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(err.into());
+            }
+        };
+        let path_str = path
+            .to_str()
+            .ok_or_else(|| {
+                let _ = std::fs::remove_file(&path);
+                refuse(
+                    Code::InvalidConfig,
+                    "Pinned known_hosts path is not valid UTF-8.",
+                )
+            })?
+            .to_string();
+        let view = self.update(|file| {
+            let target = file
+                .runners
+                .iter_mut()
+                .find(|r| r.id == runner_id)
+                .ok_or_else(|| refuse(Code::UnknownRunner, "No runner has that id."))?;
+            target.ssh.known_hosts_file = Some(path_str);
+            target.last_probe = Some(evaluated.probe);
+            if evaluated.tools.is_some() {
+                target.tools = evaluated.tools;
+            }
+            Ok(Self::view(target))
+        });
+        match view {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                let _ = std::fs::remove_file(&path);
+                Err(err.into())
+            }
+        }
     }
 
     /// Probes a registered runner again and stores what it found.

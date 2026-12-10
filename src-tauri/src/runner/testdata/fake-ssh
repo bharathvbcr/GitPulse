@@ -100,6 +100,9 @@ if [ "$mode" = G ]; then
   if [ -f "$FAKE_RUNNERS/$alias_/proxy" ]; then
     printf 'proxyjump %s\n' "$(cat "$FAKE_RUNNERS/$alias_/proxy")"
   fi
+  if [ -f "$FAKE_RUNNERS/$alias_/userknownhostsfile" ]; then
+    printf 'userknownhostsfile %s\n' "$(cat "$FAKE_RUNNERS/$alias_/userknownhostsfile")"
+  fi
   exit 0
 fi
 

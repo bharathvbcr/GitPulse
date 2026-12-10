@@ -32,6 +32,7 @@ import { hostedClaude, settleConversation, type createHostedClaudeStore, type Ex
 import { terminalSessions, type createSessionRegistry, type TerminalSessionRecord } from "./sessionRegistry";
 import { enqueueTaskTerminal } from "./taskLaunches";
 import { LAUNCHERS, launcherLabel, type LauncherKind } from "./tabs";
+import { markRunnerPty } from "../runners/tab";
 import { askConfirm } from "../stores/modalStore";
 import { replaceProtection } from "./protection";
 
@@ -140,8 +141,10 @@ export function parseListing(raw: unknown): TerminalListing | null {
   if (!optional(row.launcher) || !optional(row.run_id) || typeof row.detached !== "boolean") return null;
   if (row.parent_session_id !== undefined && row.parent_session_id !== null && !text(row.parent_session_id, 128)) return null;
   if (row.title !== undefined && row.title !== null && !text(row.title, 512)) return null;
+  if (row.runner !== undefined && row.runner !== null && !text(row.runner, 256)) return null;
   if (row.name !== undefined && row.name !== null && !text(row.name, 128)) return null;
   if (row.isolation !== undefined && row.isolation !== null && !isIsolation(row.isolation, text)) return null;
+  if (typeof row.runner === "string") markRunnerPty(row.id as string, row.runner);
   const parsedTitle = typeof row.title === "string" ? row.title.trim() : "";
   const parsedName = typeof row.name === "string" ? row.name.trim() : "";
   return {

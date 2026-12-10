@@ -1,6 +1,4 @@
 import { invoke } from "../ipc/invoke";
-import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
-import { ptyBus } from "../terminal/ptyBus.tauri";
 
 /** Mirrors `Origin` in src-tauri/src/runner/types.rs (same name, so enum-variant-contract compares them). */
 export type Origin = "user" | "provisioned";
@@ -51,6 +49,7 @@ export interface RunnerView {
   last_probe: RunnerProbe | null;
   last_used_at: string | null;
   sessions: number;
+  host_key_pinned: boolean;
 }
 
 export interface RunnerSession {
@@ -237,6 +236,10 @@ export function probeRunner(runnerId: string): Promise<RunnerProbe> {
   return invoke<RunnerProbe>("cmd_runner_probe", { runnerId });
 }
 
+export function repinRunner(runnerId: string): Promise<RunnerView> {
+  return invoke<RunnerView>("cmd_runner_repin", { runnerId });
+}
+
 export function removeRunner(runnerId: string): Promise<void> {
   return invoke<void>("cmd_runner_remove", { runnerId });
 }
@@ -392,64 +395,6 @@ export function saveRunnerMacSigninToken(token: string, account?: string | null)
 /** Removes an account's token from the Keychain (null or blank: the unnamed one). */
 export function removeRunnerMacSigninToken(account?: string | null): Promise<void> {
   return invoke<void>("cmd_runner_mac_signin_token_remove", { account: accountArg(account) });
-}
-
-export async function startRunnerSession(params: {
-  repoPath: string;
-  runnerId: string;
-  launcher: RunnerLauncher;
-  permissionMode?: RunnerPermissionMode | null;
-  acknowledged?: boolean | null;
-  prompt?: string | null;
-  /** A named sign-in account for this start, on a host that uses the Mac's sign-in; null uses the host's own. */
-  signinAccount?: string | null;
-  rows?: number;
-  cols?: number;
-  bus?: Pick<PtyBus, "openOutput">;
-  makeChannel?: ChannelFactory;
-}): Promise<RunnerStarted> {
-  const output = (params.bus ?? ptyBus).openOutput();
-  try {
-    const started = await invoke<RunnerStarted>("cmd_runner_start", {
-      repoPath: params.repoPath,
-      runnerId: params.runnerId,
-      launcher: params.launcher,
-      permissionMode: params.permissionMode ?? null,
-      acknowledged: params.acknowledged ?? null,
-      prompt: params.prompt?.trim() ? params.prompt.trim() : null,
-      signinAccount: accountArg(params.signinAccount),
-      rows: params.rows ?? 32,
-      cols: params.cols ?? 120,
-      onOutput: output.channel,
-    });
-    output.bind(started.terminal.id);
-    return started;
-  } catch (err) {
-    output.release();
-    throw err;
-  }
-}
-
-export async function reconnectRunnerSession(params: {
-  sessionId: string;
-  rows?: number;
-  cols?: number;
-  bus?: Pick<PtyBus, "openOutput">;
-}): Promise<TerminalSpawned> {
-  const output = (params.bus ?? ptyBus).openOutput();
-  try {
-    const spawned = await invoke<TerminalSpawned>("cmd_runner_reconnect", {
-      sessionId: params.sessionId,
-      rows: params.rows ?? 32,
-      cols: params.cols ?? 120,
-      onOutput: output.channel,
-    });
-    output.bind(spawned.id);
-    return spawned;
-  } catch (err) {
-    output.release();
-    throw err;
-  }
 }
 
 export function listRunnerSessions(repoPath?: string | null): Promise<RunnerSession[]> {

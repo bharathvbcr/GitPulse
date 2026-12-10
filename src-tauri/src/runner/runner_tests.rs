@@ -5195,3 +5195,159 @@ fn turning_the_switch_off_forgets_the_account() {
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
 }
+
+#[cfg(unix)]
+const FAKE_SSH_KEYGEN: &str = "#!/bin/sh\nif [ \"$1\" = \"-F\" ] && [ \"$3\" = \"-f\" ]; then\n  grep -E \"^(@revoked )?$2 \" \"$4\" || exit 1\n  exit 0\nfi\nexit 2\n";
+
+#[cfg(unix)]
+#[test]
+fn add_runner_auto_pins_key_from_user_known_hosts_so_approvals_succeed() {
+    let w = World::new();
+    write_exec(&w.root().join("ssh-keygen"), FAKE_SSH_KEYGEN);
+    let user_kh = w.root().join("user_known_hosts");
+    std::fs::write(&user_kh, format!("mini.test {HOST_KEY}\n")).unwrap();
+    std::fs::write(
+        w.root().join("runners/mini/userknownhostsfile"),
+        user_kh.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+
+    // Already-known host: probe_via succeeds without prompting hostkey::offer,
+    // and add_runner snapshots the matching key into a pinned known_hosts_file.
+    let runner = w.add();
+    assert!(runner.host_key_pinned, "runner should be pinned on add");
+    let saved = w.registry().runners[0]
+        .ssh
+        .known_hosts_file
+        .clone()
+        .expect("known_hosts_file persisted");
+    assert!(Path::new(&saved).is_file());
+
+    // Host approval immediately succeeds against the pinned key.
+    let approval = w
+        .service
+        .approval_grant(&runner.id, Tier::Host, None)
+        .expect("approval succeeds with auto-pinned key");
+    assert_eq!(approval.runner_id, runner.id);
+}
+
+#[cfg(unix)]
+#[test]
+fn load_migrates_legacy_unpinned_runners_idempotently_and_preserves_unresolvable_entries() {
+    let w = World::new();
+    w.machine("offline", FAKE_DF);
+    write_exec(&w.root().join("ssh-keygen"), FAKE_SSH_KEYGEN);
+    let user_kh = w.root().join("user_known_hosts");
+    std::fs::write(&user_kh, format!("mini.test {HOST_KEY}\n")).unwrap();
+    std::fs::write(
+        w.root().join("runners/mini/userknownhostsfile"),
+        user_kh.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+
+    // Seed legacy runners.json with two Origin::User entries lacking known_hosts_file.
+    let legacy = RunnersFile {
+        version: registry::VERSION,
+        runners: vec![
+            Runner {
+                id: "r-000000000001".into(),
+                alias: "mini".into(),
+                label: "Legacy Mini".into(),
+                added_at: NOW_MS,
+                origin: Origin::User,
+                ssh: SshRef::user(),
+                target: "fake@mini.test:22".into(),
+                provisioner: None,
+                last_probe: None,
+                tools: None,
+                last_used_at: None,
+                sessions: Vec::new(),
+                unsupported: Vec::new(),
+            },
+            Runner {
+                id: "r-000000000002".into(),
+                alias: "offline".into(),
+                label: "Legacy Offline".into(),
+                added_at: NOW_MS,
+                origin: Origin::User,
+                ssh: SshRef::user(),
+                target: "fake@offline.test:22".into(),
+                provisioner: None,
+                last_probe: None,
+                tools: None,
+                last_used_at: None,
+                sessions: Vec::new(),
+                unsupported: Vec::new(),
+            },
+        ],
+        provision_budget: None,
+    };
+    registry::save(Some(&w.root().join(registry::FILE_NAME)), &legacy).unwrap();
+
+    // First list() runs the one-time backfill migration.
+    let listed = w.service.list().expect("list succeeds");
+    assert_eq!(
+        listed.len(),
+        2,
+        "migration never deletes unresolvable runners"
+    );
+    let mini = listed.iter().find(|r| r.id == "r-000000000001").unwrap();
+    let offline = listed.iter().find(|r| r.id == "r-000000000002").unwrap();
+    assert!(mini.host_key_pinned, "legacy-mini should be auto-pinned");
+    assert!(
+        !offline.host_key_pinned,
+        "legacy-offline without user known_hosts stays unpinned"
+    );
+
+    // Persisted registry matches and repeated list() is idempotent.
+    let persisted = w.registry();
+    assert!(persisted
+        .runners
+        .iter()
+        .find(|r| r.id == "r-000000000001")
+        .unwrap()
+        .ssh
+        .known_hosts_file
+        .is_some());
+    assert!(persisted
+        .runners
+        .iter()
+        .find(|r| r.id == "r-000000000002")
+        .unwrap()
+        .ssh
+        .known_hosts_file
+        .is_none());
+    let listed_again = w.service.list().expect("second list is idempotent");
+    assert_eq!(listed_again.len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn repin_host_key_repairs_legacy_unpinned_runner() {
+    let w = World::new();
+    // Add without userknownhostsfile or ssh-keygen so the entry starts unpinned.
+    let runner = w.add();
+    assert!(!runner.host_key_pinned);
+
+    // Now make the host key available in userknownhostsfile + ssh-keygen and repair.
+    write_exec(&w.root().join("ssh-keygen"), FAKE_SSH_KEYGEN);
+    let user_kh = w.root().join("user_known_hosts");
+    std::fs::write(&user_kh, format!("mini.test {HOST_KEY}\n")).unwrap();
+    std::fs::write(
+        w.root().join("runners/mini/userknownhostsfile"),
+        user_kh.to_string_lossy().as_bytes(),
+    )
+    .unwrap();
+
+    let repaired = w
+        .service
+        .repin_host_key(&runner.id)
+        .expect("repin succeeds");
+    assert!(repaired.host_key_pinned);
+    assert!(w.registry().runners[0].ssh.known_hosts_file.is_some());
+    let approval = w
+        .service
+        .approval_grant(&runner.id, Tier::Host, None)
+        .expect("approval succeeds after repin");
+    assert_eq!(approval.runner_id, runner.id);
+}

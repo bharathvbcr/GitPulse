@@ -32,8 +32,8 @@ import {
   listRunnerSessions,
   listRunners,
   probeRunner,
-  reconnectRunnerSession,
   removeRunner,
+  repinRunner,
   removeRunnerMacSigninToken,
   revokeRunnerApproval,
   saveCloudVmsConfig,
@@ -42,7 +42,6 @@ import {
   signinAccountNameError,
   startSigninChoices,
   setProvisionBudget,
-  startRunnerSession,
   stopRunnerSession,
   teardownProvisionedVm,
 } from "./client";
@@ -93,56 +92,9 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
 
     await removeRunner("r-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_remove", { runnerId: "r-1" });
-  });
 
-  it("binds OutputChannel on cmd_runner_start & cmd_runner_reconnect and releases on error", async () => {
-    const channel = { id: "chan" };
-    const bind = vi.fn();
-    const release = vi.fn();
-    const bus = { openOutput: () => ({ channel, bind, release }) };
-
-    invokeMock.mockResolvedValueOnce({
-      session: { id: "s-1" },
-      terminal: { id: "term-9", shell: "ssh", cwd: "/repo" },
-    });
-    const started = await startRunnerSession({
-      repoPath: "/repo",
-      runnerId: "r-1",
-      launcher: "claude",
-      permissionMode: "ask",
-      acknowledged: false,
-      prompt: " fix tests ",
-      rows: 40,
-      cols: 120,
-      bus,
-    });
-    expect(started.terminal.id).toBe("term-9");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_start", {
-      repoPath: "/repo",
-      runnerId: "r-1",
-      launcher: "claude",
-      permissionMode: "ask",
-      acknowledged: false,
-      prompt: "fix tests",
-      signinAccount: null,
-      rows: 40,
-      cols: 120,
-      onOutput: channel,
-    });
-    expect(bind).toHaveBeenCalledWith("term-9");
-    expect(release).not.toHaveBeenCalled();
-
-    invokeMock.mockRejectedValueOnce(new Error("ssh failed"));
-    await expect(
-      reconnectRunnerSession({ sessionId: "s-1", rows: 30, cols: 100, bus }),
-    ).rejects.toThrow("ssh failed");
-    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_reconnect", {
-      sessionId: "s-1",
-      rows: 30,
-      cols: 100,
-      onOutput: channel,
-    });
-    expect(release).toHaveBeenCalledTimes(1);
+    await repinRunner("r-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_repin", { runnerId: "r-1" });
   });
 
   it("invokes session lifecycle and Cloud VM provisioning commands with exact payloads", async () => {

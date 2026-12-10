@@ -50,10 +50,9 @@
   import { untrack } from "svelte";
   import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
   import GlobalCleaner from "./GlobalCleaner.svelte";
-  import LazyView, { type ViewLoader } from "./LazyView.svelte";
-  const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
+  import { fleetFocus } from "../ui/fleetFocus";
+  import FleetMachinesView from "./FleetMachinesView.svelte";
   let cleanerOpen = $state(false);
-  let runnersOpen = $state(false);
   /**
    * The Fleet dashboard: every open repository, and every recent one, on a
    * single grid.
@@ -701,12 +700,30 @@
         </div>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
+        <div class="gp-segmented" role="group" aria-label="Fleet section" data-testid="fleet-section-switch">
+          <button
+            type="button"
+            class="gp-seg-btn"
+            data-active={$fleetFocus.section === "repositories"}
+            aria-pressed={$fleetFocus.section === "repositories"}
+            onclick={() => { fleetFocus.open("repositories"); }}
+            data-testid="fleet-section-repositories"
+          >Repositories</button>
+          <button
+            type="button"
+            class="gp-seg-btn"
+            data-active={$fleetFocus.section === "machines"}
+            aria-pressed={$fleetFocus.section === "machines"}
+            onclick={() => { fleetFocus.open("machines"); }}
+            data-testid="fleet-section-machines"
+          >Machines</button>
+        </div>
         <button
           type="button"
           class="gp-btn"
           data-size="sm"
           onclick={() => void fleetStore.refresh(sweepPaths)}
-          disabled={$fleetStore.snapshotLoading}
+          disabled={$fleetStore.snapshotLoading || $fleetFocus.section !== "repositories"}
           title="Re-read worktrees, agent sessions, commit history and last activity. Cheap: two git calls per repository, three for one that has been quiet all quarter."
         >
           <RefreshCw size={11} class={$fleetStore.snapshotLoading ? "animate-spin" : ""} />
@@ -739,21 +756,20 @@
       </div>
     {/if}
 
-    <!-- Totals, as one strip. Each reading still says what it could not count
-         — but only when there is something it could not count, which is what
-         let five cards become one line. -->
-    <FleetTotals totals={totalStrip} />
+    {#if $fleetFocus.section === "repositories"}
+      <!-- Totals, as one strip. Each reading still says what it could not count
+           — but only when there is something it could not count, which is what
+           let five cards become one line. -->
+      <FleetTotals totals={totalStrip} />
+    {/if}
   </header>
 
+  {#if $fleetFocus.section === "machines"}
+    <FleetMachinesView active={active && $fleetFocus.section === "machines"} initialRunnerId={$fleetFocus.runnerId ?? null} />
+  {:else}
   <div class="shrink-0 px-4 py-2 flex flex-wrap items-center gap-2">
     <button class="gp-btn" data-size="sm" aria-expanded={cleanerOpen} onclick={() => cleanerOpen = !cleanerOpen}>Global build cleaner</button>
-    <button class="gp-btn" data-size="sm" aria-expanded={runnersOpen} data-testid="fleet-runners-toggle" onclick={() => runnersOpen = !runnersOpen}>SSH Runners &amp; Cloud VMs</button>
     {#if cleanerOpen}<div class="w-full max-h-[60vh] overflow-auto py-4"><GlobalCleaner /></div>{/if}
-    {#if runnersOpen}
-      <div class="w-full max-h-[70vh] overflow-auto py-2">
-        <LazyView load={loadRunnersPanel} name="Remote SSH Runners" props={{ active: active && runnersOpen }} />
-      </div>
-    {/if}
   </div>
 
   <!-- Fleet Pulse: the workspace's rhythm, from what the cheap sweep already read. -->
@@ -1485,4 +1501,5 @@
       {/if}
     {/if}
   </div>
+  {/if}
 </div>

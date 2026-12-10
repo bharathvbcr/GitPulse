@@ -467,7 +467,7 @@ mod tests {
     #[test]
     fn the_control_the_refusals_name_exists_in_the_panel() {
         let approvals = include_str!("../../../src/lib/components/runners/RunnerApprovals.svelte");
-        let panel = include_str!("../../../src/lib/components/runners/RunnersPanel.svelte");
+        let panel = include_str!("../../../src/lib/components/FleetMachinesView.svelte");
         assert!(approvals.contains(&format!("<div class=\"gp-label\">{TOKEN_CONTROL}</div>")));
         assert!(approvals.contains("Use my Mac's Claude sign-in"));
         assert!(approvals.contains("type=\"password\""));

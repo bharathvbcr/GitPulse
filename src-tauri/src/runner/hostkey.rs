@@ -267,17 +267,8 @@ enum UserRecord {
     NotChecked,
 }
 
-/// Asks `ssh-keygen -F` about each user `known_hosts` file the alias names.
-/// `Err` is a disagreeing key; the files may hash their host fields, which is
-/// why this asks the tool rather than reading lines.
-fn check_user_files(
-    env: &SshEnv,
-    config_stdout: &[u8],
-    host: &str,
-    port: &str,
-    key: &ScannedKey,
-) -> Result<UserRecord, RunnerRefusal> {
-    let keygen = sibling(env, "ssh-keygen");
+/// Extracts readable absolute `userknownhostsfile` paths from `ssh -G` output.
+fn user_known_hosts_files(config_stdout: &[u8]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     for line in String::from_utf8_lossy(config_stdout).lines() {
         if let Some(("userknownhostsfile", rest)) = line.split_once(' ') {
@@ -289,12 +280,27 @@ fn check_user_files(
                     },
                     None => PathBuf::from(token),
                 };
-                if path.is_absolute() && path.is_file() {
+                if path.is_absolute() && path.is_file() && !files.contains(&path) {
                     files.push(path);
                 }
             }
         }
     }
+    files
+}
+
+/// Asks `ssh-keygen -F` about each user `known_hosts` file the alias names.
+/// `Err` is a disagreeing key; the files may hash their host fields, which is
+/// why this asks the tool rather than reading lines.
+fn check_user_files(
+    env: &SshEnv,
+    config_stdout: &[u8],
+    host: &str,
+    port: &str,
+    key: &ScannedKey,
+) -> Result<UserRecord, RunnerRefusal> {
+    let keygen = sibling(env, "ssh-keygen");
+    let files = user_known_hosts_files(config_stdout);
     if files.is_empty() {
         return Ok(UserRecord::Clear);
     }
@@ -329,6 +335,99 @@ fn check_user_files(
         }
     }
     Ok(UserRecord::Clear)
+}
+
+/// Maximum number of host keys snapshotted into a single runner's pinned file
+/// (aligned with `approval::MAX_HOST_KEYS`).
+const MAX_EXTRACTED_KEYS: usize = 16;
+
+/// Snapshots matching host keys for `host:port` from the alias's
+/// `userknownhostsfile` entries via sibling `ssh-keygen -F`.
+///
+/// Rejects any extracted key that disagrees with an already-recorded runner's
+/// pinned `known_hosts` file (`Code::HostKeyChanged`), and skips `@revoked` or
+/// `@cert-authority` lines. Returns an empty `Vec` (non-destructively) when no
+/// user `known_hosts` file exists, `ssh-keygen` is unavailable, or no matching
+/// key is found.
+pub fn extract_user_known_hosts_keys(
+    env: &SshEnv,
+    config_stdout: &[u8],
+    host: &str,
+    port: &str,
+    recorded: &[PathBuf],
+) -> Result<Vec<ScannedKey>, RunnerRefusal> {
+    if !argument_safe(host) || !argument_safe(port) || port.parse::<u16>().is_err() {
+        return Ok(Vec::new());
+    }
+    let files = user_known_hosts_files(config_stdout);
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keygen = sibling(env, "ssh-keygen");
+    if !keygen.is_file() {
+        return Ok(Vec::new());
+    }
+    let mut tool_env = env.clone();
+    tool_env.ssh = keygen;
+    let entry = host_entry(host, port);
+    let mut extracted: Vec<ScannedKey> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    for file in files {
+        let argv = vec![
+            "-F".to_string(),
+            entry.clone(),
+            "-f".to_string(),
+            file.to_string_lossy().into_owned(),
+        ];
+        let Ok(out) = run(&tool_env, &argv, None, TOOL_TIMEOUT, MAX_SCAN_OUTPUT) else {
+            continue;
+        };
+        if out.status != 0 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+                continue;
+            }
+            let Ok(key) = parse_pasted_key(line) else {
+                continue;
+            };
+            // Never pin a key that disagrees with an existing recorded runner pin.
+            for rec in recorded {
+                if let Ok(rec_text) = std::fs::read_to_string(rec) {
+                    if plain_disagreement(&rec_text, &entry, &key) {
+                        return Err(changed_refusal(host, port, "a runner you already added"));
+                    }
+                }
+            }
+            // Reject conflicting keys of the same type across user known_hosts files.
+            if extracted.iter().any(|existing| {
+                existing.key_type == key.key_type && existing.key_b64 != key.key_b64
+            }) {
+                return Err(changed_refusal(host, port, "your own known_hosts"));
+            }
+            if seen.insert((key.key_type.clone(), key.key_b64.clone())) {
+                extracted.push(key);
+                if extracted.len() >= MAX_EXTRACTED_KEYS {
+                    return Ok(extracted);
+                }
+            }
+        }
+    }
+
+    Ok(extracted)
+}
+
+/// Serializes one or more pinned host keys into `known_hosts` lines.
+pub fn host_key_lines(host: &str, port: &str, keys: &[ScannedKey]) -> String {
+    let mut out = String::new();
+    for key in keys {
+        out.push_str(&host_key_line(host, port, &key.key_type, &key.key_b64));
+    }
+    out
 }
 
 /// Fetches the host key, checks it against every key already on record for the
@@ -835,5 +934,71 @@ mod pinned_fingerprint_tests {
         assert!(pinned_fingerprints(Path::new("/nonexistent/known_hosts")).is_err());
         let big = "# x\n".repeat(20_000);
         assert!(pins(&big).is_err(), "past the bound");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_user_known_hosts_keys_snapshots_matching_keys_and_rejects_disagreement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let ssh_bin = dir.path().join("ssh");
+        std::fs::write(&ssh_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let key_a = key(7);
+        let key_b = key(9);
+        let kh_path = dir.path().join("known_hosts");
+        std::fs::write(
+            &kh_path,
+            format!("mini.test ssh-ed25519 {key_a}\n@revoked mini.test ssh-ed25519 {key_b}\n"),
+        )
+        .unwrap();
+
+        // Missing sibling ssh-keygen is non-destructive (returns empty).
+        let env = SshEnv {
+            ssh: ssh_bin.clone(),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        };
+        let cfg = format!("userknownhostsfile {}\n", kh_path.display());
+        assert!(
+            extract_user_known_hosts_keys(&env, cfg.as_bytes(), "mini.test", "22", &[])
+                .unwrap()
+                .is_empty()
+        );
+
+        // Install sibling fake ssh-keygen that mimics `ssh-keygen -F <host> -f <file>`.
+        let keygen = dir.path().join("ssh-keygen");
+        std::fs::write(
+            &keygen,
+            "#!/bin/sh\nif [ \"$1\" = \"-F\" ] && [ \"$3\" = \"-f\" ]; then\n  grep -E \"^(@revoked )?$2 \" \"$4\" || exit 1\n  exit 0\nfi\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&keygen, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let keys =
+            extract_user_known_hosts_keys(&env, cfg.as_bytes(), "mini.test", "22", &[]).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key_type, "ssh-ed25519");
+        assert_eq!(keys[0].key_b64, key_a);
+        assert_eq!(
+            host_key_lines("mini.test", "22", &keys),
+            format!("mini.test ssh-ed25519 {key_a}\n")
+        );
+
+        // A disagreeing recorded pin is refused with HostKeyChanged.
+        let recorded_path = dir.path().join("recorded.known_hosts");
+        std::fs::write(&recorded_path, format!("mini.test ssh-ed25519 {key_b}\n")).unwrap();
+        let err = extract_user_known_hosts_keys(
+            &env,
+            cfg.as_bytes(),
+            "mini.test",
+            "22",
+            &[recorded_path],
+        )
+        .unwrap_err();
+        assert_eq!(err.code, Code::HostKeyChanged);
     }
 }

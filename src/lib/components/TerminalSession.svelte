@@ -409,6 +409,16 @@
   import { openExternal } from "../desktop/openExternal";
   import { isLoopbackUrl } from "../browser/browserSession";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import { runnerApi, runnerRefusalText } from "../runners/runners";
+  import {
+    markRunnerPty,
+    RUNNER_ATTACH_WATCHDOG_MS,
+    RUNNER_START_WATCHDOG_MS,
+    runnerLabelOfPty,
+    ungatedNotice,
+    UNGATED_WORD,
+    type RunnerTabSpec,
+  } from "../runners/tab";
   import { requestRepositoryTrust } from "../repos/repositoryTrust";
   import { repoStore } from "../stores/repoStore";
   import {
@@ -498,6 +508,7 @@
     taskRunId,
     resume,
     attachSessionId,
+    runner,
     active,
     onscreen = false,
     warming = false,
@@ -549,6 +560,8 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    /** When set, this tab is a window onto a remote runner session. */
+    runner?: RunnerTabSpec;
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
@@ -1551,10 +1564,12 @@
       return true;
     });
     created.parser.registerOscHandler(7, (payload) => {
+      if (isRunner) return true;
       osc7Tracker.onPayload(payload);
       return true;
     });
     created.parser.registerOscHandler(133, (payload) => {
+      if (isRunner) return true;
       const mark = parseOsc133(payload);
       if (mark) {
         commandBlocks.onMark(mark, () => created.registerMarker(0));
@@ -1681,6 +1696,7 @@
       return true;
     });
     created.parser.registerOscHandler(7501, (payload) => {
+      if (isRunner) return true;
       const parsed = parseOsc7501(payload);
       if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);
       return true;
@@ -2030,9 +2046,49 @@
     }
   }
 
+  const runnerLabel: string | null = untrack(() => runner?.label ?? runnerLabelOfPty(attachSessionId));
+  const isRunner = runnerLabel !== null;
+  let runnerSessionId = $state<string | null>(untrack(() => (runner?.kind === "reconnect" ? runner.sessionId : null)));
+  let runnerQuiet = $state<string | null>(null);
+
+  /**
+   * Starts or attaches this view's runner session. Once started,
+   * `runnerSessionId` is set and every later spawn only attaches.
+   */
+  async function spawnRunner(spec: RunnerTabSpec, rows: number, cols: number): Promise<TerminalSpawned> {
+    runnerQuiet = null;
+    try {
+      return await withOutput(async (onOutput) => {
+        if (runnerSessionId) return runnerApi.reconnect({ sessionId: runnerSessionId, rows, cols }, onOutput);
+        if (spec.kind === "reconnect") return runnerApi.reconnect({ sessionId: spec.sessionId, rows, cols }, onOutput);
+        const started = await runnerApi.start(
+          {
+            repoPath: workPath,
+            runnerId: spec.runnerId,
+            launcher: spec.launcher,
+            mode: spec.mode,
+            prompt: spec.prompt,
+            ...(spec.attemptId ? { attemptId: spec.attemptId } : {}),
+            ...(spec.signinAccount ? { signinAccount: spec.signinAccount } : {}),
+            rows,
+            cols,
+          },
+          onOutput,
+        );
+        runnerSessionId = started.session.id;
+        return started.terminal;
+      });
+    } catch (cause) {
+      const words = runnerRefusalText(cause);
+      if (words === null) runnerQuiet = "Not started: you answered No. Nothing was sent.";
+      throw new Error(words ?? runnerQuiet ?? "Not started.");
+    }
+  }
+
   function createLifecycle() {
     return createSessionLifecycle({
-      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
+      key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: isRunner ? `${launcherLabel(launcher)} on ${runnerLabel}` : launcherLabel(launcher), ...(isRunner ? { runner: true, ...(runnerLabel ? { runnerLabel } : {}) } : { launcher }), bus: ptyBus, registry: terminalSessions,
+      ...(runner ? { startWatchdogMs: runner.kind === "start" ? RUNNER_START_WATCHDOG_MS : RUNNER_ATTACH_WATCHDOG_MS } : {}),
       renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
@@ -2062,6 +2118,8 @@
             startingAtGrid = true;
             try { fitNow("spawn"); } finally { startingAtGrid = false; }
           }
+          if (runner) return spawnRunner(runner, rows, cols);
+          if (isRunner && attachPending === null) throw new Error(`This window onto ${runnerLabel} was taken over after a refresh and cannot start anything itself. Reconnect from Fleet → Machines.`);
           const cfg = launcherConfig(launcher);
           // Once: a later restart of this tab starts a fresh process the
           // ordinary way, because the session it took over has ended.
@@ -2079,7 +2137,7 @@
           // takeover keeps whatever is on record for its PTY and records
           // nothing (`conversationForStart`). A task attempt's run id is its
           // session id, assigned by the backend.
-          if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
+          if ((launcher === "claude" || launcher === "agy") && !taskRunId && !isRunner) {
             const provider = launcher === "agy" ? "agy" : "claude";
             const decided = conversationForStart(hostedClaude, {
               attach: attachTo, resumeId, args: cfg.args,
@@ -2123,6 +2181,7 @@
       // Only a plain shell positively at its prompt may end with its view.
       // An agent, a running job, or a context that cannot be read is kept.
       idle: async (sessionId) => {
+        if (isRunner) return true;
         if (launcher !== "shell") return false;
         const context = parseTerminalContext(await invoke<unknown>("cmd_terminal_context", { sessionId }));
         // `busy` is only the foreground; a `cmd &` or a `^Z`'d editor is a job too.
@@ -2161,7 +2220,7 @@
             devServerUrl = null;
           }
           if (exited) osc7501Origin.onStatus(null);
-          error = status === "error" ? message ?? "Terminal failed" : null;
+          error = status === "error" ? (runnerQuiet ?? message ?? "Terminal failed") : null;
           onStatus(status);
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
         },
@@ -2174,6 +2233,7 @@
           // A restart is a new process with a new id. The old id is dead, and
           // left behind it pushes the live one out of the bounded report.
           if (nativeSessionId && nativeSessionId !== spawned.id) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
+          if (isRunner && runnerLabel) markRunnerPty(spawned.id, runnerLabel);
           nativeSessionId = spawned.id;
           // This session can now be told what a child of it would be shown at.
           onGridChange();
@@ -2196,7 +2256,7 @@
           stopAgentMeta = agentEvents.subscribeAgentMeta(spawned.id, (meta) => {
             if (disposed || nativeSessionId !== spawned.id) return;
             if (meta.artifact_dir) agentArtifactDir = meta.artifact_dir;
-            if ((launcher === "claude" || launcher === "agy") && !taskRunId) {
+            if ((launcher === "claude" || launcher === "agy") && !taskRunId && !isRunner) {
               const bound = hostedClaude.bindAgentMeta({
                 terminalId: spawned.id,
                 sessionId: meta.conversation_id,
@@ -2219,7 +2279,9 @@
           if (spawned.id !== attachSessionId) harnessStore.recordAction({
             repoPath,
             kind: "terminal-session",
-            label: `${launcherLabel(launcher)} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
+            label: isRunner
+              ? `${launcherLabel(launcher)} on ${runnerLabel} — ${UNGATED_WORD}: Waylode's command gate does not run there`
+              : `${launcherLabel(launcher)} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
             ok: true,
           });
           // Not while the user is typing somewhere else — a rename field, a
@@ -3924,6 +3986,14 @@
       style="z-index: {LAYERS.SCROLL_CUE}"
       class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
     >
+      {#if runnerLabel}
+        <div class="gp-card flex flex-wrap items-center gap-x-2 gap-y-1 text-meta px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]" role="note" data-testid="runner-tab-banner">
+          <span class="gp-chip" data-kind="label" data-tone="warn" data-testid="runner-ungated-label">remote · ungated</span>
+          <span class="text-textPrimary font-medium" data-testid="runner-tab-label">{runnerLabel}</span>
+          <span class="text-textMuted min-w-0 flex-1" data-testid="runner-ungated-notice">{ungatedNotice(runnerLabel)}</span>
+          <span class="gp-chip" data-kind="label" data-tone="neutral" data-testid="runner-vault-refusal-badge">vault not available on remote runners</span>
+        </div>
+      {/if}
       {#if warning}
         <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
              to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's
@@ -4107,7 +4177,7 @@
             <RotateCw size={12} /> Resume
           </button>
         {/if}
-        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId} title={taskRunId ? "Start a new run from the task details." : "Restart this terminal"}>
+        <button type="button" class="gp-btn" data-size="sm" onclick={restart} disabled={!!taskRunId || (isRunner && !runner)} title={taskRunId ? "Start a new run from the task details." : isRunner && !runner ? "This window was taken over after a refresh; reconnect from Fleet → Machines." : "Restart this terminal"}>
           <RotateCw size={12} /> Restart
         </button>
       {:else if hoveredLink}

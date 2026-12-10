@@ -10,6 +10,7 @@ import { currentSessionLimit, MAX_TERMINAL_SESSIONS } from "./sessionLimit";
 import { isImeComposition } from "../keyboard/imeGuard";
 import { clean, stripTitleSpinner } from "./sessionActivity";
 import type { PermissionMode } from "./agentDefaults";
+import type { RunnerTabSpec } from "../runners/tab";
 
 export { stripTitleSpinner };
 
@@ -167,6 +168,12 @@ export interface TerminalTab {
   autoWake?: boolean;
   /** What the session was launched for; sent with every spawn of this tab so a restart keeps its model. */
   purpose?: "commit";
+  /**
+   * Set when this tab is a window onto an agent running on a remote runner
+   * (`launcher` is then that agent's kind). The view runs in runner mode: the
+   * program's own sequences change nothing here, and the tab says Ungated.
+   */
+  runner?: RunnerTabSpec;
 }
 
 /**
@@ -613,6 +620,14 @@ export function openTab(state: TabState, launcher: TabKind, launch?: string | Ta
   if (startDir) tab.startDir = startDir;
   if (task && !task.attach && task.checkout) tab.checkout = task.checkout;
   return { tabs: [...state.tabs, tab], activeId: tab.id };
+}
+
+export function openRunnerTab(state: TabState, spec: RunnerTabSpec): TabState {
+  const opened = openTab(state, spec.launcher);
+  const id = opened.activeId;
+  if (opened === state || !id) return state;
+  const name = `${launcherLabel(spec.launcher)} on ${spec.label}`;
+  return { ...opened, tabs: opened.tabs.map((tab) => (tab.id === id ? { ...tab, runner: spec, name } : tab)) };
 }
 
 /**

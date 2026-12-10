@@ -98,6 +98,17 @@ pub async fn cmd_runner_probe(runner_id: String) -> Result<RunnerProbe, IpcError
     .await
 }
 
+/// Repairs a legacy runner that was saved without a pinned `known_hosts_file`.
+#[tauri::command(async)]
+pub async fn cmd_runner_repin(runner_id: String) -> Result<RunnerView, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .repin_host_key(&runner_id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
 /// The approvals of one runner, or of all of them, after ending those whose host
 /// is no longer the approved one. Needs no confirmation: it only reads.
 #[tauri::command(async)]

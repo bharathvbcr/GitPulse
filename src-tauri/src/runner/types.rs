@@ -95,6 +95,8 @@ pub struct RunnerView {
     /// RFC 3339.
     pub last_used_at: Option<String>,
     pub sessions: usize,
+    /// Whether this runner has a pinned `known_hosts_file` recorded in the registry.
+    pub host_key_pinned: bool,
 }
 
 /// One tracked session on a runner.
