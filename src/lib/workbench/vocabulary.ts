@@ -127,3 +127,12 @@ export const DEFAULT_LIVE_RUNS = 8;
  * one attempt.
  */
 export const MAX_LIVE_RUNS = 64;
+
+/** Single-line cleaned task title with length cap, or `(untitled)`. */
+export function displayTitle(title: unknown, cap = 80): string {
+  if (typeof title !== "string") return "(untitled)";
+  const cleaned = title.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "(untitled)";
+  if (!Number.isFinite(cap) || cap < 8) return cleaned.slice(0, 8);
+  return cleaned.length > cap ? `${cleaned.slice(0, cap - 1)}…` : cleaned;
+}

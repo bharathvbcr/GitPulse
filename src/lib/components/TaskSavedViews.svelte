@@ -12,7 +12,7 @@
    * anchored under its own trigger, and clamped to the window.
    */
   import { Bookmark, X } from "@lucide/svelte";
-  import { interfaceStore } from "../stores/interfaceStore";
+  import { taskPrefsStore } from "../stores/taskPrefsStore";
   import { portal } from "../dom/portal";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
   import { LAYERS } from "../ui/layers";
@@ -33,7 +33,7 @@
   let message = $state("");
   let failed = $state(false);
 
-  const views = $derived(boardPrefs($interfaceStore.taskBoards, board).views);
+  const views = $derived(boardPrefs($taskPrefsStore.taskBoards, board).views);
   const showing = $derived(views.find((view) => sameSnapshot(view, current)) ?? null);
   // A different board's draft name and message must not carry over.
   $effect(() => { board; name = ""; message = ""; failed = false; });
@@ -59,7 +59,7 @@
 
   function save(event: SubmitEvent) {
     event.preventDefault();
-    const result = interfaceStore.saveTaskView(board, name, current, newID);
+    const result = taskPrefsStore.saveTaskView(board, name, current, newID);
     failed = !result.ok;
     if (!result.ok) { message = result.reason; return; }
     message = result.replaced ? `Updated “${result.view.name}”.` : `Saved “${result.view.name}”.`;
@@ -71,7 +71,7 @@
     message = `Showing “${view.name}”.`;
   }
   function remove(view: SavedTaskView) {
-    interfaceStore.deleteTaskView(board, view.id);
+    taskPrefsStore.deleteTaskView(board, view.id);
     failed = false;
     message = `Deleted “${view.name}”.`;
   }

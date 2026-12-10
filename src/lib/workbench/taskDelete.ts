@@ -1,4 +1,7 @@
 import { bounded } from "./taskActions";
+import { displayTitle } from "./vocabulary";
+
+export { displayTitle };
 import { WorkbenchError, explainError, type Page, type TaskCard, type TaskStatus } from "./client";
 
 /** Upper bound for one user-confirmed delete pass. The rest stay selected. */
@@ -38,14 +41,6 @@ export interface DeleteBatchResult {
 }
 
 const RETRYABLE_CODES = new Set(["transport_error", "worker_error", "store_error", "protocol_error"]);
-
-export function displayTitle(title: unknown, cap = 80): string {
-  if (typeof title !== "string") return "(untitled)";
-  const cleaned = title.replace(/[\u0000-\u001F\u007F]/g, " ").replace(/\s+/g, " ").trim();
-  if (!cleaned) return "(untitled)";
-  if (!Number.isFinite(cap) || cap < 8) return cleaned.slice(0, 8);
-  return cleaned.length > cap ? `${cleaned.slice(0, cap - 1)}…` : cleaned;
-}
 
 export function isTaskId(id: unknown): id is string {
   return typeof id === "string" && TASK_ID_RE.test(id);

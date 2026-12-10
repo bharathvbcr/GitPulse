@@ -42,7 +42,10 @@ import { identityKey, type PathIdentityOptions } from "../repos/paths";
 import { agentKind } from "../work/agentWorktree";
 import { nearestContaining } from "./cwd";
 import { plural } from "../format";
+import { LIVE_STATUS, liveAgentCount, terminalInScope } from "./liveCount";
 import { asksForReader, type SessionAttentionUrgency } from "../terminal/sessionActivity";
+
+export { liveAgentCount, terminalInScope };
 
 /** Repositories one sweep will read. The rest are reported as skipped. */
 export const MAX_AGENT_REPOS = 64;
@@ -427,7 +430,6 @@ interface Place {
   checkout: string;
 }
 
-const LIVE_STATUS = new Set(["starting", "running"]);
 const MAX_TEXT = 160;
 const LIVE_DETAIL = "A process this window started.";
 const EXITED_DETAIL = "A process this window started. It has exited.";
@@ -451,49 +453,6 @@ function knownCwd(terminal: { cwd: string | null }, paths?: PathIdentityOptions)
   if (!cwd) return null;
   if (paths && !identityKey(cwd, paths)) return null;
   return cwd;
-}
-
-/**
- * A terminal this plane should see.
- *
- * A shell the person opened is not an agent. A shell whose directory is an
- * agent checkout is still an occupant of that checkout, which is the fact
- * parallel sessions exist to show. The directory decides when it is known;
- * the tab only when it is not, so a shell that left the checkout is not
- * counted as still in it. Anything else with a launcher name other than
- * Shell is an agent this window started, including one in the main tree.
- */
-export function terminalInScope(terminal: { label: string; repoPath: string; cwd: string | null }): boolean {
-  if (agentKind(knownCwd(terminal) ?? terminal.repoPath)) return true;
-  const label = terminal.label.trim().toLowerCase();
-  return label !== "" && label !== "shell";
-}
-
-/**
- * Live agent terminals this window started: the one definition the tab chip
- * and the plane's headline both use.
- *
- * A record counts when it is starting or running and in scope, with its
- * directory taken from `directories` (by backend session id) when that is
- * known. A key counts once however many records repeat it.
- */
-export function liveAgentCount(
-  records: readonly { key?: string; label: string; status: string; repoPath: string; sessionId?: string | null }[],
-  directories: ReadonlyMap<string, string> = new Map(),
-): number {
-  const seen = new Set<string>();
-  let count = 0;
-  for (const record of records) {
-    if (!LIVE_STATUS.has(record.status)) continue;
-    const cwd = record.sessionId ? directories.get(record.sessionId) ?? null : null;
-    if (!terminalInScope({ label: record.label, repoPath: record.repoPath, cwd })) continue;
-    if (record.key) {
-      if (seen.has(record.key)) continue;
-      seen.add(record.key);
-    }
-    count += 1;
-  }
-  return count;
 }
 
 /** `base`, or the first `base|n` the set does not already hold. */

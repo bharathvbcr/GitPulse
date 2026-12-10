@@ -380,7 +380,6 @@
     persistPeerAutoWake,
     type PeerWake,
   } from "../terminal/peerInbox";
-  import { bindTerminalRunThread } from "../workbench/client";
   import { attachWebglAddon, createGpuRenderer, type GpuRenderer, type GpuState } from "../terminal/gpuRenderer";
   import { xtermLogger } from "../terminal/xtermLogger";
   import { createFrameProbe, FRAME_PROBE_OSC, handleFrameProbeCommand } from "../diagnostics/frameProbe";
@@ -3791,7 +3790,9 @@
       if (taskRunId) {
         if (boundRunThreadId === discovered) return;
         boundRunThreadId = discovered;
-        void bindTerminalRunThread(taskRunId, ptyId, discovered).catch(() => {});
+        void import("../workbench/client")
+          .then(({ bindTerminalRunThread }) => bindTerminalRunThread(taskRunId, ptyId, discovered))
+          .catch(() => {});
         return;
       }
       if (hostedId !== discovered) {

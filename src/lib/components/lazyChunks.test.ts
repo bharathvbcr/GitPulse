@@ -214,3 +214,53 @@ describe("entry-chunk budget: the mods store stays off the startup path", () => 
     expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual([]);
   });
 });
+
+describe("startup manifest budget: interfaceStore and startup shell stay decoupled from lazy domains", () => {
+  const readSrc = (rel: string) => readFileSync(join(src, rel), "utf8");
+
+  it("interfaceStore.ts never statically imports lazy task, agent, theme preset, or wallpaper motion modules", () => {
+    const text = readSrc("lib/stores/interfaceStore.ts");
+    const forbidden = [
+      "agents/plane",
+      "agents/viewModel",
+      "ui/taskView",
+      "ui/taskBoardViews",
+      "workbench/taskHandoff",
+      "ui/appearance/presets",
+      "ui/appearance/savedThemes",
+      "ui/appearance/wallpaperMotion",
+      "stores/hostLoadStore",
+      "stores/taskPrefsStore",
+      "stores/agentPrefsStore",
+      "stores/appearanceThemesStore",
+    ];
+    for (const mod of forbidden) {
+      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*${mod}["']`, "m");
+      expect(text, `interfaceStore.ts statically imports ${mod}`).not.toMatch(staticImport);
+    }
+  });
+
+  it("App.svelte never statically imports maviStore, workbench/client, or MaviBridge", () => {
+    const app = readSrc("App.svelte");
+    for (const mod of [
+      "mavi/store.svelte",
+      "workbench/client",
+      "components/mavi/MaviBridge.svelte",
+    ]) {
+      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*${mod}["']`, "m");
+      expect(app, `App.svelte statically imports ${mod}`).not.toMatch(staticImport);
+    }
+  });
+
+  it("paths.ts, onboardingStore.ts, and CommitComposer.svelte never statically import codeintel/codeMap or codeintel/client", () => {
+    const paths = readSrc("lib/repos/paths.ts");
+    expect(paths).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*codeintel\/codeMap["']/m);
+
+    const onboarding = readSrc("lib/tools/onboardingStore.ts");
+    expect(onboarding).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*codeintel\/client["']/m);
+
+    const composer = readSrc("lib/components/CommitComposer.svelte");
+    expect(composer).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*codeintel\/client["']/m);
+    expect(composer).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*MarkdownBody\.svelte["']/m);
+  });
+});

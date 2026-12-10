@@ -10,7 +10,7 @@ import {
   terminalLaunchRequests,
   type PromptLauncher,
 } from "../terminal/launchRequests";
-import { PROVIDER_LABELS } from "../workbench/taskHandoff";
+import { PROVIDER_LABELS } from "../workbench/vocabulary";
 import { describeError } from "../ui/copy/describeFailure";
 
 export const AGENT_COMMIT_NO_REPO = "Open a repository before asking an agent to commit.";

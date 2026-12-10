@@ -88,7 +88,7 @@
   } from "../health/githubAlerts";
   import { buildRunnablePlanSteps, type RunnablePlanStep } from "../terminal/tokenize";
   import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
-  import { PROVIDER_LABELS } from "../workbench/taskHandoff";
+  import { PROVIDER_LABELS } from "../workbench/vocabulary";
   import { HEALTH_AGENT_ACTIONS, healthAgentPrompt, type HealthAgentAction } from "../health/agentPrompts";
   import {
     parseDepsHealthReport,

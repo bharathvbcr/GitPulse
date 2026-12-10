@@ -6,7 +6,7 @@
   import { copyText } from "../desktop/clipboard";
   import { repoStore } from "../stores/repoStore";
   import { PROMPT_LAUNCHERS, terminalLaunchRequests, type PromptLauncher } from "../terminal/launchRequests";
-  import { PROVIDER_LABELS } from "../workbench/taskHandoff";
+  import { PROVIDER_LABELS } from "../workbench/vocabulary";
   import { describeFailure, type FailureCopy } from "../ui/copy/describeFailure";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import Checkbox from "./Checkbox.svelte";

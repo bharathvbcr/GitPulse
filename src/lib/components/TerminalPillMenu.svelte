@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { maviStore } from "../mavi/store.svelte";
+  import { maviLiveBridge } from "../mavi/liveBridge.svelte";
   import { showMaviThread } from "../mavi/navigate";
-  import { STATUS_LABEL, STATUS_PRIORITY } from "../mavi/threads";
+  import { STATUS_LABEL } from "../mavi/threads";
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { describeError } from "../ui/copy/describeFailure";
@@ -452,16 +452,7 @@
   });
 
   /** Mavi threads with a running agent, most urgent first: the pill lists every agent, not only terminals. */
-  let maviLive = $derived(
-    maviStore.records
-      .filter((record) => {
-        const phase = maviStore.summaryOf(record)?.phase;
-        return !!phase && phase !== "ended";
-      })
-      .map((record) => ({ key: record.key, title: record.title, status: maviStore.status(record) }))
-      .sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))
-      .slice(0, 6),
-  );
+  let maviLive = $derived(maviLiveBridge.liveThreads);
 </script>
 
 <!-- Justified: pointer enter/leave keep the portaled menu open across

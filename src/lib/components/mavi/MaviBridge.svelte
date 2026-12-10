@@ -13,10 +13,12 @@
   import { onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import { maviStore } from "../../mavi/store.svelte";
+  import { maviLiveBridge } from "../../mavi/liveBridge.svelte";
+  import { STATUS_PRIORITY, type ThreadRecord, type ThreadStatus } from "../../mavi/threads";
+  import type { MaviSummary } from "../../mavi/types";
   import { childTabNotice, maviNotices, moveMaviAttendance } from "../../mavi/notify";
   import { childTabs } from "../../mavi/childTabs.svelte";
   import { showMaviThread } from "../../mavi/navigate";
-  import type { ThreadRecord, ThreadStatus } from "../../mavi/threads";
   import { toastStore } from "../../stores/toastStore";
   import { repoStore } from "../../stores/repoStore";
   import { interfaceStore } from "../../stores/interfaceStore";
@@ -144,6 +146,22 @@
   });
   onMount(() => () => {
     attended = moveMaviAttendance(terminalAttendance, attended, []);
+  });
+
+  $effect(() => {
+    const attention = maviStore.attention();
+    const summaries = maviStore.records
+      .map((r) => maviStore.summaryOf(r))
+      .filter((s): s is MaviSummary => s !== null);
+    const liveThreads = maviStore.records
+      .filter((record) => {
+        const phase = maviStore.summaryOf(record)?.phase;
+        return !!phase && phase !== "ended";
+      })
+      .map((record) => ({ key: record.key, title: record.title, status: maviStore.status(record) }))
+      .sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))
+      .slice(0, 6);
+    maviLiveBridge.publish({ attention, summaries, liveThreads });
   });
 
   $effect(() => {

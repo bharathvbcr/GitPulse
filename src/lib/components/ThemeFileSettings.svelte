@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Check, Copy, Download, FileUp, Save, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { appearanceThemesStore } from "../stores/appearanceThemesStore";
   import { themeStore } from "../stores/themeStore";
   import { copyText } from "../desktop/clipboard";
   import { saveExport } from "../desktop/saveFile";
@@ -34,6 +35,7 @@
   let status = $state("");
 
   const prefs = $derived($interfaceStore);
+  const savedThemes = $derived($appearanceThemesStore.savedThemes);
   const theme = $derived($themeStore);
   const active = $derived(prefs.customTheme);
   const chosenName = $derived(name.trim() === "" ? "My theme" : name.trim());
@@ -50,12 +52,12 @@
   }
 
   function applySaved(saved: GitPulseTheme) {
-    interfaceStore.applyTheme(saved);
+    appearanceThemesStore.applyTheme(saved);
     say(`Applied “${saved.name}”.`);
   }
 
   function removeSaved(saved: GitPulseTheme) {
-    interfaceStore.removeSavedTheme(saved);
+    appearanceThemesStore.removeSavedTheme(saved);
     say(`Removed “${saved.name}” from your themes.`);
   }
 
@@ -65,7 +67,7 @@
       fail("save", "the theme", result.reason);
       return;
     }
-    const outcome = interfaceStore.saveTheme(result.theme);
+    const outcome = appearanceThemesStore.saveTheme(result.theme);
     if (outcome === "full") {
       fail("save", "the theme", `You already have ${MAX_SAVED_THEMES} saved themes. Remove one to save another.`);
       return;
@@ -103,7 +105,7 @@
     interfaceStore.patchAppearance(themeToPatch(result.theme));
     themeStore.setTheme(result.theme.appearance);
     // Kept on the shelf too, so it can be switched back to after trying another.
-    const shelved = interfaceStore.saveTheme(result.theme);
+    const shelved = appearanceThemesStore.saveTheme(result.theme);
     name = result.theme.name;
     const kept = shelved === "full" ? " Your themes are full, so it wasn't added to them." : "";
     status =
@@ -148,16 +150,16 @@
 <div class="flex flex-col gap-2" data-theme-file data-saved-themes>
   <div class="flex items-center justify-between gap-2">
     <span class="text-meta font-medium text-textPrimary">My themes</span>
-    <span class="text-micro text-textMuted">{prefs.savedThemes.length} of {MAX_SAVED_THEMES}</span>
+    <span class="text-micro text-textMuted">{savedThemes.length} of {MAX_SAVED_THEMES}</span>
   </div>
 
-  {#if prefs.savedThemes.length === 0}
+  {#if savedThemes.length === 0}
     <p class="text-micro text-textMuted" data-saved-themes-empty>
       Save the look you have now, or import a theme file. Imported themes are kept here too.
     </p>
   {:else}
     <div class="grid grid-cols-2 gap-2 sm:grid-cols-3" role="group" aria-label="My themes">
-      {#each prefs.savedThemes as saved (`${saved.appearance}:${saved.name}`)}
+      {#each savedThemes as saved (`${saved.appearance}:${saved.name}`)}
         {@const picked = sameTheme(active, saved)}
         <div
           class="relative flex flex-col gap-1.5 rounded-lg border p-1.5 {picked

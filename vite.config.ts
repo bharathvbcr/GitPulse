@@ -7,83 +7,287 @@ import { privateSourceMaps } from "./scripts/build-evidence.mjs";
 import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
 
 /**
- * Entry-chunk ceiling. Vendor runtimes (svelte, xterm, lucide, tauri) are split
- * out by `gitpulseManualChunk`, so this bounds FIRST-PARTY application code
- * only — its job is to catch a dependency accidentally landing in the entry
- * chunk, which shows up as a jump of tens of kilobytes, not as steady growth.
- *
- * Measured at 754 KB after the diff file rail; 720 KB after the Work view and
- * provenance badges; 708 KB before
- * them; 692 KB after the control-plane Phase 4 agent launcher and grants pass;
- * 680 KB after the repository-surface pass; 656 KB before it, 648 KB before
- * the parked-operation work. Growth is first-party: across all of these the
- * vendor chunks are unchanged except `vendor-icons`, which moved 158.5 → 159.9
- * KB for two new lucide glyphs. The rail added three more glyphs and left
- * every other vendor chunk byte-identical. That comparison is the check to run before
- * raising this again — a jump with vendor chunks unchanged is app code, a jump
- * with them changed is a dependency that leaked into the entry chunk.
- *
- * The plugin/MCP, insights and Work-view pass then took it to 853 KB, past
- * this ceiling. Running the comparison above said app code, not a leaked
- * dependency — so the answer was to stop shipping views nobody has opened yet
- * rather than to raise the number. Eleven tab views now load as their own
- * chunks (`LazyView`, pinned by `src/App.test.ts`), which put the entry chunk
- * at 543 KB and — because `TerminalPanel` went with them — took the 334 KB
- * xterm runtime out of startup entirely: 204 KB transferred on launch against
- * roughly 590 KB before. Prefer that move to raising this again; the ceiling
- * is only useful while it is lower than what the app would otherwise grow to.
- *
- * It grew back to 778 KB (2 KB under the old 780 KB ceiling) by 2026-10-08.
- * Code and History then went lazy too, taking `main` to 564 KB, and the
- * ceiling came down to 640 KB so a tens-of-KB leak still trips it.
+ * Entry-chunk ceiling. Vendor runtimes (svelte, xterm, tauri) are split out by
+ * `gitpulseCodeSplitting`, so this bounds FIRST-PARTY application code only —
+ * its job is to catch a dependency accidentally landing in the entry chunk.
  */
-const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+export const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
 
 /**
- * Keep independently cacheable runtimes out of the application entry chunk.
- * Vite normalizes module ids, but replacing separators keeps this deterministic
- * when the same configuration is exercised directly on Windows.
- *
- * `@lucide/svelte` is deliberately NOT listed. Naming a chunk here forces every
- * module of that package into it regardless of who imports it, and because the
- * header imports five glyphs the whole chunk then loads at startup. Measured on
- * this tree: 402 distinct icons across 60 files, 120 of them reachable only
- * through a `LazyView` boundary — so a third of a 176 KB chunk was parsed at
- * boot for views the session may never open, which is precisely what splitting
- * those views was meant to avoid. Left unlisted, Rollup's own shared-chunk pass
- * puts glyphs used by both graphs in a common chunk and lazy-only glyphs inside
- * the view chunk that needs them.
- *
- * Each icon is its own module, so this does not fragment the build the way an
- * unsplit monolithic package would: an icon is placed with its importers.
+ * Post-emit startup manifest ceilings enforced against `dist/index.html`.
+ * Baseline before splitting `interfaceStore` and lazy leaks:
+ * 82 startup assets, 1,717,902 bytes raw, 650,804-byte `main` chunk,
+ * 183,677-byte `interfaceStore` chunk.
  */
-export function gitpulseManualChunk(id: string): string | undefined {
-  const normalized = id.replaceAll("\\", "/");
-  if (!normalized.includes("/node_modules/")) return undefined;
-  if (normalized.includes("/node_modules/@xterm/addon-")) return "vendor-xterm-addons";
-  if (normalized.includes("/node_modules/@xterm/")) return "vendor-xterm";
-  if (normalized.includes("/node_modules/@lucide/svelte/")) return undefined;
-  if (normalized.includes("/node_modules/svelte/")) return "vendor-svelte";
-  if (normalized.includes("/node_modules/@tauri-apps/")) return "vendor-tauri";
-  return "vendor";
+export const MAX_STARTUP_RAW_BYTES = 1_480_000;
+export const MAX_STARTUP_ASSET_COUNT = 28;
+
+/**
+ * Lazy domain modules that must never become reachable from the startup
+ * `index.html` module graph.
+ */
+export const FORBIDDEN_STARTUP_MODULES: readonly string[] = [
+  "src/lib/stores/taskPrefsStore.ts",
+  "src/lib/stores/agentPrefsStore.ts",
+  "src/lib/stores/appearanceThemesStore.ts",
+  "src/lib/stores/wallpaperMotionWiring.ts",
+  "src/lib/agents/viewModel.ts",
+  "src/lib/ui/taskBoardViews.ts",
+  "src/lib/ui/taskView.ts",
+  "src/lib/workbench/taskHandoff.ts",
+  "src/lib/workbench/client.ts",
+  "src/lib/mavi/store.svelte.ts",
+  "src/lib/ui/appearance/presets.ts",
+  "src/lib/codeintel/codeMap.ts",
+  "src/lib/codeintel/client.ts",
+];
+
+export interface StartupManifestBudgetLimits {
+  readonly maxChunkBytes: number;
+  readonly maxStartupRawBytes: number;
+  readonly maxStartupAssetCount: number;
+  readonly forbiddenStartupModules: readonly string[];
 }
 
-/** Fail the build if later imports silently recreate the monolithic bundle. */
-function gitpulseBundleBudget(): Plugin {
+export const STARTUP_MANIFEST_BUDGET: StartupManifestBudgetLimits = {
+  maxChunkBytes: MAX_PRODUCTION_CHUNK_BYTES,
+  maxStartupRawBytes: MAX_STARTUP_RAW_BYTES,
+  maxStartupAssetCount: MAX_STARTUP_ASSET_COUNT,
+  forbiddenStartupModules: FORBIDDEN_STARTUP_MODULES,
+};
+
+/**
+ * Rolldown `output.codeSplitting` configuration.
+ *
+ * Keeps independently cacheable runtimes out of the application entry chunk and
+ * coalesces small shared modules with `minSize` so startup does not fragment
+ * into dozens of tiny preload requests.
+ *
+ * `@lucide/svelte` is deliberately NOT grouped: naming a chunk for it would
+ * hoist lazy-only glyphs into a startup chunk. Left unmanaged, Rolldown places
+ * each icon with its importers.
+ */
+export const gitpulseCodeSplitting = {
+  groups: [
+    {
+      name: "vendor-xterm-addons",
+      test: /[\\/]node_modules[\\/]@xterm[\\/]addon-/,
+      priority: 30,
+    },
+    {
+      name: "vendor-xterm",
+      test: /[\\/]node_modules[\\/]@xterm[\\/]/,
+      priority: 20,
+    },
+    {
+      name: "vendor-svelte",
+      test: /[\\/]node_modules[\\/]svelte[\\/]/,
+      priority: 20,
+    },
+    {
+      name: "vendor-tauri",
+      test: /[\\/]node_modules[\\/]@tauri-apps[\\/]/,
+      priority: 20,
+    },
+    {
+      name: "app-sidebar",
+      test: /[\\/]src[\\/]lib[\\/]components[\\/](?:Sidebar|BranchList|WorktreesPanel|CommitComposer)\.svelte/,
+      priority: 15,
+      includeDependenciesRecursively: false,
+    },
+    {
+      name: "vendor",
+      test: (id: string) => {
+        const normalized = id.replaceAll("\\", "/");
+        return (
+          normalized.includes("/node_modules/") &&
+          !normalized.includes("/node_modules/@lucide/svelte/")
+        );
+      },
+      priority: 10,
+    },
+    {
+      name: "app-shared",
+      tags: ["$initial" as const],
+      test: /[\\/]src[\\/]lib[\\/]/,
+      minShareCount: 2,
+      priority: 5,
+      includeDependenciesRecursively: false,
+    },
+  ],
+};
+
+export interface BundleOutputChunkLike {
+  readonly type: "chunk";
+  readonly fileName: string;
+  readonly code: string;
+  readonly moduleIds?: readonly string[];
+}
+
+export interface BundleOutputAssetLike {
+  readonly type: "asset";
+  readonly fileName: string;
+  readonly source: string | Uint8Array;
+}
+
+export type BundleEntryLike = BundleOutputChunkLike | BundleOutputAssetLike;
+
+export interface StartupManifestBudgetReport {
+  readonly ok: boolean;
+  readonly violations: string[];
+  readonly metrics: {
+    readonly maxChunkBytes: number;
+    readonly totalStartupRawBytes: number;
+    readonly startupAssetCount: number;
+  };
+}
+
+/** Extracts startup asset paths referenced by `index.html` script/preload/stylesheet tags. */
+export function extractStartupAssetsFromHtml(html: string): string[] {
+  const assets = new Set<string>();
+  const tagPattern = /<(?:script|link)\b[^>]*>/gi;
+  for (const match of html.matchAll(tagPattern)) {
+    const tag = match[0];
+    if (/^<script\b/i.test(tag)) {
+      const src = tag.match(/\bsrc=["']([^"']+)["']/i)?.[1];
+      if (src) assets.add(src.replace(/^\.?\//, ""));
+    } else if (/^<link\b/i.test(tag)) {
+      const rel = tag.match(/\brel=["']([^"']+)["']/i)?.[1]?.toLowerCase() ?? "";
+      if (rel === "modulepreload" || rel === "stylesheet") {
+        const href = tag.match(/\bhref=["']([^"']+)["']/i)?.[1];
+        if (href) assets.add(href.replace(/^\.?\//, ""));
+      }
+    }
+  }
+  return [...assets];
+}
+
+function byteSize(entry: BundleEntryLike): number {
+  if (entry.type === "chunk") return Buffer.byteLength(entry.code, "utf8");
+  return typeof entry.source === "string"
+    ? Buffer.byteLength(entry.source, "utf8")
+    : entry.source.byteLength;
+}
+
+/**
+ * Pure post-emit manifest budget evaluator. Inspects every emitted JS chunk
+ * and the `index.html` startup asset graph for chunk size, total startup raw
+ * bytes, startup asset count, and forbidden lazy module reachability.
+ */
+export function evaluateStartupManifestBudget(
+  bundle: Readonly<Record<string, BundleEntryLike>>,
+  limits: StartupManifestBudgetLimits = STARTUP_MANIFEST_BUDGET,
+): StartupManifestBudgetReport {
+  const violations: string[] = [];
+  let maxChunkBytes = 0;
+
+  for (const output of Object.values(bundle)) {
+    if (output.type !== "chunk") continue;
+    const bytes = byteSize(output);
+    if (bytes > maxChunkBytes) maxChunkBytes = bytes;
+    if (bytes > limits.maxChunkBytes) {
+      violations.push(
+        `production chunk ${output.fileName} is ${bytes} bytes; ` +
+          `the GitPulse limit is ${limits.maxChunkBytes} bytes`,
+      );
+    }
+  }
+
+  const indexEntry = bundle["index.html"];
+  let totalStartupRawBytes = 0;
+  let startupAssetCount = 0;
+
+  if (indexEntry && indexEntry.type === "asset") {
+    const html =
+      typeof indexEntry.source === "string"
+        ? indexEntry.source
+        : Buffer.from(indexEntry.source).toString("utf8");
+    const startupRefs = extractStartupAssetsFromHtml(html);
+
+    for (const ref of startupRefs) {
+      const output = bundle[ref];
+      if (!output) continue;
+      startupAssetCount += 1;
+      totalStartupRawBytes += byteSize(output);
+
+      if (output.type === "chunk" && output.moduleIds) {
+        for (const moduleId of output.moduleIds) {
+          const normalized = moduleId.replaceAll("\\", "/");
+          for (const forbidden of limits.forbiddenStartupModules) {
+            if (normalized.endsWith(`/${forbidden}`) || normalized === forbidden) {
+              violations.push(
+                `forbidden lazy module ${forbidden} is reachable at startup via ${output.fileName}`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    if (totalStartupRawBytes > limits.maxStartupRawBytes) {
+      violations.push(
+        `startup manifest total raw size is ${totalStartupRawBytes} bytes; ` +
+          `the GitPulse limit is ${limits.maxStartupRawBytes} bytes`,
+      );
+    }
+    if (startupAssetCount > limits.maxStartupAssetCount) {
+      violations.push(
+        `startup manifest loads ${startupAssetCount} assets; ` +
+          `the GitPulse limit is ${limits.maxStartupAssetCount} assets`,
+      );
+    }
+  }
+
+  return {
+    ok: violations.length === 0,
+    violations,
+    metrics: {
+      maxChunkBytes,
+      totalStartupRawBytes,
+      startupAssetCount,
+    },
+  };
+}
+
+/** Fail the build if later imports silently recreate startup bloat or monolithic chunks. */
+export function gitpulseBundleBudget(
+  limits: StartupManifestBudgetLimits = STARTUP_MANIFEST_BUDGET,
+): Plugin {
   return {
     name: "gitpulse-bundle-budget",
     apply: "build",
-    generateBundle(_options, bundle) {
-      for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
-        const bytes = Buffer.byteLength(output.code, "utf8");
-        if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
-          this.error(
-            `production chunk ${output.fileName} is ${bytes} bytes; ` +
-              `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
-          );
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        const report = evaluateStartupManifestBudget(
+          bundle as unknown as Readonly<Record<string, BundleEntryLike>>,
+          limits,
+        );
+        if (process.env.GITPULSE_BUDGET_REPORT === "1") {
+          const indexEntry = bundle["index.html"];
+          if (indexEntry && indexEntry.type === "asset") {
+            const html =
+              typeof indexEntry.source === "string"
+                ? indexEntry.source
+                : Buffer.from(indexEntry.source).toString("utf8");
+            const refs = extractStartupAssetsFromHtml(html)
+              .map((ref) => {
+                const entry = bundle[ref] as unknown as BundleEntryLike | undefined;
+                return { ref, bytes: entry ? byteSize(entry) : 0 };
+              })
+              .sort((a, b) => b.bytes - a.bytes);
+            console.log(
+              `[gitpulse-bundle-budget] assets=${report.metrics.startupAssetCount} total=${report.metrics.totalStartupRawBytes} maxChunk=${report.metrics.maxChunkBytes}`,
+            );
+            for (const item of refs.slice(0, 25)) {
+              console.log(`  ${String(item.bytes).padStart(8)}  ${item.ref}`);
+            }
+          }
         }
-      }
+        if (!report.ok) {
+          this.error(report.violations.join("\n"));
+        }
+      },
     },
   };
 }
@@ -93,10 +297,6 @@ function gitpulseBundleBudget(): Plugin {
  * undefined, then the web content process dies). A full reload is slower
  * than HMR but leaves the webview in a known-good state; in-flight Tauri
  * IPC callbacks still warn, and diagnostics drops that host chatter.
- *
- * Decision is a pure function so tests cover the Tauri/browser split without
- * constructing a Vite plugin context. `modules: []` suppresses ESM HMR;
- * `undefined` leaves Vite's default HMR path alone.
  */
 export function tauriHotUpdateDecision(
   env: NodeJS.ProcessEnv,
@@ -161,10 +361,10 @@ export default defineConfig({
     // WKWebView/WebKitGTK follow the system WebKit, WebView2 follows Edge.
     target: ["safari16.4", "chrome111", "edge111"],
     sourcemap: "hidden",
-    rollupOptions: {
+    rolldownOptions: {
       input: { main: "index.html", status: "status.html" },
       output: {
-        manualChunks: gitpulseManualChunk,
+        codeSplitting: gitpulseCodeSplitting,
       },
     },
   },

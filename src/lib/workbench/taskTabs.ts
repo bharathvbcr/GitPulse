@@ -8,7 +8,7 @@
 
 import { writable } from "svelte/store";
 import type { TaskStatus } from "./client";
-import { displayTitle } from "./taskDelete";
+import { displayTitle } from "./vocabulary";
 
 /**
  * Ceiling on editors in the strip. Past this the board refuses to open

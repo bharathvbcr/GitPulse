@@ -15,6 +15,7 @@
    * parent update).
    */
   const loadStack: ViewLoader = () => import("./CodeStackViewer.svelte");
+  const loadRepoPanel: ViewLoader = () => import("./RepoPanel.svelte");
 
   /**
    * Overview's two collapsed disclosures, branch and tag cleanup and Policy
@@ -67,7 +68,6 @@
   import EmptyState from "./EmptyState.svelte";
   import PageHeader from "./PageHeader.svelte";
   import Skeleton from "./Skeleton.svelte";
-  import RepoPanel from "./RepoPanel.svelte";
   import LazyView from "./LazyView.svelte";
   import {
     degradedSummary,
@@ -1291,7 +1291,7 @@
       {@render detailToggle(showRepoDetail, () => (showRepoDetail = !showRepoDetail), "Remotes, submodules and stash")}
       {#if showRepoDetail}
         <div class="mt-2">
-          <RepoPanel embedded />
+          <LazyView load={loadRepoPanel} props={{ embedded: true }} name="repository details" />
         </div>
       {/if}
     </div>

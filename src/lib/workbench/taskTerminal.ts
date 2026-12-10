@@ -24,6 +24,7 @@
 
 import { get } from "svelte/store";
 import { interfaceStore } from "../stores/interfaceStore";
+import { taskPrefsStore } from "../stores/taskPrefsStore";
 import { repoStore } from "../stores/repoStore";
 import { toastStore, type ToastAction } from "../stores/toastStore";
 import {
@@ -530,7 +531,7 @@ export interface PreparedAttemptDeps {
 const DEPS: PreparedAttemptDeps = {
   startTerminal: startTaskTerminal,
   launchManaged: (runId, options) => bounded(launchManagedRun(runId, options)),
-  remember: (settings) => interfaceStore.setTaskHandoff(settings),
+  remember: (settings) => taskPrefsStore.setTaskHandoff(settings),
   show: showTaskTerminal,
   toast: toastStore,
   now: () => Date.now(),

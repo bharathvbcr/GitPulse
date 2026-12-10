@@ -55,6 +55,7 @@
   import { tick, untrack } from "svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { agentPrefsStore } from "../stores/agentPrefsStore";
   import { toastStore } from "../stores/toastStore";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { isCaseInsensitiveFs } from "../repos/paths";
@@ -128,9 +129,9 @@
   const registeredStatus = registered.status;
 
   const showing = $derived($interfaceStore.globalSurface === "agents");
-  const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
-  const compact = $derived($interfaceStore.agentsCompact);
-  const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
+  const hidden = $derived(new Set($agentPrefsStore.agentsHiddenColumns));
+  const compact = $derived($agentPrefsStore.agentsCompact);
+  const filter = $derived(isAgentFilter($agentPrefsStore.agentsFilter) ? $agentPrefsStore.agentsFilter : "all");
   let activeView = $state<"plane" | "inbox">("plane");
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
@@ -223,7 +224,7 @@
     }),
   );
   const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
-  const groupMode = $derived($interfaceStore.agentsGroupByRepo);
+  const groupMode = $derived($agentPrefsStore.agentsGroupByRepo);
   const effectiveGrouped = $derived(
     filter !== "attention" &&
       filter !== "notifications" &&
@@ -437,9 +438,9 @@
 
   function toggleGrouping() {
     if (groupMode === "flat") {
-      interfaceStore.setAgentsGroupByRepo("auto");
+      agentPrefsStore.setAgentsGroupByRepo("auto");
     } else {
-      interfaceStore.setAgentsGroupByRepo("flat");
+      agentPrefsStore.setAgentsGroupByRepo("flat");
     }
   }
 
@@ -917,7 +918,7 @@
               data-active={filter === item.id}
               aria-pressed={filter === item.id}
               data-testid="agents-filter-{item.id}"
-              onclick={() => interfaceStore.setAgentsFilter(item.id)}
+              onclick={() => agentPrefsStore.setAgentsFilter(item.id)}
             >
               <span>{item.label}</span>
               {#if count > 0}
@@ -964,7 +965,7 @@
               <Toggle
                 label={column.label}
                 checked={columnVisible(column.key)}
-                onchange={() => interfaceStore.toggleAgentsColumn(column.key)}
+                onchange={() => agentPrefsStore.toggleAgentsColumn(column.key)}
               />
             {/each}
             <span class="gp-menu-sep" aria-hidden="true"></span>
@@ -974,7 +975,7 @@
               data-variant="ghost"
               data-size="sm"
               disabled={hidden.size === 0}
-              onclick={() => interfaceStore.showAllAgentsColumns()}
+              onclick={() => agentPrefsStore.showAllAgentsColumns()}
             >
               Show all columns
             </button>
@@ -1025,7 +1026,7 @@
         aria-pressed={compact}
         title={compact ? "Comfortable rows" : "Compact rows"}
         aria-label={compact ? "Use comfortable rows" : "Use compact rows"}
-        onclick={() => interfaceStore.toggleAgentsCompact()}
+        onclick={() => agentPrefsStore.toggleAgentsCompact()}
       >
         <Rows3 size={14} />
       </button>
@@ -1263,7 +1264,7 @@
                 class="gp-btn"
                 data-size="sm"
                 data-testid="agents-empty-show-all"
-                onclick={() => interfaceStore.setAgentsFilter("all")}
+                onclick={() => agentPrefsStore.setAgentsFilter("all")}
               >
                 Show all
               </button>
@@ -1289,7 +1290,7 @@
             hint="The headline still counts the {plural(plane.rows.length, "row", "rows")} it hid."
             action={{
               label: "Show all",
-              onClick: () => interfaceStore.setAgentsFilter("all"),
+              onClick: () => agentPrefsStore.setAgentsFilter("all"),
               icon: X,
             }}
           />
