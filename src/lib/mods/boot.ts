@@ -1,6 +1,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { modStore } from "./modStore";
 import { modsFailureMessage } from "./failure";
+import type { ModsChangedEvent } from "./types";
 
 /*
  * The mods side of startup, loaded after the first paint (App.svelte) so the
@@ -15,7 +16,9 @@ type Report = (message: string) => void;
 export function startMods(track: (dispose: () => void) => void, report: Report): void {
   void modStore.refresh();
   track(modStore.followFeatures());
-  listen("waylode:mods-changed", () => void modStore.refresh()).then(
+  listen<ModsChangedEvent | null>("waylode:mods-changed", (event) => {
+    modStore.handleChangedEvent(event.payload);
+  }).then(
     (unlisten) => track(unlisten),
     (error) => report(modsFailureMessage("watch for changes to your mods", error)),
   );

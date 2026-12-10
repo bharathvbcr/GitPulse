@@ -1,4 +1,13 @@
 pub const MAX_MOD_CSS_BYTES: usize = 64 * 1024;
+/// Maximum size of the sanitized CSS emitted for a single mod after scoping
+/// and protected-surface guards are added.
+pub const MAX_SANITIZED_MOD_CSS_BYTES: usize = 128 * 1024;
+/// Maximum number of style rules allowed in a single mod stylesheet.
+pub const MAX_MOD_CSS_RULES: usize = 500;
+/// Maximum number of comma-separated selectors allowed in a single rule.
+pub const MAX_SELECTORS_PER_RULE: usize = 16;
+/// Maximum number of combinators (descendant, `>`, `+`, `~`) allowed in a single selector.
+pub const MAX_SELECTOR_COMBINATORS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssSanitizeResult {
@@ -156,6 +165,52 @@ const NTH_FUNCTIONS: &[&str] = &[
     "nth-last-of-type",
 ];
 
+/// Counts CSS combinators (descendant whitespace, `>`, `+`, `~`) at the top
+/// level of a selector, ignoring whitespace and `+`/`-` inside `(...)` or
+/// `[...]` (such as `:nth-child(2n + 1)`).
+fn count_selector_combinators(sel: &str) -> usize {
+    let mut count = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut pending_space = false;
+    let mut after_explicit = false;
+
+    for ch in sel.trim().chars() {
+        if paren_depth > 0 || bracket_depth > 0 {
+            match ch {
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                _ => {}
+            }
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            if !after_explicit {
+                pending_space = true;
+            }
+        } else if matches!(ch, '>' | '+' | '~') {
+            count += 1;
+            pending_space = false;
+            after_explicit = true;
+        } else {
+            if pending_space {
+                count += 1;
+                pending_space = false;
+            }
+            after_explicit = false;
+            match ch {
+                '(' => paren_depth += 1,
+                '[' => bracket_depth += 1,
+                _ => {}
+            }
+        }
+    }
+    count
+}
+
 /// Why a selector may not be written by a mod, or None. Every selector that
 /// passes is then prefixed with the moddable root unconditionally, so what is
 /// refused here is whatever could still escape the prefix or reach a recovery
@@ -172,9 +227,6 @@ fn selector_refusal(sel: &str) -> Option<String> {
     if compact.starts_with(['>', '+', '~', '|']) {
         return Some("a selector may not start with a combinator".into());
     }
-    if compact.starts_with('*') {
-        return Some("a selector may not start with *".into());
-    }
     for token in compact.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
         if matches!(token, "html" | "body" | "head") {
             return Some(format!("a selector may not name <{token}>"));
@@ -186,6 +238,14 @@ fn selector_refusal(sel: &str) -> Option<String> {
         if compact.contains(operator) {
             return Some(format!("the attribute operator {operator} is not allowed"));
         }
+    }
+    if compact.contains('*') {
+        return Some("universal '*' selector is not allowed".into());
+    }
+    if count_selector_combinators(sel) > MAX_SELECTOR_COMBINATORS {
+        return Some(format!(
+            "selector exceeds maximum combinator depth of {MAX_SELECTOR_COMBINATORS}"
+        ));
     }
     // Pseudo-elements: only ::before, ::after, ::placeholder and ::selection.
     // Vendor ones (::-webkit-*, ::-moz-*) reach into native widgets, and the
@@ -276,6 +336,11 @@ fn scope_selector_list(selectors: &str) -> Result<String, String> {
         let trimmed = part.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        if scoped.len() >= MAX_SELECTORS_PER_RULE {
+            return Err(format!(
+                "Selector list exceeds maximum of {MAX_SELECTORS_PER_RULE} selectors per rule"
+            ));
         }
         if let Some(reason) = selector_refusal(trimmed) {
             return Err(format!("Selector '{trimmed}' refused: {reason}"));
@@ -1098,7 +1163,41 @@ fn scan_block_end(css: &str, start: usize) -> Result<usize, String> {
     Err("Unbalanced '{' in mod CSS".into())
 }
 
-fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Result<String, String> {
+#[derive(Default)]
+struct SanitizeBudget {
+    rules: usize,
+    output_bytes: usize,
+}
+
+impl SanitizeBudget {
+    fn count_rule(&mut self) -> Result<(), String> {
+        self.rules += 1;
+        if self.rules > MAX_MOD_CSS_RULES {
+            return Err(format!(
+                "Mod CSS exceeds maximum of {MAX_MOD_CSS_RULES} rules"
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_bytes(&mut self, bytes: usize) -> Result<(), String> {
+        self.output_bytes = self.output_bytes.saturating_add(bytes);
+        if self.output_bytes > MAX_SANITIZED_MOD_CSS_BYTES {
+            return Err(format!(
+                "Sanitized mod CSS exceeds {} byte maximum",
+                MAX_SANITIZED_MOD_CSS_BYTES
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn sanitize_blocks(
+    css: &str,
+    warnings: &mut Vec<String>,
+    depth: usize,
+    budget: &mut SanitizeBudget,
+) -> Result<String, String> {
     let mut out = String::new();
     let bytes = css.as_bytes();
     let mut i = 0;
@@ -1144,8 +1243,9 @@ fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Resul
                 if depth + 1 > MAX_AT_RULE_DEPTH {
                     return Err("@media/@supports are nested too deeply".into());
                 }
-                let inner_sanitized = sanitize_blocks(inner, warnings, depth + 1)?;
+                let inner_sanitized = sanitize_blocks(inner, warnings, depth + 1, budget)?;
                 if !inner_sanitized.trim().is_empty() {
+                    budget.add_bytes(prelude.len() + 5)?;
                     out.push_str(prelude);
                     out.push_str(" {\n");
                     out.push_str(&inner_sanitized);
@@ -1157,10 +1257,12 @@ fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Resul
             continue;
         }
 
+        budget.count_rule()?;
         match scope_selector_list(prelude) {
             Ok(scoped_sel) => {
                 let decls = sanitize_declarations(inner, warnings)?;
                 if !decls.is_empty() {
+                    budget.add_bytes(scoped_sel.len() + decls.len() + 6)?;
                     out.push_str(&scoped_sel);
                     out.push_str(" { ");
                     out.push_str(&decls);
@@ -1187,7 +1289,15 @@ pub fn sanitize_mod_css(raw: &str) -> Result<CssSanitizeResult, String> {
         return Err(reason.into());
     }
     let mut warnings = Vec::new();
-    let css = sanitize_blocks(&no_comments, &mut warnings, 0)?;
+    let mut budget = SanitizeBudget::default();
+    let css = sanitize_blocks(&no_comments, &mut warnings, 0, &mut budget)?;
+    if css.len() > MAX_SANITIZED_MOD_CSS_BYTES {
+        return Err(format!(
+            "Sanitized mod CSS exceeds {} byte maximum ({} bytes)",
+            MAX_SANITIZED_MOD_CSS_BYTES,
+            css.len()
+        ));
+    }
     Ok(CssSanitizeResult { css, warnings })
 }
 
@@ -1733,5 +1843,110 @@ mod tests {
         ] {
             assert!(sanitize_mod_css(bad).unwrap().css.is_empty(), "{bad}");
         }
+    }
+
+    #[test]
+    fn universal_selector_is_refused_anywhere_in_selector() {
+        for bad in [
+            "* { color: red }",
+            "* .gp-card { color: red }",
+            "div * { color: red }",
+            ".gp-card > * { color: red }",
+            ".gp-card + * { color: red }",
+            ".gp-card ~ * { color: red }",
+        ] {
+            let res = sanitize_mod_css(bad).unwrap();
+            assert!(res.css.is_empty(), "kept: {bad} -> {}", res.css);
+            assert!(
+                res.warnings.iter().any(|w| w.contains('*')),
+                "expected universal selector warning for {bad}: {:?}",
+                res.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn selector_combinator_depth_is_capped_at_four() {
+        // Exactly 4 combinators is allowed.
+        let ok = sanitize_mod_css(".a .b > .c + .d ~ .e { color: red }").unwrap();
+        assert!(ok.css.contains(".a .b > .c + .d ~ .e"));
+        assert!(ok.warnings.is_empty());
+
+        // Spaces and '+' inside :nth-child(...) must not count as combinators.
+        let nth = sanitize_mod_css(".a .b .c .d .e:nth-child(2n + 1) { color: red }").unwrap();
+        assert!(nth.css.contains(":nth-child(2n + 1)"));
+
+        // 5 combinators is dropped with a warning.
+        for bad in [
+            ".a .b .c .d .e .f { color: red }",
+            ".a > .b > .c > .d > .e > .f { color: red }",
+            ".a .b > .c + .d ~ .e .f { color: red }",
+        ] {
+            let res = sanitize_mod_css(bad).unwrap();
+            assert!(res.css.is_empty(), "kept: {bad} -> {}", res.css);
+            assert!(
+                res.warnings.iter().any(|w| w.contains("combinator depth")),
+                "expected combinator warning for {bad}: {:?}",
+                res.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn selectors_per_rule_are_capped_at_sixteen() {
+        let sixteen = (0..MAX_SELECTORS_PER_RULE)
+            .map(|i| format!(".s{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ok = sanitize_mod_css(&format!("{sixteen} {{ color: red }}")).unwrap();
+        assert!(!ok.css.is_empty());
+        assert!(ok.warnings.is_empty());
+
+        let seventeen = (0..=MAX_SELECTORS_PER_RULE)
+            .map(|i| format!(".s{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let dropped = sanitize_mod_css(&format!("{seventeen} {{ color: red }}")).unwrap();
+        assert!(dropped.css.is_empty());
+        assert!(dropped
+            .warnings
+            .iter()
+            .any(|w| w.contains("selectors per rule")));
+    }
+
+    #[test]
+    fn total_rules_are_capped_at_five_hundred() {
+        let at_limit = ".a { color: red }\n".repeat(MAX_MOD_CSS_RULES);
+        assert!(sanitize_mod_css(&at_limit).is_ok());
+
+        let over_limit = ".a { color: red }\n".repeat(MAX_MOD_CSS_RULES + 1);
+        let err = sanitize_mod_css(&over_limit).unwrap_err();
+        assert!(err.contains("500 rules"), "{err}");
+
+        // Rules inside @media count toward the same 500-rule cap.
+        let nested_over = format!(
+            "{}@media (min-width: 1px) {{ .b {{ color: blue }} }}",
+            ".a { color: red }\n".repeat(MAX_MOD_CSS_RULES)
+        );
+        assert!(sanitize_mod_css(&nested_over).is_err());
+    }
+
+    #[test]
+    fn sanitized_output_bytes_are_capped_at_128_kib() {
+        // Each rule has 16 short selectors (~59 bytes raw) which expand to ~1.5 KiB
+        // once scoped and guarded; 90 rules fit well within 64 KiB raw and 500 rules
+        // but exceed the 128 KiB sanitized output cap.
+        let selector_list = (0..MAX_SELECTORS_PER_RULE)
+            .map(|i| format!(".c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let rule = format!("{selector_list}{{color:red}}\n");
+        let expanding = rule.repeat(100);
+        assert!(expanding.len() < MAX_MOD_CSS_BYTES);
+        let err = sanitize_mod_css(&expanding).unwrap_err();
+        assert!(
+            err.contains(&MAX_SANITIZED_MOD_CSS_BYTES.to_string()),
+            "{err}"
+        );
     }
 }

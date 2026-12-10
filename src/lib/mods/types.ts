@@ -44,7 +44,12 @@ export interface InstalledModView {
   readonly installDir: string;
 }
 
+export interface ModsChangedEvent {
+  readonly revision: number;
+}
+
 export interface ModsSnapshot {
+  readonly revision: number;
   readonly safeMode: boolean;
   readonly safeModeReason: string | null;
   readonly modsDir: string;
